@@ -140,6 +140,10 @@ struct watcher {
     uint32_t    scan_deferred;
     uint32_t    scan_limit_hits;
     uint32_t    scan_deferred_full;
+    /* While a scan walks a container's directory: the latest instance among
+     * its files, which every earlier one is superseded by. */
+    uint64_t    scan_latest;
+    bool        scan_latest_known;
     loop_timer *scan_timer;
     /* Armed for the soonest time a pass is owed that no event announces --
      * see arm_due() -- and not armed at all while there is none. */
@@ -772,6 +776,54 @@ static void adopt_owing(watcher *w, const char *path, const struct stat *st, uin
              (unsigned long long)(owed.until - owed.from), path);
 }
 
+/* The instance a current log's name says, "<n>.log": the kubelet's count of
+ * its container's restarts. */
+static bool log_instance(const char *name, uint64_t *out)
+{
+    const char *p = name;
+    uint64_t    n = 0;
+    if (*p < '0' || *p > '9')
+        return false;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (UINT64_MAX - 9) / 10)
+            return false;
+        n = n * 10 + (uint64_t)(*p - '0');
+    }
+    if (strcmp(p, ".log") != 0)
+        return false;
+    *out = n;
+    return true;
+}
+
+/* Whether the pod has ended, as far as the pod cache knows. */
+static bool pod_ended(const watcher *w, const pod_identity *pod)
+{
+    return w->t.meta.ended && pod->namespace_ && w->t.meta.ended(w->t.meta.ud, pod);
+}
+
+/* Whether the file at path is an earlier instance's than the latest file in
+ * its directory. Known while a scan walks that directory. */
+static bool outlived_at(const watcher *w, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    uint64_t    instance;
+    return w->scan_latest_known && log_instance(slash ? slash + 1 : path, &instance) &&
+           instance < w->scan_latest;
+}
+
+/* Whether nothing will be written to the file at path again: its container
+ * has a later instance, or its pod has ended. */
+static bool file_finished(const watcher *w, const char *path)
+{
+    if (outlived_at(w, path))
+        return true;
+    pod_identity id = { 0 };
+    source_parse_path(path, &id);
+    bool ended = pod_ended(w, &id);
+    pod_identity_free(&id);
+    return ended;
+}
+
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
     source *existing = find_source(w, st->st_dev, st->st_ino, path);
@@ -788,6 +840,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     if (existing) {
         existing->seen = true;
+        existing->outlived |= outlived_at(w, path);
         if (existing->forget_position)
             note_lift(w, existing, st);
         /* A retired source whose inode reappeared at a live path is simply
@@ -969,6 +1022,18 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
+    /* Read to its end, and nothing will be written to it again: not opened,
+     * as a rotated file read to its end is not. Held open it would take a
+     * descriptor, a watch and one of input.max_open_files for as long as the
+     * kubelet keeps it -- a finished Job's for days -- and a node's new
+     * containers would wait for those. Should it grow all the same, a later
+     * look finds it longer than where it was read to, and opens it. */
+    if (offset >= (uint64_t)st->st_size && file_finished(w, path)) {
+        if (!recorded)
+            hold_start(w, st, birth, offset, path);
+        return;
+    }
+
     if (w->count >= w->cfg.max_open_files) {
         hold_start(w, st, birth, offset, path);
         note_limit(w, path);
@@ -982,6 +1047,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             hold_start(w, st, birth, offset, path);
         return;
     }
+    src->outlived = outlived_at(w, path);
     char who[SOURCE_DESCRIBE_MAX];
     log_debug("watcher: tailing %s from offset %llu (%s)", source_describe(src, who, sizeof who),
               (unsigned long long)offset, path);
@@ -1428,6 +1494,16 @@ static void order_containers(watcher *w)
         }
     }
     free(by);
+
+    /* What will be written to no more. A file found finished is read once
+     * more to whatever end it has, as one newly superseded is. */
+    for (uint32_t i = 0; i < w->count; i++) {
+        source *src      = w->sources[i];
+        bool    finished = src->superseded || src->outlived || pod_ended(w, &src->pod);
+        if (finished && !src->finished && !src->retired && src->fd >= 0)
+            src->maybe_more = true;
+        src->finished = finished;
+    }
 }
 
 /* Whether src waits for the file its container wrote before it. Lets go of
@@ -1487,7 +1563,21 @@ static void scan_container_dir(watcher *w, const char *dir)
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
+    /* The latest instance, so that an earlier one's file read to its end is
+     * known for one nobody will write to again (adopt_file). */
     const struct dirent *de;
+    w->scan_latest       = 0;
+    w->scan_latest_known = false;
+    while ((de = readdir(d)) != nullptr) {
+        uint64_t instance;
+        if (log_instance(de->d_name, &instance) &&
+            (!w->scan_latest_known || instance > w->scan_latest)) {
+            w->scan_latest       = instance;
+            w->scan_latest_known = true;
+        }
+    }
+    rewinddir(d);
+
     while ((de = readdir(d)) != nullptr) {
         if (de->d_name[0] == '.')
             continue;
@@ -1507,6 +1597,7 @@ static void scan_container_dir(watcher *w, const char *dir)
         else
             adopt_rotated(w, path, &st);
     }
+    w->scan_latest_known = false;
     closedir(d);
 }
 
@@ -1875,8 +1966,8 @@ static void arm_due(watcher *w, uint64_t now)
         const source *src = w->sources[i];
         if (src->join_active && src->join_deadline_ms < due)
             due = src->join_deadline_ms;
-        if (src->retired && src->fd >= 0 && !src->excluded && src->eof && !src->maybe_more &&
-            src->idle_since_ms + w->cfg.rotated_linger_ms < due)
+        if ((src->retired || src->finished) && src->fd >= 0 && !src->excluded && src->eof &&
+            !src->maybe_more && src->idle_since_ms + w->cfg.rotated_linger_ms < due)
             due = src->idle_since_ms + w->cfg.rotated_linger_ms;
         if (src->fd < 0 && tailer_has_buffered(src) && now + WATCHER_TICK_MS < due)
             due = now + WATCHER_TICK_MS;
@@ -1985,10 +2076,11 @@ static void reap(watcher *w)
          * complete lines, which open a new group and are closed here again
          * on a later pass. A refused flush is retried the same way.
          *
-         * So is an earlier instance's file, once the next instance has one:
-         * a container that died in the middle of a stack trace writes no more
+         * So is a file nothing will be written to again: an earlier
+         * instance's, once the next instance has one, or an ended pod's. A
+         * container that died in the middle of a stack trace writes no more
          * of it, and the next instance's file waits for this one's end. */
-        if ((src->retired || src->superseded) && src->fd >= 0 && src->eof && !src->maybe_more &&
+        if ((src->retired || src->finished) && src->fd >= 0 && src->eof && !src->maybe_more &&
             src->join_active)
             tailer_flush_eof(&w->t, src);
 
@@ -2025,7 +2117,9 @@ static void reap(watcher *w)
                 src->unlinked = st.st_nlink == 0;
         }
 
-        if (src->retired && quiet && src->fd >= 0) {
+        /* So is a file nothing will be written to again, once quiet: held,
+         * it would keep its slot for as long as the kubelet keeps the file. */
+        if ((src->retired || src->finished) && quiet && src->fd >= 0) {
             tailer_flush(&w->t, src);
             /* A decided stop takes its position with it once what it sent
              * before is acknowledged (checkpoint_source()); a position
@@ -2251,6 +2345,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         return nullptr;
     }
     tailer_set_workload_labels(&w->t, cfg->workload_metrics);
+    if (cfg->pod_meta)
+        tailer_set_pod_meta(&w->t, cfg->pod_meta, cfg->workload, cfg->workload_gen);
 
     w->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (w->inotify_fd < 0) {
@@ -2385,12 +2481,6 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
     tailer_set_multiline(&w->t, fn, ud);
 }
 
-void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
-                          const struct label_fallbacks *workload, uint32_t cfg_gen)
-{
-    tailer_set_pod_meta(&w->t, meta, workload, cfg_gen);
-}
-
 void watcher_free(watcher *w)
 {
     if (!w)
@@ -2431,6 +2521,8 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
     w->cfg.max_deleted_bytes = cfg->max_deleted_bytes;
     w->cfg.workload_metrics  = cfg->workload_metrics;
     tailer_set_workload_labels(&w->t, cfg->workload_metrics);
+    if (cfg->pod_meta)
+        tailer_set_pod_meta(&w->t, cfg->pod_meta, cfg->workload, cfg->workload_gen);
 
     if (cfg->scan_interval_ms != w->cfg.scan_interval_ms) {
         w->cfg.scan_interval_ms = cfg->scan_interval_ms;

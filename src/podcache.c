@@ -792,12 +792,19 @@ static uint32_t meta_generation(void *ud)
     return ((const podcache *)ud)->generation;
 }
 
+static bool meta_ended(void *ud, const pod_identity *id)
+{
+    const pod_entry *e = pod_lookup(ud, id);
+    return e && e->ended != POD_NOT_ENDED;
+}
+
 void podcache_pod_meta(podcache *pc, pod_meta *out)
 {
     out->known      = meta_known;
     out->label      = meta_label;
     out->annotation = meta_annotation;
     out->generation = meta_generation;
+    out->ended      = meta_ended;
     out->ud         = pc;
 }
 

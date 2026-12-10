@@ -325,6 +325,9 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .rotated_linger_ms = cfg->input.rotated_linger_ms,
         .max_deleted_bytes = cfg->input.max_deleted_bytes,
         .workload_metrics  = cfg->enrich.workload_metrics,
+        .pod_meta          = &a->meta,
+        .workload          = cfg->enrich.workload,
+        .workload_gen      = cfg->generation,
         .accept            = pipeline_accept_file,
         .accept_ud         = a->pipe,
         /* Off is a real setting, and a nullptr callback is the whole of it: the
@@ -453,8 +456,6 @@ static void reload_config(agent *a)
         watcher_config wcfg;
         watcher_config_from(a, next, &wcfg);
         watcher_reconfigure(a->watcher, &wcfg);
-        watcher_set_pod_meta(a->watcher, &a->meta, next->enrich.workload,
-                             next->generation);
         /* A changed filter or route table can flip whether a live file is
          * worth reading; without this the flip waits for the next periodic
          * scan. */
@@ -3007,7 +3008,6 @@ int main(int argc, char **argv)
     watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
     watcher_set_room(a.watcher, pipeline_room, a.pipe);
     watcher_set_stall(a.watcher, pipeline_stall, a.pipe);
-    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.workload, a.cfg->generation);
 
     /* Record the starting positions before serving anything, so that a crash
      * seconds after start still resumes instead of skipping ahead. */

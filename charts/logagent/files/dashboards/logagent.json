@@ -395,7 +395,7 @@
     {
       "type": "stat",
       "title": "Files tracked",
-      "description": "Container log files open right now.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Container log files open right now: the ones still written to, and the ones a sink has not yet taken everything from. A file nothing writes to again -- rotated away, a restarted container's earlier instance, an ended pod's -- is closed once it is read and delivered.\n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

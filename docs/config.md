@@ -405,6 +405,16 @@ scan finds again, because the rotated name is not a `*.log`.
 The cost of waiting is one descriptor and one inotify watch per rotated file,
 for that long after it goes quiet.
 
+A file nothing will write to again is let go of the same way: an instance's
+`N.log` once its container has a later one, and every file of a pod that has
+ended (`Succeeded` or `Failed`). Read to its end, its records acknowledged and
+quiet for `input.rotated_linger`, it is closed, and the scans that find it
+again, or a restart, leave it closed. The kubelet keeps such files for as long
+as the pod stays -- a finished Job's for days -- and held open they would take
+places of `input.max_open_files` that the node's running containers need.
+Should one grow after all, the next scan finds it longer than where it was
+read to, and reads the rest.
+
 A container's files are read one after another, in the order they were
 written: each instance's `N.log` (`N` is its restart count) after the instance
 before it, and a log after its own rotations. Within an instance the order is

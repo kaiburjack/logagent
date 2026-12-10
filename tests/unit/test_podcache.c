@@ -694,6 +694,65 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     metrics_reset();
 }
 
+/* Whether a pod's containers will write again: an agent closes the files
+ * of a pod that has ended once they are read, rather than holding them for
+ * as long as the kubelet keeps them. Only a phase that says so is an end --
+ * a pod not known, or recalled from what an agent wrote down without its
+ * phase, is not one. */
+static void test_ended_is_said(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK(m.ended != nullptr);
+
+    CHECK(podcache_put(pc, pod(&a, "live-1", "prod", "api-0", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, ended(&a, "done-1", "job-1", "1", "Succeeded")));
+    CHECK(podcache_put(pc, ended(&a, "done-2", "job-2", "1", "Failed")));
+    pod_identity live = id_of("prod", "api-0", "live-1");
+    pod_identity ok   = id_of("batch", "job-1", "done-1");
+    pod_identity bad  = id_of("batch", "job-2", "done-2");
+    pod_identity none = id_of("batch", "job-3", "done-3");
+    CHECK(!m.ended(m.ud, &live));
+    CHECK(m.ended(m.ud, &ok));
+    CHECK(m.ended(m.ud, &bad));
+    CHECK(!m.ended(m.ud, &none));
+
+    /* A running pod that ends says so from then on. */
+    CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
+                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"2\"},"
+                                        "\"status\":{\"phase\":\"Failed\"}}")));
+    CHECK(m.ended(m.ud, &live));
+
+    /* Written down and taken back, a pod's phase is not: it is not said to
+     * have ended until a list says so again. */
+    buf text = BUF_INIT;
+    MUST_OK(podcache_save(pc, &text));
+    podcache *again = fresh(false);
+    CHECK(again != nullptr);
+    if (again) {
+        CHECK_U64(podcache_recall(again, text.p, text.len), 3);
+        pod_meta m2;
+        podcache_pod_meta(again, &m2);
+        CHECK(!m2.ended(m2.ud, &ok));
+        CHECK(podcache_put(again, ended(&a, "done-1", "job-1", "1", "Succeeded")));
+        CHECK(m2.ended(m2.ud, &ok));
+        podcache_free(again);
+    }
+    buf_free(&text);
+
+    podcache_free(pc);
+    arena_free(&a);
+    metrics_reset();
+}
+
 static unsigned g_deletes;
 
 static void count_deletes(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
@@ -1100,6 +1159,7 @@ void suite_podcache(void)
     test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
     test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
+    test_run("podcache/ended-is-said", test_ended_is_said);
     test_run("podcache/a-control-plane-gives-up-an-ended-pod",
              test_a_control_plane_gives_up_an_ended_pod_for_a_running_one);
 }

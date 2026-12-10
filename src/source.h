@@ -236,6 +236,14 @@ struct source {
     /* A later instance of its container has a file: nothing will be written
      * to this one again. */
     bool           superseded;
+    /* A scan found a later instance's file in its container's directory --
+     * what `superseded` says, for a later file that has no source yet: at
+     * input.max_open_files, it is waiting for this one's slot. */
+    bool           outlived;
+    /* Nothing will be written to it again, so once read and delivered it is
+     * closed rather than held for as long as the kubelet keeps it: it is
+     * superseded or outlived, or its pod has ended. */
+    bool           finished;
 
     /* io state */
     int      fd;

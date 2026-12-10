@@ -61,6 +61,9 @@ typedef struct pod_meta {
      * something per file rather than per record compares this instead of
      * looking the answer up a hundred thousand times a second. Optional. */
     uint32_t (*generation)(void *ud);
+    /* Whether the pod has ended, Succeeded or Failed: none of its containers
+     * writes again. False when that is not known. Optional. */
+    bool (*ended)(void *ud, const pod_identity *id);
     void *ud;
 } pod_meta;
 

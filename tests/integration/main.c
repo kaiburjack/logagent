@@ -12811,6 +12811,131 @@ static void write_token(env *e, char *out, size_t cap)
     it_write_file(out, "test-token\n");
 }
 
+/* A container's earlier instance writes nothing once a later one has a file,
+ * and a pod that has ended writes nothing at all. The kubelet keeps their
+ * files -- a restarted container's previous log, a finished Job's for days --
+ * and held open they took slots of input.max_open_files for as long: a node's
+ * new containers waited behind them, and wrote past what their rotations
+ * keep. Read to their end, they are closed, the scans that find them again
+ * leave them closed, and a restart reads none of them again. */
+static void finished_gives_back(env *e, int lines)
+{
+    /* Closed for good: three more scans neither open it nor try to. */
+    unsigned long long hits  = metric_now(e->port, "logagent_file_limit_hits_total");
+    unsigned long long scans = metric_now(e->port, "logagent_scans_total");
+    CHECK(it_wait_metric(e->port, "logagent_scans_total", scans + 3, 8000));
+    CHECK_U64(metric_now(e->port, "logagent_file_limit_hits_total"), hits);
+    CHECK_U64(metric_now(e->port, "logagent_files_open"), 1);
+
+    env_stop(e);
+    env_start_config(e);
+    CHECK(it_wait_metric(e->port, "logagent_scans_total", 3, 8000));
+    CHECK_U64(metric_now(e->port, "logagent_file_limit_hits_total"), 0);
+    it_wait_settled(e->out, 300, 2000);
+    CHECK_U64(it_count_lines(e->out), (uint64_t)lines);
+}
+
+/* One slot, taken by a container's first instance next to its second. */
+static void scenario_an_earlier_instance_gives_its_slot_back(void)
+{
+    env e;
+    env_init(&e);
+    char *first = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(first, 2, "first instance");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_open_files: 1\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* The container restarts: its next instance has to have the slot. */
+    char *second = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "1.log");
+    write_lines(second, 2, "second instance");
+    CHECK(expect_lines(&e, 4, 8000));
+    finished_gives_back(&e, 4);
+
+    env_stop(&e);
+    free(first);
+    free(second);
+    env_done(&e);
+}
+
+/* One slot, taken by a finished Job's pod, and a running pod's container
+ * after it. */
+static void scenario_an_ended_pod_gives_its_slot_back(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"job-0\","
+                     "\"resourceVersion\":\"1\"},\"status\":{\"phase\":\"Succeeded\"}},"
+                     "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":\"web-0\","
+                     "\"resourceVersion\":\"1\"},\"status\":{\"phase\":\"Running\"}}]}");
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *job = it_make_container_dir(e.root, "prod", "job-0", UID_A, "main", "0.log");
+    write_lines(job, 2, "the job's output");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_open_files: 1\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 2s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* Closed once read, and read again should anything still arrive: a
+     * runtime that writes the last of a container's output after its pod's
+     * phase says it has ended. */
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
+    write_lines(job, 1, "written late");
+    CHECK(expect_lines(&e, 3, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
+
+    char *web = it_make_container_dir(e.root, "prod", "web-0", UID_B, "web", "0.log");
+    write_lines(web, 2, "still running");
+    CHECK(expect_lines(&e, 5, 8000));
+    finished_gives_back(&e, 5);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(job);
+    free(web);
+    env_done(&e);
+}
+
 static void k8s_config_for(env *e, int port, const char *extra)
 {
     char token[PATH_MAX];
@@ -28032,6 +28157,9 @@ int main(int argc, char **argv)
     test_run("one stalled sink does not stall another", scenario_one_sink_stalled_other_flows);
     test_run("read_chunk smaller than a line", scenario_read_chunk_smaller_than_a_line);
     test_run("max_open_files is a ceiling", scenario_max_open_files);
+    test_run("an earlier instance gives its slot back",
+             scenario_an_earlier_instance_gives_its_slot_back);
+    test_run("an ended pod gives its slot back", scenario_an_ended_pod_gives_its_slot_back);
     test_run("start at end holds for files opened later",
              scenario_start_at_end_holds_for_files_opened_later);
     test_run("max_record_bytes bounds a join", scenario_max_record_bytes);

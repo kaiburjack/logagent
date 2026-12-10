@@ -77,6 +77,15 @@ typedef struct {
      * belong to. See enrich.workload_metrics. */
     bool        workload_metrics;
 
+    /* The pod cache, for each file's application -- which the tailer needs
+     * before the first byte is counted -- and for whether a file's pod has
+     * ended, which the first scan already asks. nullptr when there is none.
+     * `workload` says which labels carry the application, and `workload_gen`
+     * changes when they do. */
+    const pod_meta                *pod_meta;
+    const struct label_fallbacks *workload;
+    uint32_t                      workload_gen;
+
     /* Whether a discovered file should be tracked at all. Applied before the
      * file is opened, so an excluded container costs nothing: no descriptor,
      * no inotify watch, no reads. nullptr accepts everything.
@@ -150,11 +159,6 @@ void watcher_order_by_name(watcher *w);
 
 /* Whether one of a pod's files is open here, by the pod's UID. */
 bool watcher_reads_pod(const watcher *w, const char *uid);
-
-/* The pod cache, for resolving each file's application. Forwarded to the
- * tailer, which needs it before the first byte is counted. */
-void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
-                          const struct label_fallbacks *workload, uint32_t cfg_gen);
 
 /* Applies a reloaded configuration to a running watcher.
  *
