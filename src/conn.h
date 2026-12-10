@@ -128,6 +128,13 @@ void conn_tick(conn *c, uint64_t now_ms);
  * clear. */
 bool conn_tls_available(void);
 
+/* For the tests: what turns a name into addresses, in getaddrinfo's words
+ * and freed with freeaddrinfo. nullptr puts getaddrinfo back. */
+struct addrinfo;
+typedef int conn_resolver(const char *host, const char *service, const struct addrinfo *hints,
+                          struct addrinfo **res);
+void conn_set_resolver(conn_resolver *fn);
+
 /* Lets go of the TLS library's cryptography, which the first TLS connection
  * started and every one after shares: at exit, once no connection is left,
  * so that the process frees everything it took. */

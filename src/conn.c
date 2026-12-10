@@ -101,9 +101,19 @@ typedef struct {
      * and the connections opened beside a working one are opened when the
      * load is rising, which is the worst moment to stop it. */
     unsigned                live;
+    /* Every address has failed in turn since a connection was last
+     * established. The live ones say only that an address took them once:
+     * a server that drains, and a name that moved on to another. */
+    bool                    doubted;
 } dns_entry;
 
-static dns_entry g_dns[DNS_CACHE_SIZE];
+static dns_entry      g_dns[DNS_CACHE_SIZE];
+static conn_resolver *g_resolve = getaddrinfo;
+
+void conn_set_resolver(conn_resolver *fn)
+{
+    g_resolve = fn ? fn : getaddrinfo;
+}
 static unsigned  g_dns_next; /* round-robin eviction */
 
 static struct {
@@ -155,7 +165,7 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
         dns_entry *e = &g_dns[i];
         if (!e->used || e->port != port || strcmp(e->host, host) != 0)
             continue;
-        if (e->expires_ms <= now && !(e->live && e->count))
+        if (e->expires_ms <= now && !(e->live && e->count && !e->doubted))
             continue;
         if (e->count) {
             *out_count = dns_addrs_of(e, out);
@@ -179,7 +189,7 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
     struct addrinfo *res = nullptr;
 
     uint64_t started = now_mono_ms();
-    int      rc      = getaddrinfo(host, portstr, &hints, &res);
+    int      rc      = g_resolve(host, portstr, &hints, &res);
     uint64_t spent   = now_mono_ms() - started;
 
     metric_add(g_dns_metrics.block_ms, spent);
@@ -211,9 +221,10 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
     } else if (e->count) {
         was_first = e->addr[e->first];
     }
-    e->used   = true;
-    e->first  = 0;
-    e->failed = 0;
+    e->used    = true;
+    e->first   = 0;
+    e->failed  = 0;
+    e->doubted = false;
 
     if (rc != 0 || !res) {
         metric_inc(g_dns_metrics.error);
@@ -275,11 +286,13 @@ static void dns_failed(const char *host, uint16_t port, const dns_addr *a)
     if (!e || !e->count || !same_addr(&e->addr[e->first], a))
         return;
     e->first = (e->first + 1) % e->count;
-    if (++e->failed < e->count || e->live)
+    if (++e->failed < e->count)
         return;
-    /* Every address in turn, and nothing established to any: asked again
-     * within the time a failed lookup is remembered for. */
+    /* Every address in turn, and nothing established since: asked again
+     * within the time a failed lookup is remembered for -- whatever the
+     * connections still established to one of them say. */
     e->failed      = 0;
+    e->doubted     = true;
     uint64_t sooner = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
     if (e->expires_ms > sooner)
         e->expires_ms = sooner;
@@ -288,7 +301,8 @@ static void dns_failed(const char *host, uint16_t port, const dns_addr *a)
 /* A connection to a was established: it is where the next ones go. */
 static void dns_worked(dns_entry *e, const dns_addr *a)
 {
-    e->failed = 0;
+    e->failed  = 0;
+    e->doubted = false;
     for (uint32_t i = 0; i < e->count; i++)
         if (same_addr(&e->addr[i], a)) {
             e->first = i;
