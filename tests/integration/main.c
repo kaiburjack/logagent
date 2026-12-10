@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -12831,6 +12832,99 @@ static void scenario_reload_on_a_nested_configmap_item(void)
 }
 
 #define DEFAULT_CONFIG_DIR "/etc/logagent"
+
+/* The built-in defaults: what an agent started without -c and without a
+ * file at the default path runs on. The scenario owns that path while it
+ * runs -- a lock keeps a second runner out -- and needs root to make it. */
+static void defaults_config(const env *e, bool drop)
+{
+    char body[PATH_MAX + 512];
+    snprintf(body, sizeof(body),
+             "input:\n"
+             "  start_position: beginning\n"
+             "sinks:\n"
+             "  - { name: a, type: stdout, path: \"%s\" }\n"
+             "routes:\n"
+             "  - { match: {}, %s }\n",
+             e->out, drop ? "action: drop" : "sinks: [a]");
+    CHECK(it_write_file(DEFAULT_CONFIG_DIR "/config.yaml.tmp", body) == 0);
+    CHECK(rename(DEFAULT_CONFIG_DIR "/config.yaml.tmp", DEFAULT_CONFIG_DIR "/config.yaml") == 0);
+}
+
+/* An agent on the built-in defaults watches the directory the file would be
+ * in, as one started from a file does: a file that appears there is read,
+ * and so is the next change to it, with no SIGHUP. And when the directory
+ * did not exist at startup, a file there later is outside the sandbox: the
+ * reload that would read it is refused, saying to restart, rather than
+ * failing on a permission nothing explains. */
+static void scenario_defaults_watch_for_a_file(void)
+{
+    if (geteuid() != 0) {
+        printf("  (skipped: needs root to own %s)\n", DEFAULT_CONFIG_DIR);
+        return;
+    }
+    int lock = open("/tmp/logagent-it-default-config.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
+    CHECK(lock >= 0);
+    if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+        if (lock >= 0)
+            close(lock);
+        return;
+    }
+    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+
+    /* The directory there, the file not yet. */
+    env e;
+    env_init(&e);
+    it_rmtree(DEFAULT_CONFIG_DIR);
+    CHECK(it_mkdirs(DEFAULT_CONFIG_DIR) == 0);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start(&e, "beginning");
+    write_lines(log, 1, "on the defaults");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    defaults_config(&e, true);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    write_lines(log, 1, "dropped");
+    it_wait_settled(e.out, 600, 3000);
+    defaults_config(&e, false);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
+    write_lines(log, 1, "from the file");
+    CHECK(expect_lines(&e, 2, 6000));
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "on the defaults"));
+    CHECK(!has_message(&l, "dropped"));
+    CHECK(has_message(&l, "from the file"));
+    it_free_lines(&l);
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+
+    /* No directory at all, then one with a file in it, and a SIGHUP. */
+    env_init(&e);
+    it_rmtree(DEFAULT_CONFIG_DIR);
+    log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start(&e, "beginning");
+    CHECK(it_mkdirs(DEFAULT_CONFIG_DIR) == 0);
+    defaults_config(&e, true);
+    it_signal(&e.proc, SIGHUP);
+    /* A sanitizer build leaves reads open (sandbox.c), and reads it. */
+    if (landlock && !ITEST_SANITIZED) {
+        CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1,
+                             8000));
+        CHECK(agent_said(&e, "is not where the sandbox let this agent read when it started",
+                         "restart it to read the file"));
+    } else {
+        CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1,
+                             8000));
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+
+    it_rmtree(DEFAULT_CONFIG_DIR);
+    flock(lock, LOCK_UN);
+    close(lock);
+}
 
 /* ----------------------------------------------------------- shutdown -- */
 
@@ -28882,6 +28976,8 @@ int main(int argc, char **argv)
              scenario_reload_refuses_restart_only_setting);
     test_run("reload on a configmap swap", scenario_reload_on_configmap_swap);
     test_run("reload on a nested configmap item", scenario_reload_on_a_nested_configmap_item);
+    test_run("on the built-in defaults, a file that appears is read",
+             scenario_defaults_watch_for_a_file);
     test_run("shutdown drains a network sink", scenario_shutdown_drains_a_network_sink);
     test_run("SIGINT stops cleanly", scenario_sigint_stops_cleanly);
     test_run("cri keeps file order", scenario_cri_unordered_timestamps);

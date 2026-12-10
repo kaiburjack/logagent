@@ -596,6 +596,16 @@ static void in_child(const char *root, int held)
         wrong("apply: %s", err);
         return;
     }
+    /* What a reload is held to: the rule for the path that was missing was
+     * never made, so a file there is not covered -- whatever the names say. */
+    char missing_file[PATH_MAX + 48];
+    snprintf(missing_file, sizeof(missing_file), "%s/missing/config.yaml", root);
+    char ro_file[PATH_MAX + 48];
+    snprintf(ro_file, sizeof(ro_file), "%s/ro/config.yaml", root);
+    if (r.landlock_abi > 0 && sandbox_policy_covers(&pol, missing_file, SANDBOX_READ))
+        wrong("a rule made for nothing covers %s", missing_file);
+    if (!sandbox_policy_covers(&pol, ro_file, SANDBOX_READ))
+        wrong("the rule for %s/ro does not cover a file in it", root);
     sandbox_policy_free(&pol);
     char what[48];
     sandbox_describe(&r, what, sizeof(what));

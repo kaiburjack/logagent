@@ -277,7 +277,8 @@ bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t a
     for (unsigned i = 0; ok && i < want.count; i++) {
         bool covered = false;
         for (unsigned k = 0; k < p->count && !covered; k++)
-            covered = (p->rules[k].access & want.rules[i].access) == want.rules[i].access &&
+            covered = !p->rules[k].absent &&
+                      (p->rules[k].access & want.rules[i].access) == want.rules[i].access &&
                       beneath(want.rules[i].path, p->rules[k].path);
         ok = covered;
     }
@@ -520,15 +521,18 @@ LA_PRINTF(3, 4) static bool fail(char *err, size_t errcap, const char *fmt, ...)
     return false;
 }
 
-/* Adds the rule for path; *added says whether there was one to add. */
+/* Adds the rule for path; *added says whether there was one to add, and
+ * *absent whether that was for want of anything at the path. */
 static bool ll_add(int rfd, const char *path, uint64_t allowed, uint64_t handled, bool required,
-                   bool *added, char *err, size_t errcap)
+                   bool *added, bool *absent, char *err, size_t errcap)
 {
-    *added = false;
-    int fd = open(path, O_PATH | O_CLOEXEC);
+    *added  = false;
+    *absent = false;
+    int fd  = open(path, O_PATH | O_CLOEXEC);
     if (fd < 0) {
         if (!required) {
             log_debug("sandbox: %s: %s; no rule for it", path, strerror(errno));
+            *absent = true;
             return true;
         }
         return fail(err, errcap, "landlock: %s: %s", path, strerror(errno));
@@ -573,7 +577,7 @@ static void list_rules(const sandbox_policy *p, const bool *added, uint32_t bit,
         snprintf(out, cap, "nothing");
 }
 
-static bool apply_landlock(const sandbox_policy *p, sandbox_result *out, char *err, size_t errcap)
+static bool apply_landlock(sandbox_policy *p, sandbox_result *out, char *err, size_t errcap)
 {
     long kernel = syscall(SYS_landlock_create_ruleset, nullptr, 0, LL_CREATE_RULESET_VERSION);
     if (kernel < 1) {
@@ -606,11 +610,11 @@ static bool apply_landlock(const sandbox_policy *p, sandbox_result *out, char *e
     bool added[SANDBOX_MAX_RULES] = { 0 };
     for (unsigned i = 0; ok && i < p->count; i++)
         ok = ll_add(rfd, p->rules[i].path, ll_grant(p->rules[i].access), attr.handled_access_fs,
-                    p->rules[i].required, &added[i], err, errcap);
-    bool root = false;
+                    p->rules[i].required, &added[i], &p->rules[i].absent, err, errcap);
+    bool root = false, nothing = false;
     if (ok && SANDBOX_RELAXED)
         ok = ll_add(rfd, "/", LL_FS_READ_FILE | LL_FS_READ_DIR | LL_FS_EXECUTE,
-                    attr.handled_access_fs, true, &root, err, errcap);
+                    attr.handled_access_fs, true, &root, &nothing, err, errcap);
     if (ok && syscall(SYS_landlock_restrict_self, rfd, 0) != 0)
         ok = fail(err, errcap, "landlock: restrict: %s", strerror(errno));
     close(rfd);
@@ -664,7 +668,7 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
 
 #endif /* __linux__ */
 
-bool sandbox_apply(const sandbox_policy *p, sandbox_result *out, char *err, size_t errcap)
+bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t errcap)
 {
     *out = (sandbox_result){ 0 };
     if (!p->landlock)

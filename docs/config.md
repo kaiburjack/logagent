@@ -3564,7 +3564,10 @@ because Kubernetes publishes a new ConfigMap by swapping a `..data` symlink rath
 modifying the file in place, and a watch on the file itself would never fire. A file at a path
 of its own within the ConfigMap (`items: [{ key: config.yaml, path: agent/config.yaml }]`) is
 named through a directory that every update replaces, so there the watch is on the mount. Events
-are debounced by 500 ms so the file is never read mid-swap.
+are debounced by 500 ms so the file is never read mid-swap. An agent started without a file at
+the default path runs on the built-in defaults and watches the directory the file would be in,
+reading one when it appears; a directory that did not exist when it started is outside the
+sandbox, and a file there is read once the agent restarts.
 
 A reload is all-or-nothing. The new file is parsed and validated into a completely separate
 object first; if anything is wrong the running configuration is untouched and the error names
@@ -3703,7 +3706,8 @@ its rule is on the mount instead. "Write" is writing, truncating, creating
 and deleting regular files, and renaming them within the directory. Nothing is ever granted to
 execute, to make a directory, a link, a device, a fifo or a socket, to remove a directory, to
 rename between directories, or to issue device ioctls. A path that does not exist gets no rule,
-except the checkpoint's directory, which must.
+except the checkpoint's directory, which must; a reload that needs one such path -- a sink's
+credential, the configuration file -- is refused, saying to restart the agent.
 
 The control plane gets the configuration's directory, the resolver's files and the apiserver's
 trust anchors and token, and writes nothing at all.

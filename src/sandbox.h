@@ -49,6 +49,7 @@ typedef struct {
     char    *path;     /* absolute */
     uint32_t access;   /* SANDBOX_* */
     bool     required; /* missing stops startup, rather than skipping the rule */
+    bool     absent;   /* sandbox_apply found nothing there, so made no rule */
 } sandbox_rule;
 
 typedef struct {
@@ -89,7 +90,8 @@ void sandbox_policy_free(sandbox_policy *p);
  * or creating and writing it (SANDBOX_WRITE, on the directory it is named
  * in). For a reload, which can only use what the policy in force allows:
  * Landlock rules narrow and never widen. Judged by the names, the way the
- * rules were made. */
+ * rules were made; a rule whose path did not exist when the policy was
+ * applied grants nothing. */
 bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t access);
 
 typedef struct {
@@ -100,7 +102,7 @@ typedef struct {
 
 /* Puts p in force on this process. False, with a message in err, when a layer
  * the kernel offers could not be applied: the caller must not run. */
-[[nodiscard]] bool sandbox_apply(const sandbox_policy *p, sandbox_result *out, char *err,
+[[nodiscard]] bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err,
                                  size_t errcap);
 
 /* "landlock:v6+seccomp", "landlock:v6", "seccomp" or "off". */

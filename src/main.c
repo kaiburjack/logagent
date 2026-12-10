@@ -411,6 +411,17 @@ static void reload_config(agent *a)
         log_info("no configuration file at %s; nothing to reload", a->config_path);
         return;
     }
+    /* A file whose directory did not exist when the sandbox was made is
+     * one the agent may not read: no rule could be made for it. */
+    if (a->landlock && !sandbox_relaxed() &&
+        !sandbox_policy_covers(&a->sandbox, a->config_path, SANDBOX_READ)) {
+        log_error("reload: %s is not where the sandbox let this agent read when it started -- "
+                  "its directory did not exist then; restart it to read the file (keeping the "
+                  "running configuration)",
+                  a->config_path);
+        metric_inc(a->m.reload_errors);
+        return;
+    }
 
     config *next = config_load(a->config_path, err, sizeof(err));
     if (!next) {
@@ -565,6 +576,16 @@ static void setup_config_watch(agent *a)
 
     int wd = inotify_add_watch(a->cfg_ifd, dir,
                                IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_MODIFY);
+    if (wd < 0 && errno == ENOENT && !a->config_from_file) {
+        /* The built-in defaults, and no directory for a file to appear in:
+         * one made there later is also outside the sandbox. */
+        log_info("config: %s does not exist, so nothing is watched; a configuration file put "
+                 "there is read after a restart",
+                 dir);
+        close(a->cfg_ifd);
+        a->cfg_ifd = -1;
+        return;
+    }
     if (wd < 0) {
         log_warn("config: cannot watch %s, reload only on SIGHUP: %s", dir, strerror(errno));
         close(a->cfg_ifd);
@@ -3039,8 +3060,8 @@ int main(int argc, char **argv)
     if (!a.server)
         goto out;
 
-    if (a.config_from_file)
-        setup_config_watch(&a);
+    /* On the built-in defaults too: a file that appears is read. */
+    setup_config_watch(&a);
 
     a.checkpoint_timer = loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms,
                                         a.cfg->checkpoint.interval_ms, on_checkpoint_timer, &a);
