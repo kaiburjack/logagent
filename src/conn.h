@@ -128,6 +128,21 @@ void conn_tick(conn *c, uint64_t now_ms);
  * clear. */
 bool conn_tls_available(void);
 
+/* A connection is let go between requests once it has carried this much,
+ * both ways together. A TLS 1.3 peer renews its keys on a connection that
+ * has carried a lot -- a Java server asks to after 2^37 bytes -- and the TLS
+ * library cannot: the connection fails with a request on it, which goes
+ * again, perhaps to be taken twice. A new connection well before that costs
+ * one handshake. */
+static constexpr uint64_t CONN_WEAR_BYTES = 1ull << 36;
+
+/* Whether the connection has carried CONN_WEAR_BYTES since it was opened,
+ * and the next request ought to go on a new one. */
+bool conn_worn(const conn *c);
+
+/* For the tests: what counts as worn; 0 is CONN_WEAR_BYTES. */
+void conn_set_wear_limit(uint64_t bytes);
+
 /* For the tests: what turns a name into addresses, in getaddrinfo's words
  * and freed with freeaddrinfo. nullptr puts getaddrinfo back. */
 struct addrinfo;

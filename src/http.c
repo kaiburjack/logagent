@@ -170,6 +170,10 @@ static void finish(http_client *hc, const http_response *r)
      * that request fails for no fault of its own. */
     if (hc->sent < hc->head.len + hc->body_len)
         hc->close_after = true;
+    /* And one that has carried enough goes before its peer asks for new
+     * keys (conn_worn). */
+    if (conn_worn(hc->c))
+        hc->close_after = true;
 
     reset_request(hc);
     if (hc->close_after)

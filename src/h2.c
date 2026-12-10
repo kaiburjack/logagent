@@ -635,16 +635,21 @@ static void on_conn_event(void *ud)
 
 /* A GOAWAY first, so the server reads the end as one rather than as a lost
  * connection, then the connection goes whether or not it got out. */
+static void end_session(h2_client *hc)
+{
+    if (nghttp2_session_terminate_session(hc->sess, NGHTTP2_NO_ERROR) == 0)
+        (void)pump_send(hc, hc->seq);
+    conn_close_notify(hc->c);
+    h2_disconnect(hc);
+}
+
 static void on_idle(void *ud)
 {
     h2_client *hc = ud;
     if (hc->phase != HP_IDLE || !hc->sess || conn_state_of(hc->c) != CONN_READY)
         return;
     log_debug("h2: ending the session with %s, unused since its last request", hc->authority);
-    if (nghttp2_session_terminate_session(hc->sess, NGHTTP2_NO_ERROR) == 0)
-        (void)pump_send(hc, hc->seq);
-    conn_close_notify(hc->c);
-    h2_disconnect(hc);
+    end_session(hc);
 }
 
 /* ------------------------------------------------------------------- API -- */
@@ -830,6 +835,12 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
      * routine event rather than a rare one. */
     if (hc->sess && !nghttp2_session_check_request_allowed(hc->sess))
         h2_disconnect(hc);
+    /* And one that has carried enough goes before its peer asks for new
+     * keys (conn_worn). */
+    if (hc->sess && conn_state_of(hc->c) == CONN_READY && conn_worn(hc->c)) {
+        log_debug("h2: ending the session with %s, which has carried enough", hc->authority);
+        end_session(hc);
+    }
 
     if (conn_state_of(hc->c) == CONN_READY && hc->sess) {
         hc->phase = HP_ACTIVE;

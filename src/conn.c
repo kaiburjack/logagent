@@ -324,6 +324,7 @@ struct conn {
     evloop       *loop;
     conn_event_fn cb;
     void         *ud;
+    uint64_t      carried; /* bytes read and written since it was opened */
 
     char     host[CONN_HOST_MAX];
     uint16_t port;
@@ -932,12 +933,25 @@ static int connect_from(conn *c, uint32_t i)
     return -1;
 }
 
+static uint64_t g_wear_limit = CONN_WEAR_BYTES;
+
+void conn_set_wear_limit(uint64_t bytes)
+{
+    g_wear_limit = bytes ? bytes : CONN_WEAR_BYTES;
+}
+
+bool conn_worn(const conn *c)
+{
+    return c->carried >= g_wear_limit;
+}
+
 int conn_open(conn *c)
 {
     if (c->state != CONN_CLOSED)
         conn_close(c);
 
-    c->err[0] = '\0';
+    c->err[0]  = '\0';
+    c->carried = 0;
 
     if (c->tls && !conn_tls_available()) {
         fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
@@ -1085,6 +1099,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
             c->pending_ptr   = nullptr;
             c->io_want_read  = false;
             c->io_want_write = false;
+            c->carried += (uint64_t)ret;
             return ret;
         }
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -1103,6 +1118,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
     ssize_t r = send(c->fd, p, n, MSG_NOSIGNAL);
     if (r > 0) {
         c->pending_ptr = nullptr;
+        c->carried += (uint64_t)r;
         return r;
     }
     if (r < 0 && (errno_would_block(errno) || errno == EINTR)) {
@@ -1130,6 +1146,7 @@ ssize_t conn_read(conn *c, void *p, size_t n)
         if (ret > 0) {
             c->io_want_read  = false;
             c->io_want_write = false;
+            c->carried += (uint64_t)ret;
             return ret;
         }
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -1153,8 +1170,10 @@ ssize_t conn_read(conn *c, void *p, size_t n)
 #endif
 
     ssize_t r = recv(c->fd, p, n, 0);
-    if (r > 0)
+    if (r > 0) {
+        c->carried += (uint64_t)r;
         return r;
+    }
     if (r == 0)
         return CONN_EOF;
     if (errno_would_block(errno) || errno == EINTR)

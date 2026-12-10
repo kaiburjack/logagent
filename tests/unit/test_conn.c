@@ -6,6 +6,7 @@
  */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include "conn.h"
+#include "http.h"
 #include "loop.h"
 #include "mono.h"
 #include "suites.h"
@@ -198,10 +200,134 @@ static void test_a_name_is_asked_again_past_a_live_connection(void)
     close(new_l);
 }
 
+/* A server that takes connections and answers each request on them with a
+ * 204, served between turns of the client's loop. One request at a time. */
+typedef struct {
+    int      l;
+    int      fd[8];
+    size_t   have[8];
+    char     in[8][4096];
+    unsigned accepted;
+} mini_server;
+
+static void mini_serve(mini_server *m)
+{
+    int fd;
+    while ((fd = accept(m->l, nullptr, nullptr)) >= 0) {
+        m->accepted++;
+        (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+        bool kept = false;
+        for (size_t i = 0; i < 8 && !kept; i++)
+            if (m->fd[i] < 0) {
+                m->fd[i]   = fd;
+                m->have[i] = 0;
+                kept       = true;
+            }
+        if (!kept)
+            close(fd);
+    }
+    for (size_t i = 0; i < 8; i++) {
+        if (m->fd[i] < 0)
+            continue;
+        ssize_t r = recv(m->fd[i], m->in[i] + m->have[i], sizeof(m->in[i]) - 1 - m->have[i], 0);
+        if (r == 0) {
+            close(m->fd[i]);
+            m->fd[i] = -1;
+            continue;
+        }
+        if (r < 0)
+            continue;
+        m->have[i] += (size_t)r;
+        m->in[i][m->have[i]] = '\0';
+        const char *end = strstr(m->in[i], "\r\n\r\n");
+        const char *cl  = strstr(m->in[i], "Content-Length: ");
+        if (!end || !cl)
+            continue;
+        size_t want = (size_t)(end + 4 - m->in[i]) + strtoul(cl + 16, nullptr, 10);
+        if (m->have[i] < want)
+            continue;
+        static const char ok[] = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+        (void)send(m->fd[i], ok, sizeof(ok) - 1, MSG_NOSIGNAL);
+        m->have[i] = 0;
+    }
+}
+
+static void mini_stop(mini_server *m)
+{
+    for (size_t i = 0; i < 8; i++)
+        if (m->fd[i] >= 0)
+            close(m->fd[i]);
+    close(m->l);
+}
+
+typedef struct {
+    bool done;
+    int  status;
+} answer;
+
+static void on_answer(void *ud, const http_response *r)
+{
+    answer *a = ud;
+    a->done   = true;
+    a->status = r->ok ? r->status : -1;
+}
+
+/* `n` requests in turn from a client of its own; the connections the server
+ * took for them. */
+static unsigned requests_over(mini_server *m, uint16_t port, int n)
+{
+    unsigned     before = m->accepted;
+    evloop      *loop   = loop_new();
+    http_config  cfg    = { .host = "127.0.0.1", .port = port, .request_timeout_ms = 5000 };
+    http_client *hc     = loop ? http_new(loop, &cfg) : nullptr;
+    CHECK(hc != nullptr);
+    static const char body[600] = { 0 };
+    for (int i = 0; hc && i < n; i++) {
+        answer a = { 0 };
+        CHECK(http_request(hc, "POST", "/", nullptr, 0, body, sizeof(body), on_answer, &a));
+        for (int k = 0; k < 500 && !a.done; k++) {
+            loop_run_once(loop, 2);
+            mini_serve(m);
+        }
+        CHECK(a.done);
+        CHECK_U64((uint64_t)a.status, 204);
+    }
+    if (hc)
+        http_free(hc);
+    if (loop)
+        loop_free(loop);
+    return m->accepted - before;
+}
+
+/* A connection that has carried enough is let go once its answer is in, and
+ * the next request goes on a new one: before a TLS 1.3 peer asks to renew
+ * the keys, which the TLS library cannot do (conn_worn). Below that, one
+ * connection takes every request. */
+static void test_a_worn_connection_is_let_go_between_requests(void)
+{
+    mini_server m = { .l = -1 };
+    for (size_t i = 0; i < 8; i++)
+        m.fd[i] = -1;
+    uint16_t port = 0;
+    m.l           = listen_at("127.0.0.1", &port);
+    CHECK(m.l >= 0);
+    if (m.l < 0)
+        return;
+    (void)fcntl(m.l, F_SETFL, O_NONBLOCK);
+
+    CHECK_U64(requests_over(&m, port, 3), 1);
+    /* A request and its answer are some 700 bytes: worn after each. */
+    conn_set_wear_limit(700);
+    CHECK_U64(requests_over(&m, port, 3), 3);
+    conn_set_wear_limit(0);
+    mini_stop(&m);
+}
 
 void suite_conn(void)
 {
     test_run("conn/a-quiet-connection-is-probed", test_a_quiet_connection_is_probed);
     test_run("conn/a-name-is-asked-again-past-a-live-connection",
              test_a_name_is_asked_again_past_a_live_connection);
+    test_run("conn/a-worn-connection-is-let-go-between-requests",
+             test_a_worn_connection_is_let_go_between_requests);
 }
