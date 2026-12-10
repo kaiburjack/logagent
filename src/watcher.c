@@ -2445,6 +2445,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
 
     if (!tailer_init(&w->t, cfg->read_chunk, cfg->max_line_bytes, cfg->max_record_bytes, emit,
                      emit_ud)) {
+        free(w->pods_dir);
         free(w);
         return nullptr;
     }
@@ -2456,12 +2457,14 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     if (w->inotify_fd < 0) {
         log_error("inotify_init1 failed: %s", strerror(errno));
         tailer_free(&w->t);
+        free(w->pods_dir);
         free(w);
         return nullptr;
     }
     if (loop_add_fd(loop, w->inotify_fd, EPOLLIN, on_inotify, w) != 0) {
         close(w->inotify_fd);
         tailer_free(&w->t);
+        free(w->pods_dir);
         free(w);
         return nullptr;
     }

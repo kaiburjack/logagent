@@ -23,6 +23,7 @@
 #include "checkpoint.h"
 #include "log.h"
 #include "loop.h"
+#include "memstat.h"
 #include "metrics.h"
 #include "source.h"
 #include "suites.h"
@@ -30,6 +31,17 @@
 #include "tailer.h"
 #include "util.h"
 #include "watcher.h"
+
+#if defined(__SANITIZE_ADDRESS__)
+#  define TEST_LSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define TEST_LSAN 1
+#  endif
+#endif
+#if defined(TEST_LSAN)
+#  include <sanitizer/lsan_interface.h>
+#endif
 
 #define TS  "2026-08-21T09:00:00.000000000Z"
 #define UID "11111111-2222-3333-4444-555555555555"
@@ -1095,6 +1107,38 @@ static void test_a_discarded_file_is_not_waiting_on_metadata(void)
 
     g_unroutable = false;
     env_done(&v);
+}
+
+/* A watcher made with any one of its allocations failing -- its own, or the
+ * first scan's, which goes on without the file it could not take -- frees
+ * everything it had when it goes; and one that could not be made at all
+ * frees what it had taken before it gave up. Under a leak checker each is
+ * checked; elsewhere each still has to come out whole. */
+static void test_a_watcher_short_of_memory_frees_what_it_had(void)
+{
+    if (!memstat_can_fail())
+        return;
+    for (uint64_t k = 1; k < 4000; k++) {
+        env v;
+        env_init(&v);
+        append_lines(v.log, "app", 1, 3);
+        v.cp = checkpoint_open(v.positions);
+        CHECK(v.cp != nullptr);
+        watcher_config cfg    = env_cfg(&v, false);
+        uint64_t       before = memstat_failed();
+        memstat_fail_nth(k);
+        v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+        memstat_fail_nth(0);
+        bool fired = memstat_failed() != before;
+        env_done(&v);
+#if defined(TEST_LSAN)
+        test_checks++;
+        if (__lsan_do_recoverable_leak_check())
+            test_failf(__FILE__, __LINE__, "allocation %llu failing: a leak", (unsigned long long)k);
+#endif
+        if (!fired)
+            break;
+    }
 }
 
 static void test_a_filtered_containers_rotation_is_not_drained(void)
@@ -3370,6 +3414,8 @@ void suite_watcher(void)
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
     test_run("watcher/a-rotation-first-seen-later-was-never-read",
              test_a_rotation_first_seen_later_was_never_read);
+    test_run("watcher/a-watcher-short-of-memory-frees-what-it-had",
+             test_a_watcher_short_of_memory_frees_what_it_had);
     test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",
              test_an_unreadable_directory_keeps_only_its_own_waiting);
     test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",
