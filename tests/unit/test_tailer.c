@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "multiline.h"
 #include "source.h"
 #include "suites.h"
@@ -151,6 +152,41 @@ static resumed resume_at(const char *content, size_t len, uint64_t at, bool reco
     }
     unlink(path);
     return r;
+}
+
+/* A resume that cannot read back from its position says so: it may be inside
+ * a line, whose rest is then sent as a record of its own. */
+static void test_resume_that_cannot_read_back_says_so(void)
+{
+    char log_path[] = "/tmp/logagent-test-resume-log-XXXXXX";
+    int  log_fd     = mkstemp(log_path);
+    CHECK(log_fd >= 0);
+    if (log_fd < 0)
+        return;
+    source *src = source_new("/var/log/pods/default_web-1_11111111-2222-3333-4444-555555555555/"
+                             "app/0.log",
+                             1, 2, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        src->fd = open("/tmp", O_RDONLY | O_DIRECTORY); /* every read fails */
+        CHECK(src->fd >= 0);
+        source_seek(src, 100);
+        log_level was        = log_get_level();
+        int       stderr_was = dup(STDERR_FILENO);
+        log_set_level(LOG_WARN);
+        CHECK(dup2(log_fd, STDERR_FILENO) == STDERR_FILENO);
+        tailer_resume(src, true);
+        CHECK(dup2(stderr_was, STDERR_FILENO) == STDERR_FILENO);
+        close(stderr_was);
+        log_set_level(was);
+        CHECK(!src->skipping);
+        source_release(src);
+    }
+    char    said[1024] = { 0 };
+    ssize_t n          = pread(log_fd, said, sizeof(said) - 1, 0);
+    CHECK(n > 0 && strstr(said, "cannot read back from offset 100") != nullptr);
+    close(log_fd);
+    unlink(log_path);
 }
 
 /* What a resume reads back from before its position: whether it is inside a
@@ -1261,6 +1297,8 @@ static void test_busy_file_keeps_a_residue_not_a_chunk(void)
 void suite_tailer(void)
 {
     test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
+    test_run("tailer/resume-that-cannot-read-back-says-so",
+             test_resume_that_cannot_read_back_says_so);
     test_run("tailer/a-short-read-is-the-end", test_a_short_read_is_the_end);
     test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);

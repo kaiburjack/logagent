@@ -576,12 +576,18 @@ void tailer_resume(source *src, bool recorded)
     uint64_t at = src->read_offset;
     if (at == 0 || src->fd < 0)
         return;
-    size_t want = at < RESUME_LOOKBACK ? (size_t)at : RESUME_LOOKBACK;
-    char  *back = malloc(want);
-    if (!back)
-        return;
-    if (pread(src->fd, back, want, (off_t)(at - want)) != (ssize_t)want) {
-        free(back);
+    size_t  want = at < RESUME_LOOKBACK ? (size_t)at : RESUME_LOOKBACK;
+    char    back[RESUME_LOOKBACK];
+    ssize_t got  = pread(src->fd, back, want, (off_t)(at - want));
+    if (got != (ssize_t)want) {
+        /* Shorter than its position, the file was cut since, and the read
+         * that follows starts it again. A read that fails is said: the
+         * position may be inside a line, and its rest is then sent as a
+         * record of its own. */
+        if (got < 0)
+            log_warn("cannot read back from offset %llu in %s (%s); a line it is inside is "
+                     "sent from there",
+                     (unsigned long long)at, src->path, strerror(errno));
         return;
     }
 
@@ -609,7 +615,6 @@ void tailer_resume(source *src, bool recorded)
             break;
         end = start - 1;
     }
-    free(back);
 }
 
 /* One physical line, `len` bytes of it at `line`, which began at file offset
