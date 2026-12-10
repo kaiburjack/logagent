@@ -1984,6 +1984,50 @@ static void scenario_json_an_implausible_time_is_not_believed(void)
     env_done(&e);
 }
 
+/* A record whose time is not believed is counted once, however often it is
+ * offered: a sink whose queue is full refuses a line, the tailer offers it
+ * again, and its time is judged again each time. Counted at each judgement,
+ * a sink that was slow for a while multiplied the count by how often. Every
+ * line here is restamped, so the count is the number of JSON lines taken. */
+static void scenario_json_a_restamp_is_counted_once(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_respond(&stub, IT_STUB_HANG);
+
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    for (int i = 0; i < 64; i++)
+        it_append_cri(log, TS, "stdout", "F", "{\"t\":3,\"msg\":\"epoch\"}");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    queue_records: 16\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 3,
+                         10000));
+    unsigned long long restamped = 0, parsed = 0;
+    CHECK(it_metric(e.port, "logagent_records_restamped_total", &restamped));
+    CHECK(it_metric(e.port, "logagent_json_parsed_total", &parsed));
+    CHECK(parsed > 0 && parsed < 64);
+    CHECK_U64(restamped, parsed);
+
+    it_kill(&e.proc);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_json_lifting(void)
 {
     env e;
@@ -28849,6 +28893,7 @@ int main(int argc, char **argv)
     test_run("JSON fields are lifted", scenario_json_lifting);
     test_run("JSON: an implausible time is not believed",
              scenario_json_an_implausible_time_is_not_believed);
+    test_run("json: a restamp is counted once", scenario_json_a_restamp_is_counted_once);
     test_run("json lift_fields off", scenario_json_lift_fields_off);
     test_run("json custom keys", scenario_json_custom_keys);
     test_run("json field caps", scenario_json_field_caps);

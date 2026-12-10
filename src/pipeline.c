@@ -576,8 +576,9 @@ pipeline *pipeline_new(void)
      * see believed_time(). */
     p->restamped = metrics_series(
         metrics_define("logagent_records_restamped_total", METRIC_COUNTER,
-                       "Records whose own time was more than a day from the container "
-                       "runtime's, and which carry the runtime's instead.",
+                       "Records whose own time was more than a day before the container "
+                       "runtime's stamp or more than five minutes after it, and which carry "
+                       "the stamp instead.",
                        nullptr),
         nullptr);
 
@@ -1152,16 +1153,19 @@ static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
  * zone written wrong and for a line that sat in a buffer.
  *
  * Compared with the runtime's stamp rather than with the clock, so a backlog
- * read days late is judged by when it was written. */
-static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e)
+ * read days late is judged by when it was written. *restamped says whether
+ * the stamp was taken, for the counter, which is moved only once the record
+ * is the pipeline's: a line refused for backpressure is offered again. */
+static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool *restamped)
 {
+    *restamped = false;
     if (!pl->has_ts)
         return e->ts_ns;
     bool within = pl->ts_ns > e->ts_ns ? pl->ts_ns - e->ts_ns <= BELIEVED_AFTER_NS
                                        : e->ts_ns - pl->ts_ns <= BELIEVED_BEFORE_NS;
     if (within)
         return pl->ts_ns;
-    metric_inc(p->restamped);
+    *restamped = true;
     if (pl->ts_key && p->cfg->json.lift_fields && pl->field_count < PARSE_MAX_FIELDS &&
         pl->field_count < p->cfg->json.max_fields && pl->ts_val_len <= p->cfg->json.max_field_bytes) {
         log_field *f = &pl->fields[pl->field_count++];
@@ -1223,7 +1227,8 @@ bool pipeline_emit(void *ud, const entry *e)
         }
     }
 
-    uint64_t ts_ns = believed_time(p, &pl, e);
+    bool     restamped = false;
+    uint64_t ts_ns     = believed_time(p, &pl, e, &restamped);
 
     /* A record that opens the way a Go runtime dump does is the process
      * dying, whatever level nobody wrote on it -- checked against the raw
@@ -1367,6 +1372,8 @@ bool pipeline_emit(void *ud, const entry *e)
      * backpressure retry, so a sink that was briefly full inflated the parse
      * counters of every source behind it. */
     count_matched(p, r); /* delivered, and counted here for the same reason */
+    if (restamped)
+        metric_inc(p->restamped);
     if (json_matched)
         metric_inc(pm(p, e->src, PM_JSON));
     else if (text_matched)
