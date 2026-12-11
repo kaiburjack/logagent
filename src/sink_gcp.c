@@ -301,7 +301,6 @@ typedef struct {
     const source    *iid_src;
     ino_t            iid_ino;
     uint64_t         iid_birth;
-    uint64_t         iid_gen;
     const gce_facts *iid_facts;
 
     const source    *id_src;
@@ -1189,8 +1188,8 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask cons
 /* Stable across restarts, unique within a node: the same record replayed from
  * the same checkpoint produces the same identifier, which is exactly what
  * Cloud Logging deduplicates on. */
-/* The API caps insertId at 128 characters. The four numbers need at most 63
- * between them -- the two identity numbers in hex, the gen and the offset in
+/* The API caps insertId at 128 characters. The four numbers need at most 60
+ * between them -- the two identity numbers and the stamp in hex, the offset in
  * decimal -- so the node name is what gets trimmed, and it only has to
  * separate nodes, which the first 48 characters of a Kubernetes node name do.
  *
@@ -1215,8 +1214,7 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
      * the sink already exists, and an id built before it must not outlive it. */
     const gce_facts *f = gcemeta_facts(gs->meta);
     if (gs->iid_src != r->src || gs->iid_ino != r->src->ino ||
-        gs->iid_birth != r->src->birth_ns || gs->iid_gen != (uint64_t)r->seek_gen ||
-        gs->iid_facts != f) {
+        gs->iid_birth != r->src->birth_ns || gs->iid_facts != f) {
         const char *node = node_of(gs);
         size_t      n    = strlen(node);
         if (n > 48)
@@ -1227,19 +1225,21 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
         gs->iid_prefix[n++] = '-';
         n += hex64_put(gs->iid_prefix + n, r->src->birth_ns);
         gs->iid_prefix[n++] = '-';
-        n += u64_decimal(gs->iid_prefix + n, (uint64_t)r->seek_gen);
-        gs->iid_prefix[n++] = '-';
 
         gs->iid_prefix_len = n;
         gs->iid_src        = r->src;
         gs->iid_ino        = r->src->ino;
         gs->iid_birth      = r->src->birth_ns;
-        gs->iid_gen        = (uint64_t)r->seek_gen;
         gs->iid_facts      = f;
     }
 
-    memcpy(id, gs->iid_prefix, gs->iid_prefix_len);
-    return gs->iid_prefix_len + u64_decimal(id + gs->iid_prefix_len, (uint64_t)r->end_offset);
+    /* Then which record: the runtime's time on its first line, and where it
+     * ends -- see the _id in sink_es.c. */
+    size_t n = gs->iid_prefix_len;
+    memcpy(id, gs->iid_prefix, n);
+    n += hex64_put(id + n, r->stamp);
+    id[n++] = '-';
+    return n + u64_decimal(id + n, (uint64_t)r->end_offset);
 }
 
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)

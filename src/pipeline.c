@@ -1438,6 +1438,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .seq         = seq,
         .end_offset  = e->end_offset,
         .ts_ns       = ts_ns,
+        .stamp_ns    = e->ts_ns,
         .read_ms     = (uint32_t)(p->clock ? loop_now_ms(p->clock) : now_mono_ms()),
         .stream      = e->stream,
         .severity    = pl.severity,

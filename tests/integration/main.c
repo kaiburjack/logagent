@@ -3977,6 +3977,61 @@ static void scenario_es_documents_carry_their_own_id(void)
     env_done(&e);
 }
 
+/* Another record is another document, even where it ends at the same offset
+ * of the same file. A file cut back in place while the agent is down, and
+ * written again past where it was read to, is read again from its start --
+ * and its new lines, as long as the old ones, end where they ended. Named by
+ * the file and the offset alone, each took the id of the line before it:
+ * Elasticsearch answered "already there", and the line was counted delivered
+ * and never indexed. */
+static void scenario_es_a_rewritten_files_documents_are_new_documents(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, "    index: logs-k8s\n" BATCH_OF(5));
+    setenv("NODE_NAME", "it-node", 1);
+    env_start_config(&e);
+
+    static const char *const before[5] = { "pre-1", "pre-2", "pre-3", "pre-4", "pre-5" };
+    static const char *const after[5]  = { "new-1", "new-2", "new-3", "new-4", "new-5" };
+    static char              body[64 * 1024];
+    char                     old_ids[5][160], new_ids[5][160];
+    for (int i = 0; i < 5; i++)
+        it_append_cri(log, TS, "stdout", "F", before[i]);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 15000));
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    for (int i = 0; i < 5; i++)
+        es_id_of(body, before[i], old_ids[i]);
+    env_stop(&e);
+
+    /* Cut back, and written again later, while nothing was reading. */
+    CHECK(it_truncate(log, 0) == 0);
+    for (int i = 0; i < 5; i++)
+        it_append_cri(log, "2026-08-21T09:00:05.000000000Z", "stdout", "F", after[i]);
+    env_start_config(&e);
+    unsetenv("NODE_NAME");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 15000));
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    for (int i = 0; i < 5; i++) {
+        es_id_of(body, after[i], new_ids[i]);
+        CHECK(new_ids[i][0] != '\0');
+        for (int j = 0; j < 5; j++)
+            CHECK(strcmp(new_ids[i], old_ids[j]) != 0);
+    }
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* And a cluster that would rather choose them is left to: document_ids: false
  * writes none. */
 static void scenario_es_document_ids_can_be_turned_off(void)
@@ -31210,6 +31265,8 @@ int main(int argc, char **argv)
     test_run("es sink retries only the rejected items",
                  scenario_es_retries_only_the_rejected);
     test_run("es documents carry their own id", scenario_es_documents_carry_their_own_id);
+    test_run("es a rewritten file's documents are new documents",
+             scenario_es_a_rewritten_files_documents_are_new_documents);
     test_run("es document ids can be turned off", scenario_es_document_ids_can_be_turned_off);
     test_run("es holds a document refused by a fault",
              scenario_es_holds_a_document_refused_by_a_fault);

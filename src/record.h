@@ -115,13 +115,18 @@ typedef struct {
     uint32_t   line_count;
     uint64_t   ts_ns;
     uint64_t   seq; /* in-flight slot in src's ring */
-    /* Where this record ended in its file, and which generation of that file.
-     * Copied rather than looked up: a truncation resets the ring slot it would
-     * otherwise be read back from, which would collapse every record queued at
-     * that moment onto the same offset -- and a sink that deduplicates on
-     * identity would then keep one of them. */
+    /* Where this record ended in its file. Copied rather than looked up: a
+     * truncation resets the ring slot it would otherwise be read back from,
+     * which would collapse every record queued at that moment onto the same
+     * offset -- and a sink that deduplicates on identity would then keep one
+     * of them. */
     uint64_t   end_offset;
-    uint32_t   seek_gen;
+    /* The runtime's time on the record's first line, folded to 32 bits
+     * (record_stamp): with end_offset, what tells this record from another
+     * that ended at the same offset of the same file -- one written after the
+     * file was cut back in place, or into another file given the same inode.
+     * Read again, from any run, the record has the same one. */
+    uint32_t   stamp;
     /* When it was read, in the loop's milliseconds cut to 32 bits: what a
      * sink's delay is measured from. Compared by difference, which holds for
      * forty-nine days of waiting. In what was padding. */
@@ -157,6 +162,9 @@ typedef struct {
     uint64_t     seq;        /* must come from a successful source_track() */
     uint64_t     end_offset; /* file offset just past this record's last byte */
     uint64_t     ts_ns;
+    /* The runtime's time on the first line, which ts_ns need not be: a time
+     * the line states is believed over it. 0 takes ts_ns. */
+    uint64_t     stamp_ns;
     uint32_t     read_ms;
     log_stream   stream;
     log_severity severity;
@@ -177,6 +185,13 @@ typedef struct {
 } record_spec;
 
 /* Takes a reference on spec->src. Returns nullptr if allocation fails. */
+/* A time folded to the 32 bits a record keeps of it: two different times
+ * share a fold once in four billion. */
+static inline uint32_t record_stamp(uint64_t ns)
+{
+    return (uint32_t)((ns * 0x9e3779b97f4a7c15ull) >> 32);
+}
+
 record *record_new(const record_spec *spec);
 
 void record_ref(record *r);

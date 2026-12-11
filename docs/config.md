@@ -1017,10 +1017,12 @@ The action is always `create`, never `index`. That is the only one a **data
 stream** accepts, so one spelling works for both a data stream and a plain
 index.
 
-**Every document carries its own `_id`**, made from where its record is: the
-node, the file's inode and creation time, how often that file has been cut
-back in place, and the record's offset in it. The same record sent again is
-therefore the same document. A request whose answer never arrived, a proxy
+**Every document carries its own `_id`**, made from where its record is and
+which record it is: the node, the file's inode and creation time, the
+runtime's time on the record's first line, and the record's offset in the
+file. The same record sent again is therefore the same document, and another
+record is another document even where it ends at the same offset -- a file cut
+back in place and written again, or a file given an inode an earlier one had. A request whose answer never arrived, a proxy
 that answered `504` for a write that happened, a batch replayed after a
 restart -- each is a `create` Elasticsearch answers with "already there"
 (`409 version_conflict_engine_exception`, counted as delivered) rather than a
@@ -1591,10 +1593,9 @@ A line the runtime did not write as CRI -- torn by a crash, usually -- has
 no timestamp of its own and is given that of the last line of its file that
 had one, so the entry carries the same `timestamp` and `insertId` whenever
 and however often the file is read. The `insertId` is built from the node,
-the file's inode and creation time, and the record's offset; it also counts
-how often the file has been truncated in place while this agent ran, which
-a restart forgets -- a log the kubelet rotates is never truncated in place,
-so for those the identifier is the same across restarts.
+the file's inode and creation time, the runtime's time on the record's first
+line, and the record's offset -- the same as an Elasticsearch document's
+`_id`, and the same whichever run reads the record.
 
 #### Trust anchors
 

@@ -154,7 +154,6 @@ typedef struct {
      * is for. */
     size_t   id_split;
     uint64_t id_birth;
-    uint32_t id_gen;
     /* The index name in the memo was cut to fit (fields_cut). */
     bool     id_cut;
     bool     doc_ids;
@@ -471,8 +470,7 @@ static bool identity_memo(es_sink *es, const record *r)
 {
     const source *src = r->src;
     if (es->id_src == src && es->id_ino == src->ino && es->id_stream == r->stream &&
-        es->id_serial == src->serial && es->id_birth == src->birth_ns &&
-        es->id_gen == r->seek_gen)
+        es->id_serial == src->serial && es->id_birth == src->birth_ns)
         return true;
 
     /* Poisoned before it is rebuilt, so that a failure part-way through
@@ -489,15 +487,21 @@ static bool identity_memo(es_sink *es, const record *r)
     if (buf_puts_lit(b, "{\"create\":{\"_index\":\"") != 0 || buf_append(b, idx, idx_len) != 0)
         return false;
 
-    /* The document's id: where its record is. The node, the file -- its
-     * inode and when it was made, since a filesystem hands a freed inode to
-     * the next file -- how often that file has been cut back in place, and
-     * the record's offset in it, which the encoder writes after this. It is
-     * the identity Cloud Logging's insertId is built from, for the same
-     * purpose: the same record sent again is the same document. A request
-     * whose answer was lost, a batch replayed after a restart, a proxy that
-     * answered 504 for a write that happened -- each is then a create the
-     * cluster answers with "already there" rather than a second copy. */
+    /* The document's id: where its record is, and which record. The node,
+     * the file -- its inode and when it was made, since a filesystem hands a
+     * freed inode to the next file -- then the runtime's time on the record's
+     * first line and the record's offset, which the encoder writes after
+     * this. It is the identity Cloud Logging's insertId is built from, for
+     * the same purpose: the same record sent again is the same document. A
+     * request whose answer was lost, a batch replayed after a restart, a
+     * proxy that answered 504 for a write that happened -- each is then a
+     * create the cluster answers with "already there" rather than a second
+     * copy. The time is what keeps another record from passing for this one:
+     * a file cut back in place and written again ends its new lines where the
+     * old ones ended, and a file without a creation time can be given an
+     * inode an earlier file had -- either way the offset alone would name a
+     * record already indexed, and the new one would be counted delivered and
+     * never stored. */
     es->id_split = 0;
     if (es->doc_ids) {
         char   tail[64];
@@ -506,7 +510,7 @@ static bool identity_memo(es_sink *es, const record *r)
         n += hex64_put(tail + n, (uint64_t)src->ino);
         tail[n++] = '-';
         n += hex64_put(tail + n, src->birth_ns);
-        n += (size_t)snprintf(tail + n, sizeof(tail) - n, "-%u-", (unsigned)r->seek_gen);
+        tail[n++] = '-';
         if (buf_puts_lit(b, "\",\"_id\":\"") != 0 ||
             buf_append_json_escaped(b, es->id_node, strlen(es->id_node)) != 0 ||
             buf_append(b, tail, n) != 0)
@@ -568,7 +572,6 @@ static bool identity_memo(es_sink *es, const record *r)
     es->id_stream = r->stream;
     es->id_serial = src->serial;
     es->id_birth  = src->birth_ns;
-    es->id_gen    = r->seek_gen;
     return true;
 }
 
@@ -678,7 +681,10 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     es->doc_cuts = es->id_cut;
     if (es->id_split) {
-        if (buf_append(b, es->id_memo.p, es->id_split) != 0 ||
+        char   stamp[9];
+        size_t sn = hex64_put(stamp, r->stamp);
+        stamp[sn++] = '-';
+        if (buf_append(b, es->id_memo.p, es->id_split) != 0 || buf_append(b, stamp, sn) != 0 ||
             put_u64(b, (uint64_t)r->end_offset) != 0 ||
             buf_append(b, es->id_memo.p + es->id_split, es->id_memo.len - es->id_split) != 0)
             return -1;

@@ -393,10 +393,6 @@ struct source {
     uint64_t       ring_head;
     uint64_t       ring_tail;
     uint64_t       safe_offset;
-    /* Bumped by every source_seek(). Part of a record's identity, so that an
-     * offset from before an in-place truncation cannot collide with the same
-     * offset after it. */
-    uint32_t       seek_gen;
     /* The time on the last CRI line read from this file, for a line that has
      * none of its own; 0 until there has been one. */
     uint64_t       last_cri_ns;

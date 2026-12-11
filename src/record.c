@@ -40,7 +40,7 @@ record *record_new(const record_spec *spec)
     r->ts_ns       = spec->ts_ns;
     r->seq         = spec->seq;
     r->end_offset  = spec->end_offset;
-    r->seek_gen    = spec->src->seek_gen;
+    r->stamp       = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns);
     r->src         = spec->src;
     r->stream      = spec->stream;
     r->severity    = spec->severity;

@@ -543,5 +543,4 @@ void source_seek(source *src, uint64_t offset)
     /* Everything still in flight refers to offsets in the pre-seek file, so
      * retire the whole window; those acknowledgements become no-ops. */
     src->ring_head = src->ring_tail;
-    src->seek_gen++;
 }

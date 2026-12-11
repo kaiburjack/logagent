@@ -597,15 +597,17 @@ static void test_seek_resets_line_assembly(void)
 }
 
 /* Two records at the same offset in the same file, either side of a
- * truncation, must not look like the same record.
+ * truncation, must not look like the same record -- and the same record read
+ * again, by any run, must.
  *
- * Cloud Logging deduplicates on insertId, and the agent builds one out of the
+ * Elasticsearch's _id and Cloud Logging's insertId are built out of the
  * file's inode and the record's end offset. A container that truncates its own
  * log in place -- logrotate copytruncate, a test fixture, an application that
  * reopens with O_TRUNC -- produces offset 42 twice with entirely different
- * content, and the second one is then discarded as a duplicate of the first.
- * The generation is what makes them different records. */
-static void test_seek_makes_offsets_distinguishable(void)
+ * content, and the second one is then taken for the first and dropped. The
+ * runtime's time on each is what tells them apart: the line after the
+ * truncation was written later. */
+static void test_a_record_is_told_apart_by_its_stamp(void)
 {
     source  *s = make_source(8);
     uint64_t seq;
@@ -614,7 +616,8 @@ static void test_seek_makes_offsets_distinguishable(void)
     record_spec spec = { .src        = s,
                          .seq        = seq,
                          .end_offset = 42,
-                         .ts_ns      = 1,
+                         .ts_ns      = 7,
+                         .stamp_ns   = 1000000001,
                          .msg        = "before",
                          .msg_len    = 6 };
     record     *before = record_new(&spec);
@@ -631,15 +634,37 @@ static void test_seek_makes_offsets_distinguishable(void)
     record_spec spec2 = { .src        = s,
                           .seq        = seq,
                           .end_offset = 42,
-                          .ts_ns      = 2,
+                          .ts_ns      = 7, /* a time the line states, the same */
+                          .stamp_ns   = 1000000002,
                           .msg        = "after",
                           .msg_len    = 5 };
     record     *after = record_new(&spec2);
     CHECK(after != nullptr);
     if (after) {
         CHECK_U64(after->end_offset, before->end_offset);
-        CHECK(after->seek_gen != before->seek_gen);
+        CHECK(after->stamp != before->stamp);
         record_release(after);
+    }
+
+    /* The first one again, as a replay reads it: the same. */
+    CHECK(source_track(s, 42, &seq));
+    spec.seq     = seq;
+    record *again = record_new(&spec);
+    CHECK(again != nullptr);
+    if (again) {
+        CHECK_U64(again->stamp, before->stamp);
+        record_release(again);
+    }
+    /* With no runtime time given, the record's own stands in. */
+    CHECK(source_track(s, 50, &seq));
+    record_spec spec3 = { .src = s, .seq = seq, .end_offset = 50, .ts_ns = 7, .msg = "x",
+                          .msg_len = 1 };
+    record     *own   = record_new(&spec3);
+    CHECK(own != nullptr);
+    if (own) {
+        CHECK_U64(own->stamp, record_stamp(7));
+        CHECK(own->stamp != before->stamp);
+        record_release(own);
     }
     record_release(before);
     source_release(s);
@@ -669,7 +694,6 @@ static void test_record_keeps_its_own_offset(void)
         source_seek(s, 0);
         CHECK_U64(ra->end_offset, 10);
         CHECK_U64(rb->end_offset, 20);
-        CHECK_U64(ra->seek_gen, rb->seek_gen);
     }
     if (ra)
         record_release(ra);
@@ -970,7 +994,7 @@ void suite_source(void)
     test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
     test_run("source/label-values-never-empty", test_label_values_never_empty);
     test_run("source/seek-resets-line-assembly", test_seek_resets_line_assembly);
-    test_run("source/seek-distinguishes-offsets", test_seek_makes_offsets_distinguishable);
+    test_run("record/told-apart-by-its-stamp", test_a_record_is_told_apart_by_its_stamp);
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/severity-names-numbers", test_severity_names_and_numbers);
