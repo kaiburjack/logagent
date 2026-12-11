@@ -1095,6 +1095,18 @@ void conn_tick(conn *c, uint64_t now_ms)
         c->cb(c->ud);
 }
 
+bool conn_give_up(conn *c, uint32_t waited_ms)
+{
+    if (c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING)
+        return false;
+    bool connecting = c->state == CONN_CONNECTING;
+    char at[96];
+    attempt_failed_here(c, at, sizeof(at));
+    fail(c, "%s to %s:%u did not finish within %ums%s", connecting ? "connect" : "TLS handshake",
+         c->host, (unsigned)c->port, waited_ms, at);
+    return true;
+}
+
 void conn_want_write(conn *c, bool yes)
 {
     if (c->want_write == yes)

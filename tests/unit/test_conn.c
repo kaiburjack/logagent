@@ -501,6 +501,7 @@ static void mini_stop(mini_server *m)
 typedef struct {
     bool done;
     int  status;
+    char error[256];
 } answer;
 
 static void on_answer(void *ud, const http_response *r)
@@ -508,6 +509,69 @@ static void on_answer(void *ud, const http_response *r)
     answer *a = ud;
     a->done   = true;
     a->status = r->ok ? r->status : -1;
+    snprintf(a->error, sizeof(a->error), "%s", r->ok || !r->error ? "" : r->error);
+}
+
+/* The same name with two addresses, through an HTTP client whose request
+ * deadline comes before the connection's own -- a sink whose `timeout` is
+ * under the ten seconds it gives a connect and a handshake. Neither address
+ * answers the handshake. The request's deadline ends the attempt, and it is
+ * the address's failure as much as the connection's own deadline would have
+ * made it: the next request goes to the second address, and the error says
+ * what did not finish. Ended as a request that went unanswered instead,
+ * nothing told the addresses, and every request went back to the first --
+ * for as long as the name kept answering with it, past every re-resolve. */
+static void test_a_request_deadline_in_the_handshake_moves_on(void)
+{
+    if (!conn_tls_available()) {
+        printf("  (skipped: a build without TLS)\n");
+        return;
+    }
+    uint16_t port   = 0;
+    int      first  = listen_at("127.0.0.2", &port);
+    int      second = first >= 0 ? listen_at("127.0.0.3", &port) : -1;
+    if (first < 0 || second < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2 and 127.0.0.3 on one port)\n");
+        if (first >= 0)
+            close(first);
+        return;
+    }
+    CHECK(fcntl(first, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(fcntl(second, F_SETFL, O_NONBLOCK) == 0);
+    conn_set_resolver(resolve_twins, release_twins);
+
+    evloop     *loop = loop_new();
+    http_config cfg  = { .host               = "twins.conn.test",
+                         .port               = port,
+                         .tls                = true,
+                         .insecure           = true,
+                         .connect_timeout_ms = 10000,
+                         .request_timeout_ms = 300 };
+    http_client *hc  = loop ? http_new(loop, &cfg) : nullptr;
+    CHECK(hc != nullptr);
+    for (int round = 0; hc && round < 2; round++) {
+        answer a = { 0 };
+        CHECK(http_request(hc, "GET", "/", nullptr, 0, nullptr, 0, on_answer, &a));
+        for (int k = 0; k < 400 && !a.done; k++) {
+            loop_run_once(loop, 10);
+            http_tick(hc, now_mono_ms());
+        }
+        CHECK(a.done);
+        CHECK(a.status == -1);
+        CHECK(strstr(a.error, "TLS handshake") != nullptr);
+        CHECK(strstr(a.error, round == 0 ? "at 127.0.0.2" : "at 127.0.0.3") != nullptr);
+    }
+    CHECK(reached(first));
+    CHECK(reached(second));
+    CHECK(!reached(first));
+    if (hc)
+        http_free(hc);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    close(first);
+    close(second);
+    conn_crypto_free();
 }
 
 /* `n` requests in turn from a client of its own; the connections the server
@@ -569,6 +633,8 @@ void suite_conn(void)
     test_run("conn/a-resolver-failure-keeps-a-live-name", test_a_resolver_failure_keeps_a_live_name);
     test_run("conn/a-failed-handshake-moves-on-to-the-next-address",
              test_a_failed_handshake_moves_on_to_the_next_address);
+    test_run("conn/a-request-deadline-in-the-handshake-moves-on",
+             test_a_request_deadline_in_the_handshake_moves_on);
     test_run("conn/a-worn-connection-is-let-go-between-requests",
              test_a_worn_connection_is_let_go_between_requests);
 }

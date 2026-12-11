@@ -913,6 +913,9 @@ cannot match against the batch: its body is the verdict on each document.
 counts from the last byte the server accepted, so a large batch over a slow
 link is not cut off mid-upload; a server that stops reading, or that takes
 longer than `timeout` to answer once it has everything, fails the attempt.
+A connect or TLS handshake gets ten seconds, or `timeout` when that is
+shorter; one that does not finish in time is the address's failure, and
+the next attempt goes to the name's next address.
 
 ### What a drop was
 

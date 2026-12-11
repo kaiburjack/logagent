@@ -123,6 +123,13 @@ void conn_want_write(conn *c, bool yes);
 /* Enforces the connect and handshake deadline. Call from the owner's tick. */
 void conn_tick(conn *c, uint64_t now_ms);
 
+/* The owner's own deadline came first, `waited_ms` into the attempt: one
+ * still connecting or in the handshake is given up as conn_tick gives it up
+ * at its own -- the address's failure, the next attempt starting at the one
+ * after -- with conn_error() saying which step did not finish. No callback.
+ * False, and nothing done, for a connection past its handshake. */
+bool conn_give_up(conn *c, uint32_t waited_ms);
+
 /* Whether this build has TLS compiled in. Without it, conn_open() on a TLS
  * config fails with an explanatory error rather than connecting in the
  * clear. */

@@ -1288,6 +1288,15 @@ void http_tick(http_client *hc, uint64_t now_ms)
             if (hc->seq != seq || hc->phase != HP_RECEIVING)
                 return;
         }
+        /* Still connecting, or in the handshake: the address's failure, as
+         * the connection's own deadline would have made it -- which a
+         * request deadline shorter than that one always comes before. Ended
+         * as a request that went unanswered, the next attempt went back to
+         * the same address, however many others the name has. */
+        if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
+            finish_error(hc, conn_error(hc->c));
+            return;
+        }
         char msg[96];
         snprintf(msg, sizeof(msg),
                  hc->answered ? "the response was not complete within %ums"
