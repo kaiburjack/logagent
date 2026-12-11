@@ -222,14 +222,14 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         /* A replica that says it cannot read the apiserver: what it sent is
          * what it last read, and nothing held back from it is a history that
          * went back while it says so. */
-        const json_value *cur     = json_object_get(ev, "current");
-        const json_value *lcv     = json_object_get(ev, "logconfigs");
-        bool              unread  = cur && cur->kind == JSON_BOOL && !cur->u.b;
-        bool              lc_only = !unread && lcv && lcv->kind == JSON_BOOL && !lcv->u.b;
-        uint64_t          now     = now_mono_ms();
+        const json_value *cur       = json_object_get(ev, "current");
+        const json_value *lcv       = json_object_get(ev, "logconfigs");
+        bool              unread    = cur && cur->kind == JSON_BOOL && !cur->u.b;
+        bool              lc_unread = lcv && lcv->kind == JSON_BOOL && !lcv->u.b;
+        uint64_t          now       = now_mono_ms();
         if (unread)
             docguard_unvouched(&cc->override, now);
-        if (unread || lc_only)
+        if (unread || lc_unread)
             docguard_unvouched(&cc->logconfig, now);
         if (unread && !cc->replica_unread)
             log_warn("control plane: this replica cannot read the apiserver; what it sends is "
@@ -237,14 +237,18 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
                      "force while it says so");
         else if (!unread && cc->replica_unread)
             log_info("control plane: this replica reads the apiserver again");
-        if (lc_only && !cc->replica_lc_unread)
-            log_warn("control plane: this replica cannot read the LogConfig resources; the "
-                     "LogConfig document it sends is what it last read, and none older than "
-                     "the one in force is put in force while it says so");
-        else if (!lc_only && cc->replica_lc_unread)
-            log_info("control plane: this replica reads the LogConfig resources again");
-        cc->replica_unread    = unread;
-        cc->replica_lc_unread = lc_only;
+        /* One that cannot read the apiserver at all says nothing about the
+         * LogConfig resources apart, and what was last said of them stands. */
+        if (!unread) {
+            if (lc_unread && !cc->replica_lc_unread)
+                log_warn("control plane: this replica cannot read the LogConfig resources; the "
+                         "LogConfig document it sends is what it last read, and none older "
+                         "than the one in force is put in force while it says so");
+            else if (!lc_unread && cc->replica_lc_unread)
+                log_info("control plane: this replica reads the LogConfig resources again");
+            cc->replica_lc_unread = lc_unread;
+        }
+        cc->replica_unread = unread;
         return;
     }
 

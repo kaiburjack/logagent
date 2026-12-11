@@ -20396,7 +20396,11 @@ out:
  * LogConfig document it last read. Its keepalives vouched for that by the
  * override reads alone, and an agent holding a newer one took five minutes
  * of it for a history that went back. They say the LogConfig resources
- * cannot be read, and the agent hears it, apart from the apiserver. */
+ * cannot be read, and the agent hears it, apart from the apiserver. A
+ * keepalive saying the apiserver cannot be read at all says nothing about
+ * the LogConfig resources apart: an outage that the LogConfig watch noticed
+ * first is not their recovery, and the apiserver back with them still
+ * refused is not news. */
 static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
 {
     env e;
@@ -20426,6 +20430,28 @@ static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
     }
     CHECK(said);
     CHECK_U64(agent_count(&e, "this replica cannot read the apiserver"), 0);
+
+    it_stub_respond(&ce.api, IT_STUB_RESET);
+    said = false;
+    for (int i = 0; i < 150 && !said; i++) {
+        said = agent_count(&e, "this replica cannot read the apiserver") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK_U64(agent_count(&e, "this replica reads the LogConfig resources again"), 0);
+
+    it_stub_respond(&ce.api, 200);
+    said = false;
+    for (int i = 0; i < 150 && !said; i++) {
+        said = agent_count(&e, "this replica reads the apiserver again") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    it_sleep_ms(2500); /* keepalives with the LogConfig resources still refused */
+    CHECK_U64(agent_count(&e, "this replica cannot read the LogConfig resources"), 1);
+    CHECK_U64(agent_count(&e, "this replica reads the LogConfig resources again"), 0);
 
     it_stub_refuse_logconfigs(&ce.api, 0);
     said = false;
