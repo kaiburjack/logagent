@@ -9026,6 +9026,36 @@ static void scenario_a_stop_sends_what_was_written_before_it(void)
     env_done(&e);
 }
 
+/* A stop sends every batch a sink holds, the last one short of its count
+ * too, however long its batch_timeout: two and a half batches queued behind
+ * a slow destination when the stop comes, the half among them. */
+static void scenario_a_stop_sends_the_last_short_batch_too(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 300);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 250, "one of two and a half batches");
+
+    gcp_lanes_config(&e, &g, 1,
+                     "    batch_entries: 100\n"
+                     "    batch_timeout: 30s\n"
+                     "    queue_records: 1000\n"
+                     "shutdown: { drain_timeout: 5s }\n");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_queue_records{sink=\"gcp\"}", 150, 10000));
+
+    env_stop(&e);
+    CHECK_U64(it_stub_counted(&g.api), 250);
+
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* A deleted file a stop cannot send -- its destination down -- goes with the
  * process: no next start finds it. What it held unsent is said and counted,
  * not taken for something the next start reads again. */
@@ -31235,6 +31265,7 @@ int main(int argc, char **argv)
     test_run("an outage behind several batches in flight",
              scenario_an_outage_behind_several_batches);
     test_run("a stop drains every lane", scenario_a_stop_drains_every_lane);
+    test_run("a stop sends the last short batch too", scenario_a_stop_sends_the_last_short_batch_too);
     test_run("a stop sends what was written before it",
              scenario_a_stop_sends_what_was_written_before_it);
     test_run("a stop counts what a deleted file takes with it",

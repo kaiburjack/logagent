@@ -2781,16 +2781,19 @@ static void drain(agent *a, uint64_t deadline)
      * would otherwise be replayed. */
     loop_set_work(a->loop, nullptr, nullptr);
 
-    /* A batching sink is waiting for its batch to fill or its timeout to
-     * expire, and neither is going to happen: nothing more will be read. Left
-     * alone, a sink with a batch_timeout longer than the drain would sit out
-     * the whole shutdown and replay its batch on the next start. */
-    for (unsigned i = 0; i < a->sink_count; i++)
-        sink_request_flush(a->sinks[i]);
-    for (unsigned i = 0; i < a->retiring_count; i++)
-        sink_request_flush(a->retiring[i].s);
-
     for (;;) {
+        /* A batching sink is waiting for its batch to fill or its timeout
+         * to expire, and neither is going to happen: nothing more will be
+         * read. Left alone, a sink with a batch_timeout longer than the drain
+         * would sit out the whole shutdown and replay its batch on the next
+         * start. Asked at every turn, because a sink takes the request as
+         * one for the batch it sends next, and one holding several sends the
+         * last of them after the others. */
+        for (unsigned i = 0; i < a->sink_count; i++)
+            sink_request_flush(a->sinks[i]);
+        for (unsigned i = 0; i < a->retiring_count; i++)
+            sink_request_flush(a->retiring[i].s);
+
         bool     busy = false;
         uint64_t now  = now_mono_ms();
         for (unsigned i = 0; i < a->sink_count; i++) {
