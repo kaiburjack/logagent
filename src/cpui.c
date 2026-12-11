@@ -16,6 +16,7 @@
 #include "server.h"
 #include "text.h"
 #include "util.h"
+#include "yaml.h"
 
 /* An override document plus the slack a form adds. The store's own ceiling is
  * CONFIG_OVERLAY_MAX_BYTES and this only has to be at least that; being larger
@@ -475,9 +476,8 @@ static const config *agent_config(cpui *ui)
  * nodes attached to *this* replica. Their union is what can be checked without
  * refusing a name that some agent really does have.
  *
- * nullptr when there is no evidence at all, which is what tells the caller to
- * check the shape and leave the names alone. Released with config_free. */
-static config *known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t nsubs)
+ * The DaemonSet's first. Released with name_set_free. */
+static void known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t nsubs, name_set *out)
 {
     name_set set = { { 0 }, 0, false };
 
@@ -502,9 +502,81 @@ static config *known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t n
         }
     }
 
-    config *out = set.count ? config_for_sink_names((const char *const *)set.names, set.count)
-                            : nullptr;
-    name_set_free(&set);
+    *out = set;
+}
+
+/* Every item of a `sinks:` list in a document, at any depth: the override
+ * document's routes and the LogConfig document's alike. */
+static void named_sinks(const yaml_node *n, name_set *out)
+{
+    if (n && n->kind == YAML_SEQ) {
+        for (uint32_t i = 0; i < n->u.seq.count; i++)
+            named_sinks(n->u.seq.items[i], out);
+        return;
+    }
+    if (!n || n->kind != YAML_MAP)
+        return;
+    for (const yaml_pair *p = n->u.map.first; p; p = p->next) {
+        const yaml_node *v = p->value;
+        if (strcmp(p->key, "sinks") != 0 || !v || v->kind != YAML_SEQ) {
+            named_sinks(v, out);
+            continue;
+        }
+        for (uint32_t i = 0; i < v->u.seq.count; i++) {
+            const yaml_node *it = v->u.seq.items[i];
+            if (it->kind != YAML_SCALAR || !config_sink_name_ok(it->u.scalar.s, it->u.scalar.len))
+                continue;
+            char one[CONFIG_NAME_MAX];
+            memcpy(one, it->u.scalar.s, it->u.scalar.len);
+            one[it->u.scalar.len] = '\0';
+            name_set_add(out, one);
+        }
+    }
+}
+
+/* The sinks documents are checked against, out of every name there is
+ * evidence for. An agent has at most CONFIG_MAX_SINKS, and so does the
+ * check; a document that every agent takes names only sinks every agent
+ * has, so the known names the documents name come first, then the rest in
+ * the order of the evidence. In that order alone, names reported past the
+ * eighth -- a fleet of two DaemonSets, or a subscriber reporting names of its
+ * choosing -- would crowd real ones out, and a save naming one would be
+ * refused as naming a sink that is not configured.
+ *
+ * nullptr when there is no evidence at all, which is what tells the caller to
+ * check the shape and leave the names alone. Released with config_free. */
+static config *sinks_for(const name_set *known, const char *const *texts, const size_t *lens,
+                         uint32_t ntexts)
+{
+    if (!known->count)
+        return nullptr;
+    name_set named = { { 0 }, 0, false };
+    for (uint32_t t = 0; t < ntexts; t++) {
+        if (!texts[t] || !lens[t])
+            continue;
+        arena      a;
+        yaml_error yerr;
+        arena_init(&a, 4u * 1024u);
+        named_sinks(yaml_parse(&a, texts[t], lens[t], &yerr), &named);
+        arena_free(&a);
+    }
+    /* The set keeps each name once, so the rest are every known name added
+     * after the ones the documents use. */
+    name_set order = { { 0 }, 0, false };
+    for (uint32_t k = 0; k < named.count; k++) {
+        for (uint32_t i = 0; i < known->count; i++) {
+            if (strcmp(named.names[k], known->names[i]) == 0) {
+                name_set_add(&order, known->names[i]);
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < known->count; i++)
+        name_set_add(&order, known->names[i]);
+    config *out = config_for_sink_names((const char *const *)order.names,
+                                        LA_MIN(order.count, (uint32_t)CONFIG_MAX_SINKS));
+    name_set_free(&order);
+    name_set_free(&named);
     return out;
 }
 
@@ -614,8 +686,8 @@ static void put_lc_item(void *ud, const lcstore_item *it)
 }
 
 static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscriber *subs,
-                       uint32_t nsubs, uint64_t now, const config *sinkcfg,
-                       const config_overlay *ov, const char *parse_err,
+                       uint32_t nsubs, uint64_t now, const name_set *known,
+                       const config *sinkcfg, const config_overlay *ov, const char *parse_err,
                        const config_logconfig *lc)
 {
     size_t      olen  = 0;
@@ -820,10 +892,10 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
      * still a perfectly good place to write a rule -- and it cannot be, if the
      * form will not offer anywhere to route to. */
     TRY(buf_puts(b, ",\"sinks\":["));
-    for (uint32_t i = 0; sinkcfg && i < sinkcfg->sink_count; i++) {
+    for (uint32_t i = 0; i < known->count; i++) {
         if (i)
             TRY(buf_putc(b, ','));
-        ok = ok && put_json_string(b, sinkcfg->sinks[i].name, strlen(sinkcfg->sinks[i].name));
+        ok = ok && put_json_string(b, known->names[i], strlen(known->names[i]));
     }
     TRY(buf_puts(b, "]"));
 
@@ -890,10 +962,16 @@ static bool build_state(cpui *ui, buf *b)
      * parsed against them. The LogConfig document is re-parsed for the same
      * reason the override document is: the store validated shape without
      * the sinks, and a mask built without them describes nothing. */
-    config *sinkcfg = known_sinks(ui, subs, nsubs);
+    size_t      olen   = 0;
+    const char *otext  = ui->store ? cpstore_text(ui->store, &olen) : "";
+    size_t      lclen  = 0;
+    const char *lctext = ui->logconfigs ? lcstore_text(ui->logconfigs, &lclen) : "";
+    name_set    known;
+    known_sinks(ui, subs, nsubs, &known);
+    const char *texts[] = { otext, lctext };
+    size_t      lens[]  = { olen, lclen };
+    config     *sinkcfg = sinks_for(&known, texts, lens, 2);
 
-    size_t          olen  = 0;
-    const char     *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
     config_overlay *ov                    = nullptr;
     char            err[CONFIG_ERROR_MAX] = { 0 };
     if (olen)
@@ -901,19 +979,18 @@ static bool build_state(cpui *ui, buf *b)
 
     config_logconfig *lc = nullptr;
     if (ui->logconfigs) {
-        size_t      lclen                  = 0;
-        const char *lctext                 = lcstore_text(ui->logconfigs, &lclen);
-        char        lerr[CONFIG_ERROR_MAX] = { 0 };
+        char lerr[CONFIG_ERROR_MAX] = { 0 };
         lc = config_logconfig_parse(sinkcfg, lctext, lclen, lerr, sizeof(lerr));
     }
 
     uint64_t now = now_mono_ms();
-    bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, sinkcfg, ov,
+    bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, &known, sinkcfg, ov,
                               olen && !ov ? err : nullptr, lc);
 
     config_logconfig_free(lc);
     config_overlay_free(ov);
     config_free(sinkcfg);
+    name_set_free(&known);
     return ok;
 }
 
@@ -1157,8 +1234,11 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
 
     cpserver_subscriber subs[512];
     uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
-    config  *sinkcfg = known_sinks(ui, subs, nsubs);
-    *sinks_checked   = sinkcfg != nullptr;
+    name_set known;
+    known_sinks(ui, subs, nsubs, &known);
+    config *sinkcfg = sinks_for(&known, &text, &len, 1);
+    name_set_free(&known);
+    *sinks_checked = sinkcfg != nullptr;
 
     config_overlay *o = config_overlay_parse(sinkcfg, text, len, err, errcap);
     config_free(sinkcfg);
@@ -1560,8 +1640,15 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
      * the explanation says the rule routes nowhere -- the one answer worse than
      * no answer, because it is confident and wrong. */
     cpserver_subscriber subs[512];
-    uint32_t nsubs   = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
-    config  *sinkcfg = known_sinks(ui, subs, nsubs);
+    uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
+    size_t      lclen  = 0;
+    const char *lctext = ui->logconfigs ? lcstore_text(ui->logconfigs, &lclen) : "";
+    name_set    known;
+    known_sinks(ui, subs, nsubs, &known);
+    const char *texts[] = { text, lctext };
+    size_t      lens[]  = { len, lclen };
+    config     *sinkcfg = sinks_for(&known, texts, lens, 2);
+    name_set_free(&known);
 
     char            err[CONFIG_ERROR_MAX] = { 0 };
     config_overlay *ov = config_overlay_parse(sinkcfg, text, len, err, sizeof(err));
@@ -1601,9 +1688,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
      * is confident and wrong. */
     config_logconfig *lcdoc = nullptr;
     if (ui->logconfigs) {
-        size_t      lclen  = 0;
-        const char *lctext = lcstore_text(ui->logconfigs, &lclen);
-        char        lcerr[CONFIG_ERROR_MAX];
+        char lcerr[CONFIG_ERROR_MAX];
         lcdoc = config_logconfig_parse(sinkcfg, lctext, lclen, lcerr, sizeof(lcerr));
     }
     const route_table *lct   = config_logconfig_routes(lcdoc);

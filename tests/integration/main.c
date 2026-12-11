@@ -17824,6 +17824,72 @@ static void scenario_cp_ui_offers_no_planted_sink_name(void)
     env_done(&e);
 }
 
+/* Sink names past the eighth a check can hold: a subscriber reporting
+ * eight of its choosing, then an agent reporting the one the stored
+ * overrides name. The names the document names are what it is checked
+ * against, so the stored rule is a rule and not an error, a document naming
+ * that sink passes the check, and every name is offered. */
+static void scenario_cp_ui_reported_names_crowd_out_no_sink(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {namespace: prod}\n"
+                      "    sinks: [loki]\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+    static const char junk[] = "GET /v1/subscribe?node=node-a&sinks=match,sinks,pod,drop,"
+                               "routes,action,namespace,prod HTTP/1.1\r\n"
+                               "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
+    static const char real[] = "GET /v1/subscribe?node=node-b&sinks=loki HTTP/1.1\r\n"
+                               "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
+    int a = it_dial(ce.fan);
+    CHECK(a >= 0 && write(a, junk, sizeof(junk) - 1) == (ssize_t)(sizeof(junk) - 1));
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 1, 8000));
+    int b = it_dial(ce.fan);
+    CHECK(b >= 0 && write(b, real, sizeof(real) - 1) == (ssize_t)(sizeof(real) - 1));
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 2, 8000));
+
+    char *body = it_http_get(ce.ui, "/api/state");
+    CHECK(body != nullptr);
+    if (body) {
+        CHECK(strstr(body, "\"ruleCount\":1,") != nullptr);
+        const char *ov = strstr(body, "\"overrides\":{");
+        const char *er = ov ? strstr(ov, ",\"error\":") : nullptr;
+        CHECK(er && strncmp(er, ",\"error\":null", 13) == 0);
+        CHECK(strstr(body, "\"loki\"") != nullptr);
+        CHECK(strstr(body, "\"namespace\",\"prod\"") != nullptr);
+        free(body);
+    }
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "POST", "/api/validate",
+                                "overrides:\n"
+                                "  - match: {namespace: web}\n"
+                                "    sinks: [loki]\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    resp = it_http_send(ce.ui, "POST", "/api/validate",
+                        "overrides:\n"
+                        "  - match: {namespace: web}\n"
+                        "    sinks: [elsewhere]\n",
+                        &status);
+    CHECK_U64(status, 400);
+    if (resp)
+        CHECK(strstr(resp, "not configured") != nullptr);
+    free(resp);
+    if (a >= 0)
+        close(a);
+    if (b >= 0)
+        close(b);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_cp_ui_state_describes_the_rules(void)
 {
     env e;
@@ -30601,6 +30667,8 @@ int main(int argc, char **argv)
              scenario_cp_a_failed_page_does_not_inflate_the_next_list);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui offers no planted sink name", scenario_cp_ui_offers_no_planted_sink_name);
+    test_run("ui: reported names crowd out no sink",
+             scenario_cp_ui_reported_names_crowd_out_no_sink);
     test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
     test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
     test_run("ui refuses what a page elsewhere sends",
