@@ -80,10 +80,15 @@ typedef struct pod_entry {
     struct pod_entry *next_by_name; /* chain in the by-namespace/name table */
     struct pod_entry *next_by_node; /* chain in the by-node table, if tracked */
     struct pod_entry *next_by_ip;   /* chain in the by-podIP table, if tracked */
+    struct pod_entry *next_by_mirror; /* chain in the by-manifest-hash table */
 
     char  uid[PODCACHE_UID_MAX];
     char *namespace_;
     char *name;
+    /* A static pod's mirror pod: the hash of the manifest the kubelet runs
+     * it from, which names the pod's log directory where any other pod's
+     * UID would (kubernetes.io/config.mirror). Empty for any other pod. */
+    char mirror_of[PODCACHE_UID_MAX];
 
     /* Only populated when the cache was built with `track_node`, which is the
      * control plane. An agent has one node and does not need to be told. */

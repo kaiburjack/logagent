@@ -42,6 +42,10 @@ struct podcache {
      * directory is named with the kubelet's manifest hash rather than the
      * mirror pod's UID, so the by-uid table alone cannot find one. */
     pod_entry **name_buckets;
+    /* And a static pod's mirror pod by the manifest hash that names the
+     * directory, kept or not: a deleted one is found by it for as long as
+     * it is kept, as any pod is by its UID. */
+    pod_entry **mirror_buckets;
     /* And again by node and by pod IP, for a control plane. nullptr otherwise. */
     pod_entry **node_buckets;
     pod_entry **ip_buckets;
@@ -103,6 +107,48 @@ static pod_entry *cache_find(const podcache *pc, const char *uid)
     return nullptr;
 }
 
+/* The annotation a mirror pod carries the hash of its manifest in. */
+static const char MIRROR_KEY[] = "kubernetes.io/config.mirror";
+
+/* The mirror pod made from the manifest `hash`: the one the apiserver has, if
+ * it has one, else the one kept. */
+static pod_entry *cache_find_mirror(const podcache *pc, const char *hash)
+{
+    pod_entry *kept = nullptr;
+    for (pod_entry *e = pc->mirror_buckets[fnv(hash) & pc->mask]; e; e = e->next_by_mirror) {
+        if (strcmp(e->mirror_of, hash) != 0)
+            continue;
+        if (!e->deleted)
+            return e;
+        if (!kept)
+            kept = e;
+    }
+    return kept;
+}
+
+static void link_mirror(podcache *pc, pod_entry *e)
+{
+    if (!e->mirror_of[0])
+        return;
+    uint32_t b            = fnv(e->mirror_of) & pc->mask;
+    e->next_by_mirror     = pc->mirror_buckets[b];
+    pc->mirror_buckets[b] = e;
+}
+
+static void unlink_mirror(podcache *pc, pod_entry *e)
+{
+    if (!e->mirror_of[0])
+        return;
+    pod_entry **pp = &pc->mirror_buckets[fnv(e->mirror_of) & pc->mask];
+    for (pod_entry *cur = *pp; cur; pp = &cur->next_by_mirror, cur = *pp) {
+        if (cur == e) {
+            *pp               = e->next_by_mirror;
+            e->next_by_mirror = nullptr;
+            return;
+        }
+    }
+}
+
 static pod_entry *cache_find_by_name(const podcache *pc, const char *ns, const char *name)
 {
     for (pod_entry *e = pc->name_buckets[hash_name(ns, name) & pc->mask]; e; e = e->next_by_name)
@@ -141,12 +187,17 @@ static bool looks_like_uuid(const char *s)
  * for all of them: no labels, no annotations, no application name, and no
  * metadata a filter or a route could match on.
  *
- * Namespace and name come out of the same directory, do match, and are unique
- * within a namespace at any one moment, which is all this needs. */
+ * So by the hash next, which the mirror pod carries: the pod made from that
+ * very manifest, kept after its deletion while its files are read, as any
+ * pod is by its UID. And by namespace and name last, which come out of the
+ * same directory and are unique within a namespace at any one moment -- for
+ * a mirror pod that does not say which manifest it is of. One that says it
+ * is of another is another pod: the manifest edited, the old pod's last
+ * lines still read. */
 static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
 {
     const pod_entry *e = id->pod_uid ? cache_find(pc, id->pod_uid) : nullptr;
-    if (e || !id->namespace_ || !id->pod)
+    if (e)
         return e;
 
     /* The fallback is only for the case it was written for. A pod whose
@@ -157,8 +208,18 @@ static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
      * another, and a StatefulSet reuses names on every rollout. */
     if (id->pod_uid && looks_like_uuid(id->pod_uid))
         return nullptr;
+    if (id->pod_uid && *id->pod_uid) {
+        e = cache_find_mirror(pc, id->pod_uid);
+        if (e)
+            return e;
+    }
+    if (!id->namespace_ || !id->pod)
+        return nullptr;
 
-    return cache_find_by_name(pc, id->namespace_, id->pod);
+    e = cache_find_by_name(pc, id->namespace_, id->pod);
+    if (e && e->mirror_of[0] && id->pod_uid && *id->pod_uid)
+        return nullptr;
+    return e;
 }
 
 /* ----------------------------------------------------------------- links -- */
@@ -250,10 +311,21 @@ static void entry_free(pod_entry *e)
     free(e);
 }
 
-/* Whether a deleted pod is kept: something still reads its files. */
+/* Whether a deleted pod is kept: something still reads its files -- a
+ * static pod's under the manifest hash that names its directory. */
 static bool still_read(const podcache *pc, const pod_entry *e)
 {
-    return pc->in_use && pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->uid);
+    if (!pc->in_use)
+        return false;
+    return pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->uid) ||
+           (e->mirror_of[0] && pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->mirror_of));
+}
+
+/* Out of the one index a kept pod stays in besides the UID's, and freed. */
+static void entry_drop(podcache *pc, pod_entry *e)
+{
+    unlink_mirror(pc, e);
+    entry_free(e);
 }
 
 /* A pod the apiserver no longer has: out of every index but the UID's, and
@@ -275,7 +347,7 @@ static bool entry_delete(podcache *pc, pod_entry **pp, pod_entry *e)
         pc->deleted_count++;
         return false;
     }
-    entry_free(e);
+    entry_drop(pc, e);
     pc->generation++;
     return true;
 }
@@ -293,7 +365,7 @@ static void reap_deleted(podcache *pc)
             pod_entry *next = e->next;
             if (e->deleted && !still_read(pc, e)) {
                 *pp = next;
-                entry_free(e);
+                entry_drop(pc, e);
                 pc->deleted_count--;
                 pc->generation++;
             } else {
@@ -320,7 +392,7 @@ static void reap_deleted(podcache *pc)
         metric_inc(pc->m_let_go_deleted);
         pod_entry *e = *oldest;
         *oldest      = e->next;
-        entry_free(e);
+        entry_drop(pc, e);
         pc->deleted_count--;
         pc->generation++;
     }
@@ -635,6 +707,12 @@ bool podcache_put(podcache *pc, const json_value *pod)
                               pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
     char    *done   = flatten_terminated(pod, pc->max_labels, &done_count);
+    /* Taken from the object, not from what is kept of its annotations: it is
+     * how the pod's files are found, however many others it has. */
+    char mirror[PODCACHE_UID_MAX];
+    if (!jstr_copy(mirror, sizeof(mirror),
+                   jstr_of(json_object_get(json_object_get(meta, "annotations"), MIRROR_KEY))))
+        mirror[0] = '\0';
 
     if (e && !e->deleted && e->ended == ended && jstr_same(ns, e->namespace_) &&
         jstr_same(nm, e->name) &&
@@ -642,7 +720,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
         blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
-        blob_same(done, done_count, e->done, e->done_count)) {
+        blob_same(done, done_count, e->done, e->done_count) && strcmp(mirror, e->mirror_of) == 0) {
         /* Nothing we store actually changed.
          *
          * The apiserver sends MODIFIED for every change to a pod, and almost
@@ -741,6 +819,11 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->seen        = true;
     e->ended       = ended;
     pc->maybe_ended |= ended != POD_NOT_ENDED;
+    if (strcmp(mirror, e->mirror_of) != 0) {
+        unlink_mirror(pc, e);
+        str_copy(e->mirror_of, sizeof(e->mirror_of), mirror);
+        link_mirror(pc, e);
+    }
 
     relink(pc, e);
 
@@ -904,18 +987,26 @@ void podcache_reap(podcache *pc)
 
 /* ------------------------------------------------------- across restarts -- */
 
-static int blob_save(buf *out, const char *blob, uint32_t count)
+/* The pairs of a blob as a JSON object, and `also` = `also_val` after them
+ * when the blob does not have it. */
+static int blob_save(buf *out, const char *blob, uint32_t count, const char *also,
+                     const char *also_val)
 {
     if (buf_putc(out, '{') != 0)
         return -1;
     const char *p    = blob;
     uint32_t    left = count;
     const char *k, *v;
-    for (bool first = true; podcache_blob_next(&p, &left, &k, &v); first = false) {
+    bool        first = true;
+    for (; podcache_blob_next(&p, &left, &k, &v); first = false) {
         if ((!first && buf_putc(out, ',') != 0) || json_write_string(out, k, strlen(k)) != 0 ||
             buf_putc(out, ':') != 0 || json_write_string(out, v, strlen(v)) != 0)
             return -1;
     }
+    if (also && also_val && *also_val && !blob_get(blob, count, also) &&
+        ((!first && buf_putc(out, ',') != 0) || json_write_string(out, also, strlen(also)) != 0 ||
+         buf_putc(out, ':') != 0 || json_write_string(out, also_val, strlen(also_val)) != 0))
+        return -1;
     return buf_putc(out, '}');
 }
 
@@ -939,9 +1030,10 @@ int podcache_save(const podcache *pc, buf *out)
                 (e->rv && buf_printf(out, ",\"resourceVersion\":\"%llu\"",
                                      (unsigned long long)e->rv) != 0) ||
                 buf_puts_lit(out, ",\"labels\":") != 0 ||
-                blob_save(out, e->labels, e->label_count) != 0 ||
+                blob_save(out, e->labels, e->label_count, nullptr, nullptr) != 0 ||
                 buf_puts_lit(out, ",\"annotations\":") != 0 ||
-                blob_save(out, e->annotations, e->ann_count) != 0 || buf_puts_lit(out, "}}\n") != 0)
+                blob_save(out, e->annotations, e->ann_count, MIRROR_KEY, e->mirror_of) != 0 ||
+                buf_puts_lit(out, "}}\n") != 0)
                 return -1;
         }
     }
@@ -1070,9 +1162,10 @@ podcache *podcache_new(const podcache_config *cfg)
         n <<= 1;
     pc->mask = n - 1;
 
-    pc->buckets      = calloc(n, sizeof(*pc->buckets));
-    pc->name_buckets = calloc(n, sizeof(*pc->name_buckets));
-    if (!pc->buckets || !pc->name_buckets)
+    pc->buckets        = calloc(n, sizeof(*pc->buckets));
+    pc->name_buckets   = calloc(n, sizeof(*pc->name_buckets));
+    pc->mirror_buckets = calloc(n, sizeof(*pc->mirror_buckets));
+    if (!pc->buckets || !pc->name_buckets || !pc->mirror_buckets)
         goto fail;
     if (pc->track_node) {
         pc->node_buckets = calloc(n, sizeof(*pc->node_buckets));
@@ -1107,6 +1200,7 @@ void podcache_free(podcache *pc)
     }
     free(pc->buckets);
     free(pc->name_buckets);
+    free(pc->mirror_buckets);
     free(pc->node_buckets);
     free(pc->ip_buckets);
     free(pc->keep_annotation);

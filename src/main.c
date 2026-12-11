@@ -318,13 +318,23 @@ static config *load_config(const char *path, bool explicit_path, bool *out_from_
 
 static void on_checkpoint_timer(void *ud);
 static void on_cp_housekeeping(void *ud);
+static podcache *podsrc_cache(const agent *a);
 
 /* Whether the rules in force are ones to decide by: always without a
  * control plane, and with one once it has said in this run what its
- * documents are (cpclient_documents_in_force) and which pods are here. */
-static bool rules_in_force(const agent *a)
+ * documents are (cpclient_documents_in_force). */
+static bool documents_settled(const agent *a)
 {
-    return !a->cpc || (cpclient_documents_in_force(a->cpc) && cpclient_ready(a->cpc));
+    return !a->cpc || cpclient_documents_in_force(a->cpc);
+}
+
+/* Whether whatever says which pods are here -- the apiserver or a control
+ * plane -- has said it in this run; without either, there is nothing to
+ * wait for. */
+static bool pods_listed(const agent *a)
+{
+    const podcache *pc = podsrc_cache(a);
+    return !pc || podcache_synced(pc);
 }
 
 /* The watcher's two questions about a file, asked of the pipeline. Rules
@@ -332,25 +342,36 @@ static bool rules_in_force(const agent *a)
  * alone where a document could not be read -- discard nothing: a file they
  * would not collect, or would not deliver anything from, waits as a file
  * whose pod metadata is not known yet does, its position kept. Read under
- * them, its records would be dropped; decided by them, its position would
- * be replaced by a mark, and when the control plane's documents then let
- * the file be read, reading would start at its end. Either way every line
+ * them, its records would be dropped; decided by them, its position would be
+ * replaced by a mark, and when the control plane's documents then let the
+ * file be read, reading would start at its end. Either way every line
  * written while the agent was down would be gone. A file they deliver from
- * is read, each record routed by them, as routing never waits. */
+ * is read, each record routed by them, as routing never waits.
+ *
+ * And before the pods are listed, a file whose records nothing would deliver
+ * now, while a rule that could is waiting on its pod's labels, waits too:
+ * read, its records would fall past that rule to a drop or off the table --
+ * the lines its pod wrote while the agent was down, routed as if it had no
+ * labels. One that a rule behind delivers from is read once
+ * enrich.kubernetes.startup_grace is over, as enrichment never blocks: its
+ * records go where the rules send a pod with no labels. What no label could
+ * change is decided at once, as ever. */
 static bool file_routes_nowhere(void *ud, const pod_identity *id)
 {
     const agent *a = ud;
-    return rules_in_force(a) && pipeline_routes_nowhere(a->pipe, id);
+    return documents_settled(a) && pipeline_routes_nowhere(a->pipe, id);
 }
 
 static filter_result file_verdict(void *ud, const pod_identity *id)
 {
     const agent *a = ud;
     filter_result verdict = pipeline_accept_file(a->pipe, id);
-    if (rules_in_force(a))
+    if (verdict != FILTER_SUPPRESS &&
+        (verdict != FILTER_ACCEPT || pipeline_delivers_now(a->pipe, id)))
         return verdict;
-    if (verdict == FILTER_SUPPRESS ||
-        (verdict == FILTER_ACCEPT && !pipeline_delivers_now(a->pipe, id)))
+    if (!documents_settled(a))
+        return FILTER_UNKNOWN;
+    if (verdict == FILTER_ACCEPT && !pods_listed(a) && pipeline_delivery_waits_on_pod(a->pipe, id))
         return FILTER_UNKNOWN;
     return verdict;
 }

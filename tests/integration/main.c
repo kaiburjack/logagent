@@ -15091,6 +15091,83 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
     env_done(&e);
 }
 
+/* The same for a static pod: its manifest removed while the agent is
+ * behind on its files, the kubelet stops it and its mirror pod is deleted.
+ * Its directory is named with the manifest's hash, not the mirror pod's
+ * UID, and the files read under it are what keep the pod: its last lines go
+ * where the rest went. Kept by the UID alone, the pod was let go at once and
+ * its last lines fell to the catch-all. */
+#define STATIC_HASH "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+#define MIRROR_POD(type_open, rv)                                                                  \
+    type_open "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"kube-system\","             \
+              "\"name\":\"etcd-test-node\",\"resourceVersion\":\"" rv "\","                      \
+              "\"labels\":{\"component\":\"etcd\"},"                                            \
+              "\"annotations\":{\"kubernetes.io/config.mirror\":\"" STATIC_HASH "\"}}}"
+static void scenario_k8s_a_deleted_static_pod_keeps_its_routes(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"2\"},"
+                           "\"items\":[" MIRROR_POD("", "1") "]}");
+
+    char *log = it_make_container_dir(e.root, "kube-system", "etcd-test-node", STATIC_HASH, "etcd",
+                                      "0.log");
+    char  token[PATH_MAX], rest[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: etcd, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"component=etcd\" }, sinks: [etcd] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "while it ran");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
+                     "\"items\":[]}");
+    it_stub_set_watch(&api, MIRROR_POD("{\"type\":\"DELETED\",\"object\":", "2") "}\n");
+    CHECK(it_wait_metric_below(e.port, "logagent_k8s_pods", 1, 10000));
+
+    write_lines(log, 3, "its last words");
+    CHECK(expect_lines(&e, 5, 8000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 5);
+    CHECK_U64(it_count_lines(rest), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+#undef MIRROR_POD
+#undef STATIC_HASH
+
 /* An ERROR ends a watch, whatever follows it in the same read: the lines
  * after it are not applied, and the relist that follows says what is true.
  * Applied, a pod the apiserver never listed was in the cache until the
@@ -15498,6 +15575,93 @@ static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
     env_done(&e);
 }
 
+/* A restart while the apiserver cannot answer -- a cluster coming back from a
+ * power cut, every node listing at once -- does not route the lines the pods
+ * wrote while the agent was down by rules that cannot see their labels. A
+ * file whose records only a label route would deliver waits, unread, until
+ * the pod list says what its pod is: one the agent knew before, and one
+ * started while it was down. Routed past the grace with no labels, both
+ * pods' lines fell through to the drop. */
+static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX], remembered[PATH_MAX + 8];
+    write_token(&e, token, sizeof(token));
+    snprintf(remembered, sizeof(remembered), "%s.pods", e.positions);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [checkout] }\n"
+               "  - { match: {}, action: drop }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "before the restart");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(wait_file_holds(remembered, UID_A, 5000));
+    env_stop(&e);
+
+    /* While it is down: its pod goes on writing, a second one starts. */
+    it_stub_refuse_lists(&api, 503);
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"checkout\"}}},"
+                     "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-1\",\"resourceVersion\":\"4\","
+                     "\"labels\":{\"app\":\"checkout\"}}}]}");
+    char *other = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(log, 3, "while it was down");
+    write_lines(other, 3, "a new pod while it was down");
+    env_start_config(&e);
+    it_sleep_ms(1500); /* past the grace, and a scan */
+
+    it_stub_refuse_lists(&api, 0);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "while it was down") >= 6;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "while it was down"), 6);
+    CHECK_U64(count_lines_saying(e.out, "a new pod while it was down"), 3);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    free(other);
+    env_done(&e);
+}
+
 /* Labels change while the agent runs -- a deployment is relabelled, a pod is
  * replaced -- and the watch is what makes that visible without polling. */
 static void scenario_k8s_watch_updates_the_label(void)
@@ -15587,6 +15751,49 @@ static void scenario_k8s_unavailable_degrades(void)
     unsetenv("NODE_NAME");
     it_stub_stop(&api);
     free(log);
+    env_done(&e);
+}
+
+/* A 401 is the apiserver not taking the token -- a projected token the
+ * kubelet stopped refreshing, a ServiceAccount made again, a token_file
+ * pointing at the wrong file -- and the agent says so: not that the service
+ * account lacks rights on pods, which sent the operator to the ClusterRole.
+ * The token is read again for every request, so a good one is taken up by
+ * itself. */
+static void scenario_k8s_a_refused_token_is_said_to_be_one(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_refuse_lists(&api, 401);
+
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+    bool said = false;
+    for (int i = 0; i < 50 && !said; i++) {
+        said = agent_count(&e, "HTTP 401") >= 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK(agent_count(&e, "does not accept the token") >= 1);
+    CHECK_U64(agent_count(&e, "needs get/list/watch"), 0);
+
+    it_stub_refuse_lists(&api, 0);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 10000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
     env_done(&e);
 }
 
@@ -31650,6 +31857,8 @@ int main(int argc, char **argv)
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
+    test_run("k8s: a deleted static pod keeps its routes",
+             scenario_k8s_a_deleted_static_pod_keeps_its_routes);
     test_run("k8s: nothing after a watch error is applied",
              scenario_k8s_nothing_after_a_watch_error_is_applied);
     test_run("k8s: a pods file that fails is counted",
@@ -31660,12 +31869,15 @@ int main(int argc, char **argv)
              scenario_k8s_ended_pods_leave_room_for_live_ones);
     test_run("cp: ended pods leave room for live ones",
              scenario_cp_ended_pods_leave_room_for_live_ones);
+    test_run("k8s: a restart routes by labels it cannot see yet",
+             scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet);
     test_run("k8s: a pod deleted across a crash keeps its labels",
              scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
     test_run("k8s: a pods file too large says so", scenario_k8s_a_pods_file_too_large_says_so);
     test_run("k8s: pods written down after a failed write",
              scenario_k8s_pods_written_down_after_a_failed_write);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
+    test_run("k8s: a refused token is said to be one", scenario_k8s_a_refused_token_is_said_to_be_one);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
     test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);
     test_run("k8s: a watch refused as expired relists with a backoff",

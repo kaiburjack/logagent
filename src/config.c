@@ -902,6 +902,20 @@ static bool bind_cp_client(binder *b, yaml_node *k, enrich_config *en)
     return true;
 }
 
+/* Pods from a control plane need one to ask. Without an endpoint the agent
+ * started all the same, with no pod metadata and the documents it remembered
+ * in force for good, and the configuration check said ok. */
+static bool cp_source_reachable(binder *b, yaml_node *k, const enrich_config *en)
+{
+    if (!en->kubernetes || en->source != POD_SOURCE_CONTROL_PLANE ||
+        (en->control_plane.endpoint && *en->control_plane.endpoint))
+        return true;
+    berr(b, k->line,
+         "enrich.kubernetes.source is control_plane, and enrich.kubernetes.control_plane.endpoint "
+         "says where it is: set it, e.g. \"logagent-control-plane.<namespace>:9551\"");
+    return false;
+}
+
 static bool bind_enrich(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "enrich");
@@ -940,7 +954,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
            bind_string(b, k, "token_file", "enrich.kubernetes.token_file", &en->token_file) &&
            bind_bool(b, k, "insecure", "enrich.kubernetes.insecure", &en->insecure) &&
            bind_bool(b, k, "plaintext", "enrich.kubernetes.plaintext", &en->plaintext) &&
-           bind_pod_source(b, k, en) && bind_cp_client(b, k, en);
+           bind_pod_source(b, k, en) && bind_cp_client(b, k, en) && cp_source_reachable(b, k, en);
 }
 
 /* The control plane's own settings. Bound whatever the mode, so that a

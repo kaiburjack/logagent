@@ -488,10 +488,19 @@ static void list_done(void *ud, const http_response *r)
         k->next_ms = now + jitter_ms((uint64_t)K8S_BACKOFF_BASE << (k->absent_strikes - 1));
         return;
     }
-    if (r->status == 401 || r->status == 403) {
+    /* Authentication, not authorisation: the token is what is wrong, and
+     * it is read again for every request, so a good one is taken up by
+     * itself. */
+    if (r->status == 401) {
         fail(k, now,
-             "listing %s: HTTP %d -- the service account needs get/list/watch on %s",
-             k->what, r->status, k->what);
+             "listing %s: HTTP 401 -- the apiserver does not accept the token%s%s; it is read "
+             "again for every request",
+             k->what, k->token_file ? " in " : "", k->token_file ? k->token_file : "");
+        return;
+    }
+    if (r->status == 403) {
+        fail(k, now, "listing %s: HTTP 403 -- the service account needs get/list/watch on %s",
+             k->what, k->what);
         return;
     }
     if (r->status != 200) {

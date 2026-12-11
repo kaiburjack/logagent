@@ -914,6 +914,37 @@ bool pipeline_delivers_now(void *ud, const pod_identity *id)
     return false;
 }
 
+bool pipeline_delivery_waits_on_pod(void *ud, const pod_identity *id)
+{
+    pipeline *p = ud;
+    if (!p->cfg || (p->meta.known && p->meta.known(p->meta.ud, id)))
+        return false;
+
+    /* A pod that may name its own destinations is one whose annotation
+     * nobody can read yet either. */
+    const char *key = p->cfg->enrich.sink_annotation;
+    if (key && *key && p->meta.annotation)
+        return true;
+
+    for (uint32_t i = 0; i < p->merged.count; i++) {
+        const route_rule *r = &p->merged.rules[i];
+        match_applies     a = match_rule_applies(&r->match, id, &p->meta);
+        if (a == APPLIES_NEVER)
+            continue;
+        if (r->drop || r->sinks == 0) {
+            if (a == APPLIES_ALWAYS)
+                return false; /* nothing reaches past it, whatever the pod is */
+            continue;
+        }
+        if (match_rule_check_pod(&r->match, id, &p->meta) == MATCH_UNKNOWN ||
+            expr_needs_meta(r->match.where))
+            return true;
+        if (a == APPLIES_ALWAYS)
+            return false;
+    }
+    return false;
+}
+
 filter_result pipeline_accept_file(void *ud, const pod_identity *id)
 {
     pipeline *p = ud;

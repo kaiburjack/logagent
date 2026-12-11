@@ -138,6 +138,11 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id);
  * cannot be decided, or off the end of the table. */
 bool pipeline_delivers_now(void *ud, const pod_identity *id);
 
+/* Whether a rule that could deliver from the file at `id` is undecided for
+ * want of its pod's metadata, which the cache does not have yet -- so that
+ * what the file's records come to waits on the pod. */
+bool pipeline_delivery_waits_on_pod(void *ud, const pod_identity *id);
+
 /* watcher accept predicate: whether a file passes input.include/exclude and
  * is not the agent's own container log. Returns FILTER_UNKNOWN when a filter
  * asks about a pod label or annotation the pod cache has not got, which the

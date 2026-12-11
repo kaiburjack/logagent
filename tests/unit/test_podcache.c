@@ -805,6 +805,116 @@ static void test_finished_is_said(void)
     metrics_reset();
 }
 
+/* A static pod's mirror pod as the apiserver serves it: a UID of its own,
+ * and the hash of the manifest -- which names the pod's log directory -- in
+ * an annotation. */
+#define HASH_B "fedcba9876543210fedcba9876543210"
+#define MIRROR_ETCD(uid, rv, component, hash)                                                      \
+    "{\"metadata\":{\"uid\":\"" uid "\",\"namespace\":\"kube-system\",\"name\":\"etcd-node1\","     \
+    "\"resourceVersion\":\"" rv "\",\"labels\":{\"component\":\"" component "\"},"                 \
+    "\"annotations\":{\"kubernetes.io/config.mirror\":\"" hash "\"}}}"
+
+/* The agent's answer for one directory: files are read under `g_read_uid`,
+ * the UID field of their directory, and under nothing else. */
+static const char *g_read_uid;
+
+static bool files_read_under(void *ud, const char *ns, const char *name, const char *uid)
+{
+    (void)ud;
+    (void)ns;
+    (void)name;
+    return g_read_uid && uid && strcmp(uid, g_read_uid) == 0;
+}
+
+/* A static pod's manifest removed while its files are still read -- a sink
+ * behind, a backlog: the kubelet stops it and the mirror pod is deleted.
+ * Its files are read under the manifest's hash, never the mirror pod's UID,
+ * and that is what keeps it: the rest of its lines are routed and parsed by
+ * its labels, found by the hash. And a manifest edited is a new mirror pod
+ * under the same name: the old directory answers for the old pod while it
+ * is kept, and for nobody once it is let go -- not with the new manifest's
+ * labels. */
+static void test_a_deleted_static_pod_is_kept_by_its_hash(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read_under, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_A, "1", "etcd", HASH_A))));
+    pod_identity old_dir = id_of("kube-system", "etcd-node1", HASH_A);
+    CHECK(m.known(m.ud, &old_dir));
+
+    g_read_uid = HASH_A;
+    podcache_remove(pc, UUID_A);
+    CHECK(m.known(m.ud, &old_dir));
+    CHECK_STR(m.label(m.ud, &old_dir, "component"), "etcd");
+
+    CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_B, "2", "etcd-new", HASH_B))));
+    pod_identity new_dir = id_of("kube-system", "etcd-node1", HASH_B);
+    CHECK_STR(m.label(m.ud, &new_dir, "component"), "etcd-new");
+    CHECK_STR(m.label(m.ud, &old_dir, "component"), "etcd");
+
+    g_read_uid = HASH_B;
+    podcache_reap(pc);
+    CHECK(!m.known(m.ud, &old_dir));
+    CHECK(m.label(m.ud, &old_dir, "component") == nullptr);
+    CHECK_STR(m.label(m.ud, &new_dir, "component"), "etcd-new");
+
+    g_read_uid = nullptr;
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Written down and taken back across a restart, a static pod is kept while
+ * its files are read under its hash, and answers for its directory -- the
+ * mirror pod's manifest hash written down with it even when its other
+ * annotations were too many to keep. */
+static void test_a_recalled_static_pod_answers_for_its_hash(void)
+{
+    arena a;
+    arena_init(&a, 16384);
+    podcache_config cfg = { .max_labels_per_pod = 1, .max_pods = 16 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"kube-system\","
+                         "\"name\":\"etcd-node1\",\"resourceVersion\":\"1\","
+                         "\"labels\":{\"component\":\"etcd\"},\"annotations\":{"
+                         "\"a.example/first\":\"x\",\"kubernetes.io/config.hash\":\"" HASH_A "\","
+                         "\"kubernetes.io/config.mirror\":\"" HASH_A "\"}}}")));
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(pc, &saved) == 0);
+
+    podcache *back = fresh(false);
+    CHECK(back != nullptr);
+    if (back) {
+        podcache_set_in_use(back, files_read_under, nullptr);
+        g_read_uid = HASH_A;
+        CHECK_U64(podcache_recall(back, saved.p, saved.len), 1);
+        podcache_set_synced(back, true);
+        podcache_reap(back);
+        pod_meta m;
+        podcache_pod_meta(back, &m);
+        pod_identity dir = id_of("kube-system", "etcd-node1", HASH_A);
+        CHECK(m.known(m.ud, &dir));
+        CHECK_STR(m.label(m.ud, &dir, "component"), "etcd");
+        g_read_uid = nullptr;
+        podcache_free(back);
+    }
+    buf_free(&saved);
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 /* A deleted pod is kept while its files are read, and let go once they are
  * not: when podcache_reap asks, with no other pod deleted to ask for it. And
  * the ended pods given up to make room are kept the same way, under the same
@@ -1342,6 +1452,10 @@ void suite_podcache(void)
     test_run("podcache/older-update-ignored", test_older_update_is_ignored);
     test_run("podcache/sweep-respects-watermark", test_sweep_keeps_what_the_snapshot_could_not_know);
     test_run("podcache/static-pod-name-fallback", test_static_pod_falls_back_to_name);
+    test_run("podcache/a-deleted-static-pod-is-kept-by-its-hash",
+             test_a_deleted_static_pod_is_kept_by_its_hash);
+    test_run("podcache/a-recalled-static-pod-answers-for-its-hash",
+             test_a_recalled_static_pod_answers_for_its_hash);
     test_run("podcache/node-and-address-indexes", test_node_and_address_indexes);
     test_run("podcache/ended-pod-gives-up-its-address", test_an_ended_pod_gives_up_its_address);
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);

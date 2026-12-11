@@ -331,6 +331,19 @@ distinguish "no" from "not yet": a rule that asks about a label the agent
 cannot see yet holds the *file* aside -- unread, its offset remembered -- while
 routing never waits for anything.
 
+**A restart routes by labels it can see.** Until the first pod list of a run
+arrives, no pod's labels are known -- not even those of a pod the last run
+knew, which may have changed while the agent was down. A file whose records
+only a rule that asks about its pod would deliver -- a label route ahead of a
+drop, or ahead of no rule at all -- waits unread, its position kept, until the
+list says what the pod is. Read before it, the lines the pod wrote while the
+agent was down would be routed as if it had no labels, and dropped. A file
+the rules settle without the pod -- a path that is dropped, a route that
+takes everything -- is read or left at once, as ever. So is one that a route
+behind the label's delivers from, once `startup_grace` is over: with neither
+an apiserver nor a control plane answering, its records go where that route
+sends them, as enrichment never blocks.
+
 **What is kept of a pod is bounded, and what is left out is chosen.** A pod's
 labels and annotations are held up to `max_labels_per_pod` of each (32) and
 four kilobytes of each -- annotations are whatever a controller writes, and
@@ -497,9 +510,14 @@ would report an application its own manifest does not mention.
 A static pod's log directory is named after the hash of the manifest the
 kubelet created it from, not after the UID the apiserver gives the mirror pod.
 The two never match, and every pod in a node's control plane is a static pod —
-so the pod cache is asked by namespace and name when the UID misses. Without
-that, none of the above resolves for the control plane, and neither do label
-filters or metadata routing.
+so when the UID misses, the pod cache is asked by that hash, which the mirror
+pod carries in its `kubernetes.io/config.mirror` annotation, and then by
+namespace and name for a mirror pod that does not say. Without that, none of
+the above resolves for the control plane, and neither do label filters or
+metadata routing. A static pod deleted while its files are still read — its
+manifest removed while the agent was behind — is kept by the hash as any pod
+is by its UID, across a restart too; and when a manifest is edited, the old
+pod's last lines keep the old pod's labels, not the new manifest's.
 
 Whatever it resolves to travels with every record from that pod:
 
@@ -2209,6 +2227,9 @@ enrich:
       token_file: /etc/logagent-cp/token
 ```
 
+`endpoint` is required with this source: a configuration that chooses it without one is refused,
+by `-t` too, rather than start agents with no pod metadata.
+
 Three things are worth understanding before choosing it.
 
 *It is not mainly a load fix.* The apiserver cost of the `apiserver` source is the list, and
@@ -2576,8 +2597,9 @@ it held unread with it, and that is said at `warn` and counted in
 
 Routing does the opposite and never waits: an undecidable route rule simply does not match, so
 a record falls through to the next rule instead of being held up by enrichment. The one wait is
-at startup, before the control plane has spoken: a file only such a rule would deliver from is
-held then (see "A remembered rule discards nothing" under
+at startup, before the first pod list and the control plane's documents of the run: a file only
+such a rule would deliver from is held then (see "A restart routes by labels it can see"
+under [Pod metadata](#pod-metadata), and "A remembered rule discards nothing" under
 [Overrides](#overrides-and-the-web-interface)).
 
 ## LogConfigs: per-application configuration by custom resource

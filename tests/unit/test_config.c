@@ -30,6 +30,27 @@ static void reject(const char *text, const char *hint)
         test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
 }
 
+/* An agent told to take its pods from a control plane and not told where it
+ * is has nowhere to subscribe: refused when the document is read, by the
+ * configuration check and the reload alike. Taken, every agent started
+ * without pod metadata, with the documents it remembered in force for good
+ * -- and the check said ok. Turned off, the source asks for nothing. */
+static void test_a_control_plane_source_needs_an_endpoint(void)
+{
+    reject("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n",
+           "enrich.kubernetes.control_plane.endpoint");
+    reject("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n"
+           "    control_plane:\n      token_file: /etc/cp/token\n",
+           "enrich.kubernetes.control_plane.endpoint");
+    config *ok = load("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n"
+                      "    control_plane:\n      endpoint: \"cp:9551\"\n");
+    CHECK(ok != nullptr);
+    config_free(ok);
+    ok = load("enrich:\n  kubernetes:\n    enabled: false\n    source: control_plane\n");
+    CHECK(ok != nullptr);
+    config_free(ok);
+}
+
 /* Credentials in a sink's url are refused when the document is read, and the
  * refusal does not repeat them: the url goes into the agent's log, which is
  * read by more people than a password is meant for. An @ after the host is
@@ -2449,6 +2470,8 @@ static void test_otlp_reload_rules(void)
 
 void suite_config(void)
 {
+    test_run("config/a-control-plane-source-needs-an-endpoint",
+             test_a_control_plane_source_needs_an_endpoint);
     test_run("config/defaults", test_defaults);
     test_run("config/max-pods-said-as-its-default-reloads",
              test_max_pods_said_as_its_default_reloads);
