@@ -93,6 +93,11 @@ uint32_t cpstore_generation(const cpstore *s);
  * must not report readiness on the strength of it. */
 bool cpstore_ready(const cpstore *s);
 
+/* Whether it was answered the last time it asked: read, and still reading.
+ * A replica cut off from the apiserver goes on serving what it last read,
+ * and says so through this. */
+bool cpstore_current(const cpstore *s);
+
 /* The last read or write error, or nullptr. For the web interface to show:
  * "saving does nothing and nobody knows why" is the failure this prevents. */
 const char *cpstore_error(const cpstore *s);

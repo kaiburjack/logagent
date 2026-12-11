@@ -55,6 +55,9 @@ struct cpclient {
      * treated as one it would be resubscribed at the floor for ever, counted
      * nowhere. */
     bool     synced_this_conn;
+    /* The replica this stream is from has said it cannot read the
+     * apiserver, and has not said otherwise since. */
+    bool     replica_unread;
     uint64_t synced_ms; /* when it did */
 
     /* The stream, reassembled into whole lines. */
@@ -213,8 +216,26 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
     metric_inc(cc->m_events);
     cc->last_good_ms = now_mono_ms();
 
-    if (JSTR_IS(type, "KEEPALIVE"))
+    if (JSTR_IS(type, "KEEPALIVE")) {
+        /* A replica that says it cannot read the apiserver: what it sent is
+         * what it last read, and nothing held back from it is a history that
+         * went back while it says so. */
+        const json_value *cur     = json_object_get(ev, "current");
+        bool              unread  = cur && cur->kind == JSON_BOOL && !cur->u.b;
+        if (unread) {
+            uint64_t now = now_mono_ms();
+            docguard_unvouched(&cc->override, now);
+            docguard_unvouched(&cc->logconfig, now);
+        }
+        if (unread && !cc->replica_unread)
+            log_warn("control plane: this replica cannot read the apiserver; what it sends is "
+                     "what it last read, and nothing older than the rules in force is put in "
+                     "force while it says so");
+        else if (!unread && cc->replica_unread)
+            log_info("control plane: this replica reads the apiserver again");
+        cc->replica_unread = unread;
         return;
+    }
 
     /* A kind this build does not know is skipped, not an error. That is what
      * lets the control plane start pushing something else -- routing rules
@@ -436,6 +457,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     buf_reset(&cc->stream);
     buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     cc->synced_this_conn = false;
+    cc->replica_unread   = false;
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);

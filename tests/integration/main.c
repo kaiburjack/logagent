@@ -15642,6 +15642,61 @@ static void scenario_override_from_the_configmap(void)
     env_done(&e);
 }
 
+/* A replica cut off from the apiserver stays ready -- a stale answer beats
+ * none -- and goes on sending what it last read. An agent that holds newer
+ * rules than that took five minutes of older documents for a history that
+ * went back, and rolled its node back to rules every other replica had moved
+ * on from. The replica's keepalives say it cannot read; the agent hears it,
+ * and waits for as long as it lasts. */
+static void scenario_cp_replica_says_it_cannot_read(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    /* At info: the all-clear is said there. */
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK_U64(agent_count(&e, "cannot read the apiserver"), 0);
+
+    /* Cut off: every request to the apiserver goes unanswered. */
+    it_stub_respond(&ce.api, IT_STUB_RESET);
+    bool said = false;
+    for (int i = 0; i < 100 && !said; i++) {
+        said = agent_count(&e, "this replica cannot read the apiserver") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    /* Ready all the while. */
+    CHECK(it_wait_ready(ce.tel, 1000));
+
+    it_stub_respond(&ce.api, 200);
+    said = false;
+    for (int i = 0; i < 100 && !said; i++) {
+        said = agent_count(&e, "this replica reads the apiserver again") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK_U64(agent_count(&e, "this replica cannot read the apiserver"), 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A route that reads the record's content: everything whose message matches
  * the glob is dropped, and everything else from the very same file ships. */
 static void scenario_route_by_message(void)
@@ -29750,6 +29805,7 @@ int main(int argc, char **argv)
              scenario_cp_reload_keeps_a_renamed_sink_annotation);
     test_run("cp: keeps the agents' sink annotation", scenario_cp_keeps_the_agents_sink_annotation);
     test_run("override from the configmap", scenario_override_from_the_configmap);
+    test_run("cp replica says it cannot read", scenario_cp_replica_says_it_cannot_read);
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("cp: a large document is not held on to",

@@ -52,6 +52,8 @@ struct cpstore {
     char     token[8192];
     /* note_error() has said so, and nothing has been read since. */
     bool     erring;
+    /* The last read was not answered with the object, or its absence. */
+    bool     read_failing;
     char     auth[8192 + 16];
 
     char ns[256];
@@ -238,6 +240,7 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
 static void take_read(cpstore *s, const http_response *r)
 {
+    s->read_failing = true;
     if (!r->ok) {
         note_error(s, "cannot read the ConfigMap: %s", r->error ? r->error : "no reply");
         return;
@@ -253,7 +256,8 @@ static void take_read(cpstore *s, const http_response *r)
          * every later save would patch an object that is not there, be
          * refused with a 404, and nothing on this path would ever clear it.
          * Only the announcement is conditional. */
-        bool announce = s->text.len || !s->ready;
+        s->read_failing = false;
+        bool announce   = s->text.len || !s->ready;
         buf_free(&s->text);
         /* Deleted after the last version read of it, and anything of it
          * that comes later comes after the deletion: one past that version
@@ -285,7 +289,7 @@ static void take_read(cpstore *s, const http_response *r)
     }
 
     metric_inc(s->m_reads);
-    (void)adopt(s, r->body, r->body_len);
+    s->read_failing = !adopt(s, r->body, r->body_len);
 }
 
 static void send_held(cpstore *s);
@@ -576,6 +580,11 @@ const char *cpstore_text(const cpstore *s, size_t *len)
 bool cpstore_ready(const cpstore *s)
 {
     return s->ready;
+}
+
+bool cpstore_current(const cpstore *s)
+{
+    return s->ready && !s->read_failing;
 }
 
 const char *cpstore_error(const cpstore *s)

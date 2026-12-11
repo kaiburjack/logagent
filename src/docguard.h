@@ -18,6 +18,12 @@
  * DOCGUARD_PATIENCE_MS, with none as new in all that time, the newest of them
  * is put in force.
  *
+ * Unless the replica sending them cannot read the apiserver: one cut off
+ * from it stays ready -- a stale answer beats none -- and goes on sending
+ * what it last read, which is older than what every other replica has. That
+ * is not a history that went back, and the patience only runs while the
+ * replica vouches for its reads.
+ *
  * No I/O and no clock of its own: the caller says what time it is.
  */
 #ifndef LOGAGENT_DOCGUARD_H
@@ -55,6 +61,11 @@ void docguard_free(docguard *g);
  * unstamped one leaving the version where it was. False: it is older and is
  * held back, kept if it is the newest held back. */
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms);
+
+/* The replica the documents come from says it cannot read the apiserver now:
+ * what it sent is what it last read, not a history that went back. The
+ * patience for anything held back starts again from `now_ms`. */
+void docguard_unvouched(docguard *g, uint64_t now_ms);
 
 /* The newest document held back, once documents have been arriving older
  * than the one in force for the patience: to be put in force now. Its text,

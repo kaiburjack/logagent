@@ -2430,7 +2430,11 @@ carries one past the last version its replica read: a replica that still holds t
 having seen the deletion yet, does not bring the overrides back, and a ConfigMap made again is
 newer than both. One that stays behind is a history that went back —
 etcd restored from a snapshot without `--bump-revision` — and after five minutes in which every
-document was older, the newest of them is put in force, with a warning. The control plane itself
+document was older, the newest of them is put in force, with a warning. Not while the replica
+cannot read the apiserver: one cut off from it stays ready, since a stale answer beats none, and
+goes on sending what it last read. Its keepalives say so, the agent logs it, and the five
+minutes start again for as long as it lasts. Whether it can read is measured by the override
+store's reads, which run every `poll`. The control plane itself
 takes on what a restored etcd says at once, the override ConfigMap and every LogConfig, and
 saves from the page are made against the restored versions.
 

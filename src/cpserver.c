@@ -381,16 +381,25 @@ static void on_logconfig_change(void *ud)
 
 static void keepalive_tick(void *ud)
 {
-    cpserver          *cp   = ud;
-    static const char  ka[] = "{\"type\":\"KEEPALIVE\"}\n";
+    cpserver          *cp      = ud;
+    static const char  ka[]    = "{\"type\":\"KEEPALIVE\"}\n";
+    static const char  stale[] = "{\"type\":\"KEEPALIVE\",\"current\":false}\n";
 
-    /* Two jobs. It re-arms the agent's idle deadline, which is what tells it a
-     * silent connection is still alive; and a write that fails is how a peer
-     * that vanished without a FIN is noticed at all. */
+    /* Three jobs. It re-arms the agent's idle deadline, which is what tells
+     * it a silent connection is still alive; a write that fails is how a peer
+     * that vanished without a FIN is noticed at all; and it says whether
+     * this replica can read the apiserver. One cut off from it stays ready
+     * and goes on sending what it last read, and an agent holding a newer
+     * document must not take that for a history that went back (docguard.h).
+     * The override store's reads are the measure: they run every poll, where
+     * a watch can be silent for minutes and still be well. */
+    bool        current = !cp->overrides || cpstore_current(cp->overrides);
+    const char *say     = current ? ka : stale;
+    size_t      len     = current ? sizeof(ka) - 1 : sizeof(stale) - 1;
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
         subscriber *s = &cp->subs[i];
         if (s->in_use)
-            (void)send_to(s, ka, sizeof(ka) - 1);
+            (void)send_to(s, say, len);
     }
 }
 

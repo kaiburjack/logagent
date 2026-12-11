@@ -54,6 +54,12 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
     return false;
 }
 
+void docguard_unvouched(docguard *g, uint64_t now_ms)
+{
+    if (g->behind)
+        g->behind_since_ms = now_ms;
+}
+
 char *docguard_due(docguard *g, uint64_t now_ms, size_t *len, uint64_t *rv)
 {
     if (!g->behind || !g->older || now_ms - g->behind_since_ms < DOCGUARD_PATIENCE_MS)

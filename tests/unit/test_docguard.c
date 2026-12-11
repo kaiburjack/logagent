@@ -122,6 +122,42 @@ static void test_the_wait_is_counted_from_the_first(void)
     docguard_free(&g);
 }
 
+/* A replica cut off from the apiserver sends what it last read, older than
+ * the document in force, and stays ready. Its documents were put in force
+ * after the patience, rolling the node back to rules every other replica had
+ * moved on from. While it says it cannot read, the wait starts again; once
+ * it vouches for its reads again, it is the patience from there. */
+static void test_a_replica_that_cannot_read_is_waited_for(void)
+{
+    docguard g;
+    docguard_init(&g, 200);
+    docguard_unvouched(&g, 0);
+    CHECK(!g.behind);
+    CHECK(!offer(&g, 100, "frozen", 1000));
+
+    size_t   len = 0;
+    uint64_t rv  = 0;
+    uint64_t t   = 1000;
+    for (int i = 0; i < 60; i++) {
+        t += 20000;
+        docguard_unvouched(&g, t);
+        CHECK(docguard_due(&g, t + 19999, &len, &rv) == nullptr);
+    }
+    CHECK(t > 1000 + 2 * DOCGUARD_PATIENCE_MS);
+    CHECK_U64(g.held, 200);
+
+    /* Vouching again: a history that went back after all, followed on the
+     * patience counted from the last time it said otherwise. */
+    CHECK(docguard_due(&g, t + DOCGUARD_PATIENCE_MS - 1, &len, &rv) == nullptr);
+    char *text = docguard_due(&g, t + DOCGUARD_PATIENCE_MS, &len, &rv);
+    CHECK(text != nullptr);
+    if (text)
+        CHECK_STR(text, "frozen");
+    free(text);
+    CHECK_U64(g.held, 100);
+    docguard_free(&g);
+}
+
 /* An empty document is a real one -- "nothing is overridden any more" -- and
  * is kept and put in force like any other. */
 static void test_an_empty_document_is_one(void)
@@ -150,4 +186,6 @@ void suite_docguard(void)
              test_a_history_that_went_back_is_followed);
     test_run("docguard/the-wait-is-counted-from-the-first", test_the_wait_is_counted_from_the_first);
     test_run("docguard/an-empty-document-is-one", test_an_empty_document_is_one);
+    test_run("docguard/a-replica-that-cannot-read-is-waited-for",
+             test_a_replica_that_cannot_read_is_waited_for);
 }
