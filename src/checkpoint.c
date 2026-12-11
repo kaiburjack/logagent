@@ -202,11 +202,19 @@ static void load(checkpoint *cp)
          * again. Set aside under its own name, and this version starts a
          * file of its own, reading every log from its start: a replay, where
          * taking the node for a new one would skip what was written while
-         * no agent ran. */
+         * no agent ran. Set aside by a second name, so that the file stays
+         * where it is until this start's own replaces it: a start that ends
+         * before its first flush leaves the next one what it found, not a
+         * node that looks as if it was never collected. */
         fclose(f);
-        buf aside = BUF_INIT;
-        if (buf_printf(&aside, "%s.v%d", cp->path, version) != 0 ||
-            rename(cp->path, aside.p) != 0) {
+        buf aside = BUF_INIT, linking = BUF_INIT;
+        bool named = buf_printf(&aside, "%s.v%d", cp->path, version) == 0 &&
+                     buf_printf(&linking, "%s.tmp", aside.p) == 0;
+        if (named)
+            (void)unlink(linking.p);
+        if (!named || link(cp->path, linking.p) != 0 || rename(linking.p, aside.p) != 0) {
+            if (named)
+                (void)unlink(linking.p);
             log_error("checkpoint: %s was written by a newer version (format %d) and could "
                       "not be set aside; its positions are not loaded, every file is read "
                       "from its start, and the file will not be written over",
@@ -218,6 +226,7 @@ static void load(checkpoint *cp)
                       cp->path, version, aside.p);
             cp->dirty = true;
         }
+        buf_free(&linking);
         buf_free(&aside);
         return;
     }

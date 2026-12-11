@@ -1369,8 +1369,52 @@ static void test_a_newer_file_is_set_aside(void)
     unlink(aside);
 }
 
+/* Set aside, the newer file stays where it is until this start's own file
+ * replaces it. A start that ends before its first flush -- a sink that cannot
+ * be built, a probe that kills it in the grace -- leaves the next one what it
+ * found, not a node that looks as if it was never collected. */
+static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
+{
+    char path[512], aside[540];
+    scratch_path(path, sizeof(path));
+    snprintf(aside, sizeof(aside), "%s.v3", path);
+    static const char newer[] = "logagent-positions 3\n1 2 3 4 5 /var/log/pods/x/app/0.log\n";
+    FILE *f = fopen(path, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(newer, f);
+        fclose(f);
+    }
+
+    checkpoint *died = checkpoint_open(path); /* and never flushes */
+    CHECK(died != nullptr);
+    checkpoint *next = checkpoint_open(path);
+    CHECK(next != nullptr);
+    if (!died || !next) {
+        checkpoint_close(died);
+        checkpoint_close(next);
+        return;
+    }
+    CHECK(checkpoint_existed(next));
+    const char *kept = slurp(aside);
+    CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+
+    CHECK(checkpoint_flush(next) == 0);
+    const char *own = slurp(path);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+    kept = slurp(aside);
+    CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+
+    checkpoint_close(died);
+    checkpoint_close(next);
+    unlink(path);
+    unlink(aside);
+}
+
 void suite_checkpoint(void)
 {
+    test_run("checkpoint/a-newer-file-outlives-a-start-that-writes-nothing",
+             test_a_newer_file_outlives_a_start_that_writes_nothing);
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
     test_run("checkpoint/gc-does-not-take-unseen-for-gone", test_gc_does_not_take_unseen_for_gone);
     test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
