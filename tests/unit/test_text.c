@@ -589,20 +589,58 @@ static void test_every_voice_after_every_other(void)
     }
 
     /* Bare prose after every voice. */
-    const char *prose = "   Hello! just some words with no format at all";
+    const char *bare = "   Hello! just some words with no format at all";
     for (size_t h = 0; h < _Countof(V); h++) {
         parsed_line pl = { 0 };
-        pl.msg     = prose;
-        pl.msg_len = strlen(prose);
+        pl.msg     = bare;
+        pl.msg_len = strlen(bare);
         arena_reset(a);
-        text_mode won = text_detect(a, &cfg, prose, strlen(prose), &pl, V[h].mode);
+        text_mode won = text_detect(a, &cfg, bare, strlen(bare), &pl, V[h].mode);
         if (won != TEXT_NONE)
-            fprintf(stderr, "  %s then prose: claimed as %s\n", V[h].name,
-                    text_mode_name(won));
+            fprintf(stderr, "  %s then prose: claimed as %s\n", V[h].name, text_mode_name(won));
         CHECK(won == TEXT_NONE);
         CHECK(!pl.matched);
         CHECK(pl.severity == LOG_SEV_UNKNOWN);
-        CHECK(pl.msg == prose && pl.msg_len == strlen(prose));
+        CHECK(pl.msg == bare && pl.msg_len == strlen(bare));
+    }
+
+    /* And lines shaped like the voices a settled mode reads beyond what the
+     * chain does -- winston's "level: message" and a runtime's Error-led
+     * head are a settled node stream's, and in another stream a sentence --
+     * read after every voice as the chain reads them with none: what a
+     * stream showed before, which a restart or a rotation forgets, does not
+     * change how a line is read. */
+    static const char *const LIKE[] = {
+        "warn: disk low",
+        "error: the build failed, see above",
+        "note: retrying in 5s",
+        "TypeError: Cannot read properties of undefined (reading 'name')",
+    };
+    for (size_t p = 0; p < _Countof(LIKE); p++) {
+        const char *line = LIKE[p];
+        size_t      n    = strlen(line);
+        parsed_line base = { 0 };
+        base.msg         = line;
+        base.msg_len     = n;
+        arena_reset(a);
+        text_mode chain = text_detect(a, &cfg, line, n, &base, TEXT_NONE);
+        char      want[256];
+        snprintf(want, sizeof(want), "%.*s", (int)base.msg_len, base.msg);
+        for (size_t h = 0; h < _Countof(V); h++) {
+            parsed_line pl = { 0 };
+            pl.msg         = line;
+            pl.msg_len     = n;
+            arena_reset(a);
+            text_mode won = text_detect(a, &cfg, line, n, &pl, V[h].mode);
+            bool      same = won == chain && pl.matched == base.matched &&
+                        pl.severity == base.severity && pl.msg_len == strlen(want) &&
+                        memcmp(pl.msg, want, pl.msg_len) == 0;
+            if (!same)
+                fprintf(stderr, "  %s then \"%s\": %s, severity %d; with none: %s, severity %d\n",
+                        V[h].name, line, text_mode_name(won), (int)pl.severity,
+                        text_mode_name(chain), (int)base.severity);
+            CHECK(same);
+        }
     }
 }
 

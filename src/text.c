@@ -3562,17 +3562,20 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
      * a claim it makes must be the same answer the chain would have reached.
      * logfmt, the one shape-forgiving parser, therefore keeps its pairs-
      * through-and-through gate even as a hint, or the first prose line with
-     * a stray equals sign would hold the memo forever; every other mode's
+     * a stray equals sign would hold the memo forever; node claims only what
+     * its probe in the chain does, and not the voices its settled mode adds,
+     * which prose can imitate and which a restart, a rotation or a new
+     * container's file would then read otherwise; every other mode's
      * parser only claims its own shapes (the cascades -- istio, zerolog,
      * go -- claim their closed set of companion voices, each read as
      * itself). A declined hint falls through to the full chain, which is
      * how a container that changes its voice is re-detected on the very
      * line that changed. */
     if (hint != TEXT_NONE && hint != TEXT_AUTO) {
-        bool won = hint == TEXT_LOGFMT
-                       ? line_is_pairs(line, len) &&
-                             parse_logfmt_line(scratch, cfg, line, len, out)
-                       : text_parse(hint, scratch, cfg, line, len, out);
+        bool won = hint == TEXT_LOGFMT ? line_is_pairs(line, len) &&
+                                             parse_logfmt_line(scratch, cfg, line, len, out)
+                   : hint == TEXT_NODE ? parse_node_probe(scratch, cfg, line, len, out)
+                                       : text_parse(hint, scratch, cfg, line, len, out);
         if (won)
             return hint;
     }
