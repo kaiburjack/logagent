@@ -1231,29 +1231,43 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
         return e == ENOENT;
     }
 
+    /* Why it could not be taken back, said with what it is: the callers can
+     * only say that it was not. A file past what its document may be was
+     * never written so by this agent and is counted with the volume's
+     * failures; memory is not the volume's. */
     char chunk[4096];
-    bool ok = true;
+    int  failed = 0; /* an errno, or -1 for too large, -2 for no memory */
     for (;;) {
         ssize_t r = read(fd, chunk, sizeof(chunk));
         if (r < 0) {
             if (errno == EINTR)
                 continue;
-            ok = false;
+            failed = errno;
             break;
         }
         if (r == 0)
             break;
-        if (out->len + (size_t)r > max_bytes || buf_append(out, chunk, (size_t)r) != 0) {
-            ok = false;
+        if (out->len + (size_t)r > max_bytes) {
+            failed = -1;
+            break;
+        }
+        if (buf_append(out, chunk, (size_t)r) != 0) {
+            failed = -2;
             break;
         }
     }
     close(fd);
-    if (!ok)
+    if (failed == -1)
+        log_warn("%s: %s is larger than the %zu bytes it may be", what, path, max_bytes);
+    else if (failed == -2)
+        log_warn("%s: no memory to read %s back", what, path);
+    else if (failed)
+        log_warn("%s: cannot read %s: %s", what, path, strerror(failed));
+    if (failed && failed != -2)
         checkpoint_count_failure(a->cp);
-    if (ok && rv)
+    if (!failed && rv)
         *rv = document_version(out);
-    return ok;
+    return !failed;
 }
 
 /* Installs a document, or keeps the one already running, and says whether

@@ -14531,6 +14531,62 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     env_done(&e);
 }
 
+/* A remembered pods file past what one may be -- not one this agent wrote --
+ * is not taken back, and the agent says why rather than only that it could
+ * not: larger than it may be. Counted with the volume's failures, as a file
+ * that was there at startup and could not be read. */
+static void scenario_k8s_a_pods_file_too_large_says_so(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char pods[PATH_MAX];
+    snprintf(pods, sizeof(pods), "%s.pods", e.positions);
+    FILE *f = fopen(pods, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        static char block[65536];
+        memset(block, 'x', sizeof(block));
+        for (int i = 0; i < 257; i++)
+            CHECK(fwrite(block, 1, sizeof(block), f) == sizeof(block));
+        fclose(f);
+    }
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK_U64(agent_count(&e, "is larger than the 16777216 bytes it may be"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_checkpoint_write_failures_total"), 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* And across a crash. A pod deleted while the agent was down -- or before it
  * had read all the pod wrote, and then the agent died -- is in no list the
  * agent starts from again. What it knew of the pod is written down beside
@@ -29927,6 +29983,7 @@ int main(int argc, char **argv)
              scenario_cp_ended_pods_leave_room_for_live_ones);
     test_run("k8s: a pod deleted across a crash keeps its labels",
              scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
+    test_run("k8s: a pods file too large says so", scenario_k8s_a_pods_file_too_large_says_so);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
     test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);
