@@ -649,7 +649,7 @@ of into memory -- see [Backpressure](#backpressure).
 
 | setting | applies to | meaning |
 |---|---|---|
-| `name` | all | how routes refer to it |
+| `name` | all | how routes refer to it: letters, digits, `.`, `_` and `-`, shorter than 32 characters, and not `none` |
 | `type` | all | `stdout`, `loki`, `cloud_logging`, `elasticsearch` or `otlp` |
 | `queue_records`, `queue_bytes` | all | the bound on what may wait; one batch when neither is set here or under `buffer` |
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |

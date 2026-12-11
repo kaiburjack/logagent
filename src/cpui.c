@@ -490,8 +490,8 @@ static config *known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t n
         while (p && *p) {
             const char *comma = strchr(p, ',');
             size_t      len   = comma ? (size_t)(comma - p) : strlen(p);
-            if (len && len < 128) {
-                char one[128];
+            if (config_sink_name_ok(p, len)) {
+                char one[CONFIG_NAME_MAX];
                 memcpy(one, p, len);
                 one[len] = '\0';
                 name_set_add(&set, one);

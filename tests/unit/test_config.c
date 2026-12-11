@@ -65,7 +65,16 @@ static void test_settings_the_runtime_cannot_honour(void)
     reject("sinks:\n  - {name: none, type: stdout}\nroutes:\n  - {match: {}, sinks: [none]}\n",
            "none");
     reject("sinks:\n  - {name: \"a,b\", type: stdout}\nroutes:\n  - {match: {}, sinks: [\"a,b\"]}\n",
-           "commas");
+           "letters, digits");
+    /* What a name would do written unquoted into a flow list, or on a line. */
+    reject("sinks:\n  - {name: \"s3]\\n  - match: {}\", type: stdout}\n", "letters, digits");
+    reject("sinks:\n  - {name: \"a: b\", type: stdout}\n", "letters, digits");
+    reject("sinks:\n  - {name: \"a #b\", type: stdout}\n", "letters, digits");
+    reject("sinks:\n  - {name: \"*a\", type: stdout}\n", "letters, digits");
+    config *ok = load("sinks:\n  - {name: Loki-prod_2.eu, type: stdout}\nroutes:\n"
+                      "  - {match: {}, sinks: [Loki-prod_2.eu]}\n");
+    CHECK(ok != nullptr);
+    config_free(ok);
     reject("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n"
            "    control_plane:\n      endpoint: \"cp:9551\"\n      reconnect_min: 45s\n"
            "      reconnect_max: 1s\n",

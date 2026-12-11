@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
 #include "cpclient.h"
 #include "log.h"
 #include "metrics.h"
@@ -466,6 +467,29 @@ static bool token_ok(cpserver *cp, const http_request *r)
     return diff == 0;
 }
 
+/* Keeps of a reported list only what can name a sink. Anything that holds the
+ * token and a pod's address reports what it likes, and the page offers it as
+ * a sink and writes it into the override document when it is picked. */
+static void keep_sink_names(char *list)
+{
+    char       *w = list;
+    const char *p = list;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t      len   = comma ? (size_t)(comma - p) : strlen(p);
+        if (config_sink_name_ok(p, len)) {
+            if (w != list)
+                *w++ = ',';
+            memmove(w, p, len);
+            w += len;
+        }
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    *w = '\0';
+}
+
 static http_route_result subscribe(void *ud, const http_request *r, http_conn *c)
 {
     cpserver *cp = ud;
@@ -562,8 +586,8 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
      * choice the page offers, which is the same as an agent that is not
      * connected. */
     s->sinks[0] = '\0';
-    if (r->query)
-        (void)url_query_get(r->query, r->query_len, "sinks", s->sinks, sizeof(s->sinks));
+    if (r->query && url_query_get(r->query, r->query_len, "sinks", s->sinks, sizeof(s->sinks)))
+        keep_sink_names(s->sinks);
     cp->sub_count++;
     metric_set(cp->m_subscribers, cp->sub_count);
     metric_inc(cp->m_connects_ok);

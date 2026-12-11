@@ -17589,6 +17589,51 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
     env_done(&e);
 }
 
+/* A sink name is what a subscriber's query says it is, and anything holding
+ * the token from a pod's address can subscribe. The page offers each name as
+ * a box to tick and writes the ticked ones into the override document, so a
+ * name that closes the flow list and goes on to a line of its own -- here a
+ * catch-all drop, commented shut -- is a rule of the subscriber's choosing in
+ * the document of an operator who ticked it. Such a name is not offered, the
+ * plain one beside it is, and the form quotes what it writes. */
+static void scenario_cp_ui_offers_no_planted_sink_name(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+    static const char req[] =
+        "GET /v1/subscribe?node=test-node&sinks=s3%5D%0A%20%20-%20match%3A%20%7Bnamespace%3A%20"
+        "%22%2A%22%7D%0A%20%20%20%20action%3A%20drop%20%23,plain-1 HTTP/1.1\r\n"
+        "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
+    int fd = it_dial(ce.fan);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(write(fd, req, sizeof(req) - 1) == (ssize_t)(sizeof(req) - 1));
+        CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 1, 8000));
+        char *body = it_http_get(ce.ui, "/api/state");
+        CHECK(body != nullptr);
+        if (body) {
+            CHECK(strstr(body, "\"plain-1\"") != nullptr);
+            CHECK(strstr(body, "s3]") == nullptr);
+            CHECK(strstr(body, "action: drop") == nullptr);
+            free(body);
+        }
+        close(fd);
+    }
+    char *page = it_http_get(ce.ui, "/");
+    CHECK(page != nullptr);
+    if (page) {
+        CHECK(strstr(page, "picked.map(yamlScalar)") != nullptr);
+        free(page);
+    }
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_cp_ui_state_describes_the_rules(void)
 {
     env e;
@@ -30250,6 +30295,7 @@ int main(int argc, char **argv)
     test_run("cp a failed page does not inflate the next list",
              scenario_cp_a_failed_page_does_not_inflate_the_next_list);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
+    test_run("ui offers no planted sink name", scenario_cp_ui_offers_no_planted_sink_name);
     test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
     test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
     test_run("ui refuses what a page elsewhere sends",

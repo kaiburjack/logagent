@@ -598,6 +598,10 @@ uint64_t sink_batch_bytes(const sink_config *s);
 /* Index of a sink by name, or -1. */
 int config_sink_index(const config *c, const char *name);
 
+/* Whether `len` bytes at `name` can name a sink: letters, digits, '.', '_'
+ * and '-', shorter than CONFIG_NAME_MAX, and not "none". */
+bool config_sink_name_ok(const char *name, size_t len);
+
 /* ---------------------------------------------------------------- overlay --
  *
  * Routing rules pushed from the control plane, consulted before the ones the

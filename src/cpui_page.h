@@ -787,7 +787,7 @@ static const char CPUI_PAGE[] =
     "    var picked=[].slice.call(document.querySelectorAll('.sk:checked')).map(function(i){\n"
     "      return i.value});\n"
     "    if(!picked.length){say($('addmsg'),'bad','Choose at least one sink, or drop.');return}\n"
-    "    tail='    sinks: ['+picked.join(', ')+']';\n"
+    "    tail='    sinks: ['+picked.map(yamlScalar).join(', ')+']';\n"
     "  }\n"
     "  var pri=parseInt($('f-pri').value,10)||0;\n"
     "  if(pri>0)tail='    priority: '+pri+'\\n'+tail;\n"

@@ -1726,12 +1726,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
                  CONFIG_NAME_MAX);
             return false;
         }
-        /* The pod annotation names sinks by these, separated by commas or
-         * spaces, and reads "none" as nowhere: a sink so named or so spelled
-         * could not be asked for. */
-        if (strcmp(s->name, "none") == 0 || strpbrk(s->name, ", \t")) {
-            berr(b, item->line, "%s.name \"%s\" cannot be named by the sink annotation: "
-                                "\"none\", commas and spaces are reserved",
+        if (!config_sink_name_ok(s->name, strlen(s->name))) {
+            berr(b, item->line, "%s.name \"%s\" cannot be named everywhere a sink is: letters, "
+                                "digits, '.', '_' and '-' only, and not \"none\"",
                  path, s->name);
             return false;
         }
@@ -2478,6 +2475,26 @@ config *config_hold(config *c)
     if (c)
         c->holds++;
     return c;
+}
+
+/* The pod annotation names sinks separated by commas or spaces and reads
+ * "none" as nowhere; an agent reports its sinks to the control plane as one
+ * comma-separated query parameter; and the control plane's page writes the
+ * names it was told into a YAML flow list. A name any of them could not carry
+ * whole could not be asked for, and one the control plane were told could
+ * write a document of its own choosing -- so a name is a plain word, and what
+ * a subscriber reports is held to the same. */
+bool config_sink_name_ok(const char *name, size_t len)
+{
+    if (len == 0 || len >= CONFIG_NAME_MAX || (len == 4 && memcmp(name, "none", 4) == 0))
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
 }
 
 int config_sink_index(const config *c, const char *name)

@@ -117,16 +117,16 @@ spec:
                         maxItems: 8
                         items:
                           # A sink name is whatever the agents' ConfigMap
-                          # called it, and config.c constrains only its length
-                          # and the characters the sink annotation reserves --
-                          # a comma, a space, a tab, and the word "none". A
-                          # narrower pattern here refused a route to a sink
-                          # the cluster demonstrably has, before the compiler
-                          # ever saw it.
+                          # called it, which config.c holds to letters,
+                          # digits, '.', '_' and '-'. The same here, and no
+                          # narrower: a narrower pattern refuses a route to a
+                          # sink the cluster demonstrably has, before the
+                          # compiler ever sees it. "none" is the compiler's to
+                          # refuse.
                           type: string
                           minLength: 1
                           maxLength: 31
-                          pattern: '^[^,\s]+$'
+                          pattern: '^[A-Za-z0-9._-]+$'
                       action:
                         type: string
                         enum: [drop]
