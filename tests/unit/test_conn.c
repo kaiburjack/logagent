@@ -155,7 +155,7 @@ static void test_a_name_is_asked_again_past_a_live_connection(void)
             close(old_l);
         return;
     }
-    conn_set_resolver(resolve_moved);
+    conn_set_resolver(resolve_moved, nullptr);
     g_moved_to = "127.0.0.2";
 
     evloop     *loop = loop_new();
@@ -194,7 +194,7 @@ static void test_a_name_is_asked_again_past_a_live_connection(void)
     conn_free(live);
     if (loop)
         loop_free(loop);
-    conn_set_resolver(nullptr);
+    conn_set_resolver(nullptr, nullptr);
     if (old_l >= 0)
         close(old_l);
     close(new_l);
@@ -251,7 +251,7 @@ static void test_a_resolver_failure_keeps_a_live_name(void)
         printf("  (skipped: cannot listen on 127.0.0.2)\n");
         return;
     }
-    conn_set_resolver(resolve_flaky);
+    conn_set_resolver(resolve_flaky, nullptr);
     g_dns_down = false;
 
     evloop     *loop = loop_new();
@@ -289,10 +289,153 @@ static void test_a_resolver_failure_keeps_a_live_name(void)
     conn_free(live);
     if (loop)
         loop_free(loop);
-    conn_set_resolver(nullptr);
+    conn_set_resolver(nullptr, nullptr);
     g_dns_down = false;
     if (l >= 0)
         close(l);
+}
+
+/* "twins.conn.test" is two addresses, 127.0.0.2 and 127.0.0.3, in that
+ * order: a list built here, which only its own release can free. */
+typedef struct {
+    struct addrinfo    ai; /* first: the node is freed through it */
+    struct sockaddr_in sin;
+} twin_node;
+
+static void release_twins(struct addrinfo *ai)
+{
+    while (ai) {
+        struct addrinfo *next = ai->ai_next;
+        free(ai);
+        ai = next;
+    }
+}
+
+static int resolve_twins(const char *host, const char *service, const struct addrinfo *hints,
+                         struct addrinfo **res)
+{
+    (void)hints;
+    if (strcmp(host, "twins.conn.test") != 0)
+        return EAI_NONAME;
+    static const char *const at[] = { "127.0.0.2", "127.0.0.3" };
+    struct addrinfo          *head = nullptr, **tail = &head;
+    for (size_t i = 0; i < _Countof(at); i++) {
+        twin_node *n = calloc(1, sizeof(*n));
+        if (!n) {
+            release_twins(head);
+            return EAI_MEMORY;
+        }
+        n->sin.sin_family  = AF_INET;
+        n->sin.sin_port    = htons((uint16_t)atoi(service));
+        (void)inet_pton(AF_INET, at[i], &n->sin.sin_addr);
+        n->ai.ai_family    = AF_INET;
+        n->ai.ai_socktype  = SOCK_STREAM;
+        n->ai.ai_protocol  = IPPROTO_TCP;
+        n->ai.ai_addr      = (struct sockaddr *)&n->sin;
+        n->ai.ai_addrlen   = sizeof(n->sin);
+        *tail              = &n->ai;
+        tail               = &n->ai.ai_next;
+    }
+    *res = head;
+    return 0;
+}
+
+/* Runs the loop until the connection is up or has failed, with its timer. */
+static conn_state settle_all(evloop *loop, conn *c, int closer)
+{
+    for (int i = 0; i < 400; i++) {
+        conn_state st = conn_state_of(c);
+        if (st == CONN_READY || st == CONN_FAILED)
+            return st;
+        /* A peer that is no TLS server: it takes the connection and hangs up. */
+        int fd = accept(closer, nullptr, nullptr);
+        if (fd >= 0)
+            close(fd);
+        loop_run_once(loop, 10);
+        conn_tick(c, now_mono_ms());
+    }
+    return conn_state_of(c);
+}
+
+/* A connection the listener has waiting, taken and let go: whether there was one. */
+static bool reached(int l)
+{
+    int fd = accept(l, nullptr, nullptr);
+    if (fd < 0)
+        return false;
+    close(fd);
+    return true;
+}
+
+/* A name with two addresses, the first of which takes TCP and fails TLS --
+ * a node whose certificate expired, a proxy that speaks plain HTTP there.
+ * The handshake's failure is the address's: the next attempt goes to the
+ * second address, and one that times out in the handshake there sends the
+ * one after back to the first. Counted only for a refused or timed-out
+ * connect, every attempt went to the first address for ever, the second
+ * never dialled. */
+static void test_a_failed_handshake_moves_on_to_the_next_address(void)
+{
+    if (!conn_tls_available()) {
+        printf("  (skipped: a build without TLS)\n");
+        return;
+    }
+    uint16_t port   = 0;
+    int      first  = listen_at("127.0.0.2", &port);
+    int      second = first >= 0 ? listen_at("127.0.0.3", &port) : -1;
+    if (first < 0 || second < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2 and 127.0.0.3 on one port)\n");
+        if (first >= 0)
+            close(first);
+        return;
+    }
+    CHECK(fcntl(first, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(fcntl(second, F_SETFL, O_NONBLOCK) == 0);
+    conn_set_resolver(resolve_twins, release_twins);
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host               = "twins.conn.test",
+                         .port               = port,
+                         .tls                = true,
+                         .insecure           = true,
+                         .connect_timeout_ms = 300 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        /* The first address hangs up in the handshake. */
+        (void)conn_open(c);
+        CHECK(settle_all(loop, c, first) == CONN_FAILED);
+        CHECK(strstr(conn_error(c), "at 127.0.0.2 (address 1 of 2)") != nullptr);
+        conn_close(c);
+        CHECK(!reached(second));
+
+        /* The next attempt goes to the second, which never answers the
+         * handshake: out of time there. */
+        (void)conn_open(c);
+        CHECK(settle_all(loop, c, -1) == CONN_FAILED);
+        CHECK(reached(second));
+        CHECK(!reached(first));
+        CHECK(strstr(conn_error(c), "TLS handshake") != nullptr);
+        /* Counted in this attempt's order, which starts where the last left off. */
+        CHECK(strstr(conn_error(c), "at 127.0.0.3 (address 1 of 2)") != nullptr);
+        conn_close(c);
+
+        /* And the one after that is back at the first. */
+        (void)conn_open(c);
+        CHECK(settle_all(loop, c, first) == CONN_FAILED);
+        CHECK(strstr(conn_error(c), "at 127.0.0.2 (address 1 of 2)") != nullptr);
+        CHECK(!reached(second));
+        conn_close(c);
+    }
+    conn_free(c);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    close(first);
+    close(second);
+    /* The handshakes set up the process's crypto, which the agent gives back
+     * at exit; so does this case, which is a process of its own. */
+    conn_crypto_free();
 }
 
 /* A server that takes connections and answers each request on them with a
@@ -424,6 +567,8 @@ void suite_conn(void)
     test_run("conn/a-name-is-asked-again-past-a-live-connection",
              test_a_name_is_asked_again_past_a_live_connection);
     test_run("conn/a-resolver-failure-keeps-a-live-name", test_a_resolver_failure_keeps_a_live_name);
+    test_run("conn/a-failed-handshake-moves-on-to-the-next-address",
+             test_a_failed_handshake_moves_on_to_the_next_address);
     test_run("conn/a-worn-connection-is-let-go-between-requests",
              test_a_worn_connection_is_let_go_between_requests);
 }

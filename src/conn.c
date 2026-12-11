@@ -108,11 +108,13 @@ typedef struct {
 } dns_entry;
 
 static dns_entry      g_dns[DNS_CACHE_SIZE];
-static conn_resolver *g_resolve = getaddrinfo;
+static conn_resolver         *g_resolve = getaddrinfo;
+static conn_resolver_release *g_release = freeaddrinfo;
 
-void conn_set_resolver(conn_resolver *fn)
+void conn_set_resolver(conn_resolver *fn, conn_resolver_release *release)
 {
     g_resolve = fn ? fn : getaddrinfo;
+    g_release = release ? release : freeaddrinfo;
 }
 static unsigned  g_dns_next; /* round-robin eviction */
 
@@ -227,7 +229,7 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: %s", host, gai_strerror(rc));
         if (res)
-            freeaddrinfo(res);
+            g_release(res);
         /* The resolver failing is not the name going away. Connections are
          * standing on these addresses, and while that is so they are what
          * the next one is given -- asked about again once the window a
@@ -279,7 +281,7 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
             e->first = e->count;
         e->count++;
     }
-    freeaddrinfo(res);
+    g_release(res);
     if (!e->count) {
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: no IPv4 or IPv6 address", host);
@@ -340,6 +342,17 @@ static void addr_text(const dns_addr *a, char *out, size_t cap)
         str_copy(out, cap, "?");
 }
 
+/* " at <address> (address i of n)" for a name with more than one, else "". */
+static void at_address(const dns_addr *a, uint32_t i, uint32_t n, char *out, size_t cap)
+{
+    out[0] = '\0';
+    if (n < 2)
+        return;
+    char addr[INET6_ADDRSTRLEN];
+    addr_text(a, addr, sizeof(addr));
+    snprintf(out, cap, " at %s (address %u of %u)", addr, (unsigned)i + 1, (unsigned)n);
+}
+
 /* ----------------------------------------------------------------- conn -- */
 
 struct conn {
@@ -394,6 +407,21 @@ struct conn {
 
 LA_PRINTF(2, 3) static void fail(conn *c, const char *fmt, ...);
 static void now_ready(conn *c);
+
+/* The address this attempt reached failed it after the connect: out of time,
+ * or a TLS handshake the peer closed, refused or never answered. That is the
+ * address's failure as much as a refused connect is, and the next attempt
+ * starts at the one after it -- a name whose first address takes TCP and
+ * fails TLS would otherwise have every attempt start and end there, its
+ * other addresses never dialled. `at` says which address it was. */
+static void attempt_failed_here(conn *c, char *at, size_t cap)
+{
+    at[0] = '\0';
+    if (c->addr_at >= c->addr_count)
+        return;
+    dns_failed(c->host, c->port, &c->addrs[c->addr_at]);
+    at_address(&c->addrs[c->addr_at], c->addr_at, c->addr_count, at, cap);
+}
 
 static void fail(conn *c, const char *fmt, ...)
 {
@@ -685,7 +713,8 @@ static void tls_stop(conn *c)
 
 static void tls_pump_handshake(conn *c)
 {
-    int ret = mbedtls_ssl_handshake(&c->ssl);
+    char at[96];
+    int  ret = mbedtls_ssl_handshake(&c->ssl);
     if (ret == 0) {
         c->io_want_read  = false;
         c->io_want_write = false;
@@ -696,7 +725,8 @@ static void tls_pump_handshake(conn *c)
                  * whatever it is, it is not what the caller is about to
                  * write -- so say so here rather than let a framing error
                  * arrive as a puzzle three layers up. */
-                fail(c, "%s did not agree to %s over ALPN", c->host, c->alpn[0]);
+                attempt_failed_here(c, at, sizeof(at));
+                fail(c, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0], at);
                 return;
             }
             log_debug("conn: TLS established with %s (%s, %s, alpn %s)", c->host,
@@ -721,9 +751,10 @@ static void tls_pump_handshake(conn *c)
         return;
     }
 
+    attempt_failed_here(c, at, sizeof(at));
     if (ret == MBEDTLS_ERR_SSL_CONN_EOF) {
-        fail(c, "%s closed the connection during the TLS handshake (is it speaking TLS?)",
-             c->host);
+        fail(c, "%s closed the connection during the TLS handshake (is it speaking TLS?)%s",
+             c->host, at);
         return;
     }
     if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
@@ -733,11 +764,11 @@ static void tls_pump_handshake(conn *c)
             char *nl = strchr(why, '\n');
             if (nl)
                 *nl = '\0';
-            fail(c, "certificate for %s rejected: %s", c->host, why);
+            fail(c, "certificate for %s rejected: %s%s", c->host, why, at);
             return;
         }
     }
-    fail(c, "TLS handshake with %s: %s", c->host, tls_strerror(ret));
+    fail(c, "TLS handshake with %s: %s%s", c->host, tls_strerror(ret), at);
 }
 
 bool conn_tls_available(void)
@@ -1053,18 +1084,11 @@ void conn_tick(conn *c, uint64_t now_ms)
     if (now_ms < c->deadline_ms)
         return;
 
-    /* Out of time at this address: the next attempt starts at the one after. */
+    /* Out of time at this address, connecting or in the handshake: the next
+     * attempt starts at the one after. */
     bool connecting = c->state == CONN_CONNECTING;
-    char at[96]     = "";
-    if (connecting && c->addr_at < c->addr_count) {
-        dns_failed(c->host, c->port, &c->addrs[c->addr_at]);
-        if (c->addr_count > 1) {
-            char addr[INET6_ADDRSTRLEN];
-            addr_text(&c->addrs[c->addr_at], addr, sizeof(addr));
-            snprintf(at, sizeof(at), " at %s (address %u of %u)", addr, (unsigned)c->addr_at + 1,
-                     (unsigned)c->addr_count);
-        }
-    }
+    char at[96];
+    attempt_failed_here(c, at, sizeof(at));
     fail(c, "%s to %s:%u timed out after %ums%s", connecting ? "connect" : "TLS handshake",
          c->host, (unsigned)c->port, c->connect_timeout_ms, at);
     if (c->cb)

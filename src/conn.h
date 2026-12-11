@@ -143,12 +143,15 @@ bool conn_worn(const conn *c);
 /* For the tests: what counts as worn; 0 is CONN_WEAR_BYTES. */
 void conn_set_wear_limit(uint64_t bytes);
 
-/* For the tests: what turns a name into addresses, in getaddrinfo's words
- * and freed with freeaddrinfo. nullptr puts getaddrinfo back. */
+/* For the tests: what turns a name into addresses, in getaddrinfo's words,
+ * and what lets go of its answer; nullptr for either puts getaddrinfo, or
+ * freeaddrinfo, back. A list a test builds itself is not one every C
+ * library's freeaddrinfo can free. */
 struct addrinfo;
-typedef int conn_resolver(const char *host, const char *service, const struct addrinfo *hints,
-                          struct addrinfo **res);
-void conn_set_resolver(conn_resolver *fn);
+typedef int  conn_resolver(const char *host, const char *service, const struct addrinfo *hints,
+                           struct addrinfo **res);
+typedef void conn_resolver_release(struct addrinfo *res);
+void         conn_set_resolver(conn_resolver *fn, conn_resolver_release *release);
 
 /* Lets go of the TLS library's cryptography, which the first TLS connection
  * started and every one after shares: at exit, once no connection is left,
