@@ -14531,6 +14531,61 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     env_done(&e);
 }
 
+/* Writing the pod metadata down failed once -- a full disk, an I/O error;
+ * here a directory where its temporary file goes. The cache's generation
+ * was marked saved all the same, and nothing tried again until a pod
+ * changed: on a quiet node, never, and a crash then lost the labels of
+ * every pod deleted while the agent was down. It is tried again at the
+ * checkpoint's interval. */
+static void scenario_k8s_pods_written_down_after_a_failed_write(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char pods[PATH_MAX], in_the_way[PATH_MAX + 8];
+    snprintf(pods, sizeof(pods), "%s.pods", e.positions);
+    snprintf(in_the_way, sizeof(in_the_way), "%s.tmp", pods);
+    CHECK(it_mkdirs(in_the_way) == 0);
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_checkpoint_write_failures_total", 1, 8000));
+    CHECK(!wait_file_holds(pods, UID_A, 0));
+
+    CHECK(rmdir(in_the_way) == 0);
+    CHECK(wait_file_holds(pods, UID_A, 5000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* A remembered pods file past what one may be -- not one this agent wrote --
  * is not taken back, and the agent says why rather than only that it could
  * not: larger than it may be. Counted with the volume's failures, as a file
@@ -15783,6 +15838,56 @@ static void scenario_override_from_the_configmap(void)
     cp_env_stop(&ce);
     free(keep);
     free(drop);
+    env_done(&e);
+}
+
+/* Writing a pushed document down failed once -- here a directory where its
+ * temporary file goes. Nothing tried again until the next document came,
+ * which on a quiet cluster is never: a restart while the control plane was
+ * away then took back what the agent had been told before, or nothing. It
+ * is tried again at the checkpoint's interval. */
+static void scenario_override_written_down_after_a_failed_write(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+    char doc[PATH_MAX], in_the_way[PATH_MAX + 8];
+    snprintf(doc, sizeof(doc), "%s.overrides", e.positions);
+    snprintf(in_the_way, sizeof(in_the_way), "%s.tmp", doc);
+    CHECK(it_mkdirs(in_the_way) == 0);
+
+    env_config(&e,
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               ce.fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_checkpoint_write_failures_total", 1, 8000));
+    CHECK(!wait_file_holds(doc, "noisy-0", 0));
+
+    CHECK(rmdir(in_the_way) == 0);
+    CHECK(wait_file_holds(doc, "noisy-0", 5000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
     env_done(&e);
 }
 
@@ -29984,6 +30089,8 @@ int main(int argc, char **argv)
     test_run("k8s: a pod deleted across a crash keeps its labels",
              scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
     test_run("k8s: a pods file too large says so", scenario_k8s_a_pods_file_too_large_says_so);
+    test_run("k8s: pods written down after a failed write",
+             scenario_k8s_pods_written_down_after_a_failed_write);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
     test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);
@@ -30018,6 +30125,8 @@ int main(int argc, char **argv)
     test_run("cp: keeps the agents' sink annotation", scenario_cp_keeps_the_agents_sink_annotation);
     test_run("override from the configmap", scenario_override_from_the_configmap);
     test_run("cp replica says it cannot read", scenario_cp_replica_says_it_cannot_read);
+    test_run("override written down after a failed write",
+             scenario_override_written_down_after_a_failed_write);
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("cp: a large document is not held on to",

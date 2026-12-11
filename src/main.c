@@ -154,6 +154,7 @@ struct agent {
     config_overlay *overlay;
     char            overlay_path[512];
     uint64_t        overlay_rv; /* the version it was remembered at */
+    bool            overlay_unsaved; /* in force, and its writing down failed */
 
     /* The compiled LogConfig document, with the overlay's exact lifecycle:
      * pushed whole, refused whole, remembered beside the checkpoint. A
@@ -163,12 +164,17 @@ struct agent {
     config_logconfig *logconfig;
     char              logconfig_path[512];
     uint64_t          logconfig_rv;
+    bool              logconfig_unsaved;
 
     /* The pod cache, written down beside the checkpoint whenever it changes,
      * so that a pod deleted across a restart is still known for its files. */
     char     pods_path[512];
     uint32_t pods_gen_saved;
     uint64_t pods_saved_ms;
+    /* When a document whose writing down failed is tried again: at the
+     * checkpoint's own interval, as the positions beside them are. */
+    uint64_t pods_retry_ms;
+    uint64_t docs_retry_ms;
 
     const char *config_path;
     char        config_name[NAME_MAX + 1]; /* basename, to filter directory events */
@@ -1157,11 +1163,11 @@ static bool write_all(int fd, const char *p, size_t len)
  * rules, it is a parse error, which on the next start means the agent runs on
  * the ConfigMap alone without anybody asking it to. A document stamped `rv`
  * says so on its first line. */
-static void document_remember(agent *a, const char *path, const char *what, const char *text,
+static bool document_remember(agent *a, const char *path, const char *what, const char *text,
                               size_t len, uint64_t rv)
 {
     if (!path[0])
-        return;
+        return true;
 
     char tmp[520 + 8];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -1170,7 +1176,7 @@ static void document_remember(agent *a, const char *path, const char *what, cons
     if (fd < 0) {
         log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
         checkpoint_count_failure(a->cp);
-        return;
+        return false;
     }
     char version[DOCUMENT_VERSION_MAX];
     int  vlen = rv ? snprintf(version, sizeof(version), "%s%llu\n", DOCUMENT_VERSION_LINE,
@@ -1185,11 +1191,23 @@ static void document_remember(agent *a, const char *path, const char *what, cons
         log_warn("%s: cannot save to %s: %s", what, path, strerror(errno));
         (void)unlink(tmp);
         checkpoint_count_failure(a->cp);
-        return;
+        return false;
     }
     /* The rename is durable only once the directory holding it is. */
     (void)checkpoint_fsync_parent(path);
     log_debug("%s: %zu byte(s) saved to %s", what, len, path);
+    return true;
+}
+
+/* A document that could not be written down -- a full disk, an I/O error --
+ * is tried again, not left until the next one arrives: on a quiet cluster
+ * that is never, and a restart would then take back an older document, or
+ * none, as what this agent was last told. */
+static void document_unsaved(agent *a, bool *flag, bool saved)
+{
+    *flag = !saved;
+    if (!saved)
+        a->docs_retry_ms = now_mono_ms() + a->cfg->checkpoint.interval_ms;
 }
 
 /* The version a remembered document starts with, taken off it: 0 when it has
@@ -1285,8 +1303,9 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
      * later, are what a replica behind is older than. */
     if (a->overlay && config_overlay_text_len(a->overlay) == len &&
         memcmp(config_overlay_text(a->overlay), text, len) == 0) {
-        if (remember && rv != a->overlay_rv) {
-            document_remember(a, a->overlay_path, "overrides", text, len, rv);
+        if (remember && (rv != a->overlay_rv || a->overlay_unsaved)) {
+            document_unsaved(a, &a->overlay_unsaved,
+                             document_remember(a, a->overlay_path, "overrides", text, len, rv));
             a->overlay_rv = rv;
         }
         return true;
@@ -1332,7 +1351,8 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
         watcher_scan(a->watcher);
 
     if (remember)
-        document_remember(a, a->overlay_path, "overrides", text, len, rv);
+        document_unsaved(a, &a->overlay_unsaved,
+                         document_remember(a, a->overlay_path, "overrides", text, len, rv));
     a->overlay_rv = rv;
     return true;
 }
@@ -1503,8 +1523,9 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
 {
     if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
         memcmp(config_logconfig_document(a->logconfig), text, len) == 0) {
-        if (remember && rv != a->logconfig_rv) {
-            document_remember(a, a->logconfig_path, "app config", text, len, rv);
+        if (remember && (rv != a->logconfig_rv || a->logconfig_unsaved)) {
+            document_unsaved(a, &a->logconfig_unsaved,
+                             document_remember(a, a->logconfig_path, "app config", text, len, rv));
             a->logconfig_rv = rv;
         }
         return true;
@@ -1540,7 +1561,8 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
         watcher_scan(a->watcher);
 
     if (remember)
-        document_remember(a, a->logconfig_path, "app config", text, len, rv);
+        document_unsaved(a, &a->logconfig_unsaved,
+                         document_remember(a, a->logconfig_path, "app config", text, len, rv));
     a->logconfig_rv = rv;
     return true;
 }
@@ -1621,17 +1643,45 @@ static void pods_remember(agent *a, uint64_t now)
     if (!pc || !a->pods_path[0])
         return;
     uint32_t gen = a->meta.generation ? a->meta.generation(a->meta.ud) : 0;
-    if (gen == a->pods_gen_saved || now - a->pods_saved_ms < PODS_SAVE_MIN_MS)
+    if (gen == a->pods_gen_saved || now - a->pods_saved_ms < PODS_SAVE_MIN_MS ||
+        now < a->pods_retry_ms)
         return;
-    a->pods_gen_saved = gen;
-    a->pods_saved_ms  = now;
-    buf text          = BUF_INIT;
+    a->pods_saved_ms = now;
+    buf  text        = BUF_INIT;
+    bool saved       = false;
     if (podcache_save(pc, &text) == 0)
-        document_remember(a, a->pods_path, "pod metadata", text.p ? text.p : "", text.len, 0);
+        saved = document_remember(a, a->pods_path, "pod metadata", text.p ? text.p : "",
+                                  text.len, 0);
     else
         log_warn("pod metadata: out of memory writing it down; a pod deleted across a "
                  "restart may be unknown for the rest of its files");
     buf_free(&text);
+    /* Written, or tried again at the checkpoint's interval: a generation
+     * marked saved that was not would wait for the next change of a pod,
+     * which on a quiet node does not come. */
+    if (saved)
+        a->pods_gen_saved = gen;
+    else
+        a->pods_retry_ms = now + a->cfg->checkpoint.interval_ms;
+}
+
+/* The documents in force whose writing down failed, written again. */
+static void documents_retry(agent *a, uint64_t now)
+{
+    if ((!a->overlay_unsaved && !a->logconfig_unsaved) || now < a->docs_retry_ms)
+        return;
+    a->docs_retry_ms = now + a->cfg->checkpoint.interval_ms;
+    if (a->overlay_unsaved)
+        a->overlay_unsaved =
+            a->overlay && !document_remember(a, a->overlay_path, "overrides",
+                                             config_overlay_text(a->overlay),
+                                             config_overlay_text_len(a->overlay), a->overlay_rv);
+    if (a->logconfig_unsaved)
+        a->logconfig_unsaved =
+            a->logconfig &&
+            !document_remember(a, a->logconfig_path, "app config",
+                               config_logconfig_document(a->logconfig),
+                               config_logconfig_document_len(a->logconfig), a->logconfig_rv);
 }
 
 /* What the agent knew of its node's pods when it last ran, taken back as
@@ -2052,6 +2102,7 @@ static bool agent_work(void *ud)
     if (next == 0)
         more = true;
     pods_remember(a, now);
+    documents_retry(a, now);
 
     /* A file held back by a label filter is reconsidered only on a full tree
      * scan, so the answer it was waiting for could sit in the cache for a
