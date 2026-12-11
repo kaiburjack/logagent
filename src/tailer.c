@@ -525,6 +525,12 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
  * Returns false only on allocation failure. */
 static bool partial_append(tailer *t, source *src, int pi, const char *msg, size_t len)
 {
+    /* A record cut short is its head and nothing after: a piece glued on past
+     * a gap reads as if it followed the head, and what redaction goes by --
+     * a key, a scheme, the opening of a token or a key block -- may be what
+     * the gap took, leaving the secret behind it to ship as plain text. */
+    if (src->partial_truncated[pi])
+        return true;
     if (src->partial[pi].len >= t->max_record_bytes) {
         src->partial_truncated[pi] = true;
         return true;
@@ -687,11 +693,12 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
             buf_reset(&src->partial[pi]);
         }
         src->partial_end[pi] = end_offset;
-        /* A fragment the caller cut short leaves bytes missing from the
-         * middle of the record; the flag must survive to the emit. */
-        src->partial_truncated[pi] |= cut;
         if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
             return false;
+        /* A fragment the caller cut short ends the record's text where it
+         * was cut: what follows it in the file is not what followed the
+         * head. The flag survives to the emit. */
+        src->partial_truncated[pi] |= cut;
         count_line(t, src, false, len);
         return true; /* not an entry until the closing F line */
     }

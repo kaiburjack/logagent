@@ -691,9 +691,10 @@ static void test_auto_pino_head_locks_node(void)
     tailer_free(&t);
 }
 
-/* A P fragment the reader had to cut at max_line_bytes leaves bytes missing
- * from the middle of the record; the flag must survive to the emit even
- * though the F line itself is whole. */
+/* A P fragment the reader had to cut at max_line_bytes ends the record's
+ * text where it was cut; the flag must survive to the emit even though the
+ * F line itself is whole, and the F line's text is not glued on after the
+ * gap. */
 static void test_cut_fragment_marks_the_record(void)
 {
     tailer t;
@@ -712,6 +713,34 @@ static void test_cut_fragment_marks_the_record(void)
     CHECK_U64((uint64_t)s.n, 1);
     CHECK(s.truncated[0]);
     CHECK(s.reassembled[0]);
+    CHECK(strstr(s.msg[0], "tail") == nullptr);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* What redaction goes by can be in the gap a cut fragment leaves: here the
+ * key, with its value going on in the closing piece. Glued on after the gap,
+ * that value shipped as ordinary text; the record is its head alone. */
+static void test_cut_fragment_ships_nothing_past_the_gap(void)
+{
+    tailer t;
+    sink   s;
+    memset(&s, 0, sizeof(s));
+    CHECK(tailer_init(&t, 128, 100, 4096, collect, &s));
+    char a[61];
+    memset(a, 'a', sizeof(a) - 1);
+    a[sizeof(a) - 1] = '\0';
+    char content[512];
+    snprintf(content, sizeof(content),
+             TS " stdout P %s,\"password\":\"hunt\n" TS " stdout P more of the value\n" TS
+                " stdout F er2\",\"user\":\"bob\"}\n",
+             a);
+    source *src = feed(&t, content);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.truncated[0]);
+    CHECK(strstr(s.msg[0], "er2") == nullptr);
+    CHECK(strstr(s.msg[0], "more of") == nullptr);
+    CHECK(strncmp(s.msg[0], a, strlen(a)) == 0);
     source_release(src);
     tailer_free(&t);
 }
@@ -1452,6 +1481,8 @@ void suite_tailer(void)
     test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
+    test_run("tailer/cut-fragment-ships-nothing-past-the-gap",
+             test_cut_fragment_ships_nothing_past_the_gap);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/a-malformed-line-takes-its-neighbours-time",
              test_a_malformed_line_takes_its_neighbours_time);

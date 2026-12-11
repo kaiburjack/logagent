@@ -2868,10 +2868,13 @@ its inode:
 A position can rest inside a line. The head of a line longer than `input.max_line_bytes` is a
 record, the rest of the line is thrown away, and an agent stopped before the line's newline was
 written leaves its position at the cut; coming back, it throws the rest away as it would have,
-rather than shipping it as a line of its own. A line with no CRI time of its own -- bytes the
-runtime did not write -- takes the time of the line before it, and after a restart that time is
-read back from the file, so a line read again carries the time it was sent with the first time,
-which is what a destination that drops repeats goes by.
+rather than shipping it as a line of its own. A record the runtime wrote in pieces is the same:
+once one piece is cut, the record is what came before the cut, and the pieces after it are
+thrown away with the rest of that line rather than glued on past the gap -- where a key or a
+token's opening that redaction goes by may be what was thrown away. A line with no CRI time of
+its own -- bytes the runtime did not write -- takes the time of the line before it, and after a
+restart that time is read back from the file, so a line read again carries the time it was sent
+with the first time, which is what a destination that drops repeats goes by.
 
 A rotated file is read for a container that would be read now, and only for one. The input
 filter and the rules are asked about it what they are asked about a live log: a container the
