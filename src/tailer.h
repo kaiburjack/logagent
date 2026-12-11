@@ -103,11 +103,14 @@ typedef struct {
     uint64_t taken;
 
     /* Which stream's fragment the entry being delivered carries -- 0 or 1
-     * while a closing partial is on its way through deliver(), -1 otherwise.
-     * The fragment stays open through the delivery so that a group flushed
-     * on the other stream is still bounded by its start; the closing entry
-     * itself is not. */
-    int closing_pi;
+     * while a closing partial is on its way through deliver(), -1 otherwise
+     * -- and where that entry ends. The fragment stays open through the
+     * delivery so that a group flushed in front of the entry, on either
+     * stream, is still bounded by its start; only what ends where the entry
+     * does -- the entry, or a group closed with it as its last line --
+     * carries the fragment and is not. */
+    int      closing_pi;
+    uint64_t closing_end;
 
     pod_meta    meta;
 

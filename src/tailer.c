@@ -202,12 +202,15 @@ static bool emit_entry(tailer *t, entry *e)
      *
      * The entry that closes a fragment carries it, so its own stream's start
      * does not hold it back -- but the fragment is still open here, because
-     * delivering that entry can first flush a group on the other stream,
-     * and that group ended past the fragment and shipped none of it. */
+     * delivering that entry can first flush a group, and that group ended
+     * past the fragment and shipped none of it. On the other stream that is
+     * an interloper's group; on its own, lines that are no CRI lines, which
+     * a damaged or torn file holds. Either ends before the closing entry
+     * does, and a group that carries the fragment ends where it does. */
     int self    = e->stream == LOG_STREAM_STDERR ? 1 : 0;
     e->safe_end = e->end_offset;
     for (int pi = 0; pi < 2; pi++) {
-        if (pi == self && pi == t->closing_pi)
+        if (pi == self && pi == t->closing_pi && e->end_offset == t->closing_end)
             continue;
         if (e->src->partial_active[pi] && e->src->partial_start[pi] < e->safe_end)
             e->safe_end = e->src->partial_start[pi];
@@ -712,9 +715,10 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
          * start must not hold the checkpoint back, and emit_entry is told
          * which stream that is -- while a group the delivery flushes on the
          * other stream is still bounded by it. Closed once delivered. */
-        t->closing_pi = pi;
-        bool taken    = deliver(t, src, &e);
-        t->closing_pi = -1;
+        t->closing_pi  = pi;
+        t->closing_end = e.end_offset;
+        bool taken     = deliver(t, src, &e);
+        t->closing_pi  = -1;
         if (!taken) {
             src->partial[pi].len       = saved_len;
             src->partial_truncated[pi] = saved_truncated;
@@ -1258,9 +1262,10 @@ bool tailer_flush(tailer *t, source *src)
         /* Open through the emit, as handle_line does: the entry carries the
          * fragment, so its own start must not bound what its acknowledgement
          * may settle, while the other stream's fragment still does. */
-        t->closing_pi = pi;
-        bool taken    = deliver(t, src, &e);
-        t->closing_pi = -1;
+        t->closing_pi  = pi;
+        t->closing_end = e.end_offset;
+        bool taken     = deliver(t, src, &e);
+        t->closing_pi  = -1;
         if (!taken)
             return false;
         src->partial_active[pi]    = false;

@@ -24,6 +24,9 @@ repository is not a cache.
 | `redact/pem-as-a-keyed-value` | a PEM block as the value of a configured key: the value ended at the first space, inside the header line, so what got masked was the marker and what shipped was the key |
 | `text/postgres-zone-sign-ends-the-line` | a PostgreSQL stamp whose line ends on the sign of a numeric zone: the two digits of the hours were read without asking whether the line reached that far -- and where the bytes behind it happened to be digits, the zone ended past the line and the search for the tag ran on four hundred bytes beyond it |
 | `httpresp/body-past-the-framings-end` | a streaming reader was handed everything buffered past the head, whatever the framing said its body was: a 204 carries none and a Content-Length says how many, and past either the bytes are the next response's -- so how much of one a watch received depended on where the network split the read |
+| `tailer/both-streams-cut-short` | two CRI fragments open, one on each stream, when their file went away: both were flushed with where the file had been read to as their end offset, and an end offset is a record's identity -- the second create was "already there" |
+| `tailer/lines-after-a-fragment-of-the-other-stream` | a fragment flushed from a closing file ends where its own last piece did, behind lines of the other stream shipped before it: end offsets are identities, unique but not in order, and the target held them to an order |
+| `tailer/a-torn-line-after-a-fragment` | a torn line held as a group after a fragment on its own stream, flushed in front of the fragment as the file went away: it took the closing entry's exemption from the fragment's start, and its acknowledgement could settle the fragment before anything had shipped it |
 
 To add one: drop the reproducer libFuzzer wrote (`corpus/<target>/crash-...`)
 in here under a name that says what it is, and fix the bug.

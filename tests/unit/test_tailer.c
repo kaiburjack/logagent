@@ -31,6 +31,7 @@ typedef struct {
     bool joined[SINK_MAX];
     uint64_t ts_ns[SINK_MAX];
     uint64_t end[SINK_MAX]; /* end_offset */
+    uint64_t safe[SINK_MAX]; /* safe_end */
     int  n;
     int  refuse; /* refuse this many emits first, like a full queue */
 } sink;
@@ -54,6 +55,7 @@ static bool collect(void *ud, const entry *e)
     s->joined[s->n]      = e->joined;
     s->ts_ns[s->n]       = e->ts_ns;
     s->end[s->n]         = e->end_offset;
+    s->safe[s->n]        = e->safe_end;
     s->n++;
     return true;
 }
@@ -481,6 +483,49 @@ static void test_safe_end_stops_at_an_open_fragment(void)
     /* The reassembled record settles through its own end. */
     CHECK_U64(seen[0], seen[2]);
     CHECK(seen[2] > seen[3]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A group on the fragment's own stream -- a line that is no CRI line, which
+ * the runtime never writes inside a fragment's run but a damaged or torn file
+ * holds -- flushed from inside the delivery of the closing fragment. It ended
+ * after the fragment began and shipped none of it, so it is bounded by the
+ * fragment's start as the other stream's group is. Unbounded, its
+ * acknowledgement settled the fragment's head before anything had shipped
+ * it, and a restart in between read the closing piece alone. Both ways a
+ * fragment closes: by its last piece, and by its file going away. */
+static void test_safe_end_bounds_a_group_on_the_fragments_stream(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    const char *head = TS " stdout P a\n";
+    char        text[256];
+    snprintf(text, sizeof(text), "%sdamaged\n%s%s", head, TS " stdout F b\n", TS " stdout F next\n");
+    source *src = feed(&t, text);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "damaged");
+    CHECK_U64(s.safe[0], 0);
+    CHECK_STR(s.msg[1], "ab");
+    CHECK_U64(s.safe[1], s.end[1]);
+    source_release(src);
+    tailer_free(&t);
+
+    tailer_for(&t, &s, &r);
+    snprintf(text, sizeof(text), "%storn", head);
+    src = feed(&t, text);
+    CHECK_U64((uint64_t)s.n, 0);
+    src->retired = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "torn");
+    CHECK_U64(s.safe[0], 0);
+    CHECK_STR(s.msg[1], "a");
+    CHECK_U64(s.end[1], strlen(head));
+    CHECK_U64(s.safe[1], strlen(head));
     source_release(src);
     tailer_free(&t);
 }
@@ -1361,6 +1406,8 @@ void suite_tailer(void)
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
+    test_run("tailer/safe-end-bounds-a-group-on-the-fragments-stream",
+             test_safe_end_bounds_a_group_on_the_fragments_stream);
     test_run("tailer/flush-keeps-live-partials", test_flush_keeps_a_live_files_partials);
     test_run("tailer/safe-end-stops-at-a-fragment", test_safe_end_stops_at_an_open_fragment);
     test_run("tailer/safe-end-bounds-a-flushed-group",

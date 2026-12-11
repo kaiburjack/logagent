@@ -2,10 +2,10 @@
  *
  * The tailer turns a file into entries, and it does it across reads: a line
  * can begin in one read(2) and end three reads later, a sink can refuse an
- * entry halfway through a chunk, and the offset each entry carries is what
- * the checkpoint writes down and a restart resumes from. Getting any of that
- * wrong duplicates a line or drops one, and neither shows up in a test that
- * hands the whole file over at once.
+ * entry halfway through a chunk, and the offsets each entry carries are its
+ * identity and what the checkpoint writes down for a restart to resume from.
+ * Getting any of that wrong duplicates a line or drops one, and neither shows
+ * up in a test that hands the whole file over at once.
  *
  * So the same file is read three ways: in a single read, a few bytes at a
  * time, and as a file that grows under the reader the way a container's log
@@ -263,19 +263,25 @@ static void compare(const capture *a, const capture *b, bool grouping)
     }
 }
 
-/* The offsets an entry carries are what a restart resumes from, so they have
- * to walk forward and stay inside the file however the reads fell. */
+/* The two offsets an entry carries, however the reads fell. Its end offset is
+ * its identity -- Elasticsearch's _id and Cloud Logging's insertId are built
+ * from it -- so it lies inside the file and no other entry has it. It need not
+ * walk forward: a fragment flushed from a file going away ends where its own
+ * last piece did, before the lines of the other stream already shipped behind
+ * it. Its safe end is what a restart resumes from, and walks forward. */
 static void check_offsets(const capture *c, size_t len)
 {
-    uint64_t last_end = 0, last_safe = 0;
+    static uint8_t ended[INPUT_MAX / 8u + 1u]; /* which end offsets are taken */
+    memset(ended, 0, sizeof(ended));
+    uint64_t last_safe = 0;
     for (uint32_t i = 0; i < c->n; i++) {
-        FUZZ_ASSERT(c->e[i].end_offset <= len, "an entry ends past the end of its file");
-        FUZZ_ASSERT(c->e[i].end_offset >= last_end, "an entry ends before the one before it");
-        FUZZ_ASSERT(c->e[i].safe_end <= c->e[i].end_offset,
-                    "an entry would settle the checkpoint past its own end");
+        uint64_t end = c->e[i].end_offset;
+        FUZZ_ASSERT(end <= len, "an entry ends past the end of its file");
+        FUZZ_ASSERT(!(ended[end / 8u] >> (end % 8u) & 1u), "two entries share an identity");
+        ended[end / 8u] |= (uint8_t)(1u << (end % 8u));
+        FUZZ_ASSERT(c->e[i].safe_end <= end, "an entry would settle the checkpoint past its own end");
         FUZZ_ASSERT(c->e[i].safe_end >= last_safe,
                     "an entry would settle the checkpoint behind the one before it");
-        last_end  = c->e[i].end_offset;
         last_safe = c->e[i].safe_end;
     }
 }
