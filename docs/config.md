@@ -2073,14 +2073,17 @@ A pair is not always written tight, and a key is not always a bare word. These a
 | `"key" : "value"`, `key = value` | blanks round the separator: Jackson's pretty printer, INI, TOML, HCL |
 | `"key"=>"value"`, `:key => 'value'` | a rocket: Ruby, PHP, Elixir |
 | `'key': 'value'` | apostrophes round the key: Python's `dict` repr |
-| `user[key]=value` | a form body's brackets: Rails, PHP |
+| `user[key]=value`, `{"user[key]":"value"}` | a form body's brackets: Rails, PHP; also as a JSON key, and as a lifted field's name |
 | `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in text that was serialised |
+| `\u0026key=value` | a JSON `\uXXXX` escape in front of the key: Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |
+| `\x1b[36mkey=\x1b[0mvalue` | a terminal colour code in front of the key, the separator or the value: loggers colour what they write when it is piped too |
+| `key:` and the value on the next line | a value past a line break and its indentation, or a YAML block scalar (`key: \|`) whose every line is the value |
 | `some.long.property.name.key=value` | a name longer than a key may be, whose last segment is the key |
 
 **How far a value reaches.** A quoted value ends at its closing quote. An unquoted one ends at
-white space, at a quote, at a closing brace or parenthesis -- and at a comma, a semicolon or an
-ampersand only where that character separates: `password=p@ss,w0rd!` is one value, while
-`a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. Beyond that:
+white space or a line break, at a quote, at a closing brace or parenthesis -- and at a comma, a
+semicolon or an ampersand only where that character separates: `password=p@ss,w0rd!` is one
+value, while `a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. Beyond that:
 
 - **what comes wrapped is taken whole** -- `["a","b"]`, `{"k":"v"}`, `Some("x")`, `b'x'` --
   to the closer that balances it, so a list of header values or a nested object under a
@@ -2106,8 +2109,8 @@ a credential, is each found as what it is.
 | `pem` | `-----BEGIN … PRIVATE KEY-----` through its END armor, a PGP block's `PRIVATE KEY BLOCK-----` included — certificates are left alone; a GCP service-account JSON key is caught here, via its `private_key` value. Recognising a block spelled across lines needs the joiner: with no multiline joining, only the BEGIN line itself is masked, and the body lines carry nothing a scanner can recognise |
 
 A shape is recognised wherever no letter or digit stands in front of it: at the start of a
-token, and behind any `-`, `_` or `.` inside one, however long the token is and wherever in it
-the separator falls. A credential glued onto an identifier -- `trace-<sixty hex digits>-AKIA…`,
+token, behind any `-`, `_` or `.` inside one, however long the token is and wherever in it
+the separator falls, and behind a colour code or a `\uXXXX` escape. A credential glued onto an identifier -- `trace-<sixty hex digits>-AKIA…`,
 `prefix.eyJ…` -- is found at its own boundary.
 
 **Every ambiguity resolves toward masking.** An unterminated quote masks to the end of the

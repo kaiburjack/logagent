@@ -145,8 +145,8 @@ static void class_init(void)
             v |= C_KEY | C_BEAR | C_SEG;
         if (c == '~' || c == '+' || c == '/' || c == '=')
             v |= C_BEAR;
-        if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '&' || c == '"' ||
-            c == '\'' || c == '}' || c == ')')
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ';' || c == '&' ||
+            c == '"' || c == '\'' || c == '}' || c == ')')
             v |= C_VEND;
         if (c == 'B' || c == 'b' || c == 'e' || c == 'A' || c == 'y' || c == 'G')
             v |= C_GATE; /* bearer/basic, eyJ, AKIA/AIza, ya29., GOOG1 */
@@ -676,6 +676,16 @@ static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_
 {
     if (tok_len == 0)
         return false;
+    /* A form body's name in brackets, user[password] or a[b][api_key], as a
+     * JSON key or a lifted field's name: the last bracket's inside is the
+     * key. (A token read from text holds no bracket; match_pair reads that
+     * spelling itself.) */
+    if (tok[tok_len - 1] == ']') {
+        size_t lb = tok_len - 1;
+        while (lb > 0 && tok[lb - 1] != '[')
+            lb--;
+        return lb > 0 && key_names_secret(pl, tok + lb, tok_len - 1 - lb);
+    }
     /* A key that is the token or its tail ends where the token ends, so the
      * token's last byte says which keys it can be at all -- for nearly every
      * token, none, and that is the answer. This is asked of the name of
@@ -1012,6 +1022,110 @@ static size_t skip_blanks(const char *s, size_t len, size_t j)
     return j;
 }
 
+/* Where the terminal control sequence that begins at s[i] ends -- ESC '[',
+ * parameter bytes and a final byte: a colour, or a cursor's move -- or 0
+ * when none begins there. Loggers colour what they write when it is piped
+ * as well, and the codes are no part of a word: what stands behind one
+ * stands at a boundary. The grammar's intermediate bytes, which no colour
+ * has, are not taken: one is the space, and a space and the letter behind
+ * it are text. */
+static size_t csi_end(const char *s, size_t len, size_t i)
+{
+    if (i + 2 >= len || s[i] != '\x1b' || s[i + 1] != '[')
+        return 0;
+    size_t j = i + 2;
+    while (j < len && (unsigned char)(s[j] - 0x30) <= 0x0f)
+        j++;
+    return j < len && (unsigned char)(s[j] - 0x40) <= 0x3e ? j + 1 : 0;
+}
+
+/* Past whatever control sequences stand at s[j]. */
+static size_t skip_csi(const char *s, size_t len, size_t j)
+{
+    while (j < len && s[j] == '\x1b') {
+        size_t e = csi_end(s, len, j);
+        if (!e)
+            break;
+        j = e;
+    }
+    return j;
+}
+
+static bool hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'f');
+}
+
+/* Whether s[i] follows a JSON \uXXXX escape: the character it stands for is
+ * what stands before, and Go's encoder writes '&', '<' and '>' so. */
+static bool behind_unicode_escape(const char *s, size_t i)
+{
+    return i >= 6 && s[i - 6] == '\\' && s[i - 5] == 'u' && hex_digit(s[i - 4]) &&
+           hex_digit(s[i - 3]) && hex_digit(s[i - 2]) && hex_digit(s[i - 1]);
+}
+
+/* The line break at s[j] -- "\n" or "\r\n", or in a string that was
+ * serialised the same escaped -- and how long it is, or 0. */
+static size_t line_break_at(const char *s, size_t len, size_t j)
+{
+    if (j >= len)
+        return 0;
+    if (s[j] == '\n')
+        return 1;
+    if (s[j] == '\r')
+        return j + 1 < len && s[j + 1] == '\n' ? 2 : 0;
+    if (s[j] != '\\' || j + 1 >= len)
+        return 0;
+    if (s[j + 1] == 'n')
+        return 2;
+    return j + 3 < len && s[j + 1] == 'r' && s[j + 2] == '\\' && s[j + 3] == 'n' ? 4 : 0;
+}
+
+/* A YAML block scalar's header at s[j] -- '|' or '>', its chomping and
+ * indentation indicators, then the end of the line -- and where the line
+ * after it begins, or 0. */
+static size_t block_header_end(const char *s, size_t len, size_t j)
+{
+    if (j >= len || (s[j] != '|' && s[j] != '>'))
+        return 0;
+    size_t k = j + 1;
+    for (int n = 0; n < 2 && k < len && (s[k] == '-' || s[k] == '+' || (s[k] >= '1' && s[k] <= '9'));
+         n++)
+        k++;
+    k        = skip_blanks(s, len, k);
+    size_t b = line_break_at(s, len, k);
+    return b ? k + b : 0;
+}
+
+/* The block scalar whose first line begins at s[from]: every line indented
+ * as far as that one, blank lines among them. *v0 is where its text begins
+ * and the return where it ends, before the break that ends its last line;
+ * 0 when the first line is not indented, which makes it no block. */
+static size_t block_scalar_end(const char *s, size_t len, size_t from, size_t *v0)
+{
+    size_t ind = skip_blanks(s, len, from) - from;
+    if (ind == 0)
+        return 0;
+    *v0        = from + ind;
+    size_t end = *v0, line = from;
+    for (;;) {
+        size_t text = skip_blanks(s, len, line);
+        size_t eol  = text;
+        while (eol < len && !line_break_at(s, len, eol))
+            eol++;
+        if (eol > text) {
+            if (text - line < ind)
+                break; /* a line indented less: the next key */
+            end = eol;
+        }
+        size_t b = line_break_at(s, len, eol);
+        if (!b)
+            break;
+        line = eol + b;
+    }
+    return end;
+}
+
 /* Whether the blank at s[j] has a separator behind it, more blanks or none
  * between: 0 when it has not, and otherwise where the separator is. Asked
  * of nearly every word and every token of a line, since a blank is what
@@ -1301,6 +1415,10 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         j += esc + 1; /* the closing quote, escaping and all */
     }
 
+    /* A colour between the key and its separator. */
+    if (j < len && s[j] == '\x1b')
+        j = skip_csi(s, len, j);
+
     /* The separator, which nearly always touches the key or is not there
      * at all: that is asked first, and the rest only of what is neither. */
     if (j >= len)
@@ -1314,8 +1432,18 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         } else if (!quoted_key && i > 0 &&
                    ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['))) {
             /* The quote or bracket a dialect puts round a key, closing the
-             * one that stands in front of it; then blanks. */
-            j = skip_blanks(s, len, j + 1);
+             * one that stands in front of it; then blanks. A bracketed name
+             * may be a JSON key's, user[password], and then its closing
+             * quote is next, escaped as the string it is in is. */
+            j++;
+            if (n == ']') {
+                size_t q = j;
+                while (q < len && q - j < 8 && s[q] == '\\')
+                    q++;
+                if (q < len && s[q] == '"')
+                    j = q + 1;
+            }
+            j = skip_blanks(s, len, j);
             if (j >= len || (s[j] != '=' && s[j] != ':'))
                 return false;
         } else {
@@ -1333,10 +1461,37 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         if (!colon && pair_begins(s, len, j, '='))
             return false;
     }
+    if (j < len && s[j] == '\x1b')
+        j = skip_csi(s, len, j);
+
+    /* A value on the line after its key's, past its indentation -- the line
+     * broken for real, or escaped in a string that was serialised, where
+     * only indentation behind the escape says it is a break and not a
+     * value that begins with a backslash. A pair there is the next pair, and
+     * the key's own value was empty. A block scalar's header is followed by
+     * the block, which is the value however many lines it has. */
+    size_t block_end = 0;
+    bool   block     = j < len && (s[j] == '|' || s[j] == '>');
+    size_t nl        = block ? 0 : line_break_at(s, len, j);
+    if (block) {
+        size_t first = block_header_end(s, len, j), from = 0;
+        if (first)
+            block_end = block_scalar_end(s, len, first, &from);
+        if (block_end)
+            j = from;
+    } else if (nl) {
+        size_t at = skip_blanks(s, len, j + nl);
+        if (s[j] == '\\' && at == j + nl)
+            return false;
+        if (at >= len || line_break_at(s, len, at) || pair_begins(s, len, at, '=') ||
+            pair_begins(s, len, at, ':'))
+            return false;
+        j = at;
+    }
 
     /* Whether the text is a string that was serialised: the key's quote was
      * escaped, or -- below -- the key had an escape's letter against it. */
-    bool serialised = esc != 0;
+    bool serialised = esc != 0 || behind_unicode_escape(s, k0);
     if (!key_names_secret(pl, s + k0, klen)) {
         /* An escape letter in front of the key: in a string that was
          * serialised, "\nPASSWORD=" is a line break and then the key, and
@@ -1349,6 +1504,12 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     }
     if (j >= len)
         return false;
+    if (block_end) {
+        *v0     = j;
+        *v1     = block_end;
+        *quoted = false;
+        return !is_mask(s + *v0, *v1 - *v0);
+    }
 
     /* A value quoted under escaping, whatever the key wore: a logfmt pair
      * inside a serialised string writes password=\"...\" with a bare key. */
@@ -1543,11 +1704,29 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
      * it is found -- and shapes in front of it are, the key of the pair
      * included. */
     size_t   quoted_lo = 0, quoted_hi = 0;
+    /* Where the last control sequence ended: whatever stands there stands at
+     * a boundary, whatever the sequence's own last byte is. */
+    size_t   bound = 0;
 
     while (i < len) {
-        char    c     = s[i];
+        char c = s[i];
+        if (c == '\x1b') {
+            size_t e = csi_end(s, len, i);
+            if (e) {
+                i = bound = e;
+                continue;
+            }
+        }
         uint8_t c_cls = class_of(c);
-        uint8_t p_cls = i ? class_of(s[i - 1]) : 0;
+        uint8_t p_cls = i && i != bound ? class_of(s[i - 1]) : 0;
+        /* A JSON \uXXXX escape: the character it stands for -- an '&', a
+         * '<', as Go's encoder writes them -- is what stands before what
+         * follows it, which is at a boundary as a key or a credential. */
+        if (c == 'u' && !p_cls && i > 0 && s[i - 1] == '\\' && i + 5 <= len &&
+            behind_unicode_escape(s, i + 5)) {
+            i = bound = i + 5;
+            continue;
+        }
 
         /* A detector fires only at a boundary: half a token is nobody's key
          * and nobody's credential. Bytes >= 0x80 are in no class at all, so
@@ -1642,7 +1821,7 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         if (c_cls & C_KEY)
             i = token_next(s, len, i, r->shapes != 0);
         else
-            while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)))
+            while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)) && s[i] != '\x1b')
                 i++;
     }
     return n;

@@ -1143,6 +1143,95 @@ static void test_texts_proven_alike_at_every_length(void)
     CHECK(redact_may_mask(&plan, "a TOKEN", 7));
 }
 
+/* A terminal's colours are no part of a word: a key or a credential right
+ * behind one stands at a boundary like any other. Loggers colour what they
+ * write when it is piped as well -- zerolog's console writer, Traefik's --
+ * and a line no parser strips comes to the redactor with the codes in it. */
+static void test_colour_codes_are_boundaries(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "x \x1b[36mpassword=\x1b[0mhunter2 y", "x \x1b[36mpassword=\x1b[0m[REDACTED] y",
+                 1);
+    CHECK_MASKED(&r, "\x1b[32mpassword=hunter2\x1b[39m done", "\x1b[32mpassword=[REDACTED] done", 1);
+    CHECK_MASKED(&r, "\x1b[1;31mDB_PASSWORD\x1b[0m=hunter2", "\x1b[1;31mDB_PASSWORD\x1b[0m=[REDACTED]",
+                 1);
+    CHECK_MASKED(&r, "jwt \x1b[33meyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9\x1b[0m end",
+                 "jwt \x1b[33m[REDACTED]\x1b[0m end", 1);
+    CHECK_MASKED(&r, "hdr \x1b[1mBearer abcdefghijklmnopqrstuvwxyz\x1b[22m",
+                 "hdr \x1b[1mBearer [REDACTED]\x1b[22m", 1);
+    CHECK_MASKED(&r, "key \x1b[35mAKIAIOSFODNN7EXAMPLE\x1b[0m", "key \x1b[35m[REDACTED]\x1b[0m", 1);
+    /* A space is no part of a code, whatever the grammar allows. */
+    CHECK_MASKED(&r, "\x1b[ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9", "\x1b[ [REDACTED]", 1);
+    /* Whatever stands before the code. */
+    CHECK_MASKED(&r, "x\x1b[1mpassword=hunter2", "x\x1b[1mpassword=[REDACTED]", 1);
+    /* A key with no separator is no pair, coloured or not. */
+    CHECK_MASKED(&r, "\x1b[1mpassword\x1b[0m reset", "\x1b[1mpassword\x1b[0m reset", 0);
+}
+
+/* JSON may write any character as \uXXXX, and Go's encoder writes '&', '<'
+ * and '>' so by default: a query string inside a JSON line has its pairs
+ * behind \u0026. The key, or the credential, begins after the escape. */
+static void test_unicode_escape_before_a_key(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "{\"uri\":\"/l?u=b\\u0026password=hunter2\",\"status\":200}",
+                 "{\"uri\":\"/l?u=b\\u0026password=[REDACTED]\",\"status\":200}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"a=1\\u0026API_KEY=k3y\\u0026b=2\"}",
+                 "{\"q\":\"a=1\\u0026API_KEY=[REDACTED]\\u0026b=2\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"\\u003ceyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9\\u003e\"}",
+                 "{\"h\":\"\\u003c[REDACTED]\\u003e\"}", 1);
+    /* Four hex digits make the escape; a word that only looks like the
+     * end of one is a word. */
+    CHECK_MASKED(&r, "{\"q\":\"u0026password=x\"}", "{\"q\":\"u0026password=x\"}", 0);
+    CHECK_MASKED(&r, "{\"q\":\"\\u00g6password=x\"}", "{\"q\":\"\\u00g6password=x\"}", 0);
+}
+
+/* A form body's bracketed name -- user[password] -- names a secret in a JSON
+ * key as it does in the body itself: as a lifted field's name, and as the
+ * key of a pair in the raw line. */
+static void test_bracketed_json_key(void)
+{
+    redact_rule r = std_rule();
+    log_field   f[3];
+    f[0] = (log_field){ .key = "user[password]", .key_len = 14, .val = "hunter2", .val_len = 7 };
+    f[1] = (log_field){ .key = "a[b][api_key]", .key_len = 13, .val = "k3y", .val_len = 3 };
+    f[2] = (log_field){ .key = "user[name]", .key_len = 10, .val = "bob", .val_len = 3 };
+    const char *msg = "m";
+    size_t      len = 1;
+    CHECK_U64(redact_apply(&r, scratch(), &g_out, &msg, &len, f, 3), 2);
+    CHECK_MEM(f[0].val, f[0].val_len, "[REDACTED]");
+    CHECK_MEM(f[1].val, f[1].val_len, "[REDACTED]");
+    CHECK_MEM(f[2].val, f[2].val_len, "bob");
+
+    CHECK_MASKED(&r, "{\"user[password]\":\"hunter2\",\"user[name]\":\"bob\"}",
+                 "{\"user[password]\":\"[REDACTED]\",\"user[name]\":\"bob\"}", 1);
+    CHECK_MASKED(&r, "{\"user[password]\" : \"hunter2\"}", "{\"user[password]\" : \"[REDACTED]\"}",
+                 1);
+    CHECK_MASKED(&r, "{\\\"user[password]\\\":\\\"hunter2\\\"}",
+                 "{\\\"user[password]\\\":\\\"[REDACTED]\\\"}", 1);
+}
+
+/* A value may stand on the line after its key: YAML writes a long scalar so,
+ * and a block scalar always; a multiline record joins such lines with real
+ * line breaks, a serialised string with escaped ones. */
+static void test_value_on_the_next_line(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "password:\n  hunter2", "password:\n  [REDACTED]", 1);
+    CHECK_MASKED(&r, "password:\r\n  hunter2\r\nuser: bob", "password:\r\n  [REDACTED]\r\nuser: bob",
+                 1);
+    CHECK_MASKED(&r, "password=\nhunter2", "password=\n[REDACTED]", 1);
+    CHECK_MASKED(&r, "{\"log\":\"password:\\n  hunter2\"}", "{\"log\":\"password:\\n  [REDACTED]\"}",
+                 1);
+    /* A block scalar is every line indented as far as its first. */
+    CHECK_MASKED(&r, "db:\n  password: |\n    hunter2\n    and more\n  user: bob",
+                 "db:\n  password: |\n    [REDACTED]\n  user: bob", 1);
+    CHECK_MASKED(&r, "secret: >-\n  folded\n\n  still\nnext: 1", "secret: >-\n  [REDACTED]\nnext: 1",
+                 1);
+    /* A key at the end of the text has nothing to hide. */
+    CHECK_MASKED(&r, "password:\n", "password:\n", 0);
+}
+
 void suite_redact(void)
 {
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
@@ -1157,6 +1246,10 @@ void suite_redact(void)
     test_run("redact/bearer_and_basic", test_bearer_and_basic);
     test_run("redact/doubled_scheme_under_a_key", test_doubled_scheme_under_a_key);
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
+    test_run("redact/colour_codes_are_boundaries", test_colour_codes_are_boundaries);
+    test_run("redact/unicode_escape_before_a_key", test_unicode_escape_before_a_key);
+    test_run("redact/bracketed_json_key", test_bracketed_json_key);
+    test_run("redact/value_on_the_next_line", test_value_on_the_next_line);
     test_run("redact/aws_key_boundaries", test_aws_key_boundaries);
     test_run("redact/gcp_key_shapes", test_gcp_key_shapes);
     test_run("redact/pem_block", test_pem_block);
