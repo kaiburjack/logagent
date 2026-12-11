@@ -17,6 +17,9 @@ vgcore.*
 compile_commands.json
 tests/fuzz/corpus/
 
+# What Python writes beside a drill it imports from another.
+__pycache__/
+
 # IDE project files. The checkout is edited from a workstation and compiled in
 # a container, so whatever an editor writes about the local machine is local.
 .idea/
