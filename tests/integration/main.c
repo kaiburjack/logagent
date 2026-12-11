@@ -10982,14 +10982,17 @@ static void scenario_gcp_refreshes_token(void)
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     gcp_config(&e, &g, "");
+    long long started = it_now_ms();
     env_start_config(&e);
 
     write_lines(log, 1, "first, before any refresh");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
-    /* The token the first write went with -- and on a runner slow enough to
-     * take 800 ms over it, the refresh after it already. */
-    unsigned issued = it_stub_tokens_issued(&g.meta);
-    CHECK(issued >= 1 && issued <= 2);
+    /* The token the first write went with, and one refresh for each 800 ms
+     * the runner took to get here: a token fetched for a write, or more often
+     * than the timer says, is more than that. */
+    unsigned  issued = it_stub_tokens_issued(&g.meta);
+    long long took   = it_now_ms() - started;
+    CHECK(issued >= 1 && issued <= 1 + (unsigned)(took / 800));
 
     /* Nothing is written while this waits: the refresh has to be driven by the
      * sink's own timer, not by traffic. Polled rather than slept through, so

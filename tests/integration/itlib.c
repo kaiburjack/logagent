@@ -34,6 +34,13 @@ void it_sleep_ms(int ms)
     nanosleep(&ts, nullptr);
 }
 
+long long it_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L;
+}
+
 /* Waiting for something to grow.
  *
  * The suite runs its cases concurrently, dozens of agents at a time, so a

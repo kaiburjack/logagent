@@ -97,6 +97,10 @@ bool it_wait_ready(int port, int timeout_ms);
 
 void it_sleep_ms(int ms);
 
+/* Milliseconds on the monotonic clock, for a case that bounds what it sees by
+ * how long it actually took. */
+long long it_now_ms(void);
+
 /* -------------------------------------------------------------- metrics -- */
 
 /* Reads one counter or gauge from the agent's /metrics endpoint. `name` is
