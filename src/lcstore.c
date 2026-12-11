@@ -44,7 +44,8 @@ typedef struct lc_entry {
     char *name;
     char *origin; /* "ns/name" */
 
-    int64_t gen; /* metadata.generation: bumps on spec changes only */
+    int64_t  gen;     /* metadata.generation: bumps on spec changes only */
+    uint64_t spec_fp; /* and what the spec was at it; see spec_fingerprint */
     bool    seen;
 
     /* Everything the spec parse produced, in one arena per entry so a
@@ -771,6 +772,58 @@ static void sink_mark_unseen(void *ud)
             e->seen = false;
 }
 
+static uint64_t fp_mix(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+static uint64_t fp_value(uint64_t h, const json_value *v)
+{
+    uint8_t kind = v ? (uint8_t)v->kind : 0xff;
+    h            = fp_mix(h, &kind, 1);
+    if (!v)
+        return h;
+    switch (v->kind) {
+    case JSON_BOOL: {
+        uint8_t b = v->u.b;
+        return fp_mix(h, &b, 1);
+    }
+    case JSON_NUMBER:
+        h = fp_mix(h, &v->u.num.raw_len, sizeof(v->u.num.raw_len));
+        return fp_mix(h, v->u.num.raw, v->u.num.raw_len);
+    case JSON_STRING:
+        h = fp_mix(h, &v->u.str.len, sizeof(v->u.str.len));
+        return fp_mix(h, v->u.str.s, v->u.str.len);
+    case JSON_ARRAY:
+        h = fp_mix(h, &v->u.arr.count, sizeof(v->u.arr.count));
+        for (uint32_t i = 0; i < v->u.arr.count; i++)
+            h = fp_value(h, v->u.arr.items[i]);
+        return h;
+    case JSON_OBJECT:
+        h = fp_mix(h, &v->u.obj.count, sizeof(v->u.obj.count));
+        for (const json_member *m = v->u.obj.first; m; m = m->next) {
+            h = fp_mix(h, &m->key_len, sizeof(m->key_len));
+            h = fp_mix(h, m->key, m->key_len);
+            h = fp_value(h, m->value);
+        }
+        return h;
+    default:
+        return h;
+    }
+}
+
+/* What a resource's spec is, in 64 bits. The generation says the spec
+ * changed only within one etcd's history: restored from a snapshot, and
+ * edited before this replica listed it again, a resource comes back at the
+ * generation held, with a spec that is not the one held. */
+static uint64_t spec_fingerprint(const json_value *obj)
+{
+    return fp_value(14695981039346656037ull, json_object_get(obj, "spec"));
+}
+
 static bool sink_put(void *ud, const json_value *obj)
 {
     lcstore *s = ud;
@@ -822,15 +875,19 @@ static bool sink_put(void *ud, const json_value *obj)
 
     /* The status subresource means generation bumps on spec changes only, so
      * an unchanged generation is a status echo -- our own patch, or the other
-     * replica's. Adopt the status, reparse nothing, recompile nothing. */
-    if (gen == e->gen) {
+     * replica's. Adopt the status, reparse nothing, recompile nothing. The
+     * same generation with another spec is a history that went back and on
+     * again (spec_fingerprint), and is parsed like any change. */
+    uint64_t fp = spec_fingerprint(obj);
+    if (gen == e->gen && fp == e->spec_fp) {
         adopt_status(e, obj);
         if (e->st_dirty && status_current(e))
             e->st_dirty = false;
         return true;
     }
 
-    e->gen = gen;
+    e->gen     = gen;
+    e->spec_fp = fp;
     arena_reset(&e->a);
     e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = nullptr;
     e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;

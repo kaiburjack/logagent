@@ -524,6 +524,34 @@ static void test_a_restored_resource_is_taken_back(void)
     lcstore_free(s);
 }
 
+/* etcd restored, and the resource edited again before this replica's list
+ * after the restore -- its relist in backoff while the apiserver came back:
+ * the list shows the generation held, and a spec that is not the one held.
+ * Taken for a status echo, the lost spec went on being compiled until the
+ * next edit. */
+static void test_the_same_generation_with_another_spec_is_taken(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *held[] = { "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                           "\"name\":\"default\",\"resourceVersion\":\"500\",\"generation\":6},"
+                           "\"spec\":{\"routes\":[{\"action\":\"drop\"}]}}" };
+    list_and_compile(s, held, 1);
+    CHECK(lcstore_routes(s)->count == 1 && lcstore_routes(s)->rules[0].drop);
+    uint64_t gen = lcstore_generation(s);
+
+    const char *again[] = { "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                            "\"name\":\"default\",\"resourceVersion\":\"430\",\"generation\":6},"
+                            "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}" };
+    list_and_compile(s, again, 1);
+    CHECK(lcstore_routes(s)->count == 1 && !lcstore_routes(s)->rules[0].drop);
+    CHECK(lcstore_generation(s) > gen);
+
+    lcstore_free(s);
+}
+
 /* The agents' ConfigMap is the evidence a sink name is checked against, and
  * nothing is compiled -- nor any verdict written -- before it has been read
  * or has failed to be. A LogConfig LIST that beats that read would compile a
@@ -777,6 +805,8 @@ void suite_lcstore(void)
              test_the_budget_serves_the_cluster_tier_first);
     test_run("lcstore/status-echo-does-not-recompile", test_status_echo_does_not_recompile);
     test_run("lcstore/a-restored-resource-is-taken-back", test_a_restored_resource_is_taken_back);
+    test_run("lcstore/the-same-generation-with-another-spec-is-taken",
+             test_the_same_generation_with_another_spec_is_taken);
     test_run("lcstore/demoted-resource-returns-whole", test_a_demoted_resource_returns_whole);
     test_run("lcstore/sink-names-listed-once", test_sink_names_are_listed_once);
     test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);
