@@ -29,8 +29,6 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
     if (rv == 0 || rv >= g->held) {
         /* The latest word, and nothing held back outlives it. */
         forget_older(g);
-        if (rv)
-            g->held = rv;
         return true;
     }
 
@@ -54,6 +52,12 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
     return false;
 }
 
+void docguard_taken(docguard *g, uint64_t rv)
+{
+    if (rv)
+        g->held = rv;
+}
+
 void docguard_unvouched(docguard *g, uint64_t now_ms)
 {
     if (g->behind)
@@ -67,7 +71,6 @@ char *docguard_due(docguard *g, uint64_t now_ms, size_t *len, uint64_t *rv)
     char *text = g->older;
     *len       = g->older_len;
     *rv        = g->older_rv;
-    g->held    = g->older_rv;
     g->older   = nullptr;
     forget_older(g);
     return text;

@@ -57,10 +57,15 @@ void docguard_free(docguard *g);
 
 /* A document pushed now, stamped `rv` (0 when unstamped). True: put it in
  * force -- it is the same as or newer than the one in force, or carries no
- * version to compare -- and the guard holds its version from here on, the
- * unstamped one leaving the version where it was. False: it is older and is
- * held back, kept if it is the newest held back. */
+ * version to compare -- and tell the guard with docguard_taken() if it went.
+ * False: it is older and is held back, kept if it is the newest held back. */
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms);
+
+/* The document stamped `rv` is in force: the guard holds its version from
+ * here on, an unstamped one leaving the version where it was. A document the
+ * agent refused is not, and the version stays that of the one that is: a
+ * newer one refused must not make every document between the two "older". */
+void docguard_taken(docguard *g, uint64_t rv);
 
 /* The replica the documents come from says it cannot read the apiserver now:
  * what it sent is what it last read, not a history that went back. The
@@ -69,8 +74,8 @@ void docguard_unvouched(docguard *g, uint64_t now_ms);
 
 /* The newest document held back, once documents have been arriving older
  * than the one in force for the patience: to be put in force now. Its text,
- * which the caller frees, with its length and version, the guard holding that
- * version from here on. nullptr when there is none, or not yet. */
+ * which the caller frees, with its length and version; docguard_taken() once
+ * it is in force. nullptr when there is none, or not yet. */
 char *docguard_due(docguard *g, uint64_t now_ms, size_t *len, uint64_t *rv);
 
 #endif /* LOGAGENT_DOCGUARD_H */

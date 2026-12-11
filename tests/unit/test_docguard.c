@@ -13,9 +13,14 @@
 #include "suites.h"
 #include "test.h"
 
+/* Offered, and put in force when the guard says so, as the client does with
+ * a document the agent takes. */
 static bool offer(docguard *g, uint64_t rv, const char *text, uint64_t now_ms)
 {
-    return docguard_offer(g, rv, text, strlen(text), now_ms);
+    if (!docguard_offer(g, rv, text, strlen(text), now_ms))
+        return false;
+    docguard_taken(g, rv);
+    return true;
 }
 
 /* What is put in force: the same version or a newer one, and one that
@@ -31,6 +36,23 @@ static void test_newer_and_unstamped_go_in_force(void)
     CHECK_U64(g.held, 70);
     CHECK(offer(&g, 0, "unstamped", 30));
     CHECK_U64(g.held, 70);
+    CHECK(!g.behind);
+    docguard_free(&g);
+}
+
+/* A newer document the agent refuses -- it names a sink this agent does
+ * not have -- is not in force, and the version stays that of the one that
+ * is: a document between the two is newer than what runs, and goes in force
+ * when a replica that has not seen the refused one sends it. */
+static void test_a_refused_document_holds_nothing_back(void)
+{
+    docguard g;
+    docguard_init(&g, 100);
+    CHECK(docguard_offer(&g, 300, "names a sink this agent lacks", 3, 0));
+    /* refused: no docguard_taken() */
+    CHECK_U64(g.held, 100);
+    CHECK(offer(&g, 200, "between", 10));
+    CHECK_U64(g.held, 200);
     CHECK(!g.behind);
     docguard_free(&g);
 }
@@ -96,6 +118,7 @@ static void test_a_history_that_went_back_is_followed(void)
     }
     free(text);
     CHECK_U64(rv, 45);
+    docguard_taken(&g, rv);
     CHECK_U64(g.held, 45);
     CHECK(!g.behind);
     CHECK(docguard_due(&g, 10 * DOCGUARD_PATIENCE_MS, &len, &rv) == nullptr);
@@ -118,6 +141,7 @@ static void test_the_wait_is_counted_from_the_first(void)
     char    *text = docguard_due(&g, DOCGUARD_PATIENCE_MS, &len, &rv);
     CHECK(text != nullptr);
     free(text);
+    docguard_taken(&g, rv);
     CHECK_U64(g.held, 50);
     docguard_free(&g);
 }
@@ -154,6 +178,7 @@ static void test_a_replica_that_cannot_read_is_waited_for(void)
     if (text)
         CHECK_STR(text, "frozen");
     free(text);
+    docguard_taken(&g, rv);
     CHECK_U64(g.held, 100);
     docguard_free(&g);
 }
@@ -180,6 +205,8 @@ static void test_an_empty_document_is_one(void)
 void suite_docguard(void)
 {
     test_run("docguard/newer-and-unstamped-go-in-force", test_newer_and_unstamped_go_in_force);
+    test_run("docguard/a-refused-document-holds-nothing-back",
+             test_a_refused_document_holds_nothing_back);
     test_run("docguard/older-is-held-back", test_older_is_held_back);
     test_run("docguard/catching-up-ends-the-wait", test_catching_up_ends_the_wait);
     test_run("docguard/a-history-that-went-back-is-followed",

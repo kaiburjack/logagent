@@ -20244,6 +20244,65 @@ out:
     env_done(&e);
 }
 
+/* An override document this agent refuses -- it names a sink the agent does
+ * not have -- is not in force, and does not count as the one in force: a
+ * replica that has not seen it yet sends one between the two, newer than
+ * what runs, and that one goes in force at once rather than being held back
+ * as "older" for the five minutes a history that went back is given. */
+static void scenario_cp_a_refused_document_holds_nothing_back(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub first, behind;
+    int     api_first = next_port(), api_behind = next_port();
+    replica_api(&e, &first, api_first, "first",
+                "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n", 100,
+                LC_LIST_AT("100", ""));
+    replica_api(&e, &behind, api_behind, "behind",
+                "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n"
+                "  - match: {pod: noisy-1}\n    action: drop\n",
+                200, LC_LIST_AT("100", ""));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_first, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    it_stub_set_configmap(&first, "overrides:\n  - match: {pod: noisy-0}\n    sinks: [nope]\n");
+    it_stub_set_configmap_version(&first, 300);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_errors_total", 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+    unsigned long long ignored  = metric_now(e.port, "logagent_cp_client_documents_ignored_total");
+
+    it_kill(&cp);
+    if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_cp_client_documents_ignored_total"), ignored);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&first);
+    it_stub_stop(&behind);
+    env_done(&e);
+}
+
 /* The override ConfigMap is deleted. The replica that reads the deletion
  * says so in a document stamped one past the last version it read, and a
  * replica that has not read it yet -- still sending the rules at that
@@ -30467,6 +30526,8 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("cp: a refused document holds nothing back",
+             scenario_cp_a_refused_document_holds_nothing_back);
     test_run("cp: a replica without its namespace lifts no rule",
              scenario_cp_a_replica_without_its_namespace_lifts_no_rule);
     test_run("cp: an older document does not roll an agent back",

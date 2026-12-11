@@ -1401,9 +1401,9 @@ static uint64_t overlay_recall(agent *a)
 
 /* cpclient's callback. The document is borrowed from the frame being parsed,
  * which is why overlay_apply copies before it keeps anything. */
-static void on_override_pushed(void *ud, const char *text, size_t len, uint64_t rv)
+static bool on_override_pushed(void *ud, const char *text, size_t len, uint64_t rv)
 {
-    overlay_apply(ud, text, len, true, rv);
+    return overlay_apply(ud, text, len, true, rv);
 }
 
 /* The LogConfig document's lifecycle: each function the twin of an overlay
@@ -1600,9 +1600,9 @@ static uint64_t logconfig_recall(agent *a)
     return rv;
 }
 
-static void on_logconfig_pushed(void *ud, const char *text, size_t len, uint64_t rv)
+static bool on_logconfig_pushed(void *ud, const char *text, size_t len, uint64_t rv)
 {
-    logconfig_apply(ud, text, len, true, rv);
+    return logconfig_apply(ud, text, len, true, rv);
 }
 
 /* The cache whichever pod-metadata client fills; nullptr without one. */

@@ -97,13 +97,15 @@ typedef struct {
      * An empty document is a real value and arrives the same way: it is how
      * "nothing is overridden any more" is said. A client with no callback
      * simply ignores the frames, which is what makes this optional rather than
-     * a second mode. */
-    void (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
+     * a second mode. Returns whether the document is in force now: one the
+     * agent refused leaves the version the client compares against where it
+     * was. */
+    bool (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_override_ud;
 
     /* The compiled LogConfig document, same contract: the whole text every
      * time, empty meaning cleared, first frames of every subscription. */
-    void (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
+    bool (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_logconfig_ud;
 
     /* The resourceVersions of the override and the LogConfig document in

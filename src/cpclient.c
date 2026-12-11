@@ -67,9 +67,9 @@ struct cpclient {
     char err[192];
     bool have_err;
 
-    void (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
+    bool (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_override_ud;
-    void (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
+    bool (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_logconfig_ud;
 
     metric *m_connects;
@@ -150,7 +150,7 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 
 /* ---------------------------------------------------------------- events -- */
 
-typedef void (*document_fn)(void *ud, const char *text, size_t len, uint64_t rv);
+typedef bool (*document_fn)(void *ud, const char *text, size_t len, uint64_t rv);
 
 /* The resourceVersion a pushed document is stamped with, 0 for none: a
  * ConfigMap that does not exist, a CRD that is not installed, a control plane
@@ -179,8 +179,8 @@ static void document_pushed(cpclient *cc, docguard *g, const char *what, const j
                  what, (unsigned long long)rv, (unsigned long long)g->held);
         return;
     }
-    if (fn)
-        fn(ud, t.s ? t.s : "", t.len, rv);
+    if (fn && fn(ud, t.s ? t.s : "", t.len, rv))
+        docguard_taken(g, rv);
 }
 
 /* A document held back for the whole patience, with nothing as new since:
@@ -196,8 +196,8 @@ static void document_due(docguard *g, const char *what, uint64_t now_ms, documen
              "force at resourceVersion %llu; putting the newest, at %llu, in force",
              what, (unsigned long long)(DOCGUARD_PATIENCE_MS / 60000u), (unsigned long long)was,
              (unsigned long long)rv);
-    if (fn)
-        fn(ud, text, len, rv);
+    if (fn && fn(ud, text, len, rv))
+        docguard_taken(g, rv);
     free(text);
 }
 
