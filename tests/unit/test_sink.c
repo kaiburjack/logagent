@@ -74,6 +74,39 @@ static bool contains(const char *haystack, const char *needle)
     return haystack && strstr(haystack, needle) != nullptr;
 }
 
+/* A write that fails part of the way through a tick takes stdio's buffer
+ * with it, the records written into it before the failure too: none of
+ * them is counted sent. A small record and then one larger than the buffer,
+ * to a file that refuses every byte. */
+static void test_a_failed_write_takes_what_was_buffered_with_it(void)
+{
+    if (access("/dev/full", W_OK) != 0)
+        return; /* Linux's; the case needs a file that refuses writes */
+    setup();
+    sink *s = sink_stdout_new("out", "/dev/full", 8, 1u << 20);
+    CHECK(s != nullptr);
+    if (!s) {
+        teardown();
+        return;
+    }
+    static char big[64 * 1024];
+    memset(big, 'b', sizeof(big));
+    uint64_t seq = 0;
+    CHECK(source_track(g_src, 10, &seq));
+    record_spec small = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = "small", .msg_len = 5 };
+    CHECK(sink_submit(s, record_new(&small)));
+    CHECK(source_track(g_src, 20, &seq));
+    record_spec large = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = big, .msg_len = sizeof(big) };
+    CHECK(sink_submit(s, record_new(&large)));
+    sink_tick(s, 1);
+
+    const char *text = render();
+    CHECK(contains(text, "logagent_sink_sent_total{sink=\"out\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"out\",reason=\"unwritable\"} 2\n"));
+    sink_destroy(s);
+    teardown();
+}
+
 /* A dashboard asking for a reason's rate must find the series before the
  * first loss, at zero, or the first loss is drawn as a climb from nothing. */
 static void test_every_reason_is_exposed_from_the_start(void)
@@ -1358,6 +1391,8 @@ static void test_in_flight_at_teardown_counts_as_shutdown(void)
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
+    test_run("sink/a-failed-write-takes-what-was-buffered-with-it",
+             test_a_failed_write_takes_what_was_buffered_with_it);
     test_run("sink/the-largest-configuration-fits-one-loop",
              test_the_largest_configuration_fits_one_loop);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);

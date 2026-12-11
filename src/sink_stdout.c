@@ -116,10 +116,14 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
         }
         if (fwrite(ss->line.p, 1, ss->line.len, ss->out) != ss->line.len) {
             /* Nothing useful to retry against a broken stdout, and holding the
-             * record would stall the checkpoint forever. */
+             * record would stall the checkpoint forever. The write that failed
+             * was stdio's buffer going out, and the buffer goes with it: the
+             * records put into it this tick were lost too. */
             log_warn("sink %s: write failed: %s", s->name, strerror(errno));
             metric_inc(s->m.errors);
-            sink_dropped(s, SINK_DROP_UNWRITABLE, 1);
+            sink_dropped(s, SINK_DROP_UNWRITABLE, 1 + buffered);
+            buffered = 0;
+            clearerr(ss->out);
         } else {
             buffered++;
         }
