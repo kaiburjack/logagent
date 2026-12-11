@@ -460,6 +460,71 @@ static void test_policy_follows_symlinks_out(void)
     CHECK(system(cmd) == 0);
 }
 
+/* A name outside a mounted Secret that is a symlink into it -- a CA bundle
+ * where a TLS library looks, leading to the Secret's ca.crt. Where it leads
+ * resolves into the writer's timestamped directory, and the rule was put on
+ * that: the next update removed it, and the file was refused from then on,
+ * TLS to the sink with it, until a restart. The rule is on the mount; and a
+ * reload asking whether the file is covered still hears yes after the
+ * update. */
+static void test_policy_follows_symlinks_into_a_mount(void)
+{
+    char root[] = "/tmp/logagent-test-sandbox-XXXXXX";
+    CHECK(mkdtemp(root) != nullptr);
+    char real_root[PATH_MAX];
+    CHECK(realpath(root, real_root) != nullptr);
+    char path[PATH_MAX], target[PATH_MAX], link[PATH_MAX];
+
+    snprintf(path, sizeof(path), "mkdir -p %s/mount/..v1 %s/certs", root, root);
+    CHECK(system(path) == 0);
+    snprintf(path, sizeof(path), "%s/mount/..v1/ca.crt", root);
+    CHECK(write_file(path, "one\n") == 0);
+    snprintf(path, sizeof(path), "%s/mount/..data", root);
+    CHECK(symlink("..v1", path) == 0);
+    snprintf(path, sizeof(path), "%s/mount/ca.crt", root);
+    CHECK(symlink("..data/ca.crt", path) == 0);
+    snprintf(link, sizeof(link), "%s/certs/es-ca.pem", root);
+    snprintf(target, sizeof(target), "%s/mount/ca.crt", real_root);
+    CHECK(symlink(target, link) == 0);
+
+    sandbox_policy p = { 0 };
+    sandbox_policy_add_file(&p, link);
+    snprintf(target, sizeof(target), "%s/mount", real_root);
+    CHECK_U64((uint64_t)rule_for(&p, target), SANDBOX_READ);
+    snprintf(target, sizeof(target), "%s/mount/..v1", real_root);
+    CHECK(rule_for(&p, target) < 0);
+
+    /* The update: a new directory, the link swapped, the old one gone. */
+    snprintf(path, sizeof(path), "mkdir -p %s/mount/..v2", root);
+    CHECK(system(path) == 0);
+    snprintf(path, sizeof(path), "%s/mount/..v2/ca.crt", root);
+    CHECK(write_file(path, "two\n") == 0);
+    snprintf(path, sizeof(path), "%s/mount/..data", root);
+    CHECK(unlink(path) == 0);
+    CHECK(symlink("..v2", path) == 0);
+    snprintf(path, sizeof(path), "rm -rf %s/mount/..v1", root);
+    CHECK(system(path) == 0);
+    CHECK(sandbox_policy_covers(&p, link, SANDBOX_READ));
+    sandbox_policy_free(&p);
+
+    /* A name at the root that leads elsewhere: a rule where it leads, as
+     * well as on the name. Made only where the root can be written to. */
+    char at_root[64];
+    snprintf(at_root, sizeof(at_root), "/logagent-test-sandbox-%d.pem", (int)getpid());
+    snprintf(target, sizeof(target), "%s/mount/ca.crt", real_root);
+    if (symlink(target, at_root) == 0) {
+        sandbox_policy_add_file(&p, at_root);
+        snprintf(target, sizeof(target), "%s/mount", real_root);
+        CHECK_U64((uint64_t)rule_for(&p, target), SANDBOX_READ);
+        CHECK_U64((uint64_t)rule_for(&p, at_root), SANDBOX_READ);
+        CHECK(unlink(at_root) == 0);
+        sandbox_policy_free(&p);
+    }
+
+    snprintf(path, sizeof(path), "rm -rf %s", root);
+    CHECK(system(path) == 0);
+}
+
 /* An item with a path of its own in a Secret: kubelet names es/password
  * through es -> ..data/es, and every update replaces what that leads to. A
  * rule on es is a rule on the directory of the moment, gone at the next
@@ -771,6 +836,7 @@ void suite_sandbox(void)
     test_run("security_needs_a_restart", test_security_needs_a_restart);
     test_run("policy_merges_and_resolves", test_policy_merges_and_resolves);
     test_run("policy_follows_symlinks_out", test_policy_follows_symlinks_out);
+    test_run("policy_follows_symlinks_into_a_mount", test_policy_follows_symlinks_into_a_mount);
     test_run("policy_on_the_mount_for_a_nested_item", test_policy_on_the_mount_for_a_nested_item);
     test_run("policy_covers", test_policy_covers);
     test_run("in_force", test_in_force);

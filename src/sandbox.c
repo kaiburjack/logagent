@@ -147,6 +147,24 @@ bool sandbox_lasting_dir(const char *file, char out[PATH_MAX])
     return true;
 }
 
+/* The directory a resolved name lasts in. Kubelet's atomic writer keeps a
+ * Secret's or ConfigMap's items in a timestamped directory, `..2026_12_06_...`,
+ * and replaces it on every update; a resolved name goes through that one and
+ * never through the links. The mount it is in is what stays. */
+static void lasting_real_dir(const char *real, char out[PATH_MAX])
+{
+    parent_of(real, out);
+    for (char *c = out; (c = strstr(c, "/..")) != nullptr; c++) {
+        if (kubelet_link(c + 1)) {
+            if (c == out)
+                str_copy(out, PATH_MAX, "/");
+            else
+                *c = '\0';
+            break;
+        }
+    }
+}
+
 /* Read access to `file` by way of its directory -- or to the file alone when
  * that directory is the root, which would otherwise grant everything. */
 static void add_read_via(sandbox_policy *p, const char *file, const char *dir)
@@ -166,15 +184,19 @@ void sandbox_policy_add_file(sandbox_policy *p, const char *file)
     add_read_via(p, abs, dir);
 
     /* Where the name leads now, when that is outside the directory: a CA
-     * bundle that is a symlink into /usr/share, say. A Secret's own swap
-     * stays beneath its mount and needs nothing more. */
+     * bundle that is a symlink into /usr/share, say, or into a mounted
+     * Secret -- whose rule is on the mount, not on the directory of the
+     * moment that the next update removes. A Secret's own swap stays beneath
+     * its mount and needs nothing more. A name at the root has a rule on
+     * itself alone, which Landlock takes to the inode it leads to at
+     * startup: where it leads needs its own. */
     char real[PATH_MAX], real_dir[PATH_MAX], dir_real[PATH_MAX];
     if (!realpath(abs, real))
         return;
-    parent_of(real, real_dir);
+    lasting_real_dir(real, real_dir);
     /* Compared resolved, since the directory's own name may go through a
      * link: /var/run is /run. */
-    if (!beneath(real_dir, realpath(dir, dir_real) ? dir_real : dir))
+    if (strcmp(dir, "/") == 0 || !beneath(real_dir, realpath(dir, dir_real) ? dir_real : dir))
         add_read_via(p, real, real_dir);
 }
 

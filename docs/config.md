@@ -3743,9 +3743,11 @@ handled, so whatever no rule grants is refused, whatever the process's uid:
 | read | `/etc/resolv.conf`, `/etc/hosts`, `/etc/services`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf` | name resolution reads them again on lookups |
 
 A rule on a file's directory also covers where the file's symlink leads, when that is somewhere
-else: the directory of the target gets the same rule. A file at a path of its own within a
-Secret or ConfigMap (`es/password`) is named through a directory that every update replaces, so
-its rule is on the mount instead. "Write" is writing, truncating, creating
+else: the directory of the target gets the same rule — and when the target is in a mounted Secret
+or ConfigMap, the mount does, since the directory a resolved name passes through there is
+replaced on every update. A file named at the root has a rule on itself, and one where it
+leads. A file at a path of its own within a Secret or ConfigMap (`es/password`) is named
+through a directory that every update replaces, so its rule is on the mount instead. "Write" is writing, truncating, creating
 and deleting regular files, and renaming them within the directory. Nothing is ever granted to
 execute, to make a directory, a link, a device, a fifo or a socket, to remove a directory, to
 rename between directories, or to issue device ioctls. A path that does not exist gets no rule,
