@@ -2890,6 +2890,121 @@ static uint64_t counter_now(const char *name)
     return metric_get(metrics_series(metrics_define(name, METRIC_COUNTER, "", nullptr), nullptr));
 }
 
+/* An earlier instance's file deleted before any scan looked -- inotify held
+ * on a busy node -- is a deleted file held open all the same: its bytes are
+ * held, the budget lets it go, and no position is left for it. */
+static void test_a_finished_file_deleted_unannounced_is_a_deleted_file(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.hold              = true; /* nothing is ever acknowledged */
+    v.room              = 3;    /* and no more than three are taken */
+    v.linger_ms         = 60000;
+    v.max_deleted_bytes = 8 * 1024;
+
+    char line[1100];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    uint64_t size = append_lines(v.log, line, 1, 20);
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    source *old = v.last_src;
+    char    next[400];
+    snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    append_lines(next, "new", 1, 1);
+    watcher_scan(v.w);
+    CHECK(old->finished);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    int with_it_open = open_fds();
+
+    CHECK(unlink(v.log) == 0);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(gauge_now("logagent_deleted_bytes_held"), size);
+
+    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
+    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK(open_fds() < with_it_open);
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
+    env_done(&v);
+}
+
+/* A rotated file delivering what a stop owed, whose reads fail before the
+ * stop, deleted: what is counted is what it owed, not what the rules
+ * discarded past the stop. */
+static void test_a_stop_owed_counts_only_what_it_owed(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.linger_ms  = 300;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    char line[300];
+    memset(line, 'o', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    env_open(&v, false);
+    uint64_t until = append_lines(v.log, line, 1, 40); /* some 12 KB: three reads */
+    pump(&v);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    uint64_t size = append_lines(v.log, "discarded", 1, 50);
+    char     rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+
+    v.nheld    = 0;
+    v.last_src = nullptr;
+    env_restart(&v, false);
+    /* Three records taken, and the reading held there, one read in. */
+    v.room = v.n + 3;
+    watcher_set_room(v.w, room_left, &v);
+    for (int i = 0; i < 20 && !v.last_src; i++)
+        (void)watcher_work(v.w);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        g_verdict = FILTER_ACCEPT;
+        env_done(&v);
+        return;
+    }
+    source  *src     = v.last_src;
+    uint64_t read_to = src->read_offset;
+    CHECK(read_to < until);
+    int wfd = open(rotated, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, src->fd) == src->fd);
+    close(wfd);
+    v.room = SINK_MAX;
+    for (int i = 0; i < 5; i++)
+        (void)watcher_work(v.w);
+    CHECK(src->read_failed);
+
+    uint64_t before = counter_now("logagent_deleted_bytes_abandoned_total");
+    CHECK(unlink(rotated) == 0);
+    mono_advance(400); /* past the linger */
+    for (int i = 0; i < 20; i++)
+        while (watcher_work(v.w))
+            ;
+    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total") - before, until - read_to);
+    CHECK(size > until);
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
 /* A sink that takes nothing holds every file it has not finished, the
  * kubelet's deleted ones too, and each keeps its bytes on the disk. Past
  * max_deleted_bytes the oldest deleted file is let go -- closed, its unread
@@ -3761,6 +3876,9 @@ void suite_watcher(void)
              test_the_kubelets_other_files_are_not_rotations);
     test_run("watcher/a-gone-containers-series-are-retired",
              test_a_gone_containers_series_are_retired);
+    test_run("watcher/a-finished-file-deleted-unannounced-is-a-deleted-file",
+             test_a_finished_file_deleted_unannounced_is_a_deleted_file);
+    test_run("watcher/a-stop-owed-counts-only-what-it-owed", test_a_stop_owed_counts_only_what_it_owed);
     test_run("watcher/deleted-files-past-the-budget-are-let-go",
              test_deleted_files_past_the_budget_are_let_go);
     test_run("watcher/the-deleted-budget-holds-unscraped", test_the_deleted_budget_holds_unscraped);

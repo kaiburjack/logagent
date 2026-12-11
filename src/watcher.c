@@ -475,6 +475,28 @@ static void deferred_sweep(watcher *w)
     }
 }
 
+/* What of a file from `from` to `size` its reading was owed. All of it, but
+ * for a file delivering what a stop owed (adopt_owing()): up to the stop --
+ * what lies past it the rules discarded -- and from where they let it go
+ * on, if they did. */
+static uint64_t owed_between(const source *src, uint64_t from, uint64_t size)
+{
+    if (!src->forget_position)
+        return size > from ? size - from : 0;
+    uint64_t until = src->stop_at < size ? src->stop_at : size;
+    uint64_t owed  = until > from ? until - from : 0;
+    if (src->revive) {
+        uint64_t resume = src->revive_at;
+        if (resume < until)
+            resume = until;
+        if (resume < from)
+            resume = from;
+        if (size > resume)
+            owed += size - resume;
+    }
+    return owed;
+}
+
 static void unread_note(watcher *w, const source *src, uint64_t unread)
 {
     for (uint32_t i = 0; i < w->unread_count; i++) {
@@ -2278,7 +2300,7 @@ static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
         checkpoint_stopped(w, src);
-    } else if (src->retired && !src->excluded && src->unlinked) {
+    } else if ((src->retired || src->finished) && !src->excluded && src->unlinked) {
         /* Gone: nothing for its position to be evidence about (below). */
         checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
     } else if (src->fd < 0) {
@@ -2404,10 +2426,11 @@ static void reap(watcher *w)
              * files unread. One still on the node is found again by a later
              * scan and read on from where it stopped -- or counted then, if
              * it was deleted meanwhile. */
-            if (src->read_failed && stat_ok && !src->excluded &&
-                (uint64_t)st.st_size > src->read_offset) {
-                uint64_t unread = (uint64_t)st.st_size - src->read_offset;
-                char     who[SOURCE_DESCRIBE_MAX];
+            uint64_t unread = src->read_failed && stat_ok && !src->excluded
+                                  ? owed_between(src, src->read_offset, (uint64_t)st.st_size)
+                                  : 0;
+            if (unread) {
+                char who[SOURCE_DESCRIBE_MAX];
                 if (src->unlinked) {
                     log_warn("watcher: closing %s, deleted, with %llu byte(s) past a read that "
                              "failed",
@@ -2920,10 +2943,11 @@ void watcher_drain_end(watcher *w)
     for (uint32_t i = 0; i < w->count; i++) {
         source     *src = w->sources[i];
         struct stat st;
-        if (src->fd < 0 || src->excluded || fstat(src->fd, &st) != 0 || st.st_nlink != 0 ||
-            (uint64_t)st.st_size <= src->safe_offset)
+        if (src->fd < 0 || src->excluded || fstat(src->fd, &st) != 0 || st.st_nlink != 0)
             continue;
-        uint64_t lost = (uint64_t)st.st_size - src->safe_offset;
+        uint64_t lost = owed_between(src, src->safe_offset, (uint64_t)st.st_size);
+        if (!lost)
+            continue;
         char     who[SOURCE_DESCRIBE_MAX];
         log_warn("shutdown: %s was deleted, and %llu byte(s) of it not sent go with it",
                  source_describe(src, who, sizeof(who)), (unsigned long long)lost);
@@ -2971,11 +2995,13 @@ uint64_t watcher_unread_bytes(const watcher *w)
 }
 
 /* The size of a file this agent holds open after the kubelet deleted it, or
- * zero for any other. */
+ * zero for any other: one the scans retired, or one nothing will be written
+ * to again, deleted before a scan looked (reap() asks it too). */
 static uint64_t deleted_size(const source *src)
 {
     struct stat st;
-    if (!src->retired || src->fd < 0 || fstat(src->fd, &st) != 0 || st.st_nlink != 0)
+    if (!(src->retired || src->finished) || src->fd < 0 || fstat(src->fd, &st) != 0 ||
+        st.st_nlink != 0)
         return 0;
     return (uint64_t)st.st_size;
 }
@@ -2986,7 +3012,7 @@ static uint64_t deleted_size(const source *src)
  * checkpoint_source()), and the reaper takes it once what it gave is done. */
 static void let_go(watcher *w, source *src, uint64_t size)
 {
-    uint64_t unread = size > src->read_offset ? size - src->read_offset : 0;
+    uint64_t unread = owed_between(src, src->read_offset, size);
     char     who[SOURCE_DESCRIBE_MAX];
     log_warn("watcher: letting go of %s, deleted with %llu byte(s) unread: the deleted files "
              "held open came to more than input.max_deleted_bytes (%llu)",
