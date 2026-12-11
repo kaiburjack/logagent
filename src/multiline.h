@@ -99,6 +99,11 @@ bool multiline_node_evidence(const char *line, size_t len);
  * "SIGQUIT:" -- the evidence on which ML_AUTO locks a stream to go joining,
  * and the head that marks a whole record as the process dying. */
 bool multiline_go_evidence(const char *line, size_t len);
+/* Whether a joined record carries a Go runtime's dump past its first line:
+ * a line that opens one (see multiline_go_evidence) and, after it, a
+ * goroutine's own header -- "panic: x" alone is a sentence a program may
+ * write and go on. */
+bool multiline_go_dump_within(const char *msg, size_t len);
 
 /* A klog header -- "E0824 20:11:01.123456 ..." -- the evidence on which
  * ML_AUTO locks a file's stream to indented joining, for the tab-led

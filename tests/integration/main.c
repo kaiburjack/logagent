@@ -20989,6 +20989,55 @@ static void scenario_go_panic_is_one_fatal_record(void)
     env_done(&e);
 }
 
+/* The same crash from a program that dates its lines: auto locks timestamp
+ * joining on the first, and the dump is joined onto the last line written
+ * before it. The record is still the crash, and fatal: filed at the level of
+ * the line in front of it, a min_severity filter or an alert on fatal would
+ * miss it. */
+static void scenario_go_panic_after_a_dated_line_is_fatal(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n"
+                              "  text:\n"
+                              "    default: auto\n"
+                              "  multiline:\n"
+                              "    default: auto\n"
+                              "    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:00 starting");
+    it_append_cri(log, TS, "stderr", "F", "panic: boom");
+    it_append_cri(log, TS, "stderr", "F", "");
+    it_append_cri(log, TS, "stderr", "F", "goroutine 1 [running]:");
+    it_append_cri(log, TS, "stderr", "F", "main.main()");
+    it_append_cri(log, TS, "stderr", "F", "\t/app/main.go:12 +0x1d");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        if (l.count == 1) {
+            char *s = it_json_str(l.line[0], "severity");
+            CHECK_STR(s ? s : "", "CRITICAL");
+            free(s);
+        }
+        it_free_lines(&l);
+    }
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"fatal\"}", 1, 8000));
+
+    /* A line that only mentions a panic, joined or not, is no crash. */
+    it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:02 recovered");
+    it_append_cri(log, TS, "stderr", "F", "panic: handled, carrying on");
+    it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:03 done");
+    CHECK(expect_lines(&e, 3, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"fatal\"}"), 1);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -29721,6 +29770,8 @@ int main(int argc, char **argv)
     test_run("sidecar banner does not capture the file",
              scenario_sidecar_banner_does_not_capture_the_file);
     test_run("go panic is one fatal record", scenario_go_panic_is_one_fatal_record);
+    test_run("go panic after a dated line is fatal",
+             scenario_go_panic_after_a_dated_line_is_fatal);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane document larger than the buffer",

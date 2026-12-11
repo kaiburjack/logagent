@@ -352,6 +352,32 @@ static void test_go_evidence(void)
     CHECK(!multiline_go_evidence(pr, strlen(pr)));
 }
 
+/* A dump joined behind a line of its own: past the first line, a dump's
+ * head and then a goroutine's. */
+static void test_go_dump_within(void)
+{
+    const char *crash = "2026/08/25 10:00:00 starting\npanic: boom\n\ngoroutine 1 [running]:\n"
+                        "main.main()";
+    CHECK(multiline_go_dump_within(crash, strlen(crash)));
+    const char *fatal = "ts=1 INFO up\nfatal error: all goroutines are asleep - deadlock!\n\n"
+                        "goroutine 1 [chan receive]:";
+    CHECK(multiline_go_dump_within(fatal, strlen(fatal)));
+
+    /* A mention, joined, with no goroutine after it. */
+    const char *said = "2026/08/25 10:00:02 recovered\npanic: handled, carrying on";
+    CHECK(!multiline_go_dump_within(said, strlen(said)));
+    /* A goroutine before the head is no dump of it. */
+    const char *back = "x\ngoroutine 7 [select]:\npanic: later";
+    CHECK(!multiline_go_dump_within(back, strlen(back)));
+    /* The head on the first line is multiline_go_evidence's to say. */
+    const char *head = "panic: boom\ngoroutine 1 [running]:";
+    CHECK(!multiline_go_dump_within(head, strlen(head)));
+    /* "goroutine" and no number. */
+    const char *word = "a\npanic: boom\ngoroutine leak suspected";
+    CHECK(!multiline_go_dump_within(word, strlen(word)));
+    CHECK(!multiline_go_dump_within("", 0));
+}
+
 /* PostgreSQL writes an error's DETAIL, HINT and STATEMENT on lines of their
  * own, each with the prefix repeated, and continues a multi-line statement
  * tab-led. All of that is the message's; a severity-tagged line, or the
@@ -586,6 +612,7 @@ void suite_multiline(void)
     test_run("multiline/go-plain", test_go_without_a_panic);
     test_run("multiline/go-two-panics", test_go_two_panics);
     test_run("multiline/go-evidence", test_go_evidence);
+    test_run("multiline/go-dump-within", test_go_dump_within);
     test_run("multiline/timestamp", test_timestamp_mode);
     test_run("multiline/pattern-start", test_pattern_start);
     test_run("multiline/pattern-continuation", test_pattern_continuation);

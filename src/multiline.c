@@ -418,6 +418,25 @@ bool multiline_go_evidence(const char *line, size_t len)
     return go_dump_header(line, len);
 }
 
+bool multiline_go_dump_within(const char *msg, size_t len)
+{
+    const char *end    = msg + len;
+    const char *p      = mem_find(msg, '\n', len);
+    bool        header = false;
+    while (p) {
+        p++;
+        size_t      n  = (size_t)(end - p);
+        const char *nl = mem_find(p, '\n', n);
+        size_t      ll = nl ? (size_t)(nl - p) : n;
+        if (!header)
+            header = go_dump_header(p, ll);
+        else if (ll > 10 && starts_with(p, ll, "goroutine ") && p[10] >= '0' && p[10] <= '9')
+            return true;
+        p = nl;
+    }
+    return false;
+}
+
 bool multiline_klog_evidence(const char *line, size_t len)
 {
     if (len < 6 ||

@@ -1233,8 +1233,12 @@ bool pipeline_emit(void *ud, const entry *e)
     /* A record that opens the way a Go runtime dump does is the process
      * dying, whatever level nobody wrote on it -- checked against the raw
      * head, and only when no parser said otherwise: a JSON line whose msg
-     * mentions a panic already carries its own level. */
-    if (pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len))
+     * mentions a panic already carries its own level. A dump joined onto a
+     * line before it -- a program that dates its lines, whose last one
+     * before the crash heads the group -- is the process dying too, at
+     * whatever level that line was written. */
+    if ((pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
+        (e->joined && pl.severity != LOG_SEV_FATAL && multiline_go_dump_within(e->msg, e->msg_len)))
         pl.severity = LOG_SEV_FATAL;
 
     /* Still unknown, but fields were lifted: one of them may be a level
