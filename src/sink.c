@@ -222,21 +222,36 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
     return any;
 }
 
-void sink_sample_gauges(sink *s, uint64_t now_ms)
+void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
 {
     uint32_t records = rqueue_len(&s->q);
     uint64_t bytes   = rqueue_bytes(&s->q);
     if (s->vt->sample)
         s->vt->sample(s, now_ms, &records, &bytes);
-    metric_set(s->m.queue_bytes, bytes);
-    metric_set(s->m.queue_len, records);
+    g->records += records;
+    g->bytes += bytes;
 
     /* What an alert about late logs reads: a destination that is down, or
      * slow, or refusing a batch it keeps being sent, holds what it was given,
      * and this is how long the oldest of it has been held. */
     uint32_t oldest;
     uint32_t waited = sink_oldest(s, &oldest) ? (uint32_t)now_ms - oldest : 0;
-    metric_set(s->m.delay, waited / 1000);
+    if (waited > g->waited_ms)
+        g->waited_ms = waited;
+}
+
+void sink_gauges_set(sink *s, const sink_gauges *g)
+{
+    metric_set(s->m.queue_bytes, g->bytes);
+    metric_set(s->m.queue_len, g->records);
+    metric_set(s->m.delay, g->waited_ms / 1000);
+}
+
+void sink_sample_gauges(sink *s, uint64_t now_ms)
+{
+    sink_gauges g = { 0 };
+    sink_gauges_add(s, now_ms, &g);
+    sink_gauges_set(s, &g);
 }
 
 uint32_t sink_pass_queue(sink *from, sink *to)

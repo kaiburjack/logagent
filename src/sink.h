@@ -345,6 +345,21 @@ void sink_zero_gauges(sink *s);
  * `where` is where they were -- "in flight", "set aside" -- for the line
  * that says what became of them. */
 void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where);
+
+/* What a sink's queue and delay gauges say: what it holds, queued and in
+ * hand, and how long the oldest of it has waited. Every sink of one name --
+ * the one in force and those a reload retired, still delivering what they
+ * took -- shares the name's series, which say what all of them hold
+ * together: each is added, and the sum set. */
+typedef struct {
+    uint32_t records;
+    uint64_t bytes;
+    uint32_t waited_ms;
+} sink_gauges;
+void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g);
+void sink_gauges_set(sink *s, const sink_gauges *g);
+
+/* Both, for a sink alone under its name. */
 void sink_sample_gauges(sink *s, uint64_t now_ms);
 
 /* Concrete sinks. */

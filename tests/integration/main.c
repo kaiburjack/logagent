@@ -13218,6 +13218,47 @@ static void scenario_reload_then_stop_keeps_what_a_replaced_sink_held(void)
     env_done(&e);
 }
 
+/* A sink a reload replaced, holding a batch its old destination will not
+ * take while shutdown.drain_timeout runs, is part of what its name's gauges
+ * say: the sink in force holds nothing, and the oldest lines are still
+ * waiting. */
+static void scenario_reload_a_replaced_sinks_batch_is_in_its_gauges(void)
+{
+    env e;
+    env_init(&e);
+    moving_stubs m;
+    moving_stubs_start(&m, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    moving_config(&e, m.old_port, "6s");
+    env_start_config(&e);
+
+    append_numbered(log, "line", 1, 9);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 6000));
+
+    moving_config(&e, m.new_port, "6s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    /* What it had queued went over at once: all but the batch in hand. */
+    char *kept = wait_taken(&m, 7, 8000);
+    CHECK(kept != nullptr && times_in(kept, "line-") == 7);
+    free(kept);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_delay_seconds{sink=\"loki\"}", 1, 4000));
+
+    /* Let go to the new sink, and taken: nothing is held. */
+    kept = wait_taken(&m, 9, 12000);
+    CHECK(kept != nullptr && times_in(kept, "line-") == 9);
+    free(kept);
+    CHECK(it_wait_metric_below(e.port, "logagent_sink_delay_seconds{sink=\"loki\"}", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&m.old_dest);
+    it_stub_stop(&m.new_dest);
+    free(log);
+    env_done(&e);
+}
+
 /* One file sink, `a`, and with `extra` another sink line after it. */
 static void a_and_config(env *e, const char *extra)
 {
@@ -31282,6 +31323,8 @@ int main(int argc, char **argv)
              scenario_reload_hands_a_changed_sinks_lines_to_the_new_one);
     test_run("reload then stop keeps what a replaced sink held",
              scenario_reload_then_stop_keeps_what_a_replaced_sink_held);
+    test_run("reload: a replaced sink's batch is in its gauges",
+             scenario_reload_a_replaced_sinks_batch_is_in_its_gauges);
     test_run("reload applies inflight_per_file", scenario_reload_applies_inflight_per_file);
     test_run("reload refuses a sink that writes what it reads",
              scenario_reload_refuses_a_sink_that_writes_what_it_reads);

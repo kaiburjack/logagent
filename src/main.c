@@ -855,6 +855,38 @@ static sink *active_sink_named(const agent *a, const char *name)
     return nullptr;
 }
 
+/* The gauges of each sink name: what the sink of that name holds, with what
+ * the sinks a reload retired under it still hold -- one set of series, which
+ * a replaced sink's batches, waiting out shutdown.drain_timeout on a
+ * destination that will not take them, are part of. The sink in force is
+ * added last: a lanes sink's in-flight gauge is its own. */
+static void sample_sink_gauges(agent *a, uint64_t now)
+{
+    for (unsigned i = 0; i < a->sink_count; i++) {
+        sink_gauges g = { 0 };
+        for (unsigned j = 0; j < a->retiring_count; j++)
+            if (strcmp(a->retiring[j].s->name, a->sinks[i]->name) == 0)
+                sink_gauges_add(a->retiring[j].s, now, &g);
+        sink_gauges_add(a->sinks[i], now, &g);
+        sink_gauges_set(a->sinks[i], &g);
+    }
+    for (unsigned i = 0; i < a->retiring_count; i++) {
+        sink *s = a->retiring[i].s;
+        if (active_sink_named(a, s->name))
+            continue;
+        bool first = true;
+        for (unsigned j = 0; j < i && first; j++)
+            first = strcmp(a->retiring[j].s->name, s->name) != 0;
+        if (!first)
+            continue;
+        sink_gauges g = { 0 };
+        for (unsigned j = i; j < a->retiring_count; j++)
+            if (strcmp(a->retiring[j].s->name, s->name) == 0)
+                sink_gauges_add(a->retiring[j].s, now, &g);
+        sink_gauges_set(s, &g);
+    }
+}
+
 /* --------------------------------------------------------- sink reloads --
  *
  * A reload keeps a sink whose settings are the same in every respect
@@ -2383,13 +2415,7 @@ static void sample_gauges(void *ud)
      * above still applies -- it has memory, an uptime and a log of its own, and
      * the file count is the watcher's own logagent_files_open, which does not
      * exist when there is no watcher to register it. */
-    for (unsigned i = 0; i < a->sink_count; i++)
-        sink_sample_gauges(a->sinks[i], loop_now_ms(a->loop));
-    /* A retiring sink's series are its name's: they say what it holds while
-     * no sink of that name has taken its place. */
-    for (unsigned i = 0; i < a->retiring_count; i++)
-        if (!active_sink_named(a, a->retiring[i].s->name))
-            sink_sample_gauges(a->retiring[i].s, loop_now_ms(a->loop));
+    sample_sink_gauges(a, loop_now_ms(a->loop));
     if (a->watcher)
         watcher_sample_gauges(a->watcher);
 
