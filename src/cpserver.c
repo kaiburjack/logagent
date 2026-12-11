@@ -20,6 +20,9 @@ typedef struct {
     char       peer[64];
     char       sinks[256];
     uint64_t   since_ms;
+    /* The LogConfig version the agent said it holds, while it is newer than
+     * the one this replica sent it; see lc_catch_up(). */
+    uint64_t   lc_wants;
     bool       in_use;
 } subscriber;
 
@@ -358,6 +361,11 @@ static void on_override_change(void *ud)
 
 /* Same shape, same broadcast, same reasoning as the overrides: the compiled
  * LogConfig document is cluster-wide and self-describing. */
+static uint64_t version_number(const char *v)
+{
+    return v && *v ? strtoull(v, nullptr, 10) : 0;
+}
+
 static void push_logconfigs(cpserver *cp)
 {
     size_t      n    = 0;
@@ -373,6 +381,10 @@ static void push_logconfigs(cpserver *cp)
     log_info("control plane: pushing %zu byte(s) of LogConfig rules to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
+    uint64_t now = version_number(logconfig_version(cp));
+    for (uint32_t i = 0; i < cp->sub_cap; i++)
+        if (cp->subs[i].lc_wants && now >= cp->subs[i].lc_wants)
+            cp->subs[i].lc_wants = 0;
 }
 
 static void on_logconfig_change(void *ud)
@@ -380,6 +392,37 @@ static void on_logconfig_change(void *ud)
     cpserver *cp = ud;
     push_logconfigs(cp);
     scratch_settle(cp);
+}
+
+/* Each replica stamps the LogConfig document with where its own watch has
+ * got to, and the two get there at their own times: an agent that moves to
+ * this replica can hold the same text under a stamp this one has not
+ * reached, take what it is sent for a history that went back, and wait out
+ * docguard's patience before saying etcd was restored. It said what it holds
+ * when it subscribed; once this replica's stamp passes that, the document
+ * goes to it again under the new one, which it takes. */
+static void lc_catch_up(cpserver *cp)
+{
+    if (cp->logconfigs_unknown)
+        return;
+    const char *version = logconfig_version(cp);
+    uint64_t    now     = version_number(version);
+    bool        built   = false;
+    for (uint32_t i = 0; i < cp->sub_cap; i++) {
+        subscriber *s = &cp->subs[i];
+        if (!s->in_use || !s->lc_wants || now < s->lc_wants)
+            continue;
+        if (!built) {
+            size_t      n    = 0;
+            const char *text = cp->logconfigs ? lcstore_text(cp->logconfigs, &n) : "";
+            if (!emit_doc(&cp->scratch, "LogConfig", version, text, n) ||
+                !doc_fits(cp, "LogConfig", n))
+                return;
+            built = true;
+        }
+        s->lc_wants = 0;
+        (void)send_to(s, cp->scratch.p, cp->scratch.len);
+    }
 }
 
 static void keepalive_tick(void *ud)
@@ -404,6 +447,8 @@ static void keepalive_tick(void *ud)
         if (s->in_use)
             (void)send_to(s, say, len);
     }
+    lc_catch_up(cp);
+    scratch_settle(cp);
 }
 
 /* ------------------------------------------------------------ subscribing -- */
@@ -590,6 +635,12 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     s->sinks[0] = '\0';
     if (r->query && url_query_get(r->query, r->query_len, "sinks", s->sinks, sizeof(s->sinks)))
         keep_sink_names(s->sinks);
+    char held[24];
+    s->lc_wants = 0;
+    if (r->query && url_query_get(r->query, r->query_len, "logconfig", held, sizeof(held)) &&
+        held[0] >= '0' && held[0] <= '9' &&
+        version_number(held) > version_number(logconfig_version(cp)))
+        s->lc_wants = version_number(held);
     cp->sub_count++;
     metric_set(cp->m_subscribers, cp->sub_count);
     metric_inc(cp->m_connects_ok);

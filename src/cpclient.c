@@ -440,8 +440,15 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     if (!url_escape_query(sinks_q, sizeof(sinks_q), cc->sinks))
         str_copy(sinks_q, sizeof(sinks_q), "");
 
+    /* And the LogConfig version it holds: a replica whose own has not got
+     * that far yet sends the document again once it has (cpserver.c,
+     * lc_catch_up). */
     char path[2048];
-    snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s", node_q, sinks_q);
+    if (cc->logconfig.held)
+        snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s&logconfig=%llu", node_q,
+                 sinks_q, (unsigned long long)cc->logconfig.held);
+    else
+        snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s", node_q, sinks_q);
 
     http_header hdrs[2];
     size_t      nh  = 0;

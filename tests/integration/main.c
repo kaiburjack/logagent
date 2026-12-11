@@ -20391,6 +20391,72 @@ out:
     env_done(&e);
 }
 
+/* Two replicas stamp the same LogConfig document with where each one's watch
+ * has got to, and the one an agent moves to can be behind the other: the
+ * agent holds the text at 80 and is sent it at 70. It said what it holds
+ * when it subscribed, and once this replica's watch passes 80 -- a relist,
+ * a bookmark, with nothing changed -- it is sent the document again at the
+ * new stamp and takes it, rather than waiting out the patience and saying
+ * etcd was restored. */
+static void scenario_cp_a_replica_behind_catches_an_agent_up(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub ahead, behind;
+    int     api_ahead = next_port(), api_behind = next_port();
+    replica_api(&e, &ahead, api_ahead, "ahead", "", 70,
+                LC_LIST_AT("80", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    replica_api(&e, &behind, api_behind, "behind", "", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char    remembered[PATH_MAX];
+    snprintf(remembered, sizeof(remembered), "%s.logconfig", e.positions);
+    if (cp_start_at(&e, &cp, api_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+    unsigned long long ignored = metric_now(e.port, "logagent_cp_client_documents_ignored_total");
+
+    it_kill(&cp);
+    if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", ignored + 1, 8000));
+
+    it_stub_set_logconfigs(&behind, LC_LIST_AT("90", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    bool caught_up = false;
+    for (int i = 0; i < 100 && !caught_up; i++) {
+        char *text = it_read_file(remembered);
+        caught_up  = text && strncmp(text, "# resourceVersion 90\n", 21) == 0;
+        free(text);
+        if (!caught_up)
+            it_sleep_ms(100);
+    }
+    CHECK(caught_up);
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    env_done(&e);
+}
+
 /* A replica started without $POD_NAMESPACE -- a manifest written by hand, or
  * the rollout of one -- has nowhere to read the overrides from and cannot
  * tell LogConfig tiers apart. An agent sent to it keeps the override and the
@@ -30729,6 +30795,8 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("cp: a replica behind catches an agent up",
+             scenario_cp_a_replica_behind_catches_an_agent_up);
     test_run("cp: a refused document holds nothing back",
              scenario_cp_a_refused_document_holds_nothing_back);
     test_run("cp: a replica without its namespace lifts no rule",

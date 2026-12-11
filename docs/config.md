@@ -2425,20 +2425,22 @@ switching back to `apiserver` leaves the file on disk and ignores it.
 **An older document does not roll an agent back.** Two control-plane replicas are not at the same
 point in what the apiserver has told them, and an agent that reconnects or restarts goes to
 whichever one the Service picks. Each document carries the `resourceVersion` it was built from —
-the remembered one too, on its first line — and one older than the document in force is held
-back and counted in `logagent_cp_client_documents_ignored_total`: a replica behind catches up in
-seconds, and its next document is applied. A deleted ConfigMap leaves an empty document that
-carries one past the last version its replica read: a replica that still holds that version, not
-having seen the deletion yet, does not bring the overrides back, and a ConfigMap made again is
-newer than both. One that stays behind is a history that went back —
-etcd restored from a snapshot without `--bump-revision` — and after five minutes in which every
-document was older, the newest of them is put in force, with a warning. Not while the replica
-cannot read the apiserver: one cut off from it stays ready, since a stale answer beats none, and
-goes on sending what it last read. Its keepalives say so, the agent logs it, and the five
-minutes start again for as long as it lasts. Whether it can read is measured by the override
-store's reads, which run every `poll`. The control plane itself
-takes on what a restored etcd says at once, the override ConfigMap and every LogConfig, and
-saves from the page are made against the restored versions.
+the remembered one too, on its first line — and one older than the document in force is held back
+and counted in `logagent_cp_client_documents_ignored_total`: a replica behind catches up in
+seconds, and its next document is applied. The LogConfig document is stamped with where its
+replica's watch has got to, which moves at each replica's own times even when nothing changed; the
+agent says when it subscribes which version it holds, and a replica that sent it an older one
+sends the document again once its watch passes that version. A deleted ConfigMap leaves an empty
+document that carries one past the last version its replica read: a replica that still holds that
+version, not having seen the deletion yet, does not bring the overrides back, and a ConfigMap made
+again is newer than both. One that stays behind is a history that went back — etcd restored from a
+snapshot without `--bump-revision` — and after five minutes in which every document was older, the
+newest of them is put in force, with a warning. Not while the replica cannot read the apiserver:
+one cut off from it stays ready, since a stale answer beats none, and goes on sending what it last
+read. Its keepalives say so, the agent logs it, and the five minutes start again for as long as it
+lasts. Whether it can read is measured by the override store's reads, which run every `poll`. The
+control plane itself takes on what a restored etcd says at once, the override ConfigMap and every
+LogConfig, and saves from the page are made against the restored versions.
 
 The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
 configured table, so the rule count is a per-record cost paid by every container on every node at
