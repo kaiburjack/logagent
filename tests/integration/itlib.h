@@ -226,6 +226,10 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap);
  * the whitespace around the value trimmed. False when it was not sent. */
 bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap);
 
+/* gRPC mode: whether that request sent the header `name` (lower case, as
+ * HTTP/2 has it) never-indexed, which HPACK keeps no copy of. */
+bool it_stub_last_never_indexed(const it_stub *s, const char *name);
+
 /* And its path, query string included. False when nothing has arrived yet. */
 bool it_stub_last_path(const it_stub *s, char *out, size_t cap);
 

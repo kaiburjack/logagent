@@ -494,35 +494,40 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
     h2_header hdrs[8 + GRPC_MAX_METADATA];
     uint32_t  nh = 0;
 
-    hdrs[nh++] = (h2_header){ ":method", "POST" };
-    hdrs[nh++] = (h2_header){ ":path", method };
+    hdrs[nh++] = (h2_header){ .name = ":method", .value = "POST" };
+    hdrs[nh++] = (h2_header){ .name = ":path", .value = method };
     /* The bare form, not "application/grpc+proto". The protocol allows the
      * suffix and it is the more precise of the two, but Google's API frontend
      * routes on the exact string and answers 404 to the suffixed one -- an
      * HTTP 404 rather than a gRPC status, because it never recognised the
      * request as gRPC at all. Verified against logging.googleapis.com: the
      * same request differs only here and gets 200 with grpc-status 0. */
-    hdrs[nh++] = (h2_header){ "content-type", "application/grpc" };
+    hdrs[nh++] = (h2_header){ .name = "content-type", .value = "application/grpc" };
     /* Required by the protocol, and the point of it is proxies: a hop that
      * cannot carry trailers must refuse the request rather than deliver a call
      * whose status can never arrive. */
-    hdrs[nh++] = (h2_header){ "te", "trailers" };
+    hdrs[nh++] = (h2_header){ .name = "te", .value = "trailers" };
     /* Identity, because compressing on our side would mean carrying a
      * compressor for a saving that TLS record compression does not give and
      * that the batch's own encoding already got most of. */
-    hdrs[nh++] = (h2_header){ "grpc-accept-encoding", "identity" };
+    hdrs[nh++] = (h2_header){ .name = "grpc-accept-encoding", .value = "identity" };
     if (gc->encoding[0])
-        hdrs[nh++] = (h2_header){ "grpc-encoding", gc->encoding };
+        hdrs[nh++] = (h2_header){ .name = "grpc-encoding", .value = gc->encoding };
+    /* The caller's metadata is what an operator configured, which is where a
+     * vendor's key goes: every one of it is sent as a credential. */
     for (size_t i = 0; i < gc->md_count; i++)
-        hdrs[nh++] = (h2_header){ gc->md[i].name, gc->md[i].value };
-    hdrs[nh++] = (h2_header){ "user-agent", "logagent/" LOGAGENT_VERSION " grpc-c/0" };
+        hdrs[nh++] = (h2_header){ .name      = gc->md[i].name,
+                                  .value     = gc->md[i].value,
+                                  .sensitive = true };
+    hdrs[nh++] = (h2_header){ .name  = "user-agent",
+                              .value = "logagent/" LOGAGENT_VERSION " grpc-c/0" };
 
     if (bearer) {
         /* Cut short it would be another credential, and refused as one. */
         int an = snprintf(gc->auth, sizeof(gc->auth), "Bearer %s", bearer);
         if (an < 0 || (size_t)an >= sizeof(gc->auth))
             return false;
-        hdrs[nh++] = (h2_header){ "authorization", gc->auth };
+        hdrs[nh++] = (h2_header){ .name = "authorization", .value = gc->auth, .sensitive = true };
     }
 
     const h2_slice body[] = {

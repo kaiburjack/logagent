@@ -27927,6 +27927,53 @@ static void scenario_otlp_grpc_partial_success(void)
     env_done(&e);
 }
 
+/* A key goes out never-indexed whatever its name and however it is spelled:
+ * HPACK's never-indexed flag keeps a credential out of the compression table
+ * the connection shares with every later request, and a vendor's key is in
+ * a header of the vendor's naming, `Authorization` capitalised as their
+ * documentation writes it, or one of its own. */
+static void scenario_otlp_grpc_sends_keys_never_indexed(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512], secret[600], extra[1024];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+
+    snprintf(secret, sizeof(secret), "%s/otlp-headers", e.root);
+    write_secret(secret, "x-honeycomb-team: hcaik_from_file\n");
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    snprintf(extra, sizeof(extra),
+             OTLP_DEFAULTS "    transport: grpc\n    compression: none\n"
+                           "    header_file: %s\n"
+                           "    headers:\n"
+                           "      Authorization: \"Bearer literal-token\"\n"
+                           "      dd-api-key: \"literal-key\"\n",
+             secret);
+    otlp_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "keyed");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 15000));
+    char v[128];
+    CHECK(it_stub_last_header(&stub, "authorization", v, sizeof(v)));
+    CHECK_STR(v, "Bearer literal-token");
+    CHECK(it_stub_last_never_indexed(&stub, "authorization"));
+    CHECK(it_stub_last_never_indexed(&stub, "dd-api-key"));
+    CHECK(it_stub_last_never_indexed(&stub, "x-honeycomb-team"));
+    /* The protocol's own headers are not keys. */
+    CHECK(!it_stub_last_never_indexed(&stub, "content-type"));
+    CHECK(!it_stub_last_never_indexed(&stub, "te"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A server that has the whole call and never answers it, but pings.
  *
  * `timeout` is the server's silence after the last byte of the call it took.
@@ -31364,6 +31411,7 @@ int main(int argc, char **argv)
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
     test_run("otlp over grpc counts a partial success", scenario_otlp_grpc_partial_success);
+    test_run("otlp grpc sends keys never indexed", scenario_otlp_grpc_sends_keys_never_indexed);
     test_run("otlp over grpc: pings are not an answer", scenario_otlp_grpc_pings_are_not_an_answer);
     test_run("otlp over grpc holds a batch that got no status",
              scenario_otlp_grpc_holds_a_batch_that_got_no_status);

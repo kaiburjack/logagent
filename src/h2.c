@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "log.h"
 #include "util.h"
@@ -52,6 +53,7 @@ static const char *const H2_ALPN[] = { "h2", nullptr };
 typedef struct {
     uint32_t name_off;
     uint32_t value_off;
+    bool     sensitive; /* request headers only: see h2_header */
 } hdr_slot;
 
 typedef enum {
@@ -608,10 +610,11 @@ static bool submit(h2_client *hc)
         nva[i].value = (uint8_t *)value;
         nva[i].namelen  = strlen(name);
         nva[i].valuelen = strlen(value);
-        /* A bearer token is exactly what HPACK's never-indexed flag is for:
+        /* A credential is exactly what HPACK's never-indexed flag is for:
          * without it the credential is copied into a compression table that
-         * outlives the request and is shared with every later one. */
-        nva[i].flags = (nva[i].namelen == 13 && memcmp(name, "authorization", 13) == 0)
+         * outlives the request and is shared with every later one. The name
+         * as the caller spelled it: nghttp2 lower-cases it after this. */
+        nva[i].flags = (hc->req_hdr[i].sensitive || strcasecmp(name, "authorization") == 0)
                            ? NGHTTP2_NV_FLAG_NO_INDEX
                            : NGHTTP2_NV_FLAG_NONE;
     }
@@ -762,7 +765,7 @@ void h2_disconnect(h2_client *hc)
     hc->seq++;
 }
 
-static bool add_req_header(h2_client *hc, const char *name, const char *value)
+static bool add_req_header(h2_client *hc, const char *name, const char *value, bool sensitive)
 {
     if (hc->req_hdr_count >= H2_MAX_REQ_HEADERS)
         return false;
@@ -778,6 +781,7 @@ static bool add_req_header(h2_client *hc, const char *name, const char *value)
 
     hc->req_hdr[hc->req_hdr_count].name_off  = (uint32_t)name_off;
     hc->req_hdr[hc->req_hdr_count].value_off = (uint32_t)value_off;
+    hc->req_hdr[hc->req_hdr_count].sensitive = sensitive;
     hc->req_hdr_count++;
     return true;
 }
@@ -814,20 +818,21 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
 
     /* Pseudo-headers must precede the rest, which is why the two the caller
      * usually leaves to us are added first and the caller's own follow. */
-    if (!has_header(headers, nh, ":scheme") && !add_req_header(hc, ":scheme", hc->scheme))
+    if (!has_header(headers, nh, ":scheme") && !add_req_header(hc, ":scheme", hc->scheme, false))
         return false;
-    if (!has_header(headers, nh, ":authority") && !add_req_header(hc, ":authority", hc->authority))
+    if (!has_header(headers, nh, ":authority") &&
+        !add_req_header(hc, ":authority", hc->authority, false))
         return false;
     for (uint32_t i = 0; i < nh; i++) {
         if (headers[i].name[0] != ':')
             continue;
-        if (!add_req_header(hc, headers[i].name, headers[i].value))
+        if (!add_req_header(hc, headers[i].name, headers[i].value, headers[i].sensitive))
             return false;
     }
     for (uint32_t i = 0; i < nh; i++) {
         if (headers[i].name[0] == ':')
             continue;
-        if (!add_req_header(hc, headers[i].name, headers[i].value))
+        if (!add_req_header(hc, headers[i].name, headers[i].value, headers[i].sensitive))
             return false;
     }
 

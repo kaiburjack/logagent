@@ -63,6 +63,9 @@ typedef struct {
 typedef struct {
     const char *name;
     const char *value;
+    /* A credential: sent never-indexed, so HPACK keeps no copy of it in the
+     * connection's table. "authorization" is one however it is spelled. */
+    bool sensitive;
 } h2_header;
 
 /* One piece of a request body, borrowed. A body arrives in pieces because

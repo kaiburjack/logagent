@@ -1408,6 +1408,9 @@ typedef struct {
      * arrive decoded one at a time rather than as a block to save whole. */
     char     hdrs[4096];
     size_t   hdrs_len;
+    /* The names of those that arrived never-indexed, one per line. */
+    char     noindex[1024];
+    size_t   noindex_len;
     /* The first byte of the five-byte frame prefix: whether gRPC says this
      * message is compressed. Stripped from the body, so a scenario that wants
      * it has to be given it. */
@@ -1442,8 +1445,14 @@ static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
 {
     (void)sess;
     (void)frame;
-    (void)flags;
     grpc_conn *gc = ud;
+
+    if ((flags & NGHTTP2_NV_FLAG_NO_INDEX) && gc->noindex_len + namelen + 2 < sizeof(gc->noindex)) {
+        memcpy(gc->noindex + gc->noindex_len, name, namelen);
+        gc->noindex_len += namelen;
+        gc->noindex[gc->noindex_len++] = '\n';
+        gc->noindex[gc->noindex_len]   = '\0';
+    }
 
     size_t need = namelen + 2 + valuelen + 2;
     if (gc->hdrs_len + need >= sizeof(gc->hdrs))
@@ -1601,9 +1610,11 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
                                          sizeof(gc->hdrs) - gc->hdrs_len,
                                          "x-grpc-compressed-flag: %u\r\n", gc->flag);
     stub_write_file(gc->s, "headers", gc->hdrs);
+    stub_write_file(gc->s, "noindex", gc->noindex_len ? gc->noindex : "");
     /* Cleared here rather than when the next request's HEADERS frame lands,
      * because by then its own headers have already been captured. */
-    gc->hdrs_len = 0;
+    gc->hdrs_len    = 0;
+    gc->noindex_len = 0;
     gc->hdrs[0]  = '\0';
 
     char http_status[8];
@@ -3262,6 +3273,26 @@ void it_stub_token_break(it_stub *s, unsigned from)
 /* One header out of the most recent request, by name, with the surrounding
  * whitespace trimmed. False when the request did not carry it -- which is a
  * thing worth asserting in its own right. */
+bool it_stub_last_never_indexed(const it_stub *s, const char *name)
+{
+    char   list[1024];
+    size_t n = stub_read_file(s, "noindex", list, sizeof(list));
+    if (n >= sizeof(list))
+        n = sizeof(list) - 1;
+    list[n]       = '\0';
+    size_t nlen   = strlen(name);
+    for (const char *line = list; *line;) {
+        const char *eol = strchr(line, '\n');
+        size_t      len = eol ? (size_t)(eol - line) : strlen(line);
+        if (len == nlen && memcmp(line, name, nlen) == 0)
+            return true;
+        if (!eol)
+            break;
+        line = eol + 1;
+    }
+    return false;
+}
+
 bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap)
 {
     if (cap == 0)
