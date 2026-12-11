@@ -833,12 +833,12 @@ int checkpoint_fsync_parent(const char *path)
 
 /* The voices beside the positions, in their own file: a version that does
  * not know them reads the positions as it always did, and a roll back loses
- * nothing but them. Written after the positions and only when they changed,
- * which is about once in a file's life. A crash between the two writes is
- * safe either way round: a lock is never taken back once taken, and is
- * restored only where it was taken before the resume point -- an older
- * voices file says less, a newer one says what the replay finds again. A
- * failed write is counted and tried again at the next flush. */
+ * nothing but them. Written only when they changed, which is about once in a
+ * file's life, and before the positions: a lock is restored only where it
+ * was taken before the resume point, so a voices file ahead of the
+ * positions says what the replay finds again, while positions ahead of the
+ * voices would resume past a lock nothing restores. A failed write is
+ * counted and tried again at the next flush. */
 static bool write_voices(checkpoint *cp)
 {
     buf  path = BUF_INIT, tmp = BUF_INIT;
@@ -931,7 +931,7 @@ static void load_voices(checkpoint *cp)
 int checkpoint_flush(checkpoint *cp)
 {
     cp->urgent = false;
-    if (!cp->dirty)
+    if (!cp->dirty && !cp->voices_dirty)
         return 0;
     /* What was loaded is not what the file holds, so writing it out would
      * discard the difference -- and the positions taken since are not kept,
@@ -940,6 +940,11 @@ int checkpoint_flush(checkpoint *cp)
         metric_inc(cp->m_write_failures);
         return -1;
     }
+
+    if (cp->voices_dirty && write_voices(cp))
+        cp->voices_dirty = false;
+    if (!cp->dirty)
+        return cp->voices_dirty ? -1 : 0;
 
     buf tmp_path = BUF_INIT;
     if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0) {
@@ -1009,8 +1014,6 @@ int checkpoint_flush(checkpoint *cp)
     } else {
         cp->dirty = false;
         log_debug("checkpoint: wrote %u position(s) to %s", cp->count, cp->path);
-        if (cp->voices_dirty && write_voices(cp))
-            cp->voices_dirty = false;
     }
 
     buf_free(&tmp_path);

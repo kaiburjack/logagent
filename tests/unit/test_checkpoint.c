@@ -336,6 +336,51 @@ static void test_roundtrip(void)
     scratch_done(path);
 }
 
+/* A voices file that could not be written is written at the next flush,
+ * whether or not a position moved since: the lock it holds is taken once in
+ * a file's life, and the positions already stand past the line that took
+ * it. And it is written before them, so that no positions file stands past
+ * a lock the voices file does not have. */
+static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
+{
+    char path[512], tmp[540];
+    scratch_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.voices.tmp", path);
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(mkdir(tmp, 0700) == 0); /* the voices file cannot be written */
+    source *a = src_at(PATH_A, 64, 100, 500);
+    if (a) {
+        a->ml_auto[0]    = 2;
+        a->ml_auto_at[0] = 10;
+        checkpoint_update(cp, a);
+        source_release(a);
+    }
+    (void)checkpoint_flush(cp);
+    CHECK(rmdir(tmp) == 0);
+    (void)checkpoint_flush(cp); /* nothing else changed */
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2] = { 0 };
+        uint64_t at[2]   = { 0 };
+        uint64_t off     = 0;
+        CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+        CHECK_U64(off, 500);
+        CHECK(checkpoint_voices(cp, 64, 100, 0, lock, at));
+        CHECK_U64(lock[0], 2);
+        checkpoint_close(cp);
+    }
+    unlink(path);
+    char voices[540];
+    snprintf(voices, sizeof(voices), "%s.voices", path);
+    unlink(voices);
+}
+
 /* What multiline auto settled on for each stream, and where, comes back with
  * the positions -- and goes with them: a file forgotten takes its voices
  * along, rather than lending them to the next file to get its inode. A
@@ -1421,6 +1466,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/the-directory-must-be-usable", test_the_directory_must_be_usable);
     test_run("checkpoint/roundtrip", test_roundtrip);
     test_run("checkpoint/voices-come-back", test_voices_come_back);
+    test_run("checkpoint/a-failed-voices-write-is-written-at-the-next-flush",
+             test_a_failed_voices_write_is_written_at_the_next_flush);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
              test_an_unreadable_file_is_not_a_first_run);
     test_run("checkpoint/mark_answers_for_the_rotated_name",
