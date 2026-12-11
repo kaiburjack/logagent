@@ -2787,12 +2787,14 @@ parse:
 ```
 
 A group is normally closed by the next line that starts one. `flush_timeout` closes it when a
-container falls silent instead, and `max_lines` / `max_bytes` close it when something runs
-away. A file that rotates away closes its last group the moment the drain reaches end of
-file — the next line lives in the successor file, so there is nothing to wait for. So does
-a crashed container's file once its next instance has a file of its own: the trace it died
-in is shipped whole, at once, and the new instance's lines follow it. Groups never span the
-boundary between `stdout` and `stderr`.
+container falls silent instead. `max_lines` and `max_bytes` close it when something runs
+away, and so does `input.max_record_bytes` when it is the smaller: the line that would take a
+group past what one record may hold opens the next group, so a long trace arrives as several
+records with every line in one of them. A file that rotates away closes its last group the
+moment the drain reaches end of file — the next line lives in the successor file, so there is
+nothing to wait for. So does a crashed container's file once its next instance has a file of
+its own: the trace it died in is shipped whole, at once, and the new instance's lines follow
+it. Groups never span the boundary between `stdout` and `stderr`.
 
 `logagent_multiline_cut_total` counts the joins these limits end: a group of more than one
 line closed by the timeout or by a cap rather than by its next entry. A group of one line

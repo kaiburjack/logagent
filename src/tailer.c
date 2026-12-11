@@ -429,6 +429,18 @@ static bool deliver(tailer *t, source *src, entry *e)
     if (!src->join_active)
         return group_open_capped(t, src, e, r);
 
+    /* What one record may hold closes the group as the rule's own max_bytes
+     * does: the line that would take it past input.max_record_bytes opens
+     * the next group instead. Appended, it would be cut, and every line after
+     * it, until the rule closed the group, consumed into a record with no
+     * room left. */
+    if (src->joined.len + 1 + e->msg_len > t->max_record_bytes) {
+        if (!flush_group(t, src))
+            return false;
+        metric_inc(tm(t, src, TM_JOIN_LIMIT));
+        return group_open_capped(t, src, e, r);
+    }
+
     size_t   saved_len   = src->joined.len;
     uint32_t saved_lines = src->join_lines;
     uint64_t saved_end   = src->join_end_offset;

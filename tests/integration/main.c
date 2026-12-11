@@ -11754,8 +11754,10 @@ out:
     env_done(&e);
 }
 
-/* A joined group is bounded by bytes as well as by lines, and a record that
- * hit the ceiling says so rather than pretending to be complete. */
+/* A joined group is bounded by what one record may hold as well as by the
+ * multiline caps: the line that would take it past input.max_record_bytes
+ * opens the next group. Every line arrives, in records within the ceiling,
+ * none of them cut short, and each split is counted as a cut join. */
 static void scenario_max_record_bytes(void)
 {
     env e;
@@ -11786,26 +11788,34 @@ static void scenario_max_record_bytes(void)
     for (int i = 0; i < 100; i++)
         it_append_cri(log, TS, "stdout", "F", "  a continuation line of about forty characters");
 
-    if (expect_lines(&e, 1, 6000)) {
+    size_t records = 0;
+    if (expect_lines(&e, 3, 6000)) {
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
-        CHECK(l.count > 0);
+        records    = l.count;
+        size_t lines = 0;
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
-            if (m)
+            CHECK(m != nullptr);
+            if (m) {
                 CHECK(strlen(m) <= 2048);
+                lines++;
+                for (const char *c = m; *c; c++)
+                    lines += *c == '\n';
+                if (i == 0)
+                    CHECK(strncmp(m, "start of something long\n", 24) == 0);
+            }
             free(m);
+            CHECK(!it_json_true(l.line[i], "truncated"));
         }
-        /* And the record that hit the ceiling says so, rather than arriving
-         * looking like a complete one. */
-        if (l.count)
-            CHECK(it_json_true(l.line[0], "truncated"));
+        CHECK_U64(lines, 101);
         it_free_lines(&l);
     }
 
+    /* Every split, and the timeout that closed the last group. */
     unsigned long long cut = 0;
     it_metric(e.port, "logagent_multiline_cut_total", &cut);
-    CHECK(cut >= 1);
+    CHECK_U64(cut, records);
 
     env_stop(&e);
     free(log);

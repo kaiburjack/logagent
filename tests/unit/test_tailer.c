@@ -952,15 +952,17 @@ static void test_group_capped_at_its_first_line(void)
     tailer_free(&t);
 }
 
-/* input.max_record_bytes caps a joined record, and keeps capping it.
+/* input.max_record_bytes caps a joined record, and every line of the group
+ * still ships.
  *
  * The configuration that reaches this is an ordinary one: a multiline rule
  * sized for long stack traces sits under a record cap sized for everything
- * else, so the group runs past max_record_bytes long before the rule's own
- * max_bytes would close it. What holds the line is the cut in emit_entry --
- * the group buffer itself goes on taking a separator per line -- and the
- * record that leaves has to be capped and has to end in the group rather
- * than in the separators of lines that never fitted. */
+ * else, so the group reaches max_record_bytes long before the rule's own
+ * max_bytes would close it. The line that would take it past the cap closes
+ * it, as max_bytes would, and opens the next group: the trace arrives in
+ * records that each fit. Cut instead, the record lost the end of that line,
+ * and every line after it until the rule closed the group was consumed into
+ * a record with no room left. */
 static void test_record_cap_holds_across_a_group(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -970,26 +972,35 @@ static void test_record_cap_holds_across_a_group(void)
     tailer t;
     sink   s;
     tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
 
-    static char text[16384];
+    static char text[16384], want[4096];
     size_t      at = (size_t)snprintf(text, sizeof(text), "%s stdout F head\n", TS);
-    for (int i = 0; i < 200; i++)
+    size_t      wn = (size_t)snprintf(want, sizeof(want), "head");
+    for (int i = 0; i < 200; i++) {
         at += (size_t)snprintf(text + at, sizeof(text) - at, "%s stdout F   line %03d\n", TS, i);
+        wn += (size_t)snprintf(want + wn, sizeof(want) - wn, "\n  line %03d", i);
+    }
 
     source *src = feed(&t, text);
     CHECK(tailer_flush(&t, src));
 
-    CHECK_U64((uint64_t)s.n, 1);
-    CHECK(s.joined[0]);
-    CHECK(s.truncated[0]);
-    /* 512 is what tailer_for passes as max_record_bytes. */
-    if (s.msg_len[0] > 512)
-        test_failf(__FILE__, __LINE__, "a record of %zu bytes under a 512-byte cap",
-                   s.msg_len[0]);
-    /* And the bytes that did fit are the group, not padding: a record ending
-     * in blank lines is one whose separators outlived the lines they were
-     * written for. */
-    CHECK(s.msg[0][strlen(s.msg[0]) - 1] != '\n');
+    CHECK(s.n > 1);
+    static char got[4096];
+    size_t      gn = 0;
+    for (int i = 0; i < s.n; i++) {
+        CHECK(!s.truncated[i]);
+        /* 512 is what tailer_for passes as max_record_bytes. */
+        if (s.msg_len[i] > 512)
+            test_failf(__FILE__, __LINE__, "a record of %zu bytes under a 512-byte cap",
+                       s.msg_len[i]);
+        gn += (size_t)snprintf(got + gn, sizeof(got) - gn, "%s%s", i ? "\n" : "", s.msg[i]);
+    }
+    /* Every line, in order, each once. */
+    CHECK_STR(got, want);
+    /* A limit ended each group but the last, which the flush closed. */
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + (uint64_t)s.n - 1);
 
     source_release(src);
     tailer_free(&t);
