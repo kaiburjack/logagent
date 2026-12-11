@@ -1204,7 +1204,8 @@ bool tailer_flush(tailer *t, source *src)
      * every source at shutdown, including live ones, where the newline is
      * merely late: emitting there would cut a line in half across the restart,
      * shipping the first part now and the rest as its own record afterwards.
-     * Left alone, the bytes are simply re-read from the checkpoint. */
+     * Left alone, the bytes are simply re-read from the checkpoint. The same
+     * holds for an open group: a trace whose frames are not read yet. */
     if (going_away(src) && src->pending.len > 0) {
         /* Not only a torn tail: a line a sink refused waits here with the
          * rest of its chunk behind it, whole lines included, and an excluded
@@ -1278,7 +1279,11 @@ bool tailer_flush(tailer *t, source *src)
          * ever shipped. */
         src->settle_owed = src->read_offset - src->pending.len;
     }
-    if (!flush_group(t, src))
+    /* No acknowledgement carries the position past a group's first line, so a
+     * live file's group is read again whole after the restart, with whatever
+     * the container wrote of it since. Shipped now, the head went out alone
+     * and its frames as records of their own. */
+    if (going_away(src) && !flush_group(t, src))
         return false;
     if (src->settle_owed) {
         if (!settle_discarded(src, src->settle_owed))

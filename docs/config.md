@@ -2820,6 +2820,9 @@ closed the same way is a complete record that lost nothing, and moves no counter
 
 Lines held in an open group are safe across a crash: a group's bytes always sit after the end
 offset of every record that has been acknowledged, so the checkpoint cannot advance past them.
+A stop leaves them there too, on a file that is still being written to: the next start reads
+the group again whole, with the lines the container wrote to it in between, where shipping it
+at the stop would send a trace's head alone and its frames as records of their own.
 
 ## Feeding itself
 

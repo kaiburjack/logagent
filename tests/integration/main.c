@@ -1670,6 +1670,50 @@ static void scenario_multiline_java(void)
     env_done(&e);
 }
 
+/* An agent stopped while it holds a trace's head, its frames not written yet
+ * -- a rollout, and a container that writes a trace a line at a time -- ships
+ * nothing of it at the stop. The next start reads the head again, with the
+ * frames written in between, and the trace arrives as one record. Shipped at
+ * the stop, the head went out alone and its frames as a record of their own. */
+static void scenario_multiline_stop_keeps_an_open_trace(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: java\n"
+               "    flush_timeout: 30s\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1, 5000));
+    env_stop(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+    env_start_config(&e);
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(find_message(&l, "java.lang.RuntimeException: boom\n\tat "
+                               "com.example.A.run(A.java:12)") != nullptr);
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* A group that nothing follows must still be shipped, on the flush timeout. */
 static void scenario_multiline_flush_timeout(void)
 {
@@ -29963,6 +30007,7 @@ int main(int argc, char **argv)
     test_run("input filters skip containers", scenario_input_filters);
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
+    test_run("multiline stop keeps an open trace", scenario_multiline_stop_keeps_an_open_trace);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("a push keeps its room", scenario_a_push_keeps_its_room);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);

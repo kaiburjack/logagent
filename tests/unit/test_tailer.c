@@ -426,6 +426,39 @@ static void test_flush_emits_each_streams_partial(void)
     tailer_free(&t);
 }
 
+/* An open group on a file that is *not* going away -- the shutdown flush over
+ * a live source -- stays open: the head of a trace whose frames are not read
+ * yet. Shipped, it went out alone and the frames after the restart as a
+ * record of their own; kept, the group goes on as if no flush had come. */
+static void test_flush_keeps_a_live_files_group(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_TIMESTAMP;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    char        path[64];
+    const char *head = TS " stdout F 2026-12-11T10:00:00Z ERROR boom\n";
+    source     *src  = feed_file(&t, head, path);
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 0);
+
+    FILE *f = fopen(path, "ae");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(TS " stdout F \tat a.B.c(B.java:1)\n" TS " stdout F 2026-12-11T10:00:01Z next\n", f);
+        fclose(f);
+    }
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "2026-12-11T10:00:00Z ERROR boom\n\tat a.B.c(B.java:1)");
+    CHECK(s.joined[0]);
+    unlink(path);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* The same two fragments on a file that is *not* going away -- the shutdown
  * flush over a live source -- stay where they are, like the torn residue in
  * `pending` does. Emitted, they would ship a truncated head now and the
@@ -547,7 +580,7 @@ static void test_safe_end_bounds_a_group_flushed_by_the_close(void)
     const char *mid  = TS " stderr F interloper\n";
     source     *src  = feed(&t, TS " stdout P big-head \n" TS " stderr F interloper\n" TS
                                 " stdout F big-tail\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64(seen[3], strlen(head) + strlen(mid));
     CHECK_U64(seen[1], 0);
     CHECK_U64(seen[0], seen[2]);
@@ -648,7 +681,7 @@ static void test_auto_pino_head_locks_node(void)
                            " stdout F Error: reservation failed\n" TS
                            " stdout F     at u (/app/route.js:1:618)\n" TS
                            " stdout F [20:18:43.001] INFO (1): next order\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 3);
     CHECK_STR(s.msg[0], "[20:18:42.698] INFO (1): order accepted");
     CHECK_STR(s.msg[1], "Error: reservation failed\n    at u (/app/route.js:1:618)");
@@ -749,7 +782,7 @@ static void test_auto_locks_node_and_klog(void)
                            " stderr F E0824 20:11:01.123456       1 x.go:1] boom\n" TS
                            " stderr F \tError updating detail\n" TS
                            " stdout F info: shipment 1999 scheduled\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 3);
     CHECK_STR(s.msg[0], "[20:18:42.698] INFO (1): order accepted\n    order: 1999");
     CHECK(s.joined[0] && s.stream[0] == 'o');
@@ -781,7 +814,7 @@ static void test_auto_locks_postgres(void)
                            "statement: select 1\n" TS " stderr F \t from users\n" TS
                            " stderr F 2026-09-07 11:03:56.063 UTC [83] FATAL:  role \"nobody\" "
                            "does not exist\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 3);
     CHECK_STR(s.msg[0],
               "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates unique "
@@ -813,7 +846,7 @@ static void test_auto_locks_go_on_a_panic_head(void)
                            " stderr F \n" TS " stderr F goroutine 1 [running]:\n" TS
                            " stderr F main.main()\n" TS " stderr F \t/app/main.go:12 +0x1d\n" TS
                            " stderr F exit status 2\n" TS " stderr F unrelated line\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "panic: runtime error: index out of range [5]\n\n"
                         "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x1d\n"
@@ -837,7 +870,7 @@ static void test_auto_timestamp_outranks_a_later_panic(void)
     source *src = feed(&t, TS " stderr F 2026/08/25 10:00:00 starting\n" TS
                            " stderr F panic: boom\n" TS " stderr F goroutine 1 [running]:\n" TS
                            " stderr F 2026/08/25 10:00:01 restarted\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "2026/08/25 10:00:00 starting\npanic: boom\ngoroutine 1 [running]:");
     CHECK(s.joined[0]);
@@ -859,7 +892,7 @@ static void test_node_error_dump_is_one_record(void)
                            " stdout F     at Object.openSync (node:fs:560:18) {\n" TS
                            " stdout F   errno: -2,\n" TS " stdout F   code: 'ENOENT'\n" TS
                            " stdout F }\n" TS " stdout F handled hello 2\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "Error: ENOENT: no such file, open '/x'\n"
                         "    at Object.openSync (node:fs:560:18) {\n"
@@ -922,7 +955,7 @@ static void test_an_empty_first_line_is_a_group_like_any_other(void)
     source *src = feed(&t, TS " stdout F \n" TS " stdout F   indented\n" TS " stdout F head\n" TS
                            " stdout F   cont\n" TS " stdout F \n" TS " stdout F   again\n" TS
                            " stdout F last\n");
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 4);
     CHECK_STR(s.msg[0], "\n  indented");
     CHECK_STR(s.msg[1], "head\n  cont");
@@ -967,7 +1000,7 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     CHECK_U64((uint64_t)s.n, 0);      /* the group is still open */
     CHECK_U64(src->safe_offset, 0);   /* and its first line is still owed */
 
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 1);
     CHECK(s.truncated[0]);
     unlink(path);
@@ -1029,7 +1062,7 @@ static void test_record_cap_holds_across_a_group(void)
     }
 
     source *src = feed(&t, text);
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
 
     CHECK(s.n > 1);
     static char got[4096];
@@ -1125,7 +1158,7 @@ static void test_refused_group_flush_keeps_the_join(void)
                            " stdout F     at f (a.js:1:1)\n" TS " stdout F }\n" TS
                            " stdout F after\n");
     pump_dry(&t, src);
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "Error: boom\n    at f (a.js:1:1)\n}");
     CHECK_STR(s.msg[1], "after");
@@ -1232,7 +1265,7 @@ static void test_flush_expired_waits_for_a_line_already_read(void)
     CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
     CHECK_U64((uint64_t)s.n, 0);
     pump_dry(&t, src);
-    CHECK(tailer_flush(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
 
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "head\n  one\n  two");
@@ -1406,6 +1439,7 @@ void suite_tailer(void)
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
+    test_run("tailer/flush-keeps-a-live-files-group", test_flush_keeps_a_live_files_group);
     test_run("tailer/safe-end-bounds-a-group-on-the-fragments-stream",
              test_safe_end_bounds_a_group_on_the_fragments_stream);
     test_run("tailer/flush-keeps-live-partials", test_flush_keeps_a_live_files_partials);
