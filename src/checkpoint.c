@@ -62,6 +62,9 @@ struct checkpoint {
     bool      urgent;          /* see checkpoint_urgent() */
     bool      existed;         /* a position file was present at startup */
     bool      load_incomplete; /* the file could not be read to its end */
+    /* The file was there and its positions could not be had, or not all of
+     * them: see checkpoint_unknown(). */
+    bool      unknown;
     bool      gc_held;         /* the last collection was not done, and said so */
     bool      voices_dirty;    /* the voices file is not what the entries hold */
     metric   *m_write_failures;
@@ -177,6 +180,7 @@ static void load(checkpoint *cp)
                       "file is read from its start, and the file will not be written over",
                       cp->path, strerror(errno));
             cp->existed         = true;
+            cp->unknown         = true;
             cp->load_incomplete = true;
             return;
         }
@@ -207,6 +211,7 @@ static void load(checkpoint *cp)
          * before its first flush leaves the next one what it found, not a
          * node that looks as if it was never collected. */
         fclose(f);
+        cp->unknown = true;
         buf aside = BUF_INIT, linking = BUF_INIT;
         bool named = buf_printf(&aside, "%s.v%d", cp->path, version) == 0 &&
                      buf_printf(&linking, "%s.tmp", aside.p) == 0;
@@ -231,7 +236,10 @@ static void load(checkpoint *cp)
         return;
     }
     if (version != 1 && version != 2) {
-        log_warn("checkpoint: %s is not a position file, ignoring it", cp->path);
+        log_warn("checkpoint: %s is not a position file; every file is read from its start, "
+                 "and it is written over",
+                 cp->path);
+        cp->unknown = true;
         fclose(f);
         return;
     }
@@ -287,6 +295,7 @@ static void load(checkpoint *cp)
              * make that permanent -- each of those files then resumes at
              * byte zero and ships its whole backlog again. */
             cp->load_incomplete = true;
+            cp->unknown         = true;
             break;
         }
         e->until  = until;
@@ -1024,6 +1033,11 @@ bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birt
 bool checkpoint_existed(const checkpoint *cp)
 {
     return cp->existed;
+}
+
+bool checkpoint_unknown(const checkpoint *cp)
+{
+    return cp->unknown;
 }
 
 bool checkpoint_records_drained(const checkpoint *cp)

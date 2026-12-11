@@ -840,6 +840,41 @@ static void test_a_rotated_file_keeps_its_identity(void)
     env_done(&v);
 }
 
+/* A positions file this start cannot use -- a newer format after a roll
+ * back, one that is not a positions file, one it cannot read -- says the
+ * node was collected before and nothing about which rotated files were
+ * read. Every file is read from its start then, the rotated ones too: a
+ * replay, where marking them would skip what they hold past where they were
+ * read to. */
+static void test_a_positions_file_that_cannot_be_used_reads_rotated_files(void)
+{
+    static const char *const contents[] = { "logagent-positions 3\n1 2 3 4 5 /x/0.log\n",
+                                            "garbage\n", nullptr };
+    for (size_t c = 0; c < sizeof(contents) / sizeof(contents[0]); c++) {
+        env v;
+        env_init(&v);
+        char rotated[400];
+        snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+        append_lines(rotated, "missed", 1, 3);
+        if (contents[c]) {
+            FILE *f = fopen(v.positions, "we");
+            CHECK(f != nullptr);
+            if (f) {
+                fputs(contents[c], f);
+                fclose(f);
+            }
+        } else {
+            CHECK(symlink(v.positions, v.positions) == 0); /* ELOOP: there, unreadable */
+        }
+
+        env_open(&v, true);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3);
+        CHECK(has_message(&v, "missed-1"));
+        env_done(&v);
+    }
+}
+
 /* The kubelet compresses the rotation before last into "<name>.tmp" and
  * renames that to ".gz" when it is done. Neither is a log: the temporary
  * file is a new inode no position names, under a name that says ".log.",
@@ -3613,6 +3648,8 @@ void suite_watcher(void)
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
     test_run("watcher/rotated-file-keeps-its-identity", test_a_rotated_file_keeps_its_identity);
+    test_run("watcher/a-positions-file-that-cannot-be-used-reads-rotated-files",
+             test_a_positions_file_that_cannot_be_used_reads_rotated_files);
     test_run("watcher/a-closed-files-collected-position-stays-collected",
              test_a_closed_files_collected_position_stays_collected);
     test_run("watcher/discarded-rest-of-a-long-line-is-settled",

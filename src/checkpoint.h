@@ -213,6 +213,12 @@ bool checkpoint_existed(const checkpoint *cp);
  * it, "read to its end, or never read" -- and those want opposite answers. */
 bool checkpoint_records_drained(const checkpoint *cp);
 
+/* Whether the file was there and its positions could not be had, or not all
+ * of them: unreadable, not a positions file, written by a newer version, or
+ * read only in part. A missing entry says nothing then, and a file is read
+ * from its start -- a replay, where taking it for read would skip it. */
+bool checkpoint_unknown(const checkpoint *cp);
+
 /* Makes a rename over `path` durable: fsyncs the directory holding it.
  * Shared with the persisted control-plane documents, which are written the
  * same tmp-fsync-rename way the position file is. Warns and returns -1 when

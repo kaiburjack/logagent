@@ -1372,8 +1372,12 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
          * agent may have open, or rotated twice between two looks -- and
          * nobody has read a byte of it. Marked like the others, it would
          * stay unread for as long as the file is there, on any node whose
-         * first agent is still its agent. */
-        if (!w->initial_scan_done &&
+         * first agent is still its agent.
+         *
+         * Nor when the positions file was there and could not be used: it
+         * says the node was collected before and nothing about which files
+         * were read, and a replay is what that costs. */
+        if (!w->initial_scan_done && !checkpoint_unknown(w->cp) &&
             (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp))) {
             checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
             return;
