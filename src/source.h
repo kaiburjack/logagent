@@ -289,6 +289,10 @@ struct source {
      * before it that no sink has acknowledged is owed, and is what the
      * positions file records the stop with (checkpoint_owed). */
     uint64_t stop_at;
+    /* At shutdown: the file's size when the stop began, which it is read to
+     * and no further (see watcher_drain_begin). Valid while `drain_capped`. */
+    uint64_t drain_to;
+    bool     drain_capped;
 
     /* line assembly: bytes read but not yet terminated by a newline */
     buf  pending;

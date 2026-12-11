@@ -8973,6 +8973,114 @@ static void scenario_a_stop_drains_every_lane(void)
     env_done(&e);
 }
 
+/* A stop reads what the containers wrote before it, and sends it: an agent
+ * stops after the workloads it reads, and on a node that does not come back
+ * those lines are on a disk that goes with it. So do a deleted file's, held
+ * open by the agent alone, on any stop. Two pods' thousand lines each,
+ * through a destination slow enough that the agent is behind on both when
+ * the stop comes -- and one of the pods deleted before it. */
+static void scenario_a_stop_sends_what_was_written_before_it(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 150);
+
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(a, 1000, "live, written before the stop");
+    write_lines(b, 1000, "deleted, written before the stop");
+
+    gcp_lanes_config(&e, &g, 1,
+                     "    batch_entries: 100\n"
+                     "    batch_timeout: 1s\n"
+                     "    queue_records: 100\n"
+                     "shutdown: { drain_timeout: 8s }\n");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 100, 10000));
+
+    /* The second pod's directory removed, as the kubelet does: its file is
+     * the agent's alone now. */
+    char pod[400];
+    snprintf(pod, sizeof(pod), "%s", b);
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(pod, '/');
+        if (slash)
+            *slash = '\0';
+    }
+    it_rmtree(pod);
+
+    env_stop(&e);
+    CHECK_U64(it_stub_counted(&g.api), 2000);
+
+    /* And the positions say so: a second start has nothing to send. */
+    env_start_config(&e);
+    it_sleep_ms(1000);
+    CHECK_U64(it_stub_counted(&g.api), 2000);
+    env_stop(&e);
+
+    gcp_stubs_stop(&g);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
+/* A deleted file a stop cannot send -- its destination down -- goes with the
+ * process: no next start finds it. What it held unsent is said and counted,
+ * not taken for something the next start reads again. */
+static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(b, 500, "deleted while the destination is down");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100\n"
+               "    batch_timeout: 200ms\n"
+               "    queue_records: 100\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: 1s }\n",
+               port);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
+
+    char pod[400];
+    snprintf(pod, sizeof(pod), "%s", b);
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(pod, '/');
+        if (slash)
+            *slash = '\0';
+    }
+    it_rmtree(pod);
+
+    env_stop(&e);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 1);
+
+    it_stub_stop(&loki);
+    free(b);
+    env_done(&e);
+}
+
 /* Lanes are not a Cloud Logging matter: a Loki sink told to keep three
  * pushes in flight delivers everything it is given, through a queue that
  * drains. */
@@ -31127,6 +31235,10 @@ int main(int argc, char **argv)
     test_run("an outage behind several batches in flight",
              scenario_an_outage_behind_several_batches);
     test_run("a stop drains every lane", scenario_a_stop_drains_every_lane);
+    test_run("a stop sends what was written before it",
+             scenario_a_stop_sends_what_was_written_before_it);
+    test_run("a stop counts what a deleted file takes with it",
+             scenario_a_stop_counts_what_a_deleted_file_takes_with_it);
     test_run("killed with several batches in flight", scenario_killed_with_batches_in_flight);
     test_run("loki: an outage behind several batches in flight",
              scenario_loki_outage_behind_lanes);

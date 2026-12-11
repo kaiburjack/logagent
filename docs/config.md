@@ -958,7 +958,9 @@ nothing.
 
 `shutdown` is the one reason that is not a loss: those records were never
 acknowledged, so their offsets were never checkpointed, and the next start
-reads them again.
+reads them again -- unless their file was deleted, which no next start finds:
+what a deleted file still held unsent at the stop is counted in
+`logagent_deleted_bytes_abandoned_total` as well, in bytes.
 
 Every series exists from the first scrape, at zero, so a `rate()` over one
 begins with the loss rather than with the climb to it.
@@ -2854,6 +2856,14 @@ it; the chart mounts one from the node. Otherwise the agent stops at once, befor
 anything, with `checkpoint: <directory>: <why>; checkpoint.path <path> needs a directory the
 agent can write in, such as a volume mounted there`. `logagent -t` checks the configuration,
 not the node, and does not look.
+
+A stop (SIGTERM) takes up no more files and reads each open one to where it ended when the stop
+began, with the sinks sending: the agent stops after the workloads it reads, so their last lines
+are in the files by then, and on a node that does not come back this is the one chance to send
+them. The reading has three quarters of `shutdown.drain_timeout` at most; the sinks then have the
+rest to send what was read, and what they still hold at the end is put down
+(`dropped{reason="shutdown"}`) for the next start to read again. Then the positions are written.
+What was written after the stop began, or not read in time, waits on disk for the next start.
 
 Coming back up, each file the scan finds is measured against what the position file says about
 its inode:

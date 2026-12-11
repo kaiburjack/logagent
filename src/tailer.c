@@ -1046,6 +1046,18 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             if ((uint64_t)want > src->stop_at - src->read_offset)
                 want = (size_t)(src->stop_at - src->read_offset);
         }
+        /* At shutdown, to where the file ended when the stop began: what
+         * was written before it is sent now, what comes after waits for
+         * the next start. */
+        if (src->drain_capped) {
+            if (src->read_offset >= src->drain_to) {
+                src->eof        = true;
+                src->maybe_more = false;
+                return consumed;
+            }
+            if ((uint64_t)want > src->drain_to - src->read_offset)
+                want = (size_t)(src->drain_to - src->read_offset);
+        }
 
         /* The syscall alone. The copy into `pending` below is this agent's own
          * work rather than the kernel's, and belongs on the other side of the

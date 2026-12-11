@@ -156,6 +156,7 @@ struct watcher {
     uint32_t cursor; /* round-robin start, so no file can starve another */
 
     bool        rescan_pending;
+    bool        draining; /* see watcher_drain_begin() */
     /* A source stopped mid-read because its in-flight ring or a sink queue was
      * full. It has more to give the moment those records are released. */
     bool        blocked;
@@ -1887,6 +1888,9 @@ static void flush_decisions(watcher *w)
 
 void watcher_scan(watcher *w)
 {
+    /* At shutdown nothing new is taken up: see watcher_drain_begin(). */
+    if (w->draining)
+        return;
     metric_inc(w->m.scans);
 
     for (uint32_t i = 0; i < w->count; i++)
@@ -2855,6 +2859,51 @@ void watcher_checkpoint(watcher *w)
     }
     tailer_rest(&w->t);
     (void)checkpoint_flush(w->cp); /* a failure counts itself and says why */
+}
+
+void watcher_drain_begin(watcher *w)
+{
+    w->draining = true;
+    for (uint32_t i = 0; i < w->count; i++) {
+        source     *src = w->sources[i];
+        struct stat st;
+        if (src->fd < 0 || src->excluded || fstat(src->fd, &st) != 0)
+            continue;
+        src->drain_to     = (uint64_t)st.st_size;
+        src->drain_capped = true;
+        if (src->drain_to > src->read_offset && !src->read_failed) {
+            src->maybe_more = true;
+            src->eof        = false;
+        }
+    }
+}
+
+uint64_t watcher_drain_left(const watcher *w)
+{
+    uint64_t left = 0;
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        if (src->drain_capped && src->fd >= 0 && !src->excluded && !src->read_failed &&
+            src->drain_to > src->read_offset)
+            left += src->drain_to - src->read_offset;
+    }
+    return left;
+}
+
+void watcher_drain_end(watcher *w)
+{
+    for (uint32_t i = 0; i < w->count; i++) {
+        source     *src = w->sources[i];
+        struct stat st;
+        if (src->fd < 0 || src->excluded || fstat(src->fd, &st) != 0 || st.st_nlink != 0 ||
+            (uint64_t)st.st_size <= src->safe_offset)
+            continue;
+        uint64_t lost = (uint64_t)st.st_size - src->safe_offset;
+        char     who[SOURCE_DESCRIBE_MAX];
+        log_warn("shutdown: %s was deleted, and %llu byte(s) of it not sent go with it",
+                 source_describe(src, who, sizeof(who)), (unsigned long long)lost);
+        metric_add(w->m.deleted_abandoned, lost);
+    }
 }
 
 uint32_t watcher_flush(watcher *w)

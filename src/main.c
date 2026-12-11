@@ -2776,10 +2776,9 @@ static void register_metrics(agent *a)
  * SIGTERM does not throw away records that were already read. */
 static void drain(agent *a, uint64_t deadline)
 {
-    /* The tailer is not run here -- whatever has not been read stays on disk
-     * and is picked up from the checkpoint next time. What is drained is what
-     * has already left the files, because those records are the ones whose
-     * offsets would otherwise be replayed. */
+    /* The reading is over by now (read_to_the_stop): what is drained is what
+     * has left the files, because those records are the ones whose offsets
+     * would otherwise be replayed. */
     loop_set_work(a->loop, nullptr, nullptr);
 
     /* A batching sink is waiting for its batch to fill or its timeout to
@@ -2821,6 +2820,38 @@ static void drain(agent *a, uint64_t deadline)
     }
 }
 
+/* Reads every open file to where it ended when the stop began, with the
+ * sinks running, until it has or `until` passes. A node stopping for good
+ * takes its disk with it, and an agent stops after the workloads it reads:
+ * their last lines are in the files by now, and this is the one chance to
+ * send them. What is written from here on waits for the next start. */
+static void read_to_the_stop(agent *a, uint64_t until)
+{
+    watcher_drain_begin(a->watcher);
+    loop_set_work(a->loop, nullptr, nullptr);
+    uint64_t left = watcher_drain_left(a->watcher);
+    while (left) {
+        uint64_t now  = now_mono_ms();
+        bool     more = watcher_work(a->watcher);
+        for (unsigned i = 0; i < a->sink_count; i++)
+            if (sink_tick(a->sinks[i], now))
+                more = true;
+        for (unsigned i = 0; i < a->retiring_count; i++)
+            sink_tick(a->retiring[i].s, now);
+        left = watcher_drain_left(a->watcher);
+        if (!left)
+            break;
+        if (now_mono_ms() >= until) {
+            log_warn("shutdown: %llu byte(s) written before the stop are not read; the next "
+                     "start reads them",
+                     (unsigned long long)left);
+            break;
+        }
+        if (loop_run_once(a->loop, more ? 0 : 50) != 0)
+            break;
+    }
+}
+
 /* Emits whatever the tailers still hold, letting the sinks drain in between:
  * a queue that is full right now would otherwise refuse the last entry of
  * every file at once. */
@@ -2829,8 +2860,13 @@ static void flush_and_drain(agent *a)
     /* One deadline for the whole shutdown. Taking it per call gave each of the
      * five drains below a fresh full budget, so shutdown.drain_timeout was
      * really a fifth of what it bounded -- long enough past a pod's grace
-     * period to be killed part-way through instead of finishing. */
-    uint64_t deadline = now_mono_ms() + a->cfg->shutdown.drain_timeout_ms;
+     * period to be killed part-way through instead of finishing. The reading
+     * has three quarters of it at most, so that what it read has the rest to
+     * be sent in. */
+    uint64_t start    = now_mono_ms();
+    uint64_t budget   = a->cfg->shutdown.drain_timeout_ms;
+    uint64_t deadline = start + budget;
+    read_to_the_stop(a, start + budget / 4 * 3);
 
     for (int round = 0; round < 4; round++) {
         if (watcher_flush(a->watcher) == 0)
@@ -2838,6 +2874,7 @@ static void flush_and_drain(agent *a)
         drain(a, deadline);
     }
     drain(a, deadline);
+    watcher_drain_end(a->watcher);
 }
 
 /* Where large allocations come from, decided once rather than by glibc's
