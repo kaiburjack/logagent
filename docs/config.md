@@ -2513,6 +2513,14 @@ that reaches it by a name of its own lists that name in `ui.hosts`. A Service's
 `.svc.cluster.local` name is not answered by default: a name in `.local` is anybody's on the
 operator's network to answer for.
 
+**Nor to a page elsewhere that asks without its own host.** A browser sends a page's POST to
+another origin without asking first when its type is one a form could send, and explaining walks
+every pod in the cluster on the control plane's one thread. So `/api/explain` and
+`/api/validate` take `Content-Type: application/yaml` only — the page's own type, and one a
+browser asks about first, with an `OPTIONS` this server does not answer — and refuse anything
+else with `415`. And no answer may be shown inside another site's page: a framed page's buttons,
+hidden under one elsewhere, are clicks that save.
+
 Watch `logagent_overlay_rules` (what each agent is running), `logagent_overlay_matched_total`
 (whether those rules are matching anything, as opposed to merely being present) and
 `logagent_overlay_errors_total` (nodes that refused what they were sent). An override that every

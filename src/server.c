@@ -213,12 +213,20 @@ static int respond_buf(buf *out, int status, const char *reason, const char *con
      * built into the binary, so a browser holding a copy shows the previous
      * version's interface against this version's control plane after an
      * upgrade -- with no reason to suspect it. The streaming path already says
-     * this; saying it once here covers the rest. */
+     * this; saying it once here covers the rest.
+     *
+     * And nothing is to be shown inside another site's page, or read as a
+     * type other than the one it says: the web interface's buttons, framed
+     * invisibly under a page elsewhere while somebody has the port
+     * forwarded, are clicks that save. */
     if (buf_printf(out,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
                    "Content-Length: %zu\r\n"
                    "Cache-Control: no-store\r\n"
+                   "X-Content-Type-Options: nosniff\r\n"
+                   "X-Frame-Options: DENY\r\n"
+                   "Content-Security-Policy: frame-ancestors 'none'\r\n"
                    "Connection: close\r\n"
                    "\r\n",
                    status, reason, content_type, body_len) != 0)

@@ -1059,6 +1059,28 @@ static bool host_refused(cpui *ui, const http_request *r, http_conn *c)
     return true;
 }
 
+/* A POST that a page somewhere else could have sent: one that does not say
+ * it carries YAML, as the page's own requests do. A browser sends a
+ * cross-origin POST without asking first only when its type is one a form
+ * could send -- text/plain among them -- and both POSTs here are a walk of
+ * the cluster or a parse on the control plane's one thread: any page open
+ * while somebody has the port forwarded could keep it busy. Asking for YAML
+ * makes the browser ask first, with an OPTIONS this server does not answer,
+ * and send nothing. Refused with 415 and said why. */
+static bool not_yaml(const http_request *r, http_conn *c)
+{
+    const char *v  = nullptr;
+    size_t      vl = 0;
+    static const char want[] = "application/yaml";
+    if (http_request_header(r, "content-type", &v, &vl) && vl >= sizeof(want) - 1 &&
+        strncasecmp(v, want, sizeof(want) - 1) == 0 &&
+        (vl == sizeof(want) - 1 || v[sizeof(want) - 1] == ';' || v[sizeof(want) - 1] == ' '))
+        return false;
+    reply_json(c, 415, "Unsupported Media Type", "error",
+               "send the document as Content-Type: application/yaml", 0);
+    return true;
+}
+
 static http_route_result on_page(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
@@ -1422,6 +1444,8 @@ static http_route_result on_validate(void *ud, const http_request *r, http_conn 
         reply_json(c, 405, "Method Not Allowed", "error", "check with POST", 0);
         return HTTP_ROUTE_DONE;
     }
+    if (not_yaml(r, c))
+        return HTTP_ROUTE_DONE;
 
     char     err[CONFIG_ERROR_MAX] = { 0 };
     uint32_t rules                 = 0;
@@ -1519,6 +1543,8 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
         reply_json(c, 405, "Method Not Allowed", "error", "ask with POST", 0);
         return HTTP_ROUTE_DONE;
     }
+    if (not_yaml(r, c))
+        return HTTP_ROUTE_DONE;
     if (r->body_len > CONFIG_OVERLAY_MAX_BYTES) {
         reply_json(c, 400, "Bad Request", "error", "the document is too large to explain", 0);
         return HTTP_ROUTE_DONE;

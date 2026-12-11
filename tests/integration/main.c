@@ -17382,6 +17382,71 @@ static void scenario_cp_ui_answers_only_to_its_own_hosts(void)
     env_done(&e);
 }
 
+/* Any page open in a browser while somebody has the port forwarded can send
+ * a POST to localhost without asking first, if its type is one a form could
+ * send. Explaining walks every pod in the cluster on the control plane's
+ * one thread, and a page elsewhere looping it kept the fan-out and the
+ * readiness probe waiting. The POSTs take YAML only, which a browser asks
+ * about first. And the page cannot be framed by one elsewhere. */
+static void scenario_cp_ui_refuses_what_a_page_elsewhere_sends(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    static const char *const types[] = { "Content-Type: text/plain\r\n",
+                                         "Content-Type: application/x-www-form-urlencoded\r\n",
+                                         "Content-Type: application/yamlx\r\n", "" };
+    static const char *const paths[] = { "/api/explain", "/api/validate" };
+    for (size_t p = 0; p < 2; p++) {
+        for (size_t t = 0; t < 4; t++) {
+            char req[512];
+            int  n      = snprintf(req, sizeof(req),
+                                   "POST %s HTTP/1.1\r\nHost: localhost:%d\r\nConnection: close\r\n"
+                                   "%sContent-Length: 2\r\n\r\n{}",
+                                   paths[p], ce.ui, types[t]);
+            int   status = 0;
+            char *resp   = it_http_raw(ce.ui, req, (size_t)n, &status);
+            if (status != 415)
+                test_failf(__FILE__, __LINE__, "%s with \"%.40s\" answered %d", paths[p], types[t],
+                           status);
+            free(resp);
+        }
+    }
+
+    /* The page's own way of asking is answered. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "POST", "/api/explain", "", &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    static const char yaml[] = "POST /api/validate HTTP/1.1\r\nHost: localhost\r\n"
+                               "Connection: close\r\nContent-Type: application/yaml; charset=utf-8\r\n"
+                               "Content-Length: 0\r\n\r\n";
+    resp = it_http_raw(ce.ui, yaml, sizeof(yaml) - 1, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    static const char page[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    resp = it_http_raw(ce.ui, page, sizeof(page) - 1, &status);
+    CHECK_U64(status, 200);
+    CHECK(resp != nullptr && strstr(resp, "\r\nX-Frame-Options: DENY\r\n") != nullptr &&
+          strstr(resp, "\r\nContent-Security-Policy: frame-ancestors 'none'\r\n") != nullptr &&
+          strstr(resp, "\r\nX-Content-Type-Options: nosniff\r\n") != nullptr);
+    /* And the page asks for its explanations in YAML. */
+    CHECK(resp != nullptr && strstr(resp, "fetch('api/explain'") != nullptr &&
+          strstr(resp, "headers:{'Content-Type':'application/yaml'}") != nullptr);
+    free(resp);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A proxy in front of the page reaches it by a name of its own, which
  * control_plane.ui.hosts lists: that name is answered, in any case, and the
  * rest of the world's still are not. */
@@ -29845,6 +29910,8 @@ int main(int argc, char **argv)
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
     test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
+    test_run("ui refuses what a page elsewhere sends",
+             scenario_cp_ui_refuses_what_a_page_elsewhere_sends);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
     test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
