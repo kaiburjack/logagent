@@ -2605,7 +2605,8 @@ taken and `logagent_cp_logconfig_status_errors_total` the ones that failed, whic
 too, naming the permission when it is the one missing.
 
 A sink no agent has is checked against the agents' ConfigMap, which the control plane reads only
-when `control_plane.agent_config` names it. Without it, or before it is read, a resource naming
+when `control_plane.agent_config` names it; when it does, the first verdicts wait for that read,
+or for it to fail. Without it, or while it fails, a resource naming
 a sink that does not exist reaches the agents — and each agent leaves that resource out, every
 rule of it, says so in its log, and counts it in `logagent_logconfig_resources_left_out`; the
 rest of the document is in force. Its status cannot say so: only the control plane writes it.

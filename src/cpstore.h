@@ -98,6 +98,11 @@ bool cpstore_ready(const cpstore *s);
  * and says so through this. */
 bool cpstore_current(const cpstore *s);
 
+/* Whether a read has come to an end yet: with the object, its absence, or a
+ * failure. What waits for the document's first reading waits for this, so
+ * that a read refused for ever does not hold it up for ever. */
+bool cpstore_answered(const cpstore *s);
+
 /* The last read or write error, or nullptr. For the web interface to show:
  * "saving does nothing and nobody knows why" is the failure this prevents. */
 const char *cpstore_error(const cpstore *s);

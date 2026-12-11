@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "cpstore.h"
 #include "json.h"
 #include "lcstore.h"
 #include "suites.h"
@@ -523,6 +524,55 @@ static void test_a_restored_resource_is_taken_back(void)
     lcstore_free(s);
 }
 
+/* The agents' ConfigMap is the evidence a sink name is checked against, and
+ * nothing is compiled -- nor any verdict written -- before it has been read
+ * or has failed to be. A LogConfig LIST that beats that read would compile a
+ * resource naming a sink no agent has as Accepted, and demote it a moment
+ * later. A read that fails does not hold the compile up. */
+static void test_the_first_compile_waits_for_the_agents_configmap(void)
+{
+    cpstore_config ccfg = {
+        .document   = CPSTORE_AGENT_CONFIG,
+        .namespace_ = CP_NS,
+        .name       = "logagent",
+        .key        = "logagent.yaml",
+        .endpoint   = "127.0.0.1:1",
+        .token_file = "/nonexistent/logagent-test-token",
+        .plaintext  = true,
+    };
+    cpstore *agents = cpstore_new(nullptr, &ccfg);
+    CHECK(agents != nullptr);
+    if (!agents)
+        return;
+
+    lcstore_config cfg = { .cp_namespace = CP_NS, .agent_config = agents };
+    lcstore       *s   = lcstore_new(nullptr, &cfg);
+    CHECK(s != nullptr);
+    if (!s) {
+        cpstore_free(agents);
+        return;
+    }
+    const char *docs[] = { CR_CLUSTER };
+    list_and_compile(s, docs, 1);
+    CHECK(!cpstore_answered(agents));
+    CHECK(!lcstore_ready(s));
+    CHECK_U64(lcstore_generation(s), 0);
+
+    /* The read fails -- here the token cannot be read -- and the compile
+     * goes ahead without the evidence. */
+    cpstore_tick(agents, 6000);
+    CHECK(cpstore_answered(agents));
+    CHECK(!cpstore_ready(agents));
+    lcstore_tick(s, 6000);
+    lcstore_tick(s, 7000);
+    CHECK(lcstore_ready(s));
+    CHECK_U64(lcstore_generation(s), 1);
+    CHECK_U64(lcstore_count(s), 1);
+
+    lcstore_free(s);
+    cpstore_free(agents);
+}
+
 static void test_deletion_recompiles_to_less(void)
 {
     lcstore *s = store_new();
@@ -730,6 +780,8 @@ void suite_lcstore(void)
     test_run("lcstore/demoted-resource-returns-whole", test_a_demoted_resource_returns_whole);
     test_run("lcstore/sink-names-listed-once", test_sink_names_are_listed_once);
     test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);
+    test_run("lcstore/the-first-compile-waits-for-the-agents-configmap",
+             test_the_first_compile_waits_for_the_agents_configmap);
     test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
     test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);
     test_run("lcstore/message-glob-rides-the-route", test_message_glob_rides_the_route);

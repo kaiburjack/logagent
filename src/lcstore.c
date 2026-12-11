@@ -1286,7 +1286,13 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
         }
     }
 
-    if (s->dirty && s->synced && !s->listing) {
+    /* The first compile waits for the agents' ConfigMap to be read, or to
+     * fail to be: compiled without it, a resource naming a sink no agent has
+     * is written Accepted and, a moment later, demoted -- two verdicts and
+     * two documents on every start of a replica whose LogConfig LIST beat
+     * that read. */
+    bool evidence = !s->agent_cfg_store || cpstore_answered(s->agent_cfg_store);
+    if (s->dirty && s->synced && !s->listing && evidence) {
         if (!s->compile_at_ms)
             s->compile_at_ms = now_ms + LC_COMPILE_DEBOUNCE_MS;
         if (now_ms >= s->compile_at_ms) {

@@ -307,6 +307,7 @@ static void start_read(cpstore *s, uint64_t now_ms)
 {
     if (!read_token(s)) {
         note_error(s, "cannot read the service-account token from %s", s->token_file);
+        s->read_failing = true;
         s->next_poll_ms = now_ms + s->poll_ms;
         return;
     }
@@ -317,7 +318,8 @@ static void start_read(cpstore *s, uint64_t now_ms)
     s->state        = CPS_READING;
     s->next_poll_ms = now_ms + s->poll_ms;
     if (!http_request(s->http, "GET", s->item_path, hdrs, nh, nullptr, 0, read_done, s)) {
-        s->state = CPS_IDLE;
+        s->state        = CPS_IDLE;
+        s->read_failing = true;
         note_error(s, "could not start the read");
     }
 }
@@ -585,6 +587,11 @@ bool cpstore_ready(const cpstore *s)
 bool cpstore_current(const cpstore *s)
 {
     return s->ready && !s->read_failing;
+}
+
+bool cpstore_answered(const cpstore *s)
+{
+    return s->ready || s->read_failing;
 }
 
 const char *cpstore_error(const cpstore *s)
