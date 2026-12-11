@@ -557,6 +557,12 @@ config *config_defaults(void);
  * message -- including the line number where possible -- into err. */
 config *config_load(const char *path, char *err, size_t errcap);
 
+/* The same, for a reload: a file that holds nothing but blanks is refused
+ * rather than read as the built-in defaults. A writer that truncates and
+ * then writes leaves one for a moment, and the defaults are the costliest
+ * way to read it -- standard output for every record, and no rules. */
+config *config_load_for_reload(const char *path, char *err, size_t errcap);
+
 /* Parses from memory. Used by the tests and by config_load itself. */
 config *config_parse(const char *text, size_t len, char *err, size_t errcap);
 

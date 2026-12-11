@@ -1,4 +1,7 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "suites.h"
@@ -203,6 +206,46 @@ static void test_empty_document(void)
     CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->input.pods_dir, "/var/log/pods");
+        config_free(c);
+    }
+}
+
+/* What a reload makes of a file: one of nothing but blanks is refused, as a
+ * writer caught between truncating and writing leaves it; a comment and
+ * nothing else is the built-in defaults, as at startup. */
+static config *reload_from(const char *text)
+{
+    char tmpl[] = "/tmp/logagent-test-config-XXXXXX";
+    int  fd     = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return nullptr;
+    size_t len = strlen(text);
+    CHECK(write(fd, text, len) == (ssize_t)len);
+    close(fd);
+    g_err[0]  = '\0';
+    config *c = config_load_for_reload(tmpl, g_err, sizeof(g_err));
+    unlink(tmpl);
+    return c;
+}
+
+static void test_reload_refuses_blanks(void)
+{
+    static const char *const blank[] = { "", "\n", "  \n\t\r\n" };
+    for (size_t i = 0; i < _Countof(blank); i++) {
+        config *c = reload_from(blank[i]);
+        CHECK(c == nullptr);
+        config_free(c);
+        if (!strstr(g_err, "is empty"))
+            test_failf(__FILE__, __LINE__, "error \"%s\" does not say the file is empty", g_err);
+    }
+    static const char *const nothing[] = { "# defaults", "\n# nothing here\n" };
+    for (size_t i = 0; i < _Countof(nothing); i++) {
+        config *c = reload_from(nothing[i]);
+        if (!c)
+            test_failf(__FILE__, __LINE__, "\"%s\" refused: %s", nothing[i], g_err);
+        else
+            CHECK_STR(c->input.pods_dir, "/var/log/pods");
         config_free(c);
     }
 }
@@ -2411,6 +2454,7 @@ void suite_config(void)
              test_max_pods_said_as_its_default_reloads);
     test_run("config/message-condition-binding", test_message_condition_binding);
     test_run("config/empty-document", test_empty_document);
+    test_run("config/reload-refuses-blanks", test_reload_refuses_blanks);
     test_run("config/partial-override", test_partial_override);
     test_run("config/sinks-and-routes", test_sinks_and_routes);
     test_run("config/buffer-seeds-default-sink", test_buffer_seeds_default_sink);

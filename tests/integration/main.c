@@ -2440,6 +2440,48 @@ static void scenario_no_directory_for_the_positions(void)
 }
 
 /* A broken configuration must never take a running agent down with it. */
+/* A configuration file emptied in place -- a writer that truncates and then
+ * writes, caught in between, or one emptied by mistake -- is not the built-in
+ * defaults to a reload. Read as them, every record would go to standard
+ * output under no rules until the next reload -- a paused file let back in
+ * meanwhile among them. */
+static void scenario_reload_refuses_an_empty_file(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "one");
+    CHECK(expect_lines(&e, 1, 5000));
+
+    FILE *f = fopen(e.config, "w");
+    CHECK(f != nullptr);
+    if (f)
+        fclose(f);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    unsigned long long applied = 0;
+    CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
+    CHECK_U64(applied, 0);
+
+    it_append_cri(log, TS, "stdout", "F", "two");
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "two"));
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_reload_rejects_bad_config(void)
 {
     env e;
@@ -30205,6 +30247,7 @@ int main(int argc, char **argv)
     test_run("severity from a lifted status", scenario_severity_from_lifted_status);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
+    test_run("reload refuses an empty file", scenario_reload_refuses_an_empty_file);
     test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
     test_run("without a directory it can write its positions in, the agent stops at once",
              scenario_no_directory_for_the_positions);

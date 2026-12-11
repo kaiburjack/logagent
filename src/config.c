@@ -2446,6 +2446,28 @@ static int read_file(const char *path, buf *out, char *err, size_t errcap)
     return 0;
 }
 
+config *config_load_for_reload(const char *path, char *err, size_t errcap)
+{
+    buf text = BUF_INIT;
+    if (read_file(path, &text, err, errcap) != 0) {
+        buf_free(&text);
+        return nullptr;
+    }
+    size_t i = 0;
+    while (i < text.len && (text.p[i] == ' ' || text.p[i] == '\t' || text.p[i] == '\n' ||
+                            text.p[i] == '\r'))
+        i++;
+    if (i == text.len) {
+        if (errcap)
+            snprintf(err, errcap, "%s is empty; a file of only a comment is the built-in defaults", path);
+        buf_free(&text);
+        return nullptr;
+    }
+    config *c = config_parse(text.p, text.len, err, errcap);
+    buf_free(&text);
+    return c;
+}
+
 config *config_load(const char *path, char *err, size_t errcap)
 {
     buf text = BUF_INIT;

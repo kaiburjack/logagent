@@ -371,6 +371,8 @@ static void sink_names(const config *c, char *out, size_t cap);
 
 static void want_descriptors(const config *c, bool control_plane);
 
+static config *reload_load(agent *a, char *err, size_t errcap, bool *again);
+
 static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -407,7 +409,10 @@ static void reload_config(agent *a)
         /* The log level is the one setting that touches nothing this mode
          * lacks, and it is the one an operator reaches for on a control
          * plane that is misbehaving. */
-        config *cp_next = config_load(a->config_path, err, sizeof(err));
+        bool    again   = false;
+        config *cp_next = reload_load(a, err, sizeof(err), &again);
+        if (again)
+            return;
         if (!cp_next) {
             /* Said and counted as an agent's is: the file this replica would
              * start from is broken, and the next restart -- a rollout, an
@@ -431,7 +436,10 @@ static void reload_config(agent *a)
         return;
     }
 
-    config *next = config_load(a->config_path, err, sizeof(err));
+    bool    again = false;
+    config *next  = reload_load(a, err, sizeof(err), &again);
+    if (again)
+        return;
     if (!next) {
         log_error("reload: %s (keeping the running configuration)", err);
         metric_inc(a->m.reload_errors);
@@ -524,11 +532,12 @@ static void schedule_reload(agent *a)
         reload_config(a); /* no timer available: just do it now */
 }
 
-static void on_config_event(void *ud, uint32_t events)
+/* Whether the configuration file was touched since the events were last
+ * read, reading them. */
+static bool config_events_pending(agent *a)
 {
-    agent *a = ud;
-    (void)events;
-
+    if (a->cfg_ifd < 0)
+        return false;
     _Alignas(struct inotify_event) char buffer[4096];
     bool                                touched = false;
 
@@ -552,8 +561,40 @@ static void on_config_event(void *ud, uint32_t events)
             p += sizeof(*e) + e->len;
         }
     }
-    if (touched)
+    return touched;
+}
+
+static void on_config_event(void *ud, uint32_t events)
+{
+    agent *a = ud;
+    (void)events;
+    if (config_events_pending(a))
         schedule_reload(a);
+}
+
+/* The configuration file as a reload reads it. What is touched before the
+ * read is in what it reads; what is touched during it or after may be the
+ * rest of a file being written -- truncated, and then written, with the
+ * debounce running out in between -- and the reload is tried again once the
+ * writing settles: *again, and nullptr. */
+static config *reload_load(agent *a, char *err, size_t errcap, bool *again)
+{
+    /* A reload waiting out the debounce would read what this one reads. */
+    if (a->reload_timer) {
+        loop_timer_cancel(a->loop, a->reload_timer);
+        a->reload_timer = nullptr;
+    }
+    (void)config_events_pending(a);
+    config *next = config_load_for_reload(a->config_path, err, errcap);
+    *again       = config_events_pending(a);
+    if (*again) {
+        config_free(next);
+        log_debug("config: %s changed while it was read; reading it again once it settles",
+                  a->config_path);
+        schedule_reload(a);
+        return nullptr;
+    }
+    return next;
 }
 
 /* Watches the *directory* holding the configuration file, not the file itself.
