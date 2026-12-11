@@ -184,6 +184,9 @@ static int status_from_http(int http)
         return GRPC_PERMISSION_DENIED;
     case 404:
         return GRPC_UNIMPLEMENTED;
+    /* Not in gRPC's table: a proxy's, for a request that came too slowly
+     * to be read, which reached nothing behind it. */
+    case 408:
     case 429:
     case 502:
     case 503:

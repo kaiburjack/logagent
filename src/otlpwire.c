@@ -39,10 +39,12 @@ uint32_t otlp_severity_number(log_severity s)
 
 bool otlp_http_retryable(int status)
 {
-    /* The four the specification names, and no more. Notably not 500: OTLP
+    /* The four the specification names, and 408. Notably not 500: OTLP
      * treats a plain Internal Server Error as permanent, on the grounds that a
-     * receiver which meant "come back later" has three codes to say it with. */
-    return status == 429 || status == 502 || status == 503 || status == 504;
+     * receiver which meant "come back later" has three codes to say it with.
+     * 408 is no receiver's: a proxy in front of one says it when the request
+     * came too slowly to be read, and nothing of it reached the receiver. */
+    return status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
 }
 
 bool otlp_grpc_retryable(int code, bool throttled)

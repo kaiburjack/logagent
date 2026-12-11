@@ -27998,6 +27998,19 @@ static void scenario_otlp_status_policy(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 5000));
 
+    /* 408 is none of the four, and no receiver says it: a proxy in front of
+     * one does, when the request came too slowly to be read, and nothing of
+     * it reached the receiver. Tried again, as every other sink does. */
+    before = it_stub_requests(&stub);
+    it_stub_respond(&stub, 408);
+    write_lines(log, 2, "timed out on the way");
+    CHECK(it_stub_wait_requests(&stub, before + 2, 15000));
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 20000));
+    unsigned long long dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 2);
+
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);

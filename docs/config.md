@@ -1841,7 +1841,9 @@ The specification names four retryable HTTP statuses â€” 429, 502, 503 and 504 â
 and calls everything else permanent, 400 in particular, on the grounds that a
 request the receiver could not parse will not become parseable by being sent
 again. A permanent refusal drops the batch, counts it, and logs what the
-receiver said.
+receiver said. `408` is held and sent again too: no receiver says it, a proxy
+in front of one does when the request came too slowly to be read, and nothing
+of it reached the receiver. Over gRPC a proxy's `408` reads as `UNAVAILABLE`.
 
 Over gRPC the retryable set is `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`,
 `OUT_OF_RANGE`, `UNAVAILABLE`, `DATA_LOSS`, and `RESOURCE_EXHAUSTED` only when

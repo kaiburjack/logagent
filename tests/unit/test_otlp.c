@@ -52,12 +52,12 @@ static void test_http_retryable(void)
         bool retry;
     } CASES[] = {
         { 200, false }, { 202, false },
-        /* The four the specification names. */
-        { 429, true },  { 502, true },  { 503, true },  { 504, true },
+        /* The four the specification names, and a proxy's 408. */
+        { 429, true },  { 502, true },  { 503, true },  { 504, true },  { 408, true },
         /* 400 is defined as permanent data corruption, and 500 is not on the
          * list either -- a receiver meaning "later" has three codes for it. */
         { 400, false }, { 401, false }, { 403, false }, { 404, false },
-        { 405, false }, { 408, false }, { 413, false }, { 415, false },
+        { 405, false }, { 413, false }, { 415, false },
         { 500, false }, { 501, false }, { 505, false },
         /* Nothing a server would send, but nothing that may crash us either. */
         { 0, false },   { -1, false },  { 99, false },  { 999, false },
