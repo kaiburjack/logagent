@@ -102,6 +102,11 @@ compare them only with each other.
 - `flakedrill.sh [RUNS] [CPUS]` -- `make itest` again and again pinned to a
   CI runner's processors, the failing cases counted by name; ASAN=1 for the
   sanitizer build, LOGAGENT_ITEST_JOBS for more cases to a processor.
+- `killdrill.py` -- the agent killed, stopped and restarted at random while
+  containers write, rotate and restart, with OUTAGE=1 the destination
+  refusing for stretches too; every line written must arrive, and nothing
+  else. Settings in its header; `SECS=300 PODS=8 RATE=400 OUTAGE=1` is the
+  long run.
 
 ## live/ -- the dev fleet (workstation)
 
