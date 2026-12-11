@@ -7325,6 +7325,63 @@ static void scenario_gcp_drops_what_cannot_be_made_to_fit(void)
     env_done(&e);
 }
 
+/* An entry refused on its own is too large itself, and says nothing about
+ * how large a request the way takes: the entries after it go in requests as
+ * large as before, not in ones cut to half of what the one entry was. */
+static void scenario_gcp_an_entry_refused_alone_teaches_no_ceiling(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_max_body(&g.api, 10000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 200ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    static char line[12001];
+    memset(line, 'w', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
+                         10000));
+    unsigned long long writes = 0;
+    CHECK(it_metric(e.port, "logagent_gcp_writes_total{sink=\"gcp\"}", &writes));
+
+    /* Nine entries of some eight hundred bytes: one request the way takes,
+     * and more than half of what the one entry was. */
+    static char part[801];
+    memset(part, 'p', sizeof(part) - 1);
+    part[sizeof(part) - 1] = '\0';
+    for (int i = 0; i < 9; i++)
+        it_append_cri(log, TS, "stdout", "F", part);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 9, 10000));
+    static char body[16384];
+    size_t      len = it_stub_last_body(&g.api, body, sizeof(body));
+    CHECK(len > 6500 && len < 10000);
+    unsigned long long after = 0;
+    CHECK(it_metric(e.port, "logagent_gcp_writes_total{sink=\"gcp\"}", &after));
+    CHECK_U64(after - writes, 1);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* One entry of a captured request, found by its message and copied out: from
  * the "{\"timestamp\"" that opens it to the one that opens the next. */
 static bool gcp_entry_with(const char *entries, const char *msg, char *out, size_t cap)
@@ -31469,6 +31526,8 @@ int main(int argc, char **argv)
              scenario_gcp_leaves_out_a_field_too_large_to_send);
     test_run("cloud logging drops what cannot be made to fit",
              scenario_gcp_drops_what_cannot_be_made_to_fit);
+    test_run("cloud logging: an entry refused alone teaches no ceiling",
+             scenario_gcp_an_entry_refused_alone_teaches_no_ceiling);
     test_run("cloud logging partial success under a 403",
              scenario_gcp_partial_success_under_a_403);
     test_run("cloud logging retries a 409 and a 499", scenario_gcp_retries_a_409_and_a_499);

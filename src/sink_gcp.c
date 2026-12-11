@@ -2435,12 +2435,12 @@ static bool status_is_final(int status)
  * proxy, an egress gateway -- that takes less than this sink sends. The
  * entries go again at once, in requests of half the entries and half the
  * bytes, and the bytes are remembered: see sink_ceiling. An entry refused on
- * its own is too large itself, and is dropped. Every refusal shortens the
- * request or ends it, so even a proxy that refuses everything costs a
- * refused request an entry and never a batch sent for ever. */
+ * its own is too large itself, and is dropped; it says nothing about how
+ * large a request the way takes. Every refusal shortens the request or ends
+ * it, so even a proxy that refuses everything costs a refused request an
+ * entry and never a batch sent for ever. */
 static void too_large(gcp_sink *gs, uint64_t now, const char *why)
 {
-    sink_ceiling_refused(&gs->ceiling, gs->body.len, now);
     if (gs->enc_count < 2) {
         /* Said like a refusal, at most once a minute: behind a proxy that
          * refuses everything this is every entry. */
@@ -2452,6 +2452,7 @@ static void too_large(gcp_sink *gs, uint64_t now, const char *why)
         sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, gs->enc_count);
         batch_settled(gs);
     } else {
+        sink_ceiling_refused(&gs->ceiling, gs->body.len, now);
         metric_inc(gs->base.m.split);
         log_warn("sink %s: a request of %zu bytes and %u entr(ies) was refused as too large "
                  "(%s); they go again in requests of at most %" PRIu64 " bytes",
