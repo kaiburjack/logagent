@@ -684,6 +684,8 @@ static void drop_head(loki_sink *ls, const char *why)
         log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->base.name,
                  source_describe(ls->recs[0]->src, who, sizeof who), why);
     }
+    /* Refused for good is answered: what was cut to send it counts. */
+    cuts_settled(ls);
     sink_dropped(&ls->base, SINK_DROP_TOO_LARGE, 1);
     batch_settle(ls, 1);
 }

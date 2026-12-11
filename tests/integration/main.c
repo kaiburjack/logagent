@@ -6986,6 +6986,56 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
     env_done(&e);
 }
 
+/* A record Loki refuses on its own as too large is answered for good, as
+ * the other sinks' are: dropped, and what was cut to send it counted. */
+static void scenario_loki_a_record_refused_alone_counts_its_cuts(void)
+{
+    env e;
+    env_init(&e);
+    it_stub loki;
+    int     lport = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/loki", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 204));
+    it_stub_max_body(&loki, 2000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 8KB\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 300ms\n"
+               "    label_fields: [code]\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               lport);
+    env_start_config(&e);
+
+    static char line[8192], blob[5001];
+    char        code[201];
+    memset(code, 'c', sizeof(code) - 1);
+    code[sizeof(code) - 1] = '\0';
+    hex_noise(blob, sizeof(blob) - 1, 3);
+    snprintf(line, sizeof(line), "{\"msg\":\"cut\",\"code\":\"%s\",\"blob\":\"%s\"}", code,
+             blob);
+    it_append_cri(log, TS, "stdout", "F", line);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"too_large\"}",
+                         1, 15000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_total{sink=\"loki\"}"), 0);
+    env_stop(&e);
+    it_stub_stop(&loki);
+    free(log);
+    env_done(&e);
+}
+
 /* A document refused for a privilege is held and goes again beside every
  * batch that follows, written anew each time; what it had cut is counted
  * once, when it is taken at last. */
@@ -30686,6 +30736,8 @@ int main(int argc, char **argv)
     test_run("sinks count the fields they cut", scenario_sinks_count_the_fields_they_cut);
     test_run("a split request counts its cuts once",
              scenario_a_split_request_counts_its_cuts_once);
+    test_run("loki: a record refused alone counts its cuts",
+             scenario_loki_a_record_refused_alone_counts_its_cuts);
     test_run("es: a held document counts its cuts once",
              scenario_es_a_held_document_counts_its_cuts_once);
     test_run("es: a document first sent in a retry counts its cuts",
