@@ -126,6 +126,14 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms);
 void cpclient_pod_meta(cpclient *cc, pod_meta *out);
 bool cpclient_ready(const cpclient *cc);
 
+/* Whether the rules in force are the control plane's: both of its documents
+ * have been heard in this run, each put in force or held back as older than
+ * the one in force. Until then they are what was recalled from disk, or the
+ * configured ones alone where that could not be read -- which a stop between
+ * a decision and the document it came from leaves behind, and which nobody
+ * has said still holds. */
+bool cpclient_documents_in_force(const cpclient *cc);
+
 /* The agent's sinks changed, by a reload: the control plane hears the new
  * names (cpclient_config.sinks) by a new subscription, made at once. The
  * cache and the documents in force stay as they are until its snapshot

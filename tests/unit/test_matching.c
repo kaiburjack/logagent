@@ -447,6 +447,88 @@ static void test_no_matching_route_is_not_a_proof(void)
                    nullptr, nullptr));
 }
 
+static bool delivers_now(const char *routes, fake_cache *cache)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml), "%s%s", SINKS, routes);
+    rig r;
+    if (!rig_up(&r, yaml, cache))
+        return false;
+    bool v = pipeline_delivers_now(r.pipe, &ID);
+    rig_down(&r);
+    return v;
+}
+
+/* The question asked while nobody has said the rules in force still hold:
+ * whether a file is delivered from by what is known of its pod now. Falling
+ * off the end of the table delivers nothing; a rule that waits on the cache
+ * is no answer; the record's own conditions do not stand in the way. */
+static void test_delivers_now_by_what_is_known(void)
+{
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {}, sinks: [out] }\n",
+                       nullptr));
+    /* Some records pass a severity floor, so the file is delivered from. */
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {container: app, min_severity: warn}, sinks: [out] }\n",
+                       nullptr));
+    /* Off the end of the table: the records would be dropped unrouted. */
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {namespace: kube-system}, sinks: [out] }\n",
+                        nullptr));
+    /* A certain drop ahead of everything. */
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {namespace: prod}, action: drop }\n"
+                        "  - { match: {}, sinks: [out] }\n",
+                        nullptr));
+    /* A drop that may not apply takes nothing for certain. */
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {namespace: prod, min_severity: warn}, action: drop }\n"
+                       "  - { match: {}, sinks: [out] }\n",
+                       nullptr));
+
+    /* A label the cache cannot answer yet is no answer, in front of a
+     * certain drop or of the end of the table... */
+    fake_cache unknown = { .label_key = "app", .label_value = "checkout", .known = false };
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n"
+                        "  - { match: {}, action: drop }\n",
+                        &unknown));
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n",
+                        &unknown));
+    /* ... nor an expression that reads the pod's labels, record by record. */
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {where: \"label.app = checkout && severity >= warn\"}, "
+                        "sinks: [out] }\n",
+                        &unknown));
+    /* Once the cache answers, the label decides. */
+    fake_cache known = { .label_key = "app", .label_value = "checkout", .known = true };
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n",
+                       &known));
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {where: \"label.app = checkout && severity >= warn\"}, "
+                       "sinks: [out] }\n",
+                       &known));
+
+    /* A known pod's own destinations settle it either way; an unknown
+     * pod's are not consulted, as the record path does not consult them. */
+    fake_cache none = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = true };
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {}, sinks: [out] }\n",
+                        &none));
+    fake_cache named = { .ann_key = "logagent.dev/sinks", .ann_value = "other", .known = true };
+    CHECK(delivers_now("routes:\n"
+                       "  - { match: {}, action: drop }\n",
+                       &named));
+    fake_cache named_unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "other",
+                                 .known = false };
+    CHECK(!delivers_now("routes:\n"
+                        "  - { match: {}, action: drop }\n",
+                        &named_unknown));
+}
+
 /* A pod that asked to ship nowhere settles it without the table being
  * consulted, and one that named a sink settles it the other way -- because the
  * annotation beats the table either way. */
@@ -884,6 +966,7 @@ void suite_matching(void)
     test_run("unrouted/follows-the-annotation", test_proof_follows_the_sink_annotation);
     test_run("unrouted/sees-overrides", test_proof_sees_overrides);
     test_run("unrouted/respects-priority", test_proof_respects_priority);
+    test_run("unrouted/delivers-now-by-what-is-known", test_delivers_now_by_what_is_known);
     test_run("unrouted/overrides-whole-or-not-at-all",
              test_overrides_are_put_in_force_whole_or_not_at_all);
     test_run("route/memo-agrees-with-the-table", test_route_memo_agrees_with_the_table);

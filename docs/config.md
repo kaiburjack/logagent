@@ -2426,6 +2426,17 @@ while the control plane is down comes back doing what it was last told to do. It
 `source: control_plane` mode: overrides exist exactly when the thing that pushes them does, and
 switching back to `apiserver` leaves the file on disk and ignores it.
 
+**A remembered rule discards nothing until the control plane says it still holds.** The
+documents an agent comes back with are the last it heard, and the control plane may have moved on
+while it was down — or the copy on disk may be unreadable, leaving the ConfigMap's routes alone.
+Until the agent has heard both documents and the pod list in this run, a file the rules it holds
+would not collect, or would deliver nothing from — a drop, a rule that needs a label nobody can
+answer for yet, or no rule at all — waits unread, its position kept, and counts in
+`logagent_files_deferred`. Read under those rules, its records would be dropped; decided by them,
+the file would be stopped, and reading would resume at its end once the control plane's rules let
+it be read, past every line written while the agent was down. A file they deliver from is read,
+and its records are routed by them as they are: routing never waits.
+
 **An older document does not roll an agent back.** Two control-plane replicas are not at the same
 point in what the apiserver has told them, and an agent that reconnects or restarts goes to
 whichever one the Service picks. Each document carries the `resourceVersion` it was built from —
@@ -2554,7 +2565,10 @@ running still begins at byte zero, however late the decision arrives. Watch
 `logagent_files_deferred` to see how many are waiting.
 
 Routing does the opposite and never waits: an undecidable route rule simply does not match, so
-a record falls through to the next rule instead of being held up by enrichment.
+a record falls through to the next rule instead of being held up by enrichment. The one wait is
+at startup, before the control plane has spoken: a file only such a rule would deliver from is
+held then (see "A remembered rule discards nothing" under
+[Overrides](#overrides-and-the-web-interface)).
 
 ## LogConfigs: per-application configuration by custom resource
 

@@ -870,6 +870,50 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
     return false;
 }
 
+bool pipeline_delivers_now(void *ud, const pod_identity *id)
+{
+    pipeline *p = ud;
+    if (!p->cfg)
+        return true;
+
+    bool known = p->meta.known && p->meta.known(p->meta.ud, id);
+
+    /* The pod's own answer, where the record path would take it: only from
+     * a cache that knows the pod. */
+    const char *key = p->cfg->enrich.sink_annotation;
+    if (key && *key && p->meta.annotation && known) {
+        const char *value = p->meta.annotation(p->meta.ud, id, key);
+        if (value) {
+            bool     usable;
+            uint32_t mask = sink_mask_of(p, value, nullptr, key, &usable);
+            if (usable)
+                return mask != 0;
+        }
+    }
+
+    for (uint32_t i = 0; i < p->merged.count; i++) {
+        const route_rule *r = &p->merged.rules[i];
+        match_applies     a = match_rule_applies(&r->match, id, &p->meta);
+        if (a == APPLIES_NEVER)
+            continue;
+        if (r->drop || r->sinks == 0) {
+            if (a == APPLIES_ALWAYS)
+                return false;
+            continue;
+        }
+        if (a == APPLIES_ALWAYS)
+            return true;
+        /* Uncertain: by the record, which some records will pass, or by the
+         * pod, which nothing can say yet -- and an expression that reads the
+         * pod's metadata asks the cache too, record by record. */
+        if (!match_rule_is_file_scoped(&r->match) &&
+            match_rule_check_pod(&r->match, id, &p->meta) == MATCH_YES &&
+            (known || !expr_needs_meta(r->match.where)))
+            return true;
+    }
+    return false;
+}
+
 filter_result pipeline_accept_file(void *ud, const pod_identity *id)
 {
     pipeline *p = ud;

@@ -126,6 +126,18 @@ const multiline_rule *pipeline_multiline(void *ud, source *src);
  * decided is decided against. */
 bool pipeline_routes_nowhere(void *ud, const pod_identity *id);
 
+/* Whether the rules deliver anything from this file by what is known of its
+ * pod now: a known pod's own destinations, or a rule that names a sink and is
+ * certain to apply to the pod, with no drop certain to take the whole file
+ * ahead of it. A rule is certain when its only open question is the record --
+ * stream, severity, a field -- and never when it asks the cache something the
+ * cache cannot answer yet.
+ *
+ * The other side of pipeline_routes_nowhere(): between them lie the files
+ * nobody can answer for yet, whose records would fall through rules that
+ * cannot be decided, or off the end of the table. */
+bool pipeline_delivers_now(void *ud, const pod_identity *id);
+
 /* watcher accept predicate: whether a file passes input.include/exclude and
  * is not the agent's own container log. Returns FILTER_UNKNOWN when a filter
  * asks about a pod label or annotation the pod cache has not got, which the

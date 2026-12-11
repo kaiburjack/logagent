@@ -2724,7 +2724,9 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         nullptr);
     w->m.deferred = metrics_series(
         metrics_define("logagent_files_deferred", METRIC_GAUGE,
-                       "Files waiting on pod metadata before a filter can decide about them.",
+                       "Files held unread until something can decide about them: the pod "
+                       "metadata a filter needs, or after a restart the control plane's "
+                       "rules.",
                        nullptr),
         nullptr);
     w->m.shrinks = metrics_series(

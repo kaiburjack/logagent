@@ -319,7 +319,43 @@ static config *load_config(const char *path, bool explicit_path, bool *out_from_
 static void on_checkpoint_timer(void *ud);
 static void on_cp_housekeeping(void *ud);
 
-static void watcher_config_from(const agent *a, const config *cfg, watcher_config *out)
+/* Whether the rules in force are ones to decide by: always without a
+ * control plane, and with one once it has said in this run what its
+ * documents are (cpclient_documents_in_force) and which pods are here. */
+static bool rules_in_force(const agent *a)
+{
+    return !a->cpc || (cpclient_documents_in_force(a->cpc) && cpclient_ready(a->cpc));
+}
+
+/* The watcher's two questions about a file, asked of the pipeline. Rules
+ * nobody has said still hold -- recalled from disk, or the configured ones
+ * alone where a document could not be read -- discard nothing: a file they
+ * would not collect, or would not deliver anything from, waits as a file
+ * whose pod metadata is not known yet does, its position kept. Read under
+ * them, its records would be dropped; decided by them, its position would
+ * be replaced by a mark, and when the control plane's documents then let
+ * the file be read, reading would start at its end. Either way every line
+ * written while the agent was down would be gone. A file they deliver from
+ * is read, each record routed by them, as routing never waits. */
+static bool file_routes_nowhere(void *ud, const pod_identity *id)
+{
+    const agent *a = ud;
+    return rules_in_force(a) && pipeline_routes_nowhere(a->pipe, id);
+}
+
+static filter_result file_verdict(void *ud, const pod_identity *id)
+{
+    const agent *a = ud;
+    filter_result verdict = pipeline_accept_file(a->pipe, id);
+    if (rules_in_force(a))
+        return verdict;
+    if (verdict == FILTER_SUPPRESS ||
+        (verdict == FILTER_ACCEPT && !pipeline_delivers_now(a->pipe, id)))
+        return FILTER_UNKNOWN;
+    return verdict;
+}
+
+static void watcher_config_from(agent *a, const config *cfg, watcher_config *out)
 {
     *out = (watcher_config){
         .pods_dir          = cfg->input.pods_dir,
@@ -338,12 +374,12 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .pod_meta          = &a->meta,
         .workload          = cfg->enrich.workload,
         .workload_gen      = cfg->generation,
-        .accept            = pipeline_accept_file,
-        .accept_ud         = a->pipe,
+        .accept            = file_verdict,
+        .accept_ud         = a,
         /* Off is a real setting, and a nullptr callback is the whole of it: the
          * watcher needs no flag to go with it. */
-        .routes_nowhere    = cfg->input.skip_unrouted ? pipeline_routes_nowhere : nullptr,
-        .routes_nowhere_ud = a->pipe,
+        .routes_nowhere    = cfg->input.skip_unrouted ? file_routes_nowhere : nullptr,
+        .routes_nowhere_ud = a,
         .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
         .self_fd_count     = 2,
     };

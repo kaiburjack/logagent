@@ -20516,6 +20516,109 @@ static void replica_api(env *e, it_stub *api, int port, const char *name, const 
     "  logconfigs:\n"                                                                              \
     "    resync: 1s\n"
 
+/* A file the rules in force would discard, when nobody has said they still
+ * hold, keeps its position. A pushed LogConfig routes the namespace's
+ * containers, which the configured routes (`routes`) send nowhere; the agent
+ * stops with the document remembered beside its positions. While it is down
+ * the container writes five lines, the remembered document becomes
+ * unreadable, and the control plane is down when the agent comes back: on
+ * the configured routes alone the file delivers nothing. It waits -- neither
+ * read with every record dropped, nor marked, its position replaced -- and
+ * once the control plane sends the document again the five lines are read
+ * from where the agent stopped. */
+static void cp_rules_wait(const char *routes)
+{
+    env e, ce;
+    env_init(&e);
+    /* Its own, so that the control plane's log and the agent's are each
+     * whole when a failure shows them. */
+    env_init(&ce);
+    it_stub api;
+    int     api_port = next_port();
+    replica_api(&ce, &api, api_port, "api", "", 70,
+                LC_LIST_AT("70", "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\","
+                                 "\"name\":\"default\",\"resourceVersion\":\"62\","
+                                 "\"generation\":1},\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}"));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char    other[PATH_MAX], lc[PATH_MAX + 16];
+    char   *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    if (cp_start_at(&ce, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 1s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "  sink_annotation: \"\"\n"
+               "sinks:\n"
+               "  - { name: alt, type: stdout, path: \"%s\" }\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "%s",
+               fan, e.out, other, routes);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    write_lines(log, 2, "before the stop");
+    CHECK(expect_lines(&e, 2, 8000));
+    env_stop(&e);
+
+    write_lines(log, 5, "while the agent was down");
+    snprintf(lc, sizeof(lc), "%s.logconfig", e.positions);
+    CHECK(unlink(lc) == 0);
+    CHECK(mkdir(lc, 0o755) == 0);
+    it_kill(&cp);
+
+    env_start_config(&e);
+    it_sleep_ms(1500);
+    CHECK_U64(it_count_lines(e.out), 2);
+    if (cp_start_at(&ce, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(expect_lines(&e, 7, 20000));
+    write_lines(log, 1, "after");
+    CHECK(expect_lines(&e, 8, 8000));
+    it_wait_settled(e.out, 300, 1500);
+    CHECK_U64(it_count_lines(e.out), 8);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+    env_done(&ce);
+}
+
+/* No configured rule matches the file: read, every record would be dropped
+ * as unrouted. */
+static void scenario_cp_a_file_waits_for_the_control_planes_rules(void)
+{
+    cp_rules_wait("  - { match: {namespace: kube-system}, sinks: [out] }\n");
+}
+
+/* A configured rule drops the file, behind the LogConfig's: decided by the
+ * configured rules alone, the file would be marked. */
+static void scenario_cp_a_file_the_configured_rules_drop_waits(void)
+{
+    cp_rules_wait("  - { match: {namespace: kube-system}, sinks: [out] }\n"
+                  "  - { match: {namespace: prod}, action: drop }\n");
+}
+
 /* Two replicas of the control plane are not at the same point in what the
  * apiserver has told them, and an agent reconnects to whichever the Service
  * picks. Here it leaves one that has read the override ConfigMap and the
@@ -31274,6 +31377,10 @@ int main(int argc, char **argv)
              scenario_reload_keeps_a_logconfig_rule_on_its_sink);
     test_run("cp a restart onto a replica behind keeps its rules",
              scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules);
+    test_run("cp a file waits for the control plane's rules",
+             scenario_cp_a_file_waits_for_the_control_planes_rules);
+    test_run("cp a file the configured rules drop waits for the control plane's",
+             scenario_cp_a_file_the_configured_rules_drop_waits);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);
