@@ -221,16 +221,35 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
     } else if (e->count) {
         was_first = e->addr[e->first];
     }
-    e->used    = true;
-    e->first   = 0;
-    e->failed  = 0;
-    e->doubted = false;
+    e->used = true;
 
     if (rc != 0 || !res) {
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: %s", host, gai_strerror(rc));
         if (res)
             freeaddrinfo(res);
+        /* The resolver failing is not the name going away. Connections are
+         * standing on these addresses, and while that is so they are what
+         * the next one is given -- asked about again once the window a
+         * failed lookup is remembered for has passed. Refusing every new
+         * connection to a destination that is serving, for as long as the
+         * cluster's DNS is down, and asking it again on every attempt with
+         * the event loop blocked, was the alternative. A name that does not
+         * exist any more is told as it is. */
+        bool gone = rc == EAI_NONAME;
+#ifdef EAI_NODATA
+        gone = gone || rc == EAI_NODATA;
+#endif
+        if (e->live && e->count && !gone) {
+            log_debug("dns: %s; using the addresses its connections stand on", err);
+            e->doubted    = true;
+            e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+            *out_count    = dns_addrs_of(e, out);
+            return true;
+        }
+        e->first   = 0;
+        e->failed  = 0;
+        e->doubted = false;
         /* Remembered with the words it failed with, so the next attempt
          * inside the window is told the same thing without asking again --
          * when the words are a resolver's. A lookup that failed before it
@@ -243,6 +262,9 @@ static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t 
         return false;
     }
     metric_inc(g_dns_metrics.miss);
+    e->first   = 0;
+    e->failed  = 0;
+    e->doubted = false;
 
     e->count = 0;
     for (const struct addrinfo *a = res; a && e->count < DNS_ADDRS_MAX; a = a->ai_next) {

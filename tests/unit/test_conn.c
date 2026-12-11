@@ -200,6 +200,101 @@ static void test_a_name_is_asked_again_past_a_live_connection(void)
     close(new_l);
 }
 
+/* Whether the next test's resolver is answering. */
+static bool g_dns_down = false;
+
+static int resolve_flaky(const char *host, const char *service, const struct addrinfo *hints,
+                         struct addrinfo **res)
+{
+    if (strcmp(host, "flaky.conn.test") != 0)
+        return EAI_NONAME;
+    if (g_dns_down)
+        return EAI_AGAIN;
+    struct addrinfo h = *hints;
+    h.ai_flags        = AI_NUMERICHOST;
+    return getaddrinfo("127.0.0.2", service, &h, res);
+}
+
+/* A listener at 127.0.0.2:port, port 0 for any, that a later one may take
+ * the place of while connections still stand on the port: Linux lets the
+ * port be bound again only when every socket on it allows it, the
+ * connections accepted from this one included. */
+static int listen_reusable(uint16_t *port)
+{
+    int                l  = socket(AF_INET, SOCK_STREAM, 0);
+    int                on = 1;
+    struct sockaddr_in a  = { .sin_family = AF_INET, .sin_port = htons(*port) };
+    socklen_t          al = sizeof(a);
+    if (l < 0 || setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+        inet_pton(AF_INET, "127.0.0.2", &a.sin_addr) != 1 ||
+        bind(l, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(l, 4) != 0 ||
+        getsockname(l, (struct sockaddr *)&a, &al) != 0) {
+        if (l >= 0)
+            close(l);
+        return -1;
+    }
+    *port = ntohs(a.sin_port);
+    return l;
+}
+
+/* The cluster's DNS down -- kube-dns restarting -- just when a destination
+ * that is serving had one connection refused: the name was doubted, asked
+ * again, and the failed answer threw away the address the standing
+ * connections were using. Every new connection was refused "cannot resolve"
+ * for as long as DNS was down, each attempt blocking the loop on the
+ * resolver. The address is kept, and the name asked again later. */
+static void test_a_resolver_failure_keeps_a_live_name(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_reusable(&port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2)\n");
+        return;
+    }
+    conn_set_resolver(resolve_flaky);
+    g_dns_down = false;
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host = "flaky.conn.test", .port = port, .connect_timeout_ms = 5000 };
+    conn       *live = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    conn       *next = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(live && next);
+    if (live && next) {
+        CHECK(conn_open(live) == 0);
+        CHECK(settle(loop, live) == CONN_READY);
+        int held = accept(l, nullptr, nullptr);
+        CHECK(held >= 0);
+
+        /* One refusal -- the server busy for a moment -- doubts the name. */
+        close(l);
+        (void)conn_open(next);
+        CHECK(settle(loop, next) == CONN_FAILED);
+        conn_close(next);
+        l = listen_reusable(&port);
+        CHECK(l >= 0);
+
+        /* DNS goes down, and the doubt's window passes. */
+        g_dns_down = true;
+        CHECK(mono_fake());
+        mono_advance(11 * 1000);
+        mono_real();
+        (void)conn_open(next);
+        CHECK(settle(loop, next) == CONN_READY);
+        conn_close(next);
+        CHECK(conn_state_of(live) == CONN_READY);
+        if (held >= 0)
+            close(held);
+    }
+    conn_free(next);
+    conn_free(live);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr);
+    g_dns_down = false;
+    if (l >= 0)
+        close(l);
+}
+
 /* A server that takes connections and answers each request on them with a
  * 204, served between turns of the client's loop. One request at a time. */
 typedef struct {
@@ -328,6 +423,7 @@ void suite_conn(void)
     test_run("conn/a-quiet-connection-is-probed", test_a_quiet_connection_is_probed);
     test_run("conn/a-name-is-asked-again-past-a-live-connection",
              test_a_name_is_asked_again_past_a_live_connection);
+    test_run("conn/a-resolver-failure-keeps-a-live-name", test_a_resolver_failure_keeps_a_live_name);
     test_run("conn/a-worn-connection-is-let-go-between-requests",
              test_a_worn_connection_is_let_go_between_requests);
 }
