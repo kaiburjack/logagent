@@ -102,6 +102,9 @@ typedef struct {
      * rather than as a wrong answer later on. The agent never calls it.
      * Optional. See sink_check(). */
     bool (*check)(const sink *s, char *why, size_t why_len);
+    /* How many records this sink's destination has taken, for a sink whose
+     * own count is not the whole of it. Optional. See sink_taken(). */
+    uint64_t (*taken)(const sink *s);
 } sink_vtable;
 
 struct sink {
@@ -145,6 +148,11 @@ struct sink {
         uint32_t pushes;
         uint64_t records;
     } refused;
+
+    /* Records this sink object's destination has taken: what it counted in
+     * logagent_sink_sent_total, which a sink that took its place under its
+     * name counts into too. See sink_taken(). */
+    uint64_t taken;
 
     /* What becomes of the records it still holds when it is torn down: see
      * sink_put_down(). Set by whoever tears it down; zero is abandoning
@@ -297,6 +305,15 @@ bool sink_retrying(const sink *s);
  * out beside it: sink_lanes.c hands a lane that holds aside batches as it
  * would a quiet one. */
 bool sink_holds_aside(const sink *s);
+
+/* n records the destination took: counted in logagent_sink_sent_total and in
+ * this sink object's own tally. */
+void sink_count_sent(sink *s, uint64_t n);
+
+/* How many records this sink object's destination has taken since it was
+ * made, its lanes' included. Whether it moved is whether the destination is
+ * taking anything, whatever the sink says of the batch in hand. */
+uint64_t sink_taken(const sink *s);
 
 /* The file this sink writes to, when it writes to a local file at all, or -1.
  * The watcher needs it so that pointing a sink at a file inside the log tree

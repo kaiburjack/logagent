@@ -1185,7 +1185,7 @@ static void es_done(void *ud, const http_response *r)
         metric_inc(es->m_bulks);
         metric_add(es->m_bytes, es->gzip ? es->packed.len : es->body.len);
         if (out.accepted)
-            metric_add(es->base.m.sent, out.accepted);
+            sink_count_sent(&es->base, out.accepted);
         if (out.dropped) {
             metric_inc(es->base.m.errors);
             sink_dropped(&es->base, SINK_DROP_REJECTED, out.dropped);

@@ -100,6 +100,7 @@ typedef struct {
     sink_lane *lane;       /* nullptr for a sink without lanes */
     bool       replaced;   /* a sink of its name took its place */
     uint64_t   failing_ms; /* since when its destination has taken nothing; 0 while it takes */
+    uint64_t   taken;      /* sink_taken() when last looked at */
 } retiring_sink;
 
 /* What a reload does to the sinks: decided, and everything about them that
@@ -964,7 +965,7 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
 static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, const char *what)
 {
     a->retiring[a->retiring_count++] = (retiring_sink){
-        .s = s, .lane = lane, .replaced = successor != nullptr };
+        .s = s, .lane = lane, .replaced = successor != nullptr, .taken = sink_taken(s) };
     if (successor) {
         uint32_t passed = sink_pass_queue(s, successor);
         log_info("sink %s: %s changed; the new settings take its %u queued record(s) and all "
@@ -1063,7 +1064,15 @@ static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
             retired(a, i);
             continue;
         }
-        if (!sink_retrying(r->s) && !sink_holds_aside(r->s)) {
+        /* The clock runs while the destination takes nothing. A batch
+         * retried says it may not be, and so do documents held aside for a
+         * privilege -- but those go again beside everything else the sink
+         * sends, and while the rest is being taken the destination is
+         * taking: what this sink object counted as taken is what says so. */
+        uint64_t taken = sink_taken(r->s);
+        bool     took  = taken != r->taken;
+        r->taken       = taken;
+        if (took || (!sink_retrying(r->s) && !sink_holds_aside(r->s))) {
             r->failing_ms = 0;
         } else {
             if (!r->failing_ms)

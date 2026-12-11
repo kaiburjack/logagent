@@ -2500,7 +2500,7 @@ static void gcp_done(void *ud, const http_response *r)
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
         }
 
-        metric_add(gs->base.m.sent, gs->enc_count - refused);
+        sink_count_sent(&gs->base, gs->enc_count - refused);
         if (refused)
             sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
         metric_inc(gs->m_writes);
@@ -2539,7 +2539,7 @@ static void gcp_done(void *ud, const http_response *r)
                      "%.*s",
                      gs->base.name, refused, gs->enc_count,
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
-            metric_add(gs->base.m.sent, gs->enc_count - refused);
+            sink_count_sent(&gs->base, gs->enc_count - refused);
             sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
@@ -2703,7 +2703,7 @@ static void grpc_done(void *ud, const grpc_response *r)
     uint64_t  now = now_mono_ms();
 
     if (r->ok && r->code == GRPC_OK) {
-        metric_add(gs->base.m.sent, gs->enc_count);
+        sink_count_sent(&gs->base, gs->enc_count);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) after %llums", gs->base.name,
@@ -2738,7 +2738,7 @@ static void grpc_done(void *ud, const grpc_response *r)
         if (refused && (refused < gs->enc_count || r->code == GRPC_INVALID_ARGUMENT)) {
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): %s",
                      gs->base.name, refused, gs->enc_count, r->message);
-            metric_add(gs->base.m.sent, gs->enc_count - refused);
+            sink_count_sent(&gs->base, gs->enc_count - refused);
             sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);

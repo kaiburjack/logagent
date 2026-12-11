@@ -1290,7 +1290,7 @@ static void loki_done(void *ud, const http_response *r)
     r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
 
     if (r->ok && r->status >= 200 && r->status < 300) {
-        metric_add(ls->base.m.sent, ls->send_count);
+        sink_count_sent(&ls->base, ls->send_count);
         metric_inc(ls->m_batches);
         metric_add(ls->m_bytes, ls->packed.len);
         log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->base.name,

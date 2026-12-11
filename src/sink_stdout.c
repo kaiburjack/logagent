@@ -139,7 +139,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
             sink_dropped(s, SINK_DROP_UNWRITABLE, buffered);
             clearerr(ss->out);
         } else {
-            metric_add(s->m.sent, buffered);
+            sink_count_sent(s, buffered);
         }
     }
 

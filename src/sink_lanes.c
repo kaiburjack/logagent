@@ -382,6 +382,18 @@ static bool lanes_holds_aside(const sink *s)
 
 /* Every lane's queue and batch: the lanes are sinks of their own behind this
  * one's queue, which sink_oldest() has already looked at. */
+/* Each lane counts what its own requests delivered; lanes are made as they
+ * are needed and kept until the sink goes, so the sum only grows. */
+static uint64_t lanes_taken(const sink *s)
+{
+    const lanes_sink *ls = (const lanes_sink *)s;
+    uint64_t          n  = s->taken;
+    for (uint32_t i = 0; i < ls->cap; i++)
+        if (ls->lane[i].s)
+            n += sink_taken(ls->lane[i].s);
+    return n;
+}
+
 static bool lanes_oldest(const sink *s, uint32_t *read_ms)
 {
     const lanes_sink *ls  = (const lanes_sink *)s;
@@ -466,6 +478,7 @@ static const sink_vtable LANES_VT = {
     .sample   = lanes_sample,
     .retrying    = lanes_retrying,
     .holds_aside = lanes_holds_aside,
+    .taken       = lanes_taken,
     .oldest      = lanes_oldest,
     .check    = lanes_check,
 };

@@ -186,6 +186,17 @@ bool sink_holds_aside(const sink *s)
     return s->vt->holds_aside ? s->vt->holds_aside(s) : false;
 }
 
+void sink_count_sent(sink *s, uint64_t n)
+{
+    metric_add(s->m.sent, n);
+    s->taken += n;
+}
+
+uint64_t sink_taken(const sink *s)
+{
+    return s->vt->taken ? s->vt->taken(s) : s->taken;
+}
+
 bool sink_check(const sink *s, char *why, size_t why_len)
 {
     if (why_len)

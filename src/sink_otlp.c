@@ -1195,7 +1195,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
                 os->base.name, os->rec_count, body_len);
         os->unreadable_said = true;
         metric_add(os->base.m.unverified, os->rec_count);
-        metric_add(os->base.m.sent, os->rec_count);
+        sink_count_sent(&os->base, os->rec_count);
         return;
     }
     os->unreadable_said = false;
@@ -1209,7 +1209,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
         rejected = os->rec_count;
     }
 
-    metric_add(os->base.m.sent, os->rec_count - (uint32_t)rejected);
+    sink_count_sent(&os->base, os->rec_count - (uint32_t)rejected);
     if (rejected) {
         sink_dropped(&os->base, SINK_DROP_REJECTED, rejected);
         metric_add(os->m_rejected, (uint32_t)rejected);
@@ -1236,7 +1236,7 @@ static void settle_unread(otlp_sink *os, const char *how)
     log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
              "delivered",
              os->base.name, os->rec_count, how);
-    metric_add(os->base.m.sent, os->rec_count);
+    sink_count_sent(&os->base, os->rec_count);
 }
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
