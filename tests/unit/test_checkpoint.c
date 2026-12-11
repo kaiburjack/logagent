@@ -145,6 +145,100 @@ static void test_birth_tells_a_reused_inode_apart(void)
     scratch_done(path);
 }
 
+/* A disk that comes back under another device number, with a file on it that
+ * rotated while the agent was down: the birth says the rotated file is the
+ * one recorded, whatever the device is called now, and the collector follows
+ * it there -- position and mark alike -- under the device's new number.
+ * Dropped, the position read the rotated file again from its first byte, and
+ * the mark shipped the whole of a file the rules discarded. */
+static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    char dir[] = "/tmp/logagent-test-cp-dir-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char current[600], rotated[600], marked[600], marked_rotated[600];
+    snprintf(current, sizeof(current), "%s/0.log", dir);
+    snprintf(rotated, sizeof(rotated), "%s/0.log.20261211-120000", dir);
+    snprintf(marked, sizeof(marked), "%s/1.log", dir);
+    snprintf(marked_rotated, sizeof(marked_rotated), "%s/1.log.20261211-120000", dir);
+    FILE *f = fopen(current, "w");
+    FILE *g = fopen(marked, "w");
+    CHECK(f != nullptr && g != nullptr);
+    if (f) {
+        fputs("some bytes\n", f);
+        fclose(f);
+    }
+    if (g)
+        fclose(g);
+    struct stat st, st_m;
+    if (stat(current, &st) != 0 || stat(marked, &st_m) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot stat the scratch files");
+        return;
+    }
+    uint64_t born = path_birth_ns(current), born_m = path_birth_ns(marked);
+    if (born == 0 || born_m == 0) {
+        /* Without births another device is another file: nothing to follow. */
+        unlink(current);
+        unlink(marked);
+        rmdir(dir);
+        scratch_done(path);
+        return;
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *s = src_at(current, st.st_dev + 7, st.st_ino, 4);
+    if (s) {
+        s->birth_ns = born;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    checkpoint_skip(cp, st_m.st_dev + 7, st_m.st_ino, born_m, marked);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    /* Down: both rotate, and new files take the names. */
+    CHECK(rename(current, rotated) == 0);
+    CHECK(rename(marked, marked_rotated) == 0);
+    f = fopen(current, "w");
+    g = fopen(marked, "w");
+    if (f)
+        fclose(f);
+    if (g)
+        fclose(g);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_gc(cp, nullptr);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, rotated, &off));
+    CHECK_U64(off, 4);
+    CHECK(checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, born_m, marked_rotated));
+    /* Written back under the number the device goes by now. */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, rotated, &off));
+        CHECK_U64(off, 4);
+        CHECK(checkpoint_birth_confirmed(cp, st.st_dev, st.st_ino, born));
+        checkpoint_close(cp);
+    }
+    unlink(current);
+    unlink(marked);
+    unlink(rotated);
+    unlink(marked_rotated);
+    rmdir(dir);
+    scratch_done(path);
+}
+
 /* A disk that comes back under another device number: its files are the ones
  * the positions were taken from, which their births say, and the positions
  * answer for them, survive the collector, and are written back under the
@@ -1491,6 +1585,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/lookup_is_matched_on_the_path", test_lookup_is_matched_on_the_path);
     test_run("checkpoint/lookup_follows_a_rotated_name", test_lookup_follows_a_rotated_name);
     test_run("checkpoint/gc_follows_a_rotation", test_gc_follows_a_rotation);
+    test_run("checkpoint/gc-follows-a-rotation-on-a-renumbered-device",
+             test_gc_follows_a_rotation_on_a_renumbered_device);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
     test_run("checkpoint/birth_tells_a_reused_inode_apart", test_birth_tells_a_reused_inode_apart);
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",

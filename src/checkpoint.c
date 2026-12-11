@@ -121,11 +121,14 @@ static void learn_birth(checkpoint *cp, cp_entry *e, uint64_t birth)
 /* ... and one found on a device under another number, that number. */
 static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birth)
 {
+    bool learnt = (e->birth == 0 && birth != 0) || e->dev != dev;
     learn_birth(cp, e, birth);
     if (e->dev != dev) {
         e->dev    = dev;
         cp->dirty = true;
     }
+    /* The files beside the positions name the entry the same way. */
+    cp->voices_dirty |= learnt && has_voice(e);
 }
 
 /* A stop that still owes: a mark with what was read before it unsent. */
@@ -636,8 +639,10 @@ bool checkpoint_urgent(const checkpoint *cp)
  * is the old one with a timestamp on the end. Returns the new path, or
  * nullptr when no sibling carries the inode -- the file is gone, or was
  * replaced by a copy, which is not this file. `unknown` is set when that
- * could not be found out: the directory is there and could not be read. */
-static char *rotated_name_of(const cp_entry *e, bool *unknown)
+ * could not be found out: the directory is there and could not be read.
+ * On a device that now goes by another number the birth alone says it, known
+ * on both sides; `dev` and `birth` are what the file found goes by. */
+static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint64_t *birth)
 {
     *unknown          = false;
     const char *slash = strrchr(e->path, '/');
@@ -669,9 +674,14 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown)
             (int)sizeof(candidate))
             continue;
         struct stat st;
-        if (stat(candidate, &st) == 0 && st.st_dev == e->dev && st.st_ino == e->ino &&
-            same_birth(e->birth, path_birth_ns(candidate)))
-            found = strdup(candidate);
+        if (stat(candidate, &st) != 0 || st.st_ino != e->ino)
+            continue;
+        uint64_t born = path_birth_ns(candidate);
+        if (st.st_dev == e->dev ? same_birth(e->birth, born) : e->birth != 0 && e->birth == born) {
+            found  = strdup(candidate);
+            *dev   = st.st_dev;
+            *birth = born;
+        }
     }
     closedir(d);
     return found;
@@ -748,11 +758,15 @@ void checkpoint_gc(checkpoint *cp, const char *root)
          * saw, and is owed from its first byte. The name it left behind
          * belongs to a new file with a number of its own, which this entry
          * does not answer for. */
-        bool  unknown;
-        char *moved = rotated_name_of(&cp->entries[i], &unknown);
+        bool     unknown;
+        dev_t    dev   = 0;
+        uint64_t birth = 0;
+        char    *moved = rotated_name_of(&cp->entries[i], &unknown, &dev, &birth);
         if (moved) {
             free(cp->entries[i].path);
             cp->entries[i].path = moved;
+            if (cp->entries[i].birth != 0)
+                learn_identity(cp, &cp->entries[i], dev, birth);
             followed++;
             i++;
             continue;
