@@ -93,6 +93,12 @@ bool lcstore_ready(const lcstore *s);
  * C string. */
 const char *lcstore_text(const lcstore *s, size_t *len);
 
+/* Whether what the store holds is ahead of the compiled document: an event
+ * or a list taken in and not compiled yet, or a list part of the way in. The
+ * watch has moved past the document then, and stays past it until the
+ * compile. */
+bool lcstore_pending(const lcstore *s);
+
 /* Bumped each time the compiled document changes; what the observer fires on. */
 uint32_t lcstore_generation(const lcstore *s);
 void     lcstore_set_observer(lcstore *s, void (*fn)(void *ud), void *ud);

@@ -1393,6 +1393,11 @@ bool lcstore_ready(const lcstore *s)
     return s->synced && s->compiled_once;
 }
 
+bool lcstore_pending(const lcstore *s)
+{
+    return s->dirty || s->listing;
+}
+
 const char *lcstore_text(const lcstore *s, size_t *len)
 {
     if (len)

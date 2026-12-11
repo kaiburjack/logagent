@@ -1,6 +1,7 @@
 /* cpserver.c -- see cpserver.h. */
 #include "cpserver.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +45,7 @@ struct cpserver {
     lcstore   *logconfigs;
     bool       overrides_unknown;  /* see cpserver_config */
     bool       logconfigs_unknown;
+    char       lc_covered[32]; /* see logconfig_stamp() */
     const k8s *logconfig_watch;
 
     subscriber *subs;
@@ -187,6 +189,22 @@ static const char *logconfig_version(const cpserver *cp)
     return cp->logconfig_watch ? k8s_resource_version(cp->logconfig_watch) : nullptr;
 }
 
+/* The stamp a LogConfig document carries: where the watch has got to while
+ * the compiled document covers that, and otherwise the last place it did.
+ * An event or a list moves the watch at once and the compile follows a
+ * debounce later; stamped with the watch in between, the older document
+ * would be taken for the newer, and an agent holding the newer one would put
+ * it aside for it. */
+static const char *logconfig_stamp(cpserver *cp)
+{
+    const char *watch = logconfig_version(cp);
+    if (!watch)
+        return nullptr;
+    if (!cp->logconfigs || !lcstore_pending(cp->logconfigs) || !cp->lc_covered[0])
+        snprintf(cp->lc_covered, sizeof(cp->lc_covered), "%s", watch);
+    return cp->lc_covered;
+}
+
 /* ------------------------------------------------------------ delivering -- */
 
 /* The scratch buffer after a use: emptied, and its room given back past
@@ -301,9 +319,14 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
  * The same for a frame longer than an agent reads (CPCLIENT_MAX_FRAME), which
  * a buffer raised past that would take: every agent would give up the
  * subscription it arrived on, on every attempt, and with it their pods. */
+static bool doc_sendable(const cpserver *cp)
+{
+    return cp->scratch.len <= cp->max_stream_bytes && cp->scratch.len <= CPCLIENT_MAX_FRAME;
+}
+
 static bool doc_fits(const cpserver *cp, const char *kind, size_t text_len)
 {
-    if (cp->scratch.len <= cp->max_stream_bytes && cp->scratch.len <= CPCLIENT_MAX_FRAME)
+    if (doc_sendable(cp))
         return true;
     if (cp->scratch.len > CPCLIENT_MAX_FRAME)
         log_error("control plane: the %s document is %zu byte(s), %zu as a frame, and an "
@@ -371,7 +394,8 @@ static void push_logconfigs(cpserver *cp)
     size_t      n    = 0;
     const char *text = lcstore_text(cp->logconfigs, &n);
 
-    if (!emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), text, n)) {
+    const char *stamp = logconfig_stamp(cp);
+    if (!emit_doc(&cp->scratch, "LogConfig", stamp, text, n)) {
         log_warn("control plane: could not serialise the LogConfig document (%zu bytes); "
                  "subscribers keep the rules they have until they reconnect", n);
         return;
@@ -381,7 +405,7 @@ static void push_logconfigs(cpserver *cp)
     log_info("control plane: pushing %zu byte(s) of LogConfig rules to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
-    uint64_t now = version_number(logconfig_version(cp));
+    uint64_t now = version_number(stamp);
     for (uint32_t i = 0; i < cp->sub_cap; i++)
         if (cp->subs[i].lc_wants && now >= cp->subs[i].lc_wants)
             cp->subs[i].lc_wants = 0;
@@ -405,9 +429,10 @@ static void lc_catch_up(cpserver *cp)
 {
     if (cp->logconfigs_unknown)
         return;
-    const char *version = logconfig_version(cp);
+    const char *version = logconfig_stamp(cp);
     uint64_t    now     = version_number(version);
     bool        built   = false;
+    bool        sends   = true;
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
         subscriber *s = &cp->subs[i];
         if (!s->in_use || !s->lc_wants || now < s->lc_wants)
@@ -415,13 +440,14 @@ static void lc_catch_up(cpserver *cp)
         if (!built) {
             size_t      n    = 0;
             const char *text = cp->logconfigs ? lcstore_text(cp->logconfigs, &n) : "";
-            if (!emit_doc(&cp->scratch, "LogConfig", version, text, n) ||
-                !doc_fits(cp, "LogConfig", n))
-                return;
+            /* One that cannot be sent to anyone was said so when it was
+             * compiled, and is not sent to this agent later either. */
+            sends = emit_doc(&cp->scratch, "LogConfig", version, text, n) && doc_sendable(cp);
             built = true;
         }
         s->lc_wants = 0;
-        (void)send_to(s, cp->scratch.p, cp->scratch.len);
+        if (sends)
+            (void)send_to(s, cp->scratch.p, cp->scratch.len);
     }
 }
 
@@ -647,7 +673,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     s->lc_wants = 0;
     if (r->query && url_query_get(r->query, r->query_len, "logconfig", held, sizeof(held)) &&
         held[0] >= '0' && held[0] <= '9' &&
-        version_number(held) > version_number(logconfig_version(cp)))
+        version_number(held) > version_number(logconfig_stamp(cp)))
         s->lc_wants = version_number(held);
     cp->sub_count++;
     metric_set(cp->m_subscribers, cp->sub_count);
@@ -685,7 +711,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     if (!cp->logconfigs_unknown) {
         size_t      llen = 0;
         const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
-        bool        built = emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), ltext, llen);
+        bool        built = emit_doc(&cp->scratch, "LogConfig", logconfig_stamp(cp), ltext, llen);
         if (built && !doc_fits(cp, "LogConfig", llen)) {
             /* The same: undeliverable to anyone is not this agent's fault. */
         } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {

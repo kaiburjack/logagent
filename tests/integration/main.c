@@ -20535,6 +20535,94 @@ out:
     env_done(&e);
 }
 
+/* An agent waiting to be caught up, on a replica whose document has grown
+ * past what a subscriber's buffer holds: the replica says once, when it
+ * compiles the document, that it cannot be sent to anyone -- not again at
+ * every keepalive, as each one finds the agent still owed it. */
+static void scenario_cp_an_unsendable_catch_up_is_said_once(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+
+    it_stub ahead, behind;
+    int     api_ahead = next_port(), api_behind = next_port();
+    replica_api(&ce, &ahead, api_ahead, "ahead", "", 70,
+                LC_LIST_AT("80", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    replica_api(&ce, &behind, api_behind, "behind", "", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char   *big = nullptr;
+    if (cp_start_at(&ce, &cp, api_ahead, &tel, REPLICA_CONFIG "  subscriber_buffer: 64KB\n",
+                    fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+    unsigned long long ignored = metric_now(e.port, "logagent_cp_client_documents_ignored_total");
+
+    it_kill(&cp);
+    if (cp_start_at(&ce, &cp, api_behind, &tel, REPLICA_CONFIG "  subscriber_buffer: 64KB\n",
+                    fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", ignored + 1, 8000));
+
+    /* Five hundred routes with long container names: some 120 KB compiled. */
+    size_t cap = 256u * 1024u, at = 0;
+    big = malloc(cap);
+    CHECK(big != nullptr);
+    if (!big)
+        goto out;
+    at += (size_t)snprintf(big + at, cap - at,
+                           "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"90\"},"
+                           "\"items\":[{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\","
+                           "\"name\":\"api\",\"resourceVersion\":\"88\",\"generation\":2},"
+                           "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                           "\"routes\":[");
+    for (unsigned i = 0; i < 500; i++)
+        at += (size_t)snprintf(big + at, cap - at,
+                               "%s{\"match\":{\"container\":\"c%u-%0200u\"},\"sinks\":[\"alt\"]}",
+                               i ? "," : "", i, i);
+    snprintf(big + at, cap - at, "]}}]}");
+    it_stub_set_logconfigs(&behind, big);
+
+    const char *said = "the LogConfig document is";
+    bool        once = false;
+    for (int i = 0; i < 100 && !once; i++) {
+        once = agent_count(&ce, said) >= 1;
+        if (!once)
+            it_sleep_ms(100);
+    }
+    CHECK(once);
+    /* Five keepalives. */
+    it_sleep_ms(5500);
+    CHECK_U64(agent_count(&ce, said), 1);
+    /* And the agent keeps what it has. */
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    free(big);
+    env_done(&e);
+    env_done(&ce);
+}
+
 /* A replica started without $POD_NAMESPACE -- a manifest written by hand, or
  * the rollout of one -- has nowhere to read the overrides from and cannot
  * tell LogConfig tiers apart. An agent sent to it keeps the override and the
@@ -30877,6 +30965,8 @@ int main(int argc, char **argv)
              scenario_cp_replica_says_it_cannot_read_logconfigs);
     test_run("cp: a replica behind catches an agent up",
              scenario_cp_a_replica_behind_catches_an_agent_up);
+    test_run("cp: an unsendable catch-up is said once",
+             scenario_cp_an_unsendable_catch_up_is_said_once);
     test_run("cp: a refused document holds nothing back",
              scenario_cp_a_refused_document_holds_nothing_back);
     test_run("cp: a replica without its namespace lifts no rule",

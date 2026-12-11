@@ -792,9 +792,52 @@ static void test_injection_cannot_escape_the_quotes(void)
     lcstore_free(s);
 }
 
+/* The control plane stamps the compiled document with where the watch has
+ * got to only while the document covers that. An event or a list moves the
+ * watch at once, and the compile follows a debounce later: the store says
+ * it is ahead of its document until then. */
+static void test_pending_until_the_compile(void)
+{
+    lcstore    *s   = store_new();
+    const char *one = CR_APP;
+    list_and_compile(s, &one, 1);
+    CHECK(!lcstore_pending(s));
+
+    size_t      n    = 0;
+    const char *text = lcstore_text(s, &n);
+    char       *was  = strndup(text, n);
+    CHECK(put_json(s, "{\"metadata\":{\"uid\":\"u-app\",\"namespace\":\"payments\","
+                      "\"name\":\"checkout\",\"resourceVersion\":\"102\",\"generation\":2},"
+                      "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                      "\"routes\":[{\"sinks\":[\"loki\"]}]}}"));
+    CHECK(lcstore_pending(s));
+    lcstore_tick(s, 6000); /* the debounce starts */
+    CHECK(lcstore_pending(s));
+    text = lcstore_text(s, &n);
+    CHECK(was && strlen(was) == n && memcmp(was, text, n) == 0);
+    lcstore_tick(s, 9000); /* past it */
+    CHECK(!lcstore_pending(s));
+    text = lcstore_text(s, &n);
+    CHECK(was && !(strlen(was) == n && memcmp(was, text, n) == 0));
+
+    /* A list part of the way in. */
+    const k8s_object_sink *k = lcstore_sink(s);
+    k->mark_unseen(k->ud);
+    CHECK(lcstore_pending(s));
+    k->sweep(k->ud, UINT64_MAX);
+    CHECK(lcstore_pending(s)); /* the sweep removed the resource */
+    lcstore_tick(s, 12000);
+    lcstore_tick(s, 15000);
+    CHECK(!lcstore_pending(s));
+
+    free(was);
+    lcstore_free(s);
+}
+
 void suite_lcstore(void)
 {
     test_run("lcstore/three-tiers-compile-in-order", test_three_tiers_compile_in_order);
+    test_run("lcstore/pending-until-the-compile", test_pending_until_the_compile);
     test_run("lcstore/compilation-is-deterministic", test_compilation_is_deterministic);
     test_run("lcstore/selector-keys-sorted-and-bracketed",
              test_selector_keys_are_sorted_and_bracketed);
