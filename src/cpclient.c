@@ -56,8 +56,10 @@ struct cpclient {
      * nowhere. */
     bool     synced_this_conn;
     /* The replica this stream is from has said it cannot read the
-     * apiserver, and has not said otherwise since. */
+     * apiserver, and has not said otherwise since; or that it cannot read
+     * the LogConfig resources alone. */
     bool     replica_unread;
+    bool     replica_lc_unread;
     uint64_t synced_ms; /* when it did */
 
     /* The stream, reassembled into whole lines. */
@@ -221,19 +223,28 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
          * what it last read, and nothing held back from it is a history that
          * went back while it says so. */
         const json_value *cur     = json_object_get(ev, "current");
+        const json_value *lcv     = json_object_get(ev, "logconfigs");
         bool              unread  = cur && cur->kind == JSON_BOOL && !cur->u.b;
-        if (unread) {
-            uint64_t now = now_mono_ms();
+        bool              lc_only = !unread && lcv && lcv->kind == JSON_BOOL && !lcv->u.b;
+        uint64_t          now     = now_mono_ms();
+        if (unread)
             docguard_unvouched(&cc->override, now);
+        if (unread || lc_only)
             docguard_unvouched(&cc->logconfig, now);
-        }
         if (unread && !cc->replica_unread)
             log_warn("control plane: this replica cannot read the apiserver; what it sends is "
                      "what it last read, and nothing older than the rules in force is put in "
                      "force while it says so");
         else if (!unread && cc->replica_unread)
             log_info("control plane: this replica reads the apiserver again");
-        cc->replica_unread = unread;
+        if (lc_only && !cc->replica_lc_unread)
+            log_warn("control plane: this replica cannot read the LogConfig resources; the "
+                     "LogConfig document it sends is what it last read, and none older than "
+                     "the one in force is put in force while it says so");
+        else if (!lc_only && cc->replica_lc_unread)
+            log_info("control plane: this replica reads the LogConfig resources again");
+        cc->replica_unread    = unread;
+        cc->replica_lc_unread = lc_only;
         return;
     }
 
@@ -463,8 +474,9 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     podcache_mark_unseen(cc->cache);
     buf_reset(&cc->stream);
     buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
-    cc->synced_this_conn = false;
-    cc->replica_unread   = false;
+    cc->synced_this_conn  = false;
+    cc->replica_unread    = false;
+    cc->replica_lc_unread = false;
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);

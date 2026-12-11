@@ -348,6 +348,11 @@ void it_stub_watch_by_version(const it_stub *s);
  * Zero, the default, serves the list. */
 void it_stub_refuse_lists(const it_stub *s, int status);
 
+/* Apiserver mode: every LogConfig list and watch answered with this status,
+ * the pods and the ConfigMap still served -- a role whose rights on the
+ * resource were taken away. Zero serves them again. */
+void it_stub_refuse_logconfigs(const it_stub *s, int status);
+
 /* Apiserver mode: how many watch requests have been served. */
 unsigned it_stub_watches(const it_stub *s);
 

@@ -442,6 +442,14 @@ static void keepalive_tick(void *ud)
     bool        current = !cp->overrides || cpstore_current(cp->overrides);
     const char *say     = current ? ka : stale;
     size_t      len     = current ? sizeof(ka) - 1 : sizeof(stale) - 1;
+    /* The LogConfig document is read by a watch of its own, which can fail
+     * while the override reads work -- the role's rights on the resource
+     * taken away, say -- and is vouched for by it alone. */
+    static const char lc_stale[] = "{\"type\":\"KEEPALIVE\",\"logconfigs\":false}\n";
+    if (current && k8s_failing(cp->logconfig_watch)) {
+        say = lc_stale;
+        len = sizeof(lc_stale) - 1;
+    }
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
         subscriber *s = &cp->subs[i];
         if (s->in_use)

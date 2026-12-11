@@ -186,6 +186,9 @@ struct k8s {
 
     char err[192];
     bool have_err;
+    /* The last list or watch failed, and nothing has confirmed the cache
+     * since; see k8s_failing(). */
+    bool failing;
 
     metric *m_lists;
     metric *m_watches;
@@ -278,6 +281,7 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
     else
         log_debug("kubernetes: %s (attempt %u)", k->err, k->attempt);
     k->have_err = true;
+    k->failing  = true;
 }
 
 /* The default sink: the podcache, spoken through the vtable so the state
@@ -380,6 +384,7 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
     k->attempt      = 0;
     k->have_err     = false;
     k->last_good_ms = now_ms; /* a 404 or 403 is an answer, and a fresh one */
+    k->failing      = false;
     k->state        = K8S_BACKOFF;
     k->next_ms      = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
 }
@@ -552,6 +557,7 @@ static void list_done(void *ud, const http_response *r)
 
     metric_inc(k->m_lists);
     k->last_good_ms = now;
+    k->failing      = false;
     /* A list that answers is the end of an outage -- unless the watch behind
      * the last one died young. A list is half of what this client needs, and
      * the watch can be refused on its own, every time: a role that grants
@@ -709,6 +715,7 @@ static void handle_event(k8s *k, const char *line, size_t len)
     }
 
     k->last_good_ms = now_mono_ms();
+    k->failing      = false;
     /* A watch that says anything is a watch that works: whatever fails next
      * is a new outage, said once out loud and retried from the floor. */
     k->watch_strikes   = 0;
@@ -797,6 +804,7 @@ static void watch_done(void *ud, const http_response *r)
         k->watch_strikes = 0;
         k->attempt       = 0;
         k->have_err      = false;
+        k->failing       = false;
         k->state         = K8S_REWATCH;
         k->next_ms       = now + K8S_REWATCH_MIN_MS;
         return;
@@ -909,6 +917,11 @@ bool k8s_ready(const k8s *k)
 bool k8s_absent(const k8s *k)
 {
     return k->absent;
+}
+
+bool k8s_failing(const k8s *k)
+{
+    return k && k->failing;
 }
 
 uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms)

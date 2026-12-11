@@ -2480,7 +2480,19 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
-                bool is_watch = strstr(req.path, "watch=1") != nullptr;
+                bool          is_watch = strstr(req.path, "watch=1") != nullptr;
+                unsigned long lcwrefuse =
+                    is_watch ? stub_read_count(s, "lcwatchstatus") : 0;
+                if (lcwrefuse) {
+                    int rlen = snprintf(payload, sizeof(payload), "stub says %lu", lcwrefuse);
+                    n        = snprintf(resp, sizeof(resp),
+                                        "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
+                                        "Content-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+                                        lcwrefuse, stub_reason((int)lcwrefuse), rlen, payload);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
                 if (is_watch) {
                     /* Consumed on delivery: the client rewatches within
                      * 250ms of this stream closing, and an event replayed
@@ -2915,6 +2927,7 @@ static const struct {
     { "watchbyrv", APISERVER },
     { "logconfigs", APISERVER },
     { "lcliststatus", APISERVER },
+    { "lcwatchstatus", APISERVER },
     { "lcwatch", APISERVER },
 };
 
@@ -3463,6 +3476,14 @@ void it_stub_refuse_lists(const it_stub *s, int status)
 void it_stub_refuse_logconfig_list(const it_stub *s, int status)
 {
     stub_reads(s, "lcliststatus");
+    stub_write_u64(s, "lcliststatus", (unsigned long)status);
+}
+
+void it_stub_refuse_logconfigs(const it_stub *s, int status)
+{
+    stub_reads(s, "lcliststatus");
+    stub_reads(s, "lcwatchstatus");
+    stub_write_u64(s, "lcwatchstatus", (unsigned long)status);
     stub_write_u64(s, "lcliststatus", (unsigned long)status);
 }
 

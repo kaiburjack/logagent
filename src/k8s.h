@@ -140,6 +140,11 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms);
  * decide something rather than draw it. */
 uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms);
 
+/* Whether the last list or watch failed and nothing has confirmed the cache
+ * since: a list, a watch event or bookmark, a watch the apiserver ended. A
+ * resync that failed under a working watch is not failing. */
+bool k8s_failing(const k8s *k);
+
 /* Fills in the pod_meta view that route.c and the filters already speak.
  * Empty callbacks when this instance feeds an external sink. */
 void k8s_pod_meta(k8s *k, pod_meta *out);

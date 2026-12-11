@@ -20391,6 +20391,58 @@ out:
     env_done(&e);
 }
 
+/* A replica whose LogConfig requests fail while its override reads work --
+ * the role's rights on the resource taken away -- goes on sending the
+ * LogConfig document it last read. Its keepalives vouched for that by the
+ * override reads alone, and an agent holding a newer one took five minutes
+ * of it for a history that went back. They say the LogConfig resources
+ * cannot be read, and the agent hears it, apart from the apiserver. */
+static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, "overrides: []\n", "1s",
+                           LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"out\"]}")))) {
+        env_done(&e);
+        return;
+    }
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK_U64(agent_count(&e, "cannot read the LogConfig resources"), 0);
+
+    it_stub_refuse_logconfigs(&ce.api, 500);
+    bool said = false;
+    for (int i = 0; i < 150 && !said; i++) {
+        said = agent_count(&e, "this replica cannot read the LogConfig resources") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK_U64(agent_count(&e, "this replica cannot read the apiserver"), 0);
+
+    it_stub_refuse_logconfigs(&ce.api, 0);
+    said = false;
+    for (int i = 0; i < 150 && !said; i++) {
+        said = agent_count(&e, "this replica reads the LogConfig resources again") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK_U64(agent_count(&e, "this replica cannot read the LogConfig resources"), 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* Two replicas stamp the same LogConfig document with where each one's watch
  * has got to, and the one an agent moves to can be behind the other: the
  * agent holds the text at 80 and is sent it at 70. It said what it holds
@@ -30795,6 +30847,8 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("cp: a replica says it cannot read the LogConfigs",
+             scenario_cp_replica_says_it_cannot_read_logconfigs);
     test_run("cp: a replica behind catches an agent up",
              scenario_cp_a_replica_behind_catches_an_agent_up);
     test_run("cp: a refused document holds nothing back",

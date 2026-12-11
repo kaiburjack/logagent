@@ -2438,9 +2438,10 @@ snapshot without `--bump-revision` — and after five minutes in which every doc
 newest of them is put in force, with a warning. Not while the replica cannot read the apiserver:
 one cut off from it stays ready, since a stale answer beats none, and goes on sending what it last
 read. Its keepalives say so, the agent logs it, and the five minutes start again for as long as it
-lasts. Whether it can read is measured by the override store's reads, which run every `poll`. The
-control plane itself takes on what a restored etcd says at once, the override ConfigMap and every
-LogConfig, and saves from the page are made against the restored versions.
+lasts. Whether it can read is measured by the override store's reads, which run every `poll`; for
+the LogConfig document, by its watch, which can fail while those reads work, and is said apart.
+The control plane itself takes on what a restored etcd says at once, the override ConfigMap and
+every LogConfig, and saves from the page are made against the restored versions.
 
 The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
 configured table, so the rule count is a per-record cost paid by every container on every node at
