@@ -16040,6 +16040,68 @@ static void scenario_override_save_waits_for_the_stores_read(void)
     env_done(&e);
 }
 
+static bool  overrides_version(int ui, char *out, size_t cap);
+static char *save_if_match(int ui, const char *if_match, const char *doc, int *status);
+
+/* etcd restored from a snapshot without --bump-revision, under a control
+ * plane that kept running: the override ConfigMap comes back as it was, at
+ * a version lower than the one the store holds. Every read is the
+ * apiserver's own word, never one overtaken by a write -- the store does not
+ * read and write at once -- and the store holding on to the higher version
+ * kept serving the rules etcd no longer had, and patched against a version
+ * that no longer existed: every save a 409, for as long as the process
+ * lived. It takes on what the apiserver says, and saves land again. */
+static void scenario_override_store_follows_a_restored_etcd(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: api-0}\n    action: drop\n", "1s")) {
+        env_done(&e);
+        return;
+    }
+    it_stub_set_configmap(&ce.api, "overrides:\n  - match: {pod: ahead-0}\n    action: drop\n");
+    it_stub_set_configmap_version(&ce.api, 500);
+    char rv[32] = { 0 };
+    bool seen   = false;
+    for (int i = 0; i < 80 && !seen; i++) {
+        seen = overrides_version(ce.ui, rv, sizeof(rv)) && strcmp(rv, "500") == 0;
+        if (!seen)
+            it_sleep_ms(100);
+    }
+    CHECK(seen);
+
+    /* The restore: older text, at an older version. */
+    it_stub_set_configmap(&ce.api, "overrides:\n  - match: {pod: restored-0}\n    action: drop\n");
+    it_stub_set_configmap_version(&ce.api, 400);
+    seen = false;
+    for (int i = 0; i < 80 && !seen; i++) {
+        seen = overrides_version(ce.ui, rv, sizeof(rv)) && strcmp(rv, "400") == 0;
+        if (!seen)
+            it_sleep_ms(100);
+    }
+    CHECK(seen);
+    char *body = it_http_get(ce.ui, "/api/state");
+    CHECK(body != nullptr && strstr(body, "restored-0") != nullptr &&
+          strstr(body, "ahead-0") == nullptr);
+    free(body);
+
+    /* And a save made from the page, against the version it shows, lands. */
+    int   status = 0;
+    char *resp   = save_if_match(ce.ui, "\"400\"",
+                                 "overrides:\n  - match: {pod: after-0}\n    action: drop\n",
+                                 &status);
+    CHECK_U64((uint64_t)status, 200);
+    free(resp);
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "after-0") != nullptr);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The override document's version as the page is given it. */
 static bool overrides_version(int ui, char *out, size_t cap)
 {
@@ -29697,6 +29759,8 @@ int main(int argc, char **argv)
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
     test_run("override save waits for the store's read",
              scenario_override_save_waits_for_the_stores_read);
+    test_run("override store follows a restored etcd",
+             scenario_override_store_follows_a_restored_etcd);
     test_run("override save names the version it edited",
              scenario_override_save_names_the_version_it_edited);
     test_run("override save survives a deleted configmap",

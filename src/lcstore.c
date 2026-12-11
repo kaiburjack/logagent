@@ -44,9 +44,8 @@ typedef struct lc_entry {
     char *name;
     char *origin; /* "ns/name" */
 
-    int64_t  gen; /* metadata.generation: bumps on spec changes only */
-    uint64_t rv;
-    bool     seen;
+    int64_t gen; /* metadata.generation: bumps on spec changes only */
+    bool    seen;
 
     /* Everything the spec parse produced, in one arena per entry so a
      * re-parse frees it wholesale. */
@@ -795,12 +794,6 @@ static bool sink_put(void *ud, const json_value *obj)
         return false;
     }
 
-    uint64_t rv = 0;
-    {
-        char rvs[32];
-        if (jstr_copy(rvs, sizeof(rvs), jstr_of(json_object_get(meta, "resourceVersion"))))
-            rv = strtoull(rvs, nullptr, 10);
-    }
     const json_value *g   = json_object_get(meta, "generation");
     int64_t           gen = g && g->kind == JSON_NUMBER && g->u.num.is_int ? g->u.num.i : 0;
 
@@ -821,10 +814,11 @@ static bool sink_put(void *ud, const json_value *obj)
         *pp           = e;
         s->count++;
     }
+    /* Taken at whatever resourceVersion it carries: the control plane's
+     * lists are consistent reads and its watch resumes from them, so an
+     * object older than the one held is etcd restored from a snapshot, and
+     * the resource is what it says now. */
     e->seen = true;
-    if (rv && rv < e->rv)
-        return true; /* an older replica's echo; keep what we hold */
-    e->rv = rv;
 
     /* The status subresource means generation bumps on spec changes only, so
      * an unchanged generation is a status echo -- our own patch, or the other

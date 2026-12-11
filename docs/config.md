@@ -2430,7 +2430,9 @@ carries one past the last version its replica read: a replica that still holds t
 having seen the deletion yet, does not bring the overrides back, and a ConfigMap made again is
 newer than both. One that stays behind is a history that went back —
 etcd restored from a snapshot without `--bump-revision` — and after five minutes in which every
-document was older, the newest of them is put in force, with a warning.
+document was older, the newest of them is put in force, with a warning. The control plane itself
+takes on what a restored etcd says at once, the override ConfigMap and every LogConfig, and
+saves from the page are made against the restored versions.
 
 The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
 configured table, so the rule count is a per-record cost paid by every container on every node at

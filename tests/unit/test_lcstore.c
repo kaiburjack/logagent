@@ -483,6 +483,46 @@ static void test_status_echo_does_not_recompile(void)
     lcstore_free(s);
 }
 
+/* etcd restored from a snapshot without --bump-revision: the relist after it
+ * brings a resource back as it was, at a lower resourceVersion and an
+ * earlier generation. A consistent list and the watch that follows it are
+ * never older than what came before them except then; the store keeping
+ * the newer entry went on compiling a spec the cluster no longer had, and
+ * ignored every change made to it until its version passed the old one. */
+static void test_a_restored_resource_is_taken_back(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *now[] = { "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                          "\"name\":\"default\",\"resourceVersion\":\"500\",\"generation\":3},"
+                          "\"spec\":{\"routes\":[{\"action\":\"drop\"}]}}" };
+    list_and_compile(s, now, 1);
+    CHECK(lcstore_routes(s)->count == 1 && lcstore_routes(s)->rules[0].drop);
+
+    const char *restored[] = { "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                               "\"name\":\"default\",\"resourceVersion\":\"400\","
+                               "\"generation\":2},"
+                               "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}" };
+    list_and_compile(s, restored, 1);
+    CHECK(lcstore_routes(s)->count == 1 && !lcstore_routes(s)->rules[0].drop);
+
+    /* And the change made after the restore, at a version still below the
+     * one held before it, is taken too. */
+    put_json(s, "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                "\"name\":\"default\",\"resourceVersion\":\"401\",\"generation\":3},"
+                "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},"
+                "\"action\":\"drop\"}]}}");
+    lcstore_tick(s, 60000);
+    lcstore_tick(s, 70000);
+    CHECK(lcstore_routes(s)->count == 1 && lcstore_routes(s)->rules[0].drop);
+    CHECK_U64(lcstore_routes(s)->count ? lcstore_routes(s)->rules[0].match.min_severity : 0,
+              (uint64_t)LOG_SEV_ERROR);
+
+    lcstore_free(s);
+}
+
 static void test_deletion_recompiles_to_less(void)
 {
     lcstore *s = store_new();
@@ -686,6 +726,7 @@ void suite_lcstore(void)
     test_run("lcstore/the-budget-serves-the-cluster-tier-first",
              test_the_budget_serves_the_cluster_tier_first);
     test_run("lcstore/status-echo-does-not-recompile", test_status_echo_does_not_recompile);
+    test_run("lcstore/a-restored-resource-is-taken-back", test_a_restored_resource_is_taken_back);
     test_run("lcstore/demoted-resource-returns-whole", test_a_demoted_resource_returns_whole);
     test_run("lcstore/sink-names-listed-once", test_sink_names_are_listed_once);
     test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);

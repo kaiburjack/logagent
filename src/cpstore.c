@@ -192,22 +192,16 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return false;
     }
 
-    /* resourceVersions are opaque strings the apiserver only promises to make
-     * comparable, but in every implementation there is they are decimal and
-     * monotonic per object. Compared numerically where that holds, and
-     * otherwise simply adopted: the cost of being wrong here is re-adopting a
-     * document we already have, and the cost of not comparing at all is a
-     * write racing its own poll and flapping the fleet between two versions. */
-    char    *end_new = nullptr, *end_old = nullptr;
-    uint64_t v_new = strtoull(rv, &end_new, 10);
-    uint64_t v_old = s->rv[0] ? strtoull(s->rv, &end_old, 10) : 0;
-    if (end_new && *end_new == '\0' && end_old && *end_old == '\0' && s->rv[0] && v_new < v_old) {
-        /* Nothing adopted, but nothing wrong either: what we hold is newer
-         * than what arrived, so a write echoing this still took. */
-        log_debug("%s: ignoring resourceVersion %s, we hold %s", s->what, rv, s->rv);
-        return true;
-    }
-
+    /* Whatever the version, it is taken. The store never reads and writes at
+     * once, and a GET naming no version is a consistent read: an answer is
+     * never older than the write before it, nor than the read before that.
+     * One that is lower than the version held is etcd restored from a
+     * snapshot, and the apiserver's word is what there is -- holding on to
+     * the higher version kept serving rules etcd no longer had, and every
+     * save patched against a version that no longer existed and was refused
+     * for as long as the process lived. The agents, holding documents
+     * stamped with the higher version, follow after their patience
+     * (docguard.h). */
     jstr        text = { nullptr, 0 };
     const json_value *data = json_object_get(o, "data");
     if (data)
