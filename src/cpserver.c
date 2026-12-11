@@ -47,6 +47,7 @@ struct cpserver {
     bool       logconfigs_unknown;
     char       lc_covered[32]; /* see logconfig_stamp() */
     const k8s *logconfig_watch;
+    uint64_t   lc_failures_compiled; /* see logconfigs_read() */
 
     subscriber *subs;
     uint32_t    sub_cap;
@@ -451,11 +452,33 @@ static void lc_catch_up(cpserver *cp)
     }
 }
 
-static void keepalive_tick(void *ud)
+/* Whether the LogConfig document this replica sends is what its watch has
+ * read. Not while the watch is failing. Nor after a failure until what the
+ * watch read since then is compiled: the list that ends an outage is in a
+ * moment before the compile, and until the compile the document is still
+ * the one from before the outage, without the LogConfig changes made
+ * during it. */
+static bool logconfigs_read(cpserver *cp)
 {
-    cpserver          *cp      = ud;
-    static const char  ka[]    = "{\"type\":\"KEEPALIVE\"}\n";
-    static const char  stale[] = "{\"type\":\"KEEPALIVE\",\"current\":false}\n";
+    const k8s *w = cp->logconfig_watch;
+    if (!w)
+        return true;
+    if (k8s_failing(w))
+        return false;
+    uint64_t failures = k8s_failures(w);
+    if (failures != cp->lc_failures_compiled) {
+        if (cp->logconfigs && lcstore_pending(cp->logconfigs))
+            return false;
+        cp->lc_failures_compiled = failures;
+    }
+    return true;
+}
+
+/* The keepalive as this replica would send it now, and its length. */
+static const char *keepalive_frame(cpserver *cp, size_t *len)
+{
+    static const char ka[]    = "{\"type\":\"KEEPALIVE\"}\n";
+    static const char stale[] = "{\"type\":\"KEEPALIVE\",\"current\":false}\n";
 
     /* Three jobs. It re-arms the agent's idle deadline, which is what tells
      * it a silent connection is still alive; a write that fails is how a peer
@@ -465,23 +488,34 @@ static void keepalive_tick(void *ud)
      * document must not take that for a history that went back (docguard.h).
      * The override store's reads are the measure: they run every poll, where
      * a watch can be silent for minutes and still be well. */
-    bool        current = !cp->overrides || cpstore_current(cp->overrides);
-    const char *say     = current ? ka : stale;
-    size_t      len     = current ? sizeof(ka) - 1 : sizeof(stale) - 1;
+    bool current = !cp->overrides || cpstore_current(cp->overrides);
+    *len         = current ? sizeof(ka) - 1 : sizeof(stale) - 1;
     /* The LogConfig document is read by a watch of its own, which can fail
      * while the override reads work -- the role's rights on the resource
      * taken away, say -- and is vouched for by it alone. */
     static const char lc_stale[] = "{\"type\":\"KEEPALIVE\",\"logconfigs\":false}\n";
-    if (current && k8s_failing(cp->logconfig_watch)) {
-        say = lc_stale;
-        len = sizeof(lc_stale) - 1;
+    if (current && !logconfigs_read(cp)) {
+        *len = sizeof(lc_stale) - 1;
+        return lc_stale;
     }
+    return current ? ka : stale;
+}
+
+static void keepalive_tick(void *ud)
+{
+    cpserver *cp = ud;
+    /* A document caught up first, and the keepalive after it: that is the
+     * replica's word on what the document is made of, which the agent waits
+     * for before it decides by it. The other way round, it waited for the
+     * keepalive after. */
+    lc_catch_up(cp);
+    size_t      len = 0;
+    const char *say = keepalive_frame(cp, &len);
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
         subscriber *s = &cp->subs[i];
         if (s->in_use)
             (void)send_to(s, say, len);
     }
-    lc_catch_up(cp);
     scratch_settle(cp);
 }
 
@@ -769,6 +803,13 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     if (buf_printf(&cp->scratch, "{\"type\":\"SYNCED\",\"kind\":\"Pod\",\"resourceVersion\":\"%s\"}\n",
                    k8s_resource_version(cp->watch)) == 0)
         (void)send_to(s, cp->scratch.p, cp->scratch.len);
+
+    /* And what this replica reads, at once rather than at the first tick: an
+     * agent holds the documents it was just sent as unconfirmed until it
+     * hears it (cpclient_documents_in_force). */
+    size_t      ka_len = 0;
+    const char *ka     = keepalive_frame(cp, &ka_len);
+    (void)send_to(s, ka, ka_len);
 
     log_info("control plane: %s subscribed for node %s (%u pod(s))", r->peer, node, n);
     return HTTP_ROUTE_STREAM;

@@ -93,6 +93,10 @@ struct cpclient {
      * what is in force: see cpclient_documents_in_force(). */
     bool override_heard;
     bool logconfig_heard;
+    /* A document of each kind put in force on this subscription, waiting
+     * for the replica to say it reads what the document is made of. */
+    bool override_owed;
+    bool logconfig_owed;
 };
 
 /* ------------------------------------------------------------- plumbing -- */
@@ -171,24 +175,23 @@ static uint64_t stamp_of(const json_value *ev)
     return end && *end == '\0' ? v : 0;
 }
 
-/* A document put in force by `fn`, or not. *heard says so from before the
- * call, because putting it in force is what asks the rules again -- and back
- * to what it was when it is refused. */
-static void document_apply(docguard *g, bool *heard, document_fn fn, void *ud, const char *text,
+/* A document put in force by `fn`, or not. Put in force, it is owed the
+ * replica's word that it reads what the document is made of: the next
+ * keepalive that says so makes it heard (cpclient_documents_in_force). */
+static void document_apply(docguard *g, bool *owed, document_fn fn, void *ud, const char *text,
                            size_t len, uint64_t rv)
 {
-    bool was = *heard;
-    *heard   = true;
-    if (fn && fn(ud, text, len, rv))
+    if (fn && fn(ud, text, len, rv)) {
         docguard_taken(g, rv);
-    else
-        *heard = was;
+        *owed = true;
+    }
 }
 
 /* A pushed document, put in force unless it is older than the one in force
- * (docguard.h): then it is held back, counted and said -- and the one in
- * force is the newer, which is as good as hearing it. */
-static void document_pushed(cpclient *cc, docguard *g, bool *heard, const char *what,
+ * (docguard.h): then it is held back, counted and said. Held back, it is not
+ * heard either: a replica behind the document in force says nothing about
+ * whether that one still holds -- the cluster may have moved on past both. */
+static void document_pushed(cpclient *cc, docguard *g, bool *owed, const char *what,
                             const json_value *ev, document_fn fn, void *ud)
 {
     uint64_t rv = stamp_of(ev);
@@ -198,15 +201,14 @@ static void document_pushed(cpclient *cc, docguard *g, bool *heard, const char *
         log_info("control plane: not applying the %s document at resourceVersion %llu; the one "
                  "in force is at %llu, and this replica is behind",
                  what, (unsigned long long)rv, (unsigned long long)g->held);
-        *heard = true;
         return;
     }
-    document_apply(g, heard, fn, ud, t.s ? t.s : "", t.len, rv);
+    document_apply(g, owed, fn, ud, t.s ? t.s : "", t.len, rv);
 }
 
 /* A document held back for the whole patience, with nothing as new since:
  * not a replica behind but a history that went back, and followed. */
-static void document_due(docguard *g, bool *heard, const char *what, uint64_t now_ms,
+static void document_due(docguard *g, bool *owed, const char *what, uint64_t now_ms,
                          document_fn fn, void *ud)
 {
     uint64_t was = g->held, rv = 0;
@@ -218,7 +220,7 @@ static void document_due(docguard *g, bool *heard, const char *what, uint64_t no
              "force at resourceVersion %llu; putting the newest, at %llu, in force",
              what, (unsigned long long)(DOCGUARD_PATIENCE_MS / 60000u), (unsigned long long)was,
              (unsigned long long)rv);
-    document_apply(g, heard, fn, ud, text, len, rv);
+    document_apply(g, owed, fn, ud, text, len, rv);
     free(text);
 }
 
@@ -268,6 +270,16 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
             cc->replica_lc_unread = lc_unread;
         }
         cc->replica_unread = unread;
+        /* Its word on what it reads is what makes a document it sent the
+         * rules to decide by. */
+        if (!unread && cc->override_owed) {
+            cc->override_heard = true;
+            cc->override_owed  = false;
+        }
+        if (!unread && !lc_unread && cc->logconfig_owed) {
+            cc->logconfig_heard = true;
+            cc->logconfig_owed  = false;
+        }
         return;
     }
 
@@ -282,7 +294,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
          * out of step. An absent or empty text is the cleared overlay and is
          * delivered like any other -- silence is what a *missing* frame looks
          * like, and the two must not mean the same thing. */
-        document_pushed(cc, &cc->override, &cc->override_heard, "override", ev, cc->on_override,
+        document_pushed(cc, &cc->override, &cc->override_owed, "override", ev, cc->on_override,
                         cc->on_override_ud);
         return;
     }
@@ -291,7 +303,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         /* The compiled LogConfig document: same contract as the overrides,
          * different callback because it is a different document with its own
          * life on the agent. */
-        document_pushed(cc, &cc->logconfig, &cc->logconfig_heard, "LogConfig", ev,
+        document_pushed(cc, &cc->logconfig, &cc->logconfig_owed, "LogConfig", ev,
                         cc->on_logconfig, cc->on_logconfig_ud);
         return;
     }
@@ -379,6 +391,10 @@ static void on_done(void *ud, const http_response *r)
     cpclient *cc  = ud;
     uint64_t  now = now_mono_ms();
 
+    /* Nothing its replica sent is put in force once it has stopped saying
+     * anything (docguard.h). */
+    docguard_forget(&cc->override);
+    docguard_forget(&cc->logconfig);
     buf_reset(&cc->stream);
     buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     metric_set(cc->m_connected, 0);
@@ -501,6 +517,12 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     cc->synced_this_conn  = false;
     cc->replica_unread    = false;
     cc->replica_lc_unread = false;
+    /* A new subscription sends its documents again, first: nothing an
+     * earlier one held back or put in force is owed anything by this one. */
+    cc->override_owed  = false;
+    cc->logconfig_owed = false;
+    docguard_forget(&cc->override);
+    docguard_forget(&cc->logconfig);
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);
@@ -519,9 +541,9 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms)
     http_tick(cc->http, now_ms);
 
     metric_set(cc->m_stale, (now_mono_ms() - cc->last_good_ms) / 1000u);
-    document_due(&cc->override, &cc->override_heard, "override", now_ms, cc->on_override,
+    document_due(&cc->override, &cc->override_owed, "override", now_ms, cc->on_override,
                  cc->on_override_ud);
-    document_due(&cc->logconfig, &cc->logconfig_heard, "LogConfig", now_ms, cc->on_logconfig,
+    document_due(&cc->logconfig, &cc->logconfig_owed, "LogConfig", now_ms, cc->on_logconfig,
                  cc->on_logconfig_ud);
 
     switch (cc->state) {

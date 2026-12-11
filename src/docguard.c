@@ -58,6 +58,11 @@ void docguard_taken(docguard *g, uint64_t rv)
         g->held = rv;
 }
 
+void docguard_forget(docguard *g)
+{
+    forget_older(g);
+}
+
 void docguard_unvouched(docguard *g, uint64_t now_ms)
 {
     if (g->behind)

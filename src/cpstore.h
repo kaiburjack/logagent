@@ -144,8 +144,9 @@ const char *cpstore_version(const cpstore *s);
 const char *cpstore_document_version(const cpstore *s);
 
 /* Told whenever the document changes, however it changed -- this replica's own
- * write, or the other one's, or a kubectl edit. That is the only fan-out
- * trigger, so all three behave identically. */
+ * write, or the other one's, or a kubectl edit -- and whenever the version it
+ * is stamped with moves while its text stays. That is the only fan-out
+ * trigger, so all of them behave identically. */
 void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud);
 
 #endif /* LOGAGENT_CPSTORE_H */

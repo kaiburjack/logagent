@@ -16328,14 +16328,16 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
             "    resync: 1s\n"
             "control_plane:\n"
             "  listen: \"127.0.0.1:%d\"\n"
-            "  keepalive: 1s\n"
+            "%s"
             "%s"
             "sinks:\n"
             "  - { name: out, type: stdout, path: \"%s/cp-out.ndjson\" }\n"
             "routes:\n"
             "  - { match: {}, sinks: [out] }\n"
             "shutdown: { drain_timeout: 200ms }\n",
-            api_port, token, fan, cp_extra, e->root);
+            api_port, token, fan,
+            /* A second of keepalive unless the scenario says how long. */
+            strstr(cp_extra, "  keepalive:") ? "" : "  keepalive: 1s\n", cp_extra, e->root);
     fclose(f);
 
     char addr[64];
@@ -21219,6 +21221,182 @@ static void scenario_cp_a_file_the_configured_rules_drop_waits(void)
                   "  - { match: {namespace: prod}, action: drop }\n");
 }
 
+/* A replica behind the documents an agent comes back with says nothing about
+ * whether those still hold: what it sends is held back as older, and the
+ * agent goes on waiting for a word on its own documents. Here the agent last
+ * heard documents at version 100, which route the namespace nowhere, and
+ * comes back to a replica at version 50 while the cluster has moved on to
+ * 200, which routes it. Taken as heard, the held-back documents put the
+ * remembered rules in force: the file was read and every line written while
+ * the agent was down dropped as unrouted, before the replica that had read
+ * 200 was ever asked. */
+static void scenario_cp_a_replica_behind_does_not_confirm_the_rules(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+    it_stub mid, behind, ahead;
+    int     p_mid = next_port(), p_behind = next_port(), p_ahead = next_port();
+    replica_api(&ce, &mid, p_mid, "mid", "", 100, LC_LIST_AT("100", ""));
+    replica_api(&ce, &behind, p_behind, "behind", "", 50, LC_LIST_AT("50", ""));
+    replica_api(&ce, &ahead, p_ahead, "ahead", "", 200,
+                LC_LIST_AT("200", "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\","
+                                  "\"name\":\"default\",\"resourceVersion\":\"190\","
+                                  "\"generation\":1},\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}"));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char    other[PATH_MAX];
+    char   *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    if (cp_start_at(&ce, &cp, p_mid, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 1s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "  sink_annotation: \"\"\n"
+               "sinks:\n"
+               "  - { name: alt, type: stdout, path: \"%s\" }\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {namespace: kube-system}, sinks: [out] }\n",
+               fan, e.out, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    env_stop(&e);
+    it_kill(&cp);
+
+    write_lines(log, 5, "while the agent was down");
+    if (cp_start_at(&ce, &cp, p_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 2, 8000));
+    it_sleep_ms(1500);
+    it_kill(&cp);
+
+    if (cp_start_at(&ce, &cp, p_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(expect_lines(&e, 5, 20000));
+    it_wait_settled(e.out, 300, 1500);
+    CHECK_U64(count_lines_saying(e.out, "while the agent was down"), 5);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&mid);
+    it_stub_stop(&behind);
+    it_stub_stop(&ahead);
+    free(log);
+    env_done(&e);
+    env_done(&ce);
+}
+
+/* The override ConfigMap's version moves while its text stays: a label or
+ * an annotation put on it, another key edited. A replica that read the
+ * object before the move sends the text at the version it read, and an
+ * agent that holds it at the later one holds that back, unheard; a
+ * restarted agent's files that its rules do not deliver from wait for the
+ * word. When the replica reads the move it says so -- the same text at the
+ * new version -- and the agent takes it at once. Said only when the text
+ * changed, the replica never said it, and the agent waited out the five
+ * minutes of patience and put the same text in force with a warning that
+ * etcd had been restored. */
+static void scenario_cp_a_moved_stamp_reaches_an_agent(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+    static const char drop[] = "overrides:\n  - match: {pod: api-0}\n    action: drop\n";
+    it_stub ahead, behind;
+    int     p_ahead = next_port(), p_behind = next_port();
+    replica_api(&ce, &ahead, p_ahead, "ahead", drop, 120, LC_LIST_AT("50", ""));
+    replica_api(&ce, &behind, p_behind, "behind", drop, 100, LC_LIST_AT("50", ""));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char   *log = nullptr;
+    if (cp_start_at(&ce, &cp, p_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 1s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "  sink_annotation: \"\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {namespace: kube-system}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    env_stop(&e);
+    it_kill(&cp);
+
+    /* A container the remembered rules deliver nothing from, new while the
+     * agent was down; and the agent back on the replica that read the
+     * ConfigMap before it moved. */
+    log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "while the agent was down");
+    if (cp_start_at(&ce, &cp, p_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+
+    it_stub_set_configmap_version(&behind, 120);
+    bool decided = false;
+    for (int i = 0; i < 150 && !decided; i++) {
+        decided = metric_now(e.port, "logagent_files_deferred") == 0 &&
+                  metric_now(e.port, "logagent_files_unrouted") == 1;
+        if (!decided)
+            it_sleep_ms(100);
+    }
+    CHECK(decided);
+    CHECK_U64(metric_now(e.port, "logagent_cp_client_documents_ignored_total"), 1);
+    CHECK_U64(agent_count(&e, "putting the newest"), 0);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    free(log);
+    env_done(&e);
+    env_done(&ce);
+}
+
 /* Two replicas of the control plane are not at the same point in what the
  * apiserver has told them, and an agent reconnects to whichever the Service
  * picks. Here it leaves one that has read the override ConfigMap and the
@@ -21271,13 +21449,14 @@ static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
                                                          "{\"sinks\":[\"alt\"]}")));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 10000));
 
-    /* And the CRD is uninstalled. The empty document that says so is stamped
-     * with the version the last list reached -- the one the agent holds --
-     * and an equal version is applied: it is the same point in the
-     * apiserver's history, seen by the same replica. */
+    /* And the CRD is uninstalled, which is believed once its 404 has lasted
+     * a minute. The empty document that says so is stamped with the version
+     * the last list reached -- the one the agent holds -- and an equal
+     * version is applied: it is the same point in the apiserver's history,
+     * seen by the same replica. */
     it_stub_set_logconfigs(&behind, "");
     bool emptied = false;
-    for (int i = 0; i < 150 && !emptied; i++) {
+    for (int i = 0; i < 900 && !emptied; i++) {
         emptied = metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}") == 0;
         if (!emptied)
             it_sleep_ms(100);
@@ -21372,6 +21551,123 @@ static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
     env_done(&e);
 }
 
+/* Subscribes as the agent at 127.0.0.1 would and reads up to the keepalive
+ * the control plane sends with the snapshot. Returns the LogConfig
+ * document's resourceVersion (0 when none came) and sets *confirmed when the
+ * keepalive does not say the LogConfig resources cannot be read. */
+static unsigned long cp_probe_subscription(int fan, bool *confirmed)
+{
+    static const char req[] = "GET /v1/subscribe?node=test-node&sinks=out HTTP/1.1\r\n"
+                              "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
+    *confirmed              = false;
+    int fd                  = it_dial(fan);
+    if (fd < 0)
+        return 0;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200 * 1000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (write(fd, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
+        close(fd);
+        return 0;
+    }
+    static char got[256 * 1024];
+    size_t      n  = 0;
+    char       *ka = nullptr;
+    for (int tries = 0; tries < 15 && n < sizeof(got) - 1; tries++) {
+        ssize_t r = read(fd, got + n, sizeof(got) - 1 - n);
+        if (r == 0)
+            break;
+        if (r > 0)
+            n += (size_t)r;
+        got[n] = '\0';
+        ka     = strstr(got, "\"type\":\"KEEPALIVE\"");
+        if (ka && strchr(ka, '\n'))
+            break;
+    }
+    got[n] = '\0';
+    close(fd);
+    if (!ka)
+        return 0;
+    char *nl   = strchr(ka, '\n');
+    if (nl)
+        *nl = '\0';
+    *confirmed = strstr(ka, "\"logconfigs\":false") == nullptr &&
+                 strstr(ka, "\"current\":false") == nullptr;
+    static const char doc[] = "\"kind\":\"LogConfig\",\"resourceVersion\":\"";
+    char             *at    = strstr(got, doc);
+    return at ? strtoul(at + sizeof(doc) - 1, nullptr, 10) : 0;
+}
+
+/* A LogConfig list after an outage is compiled a moment after it is in,
+ * and until then the document this replica sends is the one from before
+ * the outage -- a LogConfig changed meanwhile is not in it. A subscriber
+ * that comes in that moment is sent that document, and the keepalive
+ * with it says the LogConfig resources cannot be read yet: confirmed, an
+ * agent restarted during the outage applied the old rules as current, and
+ * a file they drop was marked so -- and read from its end once the new
+ * ones, which collect it, arrived. The moment is a compile's delay, so the
+ * subscription is made the instant the list is counted, and the scenario
+ * tries again when it came too late to see the old document. */
+static void scenario_cp_a_relist_after_an_outage_is_not_confirmed_early(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, "overrides: []\n", "1s",
+                           LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"out\"]}")))) {
+        env_done(&e);
+        return;
+    }
+    bool          seen_old  = false;
+    unsigned long prev      = 70;
+    for (int round = 0; round < 4 && !seen_old; round++) {
+        it_stub_refuse_logconfigs(&ce.api, 500);
+        uint64_t errors = metric_now(ce.tel, "logagent_cp_logconfig_errors_total");
+        CHECK(it_wait_metric(ce.tel, "logagent_cp_logconfig_errors_total", errors + 2, 15000));
+        unsigned long rv = 90 + 20 * (unsigned long)round;
+        char          list[1024];
+        snprintf(list, sizeof(list),
+                 "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"%lu\"},"
+                 "\"items\":[{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\","
+                 "\"name\":\"api\",\"resourceVersion\":\"%lu\",\"generation\":%d},"
+                 "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                 "\"routes\":[{\"sinks\":[\"%s\"]}]}}]}",
+                 rv, rv, round + 2, round % 2 ? "out" : "alt");
+        it_stub_set_logconfigs(&ce.api, list);
+        uint64_t lists = metric_now(ce.tel, "logagent_cp_logconfig_lists_total");
+        it_stub_refuse_logconfigs(&ce.api, 0);
+        bool listed = false;
+        for (int i = 0; i < 6000 && !listed; i++) {
+            listed = metric_now(ce.tel, "logagent_cp_logconfig_lists_total") > lists;
+            if (!listed)
+                it_sleep_ms(2);
+        }
+        CHECK(listed);
+        bool          confirmed = false;
+        unsigned long sent      = cp_probe_subscription(ce.fan, &confirmed);
+        CHECK(sent != 0);
+        if (sent != 0 && sent < rv) {
+            /* In the moment: the old document, and no word that it is
+             * current. */
+            seen_old = true;
+            CHECK_U64(sent, prev);
+            CHECK(!confirmed);
+        }
+        /* The new one is compiled, and then confirmed. */
+        bool caught_up = false;
+        for (int i = 0; i < 50 && !caught_up; i++) {
+            sent      = cp_probe_subscription(ce.fan, &confirmed);
+            caught_up = sent == rv && confirmed;
+            if (!caught_up)
+                it_sleep_ms(100);
+        }
+        CHECK(caught_up);
+        prev = rv;
+    }
+    CHECK(seen_old);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* Two replicas stamp the same LogConfig document with where each one's watch
  * has got to, and the one an agent moves to can be behind the other: the
  * agent holds the text at 80 and is sent it at 70. It said what it holds
@@ -21436,6 +21732,94 @@ out:
     it_stub_stop(&ahead);
     it_stub_stop(&behind);
     env_done(&e);
+}
+
+/* The same catch-up, for an agent that restarted onto the replica behind:
+ * its files wait for the control plane's word on the rules, and the word on
+ * the LogConfig document is the keepalive after it. The document caught up
+ * goes out first, the keepalive straight after it, and the waiting file is
+ * decided then. Sent after the keepalive instead, the document waited for
+ * the next one -- twenty seconds as the control plane is set by default. */
+static void scenario_cp_a_caught_up_logconfig_is_heard_at_once(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+#define LC_ELSEWHERE(list_rv)                                                                      \
+    LC_LIST_AT(list_rv, "{\"metadata\":{\"uid\":\"lc-o\",\"namespace\":\"elsewhere\","              \
+                        "\"name\":\"default\",\"resourceVersion\":\"60\",\"generation\":1},"         \
+                        "\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}")
+    it_stub ahead, behind;
+    int     p_ahead = next_port(), p_behind = next_port();
+    replica_api(&ce, &ahead, p_ahead, "ahead", "", 70, LC_ELSEWHERE("80"));
+    replica_api(&ce, &behind, p_behind, "behind", "", 70, LC_ELSEWHERE("70"));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int         fan = next_port();
+    it_proc     cp  = { 0 };
+    int         tel = 0;
+    char       *log = nullptr;
+    char        remembered[PATH_MAX];
+    const char *slow = REPLICA_CONFIG "  keepalive: 10s\n";
+    snprintf(remembered, sizeof(remembered), "%s.logconfig", e.positions);
+    if (cp_start_at(&ce, &cp, p_ahead, &tel, slow, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 1s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "  sink_annotation: \"\"\n"
+               "sinks:\n"
+               "  - { name: alt, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {namespace: kube-system}, sinks: [alt] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(wait_file_holds(remembered, "# resourceVersion 80", 5000));
+    env_stop(&e);
+    it_kill(&cp);
+
+    log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "while the agent was down");
+    if (cp_start_at(&ce, &cp, p_behind, &tel, slow, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+
+    it_stub_set_logconfigs(&behind, LC_ELSEWHERE("90"));
+    CHECK(wait_file_holds(remembered, "# resourceVersion 90", 25000));
+    bool decided = false;
+    for (int i = 0; i < 30 && !decided; i++) {
+        decided = metric_now(e.port, "logagent_files_deferred") == 0;
+        if (!decided)
+            it_sleep_ms(100);
+    }
+    CHECK(decided);
+#undef LC_ELSEWHERE
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    free(log);
+    env_done(&e);
+    env_done(&ce);
 }
 
 /* An agent waiting to be caught up, on a replica whose document has grown
@@ -23317,12 +23701,16 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
 }
 
 /* The same list answered 404 after it has been answered with resources. That
- * is what an uninstalled CRD looks like -- and also what an apiserver says for
- * a moment while it restarts and has not yet registered the CRDs it serves.
- * The first does not need to be believed at once and the second must not be,
- * so a 404 is believed when it has persisted: three answers in a row, which
- * the error backoff spreads over two seconds and more. Then the empty set is
- * adopted, as it would have been had the CRD never been there. */
+ * is what an apiserver says for a while as it restarts, until it has
+ * registered the CRDs it serves again -- and what a CRD uninstalled while
+ * nobody watched looks like: one uninstalled in the open takes its resources
+ * with it first, and the watch sees each go. The first must not be believed
+ * and the second need not be soon, so a 404 for a set that is held is
+ * believed when it has persisted for a minute: ten seconds of it, and more
+ * than three answers, still hold the set. Then the empty set is adopted, as
+ * it would have been had the CRD never been there -- and looked at again
+ * within seconds, not minutes: the resources put back are held again at
+ * once. */
 static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
 {
     env e;
@@ -23348,20 +23736,96 @@ static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
     CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
 
+    /* Ten seconds of it: more answers than three, and the set is held. */
+    bool held = true;
+    for (int i = 0; i < 100 && held; i++) {
+        held = metric_now(tel, "logagent_cp_logconfigs") == 1;
+        if (held)
+            it_sleep_ms(100);
+    }
+    CHECK(held);
+    CHECK(it_stub_logconfig_lists(&api) >= before + 4);
+
     bool gone = false;
-    for (int i = 0; i < 200 && !gone; i++) {
+    for (int i = 0; i < 900 && !gone; i++) {
         gone = metric_now(tel, "logagent_cp_logconfigs") == 0;
         if (!gone)
             it_sleep_ms(100);
     }
     CHECK(gone);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 0);
-    /* Three answers at least, and none of the waiting was taken for a cluster
-     * without the CRD. */
-    CHECK(it_stub_logconfig_lists(&api) >= before + 3);
+
+    /* Put back: held again within seconds. */
+    it_stub_set_logconfigs(&api, LC_LIST_ONE);
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 10000));
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
 
     it_kill(&cp);
     it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* An apiserver restarting answers the LogConfig list 404 for a few seconds,
+ * until it has registered its CRDs again; the watch, cut by the restart,
+ * relists into it. The agents' LogConfig rules stand throughout: taken for
+ * an uninstalled CRD, the empty document went to every agent, and every
+ * team's routes, parsers and collect rules were gone for the five minutes
+ * until the control plane looked again -- the records of workloads routed
+ * by them dropped, or their files skipped to their end. */
+static void scenario_cp_a_logconfig_404_spell_keeps_the_agents_rules(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_NS("alt"))) {
+        env_done(&e);
+        return;
+    }
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    write_lines(log, 2, "before the restart");
+
+    unsigned before = it_stub_logconfig_lists(&ce.api);
+    it_stub_set_logconfigs(&ce.api, ""); /* an unseeded list is a 404 */
+    bool held = true;
+    for (int i = 0; i < 60 && held; i++) {
+        held = metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}") == 1 &&
+               metric_now(ce.tel, "logagent_cp_logconfigs") == 1;
+        if (held)
+            it_sleep_ms(100);
+    }
+    CHECK(held);
+    CHECK(it_stub_logconfig_lists(&ce.api) >= before + 3);
+    write_lines(log, 2, "while the apiserver restarts");
+
+    it_stub_set_logconfigs(&ce.api, LC_LIST_NS("alt"));
+    for (int i = 0; i < 30 && held; i++) {
+        held = metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}") == 1;
+        if (held)
+            it_sleep_ms(100);
+    }
+    CHECK(held);
+    write_lines(log, 2, "after the restart");
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "the restart") + count_lines_saying(e.out, "restarts") >= 6;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "restart"), 6);
+    CHECK_U64(count_lines_saying(other, "restart"), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(log);
     env_done(&e);
 }
 
@@ -31967,14 +32431,20 @@ int main(int argc, char **argv)
              scenario_cp_a_refused_first_logconfig_list_is_asked_again);
     test_run("cp: a logconfig 404 is believed when it persists",
              scenario_cp_a_logconfig_404_is_believed_when_it_persists);
+    test_run("cp: a logconfig 404 spell keeps the agents' rules",
+             scenario_cp_a_logconfig_404_spell_keeps_the_agents_rules);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("cp: a replica says it cannot read the LogConfigs",
              scenario_cp_replica_says_it_cannot_read_logconfigs);
+    test_run("cp a relist after an outage is not confirmed early",
+             scenario_cp_a_relist_after_an_outage_is_not_confirmed_early);
     test_run("cp: a replica behind catches an agent up",
              scenario_cp_a_replica_behind_catches_an_agent_up);
+    test_run("cp a caught-up logconfig is heard at once",
+             scenario_cp_a_caught_up_logconfig_is_heard_at_once);
     test_run("cp: an unsendable catch-up is said once",
              scenario_cp_an_unsendable_catch_up_is_said_once);
     test_run("cp: a refused document holds nothing back",
@@ -31983,6 +32453,7 @@ int main(int argc, char **argv)
              scenario_cp_a_replica_without_its_namespace_lifts_no_rule);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
+    test_run("cp a moved stamp reaches an agent", scenario_cp_a_moved_stamp_reaches_an_agent);
     test_run("cp: a deleted override stays deleted", scenario_cp_a_deleted_override_stays_deleted);
     test_run("cp: counts each configmap as itself", scenario_cp_counts_each_configmap_as_itself);
     test_run("reload keeps an override on its sink", scenario_reload_keeps_an_override_on_its_sink);
@@ -31995,6 +32466,8 @@ int main(int argc, char **argv)
     test_run("cp a marked file waits marked", scenario_cp_a_marked_file_waits_marked);
     test_run("cp a file the configured rules drop waits for the control plane's",
              scenario_cp_a_file_the_configured_rules_drop_waits);
+    test_run("cp a replica behind does not confirm the rules",
+             scenario_cp_a_replica_behind_does_not_confirm_the_rules);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);

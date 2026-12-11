@@ -92,7 +92,9 @@ typedef struct {
      *
      * Not one older than the document in force, which a replica behind
      * another sends: that is held back (docguard.h), and called with only
-     * when nothing as new has arrived in DOCGUARD_PATIENCE_MS.
+     * when nothing as new has arrived in DOCGUARD_PATIENCE_MS of one
+     * subscription, its replica saying throughout that it reads the
+     * apiserver.
      *
      * An empty document is a real value and arrives the same way: it is how
      * "nothing is overridden any more" is said. A client with no callback
@@ -127,8 +129,11 @@ void cpclient_pod_meta(cpclient *cc, pod_meta *out);
 bool cpclient_ready(const cpclient *cc);
 
 /* Whether the rules in force are the control plane's: both of its documents
- * have been heard in this run, each put in force or held back as older than
- * the one in force. Until then they are what was recalled from disk, or the
+ * have been heard in this run -- each put in force, and vouched for by its
+ * replica's next keepalive saying it reads what the document is made of. A
+ * document held back as older than the one in force is not heard: its
+ * replica is behind, and says nothing about whether the one in force still
+ * holds. Until then the rules are what was recalled from disk, or the
  * configured ones alone where that could not be read -- which a stop between
  * a decision and the document it came from leaves behind, and which nobody
  * has said still holds. */

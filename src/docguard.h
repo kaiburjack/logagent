@@ -24,6 +24,13 @@
  * is not a history that went back, and the patience only runs while the
  * replica vouches for its reads.
  *
+ * And only while there is one: what is held back belongs to the
+ * subscription it came on, and goes when that ends (docguard_forget). An
+ * agent that reaches no replica has nobody saying anything, which is not a
+ * history that went back either; and the next replica sends its documents
+ * again, first, so the patience is counted from what it says -- not from
+ * what one cut off before a restore sent, which nobody holds any more.
+ *
  * No I/O and no clock of its own: the caller says what time it is.
  */
 #ifndef LOGAGENT_DOCGUARD_H
@@ -71,6 +78,10 @@ void docguard_taken(docguard *g, uint64_t rv);
  * what it sent is what it last read, not a history that went back. The
  * patience for anything held back starts again from `now_ms`. */
 void docguard_unvouched(docguard *g, uint64_t now_ms);
+
+/* The subscription the documents came on ended: nothing held back from it
+ * is put in force, and the patience starts again with the next. */
+void docguard_forget(docguard *g);
 
 /* The newest document held back, once documents have been arriving older
  * than the one in force for the patience: to be put in force now. Its text,

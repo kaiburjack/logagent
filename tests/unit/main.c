@@ -74,6 +74,7 @@ int main(int argc, char **argv)
         { "deflate", suite_deflate }, { "text", suite_text },
         { "podcache", suite_podcache },
         { "docguard", suite_docguard },
+        { "cpclient", suite_cpclient },
         { "overlay", suite_overlay },
         { "logconfig", suite_logconfig },
         { "lcstore", suite_lcstore },

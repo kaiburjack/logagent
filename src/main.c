@@ -137,6 +137,7 @@ struct agent {
     pipeline    *pipe;
     config      *cfg;
     uint32_t     meta_gen_seen;
+    bool         settled_seen; /* documents_settled() when last looked */
     uint64_t     meta_poke_ms;
     k8s         *k8s;
     cpclient    *cpc; /* the other way to fill the same cache */
@@ -2261,8 +2262,13 @@ static bool agent_work(void *ud)
      * keeps a busy cluster's churn from turning into a rescan per iteration. */
     if (a->watcher && watcher_deferred_count(a->watcher) > 0) {
         uint32_t gen = a->meta.generation ? a->meta.generation(a->meta.ud) : 0;
-        if (gen != a->meta_gen_seen && now - a->meta_poke_ms >= META_POKE_MIN_MS) {
+        /* So does the control plane's word on its documents: a file that
+         * waited for it is decided once it comes. */
+        bool settled = documents_settled(a);
+        if ((gen != a->meta_gen_seen || settled != a->settled_seen) &&
+            now - a->meta_poke_ms >= META_POKE_MIN_MS) {
             a->meta_gen_seen = gen;
+            a->settled_seen  = settled;
             a->meta_poke_ms  = now;
             /* Quadratic in the number of open files, and on its own timer for
              * that reason. Worth being able to see on its own. */

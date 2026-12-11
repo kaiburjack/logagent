@@ -74,18 +74,32 @@ static constexpr unsigned K8S_REWATCH_MIN_MS = 250u;
  * milliseconds; one that carried the node for half a minute was working. */
 static constexpr uint64_t K8S_WATCH_PROVEN_MS = 30000u;
 
-/* How often to look again for a resource whose API answered 404 or 403.
- * Installing a CRD is a rare, human-paced event; five minutes is prompt
- * enough and costs one request. */
+/* How often to look again for a resource whose API answered 404 or 403, in
+ * the end. Installing a CRD is a rare, human-paced event; five minutes is
+ * prompt enough and costs one request. Not at first: an absence believed
+ * wrongly -- an apiserver whose restart outlasted the confirmations -- is
+ * every agent without the resources, so the first looks follow the error
+ * backoff's steps, a second and doubling, and reach the five minutes after
+ * nine of them. */
 static constexpr unsigned K8S_ABSENT_RECHECK_MS = 5u * 60u * 1000u;
 
-/* When a 404 for a resource that has been listed is believed: this many in a
- * row. An uninstalled CRD answers 404 from then on; an apiserver that is
- * restarting answers 404 for the CRDs it serves until it has registered them
- * again, which is seconds. The answers are asked for on the error backoff --
- * one second and then two, a quarter either way -- so three of them span two
- * and a quarter seconds at the least. */
+/* When a 404 is believed: this many in a row. An uninstalled CRD answers 404
+ * from then on; an apiserver that is restarting answers 404 for the CRDs it
+ * serves until it has registered them again, which is seconds. The answers
+ * are asked for on the error backoff -- one second and then two, a quarter
+ * either way -- so three of them span two and a quarter seconds at the
+ * least. */
 static constexpr unsigned K8S_ABSENT_CONFIRMATIONS = 3u;
+
+/* And for a set that is held, not before the 404 has lasted this long.
+ * Believed, it takes every resource away from every agent -- every team's
+ * routes, parsers and collect rules -- and a CRD uninstalled in the open
+ * takes its resources first, each one deleted and seen to go by the watch:
+ * a 404 for a set still holding some is an apiserver that has not
+ * registered the CRD again yet, as good as always. Far longer than that
+ * takes, and short enough that a CRD uninstalled unseen is let go the same
+ * minute. */
+static constexpr uint64_t K8S_ABSENT_HELD_MS = 60u * 1000u;
 
 typedef enum {
     K8S_START = 0, /* nothing yet: LIST */
@@ -127,6 +141,7 @@ struct k8s {
      * of them came, for saying so. */
     unsigned absent_strikes;
     uint64_t absent_since_ms;
+    unsigned absent_looks; /* looks again since the absence was believed */
 
     uint64_t resync_ms;
 
@@ -188,7 +203,8 @@ struct k8s {
     bool have_err;
     /* The last list or watch failed, and nothing has confirmed the cache
      * since; see k8s_failing(). */
-    bool failing;
+    bool     failing;
+    uint64_t failures; /* see k8s_failures() */
 
     metric *m_lists;
     metric *m_watches;
@@ -282,6 +298,7 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
         log_debug("kubernetes: %s (attempt %u)", k->err, k->attempt);
     k->have_err = true;
     k->failing  = true;
+    k->failures++;
 }
 
 /* The default sink: the podcache, spoken through the vtable so the state
@@ -370,23 +387,29 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
     k->sink.set_synced(k->sink.ud);
 
     if (!k->absent) {
+        k->absent_looks = 0;
         if (status == 403)
             log_warn("kubernetes: HTTP 403 listing %s -- the service account lacks "
                      "get/list/watch on them; treating the resource as empty and "
-                     "checking again every %u minutes",
+                     "checking again, within minutes and then every %u",
                      k->what, K8S_ABSENT_RECHECK_MS / 60000u);
         else
             log_info("kubernetes: the %s API is not installed; treating it as empty "
-                     "and checking again every %u minutes",
+                     "and checking again, within minutes and then every %u",
                      k->what, K8S_ABSENT_RECHECK_MS / 60000u);
     }
+    unsigned shift = k->absent_looks > 16 ? 16 : k->absent_looks;
+    uint64_t wait  = (uint64_t)K8S_BACKOFF_BASE << shift;
+    if (wait > K8S_ABSENT_RECHECK_MS)
+        wait = K8S_ABSENT_RECHECK_MS;
+    k->absent_looks++;
     k->absent       = true;
     k->attempt      = 0;
     k->have_err     = false;
     k->last_good_ms = now_ms; /* a 404 or 403 is an answer, and a fresh one */
     k->failing      = false;
     k->state        = K8S_BACKOFF;
-    k->next_ms      = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
+    k->next_ms      = now_ms + jitter_ms(wait);
 }
 
 /* A list response was larger than max_bytes. Asking for the same again is a
@@ -459,11 +482,12 @@ static void list_done(void *ud, const http_response *r)
          * is not up yet answers for a moment. Believed when it persists,
          * held or not: a control plane started in that moment that believed
          * the first would be ready with a document holding none of the
-         * cluster's LogConfigs, hand it to every agent that subscribed, and
-         * look again only minutes later. */
+         * cluster's LogConfigs and hand it to every agent that subscribed.
+         * Held, it has to persist for K8S_ABSENT_HELD_MS too. */
         if (k->absent_strikes++ == 0)
             k->absent_since_ms = now;
-        if (k->absent_strikes >= K8S_ABSENT_CONFIRMATIONS) {
+        if (k->absent_strikes >= K8S_ABSENT_CONFIRMATIONS &&
+            (!held || now - k->absent_since_ms >= K8S_ABSENT_HELD_MS)) {
             if (held)
                 log_info("kubernetes: the %s API has answered 404 %u times over %llums; it is "
                          "gone",
@@ -473,8 +497,18 @@ static void list_done(void *ud, const http_response *r)
             return;
         }
         if (held) {
+            bool resync = k->resyncing;
             fail(k, now, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
                  k->what, k->what);
+            /* The list after the minute is due at the minute, not a grown
+             * backoff later: the 404 is believed a minute after it began,
+             * rather than anywhere up to two. A resync that failed under a
+             * working watch is tried again at resync_at_ms, any other list
+             * at next_ms. */
+            uint64_t  due  = k->absent_since_ms + K8S_ABSENT_HELD_MS;
+            uint64_t *next = resync ? &k->resync_at_ms : &k->next_ms;
+            if (due > now && *next > due)
+                *next = due;
             return;
         }
         /* Nothing is held, so nothing is stale and nothing has failed yet:
@@ -931,6 +965,11 @@ bool k8s_absent(const k8s *k)
 bool k8s_failing(const k8s *k)
 {
     return k && k->failing;
+}
+
+uint64_t k8s_failures(const k8s *k)
+{
+    return k ? k->failures : 0;
 }
 
 uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms)

@@ -2457,13 +2457,20 @@ switching back to `apiserver` leaves the file on disk and ignores it.
 **A remembered rule discards nothing until the control plane says it still holds.** The
 documents an agent comes back with are the last it heard, and the control plane may have moved on
 while it was down — or the copy on disk may be unreadable, leaving the ConfigMap's routes alone.
-Until the agent has heard both documents and the pod list in this run, a file the rules it holds
+A document counts as heard once it is put in force and its replica has said it reads what the
+document is made of; one held back as older than the agent's says only that its replica is behind,
+and one from a replica that cannot read says only what it last read — so does one sent after the
+replica's LogConfig reads failed, until it has compiled what it read since. Until the agent has heard
+both documents and the pod list in this run, a file the rules it holds
 would not collect, or would deliver nothing from — a drop, a rule that needs a label nobody can
 answer for yet, or no rule at all — waits unread, its position kept, and counts in
 `logagent_files_deferred`. Read under those rules, its records would be dropped; decided by them,
 the file would be stopped, and reading would resume at its end once the control plane's rules let
 it be read, past every line written while the agent was down. A file they deliver from is read,
-and its records are routed by them as they are: routing never waits.
+and its records are routed by them as they are: routing never waits. A file the configured input
+filters exclude does not wait either: it is excluded as before, and should the control plane's
+collect rules take it in, it is read from its first byte — or, on a node's first start, from where
+that start began. One deleted before then is not counted in any metric.
 
 **An older document does not roll an agent back.** Two control-plane replicas are not at the same
 point in what the apiserver has told them, and an agent that reconnects or restarts goes to
@@ -2477,11 +2484,13 @@ sends the document again once its watch passes that version. A deleted ConfigMap
 document that carries one past the last version its replica read: a replica that still holds that
 version, not having seen the deletion yet, does not bring the overrides back, and a ConfigMap made
 again is newer than both. One that stays behind is a history that went back — etcd restored from a
-snapshot without `--bump-revision` — and after five minutes in which every document was older, the
-newest of them is put in force, with a warning. Not while the replica cannot read the apiserver:
-one cut off from it stays ready, since a stale answer beats none, and goes on sending what it last
-read. Its keepalives say so, the agent logs it, and the five minutes start again for as long as it
-lasts. Whether it can read is measured by the override store's reads, which run every `poll`; for
+snapshot without `--bump-revision` — and after five minutes on one subscription in which every
+document was older, the newest of them is put in force, with a warning. Not while the replica cannot
+read the apiserver: one cut off from it stays ready, since a stale answer beats none, and goes on
+sending what it last read. Its keepalives say so, the agent logs it, and the five minutes start
+again for as long as it lasts. Nor while no replica answers: what a subscription held back ends
+with it, and the agent stays on the document in force however long it hears nothing; the next
+subscription sends its documents again, and the five minutes are counted from those. Whether it can read is measured by the override store's reads, which run every `poll`; for
 the LogConfig document, by its watch, which can fail while those reads work, and is said apart.
 The control plane itself takes on what a restored etcd says at once, the override ConfigMap and
 every LogConfig, and saves from the page are made against the restored versions.
@@ -2742,11 +2751,15 @@ All three need a restart, like everything else under `control_plane`. The group 
 are compiled in: they are the wire contract with the CRD, not a deployment choice. A cluster
 where the CRD is simply not installed is a working cluster — the control plane takes a 404 that
 persists, three answers in a row over a couple of seconds, as "no resources", is ready, checks
-again every few minutes, and says so on `logagent_cp_logconfig_available`. A 403 to a control
-plane that has not listed them yet is taken the same way. One that does not persist — an
-apiserver restarting, an authorization webhook not up yet — is asked again, and a control plane
-starting meanwhile is not ready until it has the answer, rather than hand its agents a document
-with none of the cluster's LogConfigs in it. The RBAC is a ClusterRole of its own, bound only to the
+again within seconds and then less and less often, every five minutes in the end, and says so on
+`logagent_cp_logconfig_available`. A 403 to a control plane that has not listed them yet is taken
+the same way. One that does not persist — an apiserver restarting, an authorization webhook not up
+yet — is asked again, and a control plane starting meanwhile is not ready until it has the answer,
+rather than hand its agents a document with none of the cluster's LogConfigs in it. A control plane
+that holds LogConfigs believes a 404 only once it has lasted a minute: a CRD uninstalled in the
+open takes its resources with it first, and the watch sees each go, so a 404 while some are held is
+an apiserver that has not registered the CRD again yet; believed, it would take every team's
+routes, parsers and collect rules from every agent. The RBAC is a ClusterRole of its own, bound only to the
 control plane: the agents' role stays pods-only.
 
 Watch `logagent_logconfig_rules` (what each agent holds, by section),

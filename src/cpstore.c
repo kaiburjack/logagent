@@ -211,14 +211,23 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
     bool changed = text.len != s->text.len ||
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
+    /* The version moves without the text too: a label put on the object,
+     * another key edited. That is said as well -- the same text at the new
+     * version -- or an agent sent the text at the old one, holding it at the
+     * new, would hold it back as older until its patience ran out
+     * (docguard.h). */
+    bool moved = strcmp(rv, cpstore_document_version(s)) != 0;
 
     str_copy(s->rv, sizeof(s->rv), rv);
     s->gone_rv[0] = '\0';
     s->ready      = true;
     note_read(s);
 
-    if (!changed)
+    if (!changed) {
+        if (moved && s->observer)
+            s->observer(s->observer_ud);
         return true;
+    }
 
     /* Freed, not emptied: a document as large as one may be, replaced by a
      * small one, would otherwise keep its room for the life of the process. */
@@ -257,7 +266,9 @@ static void take_read(cpstore *s, const http_response *r)
          * refused with a 404, and nothing on this path would ever clear it.
          * Only the announcement is conditional. */
         s->read_failing = false;
-        bool announce   = s->text.len || !s->ready;
+        char was[sizeof(s->rv)];
+        str_copy(was, sizeof(was), cpstore_document_version(s));
+        bool announce = s->text.len || !s->ready;
         buf_free(&s->text);
         /* Deleted after the last version read of it, and anything of it
          * that comes later comes after the deletion: one past that version
@@ -272,6 +283,8 @@ static void take_read(cpstore *s, const http_response *r)
             snprintf(s->gone_rv, sizeof(s->gone_rv), "%" PRIu64, last + 1);
         s->rv[0] = '\0';
         s->ready = true;
+        if (!announce && strcmp(was, cpstore_document_version(s)) != 0 && s->observer)
+            s->observer(s->observer_ud); /* the same empty text, at its new version */
         if (announce) {
             s->generation++;
             metric_set(s->m_generation, s->generation);

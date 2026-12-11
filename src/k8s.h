@@ -145,6 +145,11 @@ uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms);
  * resync that failed under a working watch is not failing. */
 bool k8s_failing(const k8s *k);
 
+/* How many lists and watches have failed since it started. It only grows, so
+ * a caller that kept an earlier value can tell whether a failure came in
+ * between, even one that is over by now. */
+uint64_t k8s_failures(const k8s *k);
+
 /* Fills in the pod_meta view that route.c and the filters already speak.
  * Empty callbacks when this instance feeds an external sink. */
 void k8s_pod_meta(k8s *k, pod_meta *out);
