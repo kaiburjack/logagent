@@ -25,10 +25,19 @@ reports what is missing (lost), what arrived that was never written
 (garbled), and how many arrived more than once (replays, which at-least-once
 delivery allows).
 
+With MULTILINE=1 a container writes stack traces too: a head line and up to
+five tab-led frames, in one write, joined by `multiline: indented`. A record
+is expected whole; a head without its frames, or a frame on its own, is
+garbled. With OVERLAP (a percentage of the stops) the next agent starts the
+moment the old one is told to stop, as a pod that replaces a terminating one
+would: it waits for the old one's lock on the positions, and the two must
+neither lose nor garble a line between them.
+
 Settings (environment): BIN (build/logagent), SECS (120), PODS (4), RATE
 (lines a second per container, 200), ROTATE (lines between rotations, 1500),
 RESTART (rotations between container restarts, 3), KILL_MIN_MS (300),
 KILL_MAX_MS (4000), DOWN_MAX_MS (1500), TERM_PCT (15), OUTAGE (0),
+MULTILINE (0), OVERLAP (0, the percentage of stops overlapped),
 DRAIN (120), SEED (time), PORT (19996), TELEMETRY (127.0.0.1:19995), DIR
 (a temporary directory under tools/perf/data/work).
 """
@@ -62,6 +71,8 @@ KILL_MAX_MS = env('KILL_MAX_MS', 4000)
 DOWN_MAX_MS = env('DOWN_MAX_MS', 1500)
 TERM_PCT = env('TERM_PCT', 15)
 OUTAGE = env('OUTAGE', 0)
+MULTILINE = env('MULTILINE', 0)
+OVERLAP = env('OVERLAP', 0)
 DRAIN = env('DRAIN', 120)
 SEED = env('SEED', int(time.time()))
 PORT = env('PORT', 19996)
@@ -174,6 +185,14 @@ class Container:
             fd = self.lag_fd
             self.lag_left -= 1
         msg = self.message()
+        if MULTILINE and rng.random() < 0.2:
+            # A trace: the head and its frames in one write, one record.
+            lines = [msg] + ['\tat frame%d(%s)' % (j, msg[:24])
+                             for j in range(rng.randint(1, 5))]
+            expected.add('\n'.join(lines))
+            os.write(fd, ''.join('%s stdout F %s\n' % (ts(), l) for l in lines).encode())
+            self.wrote(expected)
+            return
         expected.add(msg)
         if rng.random() < 0.05:
             # Split into P fragments ended by an F.
@@ -191,6 +210,9 @@ class Container:
             os.write(fd, line[k:])
         else:
             os.write(fd, ('%s stdout F %s\n' % (ts(), msg)).encode())
+        self.wrote(expected)
+
+    def wrote(self, expected):
         if self.lag_fd is not None and self.lag_left <= 0:
             os.close(self.lag_fd)
             self.lag_fd = None
@@ -271,6 +293,7 @@ def config(root):
         f.write('''input:
   pods_dir: "%s/pods"
   start_position: beginning
+%s
 checkpoint:
   path: "%s/positions"
   interval: 200ms
@@ -284,7 +307,8 @@ sinks:
     batch_timeout: 100ms
 routes:
   - { match: {}, sinks: [es] }
-''' % (root, root, TELEMETRY, PORT))
+''' % (root, 'parse:\n  multiline:\n    default: indented' if MULTILINE else '', root, TELEMETRY,
+         PORT))
     return path
 
 
@@ -296,6 +320,7 @@ class Agent:
         self.starts = 0
         self.kills = 0
         self.terms = 0
+        self.overlaps = 0
         self.died = []  # exits nobody asked for
 
     def start(self):
@@ -307,6 +332,26 @@ class Agent:
         if self.proc and self.proc.poll() is not None:
             self.died.append(self.proc.returncode)
             self.proc = None
+
+    def overlap(self):
+        """Tells the agent to stop and starts the next one at once."""
+        self.check_alive()
+        if not self.proc:
+            self.start()
+            return
+        old = self.proc
+        self.terms += 1
+        self.overlaps += 1
+        old.send_signal(signal.SIGTERM)
+        self.start()
+        try:
+            old.wait(timeout=15)
+            if old.returncode != 0:
+                self.died.append(old.returncode)
+        except subprocess.TimeoutExpired:
+            old.kill()
+            old.wait()
+            self.died.append('SIGTERM ignored for 15 s')
 
     def kill(self, term):
         self.check_alive()
@@ -348,8 +393,9 @@ def main():
     root = os.environ.get('DIR') or tempfile.mkdtemp(prefix='killdrill-', dir=base)
     root = os.path.abspath(root)
     print('killdrill: seed %d, %d s, %d pods at %d lines/s, rotate every %d, restart every %d '
-          'rotations, outage %s, in %s' % (SEED, SECS, PODS, RATE, ROTATE, RESTART,
-                                           'on' if OUTAGE else 'off', root), flush=True)
+          'rotations, outage %s, multiline %s, overlap %d%%, in %s'
+          % (SEED, SECS, PODS, RATE, ROTATE, RESTART, 'on' if OUTAGE else 'off',
+             'on' if MULTILINE else 'off', OVERLAP, root), flush=True)
     serve()
     writer = Writer(root)
     cfg = config(root)
@@ -365,7 +411,11 @@ def main():
     agent.start()
     while time.time() < deadline:
         time.sleep(rng.uniform(KILL_MIN_MS, KILL_MAX_MS) / 1000)
-        agent.kill(term=rng.randrange(100) < TERM_PCT)
+        term = rng.randrange(100) < TERM_PCT
+        if term and rng.randrange(100) < OVERLAP:
+            agent.overlap()
+            continue
+        agent.kill(term=term)
         time.sleep(rng.uniform(0, DOWN_MAX_MS) / 1000)
         agent.start()
 
@@ -376,8 +426,9 @@ def main():
         STUB.down = False
     expected = writer.expected
     print('killdrill: writing stopped after %d lines (%d messages); %d starts, %d kills, %d '
-          'stops; draining' % (writer.lines, len(expected), agent.starts, agent.kills,
-                               agent.terms), flush=True)
+          'stops (%d overlapped); draining' % (writer.lines, len(expected), agent.starts,
+                                               agent.kills, agent.terms, agent.overlaps),
+          flush=True)
 
     drained = time.time() + DRAIN
     while time.time() < drained:
