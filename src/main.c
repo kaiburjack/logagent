@@ -368,6 +368,25 @@ static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
 
+    /* Running on built-in defaults, there is nothing to reload -- unless a
+     * file has appeared since startup, which is worth picking up. In either
+     * role. */
+    if (!a->config_from_file && access(a->config_path, R_OK) != 0) {
+        log_info("no configuration file at %s; nothing to reload", a->config_path);
+        return;
+    }
+    /* A file whose directory did not exist when the sandbox was made is
+     * one this process may not read: no rule could be made for it. */
+    if (a->landlock && !sandbox_relaxed() &&
+        !sandbox_policy_covers(&a->sandbox, a->config_path, SANDBOX_READ)) {
+        log_error("reload: %s is not where the sandbox let this %s read when it started -- "
+                  "its directory did not exist then; restart it to read the file (keeping the "
+                  "running configuration)",
+                  a->config_path, a->control_plane ? "control plane" : "agent");
+        metric_inc(a->m.reload_errors);
+        return;
+    }
+
     /* A control plane has nothing to reload. Its listener, its subscriber
      * table and its apiserver client are all built once, and every setting
      * behind them is on config_reload_ok's refusal list -- so a reload here
@@ -402,24 +421,6 @@ static void reload_config(agent *a)
             log_info("control plane: nothing here is reloadable; ignoring");
         }
         config_free(cp_next);
-        return;
-    }
-
-    /* An agent running on built-in defaults has nothing to reload -- unless a
-     * file has appeared since it started, which is worth picking up. */
-    if (!a->config_from_file && access(a->config_path, R_OK) != 0) {
-        log_info("no configuration file at %s; nothing to reload", a->config_path);
-        return;
-    }
-    /* A file whose directory did not exist when the sandbox was made is
-     * one the agent may not read: no rule could be made for it. */
-    if (a->landlock && !sandbox_relaxed() &&
-        !sandbox_policy_covers(&a->sandbox, a->config_path, SANDBOX_READ)) {
-        log_error("reload: %s is not where the sandbox let this agent read when it started -- "
-                  "its directory did not exist then; restart it to read the file (keeping the "
-                  "running configuration)",
-                  a->config_path);
-        metric_inc(a->m.reload_errors);
         return;
     }
 

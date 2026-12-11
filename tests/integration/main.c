@@ -13367,6 +13367,93 @@ static void scenario_defaults_watch_for_a_file(void)
     close(lock);
 }
 
+/* A control plane on the built-in defaults: a SIGHUP with no file is nothing
+ * to reload, as an agent's is, not a broken file counted as a failed reload;
+ * and a file that appears later in a directory that did not exist at
+ * startup is outside the sandbox, and the reload says to restart rather
+ * than failing on a permission nothing explains. Its apiserver is nowhere --
+ * it stays up, unready, which is all this needs of it. */
+static void scenario_cp_on_the_defaults_reloads_like_an_agent(void)
+{
+    if (geteuid() != 0) {
+        printf("  (skipped: needs root to own %s)\n", DEFAULT_CONFIG_DIR);
+        return;
+    }
+    int lock = open("/tmp/logagent-it-default-config.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
+    CHECK(lock >= 0);
+    if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+        if (lock >= 0)
+            close(lock);
+        return;
+    }
+    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+
+    env e;
+    env_init(&e);
+    it_rmtree(DEFAULT_CONFIG_DIR);
+    char *host = getenv("KUBERNETES_SERVICE_HOST") ? strdup(getenv("KUBERNETES_SERVICE_HOST"))
+                                                   : nullptr;
+    char *kport = getenv("KUBERNETES_SERVICE_PORT") ? strdup(getenv("KUBERNETES_SERVICE_PORT"))
+                                                    : nullptr;
+    char  nowhere[16];
+    snprintf(nowhere, sizeof(nowhere), "%d", next_port());
+    setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1", 1);
+    setenv("KUBERNETES_SERVICE_PORT", nowhere, 1);
+
+    int  tel = next_port();
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", tel);
+    it_proc     cp     = { 0 };
+    char *const argv[] = { (char *)g_binary, (char *)"--control-plane", (char *)"-a", addr,
+                           (char *)"-l", (char *)"info", nullptr };
+    CHECK(it_spawn(&cp, argv, e.errlog) == 0);
+    CHECK(it_wait_port(tel, 5000));
+
+    it_signal(&cp, SIGHUP);
+    bool said = false;
+    for (int i = 0; i < 50 && !said; i++) {
+        said = agent_count(&e, "nothing to reload") == 1;
+        if (!said)
+            it_sleep_ms(100);
+    }
+    CHECK(said);
+    CHECK_U64(metric_now(tel, "logagent_config_reloads_total{outcome=\"rejected\"}"), 0);
+
+    CHECK(it_mkdirs(DEFAULT_CONFIG_DIR) == 0);
+    CHECK(it_write_file(DEFAULT_CONFIG_DIR "/config.yaml", "telemetry: { log_level: debug }\n") == 0);
+    it_signal(&cp, SIGHUP);
+    if (landlock && !ITEST_SANITIZED) {
+        CHECK(it_wait_metric(tel, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 8000));
+        CHECK(agent_said(&e, "is not where the sandbox let this control plane read",
+                         "restart it to read the file"));
+    } else {
+        /* Read, and nothing in it is a control plane's to apply. */
+        said = false;
+        for (int i = 0; i < 50 && !said; i++) {
+            said = agent_count(&e, "nothing here is reloadable") == 1;
+            if (!said)
+                it_sleep_ms(100);
+        }
+        CHECK(said);
+    }
+
+    it_kill(&cp);
+    if (host)
+        setenv("KUBERNETES_SERVICE_HOST", host, 1);
+    else
+        unsetenv("KUBERNETES_SERVICE_HOST");
+    if (kport)
+        setenv("KUBERNETES_SERVICE_PORT", kport, 1);
+    else
+        unsetenv("KUBERNETES_SERVICE_PORT");
+    free(host);
+    free(kport);
+    env_done(&e);
+    it_rmtree(DEFAULT_CONFIG_DIR);
+    flock(lock, LOCK_UN);
+    close(lock);
+}
+
 /* ----------------------------------------------------------- shutdown -- */
 
 /* A network sink holding a batch when SIGTERM arrives has to be given the
@@ -29818,6 +29905,8 @@ int main(int argc, char **argv)
     test_run("reload on a nested configmap item", scenario_reload_on_a_nested_configmap_item);
     test_run("on the built-in defaults, a file that appears is read",
              scenario_defaults_watch_for_a_file);
+    test_run("cp on the defaults reloads like an agent",
+             scenario_cp_on_the_defaults_reloads_like_an_agent);
     test_run("shutdown drains a network sink", scenario_shutdown_drains_a_network_sink);
     test_run("SIGINT stops cleanly", scenario_sigint_stops_cleanly);
     test_run("cri keeps file order", scenario_cri_unordered_timestamps);
