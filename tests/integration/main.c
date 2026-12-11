@@ -17890,6 +17890,47 @@ static void scenario_cp_ui_reported_names_crowd_out_no_sink(void)
     env_done(&e);
 }
 
+/* The Fleet tab's node count is every node the cached pods are on, not a
+ * list of names cut at two hundred. And every list the pickers offer cut
+ * short says so, the pod prefixes among them. */
+static void scenario_cp_ui_counts_every_node(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+    enum { PODS = 230 };
+    buf list = BUF_INIT;
+    CHECK(buf_puts(&list, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},"
+                          "\"items\":[") == 0);
+    for (int i = 0; i < PODS; i++)
+        CHECK(buf_printf(&list,
+                         "%s{\"metadata\":{\"uid\":\"00000000-0000-0000-0000-%012d\","
+                         "\"namespace\":\"prod\",\"name\":\"w%d-0\",\"resourceVersion\":\"90\"},"
+                         "\"spec\":{\"nodeName\":\"node-%d\"},\"status\":{}}",
+                         i ? "," : "", i, i, i) == 0);
+    CHECK(buf_puts(&list, "]}") == 0 && buf_putc(&list, '\0') == 0);
+    it_stub_set_pods(&ce.api, list.p);
+    buf_free(&list);
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_pods", PODS, 15000));
+
+    char *body = it_http_get(ce.ui, "/api/state");
+    CHECK(body != nullptr);
+    if (body) {
+        char want[64];
+        snprintf(want, sizeof(want), "\"nodes\":%d,", PODS);
+        if (!strstr(body, want))
+            test_failf(__FILE__, __LINE__, "the state does not say %s", want);
+        CHECK(strstr(body, "\"listsTruncated\":true") != nullptr);
+        free(body);
+    }
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_cp_ui_state_describes_the_rules(void)
 {
     env e;
@@ -30669,6 +30710,7 @@ int main(int argc, char **argv)
     test_run("ui offers no planted sink name", scenario_cp_ui_offers_no_planted_sink_name);
     test_run("ui: reported names crowd out no sink",
              scenario_cp_ui_reported_names_crowd_out_no_sink);
+    test_run("ui counts every node", scenario_cp_ui_counts_every_node);
     test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
     test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
     test_run("ui refuses what a page elsewhere sends",

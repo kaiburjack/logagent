@@ -43,6 +43,16 @@ typedef struct {
     bool     truncated;
 } name_set;
 
+/* Distinct names counted, not listed: the nodes, of which a cluster can have
+ * thousands, and which the page counts rather than offers. Open addressing
+ * on a power-of-two table kept at most half full. */
+typedef struct {
+    char   **slot;
+    uint32_t cap;
+    uint32_t count;
+    bool     at_least; /* out of memory: the count is a floor */
+} name_tally;
+
 /* How many label keys get their values collected, and how many values each
  * may have.
  *
@@ -64,8 +74,8 @@ typedef struct {
 typedef struct {
     name_set namespaces;
     name_set label_keys;
-    name_set annotation_keys;
-    name_set nodes;
+    name_set   annotation_keys;
+    name_tally nodes;
 
     /* The values each label key is seen with, so choosing a key can narrow the
      * value box to what exists. */
@@ -162,6 +172,55 @@ static void name_set_add(name_set *s, const char *name)
         return;
     }
     s->names[s->count++] = copy;
+}
+
+static uint32_t name_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++)
+        h = (h ^ (uint8_t)*s) * 16777619u;
+    return h;
+}
+
+static void tally_add(name_tally *t, const char *name)
+{
+    if (!name || !*name || t->at_least)
+        return;
+    if ((t->count + 1) * 2 > t->cap) {
+        uint32_t cap  = t->cap ? t->cap * 2 : 64;
+        char   **slot = calloc(cap, sizeof(*slot));
+        if (!slot) {
+            t->at_least = true;
+            return;
+        }
+        for (uint32_t i = 0; i < t->cap; i++) {
+            if (!t->slot[i])
+                continue;
+            uint32_t k = name_hash(t->slot[i]) & (cap - 1);
+            while (slot[k])
+                k = (k + 1) & (cap - 1);
+            slot[k] = t->slot[i];
+        }
+        free(t->slot);
+        t->slot = slot;
+        t->cap  = cap;
+    }
+    uint32_t k = name_hash(name) & (t->cap - 1);
+    for (; t->slot[k]; k = (k + 1) & (t->cap - 1))
+        if (strcmp(t->slot[k], name) == 0)
+            return;
+    if (!(t->slot[k] = strdup(name)))
+        t->at_least = true;
+    else
+        t->count++;
+}
+
+static void tally_free(name_tally *t)
+{
+    for (uint32_t i = 0; i < t->cap; i++)
+        free(t->slot[i]);
+    free(t->slot);
+    *t = (name_tally){ 0 };
 }
 
 static void name_set_free(name_set *s)
@@ -326,7 +385,7 @@ static bool survey_pod(void *ud, const pod_entry *e)
 {
     survey *s = ud;
     name_set_add(&s->namespaces, e->namespace_);
-    name_set_add(&s->nodes, e->node);
+    tally_add(&s->nodes, e->node);
 
     add_pod_prefix(&s->pod_prefixes, e);
 
@@ -357,7 +416,7 @@ static void survey_free(survey *s)
     name_set_free(&s->namespaces);
     name_set_free(&s->label_keys);
     name_set_free(&s->annotation_keys);
-    name_set_free(&s->nodes);
+    tally_free(&s->nodes);
     name_set_free(&s->containers);
     name_set_free(&s->pod_prefixes);
     for (uint32_t i = 0; i < s->value_key_count; i++) {
@@ -758,7 +817,8 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     TRY(buf_printf(b, ",\"cluster\":{\"pods\":%u,\"nodes\":%u,\"listsTruncated\":%s",
                    podcache_count(k8s_podcache(ui->watch)), sv->nodes.count,
                    (sv->namespaces.truncated || sv->label_keys.truncated ||
-                    sv->containers.truncated)
+                    sv->containers.truncated || sv->annotation_keys.truncated ||
+                    sv->pod_prefixes.truncated)
                        ? "true"
                        : "false"));
     TRY(buf_puts(b, ",\"resourceVersion\":"));
