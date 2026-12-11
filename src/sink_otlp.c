@@ -166,6 +166,7 @@ typedef struct {
     uint32_t secret_count;
     bool     secret_complained;
     bool     auth_complained; /* the credential warning is once per outage */
+    bool     unreadable_said; /* an answer that could not be read, until one can */
 
     /* The literal headers and the Secret's, as one borrowed list for the gRPC
      * client. Rebuilt whenever either half changes, because grpc_set_metadata
@@ -1184,14 +1185,20 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
     if (!otlp_response_read(body, body_len, &res)) {
         /* The status already said the receiver took it. An unreadable body
          * only means we cannot tell whether part of it was refused, and
-         * sending it again would duplicate what the receiver has. */
-        metric_inc(os->base.m.errors);
-        log_warn("sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
-                 "counting them as delivered",
-                 os->base.name, os->rec_count, body_len);
+         * sending it again would duplicate what the receiver has: a delivery
+         * whose verdict was not seen, as one not read in full is
+         * (settle_unread), and no failed attempt. A receiver that answers
+         * every export this way is said once, until one can be read. */
+        log_msg(os->unreadable_said ? LOG_DEBUG : LOG_WARN,
+                "sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
+                "counting them as delivered",
+                os->base.name, os->rec_count, body_len);
+        os->unreadable_said = true;
+        metric_add(os->base.m.unverified, os->rec_count);
         metric_add(os->base.m.sent, os->rec_count);
         return;
     }
+    os->unreadable_said = false;
 
     uint64_t rejected = res.rejected;
     if (rejected > os->rec_count) {

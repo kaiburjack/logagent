@@ -313,6 +313,17 @@ static bool agent_logged(env *e, const char *needle, int timeout_ms)
     }
 }
 
+/* How many lines of the agent's log so far contain `needle`. */
+static uint64_t agent_count(const env *e, const char *needle)
+{
+    it_lines l = it_read_lines(e->errlog);
+    uint64_t n = 0;
+    for (size_t i = 0; i < l.count; i++)
+        n += strstr(l.line[i], needle) != nullptr;
+    it_free_lines(&l);
+    return n;
+}
+
 /* That no line of the agent's log so far contains `needle`. */
 static bool agent_never_logged(env *e, const char *needle)
 {
@@ -26282,6 +26293,23 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
          * was not seen. */
         CHECK_U64(metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}"), errors);
         CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}"), 2);
+
+        /* And an answer read whole that is not a response at all -- a proxy's
+         * "OK" -- is the same: taken, its verdict unseen, no failed attempt,
+         * and said once rather than for every batch. */
+        if (!grpc) {
+            it_stub_reply_bytes(&stub, 0);
+            it_stub_set_reply(&stub, "OK, not protobuf");
+            for (int i = 0; i < 3; i++) {
+                write_lines_at_once(log, 1, "taken, unreadably");
+                CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}",
+                                     3 + (unsigned long long)i, 15000));
+            }
+            CHECK_U64(metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}"), errors);
+            CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}"),
+                      5);
+            CHECK_U64(agent_count(&e, "could not read the export response"), 1);
+        }
 
         env_stop(&e);
         it_stub_stop(&stub);

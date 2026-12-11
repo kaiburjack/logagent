@@ -904,7 +904,9 @@ what the body said, such as which records a partial success refused; the log
 line says the answer was not read in full, and why. Such a `2xx` is no
 failed attempt; the records it took are counted as sent, and also in
 `logagent_sink_sent_unverified_total{sink}`, since any refused among them
-were not seen. Elasticsearch holds a `2xx` it cannot read, as it holds one it
+were not seen. So is an OTLP `2xx` whose body is not an export response at
+all -- a proxy's `OK`, say -- which is said once, until an answer can be read
+again. Elasticsearch holds a `2xx` it cannot read, as it holds one it
 cannot match against the batch: its body is the verdict on each document.
 
 `timeout` bounds the server's silence rather than the whole exchange. It
