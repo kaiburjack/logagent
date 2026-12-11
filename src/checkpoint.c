@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -881,6 +882,34 @@ bool checkpoint_dir_usable(const char *path, char *err, size_t errcap)
  * previous positions in place. The failure mode is replay rather than loss --
  * duplicate records after an unclean shutdown -- which is the one worth paying
  * one fsync per interval to avoid. */
+int checkpoint_lock_open(const char *path)
+{
+    buf name = BUF_INIT;
+    if (buf_printf(&name, "%s.lock", path) != 0) {
+        buf_free(&name);
+        return -1;
+    }
+    int fd = open(name.p, O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
+    if (fd < 0)
+        log_warn("checkpoint: cannot open %s: %s; nothing keeps a second agent off the "
+                 "position file",
+                 name.p, strerror(errno));
+    buf_free(&name);
+    return fd;
+}
+
+int checkpoint_lock_try(int fd)
+{
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return 1;
+    if (errno == EWOULDBLOCK || errno == EINTR)
+        return 0;
+    log_warn("checkpoint: cannot lock the position file: %s; nothing keeps a second agent "
+             "off it",
+             strerror(errno));
+    return -1;
+}
+
 int checkpoint_fsync_parent(const char *path)
 {
     char dir[PATH_MAX];

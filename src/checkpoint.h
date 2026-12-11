@@ -50,6 +50,16 @@ void        checkpoint_count_failure(checkpoint *cp);
  * happens. On false, err names the directory and why. */
 [[nodiscard]] bool checkpoint_dir_usable(const char *path, char *err, size_t errcap);
 
+/* One agent to a position file: two reading the same files send every line
+ * twice and write their positions over each other's. The lock is an
+ * exclusive one on `<path>.lock`, held for as long as the descriptor
+ * checkpoint_lock_open() returns is open -- -1 when the file cannot be had,
+ * said, and the agent runs without one. checkpoint_lock_try() takes it
+ * without waiting: 1 when this process holds it, 0 when another does, -1
+ * when the filesystem keeps no locks (said). */
+int checkpoint_lock_open(const char *path);
+int checkpoint_lock_try(int fd);
+
 /* Offset previously recorded for this inode at this path, if any. A skip mark
  * is not a position and does not answer here; ask checkpoint_skipped() for
  * that. The path is part of the question because the inode number alone is

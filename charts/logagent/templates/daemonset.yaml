@@ -22,7 +22,7 @@ spec:
     matchLabels:
       {{- include "logagent.selectorLabels" . | nindent 6 }}
   updateStrategy:
-    {{- toYaml .Values.updateStrategy | nindent 4 }}
+    {{- include "logagent.updateStrategy" . | nindent 4 }}
   template:
     metadata:
       labels:

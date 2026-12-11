@@ -110,7 +110,8 @@ criticalPodsQuota:
   # replicas), so the ceiling on the cluster's size, not a budget
   pods: 10000
 
-# -- DaemonSet update strategy
+# -- DaemonSet update strategy. `maxSurge` is refused: the new agent on a
+# node waits for the old one to let go of the position file
 updateStrategy:
   type: RollingUpdate
   rollingUpdate:

@@ -2859,6 +2859,14 @@ anything, with `checkpoint: <directory>: <why>; checkpoint.path <path> needs a d
 agent can write in, such as a volume mounted there`. `logagent -t` checks the configuration,
 not the node, and does not look.
 
+One agent reads from a position file at a time. Each holds an exclusive lock on
+`<checkpoint.path>.lock` for as long as it runs, and one that finds it held -- an agent still
+stopping beside it, which a DaemonSet update with `maxSurge` makes -- says so at `warn` and
+waits, reading nothing, until the other has stopped; a stop signal while it waits stops it. Side
+by side, the two would send every line twice and write their positions over each other's. The
+chart refuses `maxSurge`: a surge deletes the old pod only once the new one is ready, which a
+new agent waiting for the old one never is.
+
 A stop (SIGTERM) takes up no more files and reads each open one to where it ended when the stop
 began, with the sinks sending: the agent stops after the workloads it reads, so their last lines
 are in the files by then, and on a node that does not come back this is the one chance to send

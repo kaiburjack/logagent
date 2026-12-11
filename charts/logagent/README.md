@@ -255,4 +255,4 @@ Kubernetes: `>=1.30.0-0`
 | test.image.repository | string | `"docker.io/library/busybox"` | Image of the `helm test` pod (busybox's wget) |
 | test.image.tag | string | `"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"` | Its tag, with the digest (Dependabot updates both) |
 | tolerations | list | `[{"operator":"Exists"}]` | Tolerations: every node, tainted or not, has logs to collect |
-| updateStrategy | object | `{"rollingUpdate":{"maxUnavailable":1},"type":"RollingUpdate"}` | DaemonSet update strategy |
+| updateStrategy | object | `{"rollingUpdate":{"maxUnavailable":1},"type":"RollingUpdate"}` | DaemonSet update strategy. `maxSurge` is refused: the new agent on a node waits for the old one to let go of the position file |

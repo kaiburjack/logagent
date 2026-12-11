@@ -2820,6 +2820,22 @@ static unsigned long long metric_now(int port, const char *name)
     return v;
 }
 
+/* Starts the agent as env_start does, on `pods` and `positions` that may be
+ * another env's, without waiting for it to answer: one that waits for a
+ * position file opens its listener only once it holds it. */
+static void env_spawn_on(env *e, const char *pods, const char *positions)
+{
+    e->port = next_port();
+    snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-d",      (char *)pods, (char *)"-p", (char *)positions,
+        (char *)"-o",     e->out,            (char *)"-b", (char *)"beginning",
+        (char *)"-a",     e->addr,           (char *)"-l", (char *)"info", nullptr,
+    };
+    if (it_spawn(&e->proc, argv, e->errlog) != 0)
+        test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
+}
+
 /* Waits for the agent to say something, reading only its log: a scenario
  * about what the agent does with nobody asking must not ask. */
 static bool wait_said(const env *e, const char *what, int timeout_ms)
@@ -2841,6 +2857,52 @@ static bool agent_said(const env *e, const char *one, const char *other)
         said |= strstr(l.line[i], one) != nullptr && strstr(l.line[i], other) != nullptr;
     it_free_lines(&l);
     return said;
+}
+
+/* Two agents on one node share its position file when a DaemonSet update
+ * with maxSurge starts the new pod before the old one goes. The second
+ * waits for the first to let go of the file, reading nothing: side by side,
+ * both send every line, and both write their positions over each other's.
+ * Once the first has stopped the second reads on from where it left off,
+ * sending nothing twice; and one stopped while it waits, stops. */
+static void scenario_a_second_agent_waits_for_the_position_file(void)
+{
+    env a, b, c;
+    env_init(&a);
+    env_init(&b);
+    env_init(&c);
+    char *log = it_make_container_dir(a.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "before");
+    env_start(&a, "beginning");
+    CHECK(it_wait_lines(a.out, 3, 10000));
+
+    env_spawn_on(&b, a.pods, a.positions);
+    CHECK(wait_said(&b, "another agent holds", 5000));
+    write_lines(log, 2, "during");
+    CHECK(it_wait_lines(a.out, 5, 10000));
+    it_sleep_ms(600);
+    CHECK_U64(it_count_lines(b.out), 0);
+
+    env_stop(&a);
+    CHECK(it_wait_port(b.port, 5000));
+    write_lines(log, 2, "after");
+    CHECK(it_wait_lines(b.out, 2, 10000));
+    it_sleep_ms(300);
+    CHECK_U64(it_count_lines(b.out), 2);
+    CHECK_U64(it_count_lines(a.out), 5);
+
+    /* Stopped while it waits. */
+    env_spawn_on(&c, a.pods, a.positions);
+    CHECK(wait_said(&c, "another agent holds", 5000));
+    it_signal(&c.proc, SIGTERM);
+    CHECK_U64(it_wait(&c.proc, 3000), 0);
+    CHECK_U64(it_count_lines(c.out), 0);
+
+    env_stop(&b);
+    free(log);
+    env_done(&a);
+    env_done(&b);
+    env_done(&c);
 }
 
 /* n lines of `len` bytes that do not compress: each is a fresh run of a
@@ -31359,6 +31421,8 @@ int main(int argc, char **argv)
     test_run("an outage behind several batches in flight",
              scenario_an_outage_behind_several_batches);
     test_run("a stop drains every lane", scenario_a_stop_drains_every_lane);
+    test_run("a second agent waits for the position file",
+             scenario_a_second_agent_waits_for_the_position_file);
     test_run("a stop sends the last short batch too", scenario_a_stop_sends_the_last_short_batch_too);
     test_run("a stop sends what was written before it",
              scenario_a_stop_sends_what_was_written_before_it);

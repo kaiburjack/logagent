@@ -173,6 +173,18 @@ thirty seconds here, and a start the probe gives up on is killed and waits as lo
 {{- if and (ne (toString $on) "false") (not .Values.controlPlane.enabled) }}true{{ end }}
 {{- end }}
 
+{{/* The DaemonSet's update strategy, without a surge: the new agent on a
+node waits for the old one to let go of the position file, and a surge
+deletes the old one only once the new one is ready */}}
+{{- define "logagent.updateStrategy" -}}
+{{- $s := .Values.updateStrategy | default dict }}
+{{- $surge := toString (dig "rollingUpdate" "maxSurge" 0 $s) }}
+{{- if not (has $surge (list "0" "0%")) }}
+{{- fail (printf "updateStrategy.rollingUpdate.maxSurge (%s): two agents on a node share its position file, and the new one waits for the old one to stop, which a surge does only once the new one is ready: use maxUnavailable" $surge) }}
+{{- end }}
+{{- toYaml $s }}
+{{- end }}
+
 {{/* Node directory of the position file */}}
 {{- define "logagent.positionsHostPath" -}}
 {{- $p := .Values.hostPaths.positions | default (printf "/var/lib/logagent/%s-%s" (include "logagent.namespace" .) (include "logagent.fullname" .)) }}

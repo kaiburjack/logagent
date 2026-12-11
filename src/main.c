@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -198,6 +199,7 @@ struct agent {
 
     int         sigfd;
     int         cfg_ifd;
+    int         cp_lock; /* see checkpoint_lock_open */
     loop_timer *reload_timer;
     loop_timer *checkpoint_timer;
     loop_timer *tick_bound; /* callback-less: bounds the sleep to the ticks' nearest deadline */
@@ -2551,6 +2553,46 @@ static void on_signal(void *ud, uint32_t events)
     }
 }
 
+/* One agent to a position file (checkpoint_lock_open). Another that holds
+ * it is one still stopping beside this one -- a DaemonSet update with
+ * maxSurge starts the new pod before the old one goes -- and this one waits
+ * for it, said once, reading nothing. A stop while it waits stops it: false.
+ * SIGHUP stays pending for the loop. */
+static bool hold_the_positions(agent *a)
+{
+    a->cp_lock = checkpoint_lock_open(a->cfg->checkpoint.path);
+    if (a->cp_lock < 0)
+        return true;
+    sigset_t stop;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGTERM);
+    sigaddset(&stop, SIGINT);
+    int  stopfd = -1;
+    bool held   = true;
+    for (;;) {
+        int got = checkpoint_lock_try(a->cp_lock);
+        if (got != 0)
+            break;
+        if (stopfd < 0) {
+            log_warn("checkpoint: another agent holds %s.lock -- two on one node, which a "
+                     "DaemonSet update with maxSurge makes; waiting for it to stop rather "
+                     "than send every line twice",
+                     a->cfg->checkpoint.path);
+            stopfd = signalfd(-1, &stop, SFD_NONBLOCK | SFD_CLOEXEC);
+        }
+        /* Without a descriptor to wait on, the same wait on nothing. */
+        struct pollfd p = { .fd = stopfd, .events = POLLIN };
+        if (poll(stopfd >= 0 ? &p : nullptr, stopfd >= 0 ? 1 : 0, 500) > 0) {
+            log_info("stopped while another agent held the position file");
+            held = false;
+            break;
+        }
+    }
+    if (stopfd >= 0)
+        close(stopfd);
+    return held;
+}
+
 static int setup_signals(agent *a)
 {
     signal(SIGPIPE, SIG_IGN); /* a dead sink must surface as EPIPE, not death */
@@ -2929,6 +2971,7 @@ int main(int argc, char **argv)
     a.start_mono_ms = now_mono_ms();
     a.sigfd         = -1;
     a.cfg_ifd       = -1;
+    a.cp_lock       = -1;
     a.config_path   = DEFAULT_CONFIG_PATH;
 
     bool explicit_config = false;
@@ -3070,6 +3113,10 @@ int main(int argc, char **argv)
 
     want_descriptors(a.cfg, false);
 
+    if (!hold_the_positions(&a)) {
+        rc = 0;
+        goto out;
+    }
     a.cp = checkpoint_open(a.cfg->checkpoint.path);
     if (!a.cp)
         goto out;
@@ -3273,6 +3320,8 @@ out:
     sandbox_policy_free(&a.sandbox);
     http_server_stop(a.server);
     checkpoint_close(a.cp);
+    if (a.cp_lock >= 0)
+        close(a.cp_lock);
     if (a.cfg_ifd >= 0) {
         loop_del_fd(a.loop, a.cfg_ifd);
         close(a.cfg_ifd);

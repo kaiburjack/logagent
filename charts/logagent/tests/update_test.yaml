@@ -1,0 +1,21 @@
+suite: the DaemonSet's update strategy, which starts no second agent beside the first
+templates:
+  - daemonset.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: refuses a surge, which would wait for ever on the position file
+    set:
+      updateStrategy:
+        type: RollingUpdate
+        rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+    asserts:
+      - failedTemplate: {errorPattern: "maxSurge \\(1\\): two agents on a node share its position file"}
+  - it: takes a surge of nothing
+    set:
+      updateStrategy:
+        type: RollingUpdate
+        rollingUpdate: {maxSurge: "0%", maxUnavailable: 2}
+    asserts:
+      - equal: {path: spec.updateStrategy.rollingUpdate.maxUnavailable, value: 2}
