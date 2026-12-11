@@ -332,6 +332,16 @@ static void test_bearer_and_basic(void)
                  "Authorization: Bearer [REDACTED] and Basic [REDACTED]", 2);
     /* Prose survives: a short word after the scheme word is language. */
     CHECK_MASKED(&r, "Basic auth failed for bob", "Basic auth failed for bob", 0);
+    CHECK_MASKED(&r, "Basically abcdefghijklmnopqrstuvwxyz", "Basically abcdefghijklmnopqrstuvwxyz",
+                 0);
+    /* More than one blank between the scheme and its token, or a tab. */
+    CHECK_MASKED(&r, "hdr Bearer  abcdefghijklmnopqrstuvwxyz", "hdr Bearer  [REDACTED]", 1);
+    CHECK_MASKED(&r, "hdr Bearer\tabcdefghijklmnopqrstuvwxyz", "hdr Bearer\t[REDACTED]", 1);
+    /* A token whose '/' or '+' an encoder escaped is one token still. */
+    CHECK_MASKED(&r, "{\"h\":\"x Bearer abcdefghijklmnop\\/qrstuvwxyz0123\"}",
+                 "{\"h\":\"x Bearer [REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"x Basic dXNlcjpwYXNzd29y\\u002BZDEyMw==\"}",
+                 "{\"h\":\"x Basic [REDACTED]\"}", 1);
 }
 
 /* A scheme is not a secret, and two of them are not either. A client that
@@ -413,6 +423,21 @@ static void test_pem_block(void)
     /* A certificate is handed out, not leaked. */
     CHECK_MASKED(&r, "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----",
                  "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----", 0);
+
+    /* Serialised: behind an escaped line break, a key after a certificate
+     * -- a combined .pem -- and a token on the line after a word. */
+    CHECK_MASKED(&r,
+                 "{\"b\":\"-----BEGIN CERTIFICATE-----\\nMIIBcertificatebodycertificatebody\\n"
+                 "-----END CERTIFICATE-----\\n"
+                 "-----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY-----\\n\"}",
+                 "{\"b\":\"-----BEGIN CERTIFICATE-----\\nMIIBcertificatebodycertificatebody\\n"
+                 "-----END CERTIFICATE-----\\n[REDACTED]\\n\"}",
+                 1);
+    CHECK_MASKED(&r, "out=\"issued\\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln\"",
+                 "out=\"issued\\n[REDACTED]\"", 1);
+    CHECK_MASKED(&r, "keys:\\tAKIAIOSFODNN7EXAMPLE\\r\\nnext", "keys:\\t[REDACTED]\\r\\nnext", 1);
+    /* And the escape's letter still opens a key of its own, as in a path. */
+    CHECK_MASKED(&r, "dir=C:\\token=abc", "dir=C:\\token=[REDACTED]", 1);
 
     /* Two blocks, each ending where it says it does. */
     CHECK_MASKED(&r,
@@ -616,6 +641,11 @@ static void test_a_wrapped_value_is_masked_whole(void)
 static void test_a_header_value_is_masked_whole(void)
 {
     redact_rule r = header_rule();
+    /* However many blanks stand between the scheme and the token. */
+    CHECK_MASKED(&r, "Authorization: Bearer  abcdefghijklmnopqrstuvwxyz", "Authorization: [REDACTED]",
+                 1);
+    CHECK_MASKED(&r, "Authorization: Token\t9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
+                 "Authorization: [REDACTED]", 1);
     CHECK_MASKED(&r, "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
                  "Authorization: [REDACTED]", 1);
     CHECK_MASKED(&r, "authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789 status=200",
@@ -1214,6 +1244,27 @@ static void test_bracketed_json_key(void)
 /* A value may stand on the line after its key: YAML writes a long scalar so,
  * and a block scalar always; a multiline record joins such lines with real
  * line breaks, a serialised string with escaped ones. */
+/* A table full of spans masks from the last span it holds to the end: a
+ * credential glued into the key whose value overflowed it lies behind that
+ * span, and is masked with the rest. */
+static void test_overflow_covers_a_credential_in_the_key(void)
+{
+    redact_rule r = std_rule();
+    char        text[2048];
+    size_t      at = 0;
+    for (int k = 0; k < REDACT_MAX_SPANS; k++)
+        at += (size_t)snprintf(text + at, sizeof(text) - at, "password=x%d ", k);
+    snprintf(text + at, sizeof(text) - at, "trace-AKIAIOSFODNN7EXAMPLE-password=hunter2");
+    redact_span spans[REDACT_MAX_SPANS];
+    uint32_t    n = redact_scan(&r, text, strlen(text), spans, REDACT_MAX_SPANS);
+    CHECK(n > 0);
+    size_t glued = (size_t)(strstr(text, "AKIA") - text);
+    bool   hidden = false;
+    for (uint32_t k = 0; k < n; k++)
+        hidden = hidden || (spans[k].start <= glued && spans[k].end > glued);
+    CHECK(hidden);
+}
+
 static void test_value_on_the_next_line(void)
 {
     redact_rule r = std_rule();
@@ -1228,6 +1279,11 @@ static void test_value_on_the_next_line(void)
                  "db:\n  password: |\n    [REDACTED]\n  user: bob", 1);
     CHECK_MASKED(&r, "secret: >-\n  folded\n\n  still\nnext: 1", "secret: >-\n  [REDACTED]\nnext: 1",
                  1);
+    /* An escaped break with nothing indented behind it is no break, and the
+     * value begins at the backslash -- masked with it, as it always was. */
+    CHECK_MASKED(&r, "{\"log\":\"password:\\nhunter2\"}", "{\"log\":\"password:[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "password=\\nimda1 x", "password=[REDACTED] x", 1);
+    CHECK_MASKED(&r, "password: \\r\\nhunter2", "password: [REDACTED]", 1);
     /* A key at the end of the text has nothing to hide. */
     CHECK_MASKED(&r, "password:\n", "password:\n", 0);
 }
@@ -1255,6 +1311,8 @@ void suite_redact(void)
     test_run("redact/pem_block", test_pem_block);
     test_run("redact/pem_as_a_keyed_value", test_pem_as_a_keyed_value);
     test_run("redact/mask_idempotent", test_mask_idempotent);
+    test_run("redact/overflow_covers_a_credential_in_the_key",
+             test_overflow_covers_a_credential_in_the_key);
     test_run("redact/fields_masking", test_fields_masking);
     test_run("redact/a_long_field_name_is_read_by_its_tail", test_a_long_field_name_is_read_by_its_tail);
     test_run("redact/short_values", test_short_values);

@@ -88,9 +88,10 @@ typedef struct {
         uint8_t     len;
         uint8_t     at;  /* where in it the four bytes are */
         uint8_t     how; /* compared as a key, case-blind, or exactly */
-    } open[REDACT_MAX_KEYS + 9];
+    } open[REDACT_MAX_KEYS + 10]; /* every key, and the shapes' ten */
     uint8_t  open_count;
     uint8_t  open_min;      /* the shortest opening's length: a shorter text holds none */
+    bool     unproven;      /* an opening did not fit: every text is scanned */
     uint32_t group_open[8]; /* each group's openings, as bits of their numbers */
 } redact_plan;
 

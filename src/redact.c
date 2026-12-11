@@ -262,8 +262,12 @@ static unsigned commonness(unsigned char c)
  * rest take turns in the first seven. */
 static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n, unsigned how)
 {
-    if (pl->open_count >= _Countof(pl->open))
+    /* An opening left out would have the proof clear a text that holds it:
+     * without room for it there is no proof. */
+    if (pl->open_count >= _Countof(pl->open)) {
+        pl->unproven = true;
         return;
+    }
     size_t m  = n < 4 ? n : 4;
     size_t at = 0;
     if (n > 4) {
@@ -320,8 +324,9 @@ static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len
                 return false;
         return true;
     case OPEN_CASELESS:
+        /* Both folded, as the tables are: a scheme's tab is ')' there. */
         for (size_t i = 0; i < n; i++)
-            if ((char)(t[i] | 0x20) != lit[i])
+            if ((char)(t[i] | 0x20) != (char)(lit[i] | 0x20))
                 return false;
         return true;
     default:
@@ -361,6 +366,7 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     memset(plan->group_open, 0, sizeof(plan->group_open));
     plan->open_count = 0;
     plan->open_min   = UINT8_MAX;
+    plan->unproven   = false;
     unsigned turn = 0;
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
         size_t n = strlen(r->keys[k]);
@@ -376,6 +382,8 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     if (r->shapes & REDACT_SHAPE_BEARER) {
         open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
         open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
+        open_add(plan, &turn, "bearer\t", 7, OPEN_CASELESS);
+        open_add(plan, &turn, "basic\t", 6, OPEN_CASELESS);
     }
     if (r->shapes & REDACT_SHAPE_JWT)
         open_add(plan, &turn, "eyJ", 3, OPEN_EXACT);
@@ -624,6 +632,8 @@ static constexpr size_t PROOF_MIN = 16;
 
 bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
 {
+    if (plan->unproven)
+        return true;
     if (len < plan->open_min)
         return false;
 #if defined(__aarch64__)
@@ -753,21 +763,53 @@ static bool basic_is_user_and_password(const char *tok, size_t n)
     return colon;
 }
 
+/* The blanks between a scheme and its token: one space is what a client
+ * writes, and a header may carry more, or a tab. */
+static size_t skip_scheme_gap(const char *s, size_t len, size_t j)
+{
+    while (j < len && (s[j] == ' ' || s[j] == '\t'))
+        j++;
+    return j;
+}
+
+/* Where a token of a scheme's that begins at j ends. In a string that was
+ * serialised its '/' may come escaped as "\/" (PHP's encoder) and its '+',
+ * '/' or '=' as "\u002B", "\u002F", "\u003D" (.NET's): part of the token,
+ * as the characters they stand for are. */
+static size_t bearer_token_end(const char *s, size_t len, size_t j)
+{
+    while (j < len) {
+        if (bearer_char(s[j])) {
+            j++;
+        } else if (s[j] == '\\' && j + 1 < len && s[j + 1] == '/') {
+            j += 2;
+        } else if (s[j] == '\\' && j + 6 <= len && s[j + 1] == 'u' && s[j + 2] == '0' &&
+                   s[j + 3] == '0' &&
+                   ((s[j + 4] == '2' && ((s[j + 5] | 0x20) == 'b' || (s[j + 5] | 0x20) == 'f')) ||
+                    (s[j + 4] == '3' && (s[j + 5] | 0x20) == 'd'))) {
+            j += 6;
+        } else {
+            break;
+        }
+    }
+    return j;
+}
+
 static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, size_t *end)
 {
     size_t wlen;
-    if (lit_ci(s, len, i, "bearer ", 7))
-        wlen = 7;
-    else if (lit_ci(s, len, i, "basic ", 6))
+    if (lit_ci(s, len, i, "bearer", 6))
         wlen = 6;
+    else if (lit_ci(s, len, i, "basic", 5))
+        wlen = 5;
     else
         return false;
-    size_t t0 = i + wlen;
-    size_t j  = t0;
-    while (j < len && bearer_char(s[j]))
-        j++;
+    size_t t0 = skip_scheme_gap(s, len, i + wlen);
+    if (t0 == i + wlen)
+        return false;
+    size_t j = bearer_token_end(s, len, t0);
     if (j - t0 < BEARER_MIN_TOKEN &&
-        !(wlen == 6 && j - t0 >= BASIC_MIN_TOKEN && basic_is_user_and_password(s + t0, j - t0)))
+        !(wlen == 5 && j - t0 >= BASIC_MIN_TOKEN && basic_is_user_and_password(s + t0, j - t0)))
         return false;
     *tok_start = t0;
     *end       = j;
@@ -1481,12 +1523,14 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             j = from;
     } else if (nl) {
         size_t at = skip_blanks(s, len, j + nl);
-        if (s[j] == '\\' && at == j + nl)
-            return false;
-        if (at >= len || line_break_at(s, len, at) || pair_begins(s, len, at, '=') ||
-            pair_begins(s, len, at, ':'))
-            return false;
-        j = at;
+        /* An escape with nothing indented behind it is no break: the value
+         * begins with the backslash, and is read from there. */
+        if (s[j] != '\\' || at != j + nl) {
+            if (at >= len || line_break_at(s, len, at) || pair_begins(s, len, at, '=') ||
+                pair_begins(s, len, at, ':'))
+                return false;
+            j = at;
+        }
     }
 
     /* Whether the text is a string that was serialised: the key's quote was
@@ -1572,22 +1616,18 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
          * carries is a token, or a Digest's fields, which are parameters
          * like a Cookie's. */
         size_t tok = *v0;
-        while (*v1 < len && s[*v1] == ' ') {
+        while (*v1 < len && (s[*v1] == ' ' || s[*v1] == '\t')) {
             bool known = (*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
                          (*v1 - tok == 5 && lit_ci(s, len, tok, "basic", 5));
             bool other = !known && colon && tok == *v0 && scheme_word(s, tok, *v1);
             if (!known && !other)
                 break;
-            size_t t = *v1 + 1;
-            if (other) {
-                t = unquoted_end(s, len, t, true, serialised);
-            } else {
-                while (t < len && bearer_char(s[t]))
-                    t++;
-            }
-            if (t == *v1 + 1)
-                break; /* a space and then nothing that could be a token */
-            tok = *v1 + 1;
+            size_t gap = skip_scheme_gap(s, len, *v1);
+            size_t t   = other ? unquoted_end(s, len, gap, true, serialised)
+                               : bearer_token_end(s, len, gap);
+            if (t == gap)
+                break; /* blanks and then nothing that could be a token */
+            tok = gap;
             *v1 = t;
         }
 
@@ -1677,6 +1717,32 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
     return true;
 }
 
+/* A pair read from a key at i, its value masked: *resume is where to look
+ * next, and a quoted value is remembered as the region no shape opens in.
+ * *paired says whether there was one. False when the span table overflowed,
+ * which masked to the end. */
+static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
+                     redact_span *spans, uint32_t cap, uint32_t *n, size_t *resume,
+                     size_t *quoted_lo, size_t *quoted_hi, bool *paired)
+{
+    size_t v0 = 0, v1 = 0;
+    bool   quoted = false;
+    *paired       = match_pair(pl, s, len, i, &v0, &v1, resume, &quoted);
+    if (!*paired)
+        return true;
+    if (!push_span(spans, cap, n, v0, v1, len))
+        return false;
+    /* A quoted value inside the one before it changes nothing; one that
+     * begins in it and ends behind it makes it longer. */
+    if (quoted && v0 >= *quoted_hi) {
+        *quoted_lo = v0;
+        *quoted_hi = v1;
+    } else if (quoted && v1 > *quoted_hi) {
+        *quoted_hi = v1;
+    }
+    return true;
+}
+
 /* Whether the word s[i..j), which is followed by neither a token byte nor a
  * separator, can still be a key: with blanks before its separator, or
  * wearing the apostrophes or brackets some dialect puts round one. */
@@ -1725,6 +1791,24 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         if (c == 'u' && !p_cls && i > 0 && s[i - 1] == '\\' && i + 5 <= len &&
             behind_unicode_escape(s, i + 5)) {
             i = bound = i + 5;
+            continue;
+        }
+        /* The letter of an escaped line break or tab -- \n, \r, \t in a
+         * string that was serialised -- stands for white space, and what
+         * follows it is at a boundary: a PEM block after another one, a
+         * token on the next line. The letter may open a key all the same
+         * ("\token=" in a Windows path is one), so that is tried first. */
+        if ((c == 'n' || c == 'r' || c == 't') && !p_cls && i > 0 && s[i - 1] == '\\') {
+            size_t resume = i;
+            bool   paired = false;
+            if (r->key_count &&
+                !try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo, &quoted_hi, &paired))
+                return n;
+            if (paired) {
+                i = resume > i ? resume : i + 1;
+                continue;
+            }
+            i = bound = i + 1;
             continue;
         }
 
@@ -1795,20 +1879,10 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
                 }
             }
 
-            size_t v0 = 0, v1 = 0, resume = i;
-            bool   quoted = false;
-            if (match_pair(pl, s, len, i, &v0, &v1, &resume, &quoted)) {
-                if (!push_span(spans, cap, &n, v0, v1, len))
-                    return n;
-                /* A quoted value inside the one before it changes nothing;
-                 * one that begins in it and ends behind it makes it longer. */
-                if (quoted && v0 >= quoted_hi) {
-                    quoted_lo = v0;
-                    quoted_hi = v1;
-                } else if (quoted && v1 > quoted_hi) {
-                    quoted_hi = v1;
-                }
-            }
+            size_t resume = i;
+            bool   paired = false;
+            if (!try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo, &quoted_hi, &paired))
+                return n;
             i = resume > i ? resume : i + 1;
             continue;
         }

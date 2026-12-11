@@ -2077,7 +2077,7 @@ A pair is not always written tight, and a key is not always a bare word. These a
 | `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in text that was serialised |
 | `\u0026key=value` | a JSON `\uXXXX` escape in front of the key: Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |
 | `\x1b[36mkey=\x1b[0mvalue` | a terminal colour code in front of the key, the separator or the value: loggers colour what they write when it is piped too |
-| `key:` and the value on the next line | a value past a line break and its indentation, or a YAML block scalar (`key: \|`) whose every line is the value |
+| `key:` and the value on the next line | a value past a line break and its indentation, or a YAML block scalar (`key: \|`) whose every line is the value; an escaped break (`\n`) with nothing indented behind it is part of the value |
 | `some.long.property.name.key=value` | a name longer than a key may be, whose last segment is the key |
 
 **How far a value reaches.** A quoted value ends at its closing quote. An unquoted one ends at
@@ -2102,7 +2102,7 @@ a credential, is each found as what it is.
 
 | shape | what it recognises |
 |---|---|
-| `bearer` | `Bearer <token>` and `Basic <token>` — the scheme word survives, the token goes; a token under 16 bytes is prose, not a credential, unless it follows `Basic` and decodes to a user, a colon and a password (`cm9vdDpyb290` is `root:root`) |
+| `bearer` | `Bearer <token>` and `Basic <token>` — the scheme word survives, the token goes, however many spaces or tabs stand between them and with a `/`, `+` or `=` an encoder escaped (`\/`, `\u002B`) inside it; a token under 16 bytes is prose, not a credential, unless it follows `Basic` and decodes to a user, a colon and a password (`cm9vdDpyb290` is `root:root`) |
 | `jwt` | a compact JWT — both leading segments must open with `eyJ`, which is what keeps ordinary base64 out; a truncated two-segment token still matches |
 | `aws_key` | an AWS access key ID: `AKIA` plus exactly sixteen of `[A-Z0-9]`, word-bounded |
 | `gcp_key` | a GCP API key (`AIza` + 35), an OAuth access token (`ya29.` + a long run), a GCS HMAC access ID for the S3-interoperable API (`GOOG1` + 20 or more) |
@@ -2110,7 +2110,9 @@ a credential, is each found as what it is.
 
 A shape is recognised wherever no letter or digit stands in front of it: at the start of a
 token, behind any `-`, `_` or `.` inside one, however long the token is and wherever in it
-the separator falls, and behind a colour code or a `\uXXXX` escape. A credential glued onto an identifier -- `trace-<sixty hex digits>-AKIA…`,
+the separator falls, and behind a colour code, a `\uXXXX` escape or an escaped line break or
+tab (`\n`, `\r`, `\t`) -- a private key after a certificate in a serialised bundle, a token on
+the line after a word. A credential glued onto an identifier -- `trace-<sixty hex digits>-AKIA…`,
 `prefix.eyJ…` -- is found at its own boundary.
 
 **Every ambiguity resolves toward masking.** An unterminated quote masks to the end of the
