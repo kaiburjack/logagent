@@ -39,6 +39,8 @@ struct cpserver {
 
     cpstore   *overrides;
     lcstore   *logconfigs;
+    bool       overrides_unknown;  /* see cpserver_config */
+    bool       logconfigs_unknown;
     const k8s *logconfig_watch;
 
     subscriber *subs;
@@ -598,7 +600,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
      * there are none: an agent restarting with a document persisted from
      * before needs to be told it no longer applies, and silence cannot say
      * that. */
-    {
+    if (!cp->overrides_unknown) {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
         bool        built =
@@ -621,7 +623,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
      * rule: sent even when empty, because an agent restarting with a
      * persisted document has to be told it no longer applies, and silence
      * cannot say that. */
-    {
+    if (!cp->logconfigs_unknown) {
         size_t      llen = 0;
         const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
         bool        built = emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), ltext, llen);
@@ -735,6 +737,8 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->watch        = cfg->watch;
     cp->overrides    = cfg->overrides;
     cp->logconfigs   = cfg->logconfigs;
+    cp->overrides_unknown  = cfg->overrides_unknown;
+    cp->logconfigs_unknown = cfg->logconfigs_unknown;
     cp->logconfig_watch = cfg->logconfig_watch;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;

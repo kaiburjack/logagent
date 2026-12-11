@@ -2474,7 +2474,11 @@ is in flight waits for it and is then sent; it is not refused for the coincidenc
 
 The control plane needs `create` on configmaps in its own namespace, and `get`/`patch` on that
 one name. It needs `$POD_NAMESPACE`; without it there is nowhere to write, and it says so at
-startup and serves the page read-only rather than refusing to start.
+startup and serves the page read-only rather than refusing to start. It then sends agents no
+override document at all, and they keep the one they have -- where a control plane with no
+override ConfigMap configured sends the empty one, which lifts every override. The LogConfig
+resources are the same: unwatched for want of `$POD_NAMESPACE`, they leave the agents' rules
+alone.
 
 ### Seeing what is being overridden
 

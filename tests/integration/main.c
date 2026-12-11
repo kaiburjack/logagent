@@ -20192,6 +20192,58 @@ out:
     env_done(&e);
 }
 
+/* A replica started without $POD_NAMESPACE -- a manifest written by hand, or
+ * the rollout of one -- has nowhere to read the overrides from and cannot
+ * tell LogConfig tiers apart. An agent sent to it keeps the override and the
+ * LogConfig rule it has: the replica does not know them, which is not the
+ * same as knowing there are none. */
+static void scenario_cp_a_replica_without_its_namespace_lifts_no_rule(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    replica_api(&e, &api, api_port, "api",
+                "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+
+    it_kill(&cp);
+    unsetenv("POD_NAMESPACE");
+    if (cp_start_at(&e, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    it_sleep_ms(3000);
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* The override ConfigMap is deleted. The replica that reads the deletion
  * says so in a document stamped one past the last version it read, and a
  * replica that has not read it yet -- still sending the rules at that
@@ -30415,6 +30467,8 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("cp: a replica without its namespace lifts no rule",
+             scenario_cp_a_replica_without_its_namespace_lifts_no_rule);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
     test_run("cp: a deleted override stays deleted", scenario_cp_a_deleted_override_stays_deleted);

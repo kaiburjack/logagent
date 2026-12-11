@@ -1922,8 +1922,8 @@ static int run_control_plane(agent *a)
          * a feature nobody had asked for yet. Loud, though: from the outside
          * this looks exactly like a web interface that saves nothing. */
         log_warn("control plane: $POD_NAMESPACE is not set, so there is nowhere to keep "
-                 "overrides; the web interface will show the fleet but refuse to change it. "
-                 "Set it from the Downward API.");
+                 "overrides; the web interface will show the fleet but refuse to change it, and "
+                 "agents keep the overrides they have. Set it from the Downward API.");
     } else {
         cpstore_config ocfg = {
             .document   = CPSTORE_OVERRIDES,
@@ -1971,7 +1971,8 @@ static int run_control_plane(agent *a)
         log_info("control plane: logconfigs are disabled; teams configure nothing");
     } else if (!ns || !*ns) {
         log_warn("control plane: $POD_NAMESPACE is not set, so LogConfig tiers cannot be "
-                 "told apart; the resources are not watched. Set it from the Downward API.");
+                 "told apart; the resources are not watched, and agents keep the rules they "
+                 "have. Set it from the Downward API.");
     } else {
         lcstore_config lcfg = {
             .cp_namespace   = ns,
@@ -2035,6 +2036,9 @@ static int run_control_plane(agent *a)
         .overrides        = a->store,
         .logconfigs       = a->lc,
         .logconfig_watch  = a->lc_watch,
+        .overrides_unknown  = !a->store && a->cfg->control_plane.overrides.configmap &&
+                             *a->cfg->control_plane.overrides.configmap,
+        .logconfigs_unknown = !a->lc && a->cfg->control_plane.logconfigs.enabled,
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,

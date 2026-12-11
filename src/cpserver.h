@@ -77,6 +77,14 @@ typedef struct {
     lcstore   *logconfigs;
     const k8s *logconfig_watch;
 
+    /* A document this replica is configured to serve and cannot: its store
+     * could not be set up ($POD_NAMESPACE unset). It sends nothing for it,
+     * which the agent reads as "keep what you have" -- where the empty
+     * document a replica without the feature sends says "nothing is
+     * configured", and would lift every rule of an agent that landed here. */
+    bool overrides_unknown;
+    bool logconfigs_unknown;
+
     uint32_t max_subscribers;
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
