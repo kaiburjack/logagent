@@ -20,6 +20,7 @@
  * with every birth unknown. */
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
+#define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
 
 /* What stands where an offset would, on the line of a file the rules were
  * discarding everything from. A word rather than a sentinel number: an older
@@ -48,6 +49,8 @@ typedef struct {
      * 0. See checkpoint_owed. */
     uint64_t until;
     uint64_t resume;
+    uint8_t  voice[2];    /* the source's ml_auto */
+    uint64_t voice_at[2]; /* and its ml_auto_at */
 } cp_entry;
 
 struct checkpoint {
@@ -60,6 +63,7 @@ struct checkpoint {
     bool      existed;         /* a position file was present at startup */
     bool      load_incomplete; /* the file could not be read to its end */
     bool      gc_held;         /* the last collection was not done, and said so */
+    bool      voices_dirty;    /* the voices file is not what the entries hold */
     metric   *m_write_failures;
     /* The file on disk was written by a version that records a rotated file
      * once it has been drained. Version 1 dropped those, so an entry missing
@@ -81,6 +85,11 @@ static bool same_birth(uint64_t a, uint64_t b)
  * every file be read from its first byte. Where the birth is known on both
  * sides it says the file is the one recorded whatever the device is called
  * now, and the entry learns the number it goes by. */
+static bool has_voice(const cp_entry *e)
+{
+    return e->voice[0] || e->voice[1];
+}
+
 static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     for (uint32_t i = 0; i < cp->count; i++) {
@@ -141,6 +150,8 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->skip     = skip;
     e->until    = 0;
     e->resume   = 0;
+    memset(e->voice, 0, sizeof(e->voice));
+    memset(e->voice_at, 0, sizeof(e->voice_at));
     e->path     = strdup(path);
     if (!e->path)
         return nullptr;
@@ -295,6 +306,8 @@ static void load(checkpoint *cp)
         log_info("checkpoint: loaded %u position(s) from %s", cp->count, cp->path);
 }
 
+static void load_voices(checkpoint *cp);
+
 checkpoint *checkpoint_open(const char *path)
 {
     checkpoint *cp = calloc(1, sizeof(*cp));
@@ -313,6 +326,7 @@ checkpoint *checkpoint_open(const char *path)
                        nullptr),
         nullptr);
     load(cp);
+    load_voices(cp);
     return cp;
 }
 
@@ -391,6 +405,7 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e)
         return;
+    cp->voices_dirty |= has_voice(e);
     free(e->path);
     *e = cp->entries[cp->count - 1];
     cp->count--;
@@ -415,10 +430,18 @@ void checkpoint_update(checkpoint *cp, const source *src)
         }
     }
     if (!e) {
-        if (!insert(cp, src->dev, src->ino, src->birth_ns, src->safe_offset, src->path, false))
+        e = insert(cp, src->dev, src->ino, src->birth_ns, src->safe_offset, src->path, false);
+        if (!e)
             return;
         cp->dirty = true;
-        return;
+    }
+    for (int s = 0; s < 2; s++) {
+        if (e->voice[s] != src->ml_auto[s] || e->voice_at[s] != src->ml_auto_at[s]) {
+            e->voice[s]      = src->ml_auto[s];
+            e->voice_at[s]   = src->ml_auto_at[s];
+            cp->dirty        = true;
+            cp->voices_dirty = true;
+        }
     }
     if (e->skip) {
         /* Being read again is the end of the mark's usefulness: it has already
@@ -721,6 +744,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             continue;
         }
         /* The inode is gone: this position can never be useful again. */
+        cp->voices_dirty |= has_voice(&cp->entries[i]);
         free(cp->entries[i].path);
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
@@ -787,6 +811,103 @@ int checkpoint_fsync_parent(const char *path)
         log_warn("fsync of %s failed: %s", dir, strerror(errno));
     close(fd);
     return rc;
+}
+
+/* The voices beside the positions, in their own file: a version that does
+ * not know them reads the positions as it always did, and a roll back loses
+ * nothing but them. Written after the positions and only when they changed,
+ * which is about once in a file's life. A crash between the two writes is
+ * safe either way round: a lock is never taken back once taken, and is
+ * restored only where it was taken before the resume point -- an older
+ * voices file says less, a newer one says what the replay finds again. A
+ * failed write is counted and tried again at the next flush. */
+static bool write_voices(checkpoint *cp)
+{
+    buf  path = BUF_INIT, tmp = BUF_INIT;
+    bool ok   = buf_printf(&path, "%s.voices", cp->path) == 0 &&
+              buf_printf(&tmp, "%s.voices.tmp", cp->path) == 0;
+    FILE *f   = ok ? fopen(tmp.p, "we") : nullptr;
+    int   why = f ? 0 : errno;
+    ok        = f != nullptr && fprintf(f, "%s\n", CHECKPOINT_VOICES_MAGIC) >= 0;
+    for (uint32_t i = 0; ok && i < cp->count; i++) {
+        const cp_entry *e = &cp->entries[i];
+        if (has_voice(e))
+            ok = fprintf(f, "%llu %llu %llu %u %llu %u %llu\n", (unsigned long long)e->dev,
+                         (unsigned long long)e->ino, (unsigned long long)e->birth,
+                         (unsigned)e->voice[0], (unsigned long long)e->voice_at[0],
+                         (unsigned)e->voice[1], (unsigned long long)e->voice_at[1]) >= 0;
+    }
+    if (f) {
+        if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0))
+            ok = false;
+        if (!ok && !why)
+            why = errno;
+        if (fclose(f) != 0)
+            ok = false;
+        if (ok && rename(tmp.p, path.p) != 0) {
+            why = errno;
+            ok  = false;
+        }
+        if (!ok)
+            unlink(tmp.p);
+    }
+    if (ok)
+        ok = checkpoint_fsync_parent(path.p) == 0;
+    if (!ok) {
+        log_error("checkpoint: cannot write %s: %s; a restart may group what it reads again "
+                  "differently",
+                  path.p ? path.p : cp->path, why ? strerror(why) : "out of memory");
+        metric_inc(cp->m_write_failures);
+    }
+    buf_free(&path);
+    buf_free(&tmp);
+    return ok;
+}
+
+/* Reads the voices back onto the entries the positions file gave. A file
+ * that is not there, or a line that names no entry, says nothing; one that
+ * cannot be read is counted, and the lock is then taken again from the line a
+ * file resumes on, as for a file never seen. */
+static void load_voices(checkpoint *cp)
+{
+    buf path = BUF_INIT;
+    if (buf_printf(&path, "%s.voices", cp->path) != 0) {
+        buf_free(&path);
+        return;
+    }
+    FILE *f = fopen(path.p, "re");
+    if (!f) {
+        if (errno != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
+            metric_inc(cp->m_write_failures);
+        }
+        buf_free(&path);
+        return;
+    }
+    char line[256];
+    bool ok = fgets(line, sizeof(line), f) &&
+              strncmp(line, CHECKPOINT_VOICES_MAGIC "\n", sizeof(CHECKPOINT_VOICES_MAGIC)) == 0;
+    while (ok && fgets(line, sizeof(line), f)) {
+        unsigned long long dev, ino, birth, at0, at1;
+        unsigned           v0, v1;
+        if (sscanf(line, "%llu %llu %llu %u %llu %u %llu", &dev, &ino, &birth, &v0, &at0, &v1,
+                   &at1) != 7 ||
+            v0 > UINT8_MAX || v1 > UINT8_MAX)
+            continue;
+        cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
+        if (!e)
+            continue;
+        e->voice[0]    = (uint8_t)v0;
+        e->voice_at[0] = at0;
+        e->voice[1]    = (uint8_t)v1;
+        e->voice_at[1] = at1;
+    }
+    if (!ok)
+        log_warn("checkpoint: %s is not a voices file; multiline auto decides again where "
+                 "files resume",
+                 path.p);
+    fclose(f);
+    buf_free(&path);
 }
 
 int checkpoint_flush(checkpoint *cp)
@@ -870,10 +991,25 @@ int checkpoint_flush(checkpoint *cp)
     } else {
         cp->dirty = false;
         log_debug("checkpoint: wrote %u position(s) to %s", cp->count, cp->path);
+        if (cp->voices_dirty && write_voices(cp))
+            cp->voices_dirty = false;
     }
 
     buf_free(&tmp_path);
     return rc;
+}
+
+bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                       uint8_t lock[2], uint64_t at[2])
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || !has_voice(e))
+        return false;
+    for (int s = 0; s < 2; s++) {
+        lock[s] = e->voice[s];
+        at[s]   = e->voice_at[s];
+    }
+    return true;
 }
 
 bool checkpoint_existed(const checkpoint *cp)

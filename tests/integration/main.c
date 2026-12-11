@@ -1714,6 +1714,60 @@ static void scenario_multiline_stop_keeps_an_open_trace(void)
     env_done(&e);
 }
 
+/* Multiline auto settles on how a stream groups from the first line that
+ * shows it, for the life of the file -- and a restart goes on grouping that
+ * way. The run before saw a Node error first and grouped Node's way: every
+ * line that is no frame heads a record. Killed while it held the dated line
+ * "next" open, it resumes on that line, which shows a timestamp; settled
+ * there, every undated line after it -- the next error and its frame --
+ * joined it, a record the run before would never have made. */
+static void scenario_multiline_auto_restart_keeps_its_voice(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint:\n"
+               "  interval: 100ms\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: auto\n"
+               "    flush_timeout: 30s\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "Error: boom");
+    it_append_cri(log, TS, "stdout", "F", "    at f (/app/x.js:1:1)");
+    it_append_cri(log, TS, "stdout", "F", "2026-12-11T10:00:01.000Z info: request failed");
+    it_append_cri(log, TS, "stdout", "F", "Error: ECONNRESET");
+    it_append_cri(log, TS, "stdout", "F", "    at g (/app/y.js:2:2)");
+    it_append_cri(log, TS, "stdout", "F", "2026-12-11T10:00:02.000Z info: next");
+    CHECK(expect_lines(&e, 3, 5000));
+    it_wait_settled(e.out, 600, 4000);
+    it_kill(&e.proc);
+
+    it_append_cri(log, TS, "stdout", "F", "Error: again");
+    it_append_cri(log, TS, "stdout", "F", "    at h (/app/z.js:3:3)");
+    it_append_cri(log, TS, "stdout", "F", "2026-12-11T10:00:03.000Z info: after");
+    env_start_config(&e);
+    if (expect_lines(&e, 5, 5000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 5);
+        CHECK(find_message(&l, "2026-12-11T10:00:02.000Z info: next") != nullptr);
+        CHECK(find_message(&l, "Error: again\n    at h (/app/z.js:3:3)") != nullptr);
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* A group that nothing follows must still be shipped, on the flush timeout. */
 static void scenario_multiline_flush_timeout(void)
 {
@@ -30008,6 +30062,8 @@ int main(int argc, char **argv)
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
     test_run("multiline stop keeps an open trace", scenario_multiline_stop_keeps_an_open_trace);
+    test_run("multiline auto restart keeps its voice",
+             scenario_multiline_auto_restart_keeps_its_voice);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("a push keeps its room", scenario_a_push_keeps_its_room);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);

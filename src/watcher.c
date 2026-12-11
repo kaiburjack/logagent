@@ -679,6 +679,25 @@ static void note_lift(watcher *w, source *src, const struct stat *st)
 
 static void adopt_identity_of_the_log_it_was(source *src, const char *path);
 
+/* What multiline auto had settled on for each stream of a file the positions
+ * know, taken back where the line that settled it lies before `offset`: the
+ * reading resumes past it, and would otherwise settle on the line it resumes
+ * on. Where it lies at or past `offset`, the reading meets that line again
+ * and settles as the run before did. */
+static void recall_voices(watcher *w, source *src, uint64_t offset)
+{
+    uint8_t  lock[2];
+    uint64_t at[2];
+    if (!w->cp || !checkpoint_voices(w->cp, src->dev, src->ino, src->birth_ns, lock, at))
+        return;
+    for (int s = 0; s < 2; s++) {
+        if (lock[s] && at[s] < offset) {
+            src->ml_auto[s]    = lock[s];
+            src->ml_auto_at[s] = at[s];
+        }
+    }
+}
+
 /* Opens a file a scan found and starts a source on it at `offset`, pushed
  * and watched; one found under a rotated name, `rotated`, with the identity
  * of the log it was. Nullptr when it cannot be: a rotation between the
@@ -734,6 +753,8 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     deferred_remove(w, st->st_dev, st->st_ino);
     source_seek(src, offset);
     tailer_resume(src, recorded);
+    if (recorded)
+        recall_voices(w, src, offset);
 
     if (!push_source(w, src)) {
         source_release(src);
@@ -1327,6 +1348,8 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     warn_if_unidentified(src);
     source_seek(src, offset);
     tailer_resume(src, named);
+    if (named)
+        recall_voices(w, src, offset);
     if (!push_source(w, src)) {
         source_release(src);
         return;

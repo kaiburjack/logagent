@@ -349,6 +349,13 @@ struct source {
      * opens its access log with the client address, and a lock taken from
      * stderr must not glue stdout's lines together. Indexed by log_stream. */
     uint8_t ml_auto[2];
+    /* Where the line that took each lock began. A restart resuming past it
+     * takes the lock back from the positions' companion (checkpoint_voices)
+     * rather than from the line it resumes on: a group head under one lock is
+     * often evidence of another, and the replay would group what it reads
+     * again otherwise -- duplicates, and in Elasticsearch an identity taken
+     * by a record that never arrived. */
+    uint64_t ml_auto_at[2];
 
     const multiline_rule *ml_rule;
     uint32_t              ml_gen;

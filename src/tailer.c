@@ -376,6 +376,8 @@ static bool deliver(tailer *t, source *src, entry *e)
                 *lock = 3;
             else if (multiline_go_evidence(e->msg, e->msg_len))
                 *lock = 4;
+            if (*lock)
+                src->ml_auto_at[e->stream == LOG_STREAM_STDERR ? 1 : 0] = e->start_offset;
         }
         mode = *lock == 1   ? ML_TIMESTAMP
                : *lock == 2 ? ML_NODE
@@ -1251,9 +1253,10 @@ bool tailer_flush(tailer *t, source *src)
          * already. The rest of what was read is settled once this and the
          * group are handed over (settle_owed, below). */
         entry e = {
-            .src         = src,
-            .ts_ns       = src->partial_ts_ns[pi],
-            .end_offset  = src->partial_end[pi],
+            .src          = src,
+            .ts_ns        = src->partial_ts_ns[pi],
+            .start_offset = src->partial_start[pi],
+            .end_offset   = src->partial_end[pi],
             .stream      = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
             .msg         = src->partial[pi].p,
             .msg_len     = src->partial[pi].len,

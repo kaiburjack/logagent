@@ -88,6 +88,13 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
  * already done the only thing it was for. */
 void checkpoint_update(checkpoint *cp, const source *src);
 
+/* What multiline auto had settled on for each stream of this file, and where
+ * the line that settled it began: kept beside the positions in
+ * `<path>.voices`, so that a restart resuming past that line goes on grouping
+ * as the run before did. False when nothing is known of the file. */
+bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                       uint8_t lock[2], uint64_t at[2]);
+
 /* Moves an existing entry's offset without touching its name, or does nothing
  * and says so when there is none. For a file that has rotated away while it
  * still holds bytes nobody has acknowledged: the source knows the file by the

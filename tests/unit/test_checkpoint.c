@@ -43,6 +43,8 @@ static void scratch_done(const char *path)
     unlink(path);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     unlink(tmp);
+    snprintf(tmp, sizeof(tmp), "%s.voices", path);
+    unlink(tmp);
 }
 
 /* A source carrying just what checkpoint_update() reads out of one. */
@@ -331,6 +333,83 @@ static void test_roundtrip(void)
     CHECK(!checkpoint_lookup(cp, 65, 100, 0, PATH_A, &off));
 
     checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* What multiline auto settled on for each stream, and where, comes back with
+ * the positions -- and goes with them: a file forgotten takes its voices
+ * along, rather than lending them to the next file to get its inode. A
+ * voices file that is not one says nothing. */
+static void test_voices_come_back(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *a = src_at(PATH_A, 64, 100, 4096);
+    source *b = src_at(PATH_B, 64, 101, 17);
+    if (a && b) {
+        a->ml_auto[0]    = 2;
+        a->ml_auto_at[0] = 300;
+        a->ml_auto[1]    = 1;
+        a->ml_auto_at[1] = 0;
+        checkpoint_update(cp, a);
+        checkpoint_update(cp, b);
+    }
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2] = { 0 };
+        uint64_t at[2]   = { 0 };
+        CHECK(checkpoint_voices(cp, 64, 100, 0, lock, at));
+        CHECK_U64(lock[0], 2);
+        CHECK_U64(at[0], 300);
+        CHECK_U64(lock[1], 1);
+        CHECK_U64(at[1], 0);
+        /* Nothing settled: nothing to say. */
+        CHECK(!checkpoint_voices(cp, 64, 101, 0, lock, at));
+
+        /* Forgotten, and the inode taken again by a file that settled on
+         * nothing: the voices file must not hand it the first one's. */
+        checkpoint_forget(cp, 64, 100, 0);
+        update_at(cp, PATH_A, 64, 100, 5);
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+    }
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2];
+        uint64_t at[2];
+        CHECK(!checkpoint_voices(cp, 64, 100, 0, lock, at));
+        checkpoint_close(cp);
+    }
+
+    char voices[512];
+    snprintf(voices, sizeof(voices), "%s.voices", path);
+    FILE *f = fopen(voices, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("not a voices file\n64 101 0 2 0 0 0\n", f);
+        fclose(f);
+    }
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2];
+        uint64_t at[2];
+        CHECK(!checkpoint_voices(cp, 64, 101, 0, lock, at));
+        checkpoint_close(cp);
+    }
+    if (a)
+        source_release(a);
+    if (b)
+        source_release(b);
     scratch_done(path);
 }
 
@@ -1297,6 +1376,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
     test_run("checkpoint/the-directory-must-be-usable", test_the_directory_must_be_usable);
     test_run("checkpoint/roundtrip", test_roundtrip);
+    test_run("checkpoint/voices-come-back", test_voices_come_back);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
              test_an_unreadable_file_is_not_a_first_run);
     test_run("checkpoint/mark_answers_for_the_rotated_name",
