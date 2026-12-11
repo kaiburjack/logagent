@@ -1160,6 +1160,52 @@ static void test_flush_expired_counts_only_joined_groups(void)
     tailer_free(&t);
 }
 
+/* The line that starts the next group was read, and refused: the sink is
+ * full. A group whose next line is waiting has not timed out -- its
+ * container did not fall silent, its sink did -- and closing it by the
+ * timeout counted a cut for every open group of every outage longer than
+ * flush_timeout, or split a group whose waiting line was more of it. It waits
+ * for that line, which ends it as it would have. */
+static void test_flush_expired_waits_for_a_line_already_read(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    s.refuse    = 1000;
+    source *src = feed(&t, TS " stdout F head\n" TS " stdout F   one\n" TS " stdout F   two\n" TS
+                           " stdout F next\n" TS " stdout F   more of next\n");
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK(src->join_active);
+
+    /* Room again, past the deadline: the first to run is the timeout. */
+    s.refuse = 0;
+    CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 0);
+    pump_dry(&t, src);
+    CHECK(tailer_flush(&t, src));
+
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "head\n  one\n  two");
+    CHECK_STR(s.msg[1], "next\n  more of next");
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+
+    /* A torn line is not one read: a container that stops mid-line has
+     * fallen silent, and its group goes at the deadline. */
+    source_release(src);
+    src = feed(&t, TS " stdout F head\n" TS " stdout F   one\n" TS " stdout F tor");
+    CHECK(src->pending.len > 0);
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "head\n  one");
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A file nothing will write to again -- its container has terminated, or
  * its pod has ended -- read to its end: a group the timeout closes ended with
  * the file, as one in a rotated-away file did, and is no cut. */
@@ -1344,6 +1390,8 @@ void suite_tailer(void)
     test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
     test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);
     test_run("tailer/flush-expired-timing", test_flush_expired_timing);
+    test_run("tailer/flush-expired-waits-for-a-line-already-read",
+             test_flush_expired_waits_for_a_line_already_read);
     test_run("tailer/flush-expired-counts-joins-only", test_flush_expired_counts_only_joined_groups);
     test_run("tailer/flush-expired-in-a-finished-file-is-no-cut",
              test_flush_expired_in_a_finished_file_is_no_cut);

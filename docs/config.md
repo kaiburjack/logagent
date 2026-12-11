@@ -2787,7 +2787,8 @@ parse:
 ```
 
 A group is normally closed by the next line that starts one. `flush_timeout` closes it when a
-container falls silent instead. `max_lines` and `max_bytes` close it when something runs
+container falls silent instead; a full sink is no silence, and a group whose next line has been
+read and waits for room waits with it. `max_lines` and `max_bytes` close it when something runs
 away, and so does `input.max_record_bytes` when it is the smaller: the line that would take a
 group past what one record may hold opens the next group, so a long trace arrives as several
 records with every line in one of them. A file that rotates away closes its last group the

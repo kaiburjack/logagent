@@ -489,6 +489,14 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
         return false;
     if (now_ms < src->join_deadline_ms)
         return true;
+    /* A line already read waits in `pending`, refused by a full sink: the
+     * container did not fall silent, the sink did. That line ends the group
+     * or goes on with it, as it would have, when the pump presents it again;
+     * closed by the timeout first, a complete group counted as cut, and one
+     * the line belonged to was split. A torn tail -- no line yet -- is a
+     * container that did fall silent. */
+    if (src->pending.len && mem_find(src->pending.p, '\n', src->pending.len))
+        return true;
 
     /* A cut is a join the timeout ended: a group of one line is a complete
      * record that merely had no successor yet, so shipping it severs nothing.
