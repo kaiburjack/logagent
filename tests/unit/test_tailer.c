@@ -1267,6 +1267,51 @@ static void test_flush_expired_counts_only_joined_groups(void)
     tailer_free(&t);
 }
 
+/* Lines written while the loop did not run -- a resolver outage blocking it,
+ * a paused VM -- are what the timer finds past the deadline when it comes
+ * back, still in the file: the inotify events of the stall say there is
+ * more, and the pass reads it after the timer. The group waits for them;
+ * closed by the timeout first, the trace shipped as its head, counted as
+ * a cut, and its frames as a record of their own. */
+static void test_flush_expired_waits_for_lines_still_in_the_file(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    char    path[64];
+    source *src = feed_file(&t, TS " stdout F head\n", path);
+    CHECK(src->join_active);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    const char *more = TS " stdout F   frame\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+    src->maybe_more = true; /* what the inotify handler says */
+
+    CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 0);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "head\n  frame");
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+
+    /* Nothing more to read: the timeout closes the group it holds. */
+    source_release(src);
+    src = feed(&t, TS " stdout F alone\n" TS " stdout F   and its frame\n");
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[1], "alone\n  and its frame");
+    source_release(src);
+    unlink(path);
+    tailer_free(&t);
+}
+
 /* The line that starts the next group was read, and refused: the sink is
  * full. A group whose next line is waiting has not timed out -- its
  * container did not fall silent, its sink did -- and closing it by the
@@ -1479,6 +1524,8 @@ void suite_tailer(void)
     test_run("tailer/a-flushed-fragment-has-an-identity-of-its-own",
              test_a_flushed_fragment_has_an_identity_of_its_own);
     test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
+    test_run("tailer/flush-expired-waits-for-lines-still-in-the-file",
+             test_flush_expired_waits_for_lines_still_in_the_file);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/cut-fragment-ships-nothing-past-the-gap",

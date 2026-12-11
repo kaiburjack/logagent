@@ -502,6 +502,12 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
      * container that did fall silent. */
     if (src->pending.len && mem_find(src->pending.p, '\n', src->pending.len))
         return true;
+    /* The same for lines still in the file: written while the loop did not
+     * run -- a resolver outage blocking it, a paused VM -- they are what the
+     * timer finds past the deadline when the loop comes back, and the pass
+     * reads them next. Only a file the pass will read waits. */
+    if (src->fd >= 0 && !src->excluded && (src->maybe_more || !src->eof))
+        return true;
 
     /* A cut is a join the timeout ended: a group of one line is a complete
      * record that merely had no successor yet, so shipping it severs nothing.
