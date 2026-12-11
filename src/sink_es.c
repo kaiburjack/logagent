@@ -133,6 +133,9 @@ typedef struct {
      * part to hold on to. */
     record **recs;
     uint8_t *verdict; /* one es_item per encoded document, from the response */
+    /* Per slot of recs[], beside its record: the faults it was refused with,
+     * which its own tries are counted by (es_refusals_judge). */
+    uint8_t *faults;
     uint32_t rec_count;
     uint32_t enc_count;
     uint64_t rec_bytes;
@@ -865,8 +868,10 @@ static int fit_document(es_sink *es, buf *b, const record *r, size_t before, siz
  * caller's release from letting go of one of them twice. */
 static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
 {
-    for (uint32_t j = from; j < es->rec_count; j++)
+    for (uint32_t j = from; j < es->rec_count; j++) {
+        es->faults[written] = es->faults[j];
         es->recs[written++] = es->recs[j];
+    }
     es->rec_count = written;
     es->enc_count = 0;
     return false;
@@ -940,14 +945,17 @@ static bool encode_batch(es_sink *es)
             es->cut_at[written / 64] |= bit;
         else
             es->cut_at[written / 64] &= ~bit;
+        es->faults[written] = es->faults[i];
         es->recs[written++] = es->recs[i];
     }
     if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
         return encode_gave_up(es, written, carry_from);
 
     uint32_t held = written;
-    for (uint32_t j = carry_from; j < es->rec_count; j++)
+    for (uint32_t j = carry_from; j < es->rec_count; j++) {
+        es->faults[held] = es->faults[j];
         es->recs[held++] = es->recs[j];
+    }
     es->enc_count = written;
     es->rec_count = held;
     es->rec_bytes = 0;
@@ -983,6 +991,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     uint32_t kept = 0;
     for (uint32_t i = 0; i < es->enc_count; i++) {
         if (verdict && verdict[i] == ES_ITEM_RETRY) {
+            es->faults[kept] = es->faults[i];
             es->recs[kept++] = es->recs[i];
             continue;
         }
@@ -999,6 +1008,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     }
     uint32_t carry = es->rec_count - es->enc_count;
     memmove(es->recs + kept, es->recs + es->enc_count, carry * sizeof(*es->recs));
+    memmove(es->faults + kept, es->faults + es->enc_count, carry);
 
     es->rec_count = kept + carry;
     es->enc_count = 0;
@@ -1177,7 +1187,8 @@ static void es_done(void *ud, const http_response *r)
         /* The verdicts one response cannot settle are settled here, from
          * what the sink has seen before it. */
         bool given_up          = es->refusals.forbidden_given_up;
-        es->held_for_privilege = es_refusals_judge(&es->refusals, now, es->verdict, encoded, &out);
+        es->held_for_privilege =
+            es_refusals_judge(&es->refusals, now, es->verdict, es->faults, encoded, &out);
         if (es->refusals.forbidden_given_up && !given_up)
             log_error("sink %s: Elasticsearch has been refusing documents for a privilege "
                       "(status %d, %s) for %llus while taking others: the credential works "
@@ -1374,6 +1385,7 @@ static void take_more(es_sink *es, uint64_t now_ms)
         if (es->rec_count == 0)
             es->first_added_ms = now_ms;
         es->rec_bytes += record_footprint(r);
+        es->faults[es->rec_count] = 0;
         es->recs[es->rec_count++] = rqueue_pop(&es->base.q);
     }
 }
@@ -1495,6 +1507,7 @@ static void es_destroy(sink *s)
     free(es->cut_at);
     free(es->fcut);
     free(es->verdict);
+    free(es->faults);
     free(es->username);
     free(es->password_file);
     free(es->api_key_file);
@@ -1689,7 +1702,8 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es->cut_at  = calloc((sc->batch_entries + 63) / 64, sizeof(*es->cut_at));
     es->fcut    = calloc(sc->batch_entries, sizeof(*es->fcut));
     es->verdict = calloc(sc->batch_entries, sizeof(*es->verdict));
-    if (!es->recs || !es->cut_at || !es->fcut || !es->verdict)
+    es->faults  = calloc(sc->batch_entries, sizeof(*es->faults));
+    if (!es->recs || !es->cut_at || !es->fcut || !es->verdict || !es->faults)
         goto fail;
 
     http_config hcfg = {
@@ -1763,6 +1777,7 @@ fail:
     free(es->cut_at);
     free(es->fcut);
     free(es->verdict);
+    free(es->faults);
     free(es->username);
     free(es->password_file);
     free(es->api_key_file);

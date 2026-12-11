@@ -284,9 +284,10 @@ es_item es_item_verdict(int status, const char *type, size_t type_len)
     return ES_ITEM_DROP;
 }
 
-bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint32_t n,
-                       es_bulk_result *out)
+bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint8_t *faults,
+                       uint32_t n, es_bulk_result *out)
 {
+
     bool drop_forbidden = false;
     if (out->forbidden) {
         if (!st->forbidden_since_ms ||
@@ -303,27 +304,27 @@ bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint3
         drop_forbidden = st->forbidden_given_up;
     }
 
-    bool drop_faults = false;
-    if (out->faulted) {
-        drop_faults = ++st->fault_tries > ES_FAULT_TRIES;
-        if (drop_faults)
-            st->fault_tries = 0;
-    } else {
-        st->fault_tries = 0;
-    }
-
+    uint32_t faults_held = 0, faults_dropped = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (verdict[i] == ES_ITEM_FORBIDDEN)
+        if (verdict[i] == ES_ITEM_FORBIDDEN) {
             verdict[i] = drop_forbidden ? ES_ITEM_DROP : ES_ITEM_RETRY;
-        else if (verdict[i] == ES_ITEM_FAULT)
-            verdict[i] = drop_faults ? ES_ITEM_DROP : ES_ITEM_RETRY;
+        } else if (verdict[i] == ES_ITEM_FAULT) {
+            uint8_t tries = faults ? faults[i] : 0;
+            if (tries < UINT8_MAX)
+                tries++;
+            if (faults)
+                faults[i] = tries;
+            bool drop  = tries > ES_FAULT_TRIES;
+            verdict[i] = drop ? ES_ITEM_DROP : ES_ITEM_RETRY;
+            *(drop ? &faults_dropped : &faults_held) += 1;
+        }
     }
     uint32_t held_before = out->retried;
     *(drop_forbidden ? &out->dropped : &out->retried) += out->forbidden;
-    *(drop_faults ? &out->dropped : &out->retried) += out->faulted;
+    out->dropped += faults_dropped;
+    out->retried += faults_held;
 
-    return !drop_forbidden && out->forbidden && held_before == 0 &&
-           (drop_faults || !out->faulted);
+    return !drop_forbidden && out->forbidden && held_before == 0 && faults_held == 0;
 }
 
 bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verdict,

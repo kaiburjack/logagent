@@ -1187,7 +1187,7 @@ time:
 | `200`, `201` | delivered, and the record is released |
 | `409` `version_conflict_engine_exception` | delivered: the document is already there, which with its own `_id` is a document sent before |
 | `429`, `502`, `503`, `504` | held, and sent again after a backoff |
-| any other `5xx` | held and sent again, five times: a node that left with the request in its hands answers `500` for the documents it held. Dropped after that, because it may be the document -- one that breaks an ingest pipeline must not hold the sink |
+| any other `5xx` | held and sent again, five times -- each document's own tries, whatever the documents beside it are on: a node that left with the request in its hands answers `500` for the documents it held. Dropped after that, because it may be the document -- one that breaks an ingest pipeline must not hold the sink |
 | `401`, `403` | the role does not cover that document's index. Held, see below |
 | anything else, any other `409` | dropped and counted, with the error type in the log |
 

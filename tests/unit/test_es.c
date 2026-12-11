@@ -308,14 +308,23 @@ static void test_item_verdicts(void)
     CHECK_U64(verdict_of(600), ES_ITEM_DROP);
 }
 
-/* A response read and its open verdicts settled, as the sink does it. */
-static bool judged(es_refusals *st, uint64_t now, const char *body, uint32_t n, uint8_t *v,
-                   es_bulk_result *out, bool *for_privilege)
+/* A response read and its open verdicts settled, as the sink does it: `f`
+ * is each document's faults before it, brought up to date. */
+static bool judged_tries(es_refusals *st, uint64_t now, const char *body, uint32_t n, uint8_t *v,
+                         uint8_t *f, es_bulk_result *out, bool *for_privilege)
 {
     if (!es_bulk_read(body, strlen(body), n, v, out))
         return false;
-    *for_privilege = es_refusals_judge(st, now, v, n, out);
+    *for_privilege = es_refusals_judge(st, now, v, f, n, out);
     return true;
+}
+
+/* The same for documents sent for the first time. */
+static bool judged(es_refusals *st, uint64_t now, const char *body, uint32_t n, uint8_t *v,
+                   es_bulk_result *out, bool *for_privilege)
+{
+    uint8_t f[16] = { 0 };
+    return n <= 16 && judged_tries(st, now, body, n, v, f, out, for_privilege);
 }
 
 #define ITEM_OK      "{\"create\":{\"status\":201}}"
@@ -408,31 +417,56 @@ static void test_a_fault_is_tried_again_a_few_times(void)
 {
     es_refusals    st = { 0 };
     uint8_t        v[2];
+    uint8_t        f[2] = { 0, 0 };
     es_bulk_result out;
     bool           priv = true;
 
     for (uint32_t i = 0; i < ES_FAULT_TRIES; i++) {
-        CHECK(judged(&st, 1000 + i, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
+        f[0] = 0; /* each time a document taken, and the one held beside it */
+        CHECK(judged_tries(&st, 1000 + i, BULK(ITEM_OK "," ITEM_500), 2, v, f, &out, &priv));
         CHECK_U64(v[1], ES_ITEM_RETRY);
         CHECK_U64(out.retried, 1);
         CHECK_U64(out.dropped, 0);
         CHECK(!priv); /* held, but not for a privilege */
     }
-    CHECK(judged(&st, 2000, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
+    f[0] = 0;
+    CHECK(judged_tries(&st, 2000, BULK(ITEM_OK "," ITEM_500), 2, v, f, &out, &priv));
     CHECK_U64(v[1], ES_ITEM_DROP);
     CHECK_U64(out.dropped, 1);
     CHECK_U64(out.retried, 0);
     CHECK_U64(out.first_status, 500);
     CHECK_STR(out.first_type, "node_disconnected_exception");
 
-    /* A response without one ends the run: the next fault is the first. */
-    CHECK(judged(&st, 3000, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
-    CHECK_U64(v[1], ES_ITEM_RETRY);
-    CHECK(judged(&st, 3001, BULK(ITEM_OK "," ITEM_OK), 2, v, &out, &priv));
+    /* A document sent for the first time is on its first try. */
     for (uint32_t i = 0; i < ES_FAULT_TRIES; i++) {
         CHECK(judged(&st, 4000 + i, BULK(ITEM_500), 1, v, &out, &priv));
         CHECK_U64(v[0], ES_ITEM_RETRY);
     }
+}
+
+/* The tries are each document's own. One that faults for the first time in a
+ * response where another faults for its sixth is sent again: a node that
+ * answers with faults for longer than five responses, or a poison document
+ * at the head of the batch, does not take every document that meets it with
+ * it. */
+static void test_a_fault_is_counted_per_document(void)
+{
+    es_refusals    st = { 0 };
+    uint8_t        v[2];
+    uint8_t        f[2] = { 0, 0 };
+    es_bulk_result out;
+    bool           priv = true;
+
+    for (uint32_t i = 0; i < ES_FAULT_TRIES; i++) {
+        CHECK(judged_tries(&st, 1000 + i, BULK(ITEM_500), 1, v, f, &out, &priv));
+        CHECK_U64(v[0], ES_ITEM_RETRY);
+    }
+    CHECK(judged_tries(&st, 2000, BULK(ITEM_500 "," ITEM_500), 2, v, f, &out, &priv));
+    CHECK_U64(v[0], ES_ITEM_DROP);
+    CHECK_U64(v[1], ES_ITEM_RETRY);
+    CHECK_U64(out.dropped, 1);
+    CHECK_U64(out.retried, 1);
+    CHECK_U64(f[1], 1);
 }
 
 /* What is held for a privilege need not keep other documents waiting; what
@@ -664,6 +698,7 @@ void suite_es(void)
              test_forbidden_among_others_is_held_and_then_given_up);
     test_run("es/forbidden-with-nothing-taken-is-held", test_forbidden_with_nothing_taken_is_held);
     test_run("es/a-fault-is-tried-again-a-few-times", test_a_fault_is_tried_again_a_few_times);
+    test_run("es/a-fault-is-counted-per-document", test_a_fault_is_counted_per_document);
     test_run("es/held-for-a-privilege-and-for-load", test_held_for_a_privilege_and_for_load);
     test_run("es/bulk-all-accepted", test_bulk_all_accepted);
     test_run("es/bulk-mixed", test_bulk_mixed);

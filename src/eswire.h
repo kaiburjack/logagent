@@ -134,7 +134,6 @@ typedef struct {
     uint64_t forbidden_last_ms;  /* and when one last was */
     bool     forbidden_mixed;    /* others were taken meanwhile: the credential works */
     bool     forbidden_given_up; /* refused ones are being dropped */
-    uint32_t fault_tries;        /* responses in a row with a document refused by a fault */
 } es_refusals;
 
 /* A document refused for a privilege is held while that may yet be a role
@@ -147,17 +146,21 @@ static constexpr uint64_t ES_FORBIDDEN_HOLD_MS = 5 * 60 * 1000;
 /* With no such refusal for this long, the next one is a new matter and is
  * held again. */
 static constexpr uint64_t ES_FORBIDDEN_FORGET_MS = 60 * 60 * 1000;
-/* A document refused with a fault is sent again this many times. A node that
- * left mid-request answers so once or twice; a document that breaks an
- * ingest pipeline answers so for ever, and must not hold the sink for it. */
+/* A document refused with a fault is sent again this many times -- its own
+ * tries, whatever the documents beside it are on. A node that left
+ * mid-request answers so once or twice; a document that breaks an ingest
+ * pipeline answers so for ever, and must not hold the sink for it. */
 static constexpr uint32_t ES_FAULT_TRIES = 5;
 
 /* Settles the verdicts es_bulk_read() left open: every ES_ITEM_FAULT and
  * ES_ITEM_FORBIDDEN among the `n` becomes ES_ITEM_RETRY or ES_ITEM_DROP, and
- * `out`'s retried and dropped are brought up to date. Returns true when what
- * is now held is held for a privilege and nothing else -- documents that
- * need not keep others waiting behind them. */
-bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint32_t n,
+ * `out`'s retried and dropped are brought up to date. `faults` is how many
+ * times each document was refused with a fault before this response, and is
+ * brought up to date too; nullptr for documents never sent before. Returns
+ * true when what is now held is held for a privilege and nothing else --
+ * documents that need not keep others waiting behind them. */
+bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint8_t *faults,
+                       uint32_t n,
                        es_bulk_result *out);
 
 /* ----------------------------------------------------- reserved fields -- */

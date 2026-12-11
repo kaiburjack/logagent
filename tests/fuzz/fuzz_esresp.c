@@ -65,9 +65,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
          * three a batch is settled by -- whatever the sink remembered, and
          * whenever it asks. */
         es_refusals st = { .forbidden_since_ms = size & 1 ? 1 : 0,
-                           .forbidden_mixed    = (size & 2) != 0,
-                           .fault_tries        = (uint32_t)(size % 7) };
-        (void)es_refusals_judge(&st, (uint64_t)size * 100000u, verdict, expected, &out);
+                           .forbidden_mixed    = (size & 2) != 0 };
+        /* How often each document was refused with a fault before, from
+         * the input too: some on their first try, some on their last. */
+        uint8_t faults[SLOTS];
+        for (uint32_t i = 0; i < expected; i++)
+            faults[i] = (uint8_t)((size + i) % (ES_FAULT_TRIES + 2));
+        (void)es_refusals_judge(&st, (uint64_t)size * 100000u, verdict, faults, expected, &out);
         FUZZ_ASSERT(out.accepted + out.retried + out.dropped == expected,
                     "the judged verdicts do not account for the batch");
         for (uint32_t i = 0; i < expected; i++)
