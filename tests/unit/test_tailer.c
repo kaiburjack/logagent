@@ -251,6 +251,30 @@ static void test_resume_reads_back_its_neighbour(void)
         CHECK_U64(r.last_cri_ns, 0);
         free(large);
     }
+
+    /* One line just as long as the look back, after another: it begins
+     * where the look back does, which the byte before it says. */
+    size_t span = 16 * 1024 + 64;
+    size_t lead = strlen(T1) + strlen(" stdout F one\n");
+    char  *two  = malloc(lead + span);
+    CHECK(two != nullptr);
+    if (two) {
+        memcpy(two, T1, strlen(T1));
+        memcpy(two + strlen(T1), " stdout F one\n", lead - strlen(T1));
+        int head = snprintf(two + lead, span, "%s stdout F ", T2);
+        memset(two + lead + head, 'y', span - (size_t)head - 1);
+        two[lead + span - 1] = '\n';
+        r                    = resume_at(two, lead + span, lead + span, true);
+        CHECK(!r.skipping);
+        CHECK_U64(r.last_cri_ns, ns_of(T2));
+        free(two);
+    }
+
+    /* A file shorter than its position was cut since: nothing is read back,
+     * and the read that follows starts it again. */
+    r = resume_at(text, len, len + 100, true);
+    CHECK(!r.skipping);
+    CHECK_U64(r.last_cri_ns, 0);
 }
 
 /* --- CRI partials ---------------------------------------------------- */

@@ -630,20 +630,31 @@ void tailer_resume(source *src, bool recorded)
     uint64_t at = src->read_offset;
     if (at == 0 || src->fd < 0)
         return;
+    /* And the byte before what is looked at, when there is one: whether the
+     * first byte looked at begins a line. */
     size_t  want = at < RESUME_LOOKBACK ? (size_t)at : RESUME_LOOKBACK;
-    char    back[RESUME_LOOKBACK];
-    ssize_t got  = pread(src->fd, back, want, (off_t)(at - want));
-    if (got != (ssize_t)want) {
+    size_t  pre  = at > want ? 1 : 0;
+    char    window[RESUME_LOOKBACK + 1];
+    ssize_t got  = pread(src->fd, window, want + pre, (off_t)(at - want - pre));
+    if (got != (ssize_t)(want + pre)) {
         /* Shorter than its position, the file was cut since, and the read
          * that follows starts it again. A read that fails is said: the
          * position may be inside a line, and its rest is then sent as a
-         * record of its own. */
+         * record of its own. So is one the disk cut short, which a file as
+         * long as its position says it was. */
+        int         err = errno;
+        struct stat st;
         if (got < 0)
             log_warn("cannot read back from offset %llu in %s (%s); a line it is inside is "
                      "sent from there",
-                     (unsigned long long)at, src->path, strerror(errno));
+                     (unsigned long long)at, src->path, strerror(err));
+        else if (fstat(src->fd, &st) == 0 && (uint64_t)st.st_size >= at)
+            log_warn("reading back from offset %llu in %s came short of it; a line it is "
+                     "inside is sent from there",
+                     (unsigned long long)at, src->path);
         return;
     }
+    const char *back = window + pre;
 
     if (recorded && back[want - 1] != '\n')
         src->skipping = true;
@@ -659,7 +670,7 @@ void tailer_resume(source *src, bool recorded)
         size_t start = end;
         while (start > 0 && back[start - 1] != '\n')
             start--;
-        bool     begins = start > 0 || at == want;
+        bool     begins = start > 0 || !pre || window[0] == '\n';
         cri_line cl;
         if (begins && cri_parse(back + start, end - start, &cl)) {
             src->last_cri_ns = cl.ts_ns;
