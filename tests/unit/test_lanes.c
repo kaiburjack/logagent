@@ -164,6 +164,7 @@ static sink *fake_make(void *ud)
 /* The destination took the batch. */
 static void accept(fake *f)
 {
+    sink_count_sent(&f->base, f->held);
     for (uint32_t i = 0; i < f->held; i++)
         record_release(f->hand[i]);
     f->held    = 0;
@@ -662,9 +663,14 @@ static void test_a_lane_nobody_needs_is_closed(void)
     sink_tick(s, 2000);
     sink_tick(s, 31999);
     CHECK_U64(g_closed, 0);
+    CHECK_U64(sink_taken(s), 8);
     sink_tick(s, 32000);
     CHECK_U64(g_closed, 1);
     CHECK(g_lane[0] && !g_lane[1] && g_lane[2]);
+    /* What a closed lane delivered stays delivered: a removed sink is let
+     * go once its destination has taken nothing for a while, and a count
+     * that went down would read as taking. */
+    CHECK_U64(sink_taken(s), 8);
 
     /* Held for ten minutes, and still there. */
     sink_tick(s, 600000);

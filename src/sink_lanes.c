@@ -227,6 +227,7 @@ static uint64_t close_rested(lanes_sink *ls, uint64_t now_ms)
         uint64_t rested = now_ms - ln->idle_since_ms;
         if (rested >= LANE_REST_MS) {
             log_debug("sink %s: lane %u closed, with nothing to send", ls->base.name, i + 1);
+            ls->base.taken += sink_taken(ln->s);
             sink_destroy(ln->s);
             *ln = (lane){ 0 };
         } else if (LANE_REST_MS - rested < next) {
@@ -382,8 +383,8 @@ static bool lanes_holds_aside(const sink *s)
 
 /* Every lane's queue and batch: the lanes are sinks of their own behind this
  * one's queue, which sink_oldest() has already looked at. */
-/* Each lane counts what its own requests delivered; lanes are made as they
- * are needed and kept until the sink goes, so the sum only grows. */
+/* Each lane counts what its own requests delivered, and a lane that closes
+ * leaves its count to this sink's own, so the sum only grows. */
 static uint64_t lanes_taken(const sink *s)
 {
     const lanes_sink *ls = (const lanes_sink *)s;
