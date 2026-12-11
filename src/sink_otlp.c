@@ -194,6 +194,12 @@ typedef struct {
     /* How much of each record's body goes: all of it, SIZE_MAX, but for a
      * record heavier on its own than a request may be (body_that_fits). */
     size_t    *keep;
+    /* What each record had cut short to fit (fields_cut) the last time the
+     * batch was encoded: counted when the batch is answered for good, as
+     * halving and retries encode a record again. `enc_cuts` is the tally
+     * the encoder keeps for the record in hand, its group's resource first. */
+    uint8_t   *fcut;
+    uint32_t   enc_cuts;
     uint32_t   rec_count;
     uint64_t   rec_bytes;
     /* What the encoded request is expected to weigh. Admission stops on this
@@ -515,11 +521,10 @@ static bool text_repair(buf *out, const char *s, size_t n)
     return true;
 }
 
-/* An attribute cut to fit, counted once: a retried batch is written again. */
+/* An attribute cut to fit, for the record being encoded. */
 static void field_cut(otlp_sink *os)
 {
-    if (os->attempt == 0)
-        metric_inc(os->base.m.fields_cut);
+    os->enc_cuts++;
 }
 
 /* An attribute the agent names: only its value came from outside, and only
@@ -908,8 +913,10 @@ static bool encode_batch(otlp_sink *os)
         if (g->head < 0)
             continue;
 
+        os->enc_cuts = 0;
         if (!build_resource(os, os->recs[g->head]))
             return false;
+        uint32_t resource_cuts = os->enc_cuts;
 
         /* What the group comes to, from what it was admitted at and how the
          * last request came out against its own. */
@@ -919,8 +926,10 @@ static bool encode_batch(otlp_sink *os)
         if (room == SIZE_MAX)
             return false;
         for (int i = g->head; i >= 0; i = os->next[i]) {
+            os->enc_cuts = resource_cuts;
             if (!encode_record(os, w, os->recs[i], os->repair[i], os->keep[i]))
                 return false;
+            os->fcut[i] = os->enc_cuts < UINT8_MAX ? (uint8_t)os->enc_cuts : UINT8_MAX;
             size_t written = w->len - start - room;
             if (written >= os->piece && os->next[i] >= 0) {
                 expect = expect > written ? expect - written : 0;
@@ -1014,6 +1023,13 @@ static uint64_t record_estimate(const record *r, bool *repair)
     if (*repair)
         est += 2 * (uint64_t)r->msg_len;
     return est;
+}
+
+/* The batch is answered for good: what its records had cut is counted. */
+static void cuts_settled(otlp_sink *os)
+{
+    for (uint32_t i = 0; i < os->rec_count; i++)
+        metric_add(os->base.m.fields_cut, os->fcut[i]);
 }
 
 static void batch_release(otlp_sink *os)
@@ -1228,6 +1244,7 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
                  os->base.name, source_describe(os->recs[i]->src, who, sizeof who), os->keep[i],
                  (size_t)os->recs[i]->msg_len, OTLP_MAX_REQUEST);
     }
+    cuts_settled(os);
     sink_ceiling_taken(&os->ceiling, os->base.name, now_ms);
     metric_inc(os->m_exports);
     metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
@@ -1318,6 +1335,7 @@ static void record_too_large(otlp_sink *os, const char *why)
                  "dropped",
                  os->base.name, source_describe(os->recs[0]->src, who, sizeof who), why);
     sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->rec_count);
+    cuts_settled(os);
     batch_release(os);
     os->state   = OTLP_IDLE;
     os->attempt = 0;
@@ -1353,6 +1371,7 @@ static void batch_refused(otlp_sink *os, const char *why)
                  "sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
                  why);
     sink_dropped(&os->base, SINK_DROP_REJECTED, os->rec_count);
+    cuts_settled(os);
     batch_release(os);
     os->state   = OTLP_IDLE;
     os->attempt = 0;
@@ -1611,6 +1630,7 @@ static void otlp_destroy(sink *s)
     free(os->next);
     free(os->repair);
     free(os->keep);
+    free(os->fcut);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);
@@ -1826,7 +1846,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->next   = calloc(sc->batch_entries, sizeof(*os->next));
     os->repair = calloc(sc->batch_entries, sizeof(*os->repair));
     os->keep   = calloc(sc->batch_entries, sizeof(*os->keep));
-    if (!os->recs || !os->next || !os->repair || !os->keep)
+    os->fcut   = calloc(sc->batch_entries, sizeof(*os->fcut));
+    if (!os->recs || !os->next || !os->repair || !os->keep || !os->fcut)
         goto fail;
 
     if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)
@@ -1924,6 +1945,7 @@ fail:
     free(os->next);
     free(os->repair);
     free(os->keep);
+    free(os->fcut);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);

@@ -6636,6 +6636,234 @@ static void scenario_sinks_count_the_fields_they_cut(void)
     env_done(&e);
 }
 
+/* `n` hex digits that do not repeat, which no compressor makes much smaller:
+ * for a request whose size a case has to predict. */
+static void hex_noise(char *out, size_t n, unsigned seed)
+{
+    uint32_t x = seed * 2654435761u + 1;
+    for (size_t i = 0; i < n; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        out[i] = "0123456789abcdef"[x & 15];
+    }
+    out[n] = '\0';
+}
+
+/* Both records, one write: what the agent reads as one batch. */
+static void append_two_cri(const char *log, const char *a, const char *b)
+{
+    static char both[32768];
+    int n = snprintf(both, sizeof(both), TS " stdout F %s\n" TS " stdout F %s\n", a, b);
+    CHECK(n > 0 && (size_t)n < sizeof(both));
+    int fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && write(fd, both, (size_t)n) == n);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* A request refused as too large goes again in halves, written anew, and the
+ * cuts of the records in it are counted once all the same: when the request
+ * that carried them is answered for good. */
+static void scenario_a_split_request_counts_its_cuts_once(void)
+{
+    env e;
+    env_init(&e);
+    it_stub loki, es, otlp;
+    int     lport = next_port(), eport = next_port(), oport = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/loki", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 204));
+    it_stub_max_body(&loki, 9000, 413);
+    snprintf(dir, sizeof(dir), "%s/es", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&es, eport, dir, 200));
+    it_stub_set_reply(&es, "{\"took\":3,\"errors\":false}");
+    it_stub_max_body(&es, 7000, 413);
+    snprintf(dir, sizeof(dir), "%s/otlp", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&otlp, oport, dir, 200));
+    it_stub_max_body(&otlp, 7000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 8KB\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 300ms\n"
+               "    structured_metadata: true\n"
+               "    label_fields: [code]\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 300ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    compression: none\n"
+               "    batch_timeout: 300ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp] }\n",
+               lport, eport, oport);
+    env_start_config(&e);
+
+    /* Each on its own under every limit, the two together over it -- and for
+     * Loki, whose push is not cut below 4 KB, each half past that. */
+    static char a[8192], b[8192], blob[5001], noise[6001];
+    char        code[201], key[129];
+    memset(code, 'c', sizeof(code) - 1);
+    code[sizeof(code) - 1] = '\0';
+    memset(key, 'k', sizeof(key) - 1);
+    key[0]               = '-';
+    key[sizeof(key) - 1] = '\0';
+    hex_noise(blob, sizeof(blob) - 1, 1);
+    hex_noise(noise, sizeof(noise) - 1, 2);
+    snprintf(a, sizeof(a), "{\"msg\":\"cut\",\"code\":\"%s\",\"%s\":\"v\",\"blob\":\"%s\"}", code,
+             key, blob);
+    snprintf(b, sizeof(b), "{\"msg\":\"%s\"}", noise);
+    append_two_cri(log, a, b);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
+    it_sleep_ms(500);
+    /* Split, every one: the pair went over, each half did not. */
+    CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}") >= 1);
+    CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"es\"}") >= 1);
+    CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}") >= 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total"), 0);
+    /* Loki: the label value and the metadata name; the others: the blob. */
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 2);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"otlp\"}"), 1);
+
+    env_stop(&e);
+    it_stub_stop(&loki);
+    it_stub_stop(&es);
+    it_stub_stop(&otlp);
+    free(log);
+    env_done(&e);
+}
+
+/* A document refused for a privilege is held and goes again beside every
+ * batch that follows, written anew each time; what it had cut is counted
+ * once, when it is taken at last. */
+static void scenario_es_a_held_document_counts_its_cuts_once(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 8KB\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: \"logs-k8s-%%{namespace}\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    static char line[4096];
+    char        blob[2001];
+    memset(blob, 'b', sizeof(blob) - 1);
+    blob[sizeof(blob) - 1] = '\0';
+    snprintf(line, sizeof(line), "{\"msg\":\"held\",\"blob\":\"%s\"}", blob);
+    it_append_cri(dev, TS, "stdout", "F", line);
+    it_append_cri(prod, TS, "stdout", "F", "prod one");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+    for (int round = 0; round < 3; round++) {
+        write_lines(prod, 2, "prod and more");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}",
+                             1 + 2 * (unsigned long long)(round + 1), 10000));
+    }
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 0);
+
+    it_stub_bulk_rule(&stub, 0, "", "");
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    write_lines(prod, 1, "prod last");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 9, 15000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
+/* A batch held whole for a privilege is retried, and the retry takes what
+ * came in meanwhile: a document sent first in a retry has what it cut
+ * counted like any other. */
+static void scenario_es_a_document_first_sent_in_a_retry_counts_its_cuts(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 8KB\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: \"logs-k8s-%%{namespace}\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    it_append_cri(dev, TS, "stdout", "F", "dev one");
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
+    static char line[4096];
+    char        blob[2001];
+    memset(blob, 'b', sizeof(blob) - 1);
+    blob[sizeof(blob) - 1] = '\0';
+    snprintf(line, sizeof(line), "{\"msg\":\"in a retry\",\"blob\":\"%s\"}", blob);
+    it_append_cri(prod, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 15000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
+
+    it_stub_bulk_rule(&stub, 0, "", "");
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    write_lines(prod, 1, "prod last");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
 /* An application's labels past the 32 an entry carries, or with a name past
  * 512 bytes, are left out of a Cloud Logging entry, and counted -- once,
  * though the write is refused twice first. */
@@ -6669,6 +6897,19 @@ static void scenario_gcp_counts_the_labels_it_leaves_out(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
     CHECK(strstr(body, "\"l31\"") != nullptr);
     CHECK(strstr(body, "\"l32\"") == nullptr);
+
+    /* Written again beside an entry that takes the request over a limit each
+     * is under alone: refused as too large, sent again in halves, and what
+     * the entry left out counted once more -- not once for each time it was
+     * written. */
+    it_stub_max_body(&g.api, 2600, 413); /* the two: 2.9 KB; the filler: 2.2 */
+    static char noise[2001];
+    hex_noise(noise, sizeof(noise) - 1, 3);
+    append_two_cri(log, line, noise);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 15000));
+    CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"gcp\"}") >= 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}"), 0);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 4);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -29519,6 +29760,12 @@ int main(int argc, char **argv)
     test_run("otlp settles an answer too long to read",
              scenario_otlp_settles_an_answer_too_long_to_read);
     test_run("sinks count the fields they cut", scenario_sinks_count_the_fields_they_cut);
+    test_run("a split request counts its cuts once",
+             scenario_a_split_request_counts_its_cuts_once);
+    test_run("es: a held document counts its cuts once",
+             scenario_es_a_held_document_counts_its_cuts_once);
+    test_run("es: a document first sent in a retry counts its cuts",
+             scenario_es_a_document_first_sent_in_a_retry_counts_its_cuts);
     test_run("cloud logging counts the labels it leaves out",
              scenario_gcp_counts_the_labels_it_leaves_out);
     test_run("loki settles an answer cut short", scenario_loki_settles_an_answer_cut_short);

@@ -92,7 +92,7 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     s->m.fields_cut =
         series("logagent_sink_fields_cut_total", METRIC_COUNTER,
                "Labels, attributes and fields of records cut short or left out to fit the "
-               "destination's limits, counted as the records were written into a request.",
+               "destination's limits, counted when the request that carried them was answered.",
                s->name);
     s->m.split     = series("logagent_sink_requests_split_total", METRIC_COUNTER,
                             "Requests refused as too large, by the destination or by something "

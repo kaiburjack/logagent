@@ -163,6 +163,15 @@ typedef struct {
     int         *next;
     uint32_t    *est;
     uint8_t     *sidx;
+    /* What each record had cut (fields_cut), by place: lcut[] its stream's
+     * label values, from when it was taken, and fcut[] those and its
+     * structured metadata, from when the push in hand was encoded. Counted
+     * when the push settles, since a retry or a push cut to a lower ceiling
+     * encodes a record again. `enc_cuts` is the tally for the record being
+     * encoded. */
+    uint8_t     *lcut;
+    uint8_t     *fcut;
+    uint32_t     enc_cuts;
     uint32_t     rec_count;
     /* How many leading records the push in hand covers: all of them unless
      * the ceiling said fewer. */
@@ -206,7 +215,9 @@ typedef struct {
      * the pod cache learns something. */
     uint32_t      memo_serial;
     int           memo_idx;
-    /* Label values the last record resolved had cut (fields_cut). */
+    /* Label values the last record resolved had cut (fields_cut): only a
+     * label field's are, so the memo, which holds for records with none,
+     * resolves none. */
     uint32_t      labels_cut;
 
     /* The push as it goes on the wire. The protobuf is written into the
@@ -536,7 +547,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     return (int)ls->stream_count++;
 }
 
-static void batch_append(loki_sink *ls, record *r, int si, uint32_t est)
+static void batch_append(loki_sink *ls, record *r, int si, uint32_t est, uint32_t cut)
 {
     uint32_t     i  = ls->rec_count++;
     loki_stream *st = &ls->streams[si];
@@ -544,6 +555,7 @@ static void batch_append(loki_sink *ls, record *r, int si, uint32_t est)
     ls->recs[i] = r;
     ls->est[i]  = est;
     ls->sidx[i] = (uint8_t)si;
+    ls->lcut[i] = cut < UINT8_MAX ? (uint8_t)cut : UINT8_MAX;
     ls->next[i] = -1;
     if (st->tail < 0)
         st->head = (int)i;
@@ -579,6 +591,14 @@ static void batch_release(loki_sink *ls)
     buf_reset(&ls->packed);
 }
 
+/* The push in hand is answered for good: what its records had cut is
+ * counted. */
+static void cuts_settled(loki_sink *ls)
+{
+    for (uint32_t i = 0; i < ls->send_count; i++)
+        metric_add(ls->base.m.fields_cut, ls->fcut[i]);
+}
+
 /* Releases the first n records -- the push just settled, one way or the other
  * -- and re-threads what is left to lead the next one. The stream table is
  * rebuilt from the survivors in place: a stream whose entries all went is
@@ -594,6 +614,7 @@ static void batch_settle(loki_sink *ls, uint32_t n)
     memmove(ls->recs, ls->recs + n, rest * sizeof(*ls->recs));
     memmove(ls->est, ls->est + n, rest * sizeof(*ls->est));
     memmove(ls->sidx, ls->sidx + n, rest * sizeof(*ls->sidx));
+    memmove(ls->lcut, ls->lcut + n, rest * sizeof(*ls->lcut));
 
     bool used[LOKI_MAX_STREAMS] = { false };
     for (uint32_t i = 0; i < rest; i++)
@@ -615,13 +636,13 @@ static void batch_settle(loki_sink *ls, uint32_t n)
     ls->stream_count = kept;
     ls->streams_full = kept >= LOKI_MAX_STREAMS;
 
-    /* Appended again in order, which rewrites recs[], est[] and sidx[] with
-     * what they already hold and re-threads next[] behind them. */
+    /* Appended again in order, which rewrites recs[], est[], sidx[] and
+     * lcut[] with what they already hold and re-threads next[] behind them. */
     ls->rec_count = 0;
     ls->rec_bytes = 0;
     ls->est_bytes = ls->label_bytes;
     for (uint32_t i = 0; i < rest; i++)
-        batch_append(ls, ls->recs[i], map[ls->sidx[i]], ls->est[i]);
+        batch_append(ls, ls->recs[i], map[ls->sidx[i]], ls->est[i], ls->lcut[i]);
 
     ls->send_count = 0;
     ls->est_full   = false;
@@ -950,9 +971,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
             if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
                         : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
                 return false;
-            /* Once: a retried push is written again. */
-            if (cut && ls->attempt == 0)
-                metric_inc(ls->base.m.fields_cut);
+            ls->enc_cuts += cut;
         }
 
         /* Every fact that is *not* a stream label goes here instead, so that
@@ -1074,8 +1093,10 @@ static bool encode_push(loki_sink *ls)
         if (!piece_open(ls, w, st, left, &start, &width))
             return false;
         for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
+            ls->enc_cuts = ls->lcut[i];
             if (!encode_entry(ls, w, ls->recs[i]))
                 return false;
+            ls->fcut[i] = ls->enc_cuts < UINT8_MAX ? (uint8_t)ls->enc_cuts : UINT8_MAX;
             left    = left > ls->est[i] ? left - ls->est[i] : 0;
             int nx  = ls->next[i];
             if (nx >= 0 && (uint32_t)nx < ls->send_count &&
@@ -1294,6 +1315,7 @@ static void loki_done(void *ud, const http_response *r)
          * did not cover leads the next one. Dropping the last reference is
          * what acknowledges each record to its source file, which is what
          * lets the checkpoint move. */
+        cuts_settled(ls);
         batch_settle(ls, ls->send_count);
 
         /* Left to itself `packed` only grows: one unusually large batch -- a
@@ -1450,6 +1472,7 @@ static void loki_done(void *ud, const http_response *r)
                      ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
         sink_dropped(&ls->base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      ls->send_count);
+        cuts_settled(ls);
         batch_settle(ls, ls->send_count);
         ls->state   = LOKI_IDLE;
         ls->attempt = 0;
@@ -1556,9 +1579,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
         if (ls->rec_count == 0)
             ls->first_added_ms = now_ms;
-        /* Counted as the record is taken: one left queued is resolved again. */
-        metric_add(s->m.fields_cut, ls->labels_cut);
-        batch_append(ls, rqueue_pop(&s->q), si, (uint32_t)est);
+        batch_append(ls, rqueue_pop(&s->q), si, (uint32_t)est, ls->labels_cut);
     }
 
     if (ls->rec_count == 0) {
@@ -1627,6 +1648,8 @@ static void loki_destroy(sink *s)
     free(ls->next);
     free(ls->est);
     free(ls->sidx);
+    free(ls->lcut);
+    free(ls->fcut);
     free(ls->tenant);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
@@ -1823,7 +1846,9 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->next = calloc(sc->batch_entries, sizeof(*ls->next));
     ls->est  = calloc(sc->batch_entries, sizeof(*ls->est));
     ls->sidx = calloc(sc->batch_entries, sizeof(*ls->sidx));
-    if (!ls->recs || !ls->next || !ls->est || !ls->sidx)
+    ls->lcut = calloc(sc->batch_entries, sizeof(*ls->lcut));
+    ls->fcut = calloc(sc->batch_entries, sizeof(*ls->fcut));
+    if (!ls->recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut || !ls->fcut)
         goto fail;
     ls->fit = 1024;
 
@@ -1890,6 +1915,8 @@ fail:
     free(ls->next);
     free(ls->est);
     free(ls->sidx);
+    free(ls->lcut);
+    free(ls->fcut);
     free(ls->tenant);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);

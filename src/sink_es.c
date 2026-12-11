@@ -158,9 +158,7 @@ typedef struct {
     /* The index name in the memo was cut to fit (fields_cut). */
     bool     id_cut;
     bool     doc_ids;
-    /* What the last document encoded had cut short to fit, counted once it
-     * is in a request: a document fitted to size is encoded again, and so is
-     * a batch that is retried. */
+    /* What the last document encoded had cut short to fit (fields_cut). */
     uint32_t doc_cuts;
     /* The node as an id names it: $NODE_NAME, or without one the host's own
      * name. */
@@ -205,6 +203,11 @@ typedef struct {
     size_t    cut_len;
     size_t    msg_enc;
     uint64_t *cut_at;
+    /* What each encoded document had cut short, by place like cut_at, and
+     * counted the same way: when its request settles it for good. A document
+     * is encoded again for a retry, after a split and when it is held, so
+     * counting at the encode counted some twice and others never. */
+    uint8_t  *fcut;
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -925,8 +928,7 @@ static bool encode_batch(es_sink *es)
         if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
             return encode_gave_up(es, written, i);
         es->raw_len += len;
-        if (es->attempt == 0)
-            metric_add(es->base.m.fields_cut, es->doc_cuts);
+        es->fcut[written] = es->doc_cuts < UINT8_MAX ? (uint8_t)es->doc_cuts : UINT8_MAX;
         uint64_t bit = 1ULL << (written % 64);
         if (len < was)
             es->cut_at[written / 64] |= bit;
@@ -978,6 +980,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
             es->recs[kept++] = es->recs[i];
             continue;
         }
+        metric_add(es->base.m.fields_cut, es->fcut[i]);
         if (es->cut_at[i / 64] >> (i % 64) & 1) {
             const record *r = es->recs[i];
             metric_inc(es->m_cut);
@@ -1484,6 +1487,7 @@ static void es_destroy(sink *s)
     es_index_free(&es->index);
     free(es->recs);
     free(es->cut_at);
+    free(es->fcut);
     free(es->verdict);
     free(es->username);
     free(es->password_file);
@@ -1677,8 +1681,9 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
 
     es->recs    = calloc(sc->batch_entries, sizeof(*es->recs));
     es->cut_at  = calloc((sc->batch_entries + 63) / 64, sizeof(*es->cut_at));
+    es->fcut    = calloc(sc->batch_entries, sizeof(*es->fcut));
     es->verdict = calloc(sc->batch_entries, sizeof(*es->verdict));
-    if (!es->recs || !es->cut_at || !es->verdict)
+    if (!es->recs || !es->cut_at || !es->fcut || !es->verdict)
         goto fail;
 
     http_config hcfg = {
@@ -1750,6 +1755,7 @@ fail:
     es_index_free(&es->index);
     free(es->recs);
     free(es->cut_at);
+    free(es->fcut);
     free(es->verdict);
     free(es->username);
     free(es->password_file);

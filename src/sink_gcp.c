@@ -216,10 +216,11 @@ typedef struct {
     record **recs;
     uint32_t rec_count; /* records held in recs[]: encoded prefix + carry */
     uint32_t enc_count; /* how many of them the current body encodes */
-    /* What the last entry encoded left out of its labels, counted once it is
-     * in a request: an entry fitted to size is encoded again, and so is a batch
-     * that is retried. */
+    /* What the last entry encoded left out of its labels (fields_cut). */
     uint32_t entry_cuts;
+    /* What each encoded entry left out, by place: counted when its request
+     * settles, since retries, splits and fitting encode an entry again. */
+    uint8_t *fcut;
     /* What requests are held to, in bytes of body, and after a request was
      * refused as too large, in entries for the next one as well, or 0: see
      * too_large(). */
@@ -2198,8 +2199,7 @@ static bool encode_batch(gcp_sink *gs)
             record_release(gs->recs[i]);
             continue;
         }
-        if (gs->attempt == 0)
-            metric_add(gs->base.m.fields_cut, gs->entry_cuts);
+        gs->fcut[written] = gs->entry_cuts < UINT8_MAX ? (uint8_t)gs->entry_cuts : UINT8_MAX;
         /* Compact in place: the encoded survivors sit at the front, and
          * enc_count is what a response settles. */
         gs->recs[written++] = gs->recs[i];
@@ -2241,8 +2241,10 @@ static void batch_release(gcp_sink *gs)
  * them and moving the carried tail up front to lead the next batch. */
 static void batch_settled(gcp_sink *gs)
 {
-    for (uint32_t i = 0; i < gs->enc_count; i++)
+    for (uint32_t i = 0; i < gs->enc_count; i++) {
+        metric_add(gs->base.m.fields_cut, gs->fcut[i]);
         record_release(gs->recs[i]);
+    }
     uint32_t carry = gs->rec_count - gs->enc_count;
     memmove(gs->recs, gs->recs + gs->enc_count, carry * sizeof(*gs->recs));
     gs->rec_count = carry;
@@ -2900,6 +2902,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
          * leads the next batch rather than being dropped with a request it
          * was never part of. */
         sink_dropped(s, SINK_DROP_TOO_LARGE, gs->enc_count);
+        memset(gs->fcut, 0, gs->enc_count); /* never sent: nothing went cut */
         batch_settled(gs);
         arm_timer(gs, wake);
         return false;
@@ -2931,6 +2934,7 @@ static void gcp_destroy(sink *s)
     if (gs->own_meta)
         gcemeta_free(gs->meta);
     free(gs->recs);
+    free(gs->fcut);
     free(gs->cfg_project);
     free(gs->cfg_cluster);
     free(gs->cfg_location);
@@ -3068,7 +3072,8 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     }
 
     gs->recs = calloc(gs->batch_entries, sizeof(*gs->recs));
-    if (!gs->recs)
+    gs->fcut = calloc(gs->batch_entries, sizeof(*gs->fcut));
+    if (!gs->recs || !gs->fcut)
         goto fail;
 
     if (is_grpc(gs)) {
@@ -3152,6 +3157,7 @@ fail:
     http_free(gs->http);
     grpc_free(gs->grpc);
     free(gs->recs);
+    free(gs->fcut);
     free(gs->cfg_project);
     free(gs->cfg_cluster);
     free(gs->cfg_location);
