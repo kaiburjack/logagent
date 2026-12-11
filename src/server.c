@@ -938,9 +938,22 @@ static void on_accept(void *ud, uint32_t events)
     }
 }
 
+/* Whether the peer has sent bytes that have not been read yet. The listener
+ * takes everything queued on it before any of it is read, so a connection
+ * from the same pass as a burst behind it has had no turn yet -- and a
+ * probe's whole request may be waiting in it. A peer that has hung up has
+ * nothing to say. */
+static bool has_unread(int fd)
+{
+    char    b;
+    ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n > 0;
+}
+
 /* The connection that was accepted longest ago and has not yet sent a whole
  * request: not one being answered, not one a handler has taken over, not a
- * stream. Nullptr when there is none. */
+ * stream, and not one whose request is waiting to be read. Nullptr when
+ * there is none. */
 static http_conn *oldest_silent(http_server *srv)
 {
     http_conn *oldest = nullptr;
@@ -948,7 +961,7 @@ static http_conn *oldest_silent(http_server *srv)
         http_conn *c = &srv->conns[i];
         if (!c->in_use || c->streaming || c->deferred || c->out.len)
             continue;
-        if (!oldest || c->hard_deadline_ms < oldest->hard_deadline_ms)
+        if ((!oldest || c->hard_deadline_ms < oldest->hard_deadline_ms) && !has_unread(c->fd))
             oldest = c;
     }
     return oldest;

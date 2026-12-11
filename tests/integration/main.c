@@ -7184,8 +7184,9 @@ static void scenario_batch_larger_than_the_destination_takes(void)
  * connection found no slot and was closed unanswered, and three of those
  * are a healthy agent restarted by its kubelet. The one that has waited
  * longest without asking for anything makes way -- for a probe, and for the
- * next silent connection too, so that holding the listener takes opening
- * connections faster than a probe can send a line. */
+ * next silent connection too, so that holding the listener takes asking for
+ * something: a probe that has sent its request is never the one to go,
+ * whether or not it has been read yet. */
 static void scenario_silent_connections_do_not_keep_a_probe_out(void)
 {
     enum { SILENT = 24 };

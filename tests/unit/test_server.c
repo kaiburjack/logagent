@@ -354,6 +354,61 @@ static void test_a_full_listener(void)
     metrics_reset();
 }
 
+/* A probe whose request is in its socket, with a burst of connections
+ * queued behind it: the listener takes the whole queue before it reads any
+ * of them, and with the table full the probe, accepted in the same
+ * millisecond as the rest and not yet read, looked as silent as they did --
+ * and was turned out by one of them. It has asked; it is answered, and the
+ * ones that said nothing make way. */
+static void test_a_probe_queued_before_a_burst(void)
+{
+    enum { SLOTS = 8, BURST = 2 * SLOTS };
+    metrics_reset();
+    g_stream = g_later = nullptr;
+    g_stream_closed    = false;
+
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    int  port = 21000 + (int)((getpid() + 11) % 2000);
+    char listen[32];
+    snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
+    http_server_config cfg = { .listen    = listen,
+                               .max_conns = SLOTS,
+                               .what      = "a test",
+                               .name      = "test" };
+    http_server       *srv = http_server_start_cfg(l, &cfg);
+    CHECK(srv != nullptr);
+    if (!srv) {
+        loop_free(l);
+        return;
+    }
+
+    /* Everything dialled, and the probe's request written, before the loop
+     * turns once. */
+    int probe = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
+    int burst[BURST];
+    for (int i = 0; i < BURST; i++)
+        burst[i] = dial(port, nullptr);
+    turn(l, 8);
+
+    char said[512];
+    CHECK(probe >= 0 && heard(probe, said, sizeof(said)) > 0 && strstr(said, " 200 ") != nullptr);
+    /* The probe's slot was never the one given up. */
+    CHECK(closed_for("silent") >= BURST + 1 - SLOTS);
+
+    for (int i = 0; i < BURST; i++)
+        if (burst[i] >= 0)
+            close(burst[i]);
+    if (probe >= 0)
+        close(probe);
+    turn(l, 4);
+    http_server_stop(srv);
+    loop_free(l);
+    metrics_reset();
+}
+
 /* Peers that asked and then stopped reading -- a scraper that hangs, or
  * anybody on the pod network who wants the probes to fail: each answer is
  * larger than the socket buffers, so every one of them is still being
@@ -519,6 +574,7 @@ static void test_what_is_ended_unanswered(void)
 void suite_server(void)
 {
     test_run("server/a-full-listener", test_a_full_listener);
+    test_run("server/a-probe-queued-before-a-burst", test_a_probe_queued_before_a_burst);
     test_run("server/peers-that-stop-reading", test_peers_that_stop_reading);
     test_run("server/what-is-ended-unanswered", test_what_is_ended_unanswered);
     test_run("server/a-vanished-peer-is-found-out", test_a_vanished_peer_is_found_out);
