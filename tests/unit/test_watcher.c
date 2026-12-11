@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -993,6 +994,41 @@ static void write_over(const char *path, const char *prefix, int lines)
     append_lines(path, prefix, 1, lines);
 }
 
+/* A file cut short in place and written again while it is read -- `: >`,
+ * copytruncate -- is read from its first byte again, and its entry's guard
+ * is taken again from what is there now. Kept from the content before the
+ * cut, the guard disowned the file at the next start, and everything read
+ * of it since the cut was read and sent again. */
+static void test_a_file_cut_while_read_keeps_its_own_guard(void)
+{
+    for (int births = 0; births < 2; births++) {
+        env v;
+        env_init(&v);
+        v.track = true;
+        append_lines(v.log, "first", 1, 3);
+        env_open(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3);
+        watcher_checkpoint(v.w);
+
+        write_over(v.log, "second", 5);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3 + 5);
+        watcher_checkpoint(v.w);
+        watcher_free(v.w);
+        checkpoint_close(v.cp);
+        if (!births)
+            forget_births(&v);
+
+        uint64_t before = shrinks();
+        env_open(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3 + 5);
+        CHECK_U64(shrinks() - before, 0);
+        env_done(&v);
+    }
+}
+
 /* A position is the file's it was taken from, and what the file held where
  * it was read says which one that is. A file at the same name with the same
  * number and longer than the position -- handed both while the agent was
@@ -1224,6 +1260,84 @@ static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
     CHECK_U64(watcher_deferred_count(v.w), 1);
 
     g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* A file waiting to be decided is owed whole from where it would start. The
+ * kubelet does not wait with it: the live log rotates, the rotation still
+ * waits, and the oldest rotation is deleted, as is a container's whole
+ * directory with its pod. What a deleted file held past its start was never
+ * read, and is counted and said like any other deleted file let go unread --
+ * not dropped from the table without a word. */
+static void test_a_waiting_file_deleted_is_counted(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+    append_lines(v.log, "first", 1, 4);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t first = (uint64_t)st.st_size;
+    char     rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-130000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "second", 1, 6);
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t second = (uint64_t)st.st_size;
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_scan(v.w);
+    /* Renamed is not deleted. */
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
+    CHECK_U64(watcher_deferred_count(v.w), 2);
+
+    CHECK(unlink(rotated) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, first);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, first + second);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* A waiting rotation the rules let go is read, and then deleted as any read
+ * file is: nothing is let go unread, and nothing is counted. */
+static void test_a_waiting_rotation_read_and_deleted_is_not_counted(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+    append_lines(v.log, "first", 1, 4);
+    env_open(&v, false);
+    pump(&v);
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-130000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "second", 1, 2);
+    watcher_scan(v.w);
+    CHECK_U64(watcher_deferred_count(v.w), 2);
+
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    g_verdict       = FILTER_ACCEPT;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    CHECK(unlink(rotated) == 0);
+    pump(&v);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
     env_done(&v);
 }
 
@@ -2140,7 +2254,7 @@ static void test_both_limits_are_said(void)
     g_verdict = FILTER_ACCEPT;
     watcher_scan(v.w);
     capture_end(&c);
-    CHECK_U64((uint64_t)captured(&c, "awaiting pod metadata"), 1);
+    CHECK_U64((uint64_t)captured(&c, "waiting to be decided"), 1);
     CHECK_U64((uint64_t)captured(&c, "file limit"), 1);
     unlink(c.path);
     env_done(&v);
@@ -3729,6 +3843,134 @@ static void test_a_dead_instances_open_group_is_closed_at_its_end(void)
     env_done(&v);
 }
 
+/* A container whose last output had no newline: the runtime writes it at
+ * the exit as a partial line, and nothing closes it. Once the next instance
+ * has a file, nothing will, and that line is the dead instance's last: it
+ * goes out at once, ahead of the next instance's lines. Held for the
+ * linger the old file is kept open for, it went out after them, cut. */
+static void test_a_dead_instances_last_partial_line_goes_first(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    FILE *f = fopen(v.log, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, TS " stdout F first\n" TS " stdout P last words\n");
+        fclose(f);
+    }
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "next", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    int last = -1, after = -1;
+    for (int i = 0; i < v.n; i++) {
+        if (last < 0 && strcmp(v.msg[i], "last words") == 0)
+            last = i;
+        if (after < 0 && strcmp(v.msg[i], "next-1") == 0)
+            after = i;
+    }
+    CHECK(last >= 0);
+    CHECK(after >= 0);
+    CHECK(last < after);
+    env_done(&v);
+}
+
+/* A group a fragment of the other stream opened inside is delivered before
+ * that fragment closes, and its acknowledgement may not carry the position
+ * past the fragment's first byte. Nor may it rest inside the group: a
+ * restart there read the group's tail with no head before it, and shipped
+ * it as a record of its own, after the whole trace was delivered. It rests
+ * where the group starts, and a restart reads the trace again, whole. */
+static void test_a_position_rests_outside_a_group_the_other_stream_crossed(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 10000;
+
+    FILE *f = fopen(v.log, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, TS " stdout F boom\n" TS " stderr P half-\n" TS " stdout F   at one\n" TS
+                      " stderr F rest\n" TS " stdout F next\n");
+        fclose(f);
+    }
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK(has_message(&v, "boom\n  at one"));
+    CHECK(has_message(&v, "half-rest"));
+    /* The group's sink takes it; the fragment's has not yet. */
+    for (int i = 0; i < v.nheld && i < v.n; i++)
+        if (strcmp(v.msg[i], "boom\n  at one") == 0)
+            source_ack(v.held[i].src, v.held[i].seq);
+    v.nheld = 0;
+
+    env_restart(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "  at one"), 0);
+    CHECK(has_message(&v, "half-rest"));
+    env_done(&v);
+}
+
+/* Multiline auto settles how a stream groups on the first line that shows it,
+ * for the life of the file, and the positions keep it so that a restart goes
+ * on grouping that way. A file the agent is behind on when it rotates settles
+ * it while it drains under its rotated name: kept there too, or a restart
+ * that resumes the drain decides again on the line it resumes on, and groups
+ * what it reads again differently from what it delivered. */
+static void test_a_rotated_files_voice_is_kept(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_AUTO;
+    r.flush_timeout_ms = 10000;
+
+    append_lines(v.log, "hello", 1, 1);
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    watcher_checkpoint(v.w); /* its entry, with no voice yet */
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "next", 1, 1);
+    watcher_scan(v.w);
+    FILE *f = fopen(rotated, "ae");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, TS " stdout F Error: boom\n" TS " stdout F     at f (/app/x.js:1:1)\n" TS
+                      " stdout F 2026-12-11T10:00:01.000Z info: request failed\n");
+        fclose(f);
+    }
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    struct stat st;
+    uint8_t     lock[2] = { 0, 0 };
+    uint64_t    at[2]   = { 0, 0 };
+    CHECK(stat(rotated, &st) == 0);
+    CHECK(checkpoint_voices(v.cp, st.st_dev, st.st_ino, 0, lock, at));
+    CHECK(lock[0] != 0);
+    env_done(&v);
+}
+
 /* The sinks are told to send what they hold once the file waited for is
  * spent -- once a wait. A line written to that file after the rename, and
  * read after the sinks were told, is part of what the wait is for: they are
@@ -3885,6 +4127,8 @@ void suite_watcher(void)
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
     test_run("watcher/a-position-is-its-own-files", test_a_position_is_its_own_files);
+    test_run("watcher/a-file-cut-while-read-keeps-its-own-guard",
+             test_a_file_cut_while_read_keeps_its_own_guard);
     test_run("watcher/filtered-containers-rotation-is-not-drained",
              test_a_filtered_containers_rotation_is_not_drained);
     test_run("watcher/discarded-containers-rotation-stays-discarded",
@@ -3950,6 +4194,9 @@ void suite_watcher(void)
              test_a_quiet_rotated_file_is_read_to_its_end_before_it_is_closed);
     test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",
              test_an_unreadable_directory_keeps_only_its_own_waiting);
+    test_run("watcher/a-waiting-file-deleted-is-counted", test_a_waiting_file_deleted_is_counted);
+    test_run("watcher/a-waiting-rotation-read-and-deleted-is-not-counted",
+             test_a_waiting_rotation_read_and_deleted_is_not_counted);
     test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",
              test_a_discarded_file_is_not_waiting_on_metadata);
     test_run("watcher/an-unreadable-directory-holds-back-only-its-own",
@@ -3976,6 +4223,11 @@ void suite_watcher(void)
     test_run("watcher/a-wait-ends-in-the-pass-that-ends-it", test_a_wait_ends_in_the_pass_that_ends_it);
     test_run("watcher/a-dead-instances-open-group-is-closed-at-its-end",
              test_a_dead_instances_open_group_is_closed_at_its_end);
+    test_run("watcher/a-dead-instances-last-partial-line-goes-first",
+             test_a_dead_instances_last_partial_line_goes_first);
+    test_run("watcher/a-rotated-files-voice-is-kept", test_a_rotated_files_voice_is_kept);
+    test_run("watcher/a-position-rests-outside-a-group-the-other-stream-crossed",
+             test_a_position_rests_outside_a_group_the_other_stream_crossed);
     test_run("watcher/a-late-line-is-asked-for-too", test_a_late_line_is_asked_for_too);
     test_run("watcher/the-sinks-are-told-in-the-pass-that-spends-the-file",
              test_the_sinks_are_told_in_the_pass_that_spends_the_file);

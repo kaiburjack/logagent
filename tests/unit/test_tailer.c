@@ -450,6 +450,47 @@ static void test_flush_emits_each_streams_partial(void)
     tailer_free(&t);
 }
 
+/* A file nothing will be written to again -- an earlier instance's, once
+ * the next has one -- ends in a partial line when the container's last
+ * output had no newline: containerd and CRI-O write it so at the exit.
+ * Nothing will close it, and nothing cut it. At the file's end it is the
+ * line it is, whole: not truncated, not counted as cut by the size limit. */
+static void test_a_finished_files_partial_line_is_whole(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    source *src = feed(&t, TS " stdout F first\n" TS " stdout P last words\n");
+    CHECK_U64((uint64_t)s.n, 1);
+    src->finished = true;
+    src->eof      = true;
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    if (s.n == 2) {
+        CHECK_STR(s.msg[1], "last words");
+        CHECK(!s.truncated[1]);
+    }
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+
+    /* And closed first -- the file let go of before its end was flushed --
+     * the same. */
+    tailer_for(&t, &s, nullptr);
+    src = feed(&t, TS " stdout P last words\n");
+    src->finished = true;
+    close(src->fd);
+    src->fd = -1;
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    if (s.n == 1) {
+        CHECK_STR(s.msg[0], "last words");
+        CHECK(!s.truncated[0]);
+    }
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* An open group on a file that is *not* going away -- the shutdown flush over
  * a live source -- stays open: the head of a trace whose frames are not read
  * yet. Shipped, it went out alone and the frames after the restart as a
@@ -1336,6 +1377,42 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     tailer_free(&t);
 }
 
+/* The same with no event read yet: the loop runs the work pass before it
+ * reads inotify, so after a stall -- a timer callback that waited on the
+ * disk -- the frame is in the file and nothing has said so. The file says
+ * so: it is longer than what was read of it. */
+static void test_flush_expired_asks_the_file(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    char    path[64];
+    source *src = feed_file(&t, TS " stdout F head\n", path);
+    CHECK(src->join_active);
+    CHECK(src->eof && !src->maybe_more);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    const char *more = TS " stdout F   frame\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+
+    CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 0);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "head\n  frame");
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    unlink(path);
+    tailer_free(&t);
+}
+
 /* max_lines 1 makes every line a record, refused or not. The flush that
  * closes the group as it opens is refused: the next line, a continuation,
  * ships that group first and opens its own, rather than joining it past
@@ -1574,6 +1651,8 @@ void suite_tailer(void)
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
+    test_run("tailer/a-finished-files-partial-line-is-whole",
+             test_a_finished_files_partial_line_is_whole);
     test_run("tailer/flush-keeps-a-live-files-group", test_flush_keeps_a_live_files_group);
     test_run("tailer/safe-end-bounds-a-group-on-the-fragments-stream",
              test_safe_end_bounds_a_group_on_the_fragments_stream);
@@ -1587,6 +1666,7 @@ void suite_tailer(void)
     test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
     test_run("tailer/flush-expired-waits-for-lines-still-in-the-file",
              test_flush_expired_waits_for_lines_still_in_the_file);
+    test_run("tailer/flush-expired-asks-the-file", test_flush_expired_asks_the_file);
     test_run("tailer/a-group-at-its-caps-takes-no-line", test_a_group_at_its_caps_takes_no_line);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);

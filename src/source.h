@@ -256,6 +256,10 @@ struct source {
      * from its start. */
     uint8_t  guard[SOURCE_GUARD];
     uint8_t  guard_len;
+    /* How many times this source found its file cut short in place and read
+     * it again from its start: what it read before is no longer there, and
+     * nor is anything a guard was taken from (checkpoint_update). */
+    uint32_t cuts;
     bool     read_failed; /* the last read failed; see tailer_pump */
     bool     maybe_more; /* inotify or a short read says there may be more */
     bool     retired;    /* path no longer resolves here: drain, then close */

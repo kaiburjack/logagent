@@ -145,11 +145,14 @@ uint32_t watcher_flush(watcher *w);
  * one is read to its size as of this call and no further: what a container
  * wrote before the stop is sent by this process -- on a node that does not
  * come back, by nobody else -- and what it writes after waits for the next
- * start. watcher_drain_left() is what is still to read of that; and once the
+ * start. watcher_drain_left() is what is still to read of that;
+ * watcher_drain_groups() whether a multiline group read to there closes by
+ * its timeout before `until`, which the reading waits for; and once the
  * sinks are done, watcher_drain_end() counts what deleted files still held
  * unsent, which no next start finds. */
 void     watcher_drain_begin(watcher *w);
 uint64_t watcher_drain_left(const watcher *w);
+bool     watcher_drain_groups(const watcher *w, uint64_t until);
 void     watcher_drain_end(watcher *w);
 
 /* Installs the multiline rule resolver the tailer consults per line. */

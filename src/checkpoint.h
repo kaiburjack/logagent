@@ -123,6 +123,11 @@ bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birt
  * still holds bytes nobody has acknowledged: the source knows the file by the
  * name it was adopted at, the table may already know it by the rotated one,
  * and the position has to follow the file rather than the name. */
+/* The same for a source: its position, and the voices multiline auto settled
+ * on while it drained (checkpoint_voices), which a restart that resumes the
+ * drain has to group by as this run did. */
+bool checkpoint_update_kept(checkpoint *cp, const source *src);
+
 bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 uint64_t offset);
 

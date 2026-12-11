@@ -2937,7 +2937,7 @@ static void read_to_the_stop(agent *a, uint64_t until)
     watcher_drain_begin(a->watcher);
     loop_set_work(a->loop, nullptr, nullptr);
     uint64_t left = watcher_drain_left(a->watcher);
-    while (left) {
+    while (left || watcher_drain_groups(a->watcher, until)) {
         uint64_t now  = now_mono_ms();
         bool     more = watcher_work(a->watcher);
         for (unsigned i = 0; i < a->sink_count; i++)
@@ -2946,12 +2946,15 @@ static void read_to_the_stop(agent *a, uint64_t until)
         for (unsigned i = 0; i < a->retiring_count; i++)
             sink_tick(a->retiring[i].s, now);
         left = watcher_drain_left(a->watcher);
-        if (!left)
+        /* Read to the end, a multiline group read whole closes by its own
+         * timeout, a moment later, and goes out with the rest. */
+        if (!left && !watcher_drain_groups(a->watcher, until))
             break;
         if (now_mono_ms() >= until) {
-            log_warn("shutdown: %llu byte(s) written before the stop are not read; the next "
-                     "start reads them",
-                     (unsigned long long)left);
+            if (left)
+                log_warn("shutdown: %llu byte(s) written before the stop are not read; the "
+                         "next start reads them",
+                         (unsigned long long)left);
             break;
         }
         if (loop_run_once(a->loop, more ? 0 : 50) != 0)

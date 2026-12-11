@@ -1714,6 +1714,93 @@ static void scenario_multiline_stop_keeps_an_open_trace(void)
     env_done(&e);
 }
 
+/* A stop reads what was written before it, and a trace read whole is a
+ * group still open: closed by its timeout a moment later, as it would have
+ * been, and sent with the rest -- the one chance to send it, on a node that
+ * does not come back. Kept, the container's last record -- its shutdown
+ * message, its final exception -- was read and never sent. */
+static void scenario_multiline_stop_sends_a_trace_read_whole(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: java\n"
+               "    flush_timeout: 1s\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n"
+               "shutdown: { drain_timeout: 8s }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: last words");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:3)");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 3, 5000));
+    env_stop(&e);
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 1);
+    CHECK(find_message(&l, "java.lang.RuntimeException: last words\n\tat "
+                           "com.example.A.run(A.java:12)\n\tat "
+                           "com.example.Main.main(Main.java:3)") != nullptr);
+    it_free_lines(&l);
+    free(log);
+    env_done(&e);
+}
+
+/* Unless the file went on after the stop began: what follows may be the
+ * group's next frames, which this run does not read. Closed by its timeout,
+ * the trace went out without them, and they came back at the next start as
+ * a record of their own. Kept, the next start reads the trace whole. */
+static void scenario_multiline_stop_keeps_a_trace_its_file_went_on_with(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: java\n"
+               "    flush_timeout: 1s\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n"
+               "shutdown: { drain_timeout: 8s }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1, 5000));
+    CHECK(it_signal(&e.proc, SIGTERM) == 0);
+    it_sleep_ms(300);
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    CHECK(it_wait(&e.proc, 10000) == 0);
+
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+    env_start_config(&e);
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(find_message(&l, "java.lang.RuntimeException: boom\n\tat "
+                               "com.example.A.run(A.java:12)") != nullptr);
+        CHECK(find_message(&l, "\tat com.example.A.run(A.java:12)") == nullptr);
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* Multiline auto settles on how a stream groups from the first line that
  * shows it, for the life of the file -- and a restart goes on grouping that
  * way. The run before saw a Node error first and grouped Node's way: every
@@ -9276,6 +9363,68 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
             *slash = '\0';
     }
     it_rmtree(pod);
+
+    env_stop(&e);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 1);
+
+    it_stub_stop(&loki);
+    free(b);
+    env_done(&e);
+}
+
+/* The same for a deleted file the agent had read to its end before it
+ * went -- what the queue held was all it had -- and closed once it had
+ * lingered: its position is gone with the file, and its records wait in the
+ * queue for a destination that is down. The stop drops them, and says what
+ * went with the file. Left out because its descriptor was closed, it was
+ * counted only as dropped at shutdown, which the next start reads again --
+ * except that no next start finds it. */
+static void scenario_a_stop_counts_a_deleted_file_already_closed(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(b, 50, "read whole before it was deleted");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  rotated_linger: 500ms\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100\n"
+               "    batch_timeout: 200ms\n"
+               "    queue_records: 100\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: 1s }\n",
+               port);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
+
+    char pod[400];
+    snprintf(pod, sizeof(pod), "%s", b);
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(pod, '/');
+        if (slash)
+            *slash = '\0';
+    }
+    it_rmtree(pod);
+    /* Past the linger, and a scan: closed, its position forgotten. */
+    it_sleep_ms(3000);
 
     env_stop(&e);
     CHECK_U64(agent_count(&e, "was deleted, and"), 1);
@@ -20757,6 +20906,97 @@ out:
     env_done(&ce);
 }
 
+/* A file the last run's rules discarded everything from is marked, and a
+ * restart that waits for the control plane's word meets the mark. Waiting,
+ * it lifts nothing: the mark stays where it was written -- a crash then
+ * leaves the mark, not a position that would read what the rules were
+ * discarding -- and nothing says the file is read again. Once the word
+ * comes and the rules still discard it, it stays marked, and said nothing.
+ * Taken as a lift, the restart said "reading again: the rules can deliver
+ * from it now" for a file it did not read, and put a position in the mark's
+ * place. */
+static void scenario_cp_a_marked_file_waits_marked(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+    it_stub api;
+    int     api_port = next_port();
+    replica_api(&ce, &api, api_port, "api", "", 70, LC_LIST_AT("70", ""));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int         fan = next_port();
+    it_proc     cp  = { 0 };
+    int         tel = 0;
+    char       *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    const char *level = g_agent_level;
+    if (cp_start_at(&ce, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 1s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "  sink_annotation: \"\"\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {namespace: kube-system}, sinks: [out] }\n"
+               "  - { match: {}, action: drop }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    write_lines(log, 2, "discarded");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
+    CHECK(wait_file_holds(e.positions, "skip ", 5000));
+    env_stop(&e);
+    it_kill(&cp);
+
+    write_lines(log, 3, "while the agent was down");
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    it_sleep_ms(1000); /* five flushes */
+    CHECK(!wait_said(&e, "again: the rules can deliver", 100));
+    char *held = it_read_file(e.positions);
+    CHECK(held && strstr(held, "skip ") != nullptr);
+    free(held);
+
+    if (cp_start_at(&ce, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    bool decided = false;
+    for (int i = 0; i < 100 && !decided; i++) {
+        decided = metric_now(e.port, "logagent_files_deferred") == 0 &&
+                  metric_now(e.port, "logagent_files_unrouted") == 1;
+        if (!decided)
+            it_sleep_ms(100);
+    }
+    CHECK(decided);
+    CHECK(!wait_said(&e, "again: the rules can deliver", 300));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+out:
+    g_agent_level = level;
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+    env_done(&ce);
+}
+
 /* No configured rule matches the file: read, every record would be dropped
  * as unrouted. */
 static void scenario_cp_a_file_waits_for_the_control_planes_rules(void)
@@ -31154,6 +31394,10 @@ int main(int argc, char **argv)
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
     test_run("multiline stop keeps an open trace", scenario_multiline_stop_keeps_an_open_trace);
+    test_run("multiline stop sends a trace read whole",
+             scenario_multiline_stop_sends_a_trace_read_whole);
+    test_run("multiline stop keeps a trace its file went on with",
+             scenario_multiline_stop_keeps_a_trace_its_file_went_on_with);
     test_run("multiline auto restart keeps its voice",
              scenario_multiline_auto_restart_keeps_its_voice);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
@@ -31536,6 +31780,7 @@ int main(int argc, char **argv)
              scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules);
     test_run("cp a file waits for the control plane's rules",
              scenario_cp_a_file_waits_for_the_control_planes_rules);
+    test_run("cp a marked file waits marked", scenario_cp_a_marked_file_waits_marked);
     test_run("cp a file the configured rules drop waits for the control plane's",
              scenario_cp_a_file_the_configured_rules_drop_waits);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
@@ -31694,6 +31939,8 @@ int main(int argc, char **argv)
              scenario_a_stop_sends_what_was_written_before_it);
     test_run("a stop counts what a deleted file takes with it",
              scenario_a_stop_counts_what_a_deleted_file_takes_with_it);
+    test_run("a stop counts a deleted file already closed",
+             scenario_a_stop_counts_a_deleted_file_already_closed);
     test_run("killed with several batches in flight", scenario_killed_with_batches_in_flight);
     test_run("loki: an outage behind several batches in flight",
              scenario_loki_outage_behind_lanes);

@@ -80,8 +80,13 @@ static bool contains(const char *haystack, const char *needle)
  * to a file that refuses every byte. */
 static void test_a_failed_write_takes_what_was_buffered_with_it(void)
 {
+#ifdef __linux__
+    /* Linux's, and the case needs a file that refuses writes: missing
+     * there, the test fails rather than pass without running. */
+    CHECK(access("/dev/full", W_OK) == 0);
+#endif
     if (access("/dev/full", W_OK) != 0)
-        return; /* Linux's; the case needs a file that refuses writes */
+        return;
     setup();
     sink *s = sink_stdout_new("out", "/dev/full", 8, 1u << 20);
     CHECK(s != nullptr);

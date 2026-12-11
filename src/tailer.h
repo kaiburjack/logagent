@@ -217,11 +217,17 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms);
  * or its container's next instance started -- and been drained to its end.
  * The next entry, which is what normally closes a group, starts the
  * successor file instead, so there is nothing to wait for and nothing is
- * counted as cut. Partial-line residue is left alone: a write racing the
- * rename can still complete it, which the linger before tailer_flush()
- * allows for. Returns false when the emission was refused, so the caller
- * comes back. */
+ * counted as cut. A finished file's open fragments go too, whole: its
+ * container writes to it no more, and its last line, written as a partial
+ * one when that output had no newline, ends there. A rotated file's
+ * partial-line residue is left alone: a write racing the rename can still
+ * complete it, which the linger before tailer_flush() allows for. Returns
+ * false when the emission was refused, so the caller comes back. */
 bool tailer_flush_eof(tailer *t, source *src);
+
+/* Whether a finished file holds its container's last line unended: a
+ * fragment tailer_flush_eof() delivers whole. */
+bool tailer_last_line_open(const source *src);
 
 /* Flushes every kind of half-assembled state as records. Used when a file is
  * retired so a container's last, unterminated entry is not silently lost.

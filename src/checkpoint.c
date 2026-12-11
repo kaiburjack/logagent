@@ -22,7 +22,10 @@
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
-#define CHECKPOINT_GUARDS_MAGIC "logagent-guards 1"
+#define CHECKPOINT_GUARDS_MAGIC "logagent-guards 2"
+/* Lines that do not name their file: what an entry was when they were
+ * written says nothing about what it is now, and they are not read. */
+#define CHECKPOINT_GUARDS_MAGIC_1 "logagent-guards 1"
 
 /* What stands where an offset would, on the line of a file the rules were
  * discarding everything from. A word rather than a sentinel number: an older
@@ -54,11 +57,14 @@ typedef struct {
     uint8_t  voice[2];    /* the source's ml_auto */
     uint64_t voice_at[2]; /* and its ml_auto_at */
     /* What the file held before guard_at, as read there: guard_len bytes,
-     * hashed. Taken once, from the first look that has read any; see
-     * checkpoint_disowns(). */
+     * hashed. Taken from the first look that has read any, and again when
+     * what it was taken from is gone: the file cut and read from its start
+     * (guard_cuts, the source's count of that when it was taken), or the
+     * entry following its number to another name. See checkpoint_disowns(). */
     uint64_t guard_at;
     uint64_t guard_hash;
     uint8_t  guard_len;
+    uint32_t guard_cuts;
 } cp_entry;
 
 struct checkpoint {
@@ -445,6 +451,27 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
     return true;
 }
 
+/* Takes the source's voices onto its entry. */
+static void take_voices(checkpoint *cp, cp_entry *e, const source *src)
+{
+    for (int s = 0; s < 2; s++) {
+        if (e->voice[s] != src->ml_auto[s] || e->voice_at[s] != src->ml_auto_at[s]) {
+            e->voice[s]      = src->ml_auto[s];
+            e->voice_at[s]   = src->ml_auto_at[s];
+            cp->dirty        = true;
+            cp->voices_dirty = true;
+        }
+    }
+}
+
+bool checkpoint_update_kept(checkpoint *cp, const source *src)
+{
+    if (!checkpoint_update_position(cp, src->dev, src->ino, src->birth_ns, src->safe_offset))
+        return false;
+    take_voices(cp, find(cp, src->dev, src->ino, src->birth_ns), src);
+    return true;
+}
+
 bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
                         uint64_t size, uint64_t *at)
 {
@@ -477,22 +504,44 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
     cp->dirty = true;
 }
 
+/* Drops what an entry's guard said, on disk too at the next write. */
+static void drop_guard(checkpoint *cp, cp_entry *e)
+{
+    if (!e->guard_len)
+        return;
+    e->guard_len     = 0;
+    cp->guards_dirty = true;
+}
+
+/* The entry is the file at `path` from here on. Its guard was taken at the
+ * other name: from another file handed the number, or from this one before
+ * it was renamed -- and the next read takes one again (checkpoint_update),
+ * where kept it could disown the file the entry names now. A failed copy
+ * leaves the old name, and the entry as it was. */
+static void point_at(checkpoint *cp, cp_entry *e, const char *path)
+{
+    if (e->path && strcmp(e->path, path) == 0)
+        return;
+    char *dup = strdup(path);
+    if (!dup)
+        return;
+    free(e->path);
+    e->path   = dup;
+    cp->dirty = true;
+    drop_guard(cp, e);
+}
+
 void checkpoint_update(checkpoint *cp, const source *src)
 {
     cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
-    if (e)
+    if (e) {
         learn_identity(cp, e, src->dev, src->birth_ns);
-    if (e && e->path && src->path && strcmp(e->path, src->path) != 0) {
         /* The inode is now reachable at a different name. checkpoint_gc()
          * identifies a stale entry by stat()ing its path, so an entry left
          * pointing at the old name is either collected while still live or
          * kept forever, depending on what took that name over. */
-        char *dup = strdup(src->path);
-        if (dup) {
-            free(e->path);
-            e->path   = dup;
-            cp->dirty = true;
-        }
+        if (src->path)
+            point_at(cp, e, src->path);
     }
     if (!e) {
         e = insert(cp, src->dev, src->ino, src->birth_ns, src->safe_offset, src->path, false);
@@ -500,23 +549,20 @@ void checkpoint_update(checkpoint *cp, const source *src)
             return;
         cp->dirty = true;
     }
+    /* The bytes before any offset of a file that is only ever appended to
+     * are what they were when they were read, and any one guard says what
+     * the file is -- until it is cut and written again, when they are not
+     * there any more. */
+    if (e->guard_len && e->guard_cuts != src->cuts)
+        drop_guard(cp, e);
     if (!e->guard_len && src->guard_len) {
-        /* Once: the bytes before any offset of a file that is only ever
-         * appended to are what they were when they were read, and any one
-         * guard says what the file is. */
         e->guard_at      = src->read_offset;
         e->guard_len     = src->guard_len;
         e->guard_hash    = guard_hash(src->guard, src->guard_len);
+        e->guard_cuts    = src->cuts;
         cp->guards_dirty = true;
     }
-    for (int s = 0; s < 2; s++) {
-        if (e->voice[s] != src->ml_auto[s] || e->voice_at[s] != src->ml_auto_at[s]) {
-            e->voice[s]      = src->ml_auto[s];
-            e->voice_at[s]   = src->ml_auto_at[s];
-            cp->dirty        = true;
-            cp->voices_dirty = true;
-        }
-    }
+    take_voices(cp, e, src);
     if (e->skip) {
         /* Being read again is the end of the mark's usefulness: it has already
          * put this adoption at the file's end, and what it holds now is an
@@ -565,11 +611,7 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
      * one the file was last seen at. A failed copy leaves the old name in
      * place, and a mark that does not match is simply not honoured -- the file
      * is read from the start instead, which is the safe half of the trade. */
-    char *dup = strdup(path);
-    if (dup) {
-        free(e->path);
-        e->path = dup;
-    }
+    point_at(cp, e, path);
     if (!e->skip || owes(e))
         cp->urgent = true;
     e->skip   = true;
@@ -608,6 +650,8 @@ void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint
         return;
     }
     learn_identity(cp, e, dev, birth);
+    /* The name the position is looked up by, as for a mark. */
+    point_at(cp, e, path);
     if (e->skip) {
         /* The lift: a decision as much as the mark was, and one a restart
          * that still found the mark would undo -- reading the file from
@@ -654,14 +698,8 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
         cp->urgent = true;
     else if (e->offset == owed->from && e->path && strcmp(e->path, path) == 0)
         return;
-    if (!e->path || strcmp(e->path, path) != 0) {
-        /* The name it is checked against, as for a mark. */
-        char *dup = strdup(path);
-        if (dup) {
-            free(e->path);
-            e->path = dup;
-        }
-    }
+    /* The name it is checked against, as for a mark. */
+    point_at(cp, e, path);
     e->skip   = true;
     e->offset = owed->from;
     e->until  = owed->until;
@@ -989,19 +1027,22 @@ static bool write_voices(checkpoint *cp)
                         "a restart may group what it reads again differently");
 }
 
+/* A guard and the name of the file it was taken from: read back, it is that
+ * file's entry's, and no other's. */
 static bool guard_line(FILE *f, const cp_entry *e)
 {
-    return !e->guard_len ||
-           fprintf(f, "%llu %llu %llu %llu %u %016llx\n", (unsigned long long)e->dev,
+    return !e->guard_len || !e->path ||
+           fprintf(f, "%llu %llu %llu %llu %u %016llx %s\n", (unsigned long long)e->dev,
                    (unsigned long long)e->ino, (unsigned long long)e->birth,
                    (unsigned long long)e->guard_at, (unsigned)e->guard_len,
-                   (unsigned long long)e->guard_hash) >= 0;
+                   (unsigned long long)e->guard_hash, e->path) >= 0;
 }
 
-/* The guards, in `<path>.guards`: taken once in a file's life, and written
- * then, and when an entry that had one goes -- before the positions, so a
- * guard that answered for a file the positions no longer name is gone from
- * disk before a position for the next file handed its number is on it. */
+/* The guards, in `<path>.guards`: taken about once in a file's life, and
+ * written then, and when an entry that had one goes -- before the positions,
+ * so a guard that answered for a file the positions no longer name is gone
+ * from disk before a position for the next file handed its number is on it.
+ * When they cannot be written the file is removed instead (checkpoint_flush). */
 static bool write_guards(checkpoint *cp)
 {
     return write_beside(cp, ".guards", CHECKPOINT_GUARDS_MAGIC, guard_line,
@@ -1028,18 +1069,27 @@ static void load_guards(checkpoint *cp)
         buf_free(&path);
         return;
     }
-    char line[256];
-    bool ok = fgets(line, sizeof(line), f) &&
-              strncmp(line, CHECKPOINT_GUARDS_MAGIC "\n", sizeof(CHECKPOINT_GUARDS_MAGIC)) == 0;
-    while (ok && fgets(line, sizeof(line), f)) {
+    static char line[PATH_MAX + 160];
+    bool        ok = fgets(line, sizeof(line), f) != nullptr;
+    bool        named =
+        ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC "\n", sizeof(CHECKPOINT_GUARDS_MAGIC)) == 0;
+    ok = named || (ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC_1 "\n",
+                                 sizeof(CHECKPOINT_GUARDS_MAGIC_1)) == 0);
+    while (named && fgets(line, sizeof(line), f)) {
         unsigned long long dev, ino, birth, at, hash;
         unsigned           len;
-        if (sscanf(line, "%llu %llu %llu %llu %u %llx", &dev, &ino, &birth, &at, &len, &hash) !=
-                6 ||
-            len == 0 || len > SOURCE_GUARD || at < len)
+        int                name = 0;
+        if (sscanf(line, "%llu %llu %llu %llu %u %llx %n", &dev, &ino, &birth, &at, &len, &hash,
+                   &name) != 6 ||
+            name == 0 || len == 0 || len > SOURCE_GUARD || at < len)
             continue;
+        size_t end = strlen(line);
+        while (end && (line[end - 1] == '\n' || line[end - 1] == '\r'))
+            line[--end] = '\0';
         cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
-        if (!e)
+        /* The entry's own, or nobody's: a version that forgot its entries
+         * and made them again left this line behind for another file. */
+        if (!e || !e->path || strcmp(e->path, line + name) != 0)
             continue;
         e->guard_at   = at;
         e->guard_len  = (uint8_t)len;
@@ -1099,6 +1149,24 @@ static void load_voices(checkpoint *cp)
     buf_free(&path);
 }
 
+/* The guards file taken away, when it could not be written: one that says
+ * what an entry that went said would disown the next file handed its number
+ * at the next start, where without it every entry resumes as one without a
+ * guard. False only when it is there still. */
+static bool drop_guards_file(const checkpoint *cp)
+{
+    buf path = BUF_INIT;
+    bool ok  = buf_printf(&path, "%s.guards", cp->path) == 0 &&
+              (unlink(path.p) == 0 || errno == ENOENT);
+    if (!ok) {
+        log_error("checkpoint: cannot remove %s: %s; the positions wait until it is written",
+                  path.p ? path.p : cp->path, path.p ? strerror(errno) : "out of memory");
+        metric_inc(cp->m_write_failures);
+    }
+    buf_free(&path);
+    return ok;
+}
+
 int checkpoint_flush(checkpoint *cp)
 {
     cp->urgent = false;
@@ -1116,6 +1184,8 @@ int checkpoint_flush(checkpoint *cp)
         cp->voices_dirty = false;
     if (cp->guards_dirty && write_guards(cp))
         cp->guards_dirty = false;
+    else if (cp->guards_dirty && !drop_guards_file(cp))
+        return -1; /* a guard left on disk must not meet the position after it */
     if (!cp->dirty)
         return cp->voices_dirty || cp->guards_dirty ? -1 : 0;
 

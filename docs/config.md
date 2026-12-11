@@ -1989,7 +1989,10 @@ position is dropped when tailing stops, and when the rules match the container a
 begins at the end of the file as it is then. Lifting a rule therefore gives you what the container
 writes from that moment on, never a backlog of what you had asked to throw away. The one gap that
 follows is the window between the rule changing and the next scan (`input.scan_interval`), whose
-lines are not collected.
+lines are not collected. A rule lifted while the agent is down widens it to the restart: the mark
+records that the file was being discarded, not when that ended, so reading begins at the end of
+the file as the restarted agent first finds it, and what the container wrote between the lift and
+then is not collected.
 
 What was read before the rule is still delivered, and until a sink has acknowledged it the file's
 entry says what is owed: a *stop*, holding where those records begin and where the reading
@@ -2563,10 +2566,13 @@ silently collect nothing forever; conflating it with "yes" would collect logs yo
 asked not to.
 
 So an undecidable filter **defers** the file. The offset it would have started from is recorded
-at that moment and used when the file is finally adopted, which is what makes waiting free: a
-file already on disk at startup still begins at its end, and one that appeared while we were
-running still begins at byte zero, however late the decision arrives. Watch
-`logagent_files_deferred` to see how many are waiting.
+at that moment and used when the file is finally adopted, so a late decision reads what an early
+one would have: a file already on disk at startup still begins at its end, and one that appeared
+while we were running still begins at byte zero. A container's rotated logs wait with it. Watch
+`logagent_files_deferred` to see how many are waiting. The kubelet does not wait: a file it
+deletes while it waits — the oldest rotation of a busy container, or a deleted pod's — takes what
+it held unread with it, and that is said at `warn` and counted in
+`logagent_deleted_bytes_abandoned_total`.
 
 Routing does the opposite and never waits: an undecidable route rule simply does not match, so
 a record falls through to the next rule instead of being held up by enrichment. The one wait is
@@ -2842,7 +2848,10 @@ records with every line in one of them. A file that rotates away closes its last
 moment the drain reaches end of file — the next line lives in the successor file, so there is
 nothing to wait for. So does a crashed container's file once its next instance has a file of
 its own: the trace it died in is shipped whole, at once, and the new instance's lines follow
-it. Groups never span the boundary between `stdout` and `stderr`.
+it. So does its last line when that output had no newline -- a prompt, a progress bar, an
+`echo -n` -- which the runtime writes as a partial line nothing will complete: it goes out as
+the line it is, ahead of the new instance's, and not marked `log.truncated`. Groups never span
+the boundary between `stdout` and `stderr`.
 
 `logagent_multiline_cut_total` counts the joins these limits end: a group of more than one
 line closed by the timeout or by a cap rather than by its next entry. A group of one line
@@ -2889,7 +2898,11 @@ new agent waiting for the old one never is.
 A stop (SIGTERM) takes up no more files and reads each open one to where it ended when the stop
 began, with the sinks sending: the agent stops after the workloads it reads, so their last lines
 are in the files by then, and on a node that does not come back this is the one chance to send
-them. The reading has three quarters of `shutdown.drain_timeout` at most; the sinks then have the
+them. A multiline group read to that end is the container's last record, and its `flush_timeout`
+closes it as it would have, a moment later, for it to go with the rest — unless the timeout falls
+outside the reading's share of the stop, or the file went on after the stop began, when what
+follows may be the group's next frames: then it is kept, and the next start reads it again,
+whole. The reading has three quarters of `shutdown.drain_timeout` at most; the sinks then have the
 rest to send what was read, and what they still hold at the end is put down
 (`dropped{reason="shutdown"}`) for the next start to read again. Then the positions are written.
 What was written after the stop began, or not read in time, waits on disk for the next start.
@@ -2963,7 +2976,10 @@ told apart by what it holds: each position keeps a guard, the 32 bytes the run t
 before some offset of the file, hashed, in `<checkpoint.path>.guards`. A file only ever appended
 to holds those bytes there for as long as it exists, so a file as long as that offset that holds
 others is not the one recorded, and is read from byte zero too. A position is given a birth, and
-a guard, by a run that reads its file, never by finding a file at its name.
+a guard, by a run that reads its file, never by finding a file at its name — and the guard again
+when the run finds the file cut and written again in place, or follows its number to another
+name, because what it was taken from is not there any more. Each guard names its file, and is
+read back for that file's position only.
 
 `logagent_file_shrinks_total` counts all three, and every such file says so at `warn`:
 
@@ -3031,7 +3047,8 @@ nobody is reading when it matters:
   the agent among them, and loses the backlog anyway. `0` keeps them all.
   A deleted file whose reads fail is closed too, once quiet, with what it held
   past the failure, and that is counted here as well -- as it is for one
-  closed while still on the node and deleted before a scan finds it again.
+  closed while still on the node and deleted before a scan finds it again, and
+  for one deleted while it waited to be decided (logagent_files_deferred).
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
 

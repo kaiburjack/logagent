@@ -10,10 +10,13 @@
  * zero and deliver exactly the backlog the decision refused.
  */
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "checkpoint.h"
@@ -269,6 +272,177 @@ static void test_a_guard_says_whose_position_it_is(void)
         checkpoint_close(cp);
     }
     unlink(log);
+    scratch_done(path);
+}
+
+/* A source for `log` that has read `text` to its end, its guard the last of it. */
+static void update_read(checkpoint *cp, const char *log, dev_t dev, ino_t ino, const char *text)
+{
+    size_t  len = strlen(text);
+    source *s   = src_at(log, dev, ino, len);
+    if (!s)
+        return;
+    s->read_offset = len;
+    memcpy(s->guard, text + len - SOURCE_GUARD, SOURCE_GUARD);
+    s->guard_len = SOURCE_GUARD;
+    checkpoint_update(cp, s);
+    source_release(s);
+}
+
+static bool disowns_as(checkpoint *cp, const char *log, dev_t dev, ino_t ino)
+{
+    struct stat st;
+    int         fd = open(log, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    uint64_t at = 0;
+    bool     d  = checkpoint_disowns(cp, dev, ino, 0, fd, (uint64_t)st.st_size, &at);
+    close(fd);
+    return d;
+}
+
+/* Without birth times an entry outlives its file by up to a minute, and the
+ * filesystem hands its number to the next file it makes, at another name.
+ * Found by the number, the entry follows that file -- and its guard has to
+ * be that file's too: kept from the file before, it disowned the new one at
+ * the next start, and everything read of it was read and sent again. */
+static void test_a_guard_is_taken_again_at_another_name(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    char b[] = "/tmp/logagent-test-cp-b-XXXXXX";
+    int  fa = mkstemp(a), fb = mkstemp(b);
+    CHECK(fa >= 0 && fb >= 0);
+    if (fa >= 0)
+        close(fa);
+    if (fb >= 0)
+        close(fb);
+    static const char ONE[] = "2026-12-11T10:00:00.000000001Z stdout F the file that went\n";
+    static const char TWO[] = "2026-12-11T11:00:00.000000002Z stdout F the next file, at another "
+                              "name, longer than the first\n";
+    write_file(a, ONE);
+    write_file(b, TWO);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_read(cp, a, st.st_dev, st.st_ino, ONE);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    /* The number is b's now. */
+    update_read(cp, b, st.st_dev, st.st_ino, TWO);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        CHECK(!disowns_as(cp, b, st.st_dev, st.st_ino));
+        checkpoint_close(cp);
+    }
+    unlink(a);
+    unlink(b);
+    scratch_done(path);
+}
+
+/* A guard on disk names the file it was taken from. One whose entry is now
+ * another file's -- left by a version that forgot and made its entries
+ * again while it ran -- says nothing about that file. */
+static void test_a_guard_on_disk_names_its_file(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    int  fa  = mkstemp(a);
+    CHECK(fa >= 0);
+    if (fa >= 0)
+        close(fa);
+    static const char ONE[] = "2026-12-11T10:00:00.000000001Z stdout F the file it was taken from\n";
+    static const char TWO[] = "2026-12-11T11:00:00.000000002Z stdout F the file there now, "
+                              "longer than the first\n";
+    write_file(a, ONE);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_read(cp, a, st.st_dev, st.st_ino, ONE);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    /* The positions as the other version left them: the entry is a file at
+     * another name now. */
+    const char *p = slurp(path);
+    CHECK(p != nullptr && strstr(p, a) != nullptr);
+    if (p && strstr(p, a)) {
+        char  other[600];
+        snprintf(other, sizeof(other), "%s-moved", a);
+        char  moved[4096];
+        char *at = strstr(p, a);
+        snprintf(moved, sizeof(moved), "%.*s%s%s", (int)(at - p), p, other, at + strlen(a));
+        write_file(path, moved);
+        write_file(other, TWO);
+        cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (cp) {
+            CHECK(!disowns_as(cp, other, st.st_dev, st.st_ino));
+            checkpoint_close(cp);
+        }
+        unlink(other);
+    }
+    unlink(a);
+    scratch_done(path);
+}
+
+/* The guards go from disk before the positions that no longer need them are
+ * written: a guard left behind disowns the next file handed its number at
+ * the next start. When the guards cannot be written, the old ones are taken
+ * away all the same. */
+static void test_a_guard_that_cannot_be_written_is_not_left_behind(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    int  fa  = mkstemp(a);
+    CHECK(fa >= 0);
+    if (fa >= 0)
+        close(fa);
+    static const char ONE[] = "2026-12-11T10:00:00.000000001Z stdout F the file it was taken from\n";
+    write_file(a, ONE);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_read(cp, a, st.st_dev, st.st_ino, ONE);
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    char guards[600], tmp[620];
+    snprintf(guards, sizeof(guards), "%s.guards", path);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", guards);
+    CHECK(access(guards, F_OK) == 0);
+    CHECK(mkdir(tmp, 0o700) == 0); /* the guards cannot be written */
+    checkpoint_forget(cp, st.st_dev, st.st_ino, 0);
+    update_at(cp, a, st.st_dev, st.st_ino, 4);
+    (void)checkpoint_flush(cp);
+    if (access(guards, F_OK) == 0) {
+        /* There, it holds no guard: the magic line alone. */
+        const char *g  = slurp(guards);
+        const char *nl = g ? strchr(g, '\n') : nullptr;
+        CHECK(nl != nullptr && nl[1] == '\0');
+    }
+    rmdir(tmp);
+    checkpoint_close(cp);
+    unlink(a);
     scratch_done(path);
 }
 
@@ -600,6 +774,72 @@ static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
     char voices[540];
     snprintf(voices, sizeof(voices), "%s.voices", path);
     unlink(voices);
+}
+
+/* The voices are written before the positions. A flush that dies in the
+ * middle -- here by a file size limit the positions file is past and the
+ * voices file is not -- has written the voices: a positions file stands
+ * past the line that took a lock only once the voices file has it. Written
+ * after the positions, a crash between the two left positions past a lock
+ * no file held, and the restart read on from there with the voice to learn
+ * again. */
+static void test_voices_are_written_before_the_positions(void)
+{
+    char path[512], voices[540];
+    scratch_path(path, sizeof(path));
+    snprintf(voices, sizeof(voices), "%s.voices", path);
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *a = src_at(PATH_A, 64, 100, 500);
+    if (a) {
+        a->ml_auto[0]    = 2;
+        a->ml_auto_at[0] = 10;
+        checkpoint_update(cp, a);
+        source_release(a);
+    }
+    /* Positions to fill several kilobytes; one voice. */
+    for (int k = 0; k < 64; k++) {
+        char p[160];
+        snprintf(p, sizeof(p),
+                 "/var/log/pods/prod_api-%d_11111111-1111-1111-1111-%012d/app/0.log", k, k);
+        source *b = src_at(p, 64, (ino_t)(1000 + k), 77);
+        if (b) {
+            checkpoint_update(cp, b);
+            source_release(b);
+        }
+    }
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        struct rlimit none = { 0, 0 }, small = { 1024, 1024 };
+        (void)setrlimit(RLIMIT_CORE, &none);
+        (void)setrlimit(RLIMIT_FSIZE, &small);
+        signal(SIGXFSZ, SIG_DFL);
+        (void)checkpoint_flush(cp);
+        _exit(0);
+    }
+    int status = 0;
+    if (pid > 0)
+        (void)waitpid(pid, &status, 0);
+    /* Killed in the middle of it, or the case proves nothing. */
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ);
+    struct stat st;
+    CHECK(stat(path, &st) != 0); /* no positions */
+    char *held = nullptr;
+    FILE *f    = fopen(voices, "re");
+    if (f) {
+        static char text[4096];
+        size_t      n = fread(text, 1, sizeof(text) - 1, f);
+        text[n]       = '\0';
+        held          = text;
+        fclose(f);
+    }
+    CHECK(held && strstr(held, " 100 ") != nullptr); /* and the voice */
+    checkpoint_close(cp);
+    scratch_done(path);
 }
 
 /* What multiline auto settled on for each stream, and where, comes back with
@@ -1689,6 +1929,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/voices-come-back", test_voices_come_back);
     test_run("checkpoint/a-failed-voices-write-is-written-at-the-next-flush",
              test_a_failed_voices_write_is_written_at_the_next_flush);
+    test_run("checkpoint/voices-are-written-before-the-positions",
+             test_voices_are_written_before_the_positions);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
              test_an_unreadable_file_is_not_a_first_run);
     test_run("checkpoint/mark_answers_for_the_rotated_name",
@@ -1715,6 +1957,11 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc-follows-a-rotation-on-a-renumbered-device",
              test_gc_follows_a_rotation_on_a_renumbered_device);
     test_run("checkpoint/a-guard-says-whose-position-it-is", test_a_guard_says_whose_position_it_is);
+    test_run("checkpoint/a-guard-is-taken-again-at-another-name",
+             test_a_guard_is_taken_again_at_another_name);
+    test_run("checkpoint/a-guard-on-disk-names-its-file", test_a_guard_on_disk_names_its_file);
+    test_run("checkpoint/a-guard-that-cannot-be-written-is-not-left-behind",
+             test_a_guard_that_cannot_be_written_is_not_left_behind);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
     test_run("checkpoint/birth_tells_a_reused_inode_apart", test_birth_tells_a_reused_inode_apart);
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",

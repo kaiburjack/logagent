@@ -174,6 +174,12 @@ void tailer_free(tailer *t)
     t->chunk = nullptr;
 }
 
+bool tailer_last_line_open(const source *src)
+{
+    return src->finished && ((src->partial_active[0] && src->partial[0].len > 0) ||
+                             (src->partial_active[1] && src->partial[1].len > 0));
+}
+
 bool tailer_has_buffered(const source *src)
 {
     return src->join_active || (src->partial_active[0] && src->partial[0].len > 0) ||
@@ -206,14 +212,24 @@ static bool emit_entry(tailer *t, entry *e)
      * past the fragment and shipped none of it. On the other stream that is
      * an interloper's group; on its own, lines that are no CRI lines, which
      * a damaged or torn file holds. Either ends before the closing entry
-     * does, and a group that carries the fragment ends where it does. */
+     * does, and a group that carries the fragment ends where it does.
+     *
+     * A fragment that opened inside the entry -- a group the other stream
+     * crossed -- holds it back to where the entry starts, not to where the
+     * fragment does: a restart there would read the group's tail with no
+     * head before it, and ship it as a record of its own. From the group's
+     * start it reads the group again, whole, as the record delivered. */
     int self    = e->stream == LOG_STREAM_STDERR ? 1 : 0;
     e->safe_end = e->end_offset;
     for (int pi = 0; pi < 2; pi++) {
         if (pi == self && pi == t->closing_pi && e->end_offset == t->closing_end)
             continue;
-        if (e->src->partial_active[pi] && e->src->partial_start[pi] < e->safe_end)
-            e->safe_end = e->src->partial_start[pi];
+        if (!e->src->partial_active[pi] || e->src->partial_start[pi] >= e->safe_end)
+            continue;
+        uint64_t at = e->src->partial_start[pi];
+        if (at > e->start_offset)
+            at = e->start_offset;
+        e->safe_end = at;
     }
 
     /* Counted after the pipeline has taken it, not before. A refused entry is
@@ -524,6 +540,16 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
      * timer finds past the deadline when the loop comes back, and the pass
      * reads them next. Only a file the pass will read waits. */
     if (src->fd >= 0 && !src->excluded && (src->maybe_more || !src->eof))
+        return true;
+    /* And for lines no event has said are there yet: the loop runs this pass
+     * before it reads inotify, so after a stall in a callback -- a timer
+     * waiting on the disk -- they are in the file with nothing set. The file
+     * itself says so, longer than what was read of it. Not past where a
+     * stop reads it to, which is all this run reads. */
+    struct stat st;
+    if (src->fd >= 0 && !src->excluded && !src->read_failed && fstat(src->fd, &st) == 0 &&
+        (uint64_t)st.st_size > src->read_offset &&
+        !(src->drain_capped && src->read_offset >= src->drain_to))
         return true;
 
     /* A cut is a join the timeout ended: a group of one line is a complete
@@ -948,6 +974,7 @@ static void restart_cut_file(tailer *t, source *src)
     log_info("file truncated, restarting from the beginning: %s", src->path);
     metric_inc(tm(t, src, TM_FILE_TRUNCATIONS));
     source_seek(src, 0);
+    src->cuts++;
 }
 
 /* Called when read(2) reports end of file: the only place where a shrinking
@@ -1246,6 +1273,57 @@ static bool paused(const source *src)
     return src->excluded && !src->forget_position;
 }
 
+/* The fragments of lines that have not ended, each as the record it is.
+ * The file is going away with an unterminated entry in it, and emitting
+ * what there is loses less than discarding it -- cut short, unless the file
+ * is finished: nothing will be written to it again, so its last line, which
+ * a runtime writes as a partial one when the container's last output had no
+ * newline, is all the line there will ever be, and whole.
+ *
+ * Each ends where its own last piece did: an end offset is a record's
+ * identity -- the _id and the insertId are built from it -- and where the
+ * file was read to is the end of its last line, on the other stream when
+ * that line came after this fragment, and so another record's identity
+ * already. The rest of what was read is settled once these and the group
+ * are handed over (settle_owed). */
+static bool flush_fragments(tailer *t, source *src)
+{
+    for (int pi = 0; pi < 2; pi++) {
+        if (!src->partial_active[pi] || src->partial[pi].len == 0)
+            continue;
+        entry e = {
+            .src          = src,
+            .ts_ns        = src->partial_ts_ns[pi],
+            .start_offset = src->partial_start[pi],
+            .end_offset   = src->partial_end[pi],
+            .stream       = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
+            .msg          = src->partial[pi].p,
+            .msg_len      = src->partial[pi].len,
+            .truncated    = !src->finished || src->partial_truncated[pi],
+            .reassembled  = true,
+        };
+        /* Open through the emit, as handle_line does: the entry carries the
+         * fragment, so its own start must not bound what its acknowledgement
+         * may settle, while the other stream's fragment still does. */
+        t->closing_pi  = pi;
+        t->closing_end = e.end_offset;
+        bool taken     = deliver(t, src, &e);
+        t->closing_pi  = -1;
+        if (!taken)
+            return false;
+        src->partial_active[pi]    = false;
+        src->partial_truncated[pi] = false;
+        buf_reset(&src->partial[pi]);
+        buf_shrink(&src->partial[pi], 2 * e.msg_len);
+        /* Its bytes end where `pending` begins: on a live source at shutdown
+         * the torn tail in `pending` is left to be re-read from the
+         * checkpoint, and a position past it would checkpoint bytes nothing
+         * ever shipped. */
+        src->settle_owed = src->read_offset - src->pending.len;
+    }
+    return true;
+}
+
 bool tailer_flush(tailer *t, source *src)
 {
     /* Bytes read with no newline after them. For a file that is going away the
@@ -1287,54 +1365,13 @@ bool tailer_flush(tailer *t, source *src)
         src->settle_owed = src->read_offset - src->pending.len;
     }
 
-    for (int pi = 0; pi < 2; pi++) {
-        if (!src->partial_active[pi] || src->partial[pi].len == 0)
-            continue;
-        /* On a live source at shutdown the fragments stay where the residue
-         * does: no acknowledgement has carried the position past their first
-         * byte (see emit_entry), so a restart re-reads the record whole.
-         * Emitting them here would ship a truncated head now and the closing
-         * fragment as a second record after the restart. */
-        if (!going_away(src) || paused(src))
-            break;
-        /* The file is going away with an unterminated entry in it. Emitting
-         * what we have loses less than discarding it. It ends where its own
-         * last piece did: an end offset is a record's identity -- the _id
-         * and the insertId are built from it -- and where the file was read
-         * to is the end of its last line, on the other stream when that
-         * line came after this fragment, and so another record's identity
-         * already. The rest of what was read is settled once this and the
-         * group are handed over (settle_owed, below). */
-        entry e = {
-            .src          = src,
-            .ts_ns        = src->partial_ts_ns[pi],
-            .start_offset = src->partial_start[pi],
-            .end_offset   = src->partial_end[pi],
-            .stream      = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
-            .msg         = src->partial[pi].p,
-            .msg_len     = src->partial[pi].len,
-            .truncated   = true,
-            .reassembled = true,
-        };
-        /* Open through the emit, as handle_line does: the entry carries the
-         * fragment, so its own start must not bound what its acknowledgement
-         * may settle, while the other stream's fragment still does. */
-        t->closing_pi  = pi;
-        t->closing_end = e.end_offset;
-        bool taken     = deliver(t, src, &e);
-        t->closing_pi  = -1;
-        if (!taken)
-            return false;
-        src->partial_active[pi]    = false;
-        src->partial_truncated[pi] = false;
-        buf_reset(&src->partial[pi]);
-        buf_shrink(&src->partial[pi], 2 * e.msg_len);
-        /* Its bytes end where `pending` begins: on a live source at shutdown
-         * the torn tail in `pending` is left to be re-read from the
-         * checkpoint, and a position past it would checkpoint bytes nothing
-         * ever shipped. */
-        src->settle_owed = src->read_offset - src->pending.len;
-    }
+    /* On a live source at shutdown the fragments stay where the residue
+     * does: no acknowledgement has carried the position past their first
+     * byte (see emit_entry), so a restart re-reads the record whole.
+     * Emitting them here would ship a truncated head now and the closing
+     * fragment as a second record after the restart. */
+    if (going_away(src) && !paused(src) && !flush_fragments(t, src))
+        return false;
     /* No acknowledgement carries the position past a group's first line, so a
      * live file's group is read again whole after the restart, with whatever
      * the container wrote of it since. Shipped now, the head went out alone
@@ -1363,9 +1400,21 @@ bool tailer_flush(tailer *t, source *src)
 
 bool tailer_flush_eof(tailer *t, source *src)
 {
-    /* Only the group. The torn residue in `pending` and `partial` stays put:
-     * a write racing the rename can still complete it, which is what the
-     * linger before tailer_flush() exists for. The group holds complete
-     * lines, so there is nothing a late write could make more whole. */
-    return flush_group(t, src);
+    /* The group: it holds complete lines, so there is nothing a late write
+     * could make more whole. A rotated file's torn residue in `pending` and
+     * `partial` stays put: a write racing the rename can still complete it,
+     * which is what the linger before tailer_flush() exists for. A finished
+     * file's open fragments are its container's last line, which nothing
+     * will complete: they go now, ahead of the next instance's lines, and
+     * not cut. Into the group, should they continue it. */
+    if (src->finished && !paused(src) && !flush_fragments(t, src))
+        return false;
+    if (!flush_group(t, src))
+        return false;
+    if (src->settle_owed) {
+        if (!settle_discarded(src, src->settle_owed))
+            return false;
+        src->settle_owed = 0;
+    }
+    return true;
 }
