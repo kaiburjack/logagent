@@ -9307,7 +9307,10 @@ static void scenario_a_stop_sends_the_last_short_batch_too(void)
                      "    queue_records: 1000\n"
                      "shutdown: { drain_timeout: 5s }\n");
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_queue_records{sink=\"gcp\"}", 150, 10000));
+    /* Every line read, and so the half batch among those held: it waits for
+     * its batch_timeout, half a minute away, whatever the destination does
+     * with the full ones meanwhile. */
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 250, 10000));
 
     env_stop(&e);
     CHECK_U64(it_stub_counted(&g.api), 250);
@@ -11024,23 +11027,28 @@ static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(
     gcp_stubs_start(&g, &e, 204);
     it_stub_keep_conns(&g.api, 60000, false);
     it_stub_token_ttl(&g.meta, 1); /* refreshed at 80% of a second */
-    it_stub_token_break(&g.meta, 2);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, "    idle_timeout: 3s\n");
+    gcp_config(&e, &g, "    idle_timeout: 5s\n");
     env_start_config(&e);
 
     write_lines(log, 1, "with a good token");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
     CHECK_U64(it_stub_connections(&g.api), 1);
-    for (int waited = 0; waited < 3000 && it_stub_tokens_issued(&g.meta) < 2; waited += 50)
+
+    /* The tokens go bad only now, after the write that went with a good one,
+     * however late the runner got to it. Bad from the second refresh on: a
+     * refresh between reading the count and setting it hands out a good one. */
+    unsigned bad = it_stub_tokens_issued(&g.meta) + 2;
+    it_stub_token_break(&g.meta, bad);
+    for (int waited = 0; waited < 5000 && it_stub_tokens_issued(&g.meta) < bad; waited += 50)
         it_sleep_ms(50);
-    CHECK(it_stub_tokens_issued(&g.meta) >= 2);
+    CHECK(it_stub_tokens_issued(&g.meta) >= bad);
 
     write_lines(log, 1, "with a broken one");
     CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 5000));
 
-    wait_kept_closed(&g.api, 6000);
+    wait_kept_closed(&g.api, 8000);
     CHECK_U64(it_stub_client_closed(&g.api), 1);
     CHECK_U64(it_stub_server_closed(&g.api), 0);
     CHECK_U64(it_stub_requests(&g.api), 1); /* nothing went out with the broken token */
@@ -22744,9 +22752,13 @@ static void scenario_collect_off_keeps_what_was_in_flight(void)
     append_numbered(log, "line", 1, 4);
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 8000));
 
+    /* The list says the version of the event it follows, as an apiserver's
+     * does: a list behind an event already delivered would take the control
+     * plane's stamp back below the one the agent keeps, and the agent would
+     * wait for a replica that never catches up. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
-                           "\"metadata\":{\"resourceVersion\":\"51\"},\"items\":["
+                           "\"metadata\":{\"resourceVersion\":\"52\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
                            "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
                            "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}]}");
