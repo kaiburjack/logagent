@@ -1312,6 +1312,43 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     tailer_free(&t);
 }
 
+/* max_lines 1 makes every line a record, refused or not. The flush that
+ * closes the group as it opens is refused: the next line, a continuation,
+ * ships that group first and opens its own, rather than joining it past
+ * the cap. And the refused group is due at once, so the timer tries again
+ * on its next pass. */
+static void test_a_group_at_its_caps_takes_no_line(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    r.max_lines      = 1;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    s.refuse    = 1;
+    source *src = feed(&t, TS " stdout F head\n" TS " stdout F   cont\n");
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "head");
+    CHECK_STR(s.msg[1], "  cont");
+    CHECK(!s.joined[0]);
+    CHECK(!s.joined[1]);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+
+    s.refuse = 1;
+    src      = feed(&t, TS " stdout F only\n");
+    CHECK(src->join_active);
+    CHECK(!tailer_flush_expired(&t, src, 0));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "only");
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* The line that starts the next group was read, and refused: the sink is
  * full. A group whose next line is waiting has not timed out -- its
  * container did not fall silent, its sink did -- and closing it by the
@@ -1526,6 +1563,7 @@ void suite_tailer(void)
     test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
     test_run("tailer/flush-expired-waits-for-lines-still-in-the-file",
              test_flush_expired_waits_for_lines_still_in_the_file);
+    test_run("tailer/a-group-at-its-caps-takes-no-line", test_a_group_at_its_caps_takes_no_line);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/cut-fragment-ships-nothing-past-the-gap",

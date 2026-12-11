@@ -328,15 +328,23 @@ static bool group_append(tailer *t, source *src, const entry *e)
  * group at exactly this line -- the append-side check never sees a group
  * of one. Closing a group of one is not a cut: the line inside is a complete
  * record and nothing was severed from it, so no counter moves here. A
- * refused flush leaves the group open for a later tick; the line itself is
- * consumed either way. */
+ * refused flush leaves the group open for a later tick, or for the next
+ * line, which ships it before anything else; the line itself is consumed
+ * either way. */
+static bool group_at_caps(const source *src, const multiline_rule *r)
+{
+    return (r->max_lines && src->join_lines >= r->max_lines) ||
+           (r->max_bytes && src->joined.len >= r->max_bytes);
+}
+
 static bool group_open_capped(tailer *t, source *src, entry *e, const multiline_rule *r)
 {
     if (!group_open(src, e))
         return emit_entry(t, e);
-    if ((r->max_lines && src->join_lines >= r->max_lines) ||
-        (r->max_bytes && src->joined.len >= r->max_bytes))
-        flush_group(t, src);
+    /* Refused, the group is due at once: the timer tries again on its next
+     * pass rather than a flush_timeout later. */
+    if (group_at_caps(src, r) && !flush_group(t, src))
+        src->join_deadline_ms = 0;
     return true;
 }
 
@@ -434,6 +442,16 @@ static bool deliver(tailer *t, source *src, entry *e)
     if (!src->join_active)
         return group_open_capped(t, src, e, r);
 
+    /* A group already at the rule's caps is one whose closing flush was
+     * refused as it opened. It holds what the rule lets one record hold, so
+     * it ships before this line, which opens the next group, as it would
+     * have had the flush been taken. */
+    if (group_at_caps(src, r)) {
+        if (!flush_group(t, src))
+            return false;
+        return group_open_capped(t, src, e, r);
+    }
+
     /* What one record may hold closes the group as the rule's own max_bytes
      * does: the line that would take it past input.max_record_bytes opens
      * the next group instead. Appended, it would be cut, and every line after
@@ -465,8 +483,7 @@ static bool deliver(tailer *t, source *src, entry *e)
         return false;
     }
 
-    bool at_limit = (r->max_lines && src->join_lines >= r->max_lines) ||
-                    (r->max_bytes && src->joined.len >= r->max_bytes);
+    bool at_limit = group_at_caps(src, r);
 
     if (act == ML_END || at_limit) {
         if (!flush_group(t, src)) {
