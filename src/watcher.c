@@ -92,6 +92,18 @@ typedef struct {
     bool     decided;
 } deferred;
 
+/* A file closed with bytes past a read that failed, still on the node: a
+ * later scan finds it and reads on through a descriptor of its own. Deleted
+ * before that, no scan finds it, and what it held past the failure is
+ * counted then with what was let go of deleted files unread. */
+typedef struct {
+    dev_t    dev;
+    ino_t    ino;
+    char    *path;
+    uint64_t unread;
+    bool     seen;
+} unread_left;
+
 /* One of a container's files as a scan finds it, and where it falls in the
  * order the container wrote them: by instance, and within one its rotations
  * by their stamps before the live file. `at` is where its name starts in the
@@ -136,6 +148,11 @@ struct watcher {
     deferred *deferred_files;
     uint32_t  deferred_count;
     uint32_t  deferred_cap;
+    /* Files closed still on the node with bytes past a read that failed; see
+     * unread_note(). */
+    unread_left *unread_files;
+    uint32_t     unread_count;
+    uint32_t     unread_cap;
     uint32_t cursor; /* round-robin start, so no file can starve another */
 
     bool        rescan_pending;
@@ -454,6 +471,69 @@ static void deferred_sweep(watcher *w)
         free(w->deferred_files[i].path);
         w->deferred_files[i] = w->deferred_files[w->deferred_count - 1];
         w->deferred_count--;
+    }
+}
+
+static void unread_note(watcher *w, const source *src, uint64_t unread)
+{
+    for (uint32_t i = 0; i < w->unread_count; i++) {
+        if (w->unread_files[i].dev == src->dev && w->unread_files[i].ino == src->ino) {
+            w->unread_files[i].unread = unread;
+            return;
+        }
+    }
+    if (w->unread_count >= w->cfg.max_open_files)
+        return;
+    if (w->unread_count == w->unread_cap) {
+        uint32_t     cap = w->unread_cap ? w->unread_cap * 2 : 8;
+        unread_left *u   = realloc(w->unread_files, (size_t)cap * sizeof(*u));
+        if (!u)
+            return;
+        w->unread_files = u;
+        w->unread_cap   = cap;
+    }
+    char *path = strdup(src->path);
+    if (!path)
+        return;
+    w->unread_files[w->unread_count++] = (unread_left){
+        .dev = src->dev, .ino = src->ino, .path = path, .unread = unread, .seen = true
+    };
+}
+
+static void unread_seen(watcher *w, const struct stat *st)
+{
+    for (uint32_t i = 0; i < w->unread_count; i++)
+        if (w->unread_files[i].dev == st->st_dev && w->unread_files[i].ino == st->st_ino)
+            w->unread_files[i].seen = true;
+}
+
+static bool read_again(const watcher *w, const unread_left *u)
+{
+    for (uint32_t i = 0; i < w->count; i++)
+        if (w->sources[i]->fd >= 0 && w->sources[i]->dev == u->dev &&
+            w->sources[i]->ino == u->ino)
+            return true;
+    return false;
+}
+
+/* After a scan: a file found again and opened is the reading's again; one no
+ * scan finds, where the scan reached, was deleted. */
+static void unread_sweep(watcher *w)
+{
+    for (uint32_t i = 0; i < w->unread_count;) {
+        unread_left *u    = &w->unread_files[i];
+        bool         gone = !u->seen && !scan_missed(w, u->path);
+        if (!gone && !read_again(w, u)) {
+            i++;
+            continue;
+        }
+        if (gone) {
+            log_warn("watcher: %s was deleted with %llu byte(s) past a read that failed", u->path,
+                     (unsigned long long)u->unread);
+            metric_add(w->m.deleted_abandoned, u->unread);
+        }
+        free(u->path);
+        *u = w->unread_files[--w->unread_count];
     }
 }
 
@@ -893,6 +973,7 @@ static bool file_finished(const watcher *w, const char *path)
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
+    unread_seen(w, st);
     source *existing = find_source(w, st->st_dev, st->st_ino, path);
 
     /* A device and inode pair identifies a file only while that file exists.
@@ -1806,6 +1887,8 @@ void watcher_scan(watcher *w)
         w->sources[i]->seen = false;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         w->deferred_files[i].seen = false;
+    for (uint32_t i = 0; i < w->unread_count; i++)
+        w->unread_files[i].seen = false;
     for (size_t i = 0; i < w->watch_count; i++)
         w->watches[i].seen = false;
     w->scan_filtered      = 0;
@@ -1915,6 +1998,7 @@ void watcher_scan(watcher *w)
     /* The same for a deferred file: dropping one the scan merely failed to
      * reach loses the offset it was recorded at, and with it its place. */
     deferred_sweep(w);
+    unread_sweep(w);
 
     order_containers(w);
 
@@ -2220,6 +2304,23 @@ static void reap(watcher *w)
             src->idle_since_ms = now;
         }
 
+        /* While the descriptor is still open, and so while the answer can
+         * still be had: a file with no links left was deleted, and one with
+         * links was renamed. After the close neither is knowable. And what it
+         * holds past the position -- bytes written after the last read came
+         * back empty, whose event is not read yet, or the rest of a read the
+         * disk cut short -- is read before the file counts as drained. */
+        struct stat st;
+        bool        stat_ok = false;
+        if ((src->retired || src->finished) && src->fd >= 0 && fstat(src->fd, &st) == 0) {
+            stat_ok       = true;
+            src->unlinked = st.st_nlink == 0;
+            if (!src->excluded && !src->read_failed && (uint64_t)st.st_size > src->read_offset) {
+                src->maybe_more = true;
+                src->eof        = false;
+            }
+        }
+
         /* A retired file drained to its end has no next entry: the line that
          * would close its open multiline group starts the successor file
          * instead. The group is closed the moment the drain ends rather than
@@ -2262,31 +2363,26 @@ static void reap(watcher *w)
          * leaking its descriptor, its watch and its slot for the life of the
          * process; tailer_flush() emits that residue as a truncated record, and
          * the retry below comes back for it if a sink queue refused it. */
-        /* While the descriptor is still open, and so while the answer can
-         * still be had: a file with no links left was deleted, and one with
-         * links was renamed. After the close neither is knowable. */
-        if (src->retired && src->fd >= 0) {
-            struct stat st;
-            if (fstat(src->fd, &st) == 0)
-                src->unlinked = st.st_nlink == 0;
-        }
-
         /* So is a file nothing will be written to again, once quiet: held,
          * it would keep its slot for as long as the kubelet keeps the file. */
         if ((src->retired || src->finished) && quiet && src->fd >= 0) {
             /* A deleted file a read failed on: what it held past the failure
              * goes with it, and is counted with what was let go of deleted
              * files unread. One still on the node is found again by a later
-             * scan and read on from where it stopped. */
-            struct stat st;
-            if (src->read_failed && src->unlinked && fstat(src->fd, &st) == 0 &&
+             * scan and read on from where it stopped -- or counted then, if
+             * it was deleted meanwhile. */
+            if (src->read_failed && stat_ok && !src->excluded &&
                 (uint64_t)st.st_size > src->read_offset) {
                 uint64_t unread = (uint64_t)st.st_size - src->read_offset;
                 char     who[SOURCE_DESCRIBE_MAX];
-                log_warn("watcher: closing %s, deleted, with %llu byte(s) past a read that "
-                         "failed",
-                         source_describe(src, who, sizeof(who)), (unsigned long long)unread);
-                metric_add(w->m.deleted_abandoned, unread);
+                if (src->unlinked) {
+                    log_warn("watcher: closing %s, deleted, with %llu byte(s) past a read that "
+                             "failed",
+                             source_describe(src, who, sizeof(who)), (unsigned long long)unread);
+                    metric_add(w->m.deleted_abandoned, unread);
+                } else {
+                    unread_note(w, src, unread);
+                }
             }
             tailer_flush(&w->t, src);
             /* A decided stop takes its position with it once what it sent
@@ -2552,7 +2648,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->m.deleted_abandoned = metrics_series(
         metrics_define("logagent_deleted_bytes_abandoned_total", METRIC_COUNTER,
                        "Bytes of deleted log files let go unread, because the deleted files "
-                       "held open came to more than input.max_deleted_bytes.",
+                       "held open came to more than input.max_deleted_bytes, or because "
+                       "reads of a deleted file failed.",
                        nullptr),
         nullptr);
     w->m.unread_bytes = metrics_series(
@@ -2679,6 +2776,9 @@ void watcher_free(watcher *w)
     for (uint32_t i = 0; i < w->deferred_count; i++)
         free(w->deferred_files[i].path);
     free(w->deferred_files);
+    for (uint32_t i = 0; i < w->unread_count; i++)
+        free(w->unread_files[i].path);
+    free(w->unread_files);
     free(w->scan_files);
     buf_free(&w->scan_names);
     free(w->pods_dir);

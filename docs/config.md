@@ -2980,7 +2980,8 @@ nobody is reading when it matters:
   the oldest logs and the node's disk: a node in disk pressure evicts pods,
   the agent among them, and loses the backlog anyway. `0` keeps them all.
   A deleted file whose reads fail is closed too, once quiet, with what it held
-  past the failure, and that is counted here as well.
+  past the failure, and that is counted here as well -- as it is for one
+  closed while still on the node and deleted before a scan finds it again.
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
 

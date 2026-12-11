@@ -2280,6 +2280,133 @@ static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
     env_done(&v);
 }
 
+/* A rotated file whose reads fail is closed once quiet, still on the node,
+ * for a later scan to find and read on through a descriptor of its own.
+ * Deleted before that scan, the bytes past the failure go with it: the scan
+ * that does not find it says so and counts them, once. */
+static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    uint64_t read_to = append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    int with_it_open = open_fds();
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    uint64_t size = append_lines(rotated, "late", 1, 3);
+    int      wfd  = open(rotated, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, v.last_src->fd) == v.last_src->fd);
+    close(wfd);
+
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_scan(v.w);
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        pump(&v);
+    CHECK(open_fds() < with_it_open);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
+
+    CHECK(unlink(rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    watcher_scan(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    env_done(&v);
+}
+
+/* A rotated file read to its end, then written to by a writer that still
+ * held it -- the event saying so not read yet when the linger runs out, on
+ * a node whose loop is busy: what it holds past the position is read before
+ * it is closed, not closed over. */
+static void test_a_quiet_rotated_file_is_read_to_its_end_before_it_is_closed(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 300;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    append_lines(rotated, "late", 1, 3);
+    mono_advance(400); /* past the linger */
+    for (int i = 0; i < 20; i++)
+        while (watcher_work(v.w)) /* the loop not run: no event read */
+            ;
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(has_message(&v, "late-3"));
+    env_done(&v);
+}
+
+/* An earlier instance's file whose reads fail, deleted, and closed before
+ * the event saying so is read -- inotify held on a busy node: it is a
+ * deleted file all the same, and what it held past the failure is counted.
+ * Only a file the scan had retired was asked whether it was deleted. */
+static void test_a_finished_file_deleted_unannounced_counts_what_it_held(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 300;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    source  *old     = v.last_src;
+    uint64_t read_to = old->read_offset;
+    uint64_t size    = append_lines(v.log, "late", 1, 3);
+    int      wfd     = open(v.log, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, old->fd) == old->fd);
+    close(wfd);
+    char next[400];
+    snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    append_lines(next, "new", 1, 1);
+    watcher_scan(v.w);
+    pass(&v);
+    CHECK(old->finished);
+    CHECK(old->read_failed);
+    int with_it_open = open_fds(); /* its own and the next instance's */
+
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    CHECK(unlink(v.log) == 0);
+    mono_advance(400); /* past the linger */
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        while (watcher_work(v.w)) /* the loop not run: no event read */
+            ;
+    CHECK(open_fds() < with_it_open);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    env_done(&v);
+}
+
 /* A file still being written whose reads fail -- a disk answering with
  * errors -- is tried again when it changes, and at every scan, which is what
  * notices that it can be read again when nothing more is written to it. Not
@@ -3500,6 +3627,12 @@ void suite_watcher(void)
              test_a_watcher_short_of_memory_frees_what_it_had);
     test_run("watcher/a-deleted-file-that-cannot-be-read-counts-what-it-held",
              test_a_deleted_file_that_cannot_be_read_counts_what_it_held);
+    test_run("watcher/a-closed-file-deleted-before-it-is-found-again-counts",
+             test_a_closed_file_deleted_before_it_is_found_again_counts);
+    test_run("watcher/a-finished-file-deleted-unannounced-counts-what-it-held",
+             test_a_finished_file_deleted_unannounced_counts_what_it_held);
+    test_run("watcher/a-quiet-rotated-file-is-read-to-its-end-before-it-is-closed",
+             test_a_quiet_rotated_file_is_read_to_its_end_before_it_is_closed);
     test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",
              test_an_unreadable_directory_keeps_only_its_own_waiting);
     test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",
