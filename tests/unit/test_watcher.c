@@ -954,6 +954,109 @@ static void test_a_gone_containers_series_are_retired(void)
     metrics_reset();
 }
 
+/* The positions file as a filesystem without birth times writes it: 0 in
+ * every birth column. */
+static void forget_births(const env *v)
+{
+    FILE *f = fopen(v->positions, "re");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    char text[8192] = "", line[1024], out[1100];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long dev, ino, off, birth;
+        int                pos = 0;
+        const char        *rest = line;
+        if (sscanf(line, "%llu %llu %llu %llu %n", &dev, &ino, &off, &birth, &pos) == 4 && pos) {
+            snprintf(out, sizeof(out), "%llu %llu %llu 0 %s", dev, ino, off,
+                     strchr(line, '/') ? strchr(line, '/') : "");
+            rest = out;
+        }
+        strncat(text, rest, sizeof(text) - strlen(text) - 1);
+    }
+    fclose(f);
+    f = fopen(v->positions, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+/* What the file at `path` holds is replaced, in place: the same inode. */
+static void write_over(const char *path, const char *prefix, int lines)
+{
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    append_lines(path, prefix, 1, lines);
+}
+
+/* A position is the file's it was taken from, and what the file held where
+ * it was read says which one that is. A file at the same name with the same
+ * number and longer than the position -- handed both while the agent was
+ * down, which without birth times nothing else tells apart, or the same
+ * file cut and written again in place -- is read from its first byte:
+ * resumed at the position, everything before it was never read by anyone.
+ * And a file that is shorter than where its guard was taken says nothing:
+ * that is the one whose tail an unclean stop lost, resumed where it ends. */
+static void test_a_position_is_its_own_files(void)
+{
+    for (int births = 0; births < 2; births++) {
+        env v;
+        env_init(&v);
+        v.track = true;
+        append_lines(v.log, "first", 1, 3);
+        env_open(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3);
+        watcher_checkpoint(v.w);
+        watcher_free(v.w);
+        checkpoint_close(v.cp);
+        if (!births)
+            forget_births(&v);
+
+        uint64_t before = shrinks();
+        write_over(v.log, "second", 5);
+        env_open(&v, false);
+        pump(&v);
+        CHECK(has_message(&v, "second-1"));
+        CHECK(has_message(&v, "second-5"));
+        CHECK_U64((uint64_t)v.n, 3 + 5);
+        CHECK_U64(shrinks() - before, 1);
+
+        /* Restarted again, it is this file's position now, and its guard. */
+        env_restart(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3 + 5);
+        append_lines(v.log, "more", 1, 1);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3 + 5 + 1);
+        CHECK_U64(shrinks() - before, 1);
+        env_done(&v);
+    }
+
+    /* Shorter than its guard: what an unclean stop leaves. */
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "kept", 1, 4);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    CHECK(truncate(v.log, st.st_size - 10) == 0);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    env_done(&v);
+}
+
 /* A rotation that was on the node before anything collected here is backlog,
  * and start_position: end leaves it alone -- on the first start and on every
  * start after it. The first one finds no position file and skips the file;
@@ -3663,6 +3766,7 @@ void suite_watcher(void)
     test_run("watcher/the-deleted-budget-holds-unscraped", test_the_deleted_budget_holds_unscraped);
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
+    test_run("watcher/a-position-is-its-own-files", test_a_position_is_its_own_files);
     test_run("watcher/filtered-containers-rotation-is-not-drained",
              test_a_filtered_containers_rotation_is_not_drained);
     test_run("watcher/discarded-containers-rotation-stays-discarded",

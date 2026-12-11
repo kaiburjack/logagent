@@ -9,6 +9,7 @@
  * decision survive a restart, or does the next start read the file from byte
  * zero and deliver exactly the backlog the decision refused.
  */
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,8 @@ static void scratch_done(const char *path)
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     unlink(tmp);
     snprintf(tmp, sizeof(tmp), "%s.voices", path);
+    unlink(tmp);
+    snprintf(tmp, sizeof(tmp), "%s.guards", path);
     unlink(tmp);
 }
 
@@ -142,6 +145,130 @@ static void test_birth_tells_a_reused_inode_apart(void)
     checkpoint_forget(cp, 64, 100, 5);
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* `text`, in place of what the file at `path` holds: the same inode. */
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+/* Whether the entry for the file at `path` disowns it, as a start asks. */
+static bool disowned(checkpoint *cp, const char *path, uint64_t *at)
+{
+    struct stat st;
+    int         fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    bool d = checkpoint_disowns(cp, st.st_dev, st.st_ino, 0, fd, (uint64_t)st.st_size, at);
+    close(fd);
+    return d;
+}
+
+/* A guard is the bytes a run read before an offset, kept beside the
+ * positions: a file that holds them there is the one recorded, and one that
+ * holds others is not -- its entry starts over at 0, and takes the next guard
+ * from it. A file not as long as the guard's offset says nothing. The guard
+ * goes from disk with its entry, before a position for another file handed
+ * the number is written: left behind, it would disown that file at the next
+ * start and replay it whole. */
+static void test_a_guard_says_whose_position_it_is(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char log[] = "/tmp/logagent-test-cp-log-XXXXXX";
+    int  fd    = mkstemp(log);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    static const char ONE[] = "2026-12-11T10:00:00.000000001Z stdout F the first file\n";
+    static const char TWO[] = "2026-12-11T11:00:00.000000002Z stdout F another file, longer\n";
+    char twice[2 * sizeof(ONE)];
+    snprintf(twice, sizeof(twice), "%s%s", ONE, ONE);
+    write_file(log, ONE);
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    uint64_t len = sizeof(ONE) - 1;
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *s = src_at(log, st.st_dev, st.st_ino, len);
+    if (s) {
+        s->read_offset = len;
+        memcpy(s->guard, ONE + len - SOURCE_GUARD, SOURCE_GUARD);
+        s->guard_len = SOURCE_GUARD;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t at = 0, off = 0;
+    CHECK(!disowned(cp, log, &at));
+
+    /* Shorter than the guard's offset: nothing to say. */
+    write_file(log, "2026");
+    CHECK(!disowned(cp, log, &at));
+
+    write_file(log, TWO);
+    CHECK(disowned(cp, log, &at));
+    CHECK_U64(at, len);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    CHECK_U64(off, 0);
+    /* Started over, it has no guard until a run reads the file again. */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    CHECK_U64(off, 0);
+    write_file(log, twice);
+    CHECK(!disowned(cp, log, &at));
+
+    /* A guard taken again, and its entry gone: the file is deleted, and the
+     * next file handed the number is recorded without a guard yet. */
+    write_file(log, TWO);
+    s = src_at(log, st.st_dev, st.st_ino, sizeof(TWO) - 1);
+    if (s) {
+        s->read_offset = sizeof(TWO) - 1;
+        memcpy(s->guard, TWO + sizeof(TWO) - 1 - SOURCE_GUARD, SOURCE_GUARD);
+        s->guard_len = SOURCE_GUARD;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_forget(cp, st.st_dev, st.st_ino, 0);
+    update_at(cp, log, st.st_dev, st.st_ino, 4);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    write_file(log, twice);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        CHECK(!disowned(cp, log, &at));
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+        CHECK_U64(off, 4);
+        checkpoint_close(cp);
+    }
+    unlink(log);
     scratch_done(path);
 }
 
@@ -1587,6 +1714,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc_follows_a_rotation", test_gc_follows_a_rotation);
     test_run("checkpoint/gc-follows-a-rotation-on-a-renumbered-device",
              test_gc_follows_a_rotation_on_a_renumbered_device);
+    test_run("checkpoint/a-guard-says-whose-position-it-is", test_a_guard_says_whose_position_it_is);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
     test_run("checkpoint/birth_tells_a_reused_inode_apart", test_birth_tells_a_reused_inode_apart);
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",

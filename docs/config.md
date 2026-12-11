@@ -2873,6 +2873,7 @@ its inode:
 | the file is | read from |
 |---|---|
 | longer than its position | the position — the ordinary case; the lines written while the agent was down are collected |
+| longer than its position, and not holding what was read from it | byte zero — another file handed its inode number at its name, or the same file cut and written again in place; nothing in it was read |
 | exactly at its position | its end, and nothing is replayed |
 | **shorter** than its position | **its end** — the position outlived the bytes it describes |
 | shorter than its position, with no birth time recorded or none to be read | byte zero — the inode number and the name are all that matched, and a rotation while the agent was down hands both to a new `0.log` |
@@ -2929,16 +2930,22 @@ That holds for a file the position is known to be about, which is what the birth
 recorded beside the inode says. Without one — a position file from before births were
 recorded, a filesystem that keeps none — the inode number and the name are all that matched,
 and the filesystem hands a freed number to the next file it makes: a rotation while the agent
-was down does that at this very name, and the new `0.log` is shorter than the old one's
-position. Such a file is read from byte zero, which is the half of the trade that loses nothing.
-A position is given a birth by a run that reads its file, never by finding a file at its name.
+was down does that at this very name. A new `0.log` shorter than the old one's position is read
+from byte zero, which is the half of the trade that loses nothing. One that has grown past it is
+told apart by what it holds: each position keeps a guard, the 32 bytes the run that took it read
+before some offset of the file, hashed, in `<checkpoint.path>.guards`. A file only ever appended
+to holds those bytes there for as long as it exists, so a file as long as that offset that holds
+others is not the one recorded, and is read from byte zero too. A position is given a birth, and
+a guard, by a run that reads its file, never by finding a file at its name.
 
-`logagent_file_shrinks_total` counts both, and every such file says so at `warn`:
+`logagent_file_shrinks_total` counts all three, and every such file says so at `warn`:
 
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end: that much was delivered
     and is no longer in the file, resuming at 8473742
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end and nothing says it is
     the same file: reading it from the start
+    checkpoint for /var/log/pods/… was taken from another file: what it holds before byte
+    8473742 is not what was read there, reading it from the start
 
 A rising count is the node losing writes, not the agent losing records.
 
@@ -2954,12 +2961,13 @@ Its size is not what says so: written past the old position again before that re
 sink holding the agent back gives all the time it needs, the file is only longer. Every read
 starts 32 bytes early and finds again the bytes it last read there, or the file is one that was
 cut and written again.
-One truncated in place while the agent is *down* cannot be told apart from one that lost its
-tail, and is resumed at the end of what is there: whatever was written between the truncation
-and the first scan is not collected. That loss is bounded by one file's length, where a replay
-is bounded by nothing and lands on every sink at once. The kubelet does not truncate container
-logs in place — it rotates by rename, and a renamed file keeps every byte it had — so on the
-files this agent reads the case does not arise.
+One truncated in place while the agent is *down* is told apart the same way once it is written
+past where its guard was taken, and is read from byte zero. Until then it cannot be told apart
+from one that lost its tail, and is resumed at the end of what is there: whatever was written
+between the truncation and the first scan is not collected. That loss is bounded by one guard's
+offset, where a replay is bounded by nothing and lands on every sink at once. The kubelet does
+not truncate container logs in place — it rotates by rename, and a renamed file keeps every byte
+it had — so on the files this agent reads the case does not arise.
 
 A position is dropped when its file is gone, which the agent finds out by
 looking -- and it believes "gone" only while it can see the tree the file was

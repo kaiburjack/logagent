@@ -77,6 +77,19 @@ bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint
 bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                const char *path, uint64_t *out_offset);
 
+/* Whether the position recorded for this inode belongs to another file than
+ * the one open at `fd`, `size` bytes long: what it holds before the guard
+ * the entry took -- a few bytes read before some offset, kept in
+ * `<path>.guards` -- is not what was read there. Bytes a file has are never
+ * written over by appending to it, so such a file is another one handed the
+ * number, or one cut and written again in place, and nothing it holds was
+ * read. The entry then starts it over: position 0, and a guard taken from it
+ * afresh. *at is the guard's offset. False when nothing can say: no guard, or
+ * a file not as long as it, which a machine that went down uncleanly leaves
+ * behind with its tail lost. */
+bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
+                        uint64_t size, uint64_t *at);
+
 /* Drops whatever is recorded for this inode. For a file that has been drained
  * to its end, or deleted: nothing more will be read from it, so the position
  * has no consumer -- and left in the table it would answer for the next file

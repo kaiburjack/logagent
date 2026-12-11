@@ -779,6 +779,27 @@ static void recall_voices(watcher *w, source *src, uint64_t offset)
     }
 }
 
+/* Where a file opened at a recorded position is read from: the position, or
+ * its first byte when the position is another file's (checkpoint_disowns) --
+ * the filesystem handed this one the number at the same name, which without
+ * birth times nothing else tells apart, and a longer one would be resumed
+ * part of the way through what nobody read. */
+static uint64_t vouched_offset(watcher *w, const source *src, const struct stat *opened,
+                               uint64_t offset, bool *recorded)
+{
+    uint64_t at = 0;
+    if (!*recorded || !w->cp ||
+        !checkpoint_disowns(w->cp, src->dev, src->ino, src->birth_ns, src->fd,
+                            (uint64_t)opened->st_size, &at))
+        return offset;
+    log_warn("checkpoint for %s was taken from another file: what it holds before byte %llu "
+             "is not what was read there, reading it from the start",
+             src->path, (unsigned long long)at);
+    metric_inc(w->m.shrinks);
+    *recorded = false;
+    return 0;
+}
+
 /* Opens a file a scan found and starts a source on it at `offset`, pushed
  * and watched; one found under a rotated name, `rotated`, with the identity
  * of the log it was. Nullptr when it cannot be: a rotation between the
@@ -832,6 +853,7 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     warn_if_unidentified(src);
 
     deferred_remove(w, st->st_dev, st->st_ino);
+    offset = vouched_offset(w, src, &opened, offset, &recorded);
     source_seek(src, offset);
     tailer_resume(src, recorded);
     if (recorded)
@@ -1431,6 +1453,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     src->birth_ns = file_birth_ns(fd);
     adopt_identity_of_the_log_it_was(src, path);
     warn_if_unidentified(src);
+    offset = vouched_offset(w, src, &opened, offset, &named);
     source_seek(src, offset);
     tailer_resume(src, named);
     if (named)

@@ -21,6 +21,7 @@
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
+#define CHECKPOINT_GUARDS_MAGIC "logagent-guards 1"
 
 /* What stands where an offset would, on the line of a file the rules were
  * discarding everything from. A word rather than a sentinel number: an older
@@ -51,6 +52,12 @@ typedef struct {
     uint64_t resume;
     uint8_t  voice[2];    /* the source's ml_auto */
     uint64_t voice_at[2]; /* and its ml_auto_at */
+    /* What the file held before guard_at, as read there: guard_len bytes,
+     * hashed. Taken once, from the first look that has read any; see
+     * checkpoint_disowns(). */
+    uint64_t guard_at;
+    uint64_t guard_hash;
+    uint8_t  guard_len;
 } cp_entry;
 
 struct checkpoint {
@@ -67,6 +74,7 @@ struct checkpoint {
     bool      unknown;
     bool      gc_held;         /* the last collection was not done, and said so */
     bool      voices_dirty;    /* the voices file is not what the entries hold */
+    bool      guards_dirty;    /* nor the guards file */
     metric   *m_write_failures;
     /* The file on disk was written by a version that records a rotated file
      * once it has been drained. Version 1 dropped those, so an entry missing
@@ -129,6 +137,16 @@ static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birt
     }
     /* The files beside the positions name the entry the same way. */
     cp->voices_dirty |= learnt && has_voice(e);
+    cp->guards_dirty |= learnt && e->guard_len != 0;
+}
+
+/* FNV-1a: what a guard is kept as. */
+static uint64_t guard_hash(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
 }
 
 /* A stop that still owes: a mark with what was read before it unsent. */
@@ -158,6 +176,9 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->resume   = 0;
     memset(e->voice, 0, sizeof(e->voice));
     memset(e->voice_at, 0, sizeof(e->voice_at));
+    e->guard_at   = 0;
+    e->guard_hash = 0;
+    e->guard_len  = 0;
     e->path     = strdup(path);
     if (!e->path)
         return nullptr;
@@ -328,6 +349,7 @@ static void load(checkpoint *cp)
 }
 
 static void load_voices(checkpoint *cp);
+static void load_guards(checkpoint *cp);
 
 checkpoint *checkpoint_open(const char *path)
 {
@@ -348,6 +370,7 @@ checkpoint *checkpoint_open(const char *path)
         nullptr);
     load(cp);
     load_voices(cp);
+    load_guards(cp);
     return cp;
 }
 
@@ -421,12 +444,32 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
     return true;
 }
 
+bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
+                        uint64_t size, uint64_t *at)
+{
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || e->skip || !e->guard_len || size < e->guard_at)
+        return false;
+    uint8_t held[SOURCE_GUARD];
+    size_t  n   = e->guard_len <= sizeof(held) ? e->guard_len : sizeof(held);
+    ssize_t got = pread(fd, held, n, (off_t)(e->guard_at - n));
+    if (got != (ssize_t)n || guard_hash(held, n) == e->guard_hash)
+        return false;
+    *at              = e->guard_at;
+    e->offset        = 0;
+    e->guard_len     = 0;
+    cp->dirty        = true;
+    cp->guards_dirty = true;
+    return true;
+}
+
 void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e)
         return;
     cp->voices_dirty |= has_voice(e);
+    cp->guards_dirty |= e->guard_len != 0;
     free(e->path);
     *e = cp->entries[cp->count - 1];
     cp->count--;
@@ -455,6 +498,15 @@ void checkpoint_update(checkpoint *cp, const source *src)
         if (!e)
             return;
         cp->dirty = true;
+    }
+    if (!e->guard_len && src->guard_len) {
+        /* Once: the bytes before any offset of a file that is only ever
+         * appended to are what they were when they were read, and any one
+         * guard says what the file is. */
+        e->guard_at      = src->read_offset;
+        e->guard_len     = src->guard_len;
+        e->guard_hash    = guard_hash(src->guard, src->guard_len);
+        cp->guards_dirty = true;
     }
     for (int s = 0; s < 2; s++) {
         if (e->voice[s] != src->ml_auto[s] || e->voice_at[s] != src->ml_auto_at[s]) {
@@ -777,6 +829,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         }
         /* The inode is gone: this position can never be useful again. */
         cp->voices_dirty |= has_voice(&cp->entries[i]);
+        cp->guards_dirty |= cp->entries[i].guard_len != 0;
         free(cp->entries[i].path);
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
@@ -845,30 +898,22 @@ int checkpoint_fsync_parent(const char *path)
     return rc;
 }
 
-/* The voices beside the positions, in their own file: a version that does
- * not know them reads the positions as it always did, and a roll back loses
- * nothing but them. Written only when they changed, which is about once in a
- * file's life, and before the positions: a lock is restored only where it
- * was taken before the resume point, so a voices file ahead of the
- * positions says what the replay finds again, while positions ahead of the
- * voices would resume past a lock nothing restores. A failed write is
- * counted and tried again at the next flush. */
-static bool write_voices(checkpoint *cp)
+/* A file beside the positions, `<path><suffix>`: `magic`, then a line for
+ * each entry `line` writes one for. A version that does not know the file
+ * reads the positions as it always did, and a roll back loses nothing but
+ * what the file held. A failed write is counted, said with what it costs,
+ * and tried again at the next flush. */
+static bool write_beside(checkpoint *cp, const char *suffix, const char *magic,
+                         bool (*line)(FILE *f, const cp_entry *e), const char *costs)
 {
     buf  path = BUF_INIT, tmp = BUF_INIT;
-    bool ok   = buf_printf(&path, "%s.voices", cp->path) == 0 &&
-              buf_printf(&tmp, "%s.voices.tmp", cp->path) == 0;
+    bool ok   = buf_printf(&path, "%s%s", cp->path, suffix) == 0 &&
+              buf_printf(&tmp, "%s%s.tmp", cp->path, suffix) == 0;
     FILE *f   = ok ? fopen(tmp.p, "we") : nullptr;
     int   why = f ? 0 : errno;
-    ok        = f != nullptr && fprintf(f, "%s\n", CHECKPOINT_VOICES_MAGIC) >= 0;
-    for (uint32_t i = 0; ok && i < cp->count; i++) {
-        const cp_entry *e = &cp->entries[i];
-        if (has_voice(e))
-            ok = fprintf(f, "%llu %llu %llu %u %llu %u %llu\n", (unsigned long long)e->dev,
-                         (unsigned long long)e->ino, (unsigned long long)e->birth,
-                         (unsigned)e->voice[0], (unsigned long long)e->voice_at[0],
-                         (unsigned)e->voice[1], (unsigned long long)e->voice_at[1]) >= 0;
-    }
+    ok        = f != nullptr && fprintf(f, "%s\n", magic) >= 0;
+    for (uint32_t i = 0; ok && i < cp->count; i++)
+        ok = line(f, &cp->entries[i]);
     if (f) {
         if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0))
             ok = false;
@@ -886,14 +931,97 @@ static bool write_voices(checkpoint *cp)
     if (ok)
         ok = checkpoint_fsync_parent(path.p) == 0;
     if (!ok) {
-        log_error("checkpoint: cannot write %s: %s; a restart may group what it reads again "
-                  "differently",
-                  path.p ? path.p : cp->path, why ? strerror(why) : "out of memory");
+        log_error("checkpoint: cannot write %s: %s; %s", path.p ? path.p : cp->path,
+                  why ? strerror(why) : "out of memory", costs);
         metric_inc(cp->m_write_failures);
     }
     buf_free(&path);
     buf_free(&tmp);
     return ok;
+}
+
+static bool voice_line(FILE *f, const cp_entry *e)
+{
+    return !has_voice(e) ||
+           fprintf(f, "%llu %llu %llu %u %llu %u %llu\n", (unsigned long long)e->dev,
+                   (unsigned long long)e->ino, (unsigned long long)e->birth, (unsigned)e->voice[0],
+                   (unsigned long long)e->voice_at[0], (unsigned)e->voice[1],
+                   (unsigned long long)e->voice_at[1]) >= 0;
+}
+
+/* The voices, in `<path>.voices`. Written only when they changed, which is
+ * about once in a file's life, and before the positions: a lock is restored
+ * only where it was taken before the resume point, so a voices file ahead of
+ * the positions says what the replay finds again, while positions ahead of
+ * the voices would resume past a lock nothing restores. */
+static bool write_voices(checkpoint *cp)
+{
+    return write_beside(cp, ".voices", CHECKPOINT_VOICES_MAGIC, voice_line,
+                        "a restart may group what it reads again differently");
+}
+
+static bool guard_line(FILE *f, const cp_entry *e)
+{
+    return !e->guard_len ||
+           fprintf(f, "%llu %llu %llu %llu %u %016llx\n", (unsigned long long)e->dev,
+                   (unsigned long long)e->ino, (unsigned long long)e->birth,
+                   (unsigned long long)e->guard_at, (unsigned)e->guard_len,
+                   (unsigned long long)e->guard_hash) >= 0;
+}
+
+/* The guards, in `<path>.guards`: taken once in a file's life, and written
+ * then, and when an entry that had one goes -- before the positions, so a
+ * guard that answered for a file the positions no longer name is gone from
+ * disk before a position for the next file handed its number is on it. */
+static bool write_guards(checkpoint *cp)
+{
+    return write_beside(cp, ".guards", CHECKPOINT_GUARDS_MAGIC, guard_line,
+                        "a restart cannot tell a file handed a recorded inode number from the "
+                        "one recorded");
+}
+
+/* Reads the guards back onto the entries the positions file gave. A file
+ * that is not there, a line that names no entry or one that is not a guard,
+ * says nothing: the entry resumes as one without a guard. */
+static void load_guards(checkpoint *cp)
+{
+    buf path = BUF_INIT;
+    if (buf_printf(&path, "%s.guards", cp->path) != 0) {
+        buf_free(&path);
+        return;
+    }
+    FILE *f = fopen(path.p, "re");
+    if (!f) {
+        if (errno != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
+            metric_inc(cp->m_write_failures);
+        }
+        buf_free(&path);
+        return;
+    }
+    char line[256];
+    bool ok = fgets(line, sizeof(line), f) &&
+              strncmp(line, CHECKPOINT_GUARDS_MAGIC "\n", sizeof(CHECKPOINT_GUARDS_MAGIC)) == 0;
+    while (ok && fgets(line, sizeof(line), f)) {
+        unsigned long long dev, ino, birth, at, hash;
+        unsigned           len;
+        if (sscanf(line, "%llu %llu %llu %llu %u %llx", &dev, &ino, &birth, &at, &len, &hash) !=
+                6 ||
+            len == 0 || len > SOURCE_GUARD || at < len)
+            continue;
+        cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
+        if (!e)
+            continue;
+        e->guard_at   = at;
+        e->guard_len  = (uint8_t)len;
+        e->guard_hash = hash;
+    }
+    if (!ok)
+        log_warn("checkpoint: %s is not a guards file; files resume where their positions say "
+                 "without it",
+                 path.p);
+    fclose(f);
+    buf_free(&path);
 }
 
 /* Reads the voices back onto the entries the positions file gave. A file
@@ -945,7 +1073,7 @@ static void load_voices(checkpoint *cp)
 int checkpoint_flush(checkpoint *cp)
 {
     cp->urgent = false;
-    if (!cp->dirty && !cp->voices_dirty)
+    if (!cp->dirty && !cp->voices_dirty && !cp->guards_dirty)
         return 0;
     /* What was loaded is not what the file holds, so writing it out would
      * discard the difference -- and the positions taken since are not kept,
@@ -957,8 +1085,10 @@ int checkpoint_flush(checkpoint *cp)
 
     if (cp->voices_dirty && write_voices(cp))
         cp->voices_dirty = false;
+    if (cp->guards_dirty && write_guards(cp))
+        cp->guards_dirty = false;
     if (!cp->dirty)
-        return cp->voices_dirty ? -1 : 0;
+        return cp->voices_dirty || cp->guards_dirty ? -1 : 0;
 
     buf tmp_path = BUF_INIT;
     if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0) {
