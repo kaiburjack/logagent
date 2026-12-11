@@ -253,6 +253,13 @@ static bool settle_if_closed(h2_client *hc)
         finish_error(hc, "stream reset by %s", nghttp2_http2_strerror(hc->close_code));
         return true;
     }
+    /* NO_ERROR ends a stream whose answer is whole. Before any of it, the
+     * server answered nothing and may never have read the request: no
+     * verdict, as for any other reset. */
+    if (!hc->status) {
+        finish_error(hc, "the server ended the stream without an answer");
+        return true;
+    }
     finish(hc, true, nullptr);
     return true;
 }

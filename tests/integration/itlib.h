@@ -427,6 +427,11 @@ void it_stub_grpc_pushback(it_stub *s, const char *ms_text);
  * ends inside the client's receive callback, with nothing decided. */
 void it_stub_grpc_reset_stream(it_stub *s, bool yes);
 
+/* gRPC mode: the same with NO_ERROR, which a server may say only once its
+ * answer is whole -- here before any of it, as a server or proxy that breaks
+ * RFC 9113 does. */
+void it_stub_grpc_end_unanswered(it_stub *s, bool yes);
+
 /* gRPC mode: takes every call whole and never answers it, and sends the
  * client a PING every `every_ms` while it waits -- a server that keeps the
  * connection lively and says nothing about the call. Zero answers again. */

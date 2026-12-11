@@ -1622,8 +1622,9 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     /* Refused outright: the stream is reset with nothing said, which is how a
      * server that has sent GOAWAY treats a stream it will not take. */
     char rst[8] = "";
-    if (stub_read_file(gc->s, "rst", rst, sizeof(rst)) && rst[0] == '1') {
-        nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_REFUSED_STREAM);
+    if (stub_read_file(gc->s, "rst", rst, sizeof(rst)) && (rst[0] == '1' || rst[0] == '2')) {
+        nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, stream_id,
+                                  rst[0] == '1' ? NGHTTP2_REFUSED_STREAM : NGHTTP2_NO_ERROR);
         return;
     }
 
@@ -3178,6 +3179,12 @@ void it_stub_grpc_reset_stream(it_stub *s, bool yes)
 {
     stub_reads(s, "rst");
     stub_write_file(s, "rst", yes ? "1" : "0");
+}
+
+void it_stub_grpc_end_unanswered(it_stub *s, bool yes)
+{
+    stub_reads(s, "rst");
+    stub_write_file(s, "rst", yes ? "2" : "0");
 }
 
 void it_stub_grpc_bad_frame(it_stub *s, bool yes)

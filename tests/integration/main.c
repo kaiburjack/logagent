@@ -30353,6 +30353,40 @@ out:
     env_done(&e);
 }
 
+/* A stream the server ends with NO_ERROR before it answered anything was
+ * not answered: no verdict, as for a refused one -- taken for an answer it
+ * read as "HTTP 0", which an OTLP sink drops as permanent. */
+static void scenario_grpc_a_stream_ended_unanswered_is_no_verdict(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_end_unanswered(&g.stub, true);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "unanswered");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+    CHECK(!res.ok);
+    CHECK(strstr(res.error, "without an answer") != nullptr);
+
+    it_stub_grpc_end_unanswered(&g.stub, false);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
+    grpc_result again = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &again));
+    CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
+    CHECK(again.ok);
+    CHECK_U64(again.code, GRPC_OK);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
 /* A stream the server refuses with RST_STREAM ends inside the client's own
  * receive callback, with nothing decided: a verdict of "not decided", the
  * connection dropped, and the next call going through on a fresh one. */
@@ -31376,6 +31410,8 @@ int main(int argc, char **argv)
     test_run("grpc RetryInfo is a delay", scenario_grpc_retry_info_is_a_delay);
     test_run("grpc pushback is capped", scenario_grpc_pushback_is_capped);
     test_run("grpc refused stream is survived", scenario_grpc_refused_stream_is_survived);
+    test_run("grpc a stream ended unanswered is no verdict",
+             scenario_grpc_a_stream_ended_unanswered_is_no_verdict);
     test_run("grpc: a session ended under a call fails it",
              scenario_grpc_a_session_ended_under_a_call_fails_it);
     test_run("grpc times out", scenario_grpc_times_out);
