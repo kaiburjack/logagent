@@ -2328,6 +2328,60 @@ static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
     env_done(&v);
 }
 
+/* The same file found again by a scan, under the rotated name it has now:
+ * not deleted, and not counted -- it is read on through a descriptor of its
+ * own, to its end, and its deletion afterwards loses nothing. */
+static void test_a_closed_file_found_again_under_its_rotated_name_is_not_counted(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    int with_it_open = open_fds();
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    int wfd = open(rotated, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, v.last_src->fd) == v.last_src->fd);
+    close(wfd);
+
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_scan(v.w);
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        pump(&v);
+    CHECK(open_fds() < with_it_open);
+
+    for (int i = 0; i < 3; i++) {
+        watcher_scan(v.w);
+        for (int k = 0; k < 5; k++)
+            pump(&v);
+    }
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
+
+    CHECK(unlink(rotated) == 0);
+    for (int i = 0; i < 3; i++) {
+        watcher_scan(v.w);
+        for (int k = 0; k < 5; k++)
+            pump(&v);
+    }
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
+    env_done(&v);
+}
+
 /* A rotated file read to its end, then written to by a writer that still
  * held it -- the event saying so not read yet when the linger runs out, on
  * a node whose loop is busy: what it holds past the position is read before
@@ -3629,6 +3683,8 @@ void suite_watcher(void)
              test_a_deleted_file_that_cannot_be_read_counts_what_it_held);
     test_run("watcher/a-closed-file-deleted-before-it-is-found-again-counts",
              test_a_closed_file_deleted_before_it_is_found_again_counts);
+    test_run("watcher/a-closed-file-found-again-under-its-rotated-name-is-not-counted",
+             test_a_closed_file_found_again_under_its_rotated_name_is_not_counted);
     test_run("watcher/a-finished-file-deleted-unannounced-counts-what-it-held",
              test_a_finished_file_deleted_unannounced_counts_what_it_held);
     test_run("watcher/a-quiet-rotated-file-is-read-to-its-end-before-it-is-closed",

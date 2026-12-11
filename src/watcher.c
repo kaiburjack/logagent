@@ -973,7 +973,6 @@ static bool file_finished(const watcher *w, const char *path)
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
-    unread_seen(w, st);
     source *existing = find_source(w, st->st_dev, st->st_ino, path);
 
     /* A device and inode pair identifies a file only while that file exists.
@@ -1759,6 +1758,9 @@ static void adopt_named(watcher *w, const char *dir, const char *name, bool curr
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return;
+    /* Whatever name it is found under: a file closed with bytes unread is
+     * on the node still, renamed or not. */
+    unread_seen(w, &st);
     if (current)
         adopt_file(w, path, &st);
     else
