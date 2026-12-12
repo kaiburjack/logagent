@@ -433,7 +433,10 @@ whenever it changes and at most once a second, and taken back when the agent
 starts, before the first pod list: a pod the list still has is updated from it,
 and one it no longer has -- deleted while the agent was down, or before the
 agent had read the last of it -- is kept as a deleted pod for as long as its
-files are there. Without that, a pod deleted across a restart is one the agent
+files are there. Only a pod whose files are still on the node is taken back.
+What of its status cannot change again goes with it: a pod that has ended, and
+a container instance that has terminated, whose files are then read to their
+end and closed rather than held open. Without that, a pod deleted across a restart is one the agent
 never learns the labels of, and a filter that asks for one holds its files
 unread until the kubelet removes them.
 

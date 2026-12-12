@@ -45,6 +45,8 @@ static json_value *pod(arena *a, const char *uid, const char *ns, const char *na
 
 #define UUID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
 #define UUID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70812"
+#define UUID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
+#define UUID_D "4d5e6f70-8192-a3b4-c5d6-e7f8091a2b3c"
 /* Thirty-two hex digits and no dashes: what the kubelet names a static pod's
  * directory with, and never a UID the apiserver issued. */
 #define HASH_A "0123456789abcdef0123456789abcdef"
@@ -824,17 +826,35 @@ static void test_finished_is_said(void)
     CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
     CHECK(m.finished(m.ud, &whole, POD_INSTANCE_UNKNOWN));
 
-    /* Written down and taken back, a pod's status is not: it is not said to
-     * be finished until a list says so again. */
+    /* Written down and taken back, what has ended has ended: a pod that
+     * ended does not run again, and an instance that terminated does not
+     * write again. A container said terminated with no restartCount is not
+     * taken back: said of every instance, it may be untrue of the one that
+     * runs after the restart. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-2\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-1\",\"resourceVersion\":\"7\"},\"status\":{\"phase\":\"Running\","
+                         "\"containerStatuses\":[{\"name\":\"app\",\"restartCount\":2,\"state\":"
+                         "{\"terminated\":{}}},{\"name\":\"side\",\"state\":{\"terminated\":"
+                         "{}}}]}}")));
+    pod_identity app2  = id_of("prod", "api-1", "live-2");
+    pod_identity side2 = app2;
+    app2.container     = (char *)"app";
+    side2.container    = (char *)"side";
     buf text = BUF_INIT;
     MUST_OK(podcache_save(pc, &text));
     podcache *again = fresh(false);
     CHECK(again != nullptr);
     if (again) {
-        CHECK_U64(podcache_recall(again, text.p, text.len), 3);
+        CHECK_U64(podcache_recall(again, text.p, text.len), 4);
         pod_meta m2;
         podcache_pod_meta(again, &m2);
-        CHECK(!m2.finished(m2.ud, &ok, POD_INSTANCE_UNKNOWN));
+        CHECK(m2.finished(m2.ud, &ok, POD_INSTANCE_UNKNOWN));
+        CHECK(m2.finished(m2.ud, &bad, POD_INSTANCE_UNKNOWN));
+        CHECK(m2.finished(m2.ud, &app2, 2));
+        CHECK(!m2.finished(m2.ud, &app2, 3));
+        CHECK(!m2.finished(m2.ud, &side2, 0));
+        CHECK(!m2.finished(m2.ud, &side2, POD_INSTANCE_UNKNOWN));
         CHECK(podcache_put(again, ended(&a, "done-1", "job-1", "1", "Succeeded")));
         CHECK(m2.finished(m2.ud, &ok, POD_INSTANCE_UNKNOWN));
         podcache_free(again);
@@ -909,6 +929,107 @@ static void test_a_deleted_static_pod_is_kept_by_its_hash(void)
     CHECK_STR(m.label(m.ud, &new_dir, "component"), "etcd-new");
 
     g_read_uid = nullptr;
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* A mirror pod deleted while its static pod runs on -- `kubectl delete` on
+ * it, which the kubelet answers with a new mirror pod of the same manifest:
+ * the directory under the manifest's hash is the new one's to answer for,
+ * and the old one is let go. Kept for the directory, it stayed in memory,
+ * and in what the agent writes down of its pods, until the static pod went. */
+static void test_a_deleted_mirror_pod_gives_way_to_the_next(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read_under, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    g_read_uid = HASH_A;
+
+    CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_A, "1", "etcd", HASH_A))));
+    podcache_remove(pc, UUID_A);
+    pod_identity dir = id_of("kube-system", "etcd-node1", HASH_A);
+    CHECK_STR(m.label(m.ud, &dir, "component"), "etcd");
+
+    CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_B, "2", "etcd-again", HASH_A))));
+    podcache_reap(pc);
+    CHECK_STR(m.label(m.ud, &dir, "component"), "etcd-again");
+    /* A buf is not NUL-terminated (util.h): terminated here to be searched. */
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(pc, &saved) == 0);
+    MUST_OK(buf_putc(&saved, '\0'));
+    CHECK(saved.p && strstr(saved.p, UUID_B) != nullptr);
+    CHECK(!saved.p || strstr(saved.p, UUID_A) == nullptr);
+    buf_free(&saved);
+
+    /* And the other way round: the next one first, then word of the old
+     * one's deletion. */
+    CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_C, "3", "etcd-third", HASH_A))));
+    podcache_remove(pc, UUID_B);
+    saved = (buf)BUF_INIT;
+    CHECK(podcache_save(pc, &saved) == 0);
+    MUST_OK(buf_putc(&saved, '\0'));
+    CHECK(saved.p && strstr(saved.p, UUID_C) != nullptr);
+    CHECK(!saved.p || strstr(saved.p, UUID_B) == nullptr);
+    buf_free(&saved);
+
+    g_read_uid = nullptr;
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* The directories whose files are still there, two of them. */
+static const char *g_read_uids[2];
+
+static bool files_read_under_either(void *ud, const char *ns, const char *name, const char *uid)
+{
+    (void)ud;
+    (void)ns;
+    (void)name;
+    for (int i = 0; i < 2; i++)
+        if (g_read_uids[i] && uid && strcmp(uid, g_read_uids[i]) == 0)
+            return true;
+    return false;
+}
+
+/* Taken back across a restart, at the deleted pods' ceiling: the pods whose
+ * files are still on the node, and not whichever came first in what was
+ * written down. A pod whose files are gone is let go at the next reap
+ * anyway; taken back first, it took the place of one whose files were
+ * there, which were then read without their labels. */
+static void test_a_recall_takes_the_pods_whose_files_are_there(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    static const char TEXT[] =
+        "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"prod\",\"name\":\"gone-0\"}}\n"
+        "{\"metadata\":{\"uid\":\"" UUID_B "\",\"namespace\":\"prod\",\"name\":\"gone-1\"}}\n"
+        "{\"metadata\":{\"uid\":\"" UUID_C "\",\"namespace\":\"prod\",\"name\":\"here-0\","
+        "\"labels\":{\"app\":\"here\"}}}\n"
+        "{\"metadata\":{\"uid\":\"" UUID_D "\",\"namespace\":\"prod\",\"name\":\"here-1\","
+        "\"labels\":{\"app\":\"here\"}}}\n";
+    podcache_set_in_use(pc, files_read_under_either, nullptr);
+    g_read_uids[0] = UUID_C;
+    g_read_uids[1] = UUID_D;
+    CHECK_U64(podcache_recall(pc, TEXT, sizeof(TEXT) - 1), 2);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    pod_identity c = id_of("prod", "here-0", UUID_C);
+    pod_identity d = id_of("prod", "here-1", UUID_D);
+    CHECK_STR(m.label(m.ud, &c, "app"), "here");
+    CHECK_STR(m.label(m.ud, &d, "app"), "here");
+    g_read_uids[0] = g_read_uids[1] = nullptr;
     podcache_free(pc);
     arena_free(&a);
 }
@@ -1660,6 +1781,10 @@ void suite_podcache(void)
     test_run("podcache/older-update-ignored", test_older_update_is_ignored);
     test_run("podcache/sweep-respects-watermark", test_sweep_keeps_what_the_snapshot_could_not_know);
     test_run("podcache/static-pod-name-fallback", test_static_pod_falls_back_to_name);
+    test_run("podcache/a-deleted-mirror-pod-gives-way-to-the-next",
+             test_a_deleted_mirror_pod_gives_way_to_the_next);
+    test_run("podcache/a-recall-takes-the-pods-whose-files-are-there",
+             test_a_recall_takes_the_pods_whose_files_are_there);
     test_run("podcache/a-deleted-static-pod-is-kept-by-its-hash",
              test_a_deleted_static_pod_is_kept_by_its_hash);
     test_run("podcache/a-recalled-static-pod-answers-for-its-hash",

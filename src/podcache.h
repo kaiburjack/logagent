@@ -303,18 +303,33 @@ bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const 
  * -1 when the buffer cannot grow. */
 [[nodiscard]] int podcache_write_owner(buf *b, const char *owner);
 
+/* What of a pod's status an agent goes by, as the apiserver would write it:
+ * `,"status":{...}` with the phase of a pod that has ended and the
+ * containers whose instance has terminated, each with its restartCount where
+ * that is known; nothing for a pod with neither. With `counted_only`, a
+ * terminated container whose restartCount is not known is left out: said of
+ * every instance, it is not true across a restart. For the control plane's
+ * frames and podcache_save. 0, or -1 when the buffer cannot grow. */
+[[nodiscard]] int podcache_write_status(buf *b, const pod_entry *e, bool counted_only);
+
 /* Every pod the cache holds, deleted ones kept for their files too, as one
  * apiserver-shaped Pod object a line -- UID, namespace, name, resourceVersion,
- * labels, annotations and owner, which is all an agent keeps. What an agent writes
- * down so that a pod deleted while it was not running, or before it had read
- * the last of the pod's files, is still known for them after a restart. */
+ * labels, annotations, owner, and what of its status has ended for good: the
+ * phase of a pod that has ended, and the containers whose instance has
+ * terminated, with its restartCount (podcache_write_status). What an agent
+ * writes down so that a pod deleted while it was not running, or before it
+ * had read the last of the pod's files, is still known for them after a
+ * restart. */
 [[nodiscard]] int podcache_save(const podcache *pc, buf *out);
 
 /* Takes back what podcache_save wrote, before the first snapshot: each pod
  * as a deleted one, kept while its files are read, and a pod again when a
- * snapshot puts it -- at any version, older than the one recalled too. A line that is not a pod, or one already held, is
- * skipped, and no more are taken than podcache_set_in_use keeps. Returns how
- * many were taken. */
+ * snapshot puts it -- at any version, older than the one recalled too. A
+ * line that is not a pod, or one already held, is skipped; so is a pod whose
+ * files are not on the node any more, as podcache_set_in_use says, which
+ * would be let go at once and would take the place of one whose files are.
+ * No more are taken than the deleted pods' ceiling. Returns how many were
+ * taken. */
 uint32_t podcache_recall(podcache *pc, const char *text, size_t len);
 
 /* Visits every pod, in no particular order, deleted ones not among them.

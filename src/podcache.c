@@ -316,14 +316,29 @@ static void entry_free(pod_entry *e)
     free(e);
 }
 
+/* Whether another mirror pod of the same manifest is one the apiserver has. */
+static bool mirror_succeeded(const podcache *pc, const pod_entry *e)
+{
+    for (const pod_entry *m = pc->mirror_buckets[fnv(e->mirror_of) & pc->mask]; m;
+         m = m->next_by_mirror)
+        if (m != e && !m->deleted && strcmp(m->mirror_of, e->mirror_of) == 0)
+            return true;
+    return false;
+}
+
 /* Whether a deleted pod is kept: something still reads its files -- a
- * static pod's under the manifest hash that names its directory. */
+ * static pod's under the manifest hash that names its directory, unless a
+ * mirror pod the apiserver has made of the same manifest answers for that
+ * directory: a mirror pod deleted while its static pod runs on, which the
+ * kubelet makes again. Kept for it, the old one stayed in memory, and in
+ * what the agent writes down of its pods, until the static pod went. */
 static bool still_read(const podcache *pc, const pod_entry *e)
 {
     if (!pc->in_use)
         return false;
     return pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->uid) ||
-           (e->mirror_of[0] && pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->mirror_of));
+           (e->mirror_of[0] && !mirror_succeeded(pc, e) &&
+            pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->mirror_of));
 }
 
 /* Out of the one index a kept pod stays in besides the UID's, and freed. */
@@ -1143,6 +1158,43 @@ int podcache_write_owner(buf *b, const char *owner)
     return 0;
 }
 
+int podcache_write_status(buf *b, const pod_entry *e, bool counted_only)
+{
+    uint32_t    done = 0;
+    const char *p    = e->done;
+    uint32_t    left = e->done_count;
+    const char *k, *v;
+    while (podcache_blob_next(&p, &left, &k, &v))
+        done += !counted_only || *v;
+    if (!e->ended && !done)
+        return 0;
+    if (buf_puts_lit(b, ",\"status\":{") != 0)
+        return -1;
+    if (e->ended && buf_printf(b, "\"phase\":\"%s\"%s",
+                               e->ended == POD_FAILED ? "Failed" : "Succeeded",
+                               done ? "," : "") != 0)
+        return -1;
+    if (done) {
+        if (buf_puts_lit(b, "\"containerStatuses\":[") != 0)
+            return -1;
+        p    = e->done;
+        left = e->done_count;
+        for (bool first = true; podcache_blob_next(&p, &left, &k, &v);) {
+            if (counted_only && !*v)
+                continue;
+            if (buf_puts(b, first ? "{\"name\":" : ",{\"name\":") != 0 ||
+                json_write_string(b, k, strlen(k)) != 0 ||
+                (*v && buf_printf(b, ",\"restartCount\":%s", v) != 0) ||
+                buf_puts_lit(b, ",\"state\":{\"terminated\":{}}}") != 0)
+                return -1;
+            first = false;
+        }
+        if (buf_puts_lit(b, "]") != 0)
+            return -1;
+    }
+    return buf_puts_lit(b, "}");
+}
+
 int podcache_save(const podcache *pc, buf *out)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
@@ -1157,11 +1209,28 @@ int podcache_save(const podcache *pc, buf *out)
                 blob_save(out, e->labels, e->label_count, nullptr, nullptr) != 0 ||
                 buf_puts_lit(out, ",\"annotations\":") != 0 ||
                 blob_save(out, e->annotations, e->ann_count, MIRROR_KEY, e->mirror_of) != 0 ||
-                podcache_write_owner(out, e->owner) != 0 || buf_puts_lit(out, "}}\n") != 0)
+                podcache_write_owner(out, e->owner) != 0 || buf_puts_lit(out, "}") != 0 ||
+                podcache_write_status(out, e, true) != 0 || buf_puts_lit(out, "}\n") != 0)
                 return -1;
         }
     }
     return 0;
+}
+
+/* Whether the files of a pod written down are still there to read. */
+static bool recalled_in_use(const podcache *pc, const json_value *meta, const char *uid)
+{
+    if (!pc->in_use)
+        return true;
+    char ns[256], name[256], hash[PODCACHE_UID_MAX];
+    if (!jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
+        !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
+        return true; /* podcache_put says what it makes of it */
+    if (pc->in_use(pc->in_use_ud, ns, name, uid))
+        return true;
+    const json_value *ann = json_object_get(meta, "annotations");
+    return jstr_copy(hash, sizeof(hash), jstr_of(json_object_get(ann, MIRROR_KEY))) &&
+           pc->in_use(pc->in_use_ud, ns, name, hash);
 }
 
 uint32_t podcache_recall(podcache *pc, const char *text, size_t len)
@@ -1177,7 +1246,8 @@ uint32_t podcache_recall(podcache *pc, const char *text, size_t len)
         const json_value *meta = pod ? json_object_get(pod, "metadata") : nullptr;
         char              uid[PODCACHE_UID_MAX];
         if (meta && jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))) &&
-            !cache_find(pc, uid) && pc->deleted_count < pc->max_pods && podcache_put(pc, pod)) {
+            !cache_find(pc, uid) && pc->deleted_count < pc->max_pods &&
+            recalled_in_use(pc, meta, uid) && podcache_put(pc, pod)) {
             pod_entry *e = cache_find(pc, uid);
             if (e) {
                 unlink_all(pc, e);
