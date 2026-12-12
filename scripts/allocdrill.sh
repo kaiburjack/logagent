@@ -312,6 +312,13 @@ print('rss kB            %12s' % sys.argv[2])
 sent    = sum(v for k, v in m.items() if k.startswith('logagent_sink_sent_total'))
 dropped = sum(v for k, v in m.items() if k.startswith('logagent_sink_dropped_total'))
 print('sent so far       %12.0f   dropped %.0f%s' % (sent, dropped, '   DROPPED' if dropped else ''))
+# The bytes on the wire, compressed as the sink sends them, where the sink
+# counts them: what a compressor's size and speed trade is judged by.
+wire = sum(v for k, v in m.items()
+           if k.startswith('logagent_es_sent_bytes_total') or
+              k.startswith('logagent_otlp_sent_bytes_total'))
+if wire:
+    print('wire bytes        %12.0f   %.1f a record' % (wire, wire / sent if sent else 0))
 PY
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true
