@@ -121,6 +121,19 @@ static int next_port_at(const char *file, int line)
 #define UID_E "5e6f7081-92a3-b4c5-d6e7-f8091a2b3c4d"
 #define TS    "2026-08-21T09:00:00.000000000Z"
 
+/* Whether the agent is an AddressSanitizer build: `make ASAN=1 itest` builds
+ * this harness with the agent's flags, so the harness's own build says. */
+#if defined(__SANITIZE_ADDRESS__)
+#define ITEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ITEST_SANITIZED 1
+#endif
+#endif
+#ifndef ITEST_SANITIZED
+#define ITEST_SANITIZED 0
+#endif
+
 typedef struct {
     char    root[256]; /* short enough that the joins below provably fit */
     char    pods[PATH_MAX];
@@ -2000,6 +2013,84 @@ static void retention_for(const char *type, const char *path, const char *extra,
     it_stub_stop(&stub);
     free(log);
     free(quiet);
+    env_done(&e);
+}
+
+/* A wave of records finds the last wave's memory. Each push carries 500
+ * lines, two hundred kilobytes of records released together when it
+ * completes, and the next push's records take those blocks again. musl's
+ * allocator unmaps a group of slots once all of them are free, and without
+ * the blocks kept for the next records every push faulted in every page of
+ * its records again: some fifty pages a push. Counted under musl and glibc
+ * alike, over the fourth to the sixth push -- once the sink's buffers have
+ * their size -- and with nothing asked of the agent in between: a scrape
+ * renders /metrics into a buffer of its own, and that is not what is
+ * counted here. The bar is a fifth of what one push's records take. Not
+ * counted under the address sanitizer, whose allocator holds what is freed
+ * in quarantine and hands out fresh memory on purpose. */
+static void scenario_a_wave_of_records_reuses_the_last(void)
+{
+    enum { LINES = 500, WIDTH = 240, PUSHES = 6 };
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: s\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: %d\n"
+               "    batch_bytes: 8MB\n"
+               "    batch_timeout: 10s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [s] }\n",
+               port, LINES);
+    env_start_config(&e);
+
+    size_t             cap  = (size_t)LINES * (sizeof(TS) + 16 + WIDTH);
+    char              *text = malloc(cap);
+    static uint32_t    x    = 0x9e3779b9u;
+    unsigned long long faults[PUSHES + 1] = { 0 };
+    CHECK(text != nullptr);
+    for (unsigned push = 1; text && push <= PUSHES; push++) {
+        size_t len = 0;
+        for (int i = 0; i < LINES; i++) {
+            len += (size_t)snprintf(text + len, cap - len, "%s stdout F ", TS);
+            for (size_t k = 0; k < WIDTH; k++) {
+                x           = x * 1103515245u + 12345u;
+                text[len++] = k < WIDTH / 2 ? (char)('!' + (x >> 16) % 90u) : (char)('a' + k % 26);
+            }
+            text[len++] = '\n';
+        }
+        CHECK(it_append(log, text, len) == 0);
+        CHECK(it_stub_wait_requests(&stub, push, 10000));
+        it_sleep_ms(150); /* past the push's completion and the release after it */
+        faults[push] = minor_faults(e.proc.pid);
+    }
+    free(text);
+
+    unsigned long long wave = (unsigned long long)LINES * (WIDTH + 64) /
+                              (unsigned long long)sysconf(_SC_PAGESIZE);
+    unsigned long long late = faults[PUSHES] - faults[PUSHES - 3];
+    if (ITEST_SANITIZED)
+        fprintf(stderr, "    not counted, the agent's malloc is the sanitizer's\n");
+    else if (late > wave * 3 / 5)
+        test_failf(__FILE__, __LINE__,
+                   "the last three pushes faulted in %llu pages; one push's records are %llu",
+                   late, wave);
+    CHECK_U64(it_stub_requests(&stub), PUSHES);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
     env_done(&e);
 }
 
@@ -9745,24 +9836,10 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_done(&e);
 }
 
-/* Whether a process has glibc's libc mapped: the dev build, not the static
- * one. */
-/* Whether the agent's malloc is glibc's own: glibc is mapped, and the agent is
- * not an AddressSanitizer build, whose allocator stands in for it and holds
- * freed blocks in quarantine rather than handing them out again. `make ASAN=1
- * itest` builds this harness with the agent's flags, so the harness's own
- * build says which one the agent is. */
-#if defined(__SANITIZE_ADDRESS__)
-#define ITEST_SANITIZED 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define ITEST_SANITIZED 1
-#endif
-#endif
-#ifndef ITEST_SANITIZED
-#define ITEST_SANITIZED 0
-#endif
-
+/* Whether the agent's malloc is glibc's own: glibc is mapped -- the dev
+ * build, not the static one -- and the agent is not an AddressSanitizer
+ * build, whose allocator stands in for it and holds freed blocks in
+ * quarantine rather than handing them out again. */
 static bool malloc_is_glibcs(pid_t pid)
 {
     if (ITEST_SANITIZED)
@@ -32088,6 +32165,7 @@ int main(int argc, char **argv)
              scenario_multiline_auto_restart_keeps_its_voice);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("a push keeps its room", scenario_a_push_keeps_its_room);
+    test_run("a wave of records reuses the last", scenario_a_wave_of_records_reuses_the_last);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
     test_run("JSON: an implausible time is not believed",

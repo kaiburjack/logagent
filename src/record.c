@@ -11,8 +11,196 @@ const size_t WORKLOAD_KEY_LENS[WL_COUNT] = { sizeof("app") - 1, sizeof("instance
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define RECORD_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RECORD_ASAN 1
+#endif
+#endif
+#if defined(RECORD_ASAN)
+#include <sanitizer/asan_interface.h>
+#endif
+
 static uint64_t g_live_bytes;
 static uint64_t g_live_count;
+
+/* Released records are kept for the records that follow, rather than handed
+ * back to malloc at once -- where malloc is musl's, which the shipping image
+ * links.
+ *
+ * A record is the one allocation a line costs, and records are released in
+ * waves: each push a sink completes drops the last reference to all of its
+ * batch at once. musl's allocator unmaps a group of slots as soon as all of
+ * them are free while another group of their size has room, so each wave
+ * handed its pages back to the kernel and the lines after it mapped and
+ * faulted them in again. Kept here by size, a released record's block is the
+ * block of the next record of about its length.
+ *
+ * glibc keeps freed chunks of this size in its own bins and hands them out
+ * again as fast as this would, so beside it a cache only holds memory those
+ * bins could have reused for anything else: under glibc it is off.
+ *
+ * What is kept is bounded twice. Kept and live together stay under the most
+ * live records held in this checkpoint interval and the one before, so the
+ * cache never takes the records past what they took lately, and once nothing
+ * has been held for two intervals nothing is kept. And kept alone stay under
+ * CACHE_KEEP: on a node of 110 containers, three of them writing 3,000 lines
+ * a second to Cloud Logging, a wave is about a quarter of a megabyte, and
+ * keeping that much is what takes the page faults from 186 a second to 36 and
+ * the agent's processor time down by a quarter, for 6% more memory at its
+ * peak. Keeping as much as the first bound allows -- every wave whole --
+ * saves little more processor time for twice the memory; keeping a quarter
+ * of it saves a twentieth (tools/perf/drills/abprod.sh). */
+
+/* The sizes kept are musl's own size classes, so that a block rounded up to
+ * its class is the slot malloc would give that record anyway, and keeping one
+ * costs nothing a live record of the class does not. musl's classes are units
+ * of sixteen bytes, holding the block and a four-byte header; up to four
+ * kilobytes, these. */
+static const uint16_t CLASS_UNITS[] = { 1,  2,  3,  4,  5,  6,  7,  8,   9,   10,  12,  15,  18,  20,
+                                        25, 31, 36, 42, 50, 63, 72, 84, 102, 127, 146, 170, 204, 255 };
+static constexpr size_t   CACHE_CLASSES = sizeof(CLASS_UNITS) / sizeof(CLASS_UNITS[0]);
+static constexpr size_t   CACHE_MAX     = 16u * 255u - 4u;
+static constexpr uint64_t CACHE_KEEP    = 256u * 1024u;
+
+typedef struct {
+    void    *head; /* each block's first bytes hold the next one */
+    uint32_t count;
+} cache_class;
+
+static cache_class g_cache[CACHE_CLASSES];
+static uint64_t    g_cached;  /* the bytes of the blocks kept */
+static uint64_t    g_held;    /* the bytes of the blocks live records hold */
+static uint64_t    g_most[2]; /* the most held, this interval and the last */
+static size_t      g_drop_at; /* where the next search for a block to let go starts */
+#if defined(__GLIBC__)
+static bool g_cache_on = false;
+#else
+static bool g_cache_on = true;
+#endif
+
+static size_t class_size(size_t cls)
+{
+    return 16u * CLASS_UNITS[cls] - 4u;
+}
+
+/* The class of an n-byte block, n at most CACHE_MAX, reckoned as musl's
+ * allocator reckons it. */
+static size_t class_of(size_t n)
+{
+    size_t units = (n + 3) >> 4;
+    if (units < 10)
+        return units;
+    units++;
+    size_t cls = (size_t)(28 - __builtin_clz((unsigned)units)) * 4 + 8;
+    if (units > CLASS_UNITS[cls + 1])
+        cls += 2;
+    if (units > CLASS_UNITS[cls])
+        cls++;
+    return cls;
+}
+
+/* What may be kept on top of what live records hold now. */
+static uint64_t cache_room(void)
+{
+    uint64_t most = g_most[0] > g_most[1] ? g_most[0] : g_most[1];
+    uint64_t room = most > g_held ? most - g_held : 0;
+    return room < CACHE_KEEP ? room : CACHE_KEEP;
+}
+
+/* Pops one block of a class, which must have one. */
+static void *class_pop(size_t cls)
+{
+    cache_class *c = &g_cache[cls];
+    void        *p = c->head;
+#if defined(RECORD_ASAN)
+    ASAN_UNPOISON_MEMORY_REGION(p, class_size(cls));
+#endif
+    memcpy(&c->head, p, sizeof(c->head));
+    c->count--;
+    g_cached -= class_size(cls);
+    return p;
+}
+
+/* Lets kept blocks go, round the classes, until what is kept fits `room`. */
+static void cache_fit(uint64_t room)
+{
+    for (size_t tried = 0; g_cached > room && tried < CACHE_CLASSES;) {
+        size_t cls = g_drop_at;
+        if (g_cache[cls].count) {
+            free(class_pop(cls));
+            tried = 0;
+        } else {
+            tried++;
+        }
+        g_drop_at = (cls + 1) % CACHE_CLASSES;
+    }
+}
+
+/* A block for a record of n bytes: a kept one of its class if there is one,
+ * else malloc's, of the class's size so that it can be kept in turn. */
+static void *block_take(size_t n)
+{
+    bool   kept = g_cache_on && n <= CACHE_MAX;
+    size_t cls  = kept ? class_of(n) : 0;
+    size_t size = kept ? class_size(cls) : n;
+    void  *p    = kept && g_cache[cls].count ? class_pop(cls) : malloc(size);
+    if (!p)
+        return nullptr;
+    g_held += size;
+    if (g_held > g_most[0])
+        g_most[0] = g_held;
+    /* A block from malloc raised what is held, and the kept ones may now be
+     * more than what the records took lately leaves room for. */
+    cache_fit(cache_room());
+    return p;
+}
+
+static void block_give(void *p, size_t n)
+{
+    bool   kept = g_cache_on && n <= CACHE_MAX;
+    size_t cls  = kept ? class_of(n) : 0;
+    size_t size = kept ? class_size(cls) : n;
+    g_held -= size;
+    if (!kept || g_cached + size > cache_room()) {
+        free(p);
+        return;
+    }
+    cache_class *c = &g_cache[cls];
+    memcpy(p, &c->head, sizeof(c->head));
+    c->head = p;
+    c->count++;
+    g_cached += size;
+#if defined(RECORD_ASAN)
+    /* A record used after its release reads or writes a block nothing owns,
+     * and the sanitizer says so as it would for freed memory. */
+    ASAN_POISON_MEMORY_REGION(p, size);
+#endif
+}
+
+void record_cache_trim(void)
+{
+    g_most[1] = g_most[0];
+    g_most[0] = g_held;
+    cache_fit(cache_room());
+}
+
+uint64_t record_cache_bytes(void)
+{
+    return g_cached;
+}
+
+bool record_cache_use(bool on)
+{
+    if (g_live_count)
+        return false;
+    g_most[0] = g_most[1] = 0;
+    cache_fit(0);
+    g_held     = 0;
+    g_cache_on = on;
+    return true;
+}
 
 /* Two lengths, then the two strings. Written and read with memcpy so the blob
  * needs no alignment of its own. */
@@ -29,7 +217,7 @@ record *record_new(const record_spec *spec)
     for (uint32_t i = 0; i < spec->field_count; i++)
         blob += FIELD_HEADER + spec->fields[i].key_len + spec->fields[i].val_len;
 
-    record *r = malloc(sizeof(*r) + spec->msg_len + blob);
+    record *r = block_take(sizeof(*r) + spec->msg_len + blob);
     if (!r)
         return nullptr;
 
@@ -86,9 +274,10 @@ static void record_drop(record *r, bool settle)
         source_ack(r->src, r->seq);
     source_release(r->src);
 
-    g_live_bytes -= record_footprint(r);
+    size_t footprint = record_footprint(r);
+    g_live_bytes -= footprint;
     g_live_count--;
-    free(r);
+    block_give(r, footprint);
 }
 
 void record_release(record *r)

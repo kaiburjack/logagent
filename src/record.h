@@ -218,4 +218,14 @@ uint64_t record_live_count(void);
 /* Accounted footprint of one record. */
 size_t record_footprint(const record *r);
 
+/* Released records' blocks are kept for the next records where the allocator
+ * is musl's, a quarter of a megabyte at most; see record.c. The trim closes
+ * an interval, and is the checkpoint timer's to call. */
+void     record_cache_trim(void);
+uint64_t record_cache_bytes(void); /* what the kept blocks take, for the tests */
+/* For the tests, on glibc as well: empties the cache and turns it on or off.
+ * Refused, and false, while any record is live -- a block taken one way
+ * would be given back the other. */
+bool record_cache_use(bool on);
+
 #endif /* LOGAGENT_RECORD_H */

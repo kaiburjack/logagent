@@ -400,6 +400,100 @@ static void test_record_accounting(void)
     source_release(s);
 }
 
+/* Where malloc is musl's, a released record's block is kept for the next
+ * record of about its length, while records and the cache together stay
+ * under what records held lately; see record.c. Forced on here whatever the
+ * build, and put back after. */
+static record *cached_record(source *s, size_t len, char fill)
+{
+    static char msg[6000];
+    memset(msg, fill, len);
+    record_spec spec = { .src = s, .ts_ns = 1, .msg = msg, .msg_len = len };
+    return record_new(&spec);
+}
+
+static void test_record_cache_keeps_blocks_for_the_next(void)
+{
+    CHECK(record_cache_use(true));
+    source *s = make_source(64);
+
+    enum { N = 30 };
+    record *r[N];
+    void   *had[N];
+    for (int i = 0; i < N; i++) {
+        r[i]   = cached_record(s, 100, 'a');
+        had[i] = r[i];
+    }
+    record *big = cached_record(s, 5000, 'z'); /* past the sizes that are kept */
+    CHECK(!record_cache_use(false));           /* refused while any is live */
+    record_release(big);
+    CHECK_U64(record_cache_bytes(), 0);
+
+    /* A wave released is kept whole, each block at its size class -- at
+     * most a quarter more than the record. */
+    for (int i = 0; i < N; i++)
+        record_release(r[i]);
+    uint64_t wave = record_cache_bytes();
+    CHECK(wave >= N * (sizeof(record) + 100));
+    CHECK(wave <= N * ((sizeof(record) + 100) * 5 / 4 + 16));
+
+    /* The next wave of that length takes those blocks, holding what it was
+     * given rather than what was there before. */
+    for (int i = 0; i < N; i++) {
+        r[i]       = cached_record(s, 100, (char)('A' + i));
+        bool known = false;
+        for (int k = 0; k < N; k++)
+            known |= (void *)r[i] == had[k];
+        CHECK(known);
+        CHECK(r[i]->msg_len == 100 && r[i]->msg[0] == (char)('A' + i) &&
+              r[i]->msg[99] == (char)('A' + i));
+    }
+    CHECK_U64(record_cache_bytes(), 0);
+    for (int i = 0; i < N; i++)
+        record_release(r[i]);
+    CHECK_U64(record_cache_bytes(), wave);
+
+    /* Records of another length want memory of their own. The kept blocks
+     * are let go as they need it: the two together never pass the most the
+     * records held, so with the new ones holding more than the old wave did,
+     * nothing of the old wave is left. */
+    for (int i = 0; i < N; i++)
+        r[i] = cached_record(s, 3000, 'c');
+    CHECK_U64(record_cache_bytes(), 0);
+    for (int i = 0; i < N; i++)
+        record_release(r[i]);
+    uint64_t wide = record_cache_bytes();
+    CHECK(wide >= N * (sizeof(record) + 3000));
+
+    /* Nothing held through two intervals, nothing kept: the first trim
+     * still remembers the wave, the second does not. */
+    record_cache_trim();
+    CHECK_U64(record_cache_bytes(), wide);
+    record_cache_trim();
+    CHECK_U64(record_cache_bytes(), 0);
+
+    /* A wave larger than what is kept: a quarter of a megabyte of it stays,
+     * the rest goes back to malloc as it is released. */
+    enum { MANY = 400 };
+    static record *many[MANY];
+    for (int i = 0; i < MANY; i++)
+        many[i] = cached_record(s, 1000, 'm');
+    for (int i = 0; i < MANY; i++)
+        record_release(many[i]);
+    CHECK(record_cache_bytes() <= 256u * 1024u);
+    CHECK(record_cache_bytes() > 256u * 1024u - 2u * (sizeof(record) + 1000u));
+    record_cache_trim();
+    record_cache_trim();
+    CHECK_U64(record_cache_bytes(), 0);
+
+    source_release(s);
+#if defined(__GLIBC__)
+    CHECK(record_cache_use(false));
+#else
+    CHECK(record_cache_use(true));
+#endif
+}
+
 /* --- workload resolution, which is cached and therefore has to be keyed --- */
 
 /* A pod cache the test drives directly: what it knows, what it says, and which
@@ -990,6 +1084,7 @@ void suite_source(void)
     test_run("record/release-acks", test_record_release_acks);
     test_run("record/keeps-source-alive", test_record_keeps_source_alive);
     test_run("record/accounting", test_record_accounting);
+    test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
     test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
     test_run("source/label-values-never-empty", test_label_values_never_empty);

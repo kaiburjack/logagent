@@ -2554,6 +2554,7 @@ static void on_checkpoint_timer(void *ud)
     }
 
     trim_after_drain(a);
+    record_cache_trim();
     watcher_checkpoint(a->watcher);
 }
 
