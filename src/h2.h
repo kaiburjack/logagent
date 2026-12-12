@@ -33,6 +33,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "conn.h"
 #include "loop.h"
 
 typedef struct h2_client h2_client;
@@ -91,6 +92,7 @@ typedef struct {
     const char *body;
     size_t      body_len;
     const char *error; /* why ok is false */
+    net_failure failure; /* and where it stopped (conn.h) */
 
     /* Only with ok: the body was longer than max_response_bytes and is not
      * here -- body_len is 0 -- while the headers and trailers that came

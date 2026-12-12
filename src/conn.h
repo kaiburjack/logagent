@@ -48,6 +48,25 @@ typedef enum {
     CONN_FAILED,      /* broken; conn_close() then conn_open() to try again */
 } conn_state;
 
+/* Where an attempt that got no answer stopped: for whoever counts failures
+ * by what there is to do about them, which the words of conn_error() are
+ * not made for. The clients built on a connection say theirs in the same
+ * terms, so the last four are theirs to give. */
+typedef enum {
+    NET_FAIL_NONE = 0,
+    NET_FAIL_RESOLVE,    /* the name: no address for it, or none in time */
+    NET_FAIL_CONNECT,    /* the TCP connect: refused, unreachable, not done in time */
+    NET_FAIL_TLS,        /* the handshake: no CA, a certificate refused, no protocol
+                          * agreed, not done in time */
+    NET_FAIL_CONNECTION, /* connected, and then lost: closed, reset, a read or write
+                          * that failed */
+    NET_FAIL_TIMEOUT,    /* connected, and no answer or not all of one in the time
+                          * the request had */
+    NET_FAIL_ANSWER,     /* what came back is not an answer: not the protocol, or
+                          * longer than is read */
+    NET_FAIL_LOCAL,      /* none of the destination's doing: memory, in practice */
+} net_failure;
+
 /* A kept connection that has carried nothing for this long is closed by the
  * client, unless the server said it keeps them for less (HTTP/1.1's
  * Keep-Alive header). Servers, and the proxies and load balancers in front
@@ -110,6 +129,8 @@ void conn_close_notify(conn *c);
 
 conn_state  conn_state_of(const conn *c);
 const char *conn_error(const conn *c);
+/* Of a failed connection, where it stopped; NET_FAIL_NONE of any other. */
+net_failure conn_failure(const conn *c);
 bool        conn_is_tls(const conn *c);
 
 ssize_t conn_read(conn *c, void *p, size_t n);

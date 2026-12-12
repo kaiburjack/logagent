@@ -1017,8 +1017,8 @@ vocabulary is the same on every sink:
 A drop is counted only when the destination will never take the record.
 Anything recoverable -- a `429`, a `5xx` the sink's own rules call recoverable,
 a held `401`, a document Elasticsearch refused for load -- is retried and never
-reaches this counter; it is visible as `logagent_sink_errors_total` and the
-per-sink retry counters. Each sink's section says which answers those are
+reaches this counter; it is visible as `logagent_sink_errors_total`, by
+[kind](#what-a-failure-was), and the per-sink retry counters. Each sink's section says which answers those are
 (OTLP over HTTP, as its specification says, retries only `502`, `503` and
 `504` of the `5xx`). Neither is a request refused as too large whose records went again
 in smaller requests, which every HTTP sink does: those are counted in
@@ -1049,6 +1049,45 @@ what a deleted file still held unsent at the stop is counted in
 
 Every series exists from the first scrape, at zero, so a `rate()` over one
 begins with the loss rather than with the climb to it.
+
+### What a failure was
+
+Every attempt that did not deliver is counted in
+`logagent_sink_errors_total{sink, kind}`, retried or not, and `kind` is the same eleven on every
+sink, over HTTP and gRPC alike. It says what there is to do about it, which a count alone does
+not: a credential that was rotated away and a destination that is restarting are the same
+number of failures.
+
+| `kind` | the attempt | look at |
+|---|---|---|
+| `resolve` | the destination's name gave no address, or none in time | the `url`, cluster DNS |
+| `connect` | no TCP connection: refused, unreachable, not made in time | whether the destination is up; a NetworkPolicy or firewall in between |
+| `tls` | no TLS session: no CA, a certificate refused, no protocol agreed, a handshake not finished in time | `ca_file`, the certificate's names and dates; `http://` against a TLS port and the reverse |
+| `timeout` | connected, and no answer, or not all of one, within the sink's `timeout` | a destination that is overloaded; `timeout` against how long it takes, below |
+| `connection` | connected, and the connection was lost before the answer was whole | a proxy or load balancer closing connections; the destination restarting |
+| `auth` | answered `401`, `403` or `407`; gRPC `UNAUTHENTICATED` or `PERMISSION_DENIED` | the credential and what its role may write |
+| `throttled` | answered `429`; gRPC `RESOURCE_EXHAUSTED` | the destination's ingestion limits against what this cluster logs |
+| `server` | answered `5xx`; gRPC `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED` or `DATA_LOSS` | the destination's own health and log |
+| `rejected` | any other answer that is not a success, and records refused within one that is | the agent's log, which quotes the answer; `logagent_sink_dropped_total` for what it cost |
+| `answer` | an answer that could not be used: not the protocol, longer than is read, a success that does not match what was sent | whether something between the agent and the destination is answering in its place |
+| `local` | never sent: the request could not be built or started, or a write to a local file failed | the agent's memory limit; the stdout sink's file |
+
+The first five got no answer, and say how far the attempt came. All eleven series exist from
+the first scrape, at zero, so a rate over any of them begins before the first failure.
+
+How long the destination takes is two counters: `logagent_sink_requests_total{sink}`, the
+requests that have ended, answered or not, and `logagent_sink_request_ms_total{sink}`, the
+milliseconds from each one's start to its end. Their rates divided are the time of a request,
+with the connect and the TLS handshake of those that needed one:
+
+```
+rate(logagent_sink_request_ms_total[5m]) / rate(logagent_sink_requests_total[5m])
+```
+
+A mean, not a distribution: enough to tell a destination that answers in two seconds from one
+that answers in twenty milliseconds, which is the question when `logagent_sink_delay_seconds`
+grows with no errors beside it. A request is counted when it ends, so one that is still being
+waited on is in neither.
 
 ### TLS
 

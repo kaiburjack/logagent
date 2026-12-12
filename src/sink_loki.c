@@ -1131,7 +1131,7 @@ static bool cut_push(loki_sink *ls)
     if (!encode_push(ls)) {
         log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
                   ls->rec_count);
-        metric_inc(ls->base.m.errors);
+        sink_failed(&ls->base, SINK_ERR_LOCAL);
         sink_dropped(&ls->base, SINK_DROP_UNENCODABLE, ls->rec_count);
         batch_release(ls);
         return false;
@@ -1172,7 +1172,9 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
     if (!http_request(ls->http, "POST", ls->path, hdrs, nh, ls->packed.p, ls->packed.len,
                       loki_done, ls)) {
         log_warn("sink %s: could not start the push", ls->base.name);
-        http_response failed = { .ok = false, .error = "the request could not be started" };
+        http_response failed = { .ok      = false,
+                                 .error   = "the request could not be started",
+                                 .failure = NET_FAIL_LOCAL };
         loki_done(ls, &failed);
     }
 }
@@ -1282,6 +1284,7 @@ static void loki_done(void *ud, const http_response *r)
 {
     loki_sink *ls  = ud;
     uint64_t   now = now_mono_ms();
+    sink_attempt_done(&ls->base, ls->sent_at, now);
 
     /* An answer not read in full is an answer (http.h), and its status the
      * verdict: a refusal sent again would be refused again, for ever, with
@@ -1362,7 +1365,7 @@ static void loki_done(void *ud, const http_response *r)
         return;
     }
 
-    metric_inc(ls->base.m.errors);
+    sink_failed(&ls->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));

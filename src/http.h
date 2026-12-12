@@ -42,6 +42,9 @@ typedef struct {
     const char *body;
     size_t      body_len;
     const char *error; /* why ok is false */
+    /* And where it stopped, for whoever counts failures by kind. Of an
+     * answer not read in full it is what became of the rest. */
+    net_failure failure;
 
     /* Only with ok false: the server did answer, with `status`, and the rest
      * of its answer is not here. Its body was longer than max_response_bytes

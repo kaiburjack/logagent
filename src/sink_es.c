@@ -1057,7 +1057,9 @@ static void send_batch(es_sink *es, uint64_t now_ms)
 
     if (!http_request(es->http, "POST", es->path, hdrs, nh, wire, wire_len, es_done, es)) {
         log_warn("sink %s: could not start the bulk request", es->base.name);
-        http_response failed = { .ok = false, .error = "the request could not be started" };
+        http_response failed = { .ok      = false,
+                                 .error   = "the request could not be started",
+                                 .failure = NET_FAIL_LOCAL };
         es_done(es, &failed);
     }
 }
@@ -1147,6 +1149,7 @@ static void es_done(void *ud, const http_response *r)
 {
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
+    sink_attempt_done(&es->base, es->sent_at, now);
 
     /* A refusal not read in full is a refusal (http.h): sent again, it would
      * be refused again, for ever. A 2xx not read in full is not taken that
@@ -1169,7 +1172,7 @@ static void es_done(void *ud, const http_response *r)
              * index, which is the at-least-once contract this agent is built
              * on -- and filter_path bounds the response so that this stays the
              * rare case it looks like rather than a size we grew into. */
-            metric_inc(es->base.m.errors);
+            sink_failed(&es->base, SINK_ERR_ANSWER);
             char excerpt[120], why[384];
             snprintf(why, sizeof(why),
                      "HTTP %d, but the %zu-byte body is not a bulk response for the %u "
@@ -1204,7 +1207,7 @@ static void es_done(void *ud, const http_response *r)
         if (out.accepted)
             sink_count_sent(&es->base, out.accepted);
         if (out.dropped) {
-            metric_inc(es->base.m.errors);
+            sink_failed(&es->base, SINK_ERR_REJECTED);
             sink_dropped(&es->base, SINK_DROP_REJECTED, out.dropped);
             sink_refused(&es->base, now, out.dropped,
                          "sink %s: Elasticsearch refused %u of %u document(s) for good, the "
@@ -1296,7 +1299,7 @@ static void es_done(void *ud, const http_response *r)
         return;
     }
 
-    metric_inc(es->base.m.errors);
+    sink_failed(&es->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -1462,7 +1465,7 @@ static bool es_tick(sink *s, uint64_t now_ms)
     if (!encode_batch(es)) {
         log_error("sink %s: could not encode %u document(s); dropping them", s->name,
                   es->rec_count);
-        metric_inc(s->m.errors);
+        sink_failed(s, SINK_ERR_LOCAL);
         sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
         batch_release(es);
         es->state   = ES_IDLE;

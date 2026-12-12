@@ -6091,6 +6091,184 @@ static void scenario_loop_stall_is_counted(void)
     env_done(&e);
 }
 
+/* A failed attempt is counted under the kind that says what there is to do
+ * about it, and under no other. Each case is a Loki sink whose destination
+ * fails in one way: every kind's series is there at zero before anything is
+ * sent, for a rate to begin from, and then the one moves. */
+typedef struct {
+    /* What the stub answers; ERROR_KIND_NO_STUB for nothing listening. */
+    int         stub;
+    /* The sink's url as far as its port, and settings after it. */
+    const char *at;
+    const char *extra;
+    const char *kind;
+} error_kind_case;
+
+#define ERROR_KIND_NO_STUB (-100)
+
+static const char *const ERROR_KINDS[] = { "resolve", "connect",   "tls",    "timeout",
+                                           "connection", "auth",   "throttled", "server",
+                                           "rejected", "answer",   "local" };
+
+/* What the sink's error series of every kind but `kind` add up to in one
+ * scrape, -1 without one; `*of_kind` is that kind's own. */
+static long long errors_of_other_kinds(int port, const char *sink, const char *kind,
+                                       unsigned long long *of_kind)
+{
+    char *body = it_http_get(port, "/metrics");
+    if (!body)
+        return -1;
+    char want_sink[64], want_kind[48];
+    snprintf(want_sink, sizeof(want_sink), "sink=\"%s\"", sink);
+    snprintf(want_kind, sizeof(want_kind), "kind=\"%s\"", kind);
+    long long others = 0;
+    *of_kind         = 0;
+    for (char *line = body, *nl; (nl = strchr(line, '\n')) != nullptr; line = nl + 1) {
+        *nl = '\0';
+        if (strncmp(line, "logagent_sink_errors_total{", 27) != 0 || !strstr(line, want_sink))
+            continue;
+        const char *value = strrchr(line, ' ');
+        if (!value)
+            continue;
+        if (strstr(line, want_kind))
+            *of_kind += strtoull(value + 1, nullptr, 10);
+        else
+            others += strtoll(value + 1, nullptr, 10);
+    }
+    free(body);
+    return others;
+}
+
+static void error_kind_is_counted(const error_kind_case *c)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port      = next_port();
+    bool    listening = c->stub != ERROR_KIND_NO_STUB;
+    if (listening)
+        CHECK(it_stub_start(&stub, port, e.root, c->stub));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  url[256];
+    snprintf(url, sizeof(url), "%s:%d/loki/api/v1/push", c->at, port);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"%s\"\n"
+               "    batch_timeout: 100ms\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               url, c->extra);
+    env_start_config(&e);
+
+    for (size_t i = 0; i < _Countof(ERROR_KINDS); i++) {
+        char               name[128];
+        unsigned long long v = 1;
+        snprintf(name, sizeof(name), "logagent_sink_errors_total{sink=\"loki\",kind=\"%s\"}",
+                 ERROR_KINDS[i]);
+        if (!it_metric(e.port, name, &v))
+            test_failf(__FILE__, __LINE__, "no error series of kind %s", ERROR_KINDS[i]);
+        CHECK_U64(v, 0);
+    }
+
+    write_lines_at_once(log, 3, "to a destination that fails");
+    char name[128];
+    snprintf(name, sizeof(name), "logagent_sink_errors_total{sink=\"loki\",kind=\"%s\"}", c->kind);
+    bool counted = it_wait_metric(e.port, name, 1, 15000);
+    CHECK(counted);
+
+    unsigned long long of_kind = 0;
+    long long          others  = errors_of_other_kinds(e.port, "loki", c->kind, &of_kind);
+    CHECK(of_kind >= 1);
+    if (others != 0)
+        test_failf(__FILE__, __LINE__, "%lld error(s) counted under kinds other than %s", others,
+                   c->kind);
+    if (!counted || others != 0)
+        show_agent_log(&e);
+
+    /* Each of them was a request that ended, the ones never sent apart. */
+    unsigned long long requests = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
+    CHECK(requests >= 1);
+
+    env_stop(&e);
+    if (listening)
+        it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+#define ERROR_KIND_CASE(fn, stub_, at_, extra_, kind_)                                          \
+    static void fn(void)                                                                         \
+    {                                                                                            \
+        static const error_kind_case c = {                                                       \
+            .stub = (stub_), .at = (at_), .extra = (extra_), .kind = (kind_)                     \
+        };                                                                                       \
+        error_kind_is_counted(&c);                                                               \
+    }
+
+#define HERE "http://127.0.0.1"
+ERROR_KIND_CASE(scenario_error_kind_resolve, ERROR_KIND_NO_STUB, "http://no-such-host.invalid",
+                "", "resolve")
+ERROR_KIND_CASE(scenario_error_kind_connect, ERROR_KIND_NO_STUB, HERE, "", "connect")
+/* The stub speaks no TLS and says nothing to a ClientHello: the handshake
+ * ends at the request's deadline, which is the handshake's failure. */
+ERROR_KIND_CASE(scenario_error_kind_tls, 204, "https://127.0.0.1",
+                "    insecure: true\n    timeout: 500ms\n", "tls")
+ERROR_KIND_CASE(scenario_error_kind_timeout, IT_STUB_HANG, HERE, "    timeout: 300ms\n",
+                "timeout")
+ERROR_KIND_CASE(scenario_error_kind_connection, IT_STUB_RESET, HERE, "", "connection")
+ERROR_KIND_CASE(scenario_error_kind_auth, 401, HERE, "", "auth")
+ERROR_KIND_CASE(scenario_error_kind_throttled, 429, HERE, "", "throttled")
+ERROR_KIND_CASE(scenario_error_kind_server, 503, HERE, "", "server")
+ERROR_KIND_CASE(scenario_error_kind_rejected, 400, HERE, "", "rejected")
+#undef HERE
+
+/* How long the destination takes is the time of its requests over their
+ * number: three pushes, each answered after 300 ms. */
+static void scenario_request_time_is_counted(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 204, IT_STUB_PARALLEL));
+    it_stub_answer_after(&stub, 300);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batches_in_flight: 1\n");
+    env_start_config(&e);
+
+    unsigned long long requests = 1, ms = 1;
+    CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
+    CHECK_U64(requests, 0);
+    CHECK(it_metric(e.port, "logagent_sink_request_ms_total{sink=\"loki\"}", &ms));
+    CHECK_U64(ms, 0);
+
+    for (unsigned long long sent = 1; sent <= 3; sent++) {
+        write_lines_at_once(log, 2, "to a destination that takes its time");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2 * sent, 10000));
+    }
+
+    /* A request is counted when it ends, so with the third push's records
+     * taken, so are its request and its time. */
+    CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
+    CHECK(it_metric(e.port, "logagent_sink_request_ms_total{sink=\"loki\"}", &ms));
+    CHECK_U64(requests, 3);
+    CHECK(ms >= requests * 290);
+    CHECK(ms < requests * 5000);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A credential file that cannot be read is not a reason to stop sending one.
  *
  * The file is a Secret, and Kubernetes updates one by swapping the `..data`
@@ -30241,6 +30419,64 @@ static void scenario_otlp_grpc_sends_keys_never_indexed(void)
  * counted as progress, it kept the call -- and the sink's one lane -- waiting
  * for as long as the server kept pinging, while the queue filled and reading
  * stopped. */
+/* A gRPC answer is counted by its code as an HTTP one is by its status:
+ * the same kinds, so that a sink reads the same over either transport. */
+static void grpc_error_kind_is_counted(int code, const char *kind)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&stub, code, nullptr, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    env_start_config(&e);
+
+    write_lines_at_once(log, 3, "to a receiver that says no");
+    char name[128];
+    snprintf(name, sizeof(name), "logagent_sink_errors_total{sink=\"otlp\",kind=\"%s\"}", kind);
+    bool counted = it_wait_metric(e.port, name, 1, 10000);
+    CHECK(counted);
+    unsigned long long of_kind = 0;
+    long long          others  = errors_of_other_kinds(e.port, "otlp", kind, &of_kind);
+    CHECK(of_kind >= 1);
+    if (others != 0)
+        test_failf(__FILE__, __LINE__, "%lld error(s) counted under kinds other than %s", others,
+                   kind);
+    if (!counted || others != 0)
+        show_agent_log(&e);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_error_kind_grpc_auth(void)
+{
+    grpc_error_kind_is_counted(16 /* UNAUTHENTICATED */, "auth");
+}
+
+static void scenario_error_kind_grpc_throttled(void)
+{
+    grpc_error_kind_is_counted(8 /* RESOURCE_EXHAUSTED */, "throttled");
+}
+
+static void scenario_error_kind_grpc_server(void)
+{
+    grpc_error_kind_is_counted(14 /* UNAVAILABLE */, "server");
+}
+
+static void scenario_error_kind_grpc_rejected(void)
+{
+    grpc_error_kind_is_counted(3 /* INVALID_ARGUMENT */, "rejected");
+}
+
 static void scenario_otlp_grpc_pings_are_not_an_answer(void)
 {
     env e;
@@ -33275,6 +33511,16 @@ int main(int argc, char **argv)
     test_run("es sink writes no name twice", scenario_es_duplicate_keys);
     test_run("phase accounting adds up", scenario_phase_accounting);
     test_run("time not running is counted as stalled", scenario_loop_stall_is_counted);
+    test_run("error kind: a name that gives no address", scenario_error_kind_resolve);
+    test_run("error kind: a connect that is refused", scenario_error_kind_connect);
+    test_run("error kind: a handshake that fails", scenario_error_kind_tls);
+    test_run("error kind: no answer in time", scenario_error_kind_timeout);
+    test_run("error kind: a connection closed unanswered", scenario_error_kind_connection);
+    test_run("error kind: a credential refused", scenario_error_kind_auth);
+    test_run("error kind: told to slow down", scenario_error_kind_throttled);
+    test_run("error kind: the destination failing", scenario_error_kind_server);
+    test_run("error kind: a push refused", scenario_error_kind_rejected);
+    test_run("request time is counted with its requests", scenario_request_time_is_counted);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",
@@ -33727,6 +33973,10 @@ int main(int argc, char **argv)
     test_run("otlp over grpc counts a partial success", scenario_otlp_grpc_partial_success);
     test_run("otlp grpc sends keys never indexed", scenario_otlp_grpc_sends_keys_never_indexed);
     test_run("otlp over grpc: pings are not an answer", scenario_otlp_grpc_pings_are_not_an_answer);
+    test_run("error kind: a call refused for its credential", scenario_error_kind_grpc_auth);
+    test_run("error kind: a call told to slow down", scenario_error_kind_grpc_throttled);
+    test_run("error kind: a call the receiver cannot take now", scenario_error_kind_grpc_server);
+    test_run("error kind: a call refused", scenario_error_kind_grpc_rejected);
     test_run("otlp over grpc holds a batch that got no status",
              scenario_otlp_grpc_holds_a_batch_that_got_no_status);
     test_run("otlp over grpc holds unauthenticated with literal headers",

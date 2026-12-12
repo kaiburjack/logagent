@@ -1081,7 +1081,9 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     if (os->use_grpc) {
         if (!grpc_call(os->grpc, os->path, nullptr, wire, wire_len, otlp_grpc_done, os)) {
             log_warn("sink %s: could not start the export", os->base.name);
-            grpc_response failed = { .ok = false, .error = "the call could not be started" };
+            grpc_response failed = { .ok      = false,
+                                     .error   = "the call could not be started",
+                                     .failure = NET_FAIL_LOCAL };
             otlp_grpc_done(os, &failed);
         }
         return;
@@ -1102,7 +1104,9 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     if (!http_request(os->http, "POST", os->path, hdrs, nh, wire, wire_len, otlp_http_done,
                       os)) {
         log_warn("sink %s: could not start the export", os->base.name);
-        http_response failed = { .ok = false, .error = "the request could not be started" };
+        http_response failed = { .ok      = false,
+                                 .error   = "the request could not be started",
+                                 .failure = NET_FAIL_LOCAL };
         otlp_http_done(os, &failed);
     }
 }
@@ -1364,7 +1368,7 @@ static void request_too_large(otlp_sink *os, const char *why)
     log_error("sink %s: a request of %u record(s) was refused as too large (%s), and could "
               "not be set aside to go again in halves; dropping them",
               os->base.name, os->rec_count, why);
-    metric_inc(os->base.m.errors);
+    sink_failed(&os->base, SINK_ERR_LOCAL);
     sink_dropped(&os->base, SINK_DROP_UNENCODABLE, os->rec_count);
     batch_release(os);
     os->state   = OTLP_IDLE;
@@ -1388,6 +1392,7 @@ static void otlp_http_done(void *ud, const http_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
+    sink_attempt_done(&os->base, os->sent_at, now);
 
     /* An answer not read in full is an answer (http.h), and its status the
      * verdict. What is lost is what it said: of a 2xx, which records, if
@@ -1420,7 +1425,7 @@ static void otlp_http_done(void *ud, const http_response *r)
         return;
     }
 
-    metric_inc(os->base.m.errors);
+    sink_failed(&os->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -1459,6 +1464,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
+    sink_attempt_done(&os->base, os->sent_at, now);
 
     if (r->ok && r->code == GRPC_OK) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
@@ -1471,7 +1477,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    metric_inc(os->base.m.errors);
+    sink_failed(&os->base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = grpc_response_reason(r, reason, sizeof(reason));
@@ -1599,7 +1605,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     if (!encode_batch(os)) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name,
                   os->rec_count);
-        metric_inc(s->m.errors);
+        sink_failed(s, SINK_ERR_LOCAL);
         sink_dropped(s, SINK_DROP_UNENCODABLE, os->rec_count);
         batch_release(os);
         return false;

@@ -159,7 +159,7 @@ static void materialize(h2_client *hc)
 
 /* Hands the caller one verdict and forgets the request. Called exactly once
  * per accepted request, from wherever the stream ends. */
-static void finish(h2_client *hc, bool ok, const char *error)
+static void finish(h2_client *hc, bool ok, const char *error, net_failure why)
 {
     if (hc->phase == HP_IDLE)
         return;
@@ -186,6 +186,7 @@ static void finish(h2_client *hc, bool ok, const char *error)
         .body         = hc->in.len && !cut ? hc->in.p : "",
         .body_len     = cut ? 0 : hc->in.len,
         .error        = error,
+        .failure      = why,
         .oversize     = cut,
         .headers      = hc->view,
         .header_count = hc->hdr_count,
@@ -194,9 +195,9 @@ static void finish(h2_client *hc, bool ok, const char *error)
         done(ud, &r);
 }
 
-LA_PRINTF(2, 3) static void finish_error(h2_client *hc, const char *fmt, ...);
+LA_PRINTF(3, 4) static void finish_error(h2_client *hc, net_failure why, const char *fmt, ...);
 
-static void finish_error(h2_client *hc, const char *fmt, ...)
+static void finish_error(h2_client *hc, net_failure why, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -212,6 +213,8 @@ static void finish_error(h2_client *hc, const char *fmt, ...)
         snprintf(hc->err, sizeof(hc->err),
                  "the server broke HTTP/2 (%s) and the agent ended the connection",
                  nghttp2_http2_strerror(hc->refused_code));
+    if (hc->refused_code != NGHTTP2_NO_ERROR)
+        why = NET_FAIL_ANSWER;
 
     /* Whatever ended the connection, an answer that was already whole is the
      * verdict. A server may answer before it has the whole request and hang
@@ -226,7 +229,14 @@ static void finish_error(h2_client *hc, const char *fmt, ...)
      * Dropped before the callback, so a request started from inside it opens a
      * fresh one rather than inheriting this. */
     h2_disconnect(hc);
-    finish(hc, answered, answered ? nullptr : hc->err);
+    finish(hc, answered, answered ? nullptr : hc->err, answered ? NET_FAIL_NONE : why);
+}
+
+/* The connection failed, and says where. */
+static void finish_conn_error(h2_client *hc)
+{
+    net_failure why = conn_failure(hc->c);
+    finish_error(hc, why != NET_FAIL_NONE ? why : NET_FAIL_CONNECTION, "%s", conn_error(hc->c));
 }
 
 /* The verdict a closed stream reached, delivered once nghttp2 is not on the
@@ -253,17 +263,18 @@ static bool settle_if_closed(h2_client *hc)
         /* REFUSED_STREAM in particular means the server never looked at it --
          * a GOAWAY landed first -- which is exactly the case the caller may
          * safely resend, and false here is how that is said. */
-        finish_error(hc, "stream reset by %s", nghttp2_http2_strerror(hc->close_code));
+        finish_error(hc, NET_FAIL_CONNECTION, "stream reset by %s",
+                     nghttp2_http2_strerror(hc->close_code));
         return true;
     }
     /* NO_ERROR ends a stream whose answer is whole. Before any of it, the
      * server answered nothing and may never have read the request: no
      * verdict, as for any other reset. */
     if (!hc->status) {
-        finish_error(hc, "the server ended the stream without an answer");
+        finish_error(hc, NET_FAIL_CONNECTION, "the server ended the stream without an answer");
         return true;
     }
-    finish(hc, true, nullptr);
+    finish(hc, true, nullptr, NET_FAIL_NONE);
     return true;
 }
 
@@ -435,7 +446,7 @@ static bool session_start(h2_client *hc)
 {
     nghttp2_session_callbacks *cbs = nullptr;
     if (nghttp2_session_callbacks_new(&cbs) != 0) {
-        finish_error(hc, "http/2: out of memory");
+        finish_error(hc, NET_FAIL_LOCAL, "http/2: out of memory");
         return false;
     }
     nghttp2_session_callbacks_set_on_header_callback(cbs, on_header);
@@ -447,7 +458,7 @@ static bool session_start(h2_client *hc)
     nghttp2_option *opt = nullptr;
     if (nghttp2_option_new(&opt) != 0) {
         nghttp2_session_callbacks_del(cbs);
-        finish_error(hc, "http/2: out of memory");
+        finish_error(hc, NET_FAIL_LOCAL, "http/2: out of memory");
         return false;
     }
     nghttp2_option_set_max_continuations(opt, H2_MAX_CONTINUATIONS);
@@ -458,7 +469,7 @@ static bool session_start(h2_client *hc)
     nghttp2_session_callbacks_del(cbs);
     if (rv != 0) {
         hc->sess = nullptr;
-        finish_error(hc, "http/2: %s", nghttp2_strerror(rv));
+        finish_error(hc, NET_FAIL_LOCAL, "http/2: %s", nghttp2_strerror(rv));
         return false;
     }
 
@@ -474,7 +485,7 @@ static bool session_start(h2_client *hc)
     };
     rv = nghttp2_submit_settings(hc->sess, NGHTTP2_FLAG_NONE, iv, _Countof(iv));
     if (rv != 0) {
-        finish_error(hc, "http/2 settings: %s", nghttp2_strerror(rv));
+        finish_error(hc, NET_FAIL_LOCAL, "http/2 settings: %s", nghttp2_strerror(rv));
         return false;
     }
     return true;
@@ -502,7 +513,7 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             const uint8_t *data = nullptr;
             nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
             if (n < 0) {
-                finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
+                finish_error(hc, NET_FAIL_LOCAL, "http/2: %s", nghttp2_strerror((int)n));
                 return false;
             }
             /* Taken before settling: nghttp2 counts the block as sent, and
@@ -537,7 +548,7 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             return true;
         }
         if (w < 0) {
-            finish_error(hc, "%s", conn_error(hc->c));
+            finish_conn_error(hc);
             return false;
         }
         hc->out_sent += (size_t)w;
@@ -562,17 +573,21 @@ static bool pump_recv(h2_client *hc, uint32_t seq)
         if (n == CONN_AGAIN)
             return true;
         if (n == CONN_EOF) {
-            finish_error(hc, "the connection was closed before the response finished");
+            finish_error(hc, NET_FAIL_CONNECTION,
+                         "the connection was closed before the response finished");
             return false;
         }
         if (n < 0) {
-            finish_error(hc, "%s", conn_error(hc->c));
+            finish_conn_error(hc);
             return false;
         }
 
         nghttp2_ssize rv = nghttp2_session_mem_recv2(hc->sess, chunk, (size_t)n);
         if (rv < 0) {
-            finish_error(hc, "http/2: %s", nghttp2_strerror((int)rv));
+            /* Frames that are not HTTP/2, or more of them than a peer may
+             * send: not an answer. */
+            finish_error(hc, (int)rv == NGHTTP2_ERR_NOMEM ? NET_FAIL_LOCAL : NET_FAIL_ANSWER,
+                         "http/2: %s", nghttp2_strerror((int)rv));
             return false;
         }
         /* The stream may have ended in there. Settling it may hand the done
@@ -597,7 +612,7 @@ static void pump(h2_client *hc, uint32_t seq)
     if (nghttp2_session_want_read(hc->sess) || nghttp2_session_want_write(hc->sess))
         return;
     if (hc->phase == HP_ACTIVE)
-        finish_error(hc, "http/2: the session ended with the call on it");
+        finish_error(hc, NET_FAIL_CONNECTION, "http/2: the session ended with the call on it");
     else
         h2_disconnect(hc);
 }
@@ -632,7 +647,7 @@ static bool submit(h2_client *hc)
     int32_t sid  = nghttp2_submit_request2(hc->sess, nullptr, nva, hc->req_hdr_count,
                                            hc->body_len ? &prd : nullptr, hc);
     if (sid < 0) {
-        finish_error(hc, "http/2 submit: %s", nghttp2_strerror(sid));
+        finish_error(hc, NET_FAIL_LOCAL, "http/2 submit: %s", nghttp2_strerror(sid));
         return false;
     }
     hc->stream_id = sid;
@@ -646,7 +661,7 @@ static void on_conn_event(void *ud)
     uint32_t   seq = hc->seq;
 
     if (conn_state_of(hc->c) == CONN_FAILED) {
-        finish_error(hc, "%s", conn_error(hc->c));
+        finish_conn_error(hc);
         return;
     }
     if (conn_state_of(hc->c) != CONN_READY)
@@ -883,7 +898,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->phase = HP_CONNECTING;
     if (conn_state_of(hc->c) != CONN_CONNECTING && conn_state_of(hc->c) != CONN_HANDSHAKING &&
         conn_open(hc->c) != 0) {
-        finish_error(hc, "%s", conn_error(hc->c));
+        finish_conn_error(hc);
         return true;
     }
     return true;
@@ -914,10 +929,10 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
          * the connection's own deadline would have made it, so that the
          * next attempt starts at the name's next address (conn.h). */
         if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
-            finish_error(hc, "%s", conn_error(hc->c));
+            finish_conn_error(hc);
             return 60000;
         }
-        finish_error(hc, "no response within %ums", hc->request_timeout_ms);
+        finish_error(hc, NET_FAIL_TIMEOUT, "no response within %ums", hc->request_timeout_ms);
         return 60000;
     }
     return hc->deadline_ms - now_ms;

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "grpc.h"
 #include "log.h"
 #include "util.h"
 
@@ -32,6 +33,79 @@ static const char *level_of(log_severity sev)
 }
 
 /* The drop counter's reason spellings, in enum order. */
+static const char *kind_of(sink_error_kind kind)
+{
+    switch (kind) {
+    case SINK_ERR_RESOLVE:    return "resolve";
+    case SINK_ERR_CONNECT:    return "connect";
+    case SINK_ERR_TLS:        return "tls";
+    case SINK_ERR_TIMEOUT:    return "timeout";
+    case SINK_ERR_CONNECTION: return "connection";
+    case SINK_ERR_AUTH:       return "auth";
+    case SINK_ERR_THROTTLED:  return "throttled";
+    case SINK_ERR_SERVER:     return "server";
+    case SINK_ERR_REJECTED:   return "rejected";
+    case SINK_ERR_ANSWER:     return "answer";
+    case SINK_ERR_LOCAL:      return "local";
+    case SINK_ERR_KINDS:      break;
+    }
+    return "unknown";
+}
+
+sink_error_kind sink_error_of_net(net_failure where)
+{
+    switch (where) {
+    case NET_FAIL_RESOLVE:    return SINK_ERR_RESOLVE;
+    case NET_FAIL_CONNECT:    return SINK_ERR_CONNECT;
+    case NET_FAIL_TLS:        return SINK_ERR_TLS;
+    case NET_FAIL_TIMEOUT:    return SINK_ERR_TIMEOUT;
+    case NET_FAIL_CONNECTION: return SINK_ERR_CONNECTION;
+    case NET_FAIL_ANSWER:     return SINK_ERR_ANSWER;
+    case NET_FAIL_LOCAL:
+    case NET_FAIL_NONE:       break;
+    }
+    return SINK_ERR_LOCAL;
+}
+
+sink_error_kind sink_error_of_status(int http_status)
+{
+    if (http_status == 401 || http_status == 403 || http_status == 407)
+        return SINK_ERR_AUTH;
+    if (http_status == 429)
+        return SINK_ERR_THROTTLED;
+    if (http_status >= 500)
+        return SINK_ERR_SERVER;
+    /* A success counted as a failure is one whose body was the trouble. */
+    if (http_status >= 200 && http_status < 300)
+        return SINK_ERR_ANSWER;
+    return SINK_ERR_REJECTED;
+}
+
+sink_error_kind sink_error_of_grpc(int code)
+{
+    switch (code) {
+    case GRPC_UNAUTHENTICATED:
+    case GRPC_PERMISSION_DENIED:
+        return SINK_ERR_AUTH;
+    case GRPC_RESOURCE_EXHAUSTED:
+        return SINK_ERR_THROTTLED;
+    case GRPC_CANCELLED:
+    case GRPC_UNKNOWN:
+    case GRPC_DEADLINE_EXCEEDED:
+    case GRPC_ABORTED:
+    case GRPC_INTERNAL:
+    case GRPC_UNAVAILABLE:
+    case GRPC_DATA_LOSS:
+        return SINK_ERR_SERVER;
+    case GRPC_OK:
+        /* A success counted as a failure is one whose message was the
+         * trouble. */
+        return SINK_ERR_ANSWER;
+    default:
+        return SINK_ERR_REJECTED;
+    }
+}
+
 static const char *reason_of(sink_drop_reason why)
 {
     switch (why) {
@@ -88,8 +162,30 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
         s->m.dropped[i]       = metrics_seriesv(dropped, values, 2);
     }
 
-    s->m.errors    = series("logagent_sink_errors_total", METRIC_COUNTER,
-                            "Send attempts that failed.", s->name);
+    /* And every kind of failure, for the same reason. */
+    metric_family *errors = metrics_definev(
+        "logagent_sink_errors_total", METRIC_COUNTER,
+        "Send attempts that failed, by kind. No answer: resolve, connect, tls, timeout, "
+        "connection, by how far the attempt came. An answer: auth (401, 403, 407), throttled "
+        "(429), server (5xx), rejected (any other, and records refused within a success), or "
+        "their gRPC codes. Neither: answer, one that could not be used, and local, a request "
+        "that could not be built or started or a write to a local file that failed.",
+        (const char *[]){ "sink", "kind" }, 2);
+    for (unsigned i = 0; i < SINK_ERR_KINDS; i++) {
+        const char *values[2] = { s->name, kind_of((sink_error_kind)i) };
+        s->m.errors[i]        = metrics_seriesv(errors, values, 2);
+    }
+    s->m.requests =
+        series("logagent_sink_requests_total", METRIC_COUNTER,
+               "Requests a sink sent that have ended, with an answer of any kind or without one.",
+               s->name);
+    s->m.request_ms =
+        series("logagent_sink_request_ms_total", METRIC_COUNTER,
+               "Milliseconds from each request's start to its end, summed: divided by "
+               "logagent_sink_requests_total over the same interval, how long the destination "
+               "takes to answer, a connect and a TLS handshake included when the request "
+               "needed them.",
+               s->name);
     s->m.fields_cut =
         series("logagent_sink_fields_cut_total", METRIC_COUNTER,
                "Labels, attributes and fields of records cut short or left out to fit the "
@@ -161,6 +257,17 @@ bool sink_tick(sink *s, uint64_t now_ms)
 void sink_dropped(sink *s, sink_drop_reason why, uint64_t n)
 {
     metric_add(s->m.dropped[why < SINK_DROP_REASONS ? why : SINK_DROP_REJECTED], n);
+}
+
+void sink_failed(sink *s, sink_error_kind kind)
+{
+    metric_inc(s->m.errors[kind < SINK_ERR_KINDS ? kind : SINK_ERR_LOCAL]);
+}
+
+void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms)
+{
+    metric_inc(s->m.requests);
+    metric_add(s->m.request_ms, now_ms > sent_ms ? now_ms - sent_ms : 0);
 }
 
 void sink_request_flush(sink *s)

@@ -85,6 +85,7 @@ struct http_client {
     http_chunk_fn on_chunk; /* set for a streaming request; see http.h */
     void         *ud;
     char         err[192];
+    net_failure  err_why; /* of what a parser said in err */
     /* The request in hand went out on a connection kept from an earlier
      * one, and has not been sent again for it: see resend_fresh(). */
     bool          reused;
@@ -188,7 +189,7 @@ static void finish(http_client *hc, const http_response *r)
         done(ud, r);
 }
 
-static void finish_error(http_client *hc, const char *what)
+static void finish_error(http_client *hc, net_failure why, const char *what)
 {
     if (what != hc->err) /* callers pass hc->err itself for parse failures */
         str_copy(hc->err, sizeof(hc->err), what);
@@ -205,10 +206,18 @@ static void finish_error(http_client *hc, const char *what)
     bool          unread = hc->answered && !hc->on_chunk;
     http_response r      = { .ok       = false,
                              .error    = hc->err,
+                             .failure  = why,
                              .status   = unread ? hc->status : 0,
                              .unread   = unread,
                              .too_long = unread && hc->too_long };
     finish(hc, &r);
+}
+
+/* The connection failed, and says where. */
+static void finish_conn_error(http_client *hc)
+{
+    net_failure why = conn_failure(hc->c);
+    finish_error(hc, why != NET_FAIL_NONE ? why : NET_FAIL_CONNECTION, conn_error(hc->c));
 }
 
 /* A request that went out on a connection kept from an earlier one and lost
@@ -234,7 +243,7 @@ static bool resend_fresh(http_client *hc)
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
     hc->late_look   = false;
     if (conn_open(hc->c) != 0)
-        finish_error(hc, conn_error(hc->c));
+        finish_conn_error(hc);
     return true;
 }
 
@@ -339,7 +348,7 @@ static void try_send(http_client *hc)
                 return;
             }
             if (!resend_fresh(hc))
-                finish_error(hc, conn_error(hc->c));
+                finish_conn_error(hc);
             return;
         }
         hc->sent += (size_t)w;
@@ -622,6 +631,7 @@ static bool decode_chunked(http_client *hc, bool *complete)
         }
         if (buf_append(&hc->out_body, p + data, (size_t)size) != 0) {
             str_copy(hc->err, sizeof(hc->err), "out of memory");
+            hc->err_why = NET_FAIL_LOCAL;
             return false;
         }
         hc->chunk_pos = data + (size_t)size + 2;
@@ -677,13 +687,13 @@ static void try_complete(http_client *hc, bool at_eof)
         if (hc->framing == BODY_CHUNKED) {
             bool complete = false;
             if (!decode_chunked(hc, &complete)) {
-                finish_error(hc, hc->err[0] ? hc->err : "malformed chunked body");
+                finish_error(hc, hc->err_why, hc->err[0] ? hc->err : "malformed chunked body");
                 return;
             }
             /* decode_chunked appends to out_body; hand that over instead. */
             uint32_t seq = hc->seq;
             if (hc->out_body.len && !hc->on_chunk(hc->ud, hc->out_body.p, hc->out_body.len)) {
-                finish_error(hc, "the response was abandoned by its reader");
+                finish_error(hc, NET_FAIL_LOCAL, "the response was abandoned by its reader");
                 return;
             }
             /* The reader is allowed to give up on this request from inside the
@@ -724,13 +734,13 @@ static void try_complete(http_client *hc, bool at_eof)
             if (complete)
                 finish_ok(hc);
             else if (at_eof)
-                finish_error(hc, "connection closed inside a chunked body");
+                finish_error(hc, NET_FAIL_CONNECTION, "connection closed inside a chunked body");
             return;
         }
 
         uint32_t seq = hc->seq;
         if (!drain_to_caller(hc)) {
-            finish_error(hc, "the response was abandoned by its reader");
+            finish_error(hc, NET_FAIL_LOCAL, "the response was abandoned by its reader");
             return;
         }
         if (hc->seq != seq || hc->phase != HP_RECEIVING)
@@ -751,7 +761,8 @@ static void try_complete(http_client *hc, bool at_eof)
          * under the response, as it is on the other paths. */
         if (at_eof) {
             if (hc->framing == BODY_LENGTH)
-                finish_error(hc, "connection closed before the response body was complete");
+                finish_error(hc, NET_FAIL_CONNECTION,
+                             "connection closed before the response body was complete");
             else
                 finish_ok(hc);
         }
@@ -766,11 +777,12 @@ static void try_complete(http_client *hc, bool at_eof)
     case BODY_LENGTH:
         if (have < hc->content_length) {
             if (at_eof)
-                finish_error(hc, "connection closed before the response body was complete");
+                finish_error(hc, NET_FAIL_CONNECTION,
+                             "connection closed before the response body was complete");
             return;
         }
         if (buf_append(&hc->out_body, hc->in.p + hc->head_end, hc->content_length) != 0) {
-            finish_error(hc, "out of memory");
+            finish_error(hc, NET_FAIL_LOCAL, "out of memory");
             return;
         }
         finish_ok(hc);
@@ -779,13 +791,13 @@ static void try_complete(http_client *hc, bool at_eof)
     case BODY_CHUNKED: {
         bool complete = false;
         if (!decode_chunked(hc, &complete)) {
-            finish_error(hc, hc->err[0] ? hc->err : "malformed chunked body");
+            finish_error(hc, hc->err_why, hc->err[0] ? hc->err : "malformed chunked body");
             return;
         }
         if (complete)
             finish_ok(hc);
         else if (at_eof)
-            finish_error(hc, "connection closed inside a chunked body");
+            finish_error(hc, NET_FAIL_CONNECTION, "connection closed inside a chunked body");
         return;
     }
 
@@ -793,7 +805,7 @@ static void try_complete(http_client *hc, bool at_eof)
         if (!at_eof)
             return;
         if (buf_append(&hc->out_body, hc->in.p + hc->head_end, have) != 0) {
-            finish_error(hc, "out of memory");
+            finish_error(hc, NET_FAIL_LOCAL, "out of memory");
             return;
         }
         finish_ok(hc);
@@ -828,13 +840,13 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                      * that answers every request this way would have the same
                      * one sent for ever, taken or refused. */
                     head_status(hc);
-                    finish_error(hc, "response headers too large");
+                    finish_error(hc, NET_FAIL_ANSWER, "response headers too large");
                     return false;
                 }
                 return true; /* need more bytes */
             }
             if (!parse_head(hc)) {
-                finish_error(hc, hc->err);
+                finish_error(hc, hc->err_why, hc->err);
                 return false;
             }
             if (hc->status / 100 == 1) {
@@ -871,7 +883,7 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                           : hc->in.len - hc->head_end;
         if (held > hc->max_response_bytes) {
             hc->too_long = true;
-            finish_error(hc, "response body too large");
+            finish_error(hc, NET_FAIL_ANSWER, "response body too large");
             return false;
         }
         return true;
@@ -886,7 +898,7 @@ static void try_recv(http_client *hc)
             return;
 
         if (buf_reserve(&hc->in, HTTP_READ_CHUNK) != 0) {
-            finish_error(hc, "out of memory");
+            finish_error(hc, NET_FAIL_LOCAL, "out of memory");
             return;
         }
 
@@ -897,12 +909,13 @@ static void try_recv(http_client *hc)
             if (hc->head_end)
                 try_complete(hc, true);
             else if (!resend_fresh(hc))
-                finish_error(hc, "connection closed before any response arrived");
+                finish_error(hc, NET_FAIL_CONNECTION,
+                             "connection closed before any response arrived");
             return;
         }
         if (r < 0) {
             if (!resend_fresh(hc))
-                finish_error(hc, conn_error(hc->c));
+                finish_conn_error(hc);
             return;
         }
         hc->in.len += (size_t)r;
@@ -936,11 +949,12 @@ static void absorb_early(http_client *hc)
 {
     for (;;) {
         if (hc->in.len > HTTP_MAX_HEAD_BYTES + hc->max_response_bytes) {
-            finish_error(hc, "the peer flooded the connection before the request was sent");
+            finish_error(hc, NET_FAIL_ANSWER,
+                         "the peer flooded the connection before the request was sent");
             return;
         }
         if (buf_reserve(&hc->in, HTTP_READ_CHUNK) != 0) {
-            finish_error(hc, "out of memory");
+            finish_error(hc, NET_FAIL_LOCAL, "out of memory");
             return;
         }
         ssize_t r = conn_read(hc->c, hc->in.p + hc->in.len, HTTP_READ_CHUNK);
@@ -962,7 +976,7 @@ static void absorb_early(http_client *hc)
                 return;
             }
             if (!resend_fresh(hc))
-                finish_error(hc, conn_error(hc->c));
+                finish_conn_error(hc);
             return;
         }
         hc->in.len += (size_t)r;
@@ -1001,7 +1015,7 @@ static void on_conn_event(void *ud)
     switch (hc->phase) {
     case HP_CONNECTING:
         if (conn_state_of(hc->c) == CONN_FAILED) {
-            finish_error(hc, conn_error(hc->c));
+            finish_conn_error(hc);
             return;
         }
         if (conn_state_of(hc->c) != CONN_READY)
@@ -1135,6 +1149,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->chunk_pos      = 0;
     hc->streamed       = 0;
     hc->err[0]         = '\0';
+    hc->err_why        = NET_FAIL_ANSWER;
 
     /* An IPv6 literal goes back into its brackets: the URL parser took them
      * off, and Host is "host:port" only when the host carries no colon of
@@ -1188,7 +1203,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     if (st != CONN_CLOSED)
         conn_close(hc->c);
     if (conn_open(hc->c) != 0) {
-        finish_error(hc, conn_error(hc->c));
+        finish_conn_error(hc);
         return true; /* done() was called with the failure */
     }
     return true;
@@ -1307,7 +1322,7 @@ void http_tick(http_client *hc, uint64_t now_ms)
          * as a request that went unanswered, the next attempt went back to
          * the same address, however many others the name has. */
         if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
-            finish_error(hc, conn_error(hc->c));
+            finish_conn_error(hc);
             return;
         }
         char msg[96];
@@ -1315,7 +1330,7 @@ void http_tick(http_client *hc, uint64_t now_ms)
                  hc->answered ? "the response was not complete within %ums"
                               : "no response within %ums",
                  hc->request_timeout_ms);
-        finish_error(hc, msg);
+        finish_error(hc, NET_FAIL_TIMEOUT, msg);
     }
 }
 

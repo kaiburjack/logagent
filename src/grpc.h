@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "conn.h"
 #include "loop.h"
 
 typedef struct grpc_client grpc_client;
@@ -104,6 +105,7 @@ typedef struct {
     uint64_t retry_after_ms;
 
     const char *error; /* why ok is false */
+    net_failure failure; /* and where it stopped (conn.h) */
 } grpc_response;
 
 typedef void (*grpc_done_fn)(void *ud, const grpc_response *r);

@@ -2290,10 +2290,14 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
                   "header (%zu)",
                   gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
         if (is_grpc(gs)) {
-            grpc_response failed = { .ok = false, .error = "the access token does not fit" };
+            grpc_response failed = { .ok      = false,
+                                     .error   = "the access token does not fit",
+                                     .failure = NET_FAIL_LOCAL };
             grpc_done(gs, &failed);
         } else {
-            http_response failed = { .ok = false, .error = "the access token does not fit" };
+            http_response failed = { .ok      = false,
+                                     .error   = "the access token does not fit",
+                                     .failure = NET_FAIL_LOCAL };
             gcp_done(gs, &failed);
         }
         return;
@@ -2303,7 +2307,9 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
         if (!grpc_call(gs->grpc, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done,
                        gs)) {
             log_warn("sink %s: could not start the write", gs->base.name);
-            grpc_response failed = { .ok = false, .error = "the call could not be started" };
+            grpc_response failed = { .ok      = false,
+                                     .error   = "the call could not be started",
+                                     .failure = NET_FAIL_LOCAL };
             grpc_done(gs, &failed);
         }
         return;
@@ -2317,7 +2323,9 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
     if (!http_request(gs->http, "POST", gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done,
                       gs)) {
         log_warn("sink %s: could not start the write", gs->base.name);
-        http_response failed = { .ok = false, .error = "the request could not be started" };
+        http_response failed = { .ok      = false,
+                                 .error   = "the request could not be started",
+                                 .failure = NET_FAIL_LOCAL };
         gcp_done(gs, &failed);
     }
 }
@@ -2471,6 +2479,7 @@ static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
+    sink_attempt_done(&gs->base, gs->sent_at, now);
 
     /* A 2xx not read in full took the request: under partialSuccess a
      * refusal comes back with the status of an entry it refused, never a 2xx
@@ -2521,7 +2530,7 @@ static void gcp_done(void *ud, const http_response *r)
         return;
     }
 
-    metric_inc(gs->base.m.errors);
+    sink_failed(&gs->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -2702,6 +2711,7 @@ static void grpc_done(void *ud, const grpc_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
+    sink_attempt_done(&gs->base, gs->sent_at, now);
 
     if (r->ok && r->code == GRPC_OK) {
         sink_count_sent(&gs->base, gs->enc_count);
@@ -2720,7 +2730,7 @@ static void grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    metric_inc(gs->base.m.errors);
+    sink_failed(&gs->base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
 
     /* partialSuccess over gRPC is not a success: the call comes back
      * INVALID_ARGUMENT with the entries it refused named in the details, and
@@ -2882,7 +2892,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
 
     if (!encode_batch(gs)) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name, gs->rec_count);
-        metric_inc(s->m.errors);
+        sink_failed(s, SINK_ERR_LOCAL);
         sink_dropped(s, SINK_DROP_UNENCODABLE, gs->rec_count);
         batch_release(gs);
         arm_timer(gs, wake);
@@ -2898,7 +2908,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         log_error("sink %s: a batch encoded to %zu bytes, past the API's ceiling; "
                   "lower batch_bytes or batch_entries",
                   s->name, gs->body.len);
-        metric_inc(s->m.errors);
+        sink_failed(s, SINK_ERR_LOCAL);
         /* Only the encoded entries were in this body; the carry it held back
          * leads the next batch rather than being dropped with a request it
          * was never part of. */

@@ -288,8 +288,9 @@ static void on_h2_done(void *ud, const h2_response *hr)
     grpc_response r = { .message = "", .body = "", .body_len = 0 };
 
     if (!hr->ok) {
-        r.ok    = false;
-        r.error = hr->error;
+        r.ok      = false;
+        r.error   = hr->error;
+        r.failure = hr->failure;
         if (done)
             done(cbud, &r);
         return;
@@ -321,8 +322,9 @@ static void on_h2_done(void *ud, const h2_response *hr)
                      status);
         else
             str_copy(gc->message, sizeof(gc->message), "the server sent no grpc-status");
-        r.ok    = false;
-        r.error = gc->message;
+        r.ok      = false;
+        r.error   = gc->message;
+        r.failure = NET_FAIL_ANSWER;
         if (done)
             done(cbud, &r);
         return;

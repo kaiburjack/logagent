@@ -456,6 +456,7 @@ struct conn {
     int        fd;
     conn_state state;
     char       err[CONN_ERR_MAX];
+    net_failure failure; /* of a failed one: where it stopped */
     uint64_t   deadline_ms;
     /* The deadline was put off once already for what the socket had to say
      * when it passed (conn_has_news). */
@@ -523,7 +524,7 @@ static void wait_remove(conn *c)
     c->wait_next = nullptr;
 }
 
-LA_PRINTF(2, 3) static void fail(conn *c, const char *fmt, ...);
+LA_PRINTF(3, 4) static void fail(conn *c, net_failure where, const char *fmt, ...);
 static void now_ready(conn *c);
 
 /* The address this attempt reached failed it after the connect: out of time,
@@ -541,14 +542,15 @@ static void attempt_failed_here(conn *c, char *at, size_t cap)
     at_address(&c->addrs[c->addr_at], c->addr_at, c->addr_count, at, cap);
 }
 
-static void fail(conn *c, const char *fmt, ...)
+static void fail(conn *c, net_failure where, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(c->err, sizeof(c->err), fmt, ap);
     va_end(ap);
 
-    c->state = CONN_FAILED;
+    c->state   = CONN_FAILED;
+    c->failure = where;
     /* Stop watching a dead socket. EPOLLERR and EPOLLHUP are reported whatever
      * the interest mask says, so leaving it registered would spin the loop. */
     if (c->in_loop && c->fd >= 0) {
@@ -743,7 +745,8 @@ static int bio_recv(void *ctx, unsigned char *b, size_t len)
 static bool tls_start(conn *c)
 {
     if (!crypto_init(c->err, sizeof(c->err))) {
-        c->state = CONN_FAILED;
+        c->state   = CONN_FAILED;
+        c->failure = NET_FAIL_TLS;
         return false;
     }
 
@@ -755,7 +758,7 @@ static bool tls_start(conn *c)
     int ret = mbedtls_ssl_config_defaults(&c->ssl_conf, MBEDTLS_SSL_IS_CLIENT,
                                           MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
     if (ret != 0) {
-        fail(c, "TLS defaults: %s", tls_strerror(ret));
+        fail(c, NET_FAIL_TLS, "TLS defaults: %s", tls_strerror(ret));
         return false;
     }
 
@@ -776,12 +779,13 @@ static bool tls_start(conn *c)
         } else if (c->ca_file) {
             ret = mbedtls_x509_crt_parse_file(&c->ca, c->ca_file);
         } else {
-            fail(c, "TLS to %s needs a CA: set ca_file, or insecure to skip verification",
+            fail(c, NET_FAIL_TLS,
+                 "TLS to %s needs a CA: set ca_file, or insecure to skip verification",
                  c->host);
             return false;
         }
         if (ret < 0) {
-            fail(c, "cannot load CA certificates: %s", tls_strerror(ret));
+            fail(c, NET_FAIL_TLS, "cannot load CA certificates: %s", tls_strerror(ret));
             return false;
         }
         if (ret > 0)
@@ -796,17 +800,17 @@ static bool tls_start(conn *c)
     if (c->alpn && *c->alpn &&
         (ret = mbedtls_ssl_conf_alpn_protocols(&c->ssl_conf, (const char **)(uintptr_t)c->alpn)) !=
             0) {
-        fail(c, "TLS ALPN: %s", tls_strerror(ret));
+        fail(c, NET_FAIL_TLS, "TLS ALPN: %s", tls_strerror(ret));
         return false;
     }
 
     if ((ret = mbedtls_ssl_setup(&c->ssl, &c->ssl_conf)) != 0) {
-        fail(c, "TLS setup: %s", tls_strerror(ret));
+        fail(c, NET_FAIL_TLS, "TLS setup: %s", tls_strerror(ret));
         return false;
     }
     /* SNI, and the name the certificate is checked against. */
     if ((ret = mbedtls_ssl_set_hostname(&c->ssl, c->host)) != 0) {
-        fail(c, "TLS hostname: %s", tls_strerror(ret));
+        fail(c, NET_FAIL_TLS, "TLS hostname: %s", tls_strerror(ret));
         return false;
     }
     mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, nullptr);
@@ -844,7 +848,8 @@ static void tls_pump_handshake(conn *c)
                  * write -- so say so here rather than let a framing error
                  * arrive as a puzzle three layers up. */
                 attempt_failed_here(c, at, sizeof(at));
-                fail(c, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0], at);
+                fail(c, NET_FAIL_TLS, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0],
+                     at);
                 return;
             }
             log_debug("conn: TLS established with %s (%s, %s, alpn %s)", c->host,
@@ -871,7 +876,8 @@ static void tls_pump_handshake(conn *c)
 
     attempt_failed_here(c, at, sizeof(at));
     if (ret == MBEDTLS_ERR_SSL_CONN_EOF) {
-        fail(c, "%s closed the connection during the TLS handshake (is it speaking TLS?)%s",
+        fail(c, NET_FAIL_TLS,
+             "%s closed the connection during the TLS handshake (is it speaking TLS?)%s",
              c->host, at);
         return;
     }
@@ -882,11 +888,11 @@ static void tls_pump_handshake(conn *c)
             char *nl = strchr(why, '\n');
             if (nl)
                 *nl = '\0';
-            fail(c, "certificate for %s rejected: %s%s", c->host, why, at);
+            fail(c, NET_FAIL_TLS, "certificate for %s rejected: %s%s", c->host, why, at);
             return;
         }
     }
-    fail(c, "TLS handshake with %s: %s%s", c->host, tls_strerror(ret), at);
+    fail(c, NET_FAIL_TLS, "TLS handshake with %s: %s%s", c->host, tls_strerror(ret), at);
 }
 
 bool conn_tls_available(void)
@@ -906,7 +912,7 @@ void conn_crypto_free(void)
 
 static bool tls_start(conn *c)
 {
-    fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
+    fail(c, NET_FAIL_TLS, "this build has no TLS support; cannot connect to %s over TLS", c->host);
     return false;
 }
 static void tls_notify(conn *c)
@@ -919,7 +925,7 @@ static void tls_stop(conn *c)
 }
 static void tls_pump_handshake(conn *c)
 {
-    fail(c, "this build has no TLS support");
+    fail(c, NET_FAIL_TLS, "this build has no TLS support");
 }
 
 bool conn_tls_available(void)
@@ -1029,7 +1035,7 @@ static bool set_socket_options(conn *c)
 {
     int flags = fcntl(c->fd, F_GETFL, 0);
     if (flags < 0 || fcntl(c->fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        fail(c, "cannot set O_NONBLOCK: %s", strerror(errno));
+        fail(c, NET_FAIL_CONNECT, "cannot set O_NONBLOCK: %s", strerror(errno));
         return false;
     }
 
@@ -1049,13 +1055,15 @@ static void addr_failed(conn *c, int err)
     const dns_addr *a = &c->addrs[c->addr_at];
     dns_failed(c->host, c->port, a);
     if (c->addr_count < 2) {
-        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(err));
+        fail(c, NET_FAIL_CONNECT, "connect to %s:%u: %s", c->host, (unsigned)c->port,
+             strerror(err));
         return;
     }
     char at[INET6_ADDRSTRLEN];
     addr_text(a, at, sizeof(at));
-    fail(c, "connect to %s:%u: %s at %s (address %u of %u)", c->host, (unsigned)c->port,
-         strerror(err), at, (unsigned)c->addr_at + 1, (unsigned)c->addr_count);
+    fail(c, NET_FAIL_CONNECT, "connect to %s:%u: %s at %s (address %u of %u)", c->host,
+         (unsigned)c->port, strerror(err), at, (unsigned)c->addr_at + 1,
+         (unsigned)c->addr_count);
 }
 
 /* Connects to the addresses from the i-th on, moving past any that refuses
@@ -1072,7 +1080,7 @@ static int connect_from(conn *c, uint32_t i)
             continue;
         }
         if (c->fd < 0) {
-            fail(c, "socket: %s", strerror(errno));
+            fail(c, NET_FAIL_CONNECT, "socket: %s", strerror(errno));
             return -1;
         }
         if (!set_socket_options(c)) {
@@ -1089,7 +1097,7 @@ static int connect_from(conn *c, uint32_t i)
             continue;
         }
         if (loop_add_fd(c->loop, c->fd, EPOLLOUT, on_io, c) != 0) {
-            fail(c, "cannot watch the socket");
+            fail(c, NET_FAIL_CONNECT, "cannot watch the socket");
             close(c->fd);
             c->fd = -1;
             return -1;
@@ -1126,7 +1134,8 @@ int conn_open(conn *c)
     c->carried = 0;
 
     if (c->tls && !conn_tls_available()) {
-        fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
+        fail(c, NET_FAIL_TLS, "this build has no TLS support; cannot connect to %s over TLS",
+             c->host);
         return -1;
     }
 
@@ -1148,7 +1157,8 @@ int conn_open(conn *c)
                     ? 1
                     : 0;
     if (!known) {
-        c->state = CONN_FAILED;
+        c->state   = CONN_FAILED;
+        c->failure = NET_FAIL_RESOLVE;
         return -1;
     }
     return connect_from(c, 0);
@@ -1196,7 +1206,7 @@ static void dns_answered(const resolver_answer *a)
             if (connect_from(c, 0) == 0)
                 continue;
         } else {
-            fail(c, "%s", err);
+            fail(c, NET_FAIL_RESOLVE, "%s", err);
         }
         if (c->cb)
             c->cb(c->ud);
@@ -1226,7 +1236,7 @@ static void finish_connect(conn *c)
     int       soerr = 0;
     socklen_t len   = sizeof(soerr);
     if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &len) != 0) {
-        fail(c, "getsockopt(SO_ERROR): %s", strerror(errno));
+        fail(c, NET_FAIL_CONNECT, "getsockopt(SO_ERROR): %s", strerror(errno));
         return;
     }
     if (soerr != 0) {
@@ -1300,7 +1310,8 @@ void conn_tick(conn *c, uint64_t now_ms)
     if (c->resolving) {
         /* The lookup goes on, and its answer is kept for the next attempt. */
         wait_remove(c);
-        fail(c, "resolving %s timed out after %ums", c->host, c->connect_timeout_ms);
+        fail(c, NET_FAIL_RESOLVE, "resolving %s timed out after %ums", c->host,
+             c->connect_timeout_ms);
         if (c->cb)
             c->cb(c->ud);
         return;
@@ -1311,8 +1322,9 @@ void conn_tick(conn *c, uint64_t now_ms)
     bool connecting = c->state == CONN_CONNECTING;
     char at[96];
     attempt_failed_here(c, at, sizeof(at));
-    fail(c, "%s to %s:%u timed out after %ums%s", connecting ? "connect" : "TLS handshake",
-         c->host, (unsigned)c->port, c->connect_timeout_ms, at);
+    fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS, "%s to %s:%u timed out after %ums%s",
+         connecting ? "connect" : "TLS handshake", c->host, (unsigned)c->port,
+         c->connect_timeout_ms, at);
     if (c->cb)
         c->cb(c->ud);
 }
@@ -1323,13 +1335,14 @@ bool conn_give_up(conn *c, uint32_t waited_ms)
         return false;
     if (c->resolving) {
         wait_remove(c);
-        fail(c, "resolving %s did not finish within %ums", c->host, waited_ms);
+        fail(c, NET_FAIL_RESOLVE, "resolving %s did not finish within %ums", c->host, waited_ms);
         return true;
     }
     bool connecting = c->state == CONN_CONNECTING;
     char at[96];
     attempt_failed_here(c, at, sizeof(at));
-    fail(c, "%s to %s:%u did not finish within %ums%s", connecting ? "connect" : "TLS handshake",
+    fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS,
+         "%s to %s:%u did not finish within %ums%s", connecting ? "connect" : "TLS handshake",
          c->host, (unsigned)c->port, waited_ms, at);
     return true;
 }
@@ -1352,6 +1365,11 @@ const char *conn_error(const conn *c)
     return c->err[0] ? c->err : "no error";
 }
 
+net_failure conn_failure(const conn *c)
+{
+    return c->state == CONN_FAILED ? c->failure : NET_FAIL_NONE;
+}
+
 bool conn_is_tls(const conn *c)
 {
     return c->tls;
@@ -1372,7 +1390,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
      * only actually matters for TLS, but it is checked in both modes so that a
      * caller cannot pass the plaintext tests and then corrupt a TLS stream. */
     if (c->pending_ptr && (c->pending_ptr != p || c->pending_len != n)) {
-        fail(c, "internal error: a write that returned CONN_AGAIN was retried with "
+        fail(c, NET_FAIL_LOCAL, "internal error: a write that returned CONN_AGAIN was retried with "
                 "different arguments");
         return CONN_ERROR;
     }
@@ -1395,7 +1413,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
             update_interest(c);
             return CONN_AGAIN;
         }
-        fail(c, "TLS write to %s: %s", c->host, tls_strerror(ret));
+        fail(c, NET_FAIL_CONNECTION, "TLS write to %s: %s", c->host, tls_strerror(ret));
         return CONN_ERROR;
     }
 #endif
@@ -1411,7 +1429,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
         c->pending_len = n;
         return CONN_AGAIN;
     }
-    fail(c, "write to %s:%u: %s", c->host, (unsigned)c->port,
+    fail(c, NET_FAIL_CONNECTION, "write to %s:%u: %s", c->host, (unsigned)c->port,
          r == 0 ? "connection closed" : strerror(errno));
     return CONN_ERROR;
 }
@@ -1449,7 +1467,7 @@ ssize_t conn_read(conn *c, void *p, size_t n)
             log_debug("conn: %s closed the connection without a close_notify", c->host);
             return CONN_EOF;
         }
-        fail(c, "TLS read from %s: %s", c->host, tls_strerror(ret));
+        fail(c, NET_FAIL_CONNECTION, "TLS read from %s: %s", c->host, tls_strerror(ret));
         return CONN_ERROR;
     }
 #endif
@@ -1463,6 +1481,7 @@ ssize_t conn_read(conn *c, void *p, size_t n)
         return CONN_EOF;
     if (errno_would_block(errno) || errno == EINTR)
         return CONN_AGAIN;
-    fail(c, "read from %s:%u: %s", c->host, (unsigned)c->port, strerror(errno));
+    fail(c, NET_FAIL_CONNECTION, "read from %s:%u: %s", c->host, (unsigned)c->port,
+         strerror(errno));
     return CONN_ERROR;
 }

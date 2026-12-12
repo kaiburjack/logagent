@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "conn.h"
 #include "loop.h"
 #include "metrics.h"
 #include "queue.h"
@@ -49,6 +50,54 @@ typedef enum {
     SINK_DROP_REMOVED,
     SINK_DROP_REASONS
 } sink_drop_reason;
+
+/* Why a send attempt failed. Every failure a sink counts names one of these,
+ * the same on every sink and over HTTP and gRPC alike, so that "why is
+ * nothing getting through" is one query whatever the destination. The kind
+ * is the second label on logagent_sink_errors_total; the first is the sink.
+ *
+ * The first five got no answer and say how far the attempt came. The next
+ * four are the destination's answer, by what there is to do about it. The
+ * last two are neither. */
+typedef enum {
+    /* The destination's name gave no address, or none in time. */
+    SINK_ERR_RESOLVE,
+    /* No TCP connection: refused, unreachable, not made in time. */
+    SINK_ERR_CONNECT,
+    /* No TLS session: no CA, a certificate refused, no protocol agreed, a
+     * handshake not finished in time. */
+    SINK_ERR_TLS,
+    /* Connected, and no answer, or not all of one, within the sink's
+     * `timeout`. */
+    SINK_ERR_TIMEOUT,
+    /* Connected, and the connection was lost before the answer was whole:
+     * closed, reset, a stream the server ended. */
+    SINK_ERR_CONNECTION,
+    /* The credential: 401, 403 or 407; UNAUTHENTICATED or PERMISSION_DENIED. */
+    SINK_ERR_AUTH,
+    /* Told to slow down: 429; RESOURCE_EXHAUSTED. */
+    SINK_ERR_THROTTLED,
+    /* The destination failing: 5xx; UNAVAILABLE, INTERNAL, UNKNOWN,
+     * DEADLINE_EXCEEDED, ABORTED, CANCELLED, DATA_LOSS. */
+    SINK_ERR_SERVER,
+    /* Any other answer that is not a success -- a 400, a 404, a redirect --
+     * and records refused within an answer that is one. */
+    SINK_ERR_REJECTED,
+    /* An answer that could not be used: not the protocol, longer than is
+     * read, a success that does not match what was sent. */
+    SINK_ERR_ANSWER,
+    /* Nothing of a remote destination's doing. The request could not be
+     * built or started -- memory, in practice, or a batch past what the
+     * destination's API takes at all -- or a write to a local file failed. */
+    SINK_ERR_LOCAL,
+    SINK_ERR_KINDS
+} sink_error_kind;
+
+/* The kind of an attempt that got no answer, of an HTTP answer by its
+ * status, and of a gRPC one by its code. */
+sink_error_kind sink_error_of_net(net_failure where);
+sink_error_kind sink_error_of_status(int http_status);
+sink_error_kind sink_error_of_grpc(int code);
 
 typedef struct {
     const char *type;
@@ -124,7 +173,12 @@ struct sink {
         metric *unverified;
         /* One series per reason, all resolved at init; see sink_dropped(). */
         metric *dropped[SINK_DROP_REASONS];
-        metric *errors;
+        /* One series per kind, all resolved at init; see sink_failed(). */
+        metric *errors[SINK_ERR_KINDS];
+        /* Attempts that ended, answered or not, and the milliseconds from
+         * each one's start to its end: see sink_attempt_done(). */
+        metric *requests;
+        metric *request_ms;
         /* Labels, attributes and fields the destination's limits cut short
          * or left out, as records were written into a request. */
         metric *fields_cut;
@@ -276,6 +330,18 @@ bool sink_tick(sink *s, uint64_t now_ms);
 /* Counts n records discarded for the given reason. The one way a drop is
  * counted, so that every drop carries a reason. */
 void sink_dropped(sink *s, sink_drop_reason why, uint64_t n);
+
+/* Counts one failed send attempt, of the given kind. The one way a failure
+ * is counted, so that every failure carries a kind. */
+void sink_failed(sink *s, sink_error_kind kind);
+
+/* A request the sink sent at `sent_ms` has ended at `now_ms`: with an
+ * answer, whatever the answer, or without one. Counted in
+ * logagent_sink_requests_total, and its time in
+ * logagent_sink_request_ms_total: the two rates divided are how long the
+ * destination takes, a connect and a handshake included when the request
+ * needed them. */
+void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms);
 
 /* Tells a batching sink to stop waiting for its batch to fill.
  *

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "deflate.h"
+#include "grpc.h"
 #include "loop.h"
 #include "memstat.h"
 #include "metrics.h"
@@ -159,6 +160,104 @@ static void test_a_drop_is_counted_under_its_reason(void)
 
     sink_destroy(&s);
     teardown();
+}
+
+/* The same for a failure's kind: all eleven at zero from the start and none
+ * without a kind, a failure under the one it was given, and the requests
+ * that ended beside the time they took. */
+static void test_a_failure_is_counted_under_its_kind(void)
+{
+    setup();
+    sink s;
+    memset(&s, 0, sizeof s);
+    CHECK(sink_init(&s, "es", &inert, 8, 1u << 20));
+
+    static const char *const KINDS[] = { "resolve", "connect",   "tls",    "timeout",
+                                         "connection", "auth",   "throttled", "server",
+                                         "rejected", "answer",   "local" };
+    static_assert(_Countof(KINDS) == SINK_ERR_KINDS, "a kind without a spelling here");
+    const char *text = render();
+    for (size_t i = 0; i < _Countof(KINDS); i++) {
+        char line[96];
+        snprintf(line, sizeof(line), "logagent_sink_errors_total{sink=\"es\",kind=\"%s\"} 0\n",
+                 KINDS[i]);
+        CHECK(contains(text, line));
+    }
+    CHECK(!contains(text, "logagent_sink_errors_total{sink=\"es\"}"));
+    CHECK(!contains(text, "kind=\"unknown\""));
+    CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 0\n"));
+
+    sink_failed(&s, SINK_ERR_THROTTLED);
+    sink_failed(&s, SINK_ERR_TLS);
+    sink_failed(&s, SINK_ERR_THROTTLED);
+    sink_failed(&s, SINK_ERR_KINDS); /* not a kind: counted all the same */
+    sink_attempt_done(&s, 1000, 1250);
+    sink_attempt_done(&s, 2000, 2030);
+    sink_attempt_done(&s, 3000, 2990); /* a clock read before the send's: no time */
+
+    text = render();
+    CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"throttled\"} 2\n"));
+    CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"tls\"} 1\n"));
+    CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"local\"} 1\n"));
+    CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"server\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 3\n"));
+    CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 280\n"));
+
+    sink_destroy(&s);
+    teardown();
+}
+
+/* Which kind an attempt's outcome is: by how far it came when there was no
+ * answer, by the status or the gRPC code when there was one. The two tell
+ * the same four stories -- the credential, slow down, the destination
+ * failing, no -- so that a sink reads the same over either transport. */
+static void test_an_outcome_has_one_kind(void)
+{
+    CHECK(sink_error_of_net(NET_FAIL_RESOLVE) == SINK_ERR_RESOLVE);
+    CHECK(sink_error_of_net(NET_FAIL_CONNECT) == SINK_ERR_CONNECT);
+    CHECK(sink_error_of_net(NET_FAIL_TLS) == SINK_ERR_TLS);
+    CHECK(sink_error_of_net(NET_FAIL_TIMEOUT) == SINK_ERR_TIMEOUT);
+    CHECK(sink_error_of_net(NET_FAIL_CONNECTION) == SINK_ERR_CONNECTION);
+    CHECK(sink_error_of_net(NET_FAIL_ANSWER) == SINK_ERR_ANSWER);
+    CHECK(sink_error_of_net(NET_FAIL_LOCAL) == SINK_ERR_LOCAL);
+    /* A failure that says nothing of where it stopped never left. */
+    CHECK(sink_error_of_net(NET_FAIL_NONE) == SINK_ERR_LOCAL);
+
+    CHECK(sink_error_of_status(401) == SINK_ERR_AUTH);
+    CHECK(sink_error_of_status(403) == SINK_ERR_AUTH);
+    CHECK(sink_error_of_status(407) == SINK_ERR_AUTH);
+    CHECK(sink_error_of_status(429) == SINK_ERR_THROTTLED);
+    CHECK(sink_error_of_status(500) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_status(503) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_status(599) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_status(400) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_status(404) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_status(413) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_status(301) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_status(100) == SINK_ERR_REJECTED);
+    /* A success counted as a failure is one whose body was the trouble. */
+    CHECK(sink_error_of_status(200) == SINK_ERR_ANSWER);
+    CHECK(sink_error_of_status(204) == SINK_ERR_ANSWER);
+
+    CHECK(sink_error_of_grpc(GRPC_UNAUTHENTICATED) == SINK_ERR_AUTH);
+    CHECK(sink_error_of_grpc(GRPC_PERMISSION_DENIED) == SINK_ERR_AUTH);
+    CHECK(sink_error_of_grpc(GRPC_RESOURCE_EXHAUSTED) == SINK_ERR_THROTTLED);
+    CHECK(sink_error_of_grpc(GRPC_UNAVAILABLE) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_INTERNAL) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_UNKNOWN) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_DEADLINE_EXCEEDED) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_ABORTED) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_CANCELLED) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_DATA_LOSS) == SINK_ERR_SERVER);
+    CHECK(sink_error_of_grpc(GRPC_INVALID_ARGUMENT) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(GRPC_NOT_FOUND) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(GRPC_FAILED_PRECONDITION) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(GRPC_OUT_OF_RANGE) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(GRPC_UNIMPLEMENTED) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(6 /* ALREADY_EXISTS */) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(99) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(GRPC_OK) == SINK_ERR_ANSWER);
 }
 
 /* A refusal is said in full once a minute, and counted in between: the first
@@ -1413,6 +1512,8 @@ void suite_sink(void)
     test_run("sink/teardown-does-not-acknowledge-what-was-set-aside",
              test_teardown_does_not_acknowledge_what_was_set_aside);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);
+    test_run("sink/a-failure-is-counted-under-its-kind", test_a_failure_is_counted_under_its_kind);
+    test_run("sink/an-outcome-has-one-kind", test_an_outcome_has_one_kind);
     test_run("sink/refusals-are-said-once-a-minute", test_refusals_are_said_once_a_minute);
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);
