@@ -1,9 +1,9 @@
 #!/bin/sh
 # The Lint workflow (.github/workflows/lint.yml) on the workstation, at the
 # versions it pins: actionlint and gitleaks from tools/go.mod (scripts/tool),
-# shellcheck and hadolint from tools/images.Dockerfile run under podman,
-# yamllint from tools/python/requirements.txt in a venv of its own, and the
-# version-sync check. zizmor is left to CI.
+# the shellcheck and hadolint images of tools/images.Dockerfile under
+# podman, yamllint from tools/python/requirements.txt in a venv of its own,
+# and the version-sync check. zizmor is left to CI.
 #
 #   sh tools/perf/lint.sh
 #
