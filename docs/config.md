@@ -461,6 +461,18 @@ scan finds again, because the rotated name is not a `*.log`.
 The cost of waiting is one descriptor and one inotify watch per rotated file,
 for that long after it goes quiet.
 
+At each rotation the kubelet also compresses the rotation before it, into
+`0.log.<timestamp>.gz`, and deletes the plain file. What the agent had not
+read of that file by then -- it was down, or behind because a sink was, and
+then stopped -- is only in the compressed copy. At the next start, or the next
+time it looks for files whose name is gone, the agent finds the copy whose
+bytes at the position's guard are the ones it read there, and reads the rest
+from it. The copy is decompressed into a file in the positions' directory
+(`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
+file did while it is read, and none after. A copy is read only for what a
+position says is owed; one no position names is never read, since it may
+already have been delivered in full.
+
 A file nothing will write to again is let go of the same way: an instance's
 `N.log` once its container has a later one or its status says it has terminated
 -- an init container that has run -- and every file of a pod that has ended

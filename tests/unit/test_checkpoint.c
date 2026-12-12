@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "deflate.h"
 #include "metrics.h"
 #include "source.h"
 #include "suites.h"
@@ -771,6 +772,156 @@ static void test_a_renumbered_device_keeps_its_positions(void)
  * its entry names, and the collector follows it there. Dropped, the file
  * was read again from its first byte. Another file at that name is not
  * this one. */
+/* `text` gzipped into `path`, as the kubelet compresses a rotation. */
+static void write_gz(const char *path, const char *text)
+{
+    gzip_ctx *ctx = gzip_new();
+    buf       gz  = BUF_INIT;
+    CHECK(ctx != nullptr);
+    if (ctx && gzip_compress(ctx, &gz, text, strlen(text)) == 0) {
+        FILE *f = fopen(path, "we");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(fwrite(gz.p, 1, gz.len, f) == gz.len);
+            fclose(f);
+        }
+    }
+    buf_free(&gz);
+    gzip_free(ctx);
+}
+
+static bool held_always(void *ud, dev_t dev, ino_t ino)
+{
+    (void)ud;
+    (void)dev;
+    (void)ino;
+    return true;
+}
+
+/* A rotated log read part of the way, then compressed by the kubelet at the
+ * next rotation and deleted, while the agent was down or had let go of it:
+ * its position follows it into the copy whose bytes before the guard are the
+ * ones read -- not into the copy of another rotation beside it -- and stays
+ * where it was, in what the copy decodes to. A copy that holds nothing past
+ * the position is not followed: the file was read to its end, and its
+ * position was kept as evidence of that. With no copy at all the position
+ * goes. */
+static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
+{
+    static const char TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
+                               "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
+    static const char OTHER[] = "2026-12-12T15:59:56.000000001Z stdout F {\"seq\":127200}\n"
+                                "2026-12-12T15:59:56.000000002Z stdout F {\"seq\":127201}\n";
+    uint64_t half = (sizeof(TEXT) - 1) / 2;
+
+    char dir[] = "/tmp/logagent-test-cp-gz-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char log[600], gz[600], decoy[600], path[512];
+    snprintf(log, sizeof(log), "%s/5.log.20261212-160116", dir);
+    snprintf(gz, sizeof(gz), "%s.gz", log);
+    snprintf(decoy, sizeof(decoy), "%s/5.log.20261212-155956.gz", dir);
+    write_file(log, TEXT);
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    scratch_path(path, sizeof(path));
+
+    for (int round = 0; round < 3; round++) {
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        source *s = src_at(log, st.st_dev, st.st_ino, half);
+        if (s) {
+            s->read_offset = half;
+            memcpy(s->guard, TEXT + half - SOURCE_GUARD, SOURCE_GUARD);
+            s->guard_len = SOURCE_GUARD;
+            checkpoint_update(cp, s);
+            source_release(s);
+        }
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+
+        /* The kubelet: the copy, then the plain file deleted. */
+        write_gz(decoy, OTHER);
+        write_gz(gz, round == 1 ? "2026-12-12T16:01:03.000000001Z stdout F {" : TEXT);
+        if (round == 2)
+            unlink(gz);
+        unlink(log);
+        struct stat gst;
+        bool        have_gz = stat(gz, &gst) == 0;
+
+        cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        checkpoint_gc(cp, nullptr);
+        uint64_t off = 0;
+        if (round == 0) {
+            CHECK(have_gz);
+            CHECK(checkpoint_lookup_rotated(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz,
+                                            &off));
+            CHECK_U64(off, half);
+            /* Written down so, and found so by the next start. */
+            CHECK_U64(checkpoint_flush(cp), 0);
+            checkpoint_close(cp);
+            cp = checkpoint_open(path);
+            CHECK(cp != nullptr);
+            if (!cp)
+                return;
+            checkpoint_gc(cp, nullptr);
+            CHECK(checkpoint_lookup_rotated(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz,
+                                            &off));
+            CHECK_U64(off, half);
+        } else {
+            /* Round 1: a copy as long as the position at most. Round 2: none. */
+            CHECK(!have_gz || !checkpoint_lookup_rotated(cp, gst.st_dev, gst.st_ino,
+                                                         path_birth_ns(gz), gz, &off));
+            CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+        }
+        checkpoint_close(cp);
+        scratch_done(path);
+        unlink(gz);
+        unlink(decoy);
+        write_file(log, TEXT);
+        CHECK(stat(log, &st) == 0);
+    }
+    unlink(log);
+    rmdir(dir);
+}
+
+/* A file the agent still reads through its descriptor is not gone, whatever
+ * its names: its entry is the reading's to move and to drop. */
+static void test_gc_leaves_a_held_file_alone(void)
+{
+    char dir[] = "/tmp/logagent-test-cp-held-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char log[600], path[512];
+    snprintf(log, sizeof(log), "%s/0.log.20261212-160116", dir);
+    write_file(log, "2026-12-12T16:01:03.000000001Z stdout F held\n");
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(log), 10, log);
+    unlink(log);
+
+    checkpoint_set_held(cp, held_always, nullptr);
+    checkpoint_gc(cp, nullptr);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    CHECK_U64(off, 10);
+
+    checkpoint_set_held(cp, nullptr, nullptr);
+    checkpoint_gc(cp, nullptr);
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    checkpoint_close(cp);
+    scratch_done(path);
+    rmdir(dir);
+}
+
 static void test_gc_follows_a_rotation_the_filesystem_lost(void)
 {
     char dir[] = "/tmp/logagent-test-cp-rot-XXXXXX";
@@ -2225,6 +2376,9 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",
              test_a_renumbered_device_keeps_its_positions);
     test_run("checkpoint/a-hold-leaves-what-is-there", test_a_hold_leaves_what_is_there);
+    test_run("checkpoint/gc-follows-a-gone-file-into-its-compressed-copy",
+             test_gc_follows_a_gone_file_into_its_compressed_copy);
+    test_run("checkpoint/gc-leaves-a-held-file-alone", test_gc_leaves_a_held_file_alone);
     test_run("checkpoint/gc-follows-a-rotation-the-filesystem-lost",
              test_gc_follows_a_rotation_the_filesystem_lost);
     test_run("checkpoint/gc-does-not-vouch-for-an-unknown-birth",

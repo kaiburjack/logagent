@@ -504,7 +504,12 @@ const char *gzip_crc32_method(void)
 
 uint32_t gzip_crc32(const void *data, size_t n)
 {
-    return crc_here()(0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
+    return gzip_crc32_more(0, data, n);
+}
+
+uint32_t gzip_crc32_more(uint32_t crc, const void *data, size_t n)
+{
+    return crc_here()(crc ^ 0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
 }
 
 bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out)

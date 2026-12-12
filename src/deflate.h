@@ -117,6 +117,11 @@ size_t gzip_rest(gzip_ctx *ctx);
 uint32_t gzip_crc32(const void *data, size_t n);
 uint32_t gzip_crc32_tables(const void *data, size_t n);
 
+/* The checksum of what `crc` was the checksum of, followed by `data`:
+ * gzip_crc32_more(0, ...) is gzip_crc32(...), and a member decoded in pieces
+ * is checked piece by piece (inflate.c). */
+uint32_t gzip_crc32_more(uint32_t crc, const void *data, size_t n);
+
 /* Which of its ways gzip_crc32() goes on this machine for a body of any
  * size: "pmull-eor3" for arm64's polynomial multiplication with SHA3's
  * three-way addition, "pmull" for the multiplication alone, "crc32" for its

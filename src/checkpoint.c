@@ -7,10 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "dirread.h"
+#include "inflate.h"
 #include "log.h"
 #include "metrics.h"
 #include "util.h"
@@ -91,6 +93,9 @@ struct checkpoint {
     bool      voices_dirty;    /* the voices file is not what the entries hold */
     bool      guards_dirty;    /* nor the guards file */
     metric   *m_write_failures;
+    char     *dir;
+    checkpoint_held_fn *held;
+    void               *held_ud;
     /* The file on disk was written by a version that records a rotated file
      * once it has been drained. Version 1 dropped those, so an entry missing
      * from such a file says nothing about whether the file was read. */
@@ -369,6 +374,8 @@ static void load(checkpoint *cp)
 static void load_voices(checkpoint *cp);
 static void load_guards(checkpoint *cp);
 
+static void parent_dir(char *dir, size_t cap, const char *path);
+
 checkpoint *checkpoint_open(const char *path)
 {
     checkpoint *cp = calloc(1, sizeof(*cp));
@@ -386,6 +393,14 @@ checkpoint *checkpoint_open(const char *path)
                        "or at startup read.",
                        nullptr),
         nullptr);
+    char dir[PATH_MAX];
+    parent_dir(dir, sizeof(dir), path);
+    cp->dir = strdup(dir);
+    if (!cp->dir) {
+        free(cp->path);
+        free(cp);
+        return nullptr;
+    }
     load(cp);
     load_voices(cp);
     load_guards(cp);
@@ -406,6 +421,7 @@ void checkpoint_close(checkpoint *cp)
         free(cp->entries[i].path);
     free(cp->entries);
     free(cp->path);
+    free(cp->dir);
     free(cp);
 }
 
@@ -878,6 +894,164 @@ static bool tree_is_there(const char *root)
     return any;
 }
 
+void checkpoint_set_held(checkpoint *cp, checkpoint_held_fn *fn, void *ud)
+{
+    cp->held    = fn;
+    cp->held_ud = ud;
+}
+
+const char *checkpoint_dir(const checkpoint *cp)
+{
+    return cp->dir;
+}
+
+/* Whether an entry was owed when its file went: a position, or a stop that
+ * owes. A mark owed nothing. */
+static bool was_owed(const cp_entry *e)
+{
+    return !e->skip || owes(e);
+}
+
+/* Reading a candidate copy: the bytes before the guard's end, and whether
+ * there is anything past the position. */
+typedef struct {
+    const cp_entry *e;
+    uint64_t        at;
+    uint64_t        need; /* how far it is decoded */
+    unsigned char   guard[256];
+} copy_look;
+
+static bool look_at(void *ud, const unsigned char *p, size_t n)
+{
+    copy_look *l     = ud;
+    uint64_t   from  = l->e->guard_at - l->e->guard_len;
+    uint64_t   start = l->at, end = l->at + n;
+    if (l->e->guard_len && end > from && start < l->e->guard_at) {
+        uint64_t a = start > from ? start : from;
+        uint64_t b = end < l->e->guard_at ? end : l->e->guard_at;
+        memcpy(l->guard + (a - from), p + (a - start), (size_t)(b - a));
+    }
+    l->at = end;
+    return l->at < l->need;
+}
+
+/* Whether the gzip file at `path` is the copy of the file `e` was about,
+ * with something in it past the position: its guard bytes are the ones it
+ * holds there -- or, with no guard, it is `exact`, the copy of the rotated
+ * name `e` was at. How long it is comes from its trailer, which for the
+ * kubelet's one member is the whole file's length: a file read to its end
+ * is told from it without decoding a byte, and a guard is checked by
+ * decoding as far as the guard and no further. */
+static bool is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
+{
+    if (e->guard_len == 0 && !exact)
+        return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    bool          is   = false;
+    uint64_t      past = e->skip ? e->until : e->offset;
+    unsigned char tail[4];
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= 18 &&
+        pread(fd, tail, sizeof(tail), st->st_size - 4) == (ssize_t)sizeof(tail)) {
+        uint32_t isize = (uint32_t)tail[0] | (uint32_t)tail[1] << 8 | (uint32_t)tail[2] << 16 |
+                         (uint32_t)tail[3] << 24;
+        is = isize > past;
+    }
+    if (is && e->guard_len) {
+        is        = false;
+        void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            copy_look l = { .e = e, .need = e->guard_at };
+            gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
+            is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash;
+            munmap(map, (size_t)st->st_size);
+        }
+    }
+    close(fd);
+    return is;
+}
+
+static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st);
+
+/* An owed entry whose file is gone, made the entry of the kubelet's
+ * compressed copy of it when there is one beside it: see checkpoint_gc(). */
+static bool followed_to_its_copy(checkpoint *cp, uint32_t i)
+{
+    cp_entry   *e     = &cp->entries[i];
+    const char *slash = strrchr(e->path, '/');
+    if (!was_owed(e) || !slash || slash == e->path)
+        return false;
+    const char *name = slash + 1;
+    const char *dot  = strstr(name, ".log.");
+    size_t      stem = dot ? (size_t)(dot - name) + 4 : strlen(name);
+    if (stem < 4 || strncmp(name + stem - 4, ".log", 4) != 0)
+        return false;
+
+    char   dir[PATH_MAX];
+    size_t dir_len = (size_t)(slash - e->path);
+    if (dir_len >= sizeof(dir))
+        return false;
+    memcpy(dir, e->path, dir_len);
+    dir[dir_len] = '\0';
+
+    char        found[PATH_MAX] = "";
+    struct stat st;
+    /* At a rotated name, its own copy is "<that name>.gz", and decides: the
+     * stamp in the name is the file's alone. */
+    if (dot) {
+        if (snprintf(found, sizeof(found), "%s.gz", e->path) >= (int)sizeof(found))
+            return false;
+        if (access(found, F_OK) == 0)
+            return is_copy_of(e, found, true, &st) && follow(cp, e, found, &st);
+        found[0] = '\0';
+    }
+    /* At the log's own name, it rotated as well as went: whichever copy
+     * holds what its guard was taken from. */
+    dirread d;
+    if (!dirread_open(&d, dir))
+        return false;
+    const char *n;
+    while (!found[0] && (n = dirread_next(&d, nullptr)) != nullptr) {
+        size_t len = strlen(n);
+        if (len < stem + 4 || strncmp(n, name, stem) != 0 || n[stem] != '.' ||
+            strcmp(n + len - 3, ".gz") != 0)
+            continue;
+        char candidate[PATH_MAX];
+        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, n) >= (int)sizeof(candidate))
+            continue;
+        if (is_copy_of(e, candidate, false, &st))
+            memcpy(found, candidate, sizeof(found));
+    }
+    dirread_close(&d);
+    return found[0] && follow(cp, e, found, &st);
+}
+
+/* The entry made the copy's. */
+static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st)
+{
+    /* A copy another entry already follows: that one is its entry. */
+    uint64_t birth = path_birth_ns(found);
+    if (find(cp, st->st_dev, st->st_ino, birth))
+        return false;
+    char *path = strdup(found);
+    if (!path)
+        return false;
+    log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
+             "kubelet's compressed copy, %s",
+             e->path, found);
+    free(e->path);
+    e->path  = path;
+    e->dev   = st->st_dev;
+    e->ino   = st->st_ino;
+    e->birth = birth;
+    cp->dirty = true;
+    /* The files beside the positions name it by the file it is about. */
+    cp->voices_dirty |= has_voice(e);
+    cp->guards_dirty |= e->guard_len != 0;
+    return true;
+}
+
 void checkpoint_gc(checkpoint *cp, const char *root)
 {
     if (root && cp->count && !tree_is_there(root)) {
@@ -947,6 +1121,17 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             continue;
         }
         if (unknown) {
+            i++;
+            continue;
+        }
+        /* Gone by every name, and open: what is read through the descriptor
+         * is not gone, and its reading has the entry. */
+        if (cp->held && cp->held(cp->held_ud, cp->entries[i].dev, cp->entries[i].ino)) {
+            i++;
+            continue;
+        }
+        if (followed_to_its_copy(cp, i)) {
+            followed++;
             i++;
             continue;
         }
@@ -1417,6 +1602,16 @@ bool checkpoint_existed(const checkpoint *cp)
 bool checkpoint_unknown(const checkpoint *cp)
 {
     return cp->unknown;
+}
+
+bool checkpoint_names_compressed(const checkpoint *cp)
+{
+    for (uint32_t i = 0; i < cp->count; i++) {
+        size_t n = strlen(cp->entries[i].path);
+        if (n > 3 && strcmp(cp->entries[i].path + n - 3, ".gz") == 0)
+            return true;
+    }
+    return false;
 }
 
 bool checkpoint_records_drained(const checkpoint *cp)

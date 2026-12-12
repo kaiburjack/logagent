@@ -1947,6 +1947,12 @@ static bool cp_work(void *ud)
 }
 
 static bool is_ready(void *ud);
+
+/* For checkpoint_gc(): a file the watcher reads is not gone while it does. */
+static bool file_held(void *ud, dev_t dev, ino_t ino)
+{
+    return watcher_tails(ud, dev, ino);
+}
 static bool is_live(void *ud);
 static void sample_gauges(void *ud);
 
@@ -3413,6 +3419,8 @@ int main(int argc, char **argv)
     watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
     watcher_set_room(a.watcher, pipeline_room, a.pipe);
     watcher_set_stall(a.watcher, pipeline_stall, a.pipe);
+    if (a.cp)
+        checkpoint_set_held(a.cp, file_held, a.watcher);
 
     /* Record the starting positions before anything is read, so that a
      * crash seconds after start still resumes instead of skipping ahead. */
@@ -3451,6 +3459,8 @@ out:
     cpstore_free(a.agent_cfg);
     cpclient_free(a.cpc);
     k8s_free(a.k8s);
+    if (a.cp)
+        checkpoint_set_held(a.cp, nullptr, nullptr);
     watcher_free(a.watcher);
     pipeline_free(a.pipe);
     /* After the pipeline, which borrows its table. */

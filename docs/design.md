@@ -39,8 +39,11 @@ A few things are worth understanding before changing anything:
 **Files are identified by (device, inode), never by path.** A path is reused by every rotation;
 an inode is not. When the kubelet renames `0.log` aside and creates a new one, the old inode
 keeps draining through the fd we already hold — even after it is unlinked — while the new inode
-becomes a separate source. Rotated names (`0.log.20260821-120000`, `*.gz`) are never opened by
-name.
+becomes a separate source. Rotated names (`0.log.20260821-120000`, `*.gz`) are opened by name
+only for what a position says they still owe: a rotation that was not read to its end when the
+agent stopped, and the kubelet's compressed copy of one (`*.gz`), which it makes of the previous
+rotation at each rotation before deleting the plain file. The copy is decompressed into an
+unlinked file beside the positions and read from there.
 
 **A container's files go out in the order they were written.** Over its life, a container
 writes one `N.log` per instance and that instance's rotations, and a destination that keys

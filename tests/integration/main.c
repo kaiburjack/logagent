@@ -27,6 +27,7 @@
 
 #include "itlib.h"
 #include "cacerts.h"
+#include "deflate.h"
 #include "grpc.h"
 #include "loop.h"
 #include "lz4_ref.h"
@@ -947,6 +948,88 @@ static void scenario_restart_drains_a_file_rotated_while_down(void)
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 11);
+        CHECK(has_message(&l, "later-1"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* What the kubelet does to the rotation before last: gzip it into
+ * "<name>.gz", then delete the plain file. */
+static bool compress_like_the_kubelet(const char *path)
+{
+    char *raw = it_read_file(path);
+    if (!raw)
+        return false;
+    size_t n = strlen(raw); /* log lines: no NUL in them */
+    gzip_ctx *ctx = gzip_new();
+    buf       gz  = BUF_INIT;
+    bool      ok  = ctx && gzip_compress(ctx, &gz, raw, n) == 0;
+    char      to[PATH_MAX];
+    snprintf(to, sizeof(to), "%s.gz", path);
+    FILE *f = ok ? fopen(to, "we") : nullptr;
+    ok      = f && fwrite(gz.p, 1, gz.len, f) == gz.len;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    ok = ok && unlink(path) == 0;
+    buf_free(&gz);
+    gzip_free(ctx);
+    free(raw);
+    return ok;
+}
+
+/* Down for two rotations, and the kubelet compressed the first of them --
+ * with lines in it the agent had not read -- and deleted the plain file.
+ * The position follows the file into the compressed copy, and what it owed
+ * is read from what the copy decodes to: every line once, the rotation in
+ * the middle and the file after it too. Drained, it is not read again. */
+static void scenario_restart_reads_what_a_compressed_rotation_owed(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+    env_stop(&e);
+
+    append_numbered(p, "owed", 1, 4);
+    char first[PATH_MAX], second[PATH_MAX];
+    snprintf(first, sizeof(first), "%s.20260821-120000", p);
+    snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    CHECK(rename(p, first) == 0);
+    append_numbered(p, "middle", 1, 3);
+    CHECK(rename(p, second) == 0);
+    CHECK(compress_like_the_kubelet(first));
+    append_numbered(p, "post", 1, 2);
+
+    env_start(&e, "end");
+    if (expect_lines(&e, 14, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 14);
+        CHECK_U64(count_message(&l, "pre-5"), 1);
+        CHECK_U64(count_message(&l, "owed-1"), 1);
+        CHECK_U64(count_message(&l, "owed-4"), 1);
+        CHECK_U64(count_message(&l, "middle-3"), 1);
+        CHECK_U64(count_message(&l, "post-2"), 1);
+        it_free_lines(&l);
+    }
+    CHECK(agent_never_logged(&e, "cannot derive pod identity"));
+
+    env_stop(&e);
+    append_numbered(p, "later", 1, 1);
+    env_start(&e, "end");
+    if (expect_lines(&e, 15, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 15);
         CHECK(has_message(&l, "later-1"));
         it_free_lines(&l);
     }
@@ -32837,6 +32920,8 @@ int main(int argc, char **argv)
              scenario_restart_drains_a_file_rotated_while_down);
     test_run("restart reads a file rotated twice while down",
              scenario_restart_reads_a_file_rotated_twice_while_down);
+    test_run("restart reads what a compressed rotation owed",
+             scenario_restart_reads_what_a_compressed_rotation_owed);
     test_run("loki a large stream goes in pieces", scenario_loki_a_large_stream_goes_in_pieces);
     test_run("loki a container's earlier instance goes first",
              scenario_loki_a_containers_earlier_instance_goes_first);

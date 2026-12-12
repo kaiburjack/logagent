@@ -9,10 +9,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "dirread.h"
+#include "inflate.h"
 #include "log.h"
 #include "metrics.h"
 #include "util.h"
@@ -1687,6 +1689,179 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     }
 }
 
+/* --------------------------------------- the kubelet's compressed copies -- */
+
+/* "0.log.20260821-120000.gz": a rotated log the kubelet compressed, at the
+ * rotation after its own, deleting the plain file. Its own inode, and a
+ * position only when checkpoint_gc() moved one onto it: never read for
+ * having no entry, which says nothing about a file that was not plain when
+ * any agent could have read it. */
+static bool is_compressed_rotation(const char *name)
+{
+    size_t n = strlen(name);
+    char   stem[NAME_MAX + 1];
+    if (n < 4 || n - 3 >= sizeof(stem) || strcmp(name + n - 3, ".gz") != 0)
+        return false;
+    memcpy(stem, name, n - 3);
+    stem[n - 3] = '\0';
+    return is_rotated_log(stem);
+}
+
+/* Far past any rotation the kubelet makes, and a bound on what one copy can
+ * put on the disk the positions are on. */
+static constexpr uint64_t DECOMPRESSED_MAX = 4ull << 30;
+
+typedef struct {
+    int      fd;
+    uint64_t at;
+    int      err;
+} decompressing;
+
+static bool write_decompressed(void *ud, const unsigned char *p, size_t n)
+{
+    decompressing *d = ud;
+    while (n) {
+        ssize_t put = pwrite(d->fd, p, n, (off_t)d->at);
+        if (put < 0) {
+            if (errno == EINTR)
+                continue;
+            d->err = errno;
+            return false;
+        }
+        p += put;
+        n -= (size_t)put;
+        d->at += (uint64_t)put;
+    }
+    return d->at < DECOMPRESSED_MAX;
+}
+
+/* An unlinked file beside the positions -- the one directory nothing but
+ * the agent writes, and on the node's disk -- holding what the gzip file
+ * open at `gz` decodes to: a plain file again, read like any other, gone
+ * when its descriptor is closed. -1 when it cannot be made. A copy damaged
+ * part of the way -- a power cut while the kubelet wrote it -- holds what
+ * it decodes to up to there. */
+static int decompressed_copy(watcher *w, int gz, const struct stat *st, const char *path)
+{
+    const char *dir = w->cp ? checkpoint_dir(w->cp) : nullptr;
+    if (!dir || st->st_size <= 0)
+        return -1;
+    /* Where the filesystem cannot make a file with no name, one with a name
+     * unlinked at once. */
+    int fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0o600);
+    if (fd < 0) {
+        char tmp[PATH_MAX];
+        if (snprintf(tmp, sizeof(tmp), "%s/.logagent-gunzip-XXXXXX", dir) >= (int)sizeof(tmp))
+            return -1;
+        fd = mkostemp(tmp, O_CLOEXEC);
+        if (fd < 0) {
+            log_warn("watcher: cannot make a file in %s to decompress %s into: %s", dir, path,
+                     strerror(errno));
+            return -1;
+        }
+        unlink(tmp);
+    }
+    void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, gz, 0);
+    if (map == MAP_FAILED) {
+        log_warn("watcher: cannot map %s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    decompressing d  = { .fd = fd };
+    gunzip_status st_ = gunzip(map, (size_t)st->st_size, write_decompressed, &d, nullptr);
+    munmap(map, (size_t)st->st_size);
+    if (d.err) {
+        log_warn("watcher: cannot decompress %s into %s: %s", path, dir, strerror(d.err));
+        close(fd);
+        return -1;
+    }
+    if (st_ != GUNZIP_OK)
+        log_warn("watcher: %s is %s after %llu byte(s); reading what it holds up to there", path,
+                 st_ == GUNZIP_STOPPED ? "too large" : gunzip_status_name(st_),
+                 (unsigned long long)d.at);
+    return fd;
+}
+
+/* A compressed rotation a position names: what the position says is owed is
+ * read from what it decodes to, as from the plain file it was. */
+static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
+{
+    if (!w->cp || find_source(w, st->st_dev, st->st_ino, nullptr))
+        return;
+    uint64_t birth = path_birth_ns(path);
+    uint64_t offset;
+    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset))
+        return;
+
+    bool          unroutable;
+    filter_result verdict = rotated_verdict(w, path, &unroutable);
+    if (unroutable || verdict == FILTER_SUPPRESS) {
+        checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
+        return;
+    }
+    if (verdict != FILTER_ACCEPT)
+        return; /* the next scan asks again */
+    if (w->count >= w->cfg.max_open_files) {
+        note_limit(w, path);
+        return;
+    }
+
+    int gz = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (gz < 0) {
+        if (errno != ENOENT) {
+            log_warn("watcher: cannot open %s: %s", path, strerror(errno));
+            metric_inc(w->m.open_errors);
+        }
+        return;
+    }
+    struct stat opened;
+    if (fstat(gz, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
+        close(gz);
+        return;
+    }
+    uint64_t born = file_birth_ns(gz);
+    int      fd   = decompressed_copy(w, gz, &opened, path);
+    close(gz);
+    if (fd < 0)
+        return;
+    struct stat plain;
+    if (fstat(fd, &plain) != 0 || (uint64_t)plain.st_size <= offset) {
+        close(fd);
+        return; /* nothing past the position */
+    }
+
+    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
+    if (!src) {
+        close(fd);
+        return;
+    }
+    src->fd         = fd;
+    src->seen       = true;
+    src->birth_ns   = born;
+    src->compressed = true;
+    adopt_identity_of_the_log_it_was(src, path);
+    warn_if_unidentified(src);
+    bool named = true;
+    offset     = vouched_offset(w, src, &plain, offset, &named);
+    source_seek(src, offset);
+    tailer_resume(src, named);
+    if (named)
+        recall_voices(w, src, offset);
+    if (!push_source(w, src)) {
+        source_release(src);
+        return;
+    }
+    src->wd            = add_file_watch(w, src);
+    src->retired       = true;
+    src->maybe_more    = true;
+    src->idle_since_ms = now_mono_ms();
+    metric_inc(w->m.files_discovered);
+    log_info("watcher: draining %s from offset %llu: the kubelet compressed it with %llu byte(s) "
+             "still owed",
+             path, (unsigned long long)offset,
+             (unsigned long long)((uint64_t)plain.st_size - offset));
+}
+
 /* ------------------------------------------------- order in a container -- */
 
 /* A container's files go out in the order they were written.
@@ -1997,6 +2172,7 @@ static bool grow_scan_files(watcher *w)
 
 static void adopt_named(watcher *w, const char *dir, const char *name, bool current)
 {
+    bool compressed = !current && is_compressed_rotation(name);
     char path[PATH_MAX];
     if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path))
         return;
@@ -2009,6 +2185,8 @@ static void adopt_named(watcher *w, const char *dir, const char *name, bool curr
     unread_seen(w, &st);
     if (current)
         adopt_file(w, path, &st);
+    else if (compressed)
+        adopt_compressed(w, path, &st);
     else
         adopt_rotated(w, path, &st);
 }
@@ -2043,16 +2221,17 @@ static void scan_container_dir(watcher *w, const char *dir)
      * so that an earlier one's file read to its end is known for one nobody
      * will write to again (adopt_file). */
     const char *name;
-    uint32_t    count    = 0;
-    bool        sorted   = true;
-    w->scan_names.len    = 0;
+    uint32_t    count      = 0;
+    bool        sorted     = true;
+    bool        compressed = w->cp && checkpoint_names_compressed(w->cp);
+    w->scan_names.len      = 0;
     w->scan_latest       = 0;
     w->scan_latest_known = false;
     while ((name = dirread_next(&d, nullptr)) != nullptr) {
         if (name[0] == '.')
             continue;
         bool current = is_current_log(name);
-        if (!current && !is_rotated_log(name))
+        if (!current && !is_rotated_log(name) && !(compressed && is_compressed_rotation(name)))
             continue;
         uint64_t instance;
         if (current && log_instance(name, &instance) &&
@@ -2084,7 +2263,8 @@ static void scan_container_dir(watcher *w, const char *dir)
         /* No memory to put them in order: in the order they are listed. */
         while ((name = dirread_next(&d, nullptr)) != nullptr) {
             bool current = is_current_log(name);
-            if (name[0] != '.' && (current || is_rotated_log(name)))
+            if (name[0] != '.' && (current || is_rotated_log(name) ||
+                                   (compressed && is_compressed_rotation(name))))
                 adopt_named(w, dir, name, current);
         }
         scan_read_out(w, dir, &d);
@@ -3192,6 +3372,9 @@ void watcher_drain_end(watcher *w)
          * the next start where the file is still there; a rule's stop owes
          * what it read before it (owed_between). */
         if (src->excluded && !src->forget_position)
+            continue;
+        /* A compressed copy's are in the copy still, for the next start. */
+        if (src->compressed)
             continue;
         uint64_t end = 0;
         if (src->fd >= 0) {

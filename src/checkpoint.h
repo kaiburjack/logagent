@@ -237,11 +237,35 @@ bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
 bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 const char *path);
 
+/* Whether the agent has the file open. Its name can be gone, and what it
+ * reads through its descriptor not: checkpoint_gc() leaves such an entry to
+ * the reading, which updates and drops it. Unset, nothing is. */
+typedef bool checkpoint_held_fn(void *ud, dev_t dev, ino_t ino);
+void checkpoint_set_held(checkpoint *cp, checkpoint_held_fn *fn, void *ud);
+
+/* Whether any entry is a compressed copy's, which only checkpoint_gc()
+ * makes: until one is, a scan has no compressed file to look at. */
+bool checkpoint_names_compressed(const checkpoint *cp);
+
+/* The directory the positions file is in, where nothing but the agent
+ * writes: for the scratch copy of a compressed rotation (watcher.c). */
+const char *checkpoint_dir(const checkpoint *cp);
+
 /* Drops entries whose file no longer exists at the recorded path, or no longer
  * has the recorded inode, or has its number but not its birth -- a new file
  * given the number -- so the file cannot grow without bound. An entry whose
  * inode a rotation moved to another name in the same directory is kept, and
- * renamed after it. */
+ * renamed after it.
+ *
+ * A file that is gone and was owed -- a position, or a stop that owes --
+ * may be in the kubelet's compressed copy of it, "<log>.<stamp>.gz" beside
+ * it: the previous rotation is compressed at each rotation, and the plain
+ * file deleted. The entry then follows it there, if the copy holds the bytes
+ * the position's guard was taken from, and holds more than the position:
+ * the watcher reads the rest from it. Without a guard only the copy of the
+ * rotated name it had, "<that name>.gz", is taken for it. A copy that holds
+ * no more than the position is of a file read to its end, which keeps its
+ * position as evidence (watcher.c, checkpoint_source) and owes nothing. */
 /* `root` is the pod log tree, and is what makes "gone" believable: a file
  * that cannot be found is only gone if the tree it was in can be seen. With
  * the tree missing, unreadable or empty -- a volume that was not mounted, a

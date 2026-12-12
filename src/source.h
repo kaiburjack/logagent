@@ -263,6 +263,11 @@ struct source {
     bool     read_failed; /* the last read failed; see tailer_pump */
     bool     maybe_more; /* inotify or a short read says there may be more */
     bool     retired;    /* path no longer resolves here: drain, then close */
+    /* The path is the kubelet's compressed copy of a rotated log, and the
+     * descriptor an unlinked file holding what it decodes to: offsets are
+     * the plain file's, and the copy, not the descriptor, is what a restart
+     * reads again (watcher.c, adopt_compressed). */
+    bool     compressed;
     bool     eof;        /* drained to end of file */
     /* When a rotated-away file last had anything to say: set when the scan
      * stops finding it, and again on every read that returns bytes. Only
