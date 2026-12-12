@@ -458,6 +458,7 @@ static void describe_match(const match_rule *m, char *out, size_t cap)
     FIELD("namespace", m->namespace_);
     FIELD("pod", m->pod);
     FIELD("container", m->container);
+    FIELD("owner", m->owner);
 #undef FIELD
 
     if (m->has_stream && at + 1 < cap)

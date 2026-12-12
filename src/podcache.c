@@ -300,6 +300,7 @@ static void unlink_all(podcache *pc, pod_entry *e)
 
 static void entry_free(pod_entry *e)
 {
+    free(e->owner);
     free(e->namespace_);
     free(e->name);
     free(e->node);
@@ -615,6 +616,84 @@ static bool evict_ended(podcache *pc)
     return false;
 }
 
+/* The longest "Kind/name" kept: a kind is a CamelCase word and a name at
+ * most a DNS subdomain's 253 bytes. */
+static constexpr size_t OWNER_MAX = 320;
+
+/* `name` with `-<hash>` taken off its end, when it ends so and something is
+ * left before it: the length of what is left, or 0. */
+static size_t cut_hash(jstr name, jstr hash)
+{
+    if (!hash.s || !hash.len || name.len < hash.len + 2)
+        return 0;
+    size_t at = name.len - hash.len;
+    if (name.s[at - 1] != '-' || memcmp(name.s + at, hash.s, hash.len) != 0)
+        return 0;
+    return at - 1;
+}
+
+/* The workload a pod belongs to, as "Kind/name": the owner reference that
+ * says it is the pod's controller -- the one object that made the pod and
+ * makes the next -- and nullptr when none does, a pod made by hand.
+ *
+ * A Deployment and an Argo Rollout make their pods through a ReplicaSet,
+ * one per version of the pod template, and the ReplicaSet is not what
+ * anybody means by the workload. Both name it `<workload>-<hash>` and put
+ * the hash on every pod they make, as pod-template-hash and
+ * rollouts-pod-template-hash: so the workload's name is the ReplicaSet's
+ * with the pod's own hash taken off, read rather than guessed, and with no
+ * ReplicaSet to fetch. A ReplicaSet whose pods carry neither, or whose
+ * name does not end in the hash, is somebody's own and is the owner as it
+ * stands. Every other controller -- a StatefulSet, a DaemonSet, a Job, a
+ * Node for a static pod's mirror, an operator's own kind -- is the owner as
+ * its reference names it. */
+static char *owner_of(const json_value *meta)
+{
+    const json_value *refs = json_object_get(meta, "ownerReferences");
+    if (!refs || refs->kind != JSON_ARRAY)
+        return nullptr;
+    const json_value *ctl = nullptr;
+    for (uint32_t i = 0; i < refs->u.arr.count && !ctl; i++) {
+        const json_value *c = json_object_get(refs->u.arr.items[i], "controller");
+        if (c && c->kind == JSON_BOOL && c->u.b)
+            ctl = refs->u.arr.items[i];
+    }
+    jstr kind = jstr_of(json_object_get(ctl, "kind"));
+    jstr name = jstr_of(json_object_get(ctl, "name"));
+    if (!kind.len || !name.len || kind.len + name.len + 2 > OWNER_MAX ||
+        memchr(kind.s, '\0', kind.len) || memchr(name.s, '\0', name.len) ||
+        memchr(kind.s, '/', kind.len))
+        return nullptr;
+
+    if (JSTR_IS(kind, "ReplicaSet") &&
+        JSTR_IS(jstr_of(json_object_get(ctl, "apiVersion")), "apps/v1")) {
+        const json_value *labels = json_object_get(meta, "labels");
+        size_t            cut;
+        if ((cut = cut_hash(name, jstr_of(json_object_get(labels, "pod-template-hash"))))) {
+            kind = (jstr){ "Deployment", sizeof("Deployment") - 1 };
+            name.len = cut;
+        } else if ((cut = cut_hash(name, jstr_of(json_object_get(
+                                              labels, "rollouts-pod-template-hash"))))) {
+            kind = (jstr){ "Rollout", sizeof("Rollout") - 1 };
+            name.len = cut;
+        }
+    }
+
+    char *out = malloc(kind.len + name.len + 2);
+    if (!out)
+        return nullptr;
+    memcpy(out, kind.s, kind.len);
+    out[kind.len] = '/';
+    memcpy(out + kind.len + 1, name.s, name.len);
+    out[kind.len + 1 + name.len] = '\0';
+    return out;
+}
+
+static bool str_same(const char *a, const char *b)
+{
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
 bool podcache_put(podcache *pc, const json_value *pod)
 {
     const json_value *meta = json_object_get(pod, "metadata");
@@ -707,6 +786,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
                               pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
     char    *done   = flatten_terminated(pod, pc->max_labels, &done_count);
+    char    *owner  = owner_of(meta);
     /* Taken from the object, not from what is kept of its annotations: it is
      * how the pod's files are found, however many others it has. */
     char mirror[PODCACHE_UID_MAX];
@@ -720,7 +800,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
         blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
-        blob_same(done, done_count, e->done, e->done_count) && strcmp(mirror, e->mirror_of) == 0) {
+        blob_same(done, done_count, e->done, e->done_count) && str_same(owner, e->owner) &&
+        strcmp(mirror, e->mirror_of) == 0) {
         /* Nothing we store actually changed.
          *
          * The apiserver sends MODIFIED for every change to a pod, and almost
@@ -739,6 +820,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(anns);
         free(ctrs);
         free(done);
+        free(owner);
         if (rv)
             e->rv = rv;
         e->seen = true;
@@ -772,6 +854,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
             free(anns);
             free(ctrs);
             free(done);
+            free(owner);
             return false;
         }
         str_copy(e->uid, sizeof(e->uid), uid);
@@ -801,6 +884,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(e->annotations);
         free(e->containers);
         free(e->done);
+        free(e->owner);
     }
 
     e->namespace_      = jstr_dup(ns);
@@ -815,6 +899,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->container_count = ctr_count;
     e->done            = done;
     e->done_count      = done_count;
+    e->owner           = owner;
     e->rv          = rv;
     e->seen        = true;
     e->ended       = ended;
@@ -924,6 +1009,12 @@ static const char *meta_annotation(void *ud, const pod_identity *id, const char 
     return e ? blob_get(e->annotations, e->ann_count, key) : nullptr;
 }
 
+static const char *meta_owner(void *ud, const pod_identity *id)
+{
+    const pod_entry *e = pod_lookup(ud, id);
+    return e ? e->owner : nullptr;
+}
+
 static uint32_t meta_generation(void *ud)
 {
     return ((const podcache *)ud)->generation;
@@ -943,6 +1034,7 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->known      = meta_known;
     out->label      = meta_label;
     out->annotation = meta_annotation;
+    out->owner      = meta_owner;
     out->generation = meta_generation;
     out->finished   = meta_finished;
     out->ud         = pc;
@@ -1019,6 +1111,20 @@ static int str_save(buf *out, const char *key, const char *s)
     return json_write_string(out, s, strlen(s));
 }
 
+int podcache_write_owner(buf *b, const char *owner)
+{
+    const char *slash = owner ? strchr(owner, '/') : nullptr;
+    if (!slash)
+        return 0;
+    if (buf_puts_lit(b, ",\"ownerReferences\":[{\"kind\":") != 0 ||
+        json_write_string(b, owner, (size_t)(slash - owner)) != 0 ||
+        buf_puts_lit(b, ",\"name\":") != 0 ||
+        json_write_string(b, slash + 1, strlen(slash + 1)) != 0 ||
+        buf_puts_lit(b, ",\"controller\":true}]") != 0)
+        return -1;
+    return 0;
+}
+
 int podcache_save(const podcache *pc, buf *out)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
@@ -1033,7 +1139,7 @@ int podcache_save(const podcache *pc, buf *out)
                 blob_save(out, e->labels, e->label_count, nullptr, nullptr) != 0 ||
                 buf_puts_lit(out, ",\"annotations\":") != 0 ||
                 blob_save(out, e->annotations, e->ann_count, MIRROR_KEY, e->mirror_of) != 0 ||
-                buf_puts_lit(out, "}}\n") != 0)
+                podcache_write_owner(out, e->owner) != 0 || buf_puts_lit(out, "}}\n") != 0)
                 return -1;
         }
     }

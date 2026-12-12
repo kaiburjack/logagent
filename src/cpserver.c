@@ -130,6 +130,11 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
         return false;
     if (!put_blob(b, "annotations", e->annotations, e->ann_count))
         return false;
+    /* Resolved already -- a Deployment rather than its ReplicaSet, whose
+     * pod-template-hash may be among the labels a pod with many has had
+     * cut -- and read back by the agent as what it says. An agent that
+     * predates owners skips the member as it skips any it does not know. */
+    TRY(podcache_write_owner(b, e->owner));
     TRY(buf_puts(b, "}"));
     /* What an agent goes by in its status: whether it has ended, and which of
      * its containers have terminated -- see podcache_put. */

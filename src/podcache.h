@@ -118,6 +118,11 @@ typedef struct pod_entry {
     char    *done;
     uint32_t done_count;
 
+    /* The workload the pod belongs to, as "Kind/name" -- "Deployment/web",
+     * "StatefulSet/db" -- or nullptr for a pod no controller owns. See
+     * owner_of in podcache.c. */
+    char *owner;
+
     /* metadata.resourceVersion, parsed. Zero when it was absent or not a
      * number, which disables the ordering check for that pod rather than
      * guessing at it. */
@@ -274,9 +279,16 @@ const char *podcache_node_of_ip(const podcache *pc, const char *ip);
  * false when there are none remaining. */
 bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const char **val);
 
+/* A pod's owner as the apiserver would write its controller reference:
+ * `,"ownerReferences":[...]`, and nothing for a pod with none. The resolved
+ * owner -- the Deployment, not its ReplicaSet -- which podcache_put reads
+ * back as itself; for the control plane's frames and podcache_save. 0, or
+ * -1 when the buffer cannot grow. */
+[[nodiscard]] int podcache_write_owner(buf *b, const char *owner);
+
 /* Every pod the cache holds, deleted ones kept for their files too, as one
  * apiserver-shaped Pod object a line -- UID, namespace, name, resourceVersion,
- * labels and annotations, which is all an agent keeps. What an agent writes
+ * labels, annotations and owner, which is all an agent keeps. What an agent writes
  * down so that a pod deleted while it was not running, or before it had read
  * the last of the pod's files, is still known for them after a restart. */
 [[nodiscard]] int podcache_save(const podcache *pc, buf *out);

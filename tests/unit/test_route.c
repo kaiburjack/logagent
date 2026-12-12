@@ -18,6 +18,7 @@ typedef struct {
     const char *label_value;
     const char *annotation_key;
     const char *annotation_value;
+    const char *owner;
     bool        known;
 } fake_cache;
 
@@ -42,12 +43,19 @@ static const char *fake_annotation(void *ud, const pod_identity *id, const char 
                                                                      : nullptr;
 }
 
+static const char *fake_owner(void *ud, const pod_identity *id)
+{
+    (void)id;
+    return ((fake_cache *)ud)->owner;
+}
+
 static pod_meta meta_for(fake_cache *c)
 {
     pod_meta m = {
         .known      = fake_known,
         .label      = fake_label,
         .annotation = fake_annotation,
+        .owner      = fake_owner,
         .ud         = c,
     };
     return m;
@@ -209,6 +217,41 @@ static void test_annotations(void)
 
     match_rule other = { .annotation = { .key = "logagent.dev/parser" } };
     CHECK(match_rule_check(&other, &ID, &m) == MATCH_NO);
+}
+
+/* The workload, as a glob over Kind/name: a question for the pod cache, so
+ * "not yet" until it knows the pod, and a pod nothing owns matches no
+ * pattern. */
+static void test_owner(void)
+{
+    fake_cache c = { .known = false, .owner = "Rollout/checkout" };
+    pod_meta   m = meta_for(&c);
+
+    match_rule r = { .owner = "Rollout/checkout" };
+    CHECK(match_rule_needs_meta(&r));
+    CHECK(match_rule_is_specific(&r));
+    CHECK(match_rule_check(&r, &ID, &m) == MATCH_UNKNOWN);
+    c.known = true;
+    CHECK(match_rule_check(&r, &ID, &m) == MATCH_YES);
+
+    match_rule any = { .owner = "*/checkout" };
+    CHECK(match_rule_check(&any, &ID, &m) == MATCH_YES);
+    match_rule dep = { .owner = "Deployment/*" };
+    CHECK(match_rule_check(&dep, &ID, &m) == MATCH_NO);
+    /* With the path, the labels and the owner all asked, all must hold. */
+    match_rule all = { .namespace_ = "prod-*", .owner = "Rollout/*" };
+    CHECK(match_rule_check(&all, &ID, &m) == MATCH_YES);
+    all.namespace_ = "dev";
+    CHECK(match_rule_check(&all, &ID, &m) == MATCH_NO);
+
+    c.owner = nullptr;
+    CHECK(match_rule_check(&r, &ID, &m) == MATCH_NO);
+    match_rule star = { .owner = "*" };
+    CHECK(match_rule_check(&star, &ID, &m) == MATCH_NO);
+
+    /* A cache that cannot say owners cannot say no either. */
+    m.owner = nullptr;
+    CHECK(match_rule_check(&r, &ID, &m) == MATCH_UNKNOWN);
 }
 
 /* ----------------------------------------------------------------- filter -- */
@@ -702,6 +745,7 @@ void suite_route(void)
     test_run("route/metadata-three-valued", test_metadata_three_valued);
     test_run("route/routing-never-waits", test_routing_never_waits);
     test_run("route/annotations", test_annotations);
+    test_run("route/owner", test_owner);
     test_run("filter/paths", test_filter_paths);
     test_run("filter/exclude-wins", test_filter_exclude_wins);
     test_run("filter/defers-on-unknown", test_filter_defers_on_unknown_metadata);

@@ -57,6 +57,9 @@ typedef struct pod_meta {
     bool (*known)(void *ud, const pod_identity *id);
     const char *(*label)(void *ud, const pod_identity *id, const char *key);
     const char *(*annotation)(void *ud, const pod_identity *id, const char *key);
+    /* The workload the pod belongs to, "Kind/name", or nullptr for a pod no
+     * controller owns. Optional. */
+    const char *(*owner)(void *ud, const pod_identity *id);
     /* Bumped whenever anything in the cache changes. A consumer that resolves
      * something per file rather than per record compares this instead of
      * looking the answer up a hundred thousand times a second. Optional. */
@@ -91,6 +94,7 @@ typedef struct {
     /* Pod metadata, from the apiserver. */
     kv_condition label;
     kv_condition annotation;
+    const char  *owner; /* a glob over "Kind/name", "Deployment/web" */
 
     /* A field lifted out of the record's JSON payload, and a glob over the
      * record's message. These are the conditions that depend on the *content*

@@ -86,3 +86,20 @@ spec:
       app: logdemo3
   routes:
     - sinks: [loki, es, otlp]
+---
+# By workload: the gateway Deployment's pods, chosen by the Deployment that
+# made them rather than by a label, so the resource holds for every pod a
+# rollout makes whatever its template's labels say. Its warnings ship
+# everywhere, the rest of what it says only to loki.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: gateway
+  namespace: demo
+spec:
+  selector:
+    owner: {kind: Deployment, name: gateway}
+  routes:
+    - match: {where: "severity >= warn"}
+      sinks: [loki, es, otlp]
+    - sinks: [loki]

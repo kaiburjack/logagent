@@ -115,7 +115,7 @@ static void test_three_tiers_compile_in_order(void)
     /* The selector became the expression the agents evaluate. */
     size_t      len  = 0;
     const char *text = lcstore_text(s, &len);
-    CHECK(strstr(text, "where: 'label[app] == \"checkout\"'") != nullptr);
+    CHECK(strstr(text, "where: \"label[app] == \\\"checkout\\\"\"") != nullptr);
     CHECK(strstr(text, "collect:") != nullptr);
     CHECK(strstr(text, "multiline:") != nullptr);
     CHECK(strstr(text, "text:") != nullptr);
@@ -177,8 +177,8 @@ static void test_selector_keys_are_sorted_and_bracketed(void)
      * must not depend on the expression lexer's word rules. */
     const char *text = lcstore_text(s, nullptr);
     CHECK(strstr(text,
-                 "where: 'label[app] == \"web\" && "
-                 "label[app.kubernetes.io/part-of] == \"shop\"'") != nullptr);
+                 "where: \"label[app] == \\\"web\\\" && "
+                 "label[app.kubernetes.io/part-of] == \\\"shop\\\"\"") != nullptr);
 
     lcstore_free(s);
 }
@@ -768,6 +768,90 @@ static void test_message_glob_rides_the_route(void)
     lcstore_free(s);
 }
 
+static const char *where_of(const route_rule *r)
+{
+    const char *t = r->match.where ? expr_text(r->match.where) : nullptr;
+    return t ? t : "";
+}
+
+/* A selector by owner names one workload of the namespace, alone or beside
+ * matchLabels, and a route's field and where ride the route narrowed by the
+ * selector. What the agents could not take refuses the resource, not the
+ * document. */
+static void test_owner_selector_and_route_conditions(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+    const char *by_owner =
+        "{\"metadata\":{\"uid\":\"u-o\",\"namespace\":\"payments\",\"name\":\"checkout\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"selector\":{\"owner\":{\"kind\":\"Rollout\",\"name\":\"checkout\"}},"
+        "\"routes\":[{\"match\":{\"field\":\"status=5*\"},\"sinks\":[\"gcp\"]},"
+        "{\"match\":{\"where\":\"severity >= warn || msg = \\\"*it's*\\\"\"},"
+        "\"sinks\":[\"loki\"]},{\"action\":\"drop\"}]}}";
+    const char *both =
+        "{\"metadata\":{\"uid\":\"u-b\",\"namespace\":\"payments\",\"name\":\"both\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"selector\":{\"matchLabels\":{\"tier\":\"web\"},"
+        "\"owner\":{\"kind\":\"Deployment\",\"name\":\"front.end\"}},"
+        "\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+    const char *docs[] = { by_owner, both };
+    list_and_compile(s, docs, 2);
+    CHECK_U64(lcstore_rejected(s), 0);
+    const route_table *r = lcstore_routes(s);
+    CHECK_U64(r->count, 4);
+    if (r->count == 4) {
+        /* Compiled in name order within the application tier: both, then
+         * checkout. */
+        CHECK_STR(where_of(&r->rules[0]),
+                  "label[tier] == \"web\" && owner == \"Deployment/front.end\"");
+        CHECK(r->rules[1].match.field.key && strcmp(r->rules[1].match.field.key, "status") == 0);
+        CHECK_STR(where_of(&r->rules[1]), "owner == \"Rollout/checkout\"");
+        CHECK_STR(where_of(&r->rules[2]),
+                  "(owner == \"Rollout/checkout\") && (severity >= warn || msg = \"*it's*\")");
+        CHECK(r->rules[3].drop);
+    }
+    lcstore_free(s);
+
+    static const struct {
+        const char *spec, *reason;
+    } BAD[] = {
+        { "{\"selector\":{\"owner\":{\"kind\":\"Roll out\",\"name\":\"x\"}},"
+          "\"routes\":[{\"sinks\":[\"loki\"]}]}", "InvalidSelector" },
+        { "{\"selector\":{\"owner\":{\"kind\":\"Deployment\"}},"
+          "\"routes\":[{\"sinks\":[\"loki\"]}]}", "InvalidSelector" },
+        { "{\"selector\":{\"owner\":{\"kind\":\"Deployment\",\"name\":\"web-*\"}},"
+          "\"routes\":[{\"sinks\":[\"loki\"]}]}", "InvalidSelector" },
+        { "{\"selector\":{},\"routes\":[{\"sinks\":[\"loki\"]}]}", "InvalidSelector" },
+        { "{\"routes\":[{\"match\":{\"where\":\"severity >= \"},\"sinks\":[\"loki\"]}]}",
+          "InvalidValue" },
+        { "{\"routes\":[{\"match\":{\"where\":\"severity >= notasev\"},\"sinks\":[\"loki\"]}]}",
+          "InvalidValue" },
+        { "{\"routes\":[{\"match\":{\"field\":\"=5*\"},\"sinks\":[\"loki\"]}]}", "InvalidValue" },
+        { "{\"routes\":[{\"match\":{\"field\":\"!=5*\"},\"sinks\":[\"loki\"]}]}", "InvalidValue" },
+    };
+    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
+        s = store_new();
+        if (!s)
+            return;
+        char doc[1024];
+        snprintf(doc, sizeof(doc),
+                 "{\"metadata\":{\"uid\":\"u-bad\",\"namespace\":\"payments\",\"name\":\"bad\","
+                 "\"resourceVersion\":\"9\",\"generation\":1},\"spec\":%s}",
+                 BAD[i].spec);
+        const char *one[] = { doc, CR_NS };
+        list_and_compile(s, one, 2);
+        CHECK_U64(lcstore_rejected(s), 1);
+        struct first_reason v = { 0 };
+        lcstore_walk(s, collect_first_reason, &v);
+        CHECK_STR(v.reason, BAD[i].reason);
+        /* The other resource is in force all the same. */
+        CHECK_U64(lcstore_routes(s)->count, 1);
+        lcstore_free(s);
+    }
+}
+
 static void test_injection_cannot_escape_the_quotes(void)
 {
     lcstore *s = store_new();
@@ -858,5 +942,7 @@ void suite_lcstore(void)
     test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
     test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);
     test_run("lcstore/message-glob-rides-the-route", test_message_glob_rides_the_route);
+    test_run("lcstore/owner-selector-and-route-conditions",
+             test_owner_selector_and_route_conditions);
     test_run("lcstore/no-compile-during-a-relist", test_no_compile_during_a_relist);
 }

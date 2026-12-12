@@ -229,6 +229,7 @@ One match language does three jobs, so there is only one to learn.
 |---|---|
 | `namespace`, `pod`, `container` | the log file's path |
 | `label`, `annotation` | pod metadata from the apiserver, as `key` (presence) or `key=value` |
+| `owner` | the workload the pod belongs to, as a glob over `Kind/name`: `Deployment/checkout`, `StatefulSet/db-*`, `Rollout/*` -- see [Matching a workload](#matching-a-workload) |
 | `field` | a field lifted out of the log line, same three forms |
 | `message` | the record's message, as a glob -- `"*pattern*"` is how "contains" is spelled. For a joined multiline record the message is the whole block, newlines and all, so `"*Caused by*"` finds a line deep in a stack trace |
 | `stream` | `stdout` or `stderr` |
@@ -260,6 +261,36 @@ Where a block is evaluated decides what it may test:
 - **`parse.multiline.rules`** are consulted per line from the tailer, which cannot wait for
   anything, so they are restricted to the path components.
 
+### Matching a workload
+
+`owner` is the workload a pod belongs to, written `Kind/name`, and a rule that names it applies
+to that workload's pods whatever their labels, and to the next pods it makes:
+
+    routes:
+      - { match: { namespace: payments, owner: "Rollout/checkout", min_severity: warn }, sinks: [gcp] }
+      - { match: { namespace: payments, owner: "Deployment/*" }, sinks: [loki] }
+
+It is the pod's controller -- the one `ownerReferences` entry with `controller: true` -- with one
+step further for the two controllers that make their pods through a ReplicaSet. A Deployment
+names each ReplicaSet `<deployment>-<pod-template-hash>` and an Argo Rollout `<rollout>-<hash>`,
+and both put that hash on every pod they make, as `pod-template-hash` and
+`rollouts-pod-template-hash`: so the pod of a Deployment `web` is `Deployment/web`, not
+`ReplicaSet/web-7d9f8b6c4`, read off the pod and nothing else -- no ReplicaSet is fetched and no
+permission beyond the pods' is needed. Every other controller is the owner its reference names:
+`StatefulSet/db`, `DaemonSet/node-exporter`, `Job/backup-29412840`, `Node/<node>` for a static
+pod's mirror, `CloneSet/web` for an operator's own kind. A pod nobody's controller made has no
+owner, which no `owner` pattern matches and `where: "owner != Deployment/web"` does.
+
+The kind is spelled as the apiserver spells it, and the pattern is a glob as everywhere else:
+`owner: "*/checkout"` is every workload called checkout. Like a label, an owner is pod
+metadata, so the places that cannot wait for the pod cache refuse it -- `parse.multiline.rules`
+and `redact.rules` -- and a rule that tests it waits on a pod the cache does not know yet.
+
+Changing what a workload's logs do is then a change to a rule -- a `LogConfig` with
+`selector.owner` is the per-team way (see [LogConfigs](#logconfigs-per-application-configuration-by-custom-resource))
+-- and not to the pods: an annotation in a pod template is a rollout of the workload, a rule is
+not.
+
 ### Expressions
 
 A match block is an AND of fixed conditions. That covers most rules and cannot say "either of
@@ -274,8 +305,8 @@ Both have to hold: `where` narrows a match block, it does not replace one. `name
 stays the way to say `namespace: payments`.
 
 **What it can name.** `namespace`, `pod`, `container`, `stream`, `severity` (spelled `level` if
-you prefer), `msg` (also `message`, the record's message text), `label.<key>`,
-`annotation.<key>`, `field.<key>` — and a bare name that is none of
+you prefer), `msg` (also `message`, the record's message text), `owner` (the pod's workload,
+`Kind/name`), `label.<key>`, `annotation.<key>`, `field.<key>` — and a bare name that is none of
 those is a lifted field, which is what makes `response_code = 2*` read the way it looks. Use the
 bracket form (`label["app.kubernetes.io/name"]`) for a key the bare form cannot hold.
 
@@ -2640,6 +2671,42 @@ spec:
   parser:                      # which text parser reads non-JSON lines
     - {container: istio-proxy, mode: istio}
 ```
+
+**One workload, by its owner.** The selector names pods by `matchLabels`, by `owner` -- one
+workload of the resource's namespace, by kind and name -- or by both, when a pod has to satisfy
+both:
+
+```yaml
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: checkout
+  namespace: payments
+spec:
+  selector:
+    owner: {kind: Rollout, name: checkout}     # or Deployment, StatefulSet, DaemonSet, ...
+  routes:                                      # first match wins
+    - match: {message: "*GET /healthz*"}
+      action: drop
+    - match: {field: "status=5*"}
+      sinks: [gcp, loki]
+    - match: {minSeverity: warn}
+      sinks: [gcp, loki]
+    - match: {where: "severity = info && duration_ms > 1000"}   # the slow requests
+      sinks: [loki]
+    - action: drop                             # debug and trace go nowhere
+```
+
+The owner is what [Matching a workload](#matching-a-workload) describes -- a Deployment's or a
+Rollout's pods, not their ReplicaSet's -- and the kind and name are exact, as the apiserver
+spells them. A route's match takes `container`, `stream`, `minSeverity`, `message`, `field`
+(`"key"`, `"key=glob"` or `"key!=glob"` over a lifted field) and `where` (an
+[expression](#expressions)), each as the agents' own routes take it, and every one of them is
+narrowed by the selector. A `where` the agents could not parse, or a `field` with no name before
+its `=`, refuses the resource with the reason on its status rather than reaching them.
+
+Changing a LogConfig changes what the agents do within seconds: the pods are not restarted, and
+the workload is not rolled out.
 
 The CRD lives in `charts/logagent/crds/logconfigs.yaml`, which the Helm chart installs, and the
 examples in `deploy/dev/logconfig-examples.yaml`.

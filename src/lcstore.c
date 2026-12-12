@@ -13,6 +13,7 @@
 #include "log.h"
 #include "metrics.h"
 #include "multiline.h"
+#include "route.h"
 #include "text.h"
 #include "util.h"
 
@@ -235,6 +236,44 @@ static bool valid_sink_name(jstr s)
  * the emitter's safety, not the matcher's: a control byte would smuggle a
  * line, and nothing else can leave the quotes now that put_quoted escapes
  * the two characters that could. */
+/* A routes[].match.field: "key", "key=glob" or "key!=glob", as the agents'
+ * own routes spell it, with a name before any '='. Checked here because the
+ * document it goes into is bound whole: one resource's empty name would be
+ * every agent refusing every team's rules. */
+static bool valid_field_condition(jstr s)
+{
+    const char *eq = memchr(s.s, '=', s.len);
+    if (!eq)
+        return true;
+    size_t name = (size_t)(eq - s.s);
+    if (name && s.s[name - 1] == '!')
+        name--;
+    return name > 0;
+}
+
+/* A routes[].match.where: what safe_scalar asks of a pattern, at the length an
+ * expression needs, and an expression the agents' parser takes. The message
+ * is the parser's, which names the offset. */
+static bool valid_where(jstr s, char *err, size_t errcap)
+{
+    if (s.len == 0 || s.len > 1024) {
+        snprintf(err, errcap, "must be 1 to 1024 characters");
+        return false;
+    }
+    for (size_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.s[i];
+        if (c < 0x20 || c == 0x7f) {
+            snprintf(err, errcap, "holds a control character");
+            return false;
+        }
+    }
+    arena a;
+    arena_init(&a, 4096);
+    bool ok = expr_parse(&a, s.s, s.len, err, errcap) != nullptr;
+    arena_free(&a);
+    return ok;
+}
+
 static bool safe_scalar(jstr s)
 {
     if (s.len == 0 || s.len > 256)
@@ -276,7 +315,7 @@ static int put_quoted(buf *b, const char *s)
  * produce invalid YAML -- and the round-trip parse would catch it if it did. */
 static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *container,
                     const char *stream, const char *minsev, const char *where,
-                    const char *message)
+                    const char *message, const char *field)
 {
     TRY(buf_puts(b, "  - origin: "));
     TRY(put_quoted(b, e->origin));
@@ -300,8 +339,16 @@ static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *c
         TRY(put_quoted(b, message));
         TRY(buf_putc(b, '\n'));
     }
-    if (where)
-        TRY(buf_printf(b, "      where: '%s'\n", where));
+    if (field) {
+        TRY(buf_puts(b, "      field: "));
+        TRY(put_quoted(b, field));
+        TRY(buf_putc(b, '\n'));
+    }
+    if (where) {
+        TRY(buf_puts(b, "      where: "));
+        TRY(put_quoted(b, where));
+        TRY(buf_putc(b, '\n'));
+    }
     return 0;
 }
 
@@ -326,12 +373,29 @@ static char *frag_take(lc_entry *e, const buf *b)
 /* The selector, compiled to the expression the agents evaluate. Keys sorted,
  * bracket form always: a label key is full of dots and slashes and the
  * bracket form holds anything the charset check admits. */
-static char *selector_where(lc_entry *e, const json_value *ml)
+static char *selector_where(lc_entry *e, const json_value *ml, const json_value *owner)
 {
     jstr keys[8], vals[8];
     uint32_t n = 0;
 
-    for (const json_member *m = ml->u.obj.first; m; m = m->next) {
+    /* The owner, a workload of this namespace by kind and name: both exactly,
+     * as the apiserver spells them. A kind is a CamelCase word, a name a DNS
+     * subdomain; neither can hold a glob's characters, so the selector names
+     * one workload and only that. */
+    jstr okind = { nullptr, 0 }, oname = { nullptr, 0 };
+    if (owner) {
+        if (owner->kind != JSON_OBJECT)
+            return nullptr;
+        okind = jstr_of(json_object_get(owner, "kind"));
+        oname = jstr_of(json_object_get(owner, "name"));
+        if (!okind.len || okind.len > 63 || !span_in(okind, "") || !oname.len ||
+            oname.len > 253 || !span_in(oname, ".-"))
+            return nullptr;
+    }
+    if (!ml && !owner)
+        return nullptr;
+
+    for (const json_member *m = ml ? ml->u.obj.first : nullptr; m; m = m->next) {
         if (n >= 8)
             return nullptr; /* the CRD schema caps at 8; belt and braces */
         if (!m->value || m->value->kind != JSON_STRING)
@@ -342,7 +406,7 @@ static char *selector_where(lc_entry *e, const json_value *ml)
             return nullptr;
         n++;
     }
-    if (n == 0)
+    if (ml && n == 0)
         return nullptr;
 
     for (uint32_t i = 1; i < n; i++) { /* insertion sort, n <= 8 */
@@ -370,6 +434,12 @@ static char *selector_where(lc_entry *e, const json_value *ml)
             return nullptr;
         }
     }
+    if (owner && ((n && buf_puts(&b, " && ") != 0) || buf_puts(&b, "owner == \"") != 0 ||
+                  buf_append(&b, okind.s, okind.len) != 0 || buf_putc(&b, '/') != 0 ||
+                  buf_append(&b, oname.s, oname.len) != 0 || buf_putc(&b, '"') != 0)) {
+        buf_free(&b);
+        return nullptr;
+    }
     char *out = arena_strndup(&e->a, b.p, b.len);
     buf_free(&b);
     return out;
@@ -386,6 +456,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     const json_value *spec     = json_object_get(obj, "spec");
     const json_value *selector = json_object_get(spec, "selector");
     const json_value *ml       = json_object_get(selector, "matchLabels");
+    const json_value *owner    = json_object_get(selector, "owner");
     bool              cp_ns    = strcmp(e->ns, s->cp_ns) == 0;
 
     e->has_selector = selector != nullptr;
@@ -403,10 +474,10 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 
     char *where = nullptr;
     if (e->has_selector) {
-        if (!ml || ml->kind != JSON_OBJECT || !(where = selector_where(e, ml))) {
+        if ((ml && ml->kind != JSON_OBJECT) || !(where = selector_where(e, ml, owner))) {
             entry_reject(e, "InvalidSelector",
-                         "selector.matchLabels must be a non-empty map of valid label keys "
-                         "and values (v1alpha1 supports matchLabels only)");
+                         "the selector needs matchLabels, a non-empty map of valid label keys "
+                         "and values, or owner, a kind and a name, or both");
             return;
         }
     }
@@ -431,6 +502,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             }
 
             const char *container = nullptr, *stream = nullptr, *minsev = nullptr, *message = nullptr;
+            const char *field = nullptr, *rwhere = nullptr;
             jstr        js;
             js = jstr_of(json_object_get(match, "message"));
             if (js.s) {
@@ -483,8 +555,43 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 }
                 minsev = c;
             }
+            js = jstr_of(json_object_get(match, "field"));
+            if (js.s) {
+                if (!safe_scalar(js) || !valid_field_condition(js)) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.field", i);
+                    break;
+                }
+                field = astrndup(e, js);
+                if (!field) {
+                    rc = -1;
+                    break;
+                }
+            }
+            js = jstr_of(json_object_get(match, "where"));
+            if (js.s) {
+                char why[160];
+                if (!valid_where(js, why, sizeof(why))) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.where: %s", i, why);
+                    break;
+                }
+                /* Narrowed by the selector, as every rule of this resource
+                 * is: both have to hold. */
+                buf w = BUF_INIT;
+                if (where && (buf_putc(&w, '(') != 0 || buf_puts(&w, where) != 0 ||
+                              buf_puts(&w, ") && (") != 0))
+                    rc = -1;
+                if (buf_append(&w, js.s, js.len) != 0 || (where && buf_putc(&w, ')') != 0))
+                    rc = -1;
+                rwhere = rc == 0 ? arena_strndup(&e->a, w.p, w.len) : nullptr;
+                buf_free(&w);
+                if (!rwhere) {
+                    rc = -1;
+                    break;
+                }
+            }
 
-            rc |= put_head(&b, e, true, container, stream, minsev, where, message);
+            rc |= put_head(&b, e, true, container, stream, minsev, rwhere ? rwhere : where,
+                           message, field);
             if (act) {
                 js = jstr_of(act);
                 if (!JSTR_IS(js, "drop")) {
@@ -565,14 +672,14 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     rc = -1;
                     break;
                 }
-                rc |= put_head(&b, e, false, excluded, nullptr, nullptr, where, nullptr);
+                rc |= put_head(&b, e, false, excluded, nullptr, nullptr, where, nullptr, nullptr);
                 rc |= buf_puts(&b, "    collect: false\n");
                 e->n_collect++;
             }
         }
         const json_value *dflt = json_object_get(collect, "default");
         if (e->accepted && dflt && dflt->kind == JSON_BOOL) {
-            rc |= put_head(&b, e, false, nullptr, nullptr, nullptr, where, nullptr);
+            rc |= put_head(&b, e, false, nullptr, nullptr, nullptr, where, nullptr, nullptr);
             rc |= buf_printf(&b, "    collect: %s\n", dflt->u.b ? "true" : "false");
             e->n_collect++;
         }
@@ -634,7 +741,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 break;
             }
 
-            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
+            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             if (start_s) {
                 rc |= buf_puts(&b, "    start: ");
@@ -680,7 +787,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
             }
-            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
+            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             e->n_text++;
         }

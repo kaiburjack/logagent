@@ -70,19 +70,37 @@ spec:
                 # Which pods this applies to. Absent means "every pod in this
                 # namespace" (or in the cluster, from the control plane's
                 # namespace). Present means one application, and makes this
-                # resource outrank the namespace's default. v1alpha1 supports
-                # matchLabels only; all listed labels must match.
+                # resource outrank the namespace's default: the pods carrying
+                # every label in matchLabels, the pods of one workload named by
+                # owner, or with both, the pods that are both. A Deployment's
+                # or an Argo Rollout's pods are its own here, not their
+                # ReplicaSet's.
                 selector:
                   type: object
+                  x-kubernetes-validations:
+                    - rule: "has(self.matchLabels) || has(self.owner)"
+                      message: "a selector names matchLabels, an owner, or both"
                   properties:
                     matchLabels:
                       type: object
+                      minProperties: 1
                       maxProperties: 8
                       additionalProperties:
                         type: string
                         maxLength: 63
                         pattern: '^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$'
-                  required: [matchLabels]
+                    owner:
+                      type: object
+                      required: [kind, name]
+                      properties:
+                        kind:
+                          type: string
+                          maxLength: 63
+                          pattern: '^[A-Za-z][A-Za-z0-9]*$'
+                        name:
+                          type: string
+                          maxLength: 253
+                          pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
 
                 # Where records go: an ordered list, first match wins within
                 # this resource. Each entry either names sinks or drops.
@@ -112,6 +130,18 @@ spec:
                             type: string
                             minLength: 1
                             maxLength: 256
+                          # "key", "key=glob" or "key!=glob" over a field
+                          # lifted from the line, as the agents' routes take it.
+                          field:
+                            type: string
+                            minLength: 1
+                            maxLength: 256
+                          # An expression, as the agents' routes take it under
+                          # where:, narrowed by the selector.
+                          where:
+                            type: string
+                            minLength: 1
+                            maxLength: 1024
                       sinks:
                         type: array
                         maxItems: 8

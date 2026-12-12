@@ -80,6 +80,7 @@ typedef enum {
     ACC_SEVERITY,
     ACC_LABEL,
     ACC_ANNOTATION,
+    ACC_OWNER,
     ACC_FIELD,
     ACC_MSG,
 } accessor;
@@ -346,6 +347,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
         { "container", ACC_CONTAINER }, { "stream", ACC_STREAM },
         { "severity", ACC_SEVERITY },   { "level", ACC_SEVERITY },
         { "msg", ACC_MSG },             { "message", ACC_MSG },
+        { "owner", ACC_OWNER },
     };
     static const struct {
         const char *prefix;
@@ -597,7 +599,8 @@ bool expr_needs_meta(const expr *e)
     case EX_NOT:
         return expr_needs_meta(e->u.un);
     case EX_TEST:
-        return e->u.test.acc == ACC_LABEL || e->u.test.acc == ACC_ANNOTATION;
+        return e->u.test.acc == ACC_LABEL || e->u.test.acc == ACC_ANNOTATION ||
+               e->u.test.acc == ACC_OWNER;
     }
     return false;
 }
@@ -746,6 +749,12 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
         v = get(meta->ud, in->id, e->u.test.key);
         break;
     }
+
+    case ACC_OWNER:
+        if (!meta || !meta->known || !in->id || !meta->known(meta->ud, in->id) || !meta->owner)
+            return MATCH_UNKNOWN;
+        v = meta->owner(meta->ud, in->id);
+        break;
 
     case ACC_MSG:
         if (!in->msg)

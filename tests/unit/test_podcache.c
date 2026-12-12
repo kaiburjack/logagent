@@ -1118,6 +1118,173 @@ static void test_a_control_plane_gives_up_an_ended_pod_for_a_running_one(void)
  * it did, labels and annotations byte for byte; a snapshot that still has it
  * makes it a pod again with what the snapshot says, and one nothing reads
  * goes at the sweep. */
+/* A pod with these ownerReferences and labels, as the apiserver lists it. */
+static json_value *owned(arena *a, const char *uid, const char *refs, const char *labels)
+{
+    char text[1024];
+    snprintf(text, sizeof(text),
+             "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"p-%s\","
+             "\"labels\":%s,\"ownerReferences\":%s}}",
+             uid, uid, labels ? labels : "{}", refs ? refs : "[]");
+    return pod_text(a, text);
+}
+
+static const char *owner_of_uid(const pod_meta *m, const char *uid)
+{
+    char         name[64];
+    snprintf(name, sizeof(name), "p-%s", uid);
+    pod_identity id = id_of("prod", name, uid);
+    return m->owner(m->ud, &id);
+}
+
+#define RS(name) "[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\",\"name\":\"" name "\"," \
+                 "\"uid\":\"x\",\"controller\":true}]"
+
+/* The workload a pod belongs to. A Deployment's pod and an Argo Rollout's
+ * are owned by a ReplicaSet named after the workload and the template's
+ * hash, and the hash is on the pod: the workload's name is read off. Every
+ * other controller is the owner its reference names, and only the
+ * reference marked as the controller counts. */
+static void test_the_owner_is_the_workload(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc) {
+        arena_free(&a);
+        return;
+    }
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK(m.owner != nullptr);
+    if (!m.owner) {
+        podcache_free(pc);
+        arena_free(&a);
+        return;
+    }
+
+    static const struct {
+        const char *uid, *refs, *labels, *want;
+    } CASES[] = {
+        { "dep", RS("web-7d9f8b6c4"), "{\"pod-template-hash\":\"7d9f8b6c4\",\"app\":\"web\"}",
+          "Deployment/web" },
+        /* A name with dashes of its own keeps them. */
+        { "dep2", RS("checkout-api-v2-5c4b"), "{\"pod-template-hash\":\"5c4b\"}",
+          "Deployment/checkout-api-v2" },
+        { "ro", RS("checkout-6b5d4f7c8"), "{\"rollouts-pod-template-hash\":\"6b5d4f7c8\"}",
+          "Rollout/checkout" },
+        /* Somebody's own ReplicaSet: no hash on its pods, or a hash its name
+         * does not end in, or the name nothing but the hash. */
+        { "rs", RS("plain"), "{\"app\":\"x\"}", "ReplicaSet/plain" },
+        { "rs2", RS("web-7d9f8b6c4"), "{\"pod-template-hash\":\"other\"}",
+          "ReplicaSet/web-7d9f8b6c4" },
+        { "rs3", RS("-7d9f"), "{\"pod-template-hash\":\"7d9f\"}", "ReplicaSet/-7d9f" },
+        /* A ReplicaSet of another API group is not apps/v1's. */
+        { "rsx", "[{\"apiVersion\":\"example.com/v1\",\"kind\":\"ReplicaSet\",\"name\":\"a-1\","
+                 "\"controller\":true}]",
+          "{\"pod-template-hash\":\"1\"}", "ReplicaSet/a-1" },
+        { "sts", "[{\"apiVersion\":\"apps/v1\",\"kind\":\"StatefulSet\",\"name\":\"db\","
+                 "\"controller\":true}]",
+          nullptr, "StatefulSet/db" },
+        { "mirror", "[{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"worker-1\","
+                    "\"controller\":true}]",
+          nullptr, "Node/worker-1" },
+        /* The controller among several owners, wherever it is listed. */
+        { "two", "[{\"kind\":\"ConfigMap\",\"name\":\"c\"},"
+                 "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"name\":\"backup-1\","
+                 "\"controller\":true}]",
+          nullptr, "Job/backup-1" },
+        /* Owners, but no controller; no owners; a kind that would break the
+         * spelling; a reference with no name. */
+        { "none", "[{\"kind\":\"ConfigMap\",\"name\":\"c\",\"controller\":false}]", nullptr,
+          nullptr },
+        { "bare", nullptr, nullptr, nullptr },
+        { "slash", "[{\"kind\":\"A/B\",\"name\":\"c\",\"controller\":true}]", nullptr, nullptr },
+        { "noname", "[{\"kind\":\"Job\",\"controller\":true}]", nullptr, nullptr },
+    };
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        CHECK(podcache_put(pc, owned(&a, CASES[i].uid, CASES[i].refs, CASES[i].labels)));
+        const char *have = owner_of_uid(&m, CASES[i].uid);
+        if (CASES[i].want)
+            CHECK_STR(have ? have : "(none)", CASES[i].want);
+        else if (have)
+            test_failf(__FILE__, __LINE__, "%s: owner %s, wanted none", CASES[i].uid, have);
+    }
+
+    /* A pod adopted by a controller -- a ReplicaSet taking an orphan in --
+     * changes what rules match it, so the generation moves. */
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_put(pc, owned(&a, "bare", RS("web-7d9f8b6c4"),
+                                 "{\"pod-template-hash\":\"7d9f8b6c4\"}")));
+    CHECK(m.generation(m.ud) != gen);
+    CHECK_STR(owner_of_uid(&m, "bare"), "Deployment/web");
+    gen = m.generation(m.ud);
+    CHECK(podcache_put(pc, owned(&a, "bare", RS("web-7d9f8b6c4"),
+                                 "{\"pod-template-hash\":\"7d9f8b6c4\"}")));
+    CHECK(m.generation(m.ud) == gen);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* What the control plane sends and an agent writes down carry the owner
+ * resolved, and reading either back gives the same owner -- a Deployment's
+ * pod stays the Deployment's even where the hash label is among those a
+ * pod with many has had cut. */
+static void test_the_owner_travels_resolved(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache_config cfg = { .max_labels_per_pod = 1, .max_pods = 16 };
+    podcache       *pc  = podcache_new(&cfg);
+    podcache       *back = fresh(false);
+    CHECK(pc != nullptr && back != nullptr);
+    if (!pc || !back) {
+        podcache_free(pc);
+        podcache_free(back);
+        arena_free(&a);
+        return;
+    }
+    podcache_set_in_use(back, files_read, nullptr);
+    g_read = true;
+    CHECK(podcache_put(pc, owned(&a, "dep", RS("web-7d9f8b6c4"),
+                                 "{\"a\":\"1\",\"pod-template-hash\":\"7d9f8b6c4\"}")));
+    CHECK(podcache_put(pc, owned(&a, "bare", nullptr, nullptr)));
+
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(pc, &saved) == 0);
+    size_t saved_len = saved.len;
+    MUST_OK(buf_putc(&saved, '\0'));
+    CHECK(strstr(saved.p, "\"ownerReferences\":[{\"kind\":\"Deployment\",\"name\":\"web\","
+                          "\"controller\":true}]") != nullptr);
+    CHECK_U64(podcache_recall(back, saved.p, saved_len), 2);
+    podcache_set_synced(back, true);
+    pod_meta m;
+    podcache_pod_meta(back, &m);
+    CHECK_STR(owner_of_uid(&m, "dep"), "Deployment/web");
+    CHECK(owner_of_uid(&m, "bare") == nullptr);
+
+    /* Written as the control plane writes it, it reads back as itself. */
+    buf frame = BUF_INIT;
+    CHECK(podcache_write_owner(&frame, "ReplicaSet/plain") == 0);
+    MUST_OK(buf_putc(&frame, '\0'));
+    CHECK_STR(frame.p,
+              ",\"ownerReferences\":[{\"kind\":\"ReplicaSet\",\"name\":\"plain\","
+              "\"controller\":true}]");
+    buf_reset(&frame);
+    CHECK(podcache_write_owner(&frame, nullptr) == 0);
+    CHECK_U64(frame.len, 0);
+
+    g_read = false;
+    buf_free(&frame);
+    buf_free(&saved);
+    podcache_free(pc);
+    podcache_free(back);
+    arena_free(&a);
+}
+
 static void test_what_is_written_down_comes_back(void)
 {
     arena a;
@@ -1470,6 +1637,8 @@ void suite_podcache(void)
     test_run("podcache/a-recalled-pod-listed-behind-is-a-pod-again",
              test_a_recalled_pod_listed_behind_is_a_pod_again);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
+    test_run("podcache/the-owner-is-the-workload", test_the_owner_is_the_workload);
+    test_run("podcache/the-owner-travels-resolved", test_the_owner_travels_resolved);
     test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
     test_run("podcache/finished-is-said", test_finished_is_said);
     test_run("podcache/a-control-plane-gives-up-an-ended-pod",

@@ -17,7 +17,8 @@ static bool field_matches(const char *pattern, const char *value)
 
 bool match_rule_needs_meta(const match_rule *m)
 {
-    return m->label.key != nullptr || m->annotation.key != nullptr || expr_needs_meta(m->where);
+    return m->label.key != nullptr || m->annotation.key != nullptr || m->owner != nullptr ||
+           expr_needs_meta(m->where);
 }
 
 bool match_rule_is_file_scoped(const match_rule *m)
@@ -57,7 +58,7 @@ match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
 bool match_rule_is_specific(const match_rule *m)
 {
     return m->namespace_ || m->pod || m->container || m->has_stream || m->label.key ||
-           m->annotation.key || m->field.key || m->message ||
+           m->annotation.key || m->owner || m->field.key || m->message ||
            m->min_severity != LOG_SEV_UNKNOWN || m->where;
 }
 
@@ -128,7 +129,7 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
 {
     if (!match_rule_matches_path(m, id))
         return MATCH_NO;
-    if (!m->label.key && !m->annotation.key)
+    if (!m->label.key && !m->annotation.key && !m->owner)
         return MATCH_YES;
 
     /* The pod cache decides, and it has to say it knows this pod first --
@@ -140,7 +141,14 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
     match_result r = meta_condition(meta->label, meta->ud, id, &m->label);
     if (r != MATCH_YES)
         return r;
-    return meta_condition(meta->annotation, meta->ud, id, &m->annotation);
+    r = meta_condition(meta->annotation, meta->ud, id, &m->annotation);
+    if (r != MATCH_YES || !m->owner)
+        return r;
+    /* A pod no controller owns has no owner to match, which no pattern is
+     * true of. */
+    if (!meta->owner)
+        return MATCH_UNKNOWN;
+    return field_matches(m->owner, meta->owner(meta->ud, id)) ? MATCH_YES : MATCH_NO;
 }
 
 static match_result both(match_result a, match_result b)

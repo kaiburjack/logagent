@@ -15663,6 +15663,128 @@ static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
     env_done(&e);
 }
 
+/* Three pods of one namespace as the apiserver lists them: prod/api-0 made by
+ * the ReplicaSet of a Deployment `checkout`, whose name is the Deployment's
+ * and the pod's pod-template-hash; prod/db-0 a StatefulSet's; prod/one-off
+ * made by nobody's controller -- its one reference is an owner that is not. */
+#define OWNED_PODS                                                                                \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":["                \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
+    "\"resourceVersion\":\"3\",\"labels\":{\"app\":\"api\",\"pod-template-hash\":\"7d9f8c6b5\"}," \
+    "\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\","                 \
+    "\"name\":\"checkout-7d9f8c6b5\",\"uid\":\"" UID_D "\",\"controller\":true,"                \
+    "\"blockOwnerDeletion\":true}]},\"spec\":{\"nodeName\":\"test-node\"}},"                    \
+    "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":\"db-0\","            \
+    "\"resourceVersion\":\"4\",\"labels\":{\"app\":\"db\"},"                                    \
+    "\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"StatefulSet\","                \
+    "\"name\":\"db\",\"uid\":\"" UID_E "\",\"controller\":true,"                                \
+    "\"blockOwnerDeletion\":true}]},\"spec\":{\"nodeName\":\"test-node\"}},"                    \
+    "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\",\"name\":\"one-off\","         \
+    "\"resourceVersion\":\"5\",\"labels\":{\"app\":\"api\"},"                                   \
+    "\"ownerReferences\":[{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\","                       \
+    "\"name\":\"checkout\",\"uid\":\"" UID_D "\"}]},\"spec\":{\"nodeName\":\"test-node\"}}]}"
+
+/* Routing by the workload: the Deployment's pod by `owner`, the StatefulSet's
+ * by an expression that also asks of the line, and a pod with no controller
+ * past both. The owner is the Deployment, read off the pod: no ReplicaSet is
+ * listed anywhere here. Then the agent is killed and the pods deleted while it
+ * is down: what the pods wrote in between is routed by the owners the agent
+ * saved, not held back or sent to the catch-all. */
+static void scenario_k8s_routing_by_owner(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, OWNED_PODS);
+
+    char *api0  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *db0   = it_make_container_dir(e.root, "prod", "db-0", UID_B, "db", "0.log");
+    char *other = it_make_container_dir(e.root, "prod", "one-off", UID_C, "app", "0.log");
+    char  token[PATH_MAX], db[PATH_MAX], rest[PATH_MAX], remembered[PATH_MAX + 8];
+    write_token(&e, token, sizeof(token));
+    snprintf(db, sizeof(db), "%s/db.out", e.root);
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    snprintf(remembered, sizeof(remembered), "%s.pods", e.positions);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "  - { name: db, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { owner: \"Deployment/checkout\" }, sinks: [checkout] }\n"
+               "  - { match: { where: \"owner = StatefulSet/* && msg = *slow*\" }, sinks: [db] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, db, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 3, 8000));
+    write_lines(api0, 2, "checkout before");
+    write_lines(db0, 2, "a slow query");
+    write_lines(db0, 1, "a quick query");
+    write_lines(other, 1, "the one-off");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(wait_file_holds(db, "a slow query", 5000));
+    CHECK(wait_file_holds(rest, "the one-off", 5000));
+    CHECK(wait_file_holds(rest, "a quick query", 5000));
+    CHECK(wait_file_holds(remembered, "Deployment", 5000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(db), 2);
+    CHECK_U64(it_count_lines(rest), 2);
+
+    it_kill(&e.proc); /* SIGKILL: nothing more is written */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
+                     "\"items\":[]}");
+    write_lines(api0, 3, "checkout after");
+    write_lines(db0, 1, "a slow query after");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    CHECK(wait_file_holds(db, "a slow query after", 8000));
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "checkout after") >= 3;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    it_wait_settled(e.out, 400, 3000);
+    /* What the agent had read but not yet written down as read is read
+     * again after the kill, and goes where it went before: so each sink is
+     * counted by what it holds, not by how many. */
+    CHECK_U64(count_lines_saying(e.out, "checkout after"), 3);
+    CHECK_U64(count_lines_saying(e.out, "checkout"), it_count_lines(e.out));
+    CHECK_U64(count_lines_saying(db, "a slow query after"), 1);
+    CHECK_U64(count_lines_saying(db, "a slow query"), it_count_lines(db));
+    CHECK_U64(count_lines_saying(rest, "checkout"), 0);
+    CHECK_U64(count_lines_saying(rest, "slow"), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(api0);
+    free(db0);
+    free(other);
+    env_done(&e);
+}
+
 /* A restart while the apiserver cannot answer -- a cluster coming back from a
  * power cut, every node listing at once -- does not route the lines the pods
  * wrote while the agent was down by rules that cannot see their labels. A
@@ -16572,6 +16694,8 @@ typedef struct {
     int     ui;
     /* More of control_plane.ui, set before the start: lines indented four. */
     const char *ui_extra;
+    /* The apiserver's pods, if not CP_TWO_PODS. */
+    const char *pods;
 } cp_env;
 
 static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, const char *poll,
@@ -16584,7 +16708,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
     CHECK(it_mkdirs(dir) == 0);
     if (!it_stub_start_mode(&ce->api, ce->api_port, dir, 200, IT_STUB_APISERVER))
         return false;
-    it_stub_set_pods(&ce->api, CP_TWO_PODS);
+    it_stub_set_pods(&ce->api, ce->pods ? ce->pods : CP_TWO_PODS);
     it_stub_set_configmap(&ce->api, seed_overrides);
     if (seed_logconfigs)
         it_stub_set_logconfigs(&ce->api, seed_logconfigs);
@@ -22473,6 +22597,73 @@ static void scenario_logconfig_routes_by_label(void)
     env_stop(&e);
     unsetenv("NODE_NAME");
     free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A LogConfig for a workload: `selector.owner` and a route's `where`. The
+ * control plane derives each pod's owner -- the Deployment, through the
+ * ReplicaSet named after it and the pod's hash -- and sends it on with the
+ * pod, and the agent routes the Deployment's slow lines by the resource and
+ * the rest of them, and another Deployment's, by its own table. */
+static void scenario_logconfig_selects_a_workload(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { .pods =
+                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["
+                      "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":"
+                      "\"checkout-7d9f8c6b5-x2x4z\",\"resourceVersion\":\"9\",\"labels\":"
+                      "{\"app\":\"checkout\",\"pod-template-hash\":\"7d9f8c6b5\"},"
+                      "\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\","
+                      "\"name\":\"checkout-7d9f8c6b5\",\"uid\":\"" UID_D "\",\"controller\":true,"
+                      "\"blockOwnerDeletion\":true}]},"
+                      "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"
+                      "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":"
+                      "\"cart-7d9f8c6b5-q8r2m\",\"resourceVersion\":\"9\",\"labels\":"
+                      "{\"app\":\"checkout\",\"pod-template-hash\":\"7d9f8c6b5\"},"
+                      "\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\","
+                      "\"name\":\"cart-7d9f8c6b5\",\"uid\":\"" UID_E "\",\"controller\":true,"
+                      "\"blockOwnerDeletion\":true}]},"
+                      "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}" };
+    if (!cp_env_start_full(
+            &e, &ce, nullptr, "1s",
+            LC_LIST_AT("60", "{\"metadata\":{\"uid\":\"lc-owner\",\"namespace\":\"prod\","
+                             "\"name\":\"checkout\",\"resourceVersion\":\"61\",\"generation\":1},"
+                             "\"spec\":{\"selector\":{\"owner\":{\"kind\":\"Deployment\","
+                             "\"name\":\"checkout\"}},\"routes\":[{\"match\":{\"where\":"
+                             "\"msg = *slow*\"},\"sinks\":[\"alt\"]}]}}"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *mine =
+        it_make_container_dir(e.root, "prod", "checkout-7d9f8c6b5-x2x4z", UID_A, "app", "0.log");
+    char *theirs =
+        it_make_container_dir(e.root, "prod", "cart-7d9f8c6b5-q8r2m", UID_B, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+
+    write_lines(mine, 2, "a slow call");
+    write_lines(mine, 1, "a quick call");
+    write_lines(theirs, 1, "a slow call elsewhere");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(wait_file_holds(other, "a quick call", 5000));
+    CHECK(wait_file_holds(other, "a slow call elsewhere", 5000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 2);
+    CHECK_U64(count_lines_saying(e.out, "a slow call elsewhere"), 0);
+    CHECK_U64(it_count_lines(other), 2);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(mine);
+    free(theirs);
     cp_env_stop(&ce);
     env_done(&e);
 }
@@ -32412,6 +32603,7 @@ int main(int argc, char **argv)
     test_run("cri unknown tag", scenario_cri_unknown_tag);
     test_run("k8s app label reaches records", scenario_k8s_app_label_on_records);
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
+    test_run("k8s routing by owner", scenario_k8s_routing_by_owner);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
     test_run("k8s: a deleted static pod keeps its routes",
@@ -32530,6 +32722,7 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("logconfig selects a workload", scenario_logconfig_selects_a_workload);
     test_run("cp: a replica says it cannot read the LogConfigs",
              scenario_cp_replica_says_it_cannot_read_logconfigs);
     test_run("cp a relist after an outage is not confirmed early",

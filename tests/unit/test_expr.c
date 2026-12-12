@@ -221,6 +221,49 @@ static void test_unknown_propagates(void)
     CHECK(expr_eval(ex("label.absent != x"), &in, &meta) == MATCH_YES);
 }
 
+/* `owner` names the pod's workload: pod metadata like a label, so unknown
+ * until the cache knows the pod, file-scoped, and a pod nothing owns is
+ * absent -- which a negated test is true of. */
+static const char *g_owner = "Deployment/web";
+
+static const char *fake_owner(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_owner;
+}
+
+static void test_owner(void)
+{
+    fake_cache  cache = { .known = false };
+    pod_meta    meta  = meta_for(&cache);
+    route_input in    = input_at(LOG_SEV_ERROR);
+    meta.owner        = fake_owner;
+
+    CHECK(expr_needs_meta(ex("owner = Deployment/web")));
+    CHECK(expr_is_file_scoped(ex("owner = Deployment/web || namespace = prod")));
+    CHECK(expr_eval(ex("owner = Deployment/web"), &in, &meta) == MATCH_UNKNOWN);
+
+    cache.known = true;
+    g_owner     = "Deployment/web";
+    CHECK(expr_eval(ex("owner = Deployment/web"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("owner == \"Deployment/web\""), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("owner = */web && severity >= warn"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("owner = StatefulSet/*"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("owner != Deployment/web"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("owner"), &in, &meta) == MATCH_YES);
+
+    g_owner = nullptr;
+    CHECK(expr_eval(ex("owner = *"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("owner != Deployment/web"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("owner"), &in, &meta) == MATCH_NO);
+
+    /* Without an owner callback, nothing can be said. */
+    meta.owner = nullptr;
+    CHECK(expr_eval(ex("owner = Deployment/web"), &in, &meta) == MATCH_UNKNOWN);
+    g_owner = "Deployment/web";
+}
+
 static void test_scope(void)
 {
     /* What a filter may ask: it decides about a whole file before any record
@@ -503,6 +546,7 @@ void suite_expr(void)
     test_run("expr/comparisons", test_comparisons);
     test_run("expr/unknown-propagates", test_unknown_propagates);
     test_run("expr/scope", test_scope);
+    test_run("expr/owner", test_owner);
     test_run("expr/rejects", test_rejects);
     test_run("expr/text-is-kept", test_text_is_kept);
     test_run("expr/operator-edges", test_operator_edges);

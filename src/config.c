@@ -511,6 +511,9 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
     snprintf(sub, sizeof(sub), "%s.annotation", path);
     if (!bind_condition(b, n, "annotation", sub, &out->annotation))
         return false;
+    snprintf(sub, sizeof(sub), "%s.owner", path);
+    if (!bind_string(b, n, "owner", sub, &out->owner))
+        return false;
     snprintf(sub, sizeof(sub), "%s.field", path);
     if (!bind_condition(b, n, "field", sub, &out->field))
         return false;
