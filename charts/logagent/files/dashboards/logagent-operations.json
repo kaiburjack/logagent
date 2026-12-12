@@ -66,8 +66,8 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Delivered",
-      "description": "Records the destinations confirmed, per second, over all sinks. The number to know before reading the others: a fleet that delivers nothing shows no errors either.",
+      "title": "Lines read",
+      "description": "Lines the agents read from the log files, per second: what the workloads on these nodes are writing. The number to know before reading the others: a fleet that reads nothing shows no errors either.\n\nWhat is delivered is counted by sink, in the chart below: a line routed to three sinks is delivered three times, once to each.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -85,12 +85,12 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_sink_sent_total{node=~\"$node\"}[$__rate_interval]))"
+          "expr": "sum(rate(logagent_lines_read_total{node=~\"$node\"}[$__rate_interval]))"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "count:records/s",
+          "unit": "count:lines/s",
           "min": 0,
           "decimals": 1,
           "color": {
@@ -944,8 +944,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Delivered and lost",
-      "description": "Records delivered and records lost for good, per second. The loss is what *Lost* above counts: by a sink whose destination will never take them, or for want of memory. A red line off the floor is when it happened.",
+      "title": "Delivered, by sink, and lost",
+      "description": "Records each sink delivered, per second, and records lost for good. A sink's line is what its destination took: a record routed to three sinks is on three of them, so the lines are not to be added up, and each is to be held against *Lines read* above. One that falls away from the others is a destination not taking what it is sent.\n\nThe loss is what *Lost* above counts: by a sink whose destination will never take them, or for want of memory. The red line off the floor is when it happened.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -963,8 +963,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_sink_sent_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "delivered"
+          "expr": "sum by (sink) (rate(logagent_sink_sent_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{sink}}"
         },
         {
           "refId": "B",
@@ -1023,21 +1023,6 @@
           ]
         },
         "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "delivered"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#3987e5"
-                }
-              }
-            ]
-          },
           {
             "matcher": {
               "id": "byName",

@@ -4238,9 +4238,10 @@ None of them fires for a node whose agent is not running at all: a scrape that f
 the scraper's to report, as `up == 0` or as a DaemonSet with fewer pods ready than nodes.
 
 *logagent operations* is the dashboard to keep open. It is one screen of twelve numbers, three
-charts and a table: what is delivered, what was lost, how late and how far behind the agents
-are, and how many of them are unwell, have an old view of the cluster, trouble with files, or
-configuration that is not applied. A number is green while it is as it should be and amber or
+charts and a table: what the agents read and what each sink delivered, what was lost, how late
+and how far behind the agents are, and how many of them are unwell, have an old view of the
+cluster, trouble with files, or configuration that is not applied. Deliveries are shown by sink
+on both dashboards and never added up: a line routed to three sinks is delivered three times. A number is green while it is as it should be and amber or
 red on the conditions the alerts above fire on, mostly without their wait; each says in its
 description what it counts and which alerts are its own. Every alert's condition is behind one
 of the numbers, so the screen says what is wrong where no rules are loaded too. The table at
