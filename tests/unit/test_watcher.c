@@ -468,6 +468,18 @@ static uint64_t shrinks(void)
     return rendered_total("logagent_file_shrinks_total");
 }
 
+/* Files read from their first byte because their position was another
+ * file's, and what they held then. */
+static uint64_t reread_files(void)
+{
+    return rendered_total("logagent_files_reread_total{why=\"another_file\"}");
+}
+
+static uint64_t reread_bytes(void)
+{
+    return rendered_total("logagent_reread_bytes_total{why=\"another_file\"}");
+}
+
 /* ---------------------------------------------------- agreeing positions -- */
 
 static void test_position_inside_the_file_reads_the_rest(void)
@@ -1191,14 +1203,20 @@ static void test_a_position_is_its_own_files(void)
         if (!births)
             forget_births(&v);
 
-        uint64_t before = shrinks();
+        /* Counted as what it is, with what the file holds: not a file
+         * shorter than its position, which this one is not. */
+        uint64_t before = shrinks(), files = reread_files(), bytes = reread_bytes();
         write_over(v.log, "second", 5);
+        struct stat written;
+        CHECK(stat(v.log, &written) == 0);
         env_open(&v, false);
         pump(&v);
         CHECK(has_message(&v, "second-1"));
         CHECK(has_message(&v, "second-5"));
         CHECK_U64((uint64_t)v.n, 3 + 5);
-        CHECK_U64(shrinks() - before, 1);
+        CHECK_U64(shrinks() - before, 0);
+        CHECK_U64(reread_files() - files, 1);
+        CHECK_U64(reread_bytes() - bytes, (uint64_t)written.st_size);
 
         /* Restarted again, it is this file's position now, and its guard. */
         env_restart(&v, false);
@@ -1207,7 +1225,8 @@ static void test_a_position_is_its_own_files(void)
         append_lines(v.log, "more", 1, 1);
         pump(&v);
         CHECK_U64((uint64_t)v.n, 3 + 5 + 1);
-        CHECK_U64(shrinks() - before, 1);
+        CHECK_U64(shrinks() - before, 0);
+        CHECK_U64(reread_files() - files, 1);
         env_done(&v);
     }
 

@@ -121,6 +121,20 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
  * already done the only thing it was for. */
 void checkpoint_update(checkpoint *cp, const source *src);
 
+/* How long this file is at this look: `size` bytes, or 0 for nothing known.
+ * Kept beside its position where it is past it, for the one thing a start
+ * cannot ask a file that is gone: whether it held more than was delivered of
+ * it. Such a file -- deleted while no agent ran, and in no rotated or
+ * compressed copy -- is counted by the first checkpoint_gc() with what it
+ * was seen to hold past its position, in
+ * logagent_files_gone_undelivered_total and
+ * logagent_bytes_gone_undelivered_total; a stop's file with what the stop
+ * owed. That is the least it lost: what it was written after the last look
+ * nobody saw. And it is as old as the positions on disk, so what was
+ * delivered between their last write and the stop is in the count as well.
+ * Nothing is done for a file with no entry, or one that is a mark. */
+void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t size);
+
 /* What multiline auto had settled on for each stream of this file, and where
  * the line that settled it began: kept beside the positions in
  * `<path>.voices`, so that a restart resuming past that line goes on grouping

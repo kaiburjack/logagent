@@ -3060,7 +3060,10 @@ line to read — so it is left alone by default. Two independent guards:
 
 `checkpoint.path` holds one line per file: the device and inode that identify it, the offset
 reached in it, and the path it was last seen at. An offset is only written once every sink has
-acknowledged the records below it, so everything a position covers has been delivered.
+acknowledged the records below it, so everything a position covers has been delivered. A file
+that was longer than that when the positions were written has a second line, `seen`, with how
+long: what a later start goes by if the file is gone by then, see
+[What a start found](#what-a-start-found).
 
 Its directory has to be there when the agent starts, and the agent has to be able to write in
 it; the chart mounts one from the node. Otherwise the agent stops at once, before it reads
@@ -3164,7 +3167,8 @@ when the run finds the file cut and written again in place, or follows its numbe
 name, because what it was taken from is not there any more. Each guard names its file, and is
 read back for that file's position only.
 
-`logagent_file_shrinks_total` counts every one of them, and every such file says so at `warn`:
+`logagent_file_shrinks_total` counts every file found shorter than its position, and every
+such file says so at `warn`:
 
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end: that much was delivered
     and is no longer in the file, resuming at 8473742
@@ -3172,10 +3176,15 @@ read back for that file's position only.
     the same file: reading it from the start
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end and what it holds before
     its guard is not what was read there: reading it from the start
+
+A rising count is the node losing writes, not the agent losing records. A file that is not
+shorter, and not the one its position was taken from, says so too, and is not a shrink:
+
     checkpoint for /var/log/pods/… was taken from another file: what it holds before byte
     8473742 is not what was read there, reading it from the start
 
-A rising count is the node losing writes, not the agent losing records.
+It is counted, with the two above that are read from the start, in
+`logagent_files_reread_total{why="another_file"}`.
 
 The device number is part of what a position is matched by, but not the whole of it: a disk
 that comes back from a reboot under another number would otherwise have every position on it
@@ -3237,6 +3246,32 @@ nobody is reading when it matters:
   for one deleted while it waited to be decided (logagent_files_deferred).
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
+
+### What a start found
+
+A restart that went as it should reads on where the run before stopped, and says nothing. What
+it found otherwise is counted, in files and in bytes, so that a rollout or a node that came back
+can be read off a dashboard instead of out of every pod's log:
+
+| counter | a start found |
+|---|---|
+| `logagent_rotated_files_read_total{from}`, `logagent_rotated_bytes_read_total{from}` | a rotated file with bytes not delivered and nobody reading it -- it rotated while the agent was down, or while it could not have it open -- and read them: `from="plain"` under the rotated name, `from="compressed"` out of the kubelet's `.gz` copy. The bytes are what the file held past its position: what a restart would lose without it |
+| `logagent_files_reread_total{why}`, `logagent_reread_bytes_total{why}` | a file read from its first byte on a node that had positions. `why="another_file"`: the position was taken from another file than the one found, or nothing says it was not. `why="no_positions"`: the positions file could not be read at this start -- unreadable, not a positions file, or written by a later version after a roll back -- and every file on the node is read again. The bytes are what those files held then; what of it was delivered before is delivered again, so this is the most a start can have sent twice for that reason |
+| `logagent_files_gone_undelivered_total`, `logagent_bytes_gone_undelivered_total` | a file that is gone -- deleted while no agent ran, and in no rotated or compressed copy -- and that held more than had been delivered of it when the positions were last written. The bytes are what it held past its position then |
+
+The last pair is the one that says logs were lost, and it says the least that were. It goes by
+the `seen` line the run before wrote, so it knows what that run saw: lines written to the file
+after its last look, by a container that outlived the agent, are not in it, and neither is a
+file the agent never had a position for. It is as old as the positions on disk, too
+(`checkpoint.interval`): what was delivered between their last write and a kill is counted
+though it arrived. And it is about files that went while no agent ran. One deleted under a
+running agent is read to its end through the descriptor the agent holds, or counted in
+`logagent_deleted_bytes_abandoned_total` when it is let go; an agent killed while it holds
+deleted files open takes what was unread of them with it, counted by nobody.
+
+Each is counted once, by the start that found it. A version that does not know the `seen` line
+reads the positions around it as it always did, says `skipped … malformed line(s)` once, and
+writes the file without it: rolling back costs the count, and no position.
 
 The agent asks for as many file descriptors as `input.max_open_files` needs,
 with room for everything that is not a log — at startup, and again when a

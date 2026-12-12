@@ -40,6 +40,12 @@ static constexpr int WATCHER_TICK_MS = 250;
  * a burst: see on_inotify(). */
 static constexpr unsigned WATCHER_HOLD_AFTER = 3;
 
+/* Why a file is read from its first byte on a node that had positions
+ * (read_again_from_start), and where a rotated file nobody was reading is
+ * read from: what two pairs of counters are labelled by. */
+typedef enum { REREAD_ANOTHER_FILE, REREAD_NO_POSITIONS, REREAD_WHYS } reread_why;
+typedef enum { ROTATED_PLAIN, ROTATED_COMPRESSED, ROTATED_FROMS } rotated_from;
+
 typedef enum {
     WATCH_NONE = 0,
     WATCH_DIR,
@@ -233,6 +239,10 @@ struct watcher {
     struct {
         metric *files_open;
         metric *unread_bytes;
+        metric *reread_files[REREAD_WHYS];
+        metric *reread_bytes[REREAD_WHYS];
+        metric *rotated_files[ROTATED_FROMS];
+        metric *rotated_bytes[ROTATED_FROMS];
         metric *held_rotated;
         metric *deleted_held;
         metric *deleted_abandoned;
@@ -521,6 +531,9 @@ static void deferred_sweep(watcher *w)
                      "unread",
                      d->path, (unsigned long long)d->owed);
             metric_add(w->m.deleted_abandoned, d->owed);
+            /* Counted, and not again by a start that meets its position
+             * before that is collected. */
+            checkpoint_seen(w->cp, d->dev, d->ino, 0, 0);
         }
         deferred_drop_at(w, i);
     }
@@ -605,6 +618,7 @@ static void unread_sweep(watcher *w)
             log_warn("watcher: %s was deleted with %llu byte(s) past a read that failed", u->path,
                      (unsigned long long)u->unread);
             metric_add(w->m.deleted_abandoned, u->unread);
+            checkpoint_seen(w->cp, u->dev, u->ino, 0, 0); /* as in deferred_sweep() */
         }
         free(u->path);
         *u = w->unread_files[--w->unread_count];
@@ -687,6 +701,16 @@ static void remove_source_at(watcher *w, uint32_t idx)
 /* Picks the offset a newly discovered file should start from. *recorded is
  * set when that is the position a run before this one recorded, as it
  * recorded it. */
+/* A file read from its first byte where the node had positions: counted,
+ * with what it holds, by why its own could not be used. What of it was
+ * delivered before is delivered again -- all of it at most, and none of it
+ * when the file is another one than the position was taken from. */
+static void read_again_from_start(watcher *w, reread_why why, uint64_t bytes)
+{
+    metric_inc(w->m.reread_files[why]);
+    metric_add(w->m.reread_bytes[why], bytes);
+}
+
 static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth,
                                const char *path, bool *recorded)
 {
@@ -748,6 +772,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
                                        "there"
                                      : "nothing says it is the same file");
                 checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, 0);
+                read_again_from_start(w, REREAD_ANOTHER_FILE, size);
                 return 0;
             }
             log_warn("checkpoint for %s is %llu byte(s) past its end: that much was delivered "
@@ -788,6 +813,10 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
      * agent was down. */
     if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
         return (uint64_t)st->st_size;
+    /* With positions that could not be had, a file on the node at the start
+     * is one of those they named, as far as anyone can say. */
+    if (!w->initial_scan_done && checkpoint_unknown(w->cp))
+        read_again_from_start(w, REREAD_NO_POSITIONS, (uint64_t)st->st_size);
     return 0;
 }
 
@@ -889,7 +918,7 @@ static uint64_t vouched_offset(watcher *w, const source *src, const struct stat 
         log_warn("checkpoint for %s was taken from another file: what it holds before byte "
                  "%llu is not what was read there, reading it from the start",
                  src->path, (unsigned long long)at);
-    metric_inc(w->m.shrinks);
+    read_again_from_start(w, REREAD_ANOTHER_FILE, (uint64_t)opened->st_size);
     *recorded = false;
     return 0;
 }
@@ -1572,6 +1601,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
         }
         offset = 0;
     }
+    bool no_positions = !named && !w->initial_scan_done && checkpoint_unknown(w->cp);
     if (offset >= (uint64_t)st->st_size)
         return false; /* nothing owed; the collector drops the position with the file */
 
@@ -1636,8 +1666,13 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
     src->maybe_more    = true;
     src->idle_since_ms = now_mono_ms();
     metric_inc(w->m.files_discovered);
+    uint64_t left = (uint64_t)st->st_size > offset ? (uint64_t)st->st_size - offset : 0;
+    metric_inc(w->m.rotated_files[ROTATED_PLAIN]);
+    metric_add(w->m.rotated_bytes[ROTATED_PLAIN], left);
+    if (no_positions)
+        read_again_from_start(w, REREAD_NO_POSITIONS, (uint64_t)st->st_size);
     log_info("watcher: draining %s from offset %llu: it rotated with %llu byte(s) still owed",
-             path, (unsigned long long)offset, (unsigned long long)((uint64_t)st->st_size - offset));
+             path, (unsigned long long)offset, (unsigned long long)left);
     return false;
 }
 
@@ -1856,10 +1891,12 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     src->maybe_more    = true;
     src->idle_since_ms = now_mono_ms();
     metric_inc(w->m.files_discovered);
+    uint64_t left = (uint64_t)plain.st_size > offset ? (uint64_t)plain.st_size - offset : 0;
+    metric_inc(w->m.rotated_files[ROTATED_COMPRESSED]);
+    metric_add(w->m.rotated_bytes[ROTATED_COMPRESSED], left);
     log_info("watcher: draining %s from offset %llu: the kubelet compressed it with %llu byte(s) "
              "still owed",
-             path, (unsigned long long)offset,
-             (unsigned long long)((uint64_t)plain.st_size - offset));
+             path, (unsigned long long)offset, (unsigned long long)left);
 }
 
 /* ------------------------------------------------- order in a container -- */
@@ -2706,6 +2743,24 @@ static void arm_due(watcher *w, uint64_t now)
  * A decided stop takes its position with it, as a skip mark, once it owes
  * nothing (checkpoint_stopped()). A filter exclusion keeps it, because the
  * file is still there and a lifted filter resumes it. */
+/* How long the file is at this look, written down beside its position
+ * (checkpoint_seen): what a start that finds it gone counts as not
+ * delivered. A file read to its end and not written since is as long as
+ * what was read of it, and is not asked. Nothing is known of one a filter
+ * keeps out: what it holds past its position is left there on purpose. */
+static void note_size(watcher *w, const source *src)
+{
+    uint64_t    size = 0;
+    struct stat st;
+    if (!src->excluded) {
+        size = src->read_offset;
+        if (!(src->eof && !src->maybe_more) && fstat(src->fd, &st) == 0 &&
+            (uint64_t)st.st_size > size)
+            size = (uint64_t)st.st_size;
+    }
+    checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, size);
+}
+
 static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
@@ -2730,8 +2785,10 @@ static void checkpoint_source(watcher *w, source *src)
          * number is what the birth time in the identity settles. */
         if (!checkpoint_update_kept(w->cp, src))
             checkpoint_update(w->cp, src);
+        note_size(w, src);
     } else {
         checkpoint_update(w->cp, src);
+        note_size(w, src);
     }
 }
 
@@ -3096,9 +3153,10 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         return nullptr;
     }
 
-    w->m.files_open = metrics_series(
-        metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", nullptr),
-        nullptr);
+    w->m.files_open =
+        metrics_series(metrics_define("logagent_files_open", METRIC_GAUGE,
+                                      "Log files currently tracked.", nullptr),
+                       nullptr);
     w->m.held_rotated = metrics_series(
         metrics_define("logagent_files_held_after_rotation", METRIC_GAUGE,
                        "Rotated or deleted log files still held open because not everything "
@@ -3135,7 +3193,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                                       "Log files finished with and closed.", nullptr),
                        nullptr);
     w->m.scans = metrics_series(
-        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", nullptr), nullptr);
+        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", nullptr),
+        nullptr);
     w->m.inotify_events =
         metrics_series(metrics_define("logagent_inotify_events_total", METRIC_COUNTER,
                                       "inotify events processed.", nullptr),
@@ -3169,6 +3228,36 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                        "Files that came back from a restart shorter than the position recorded "
                        "from them, so the bytes now missing had already been delivered.", nullptr),
         nullptr);
+    static const char *const REREAD_WHY[REREAD_WHYS] = { "another_file", "no_positions" };
+    metric_family *reread_files = metrics_define(
+        "logagent_files_reread_total", METRIC_COUNTER,
+        "Files read from their first byte on a node that had positions, by why theirs was not "
+        "used: another_file, it was taken from another file than the one found, or nothing "
+        "says it was not; no_positions, the positions file could not be read at this start.",
+        "why");
+    metric_family *reread_bytes = metrics_define(
+        "logagent_reread_bytes_total", METRIC_COUNTER,
+        "Bytes those files held when they were found: what of it had been delivered before "
+        "is delivered again.",
+        "why");
+    for (int i = 0; i < REREAD_WHYS; i++) {
+        w->m.reread_files[i] = metrics_series(reread_files, REREAD_WHY[i]);
+        w->m.reread_bytes[i] = metrics_series(reread_bytes, REREAD_WHY[i]);
+    }
+    static const char *const ROTATED_FROM[ROTATED_FROMS] = { "plain", "compressed" };
+    metric_family *rotated_files = metrics_define(
+        "logagent_rotated_files_read_total", METRIC_COUNTER,
+        "Rotated log files found with bytes not delivered and no reader -- rotated while the "
+        "agent was down, or while it could not have them open -- and read: plain, under the "
+        "rotated name; compressed, from the kubelet's compressed copy.",
+        "from");
+    metric_family *rotated_bytes = metrics_define(
+        "logagent_rotated_bytes_read_total", METRIC_COUNTER,
+        "Bytes those files held past their position when they were found.", "from");
+    for (int i = 0; i < ROTATED_FROMS; i++) {
+        w->m.rotated_files[i] = metrics_series(rotated_files, ROTATED_FROM[i]);
+        w->m.rotated_bytes[i] = metrics_series(rotated_bytes, ROTATED_FROM[i]);
+    }
     w->m.unrouted = metrics_series(
         metrics_define("logagent_files_unrouted", METRIC_GAUGE,
                        "Files not read because the rules discard every record they could "

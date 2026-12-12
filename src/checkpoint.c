@@ -20,7 +20,8 @@
 /* Version 2 carries the file's birth time beside its inode: `dev ino offset
  * birth path`, `skip dev ino birth path` for a mark, and `stop dev ino from
  * until resume birth path` for a stop. Version 1, without it, is still read,
- * with every birth unknown. */
+ * with every birth unknown. A position whose file was longer than it at the
+ * latest look is followed by `seen dev ino birth size`. */
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
@@ -44,6 +45,15 @@ static constexpr size_t CHECKPOINT_SKIP_LEN = sizeof(CHECKPOINT_SKIP) - 1;
 #define CHECKPOINT_STOP     "stop "
 static constexpr size_t CHECKPOINT_STOP_LEN = sizeof(CHECKPOINT_STOP) - 1;
 
+/* And on a line of its own after a position: how long the file was at the
+ * latest look, where that is past the position (checkpoint_seen). A line of
+ * its own, and not a number on the position's, because an agent that knows
+ * no such line counts it as malformed, says so and reads the position
+ * before it as it always did; a number more on that line it would take for
+ * the start of the path, and read the file from its first byte. */
+#define CHECKPOINT_SEEN     "seen "
+static constexpr size_t CHECKPOINT_SEEN_LEN = sizeof(CHECKPOINT_SEEN) - 1;
+
 typedef struct {
     dev_t    dev;
     ino_t    ino;
@@ -56,6 +66,9 @@ typedef struct {
      * 0. See checkpoint_owed. */
     uint64_t until;
     uint64_t resume;
+    /* How long the file was at the latest look of a run that read it. Zero,
+     * or no more than the position, says nothing was seen past it. */
+    uint64_t seen;
     uint8_t  voice[2];    /* the source's ml_auto */
     uint64_t voice_at[2]; /* and its ml_auto_at */
     /* What the file held before guard_at, as read there: guard_len bytes,
@@ -92,7 +105,12 @@ struct checkpoint {
     bool      gc_held;         /* the last collection was not done, and said so */
     bool      voices_dirty;    /* the voices file is not what the entries hold */
     bool      guards_dirty;    /* nor the guards file */
+    /* A collection has been done: the first is the one that looks at what
+     * the run before left (checkpoint_gc). */
+    bool      collected;
     metric   *m_write_failures;
+    metric   *m_gone_files;
+    metric   *m_gone_bytes;
     char     *dir;
     checkpoint_held_fn *held;
     void               *held_ud;
@@ -175,6 +193,16 @@ static bool owes(const cp_entry *e)
     return e->skip && e->until > e->offset;
 }
 
+/* What the file held past what was delivered of it, as far as the entry
+ * says: what a stop owes, or what a position's file was seen to hold past
+ * it. */
+static uint64_t undelivered(const cp_entry *e)
+{
+    if (e->skip)
+        return owes(e) ? e->until - e->offset : 0;
+    return e->seen > e->offset ? e->seen - e->offset : 0;
+}
+
 static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                         const char *path, bool skip)
 {
@@ -194,6 +222,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->skip     = skip;
     e->until    = 0;
     e->resume   = 0;
+    e->seen     = 0;
     memset(e->voice, 0, sizeof(e->voice));
     memset(e->voice_at, 0, sizeof(e->voice_at));
     e->guard_at   = 0;
@@ -298,6 +327,20 @@ static void load(checkpoint *cp)
         unsigned long long dev, ino, off = 0, birth = 0, until = 0, resume = 0;
         int                path_pos = 0;
         int                got, want;
+        if (strncmp(line, CHECKPOINT_SEEN, CHECKPOINT_SEEN_LEN) == 0) {
+            /* Of the position it follows, or of none: a line whose position
+             * was not read says nothing. */
+            unsigned long long size;
+            if (sscanf(line + CHECKPOINT_SEEN_LEN, "%llu %llu %llu %llu", &dev, &ino, &birth,
+                       &size) != 4) {
+                skipped++;
+                continue;
+            }
+            cp_entry *of = find(cp, (dev_t)dev, (ino_t)ino, birth);
+            if (of && !of->skip)
+                of->seen = size;
+            continue;
+        }
         bool               stop =
             version == 2 && strncmp(line, CHECKPOINT_STOP, CHECKPOINT_STOP_LEN) == 0;
         bool               mark = stop || strncmp(line, CHECKPOINT_SKIP, CHECKPOINT_SKIP_LEN) == 0;
@@ -391,6 +434,20 @@ checkpoint *checkpoint_open(const char *path)
                        "Times the positions file, or a document kept beside it -- the pushed "
                        "overrides and app config, the pod metadata -- could not be written, "
                        "or at startup read.",
+                       nullptr),
+        nullptr);
+    cp->m_gone_files = metrics_series(
+        metrics_define("logagent_files_gone_undelivered_total", METRIC_COUNTER,
+                       "Log files a start found gone -- deleted while no agent ran, and in no "
+                       "rotated or compressed copy -- that held more than had been delivered "
+                       "of them when the positions were last written.",
+                       nullptr),
+        nullptr);
+    cp->m_gone_bytes = metrics_series(
+        metrics_define("logagent_bytes_gone_undelivered_total", METRIC_COUNTER,
+                       "Bytes those files held past their position when it was last written: "
+                       "lost, but for what was delivered between that write and the stop. "
+                       "What they were written after it is not known, and not in here.",
                        nullptr),
         nullptr);
     char dir[PATH_MAX];
@@ -534,6 +591,7 @@ bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, in
     }
     *at              = e->guard_at;
     e->offset        = 0;
+    e->seen          = 0;
     e->guard_len     = 0;
     cp->dirty        = true;
     cp->guards_dirty = true;
@@ -640,6 +698,20 @@ void checkpoint_update(checkpoint *cp, const source *src)
     }
 }
 
+void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t size)
+{
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || e->seen == size)
+        return;
+    /* Written only where it is past the position, and so a change only
+     * where that is: a file read and delivered to its end, which is most
+     * files at most looks, moves nothing here. */
+    uint64_t was = undelivered(e);
+    e->seen      = size;
+    if (!e->skip && undelivered(e) != was)
+        cp->dirty = true;
+}
+
 void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                      const char *path)
 {
@@ -678,6 +750,7 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     e->offset = 0;
     e->until  = 0;
     e->resume = 0;
+    e->seen   = 0;
     cp->dirty = true;
 }
 
@@ -704,6 +777,7 @@ void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64
     if (e->guard_at > offset)
         drop_guard(cp, e);
     e->offset  = offset;
+    e->seen    = 0; /* of the file before it was found shorter */
     cp->dirty  = true;
     cp->urgent = true;
 }
@@ -736,6 +810,7 @@ void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint
         return;
     }
     e->offset = offset;
+    e->seen   = 0;
     cp->dirty = true;
 }
 
@@ -776,6 +851,7 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     e->offset = owed->from;
     e->until  = owed->until;
     e->resume = owed->resume;
+    e->seen   = 0;
     cp->dirty = true;
 }
 
@@ -1167,10 +1243,16 @@ void checkpoint_gc(checkpoint *cp, const char *root)
     }
     cp->gc_held = false;
 
+    /* Only the first collection looks at what the run before left: a file
+     * that goes while this run has it is counted by the reading that saw it
+     * go (watcher.c), with what it held then. */
+    bool     first   = !cp->collected;
+    cp->collected    = true;
     uint32_t removed = 0, followed = 0;
     for (uint32_t i = 0; i < cp->count;) {
         struct stat st;
-        int         found = stat(cp->entries[i].path, &st);
+        bool        renumbered = false;
+        int         found      = stat(cp->entries[i].path, &st);
         if (found != 0 && errno != ENOENT && errno != ENOTDIR) {
             /* Not gone: not to be seen, for a reason that says nothing
              * about the file -- a permission, a descriptor table that is
@@ -1199,6 +1281,11 @@ void checkpoint_gc(checkpoint *cp, const char *root)
                 i++;
                 continue;
             }
+            /* The number at the name, on a device under another number, and
+             * no birth on both sides to say whether it is the file: read
+             * from its first byte as another, and not known to be gone. */
+            renumbered = st.st_dev != cp->entries[i].dev &&
+                         (cp->entries[i].birth == 0 || birth == 0);
         }
         /* The path points somewhere else now. An entry whose inode lives on
          * under a rotated name follows it there, position and mark alike. A
@@ -1237,7 +1324,17 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        /* The inode is gone: this position can never be useful again. */
+        /* The inode is gone: this position can never be useful again. What
+         * the file held past it went with the file. */
+        uint64_t lost = first && !renumbered ? undelivered(&cp->entries[i]) : 0;
+        if (lost) {
+            log_warn("checkpoint: %s is gone, and so are %llu byte(s) of it that were not "
+                     "delivered: it was that much longer than its position when the positions "
+                     "were last written",
+                     cp->entries[i].path, (unsigned long long)lost);
+            metric_inc(cp->m_gone_files);
+            metric_add(cp->m_gone_bytes, lost);
+        }
         cp->voices_dirty |= has_voice(&cp->entries[i]);
         cp->guards_dirty |= cp->entries[i].guard_len != 0;
         free(cp->entries[i].path);
@@ -1641,6 +1738,10 @@ int checkpoint_flush(checkpoint *cp)
             n = fprintf(f, "%llu %llu %llu %llu %s\n", (unsigned long long)e->dev,
                         (unsigned long long)e->ino, (unsigned long long)e->offset,
                         (unsigned long long)e->birth, e->path);
+        if (n >= 0 && !e->skip && e->seen > e->offset)
+            n = fprintf(f, CHECKPOINT_SEEN "%llu %llu %llu %llu\n", (unsigned long long)e->dev,
+                        (unsigned long long)e->ino, (unsigned long long)e->birth,
+                        (unsigned long long)e->seen);
         if (n < 0)
             rc = -1;
     }

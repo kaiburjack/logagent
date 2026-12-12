@@ -2337,6 +2337,234 @@ static void test_a_failed_write_is_counted(void)
     metrics_reset();
 }
 
+/* -------------------------------------------- how long a file was seen -- */
+
+static uint64_t counted(const char *name)
+{
+    return metric_get(metrics_series(metrics_define(name, METRIC_COUNTER, "", nullptr), nullptr));
+}
+
+static ino_t inode_of(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? st.st_ino : 0;
+}
+
+/* A file longer than what was delivered of it is written down with how
+ * long, on a line of its own after its position's, and one that is not says
+ * nothing: most files at most looks. The line is read back, and goes once
+ * the position has come to where the file was seen to end. Every write is a
+ * rename over the file, so the file's number says whether one was made. */
+static void test_a_file_longer_than_its_position_says_how_long(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 4096);
+    update_at(cp, PATH_B, 64, 101, 17);
+    checkpoint_seen(cp, 64, 100, 0, 5000);
+    checkpoint_seen(cp, 64, 101, 0, 17); /* read and delivered to its end */
+    checkpoint_seen(cp, 64, 999, 0, 1);  /* nobody's */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    const char *text = slurp(path);
+    CHECK(text && strstr(text, "64 100 4096 0 " PATH_A "\nseen 64 100 0 5000\n"));
+    CHECK(text && strstr(text, "64 101 17 0 " PATH_B "\n"));
+    CHECK(text && !strstr(text, "seen 64 101"));
+    CHECK_U64(line_count(text), 4);
+
+    /* A look that changes nothing that is written writes nothing ... */
+    ino_t was = inode_of(path);
+    checkpoint_seen(cp, 64, 100, 0, 5000);
+    checkpoint_seen(cp, 64, 101, 0, 12);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK(inode_of(path) == was);
+    /* ... and one that does is written, though no position moved: a file
+     * that grows while nothing of it is delivered. */
+    checkpoint_seen(cp, 64, 100, 0, 6000);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK(inode_of(path) != was);
+    text = slurp(path);
+    CHECK(text && strstr(text, "seen 64 100 0 6000\n"));
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
+    CHECK_U64(off, 17);
+    update_at(cp, PATH_B, 64, 101, 18);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    text = slurp(path);
+    CHECK(text && strstr(text, "64 100 4096 0 " PATH_A "\nseen 64 100 0 6000\n"));
+
+    /* Delivered to where it was seen to end. */
+    update_at(cp, PATH_A, 64, 100, 6000);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    text = slurp(path);
+    CHECK(text && !strstr(text, "seen "));
+    CHECK_U64(line_count(text), 3);
+
+    /* And a position put somewhere else says nothing of the file as it was
+     * seen before. */
+    checkpoint_seen(cp, 64, 100, 0, 9000);
+    checkpoint_cut(cp, 64, 100, 0, 100);
+    checkpoint_seen(cp, 64, 101, 0, 9000);
+    checkpoint_skip(cp, 64, 101, 0, PATH_B);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    text = slurp(path);
+    CHECK(text && !strstr(text, "seen "));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A size that names no position, or a mark, or is not one, says nothing,
+ * and the positions around it are read. */
+static void test_a_size_without_its_position_says_nothing(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    write_file(path, "logagent-positions 2\n"
+                     "seen 64 100 0 5000\n" /* before its position: nobody's yet */
+                     "64 100 4096 0 " PATH_A "\n"
+                     "seen 64 777 0 5000\n"
+                     "seen 64 100 0\n"
+                     "seen sixty-four\n"
+                     "skip 64 101 0 " PATH_B "\n"
+                     "seen 64 101 0 900\n");
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_skipped(cp, 64, 101, 0, PATH_B));
+    update_at(cp, "/var/log/pods/x/app/0.log", 64, 102, 1);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    const char *text = slurp(path);
+    CHECK(text && !strstr(text, "seen "));
+    CHECK_U64(line_count(text), 4);
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* What a start cannot ask a file that is gone: whether it held more than was
+ * delivered of it. The run before wrote down how long it was, and the first
+ * collection counts what that leaves past the position -- for a stop, what
+ * it owed. A file never seen longer than its position, one read to its end,
+ * a mark and a file that is there count nothing; and neither does a file
+ * that goes later, which the run that has it counts as it goes. */
+static void test_a_file_gone_with_bytes_not_delivered_is_counted(void)
+{
+    metrics_reset();
+    char dir[] = "/tmp/logagent-test-cp-gone-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char path[512], log[6][600];
+    scratch_path(path, sizeof(path));
+    struct stat st[6];
+    uint64_t    born[6];
+    for (int i = 0; i < 6; i++) {
+        snprintf(log[i], sizeof(log[i]), "%s/%d.log", dir, i);
+        write_file(log[i], "2026-12-12T16:01:03.000000001Z stdout F a line of some length\n");
+        CHECK(stat(log[i], &st[i]) == 0);
+        born[i] = path_birth_ns(log[i]);
+    }
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    for (int i = 0; i < 6; i++)
+        checkpoint_place(cp, st[i].st_dev, st[i].st_ino, born[i], 10, log[i]);
+    checkpoint_seen(cp, st[0].st_dev, st[0].st_ino, born[0], 50);
+    checkpoint_seen(cp, st[2].st_dev, st[2].st_ino, born[2], 10);
+    checkpoint_stop(cp, st[3].st_dev, st[3].st_ino, born[3], log[3],
+                    &(checkpoint_owed){ .from = 10, .until = 30 });
+    checkpoint_skip(cp, st[4].st_dev, st[4].st_ino, born[4], log[4]);
+    checkpoint_seen(cp, st[5].st_dev, st[5].st_ino, born[5], 50);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    CHECK_U64(counted("logagent_files_gone_undelivered_total"), 0);
+
+    for (int i = 0; i < 5; i++)
+        unlink(log[i]);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_gc(cp, nullptr);
+    CHECK_U64(counted("logagent_files_gone_undelivered_total"), 2);
+    CHECK_U64(counted("logagent_bytes_gone_undelivered_total"), 40 + 20);
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(cp, st[0].st_dev, st[0].st_ino, born[0], log[0], &off));
+    CHECK(checkpoint_lookup(cp, st[5].st_dev, st[5].st_ino, born[5], log[5], &off));
+    CHECK_U64(off, 10);
+
+    unlink(log[5]);
+    checkpoint_gc(cp, nullptr);
+    CHECK(!checkpoint_lookup(cp, st[5].st_dev, st[5].st_ino, born[5], log[5], &off));
+    CHECK_U64(counted("logagent_files_gone_undelivered_total"), 2);
+    CHECK_U64(counted("logagent_bytes_gone_undelivered_total"), 60);
+
+    /* Nor is anything counted twice: what was counted is not on the record
+     * the next start reads. */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_gc(cp, nullptr);
+    CHECK_U64(counted("logagent_files_gone_undelivered_total"), 2);
+    checkpoint_close(cp);
+    scratch_done(path);
+    rmdir(dir);
+    metrics_reset();
+}
+
+/* A file at its name with its number, on a device that goes by another
+ * number, and no birth to say whether it is the one recorded: read from its
+ * first byte as another file -- and so not known to be gone, whatever the
+ * record says the one before it held. */
+static void test_a_file_on_a_renumbered_device_is_not_called_gone(void)
+{
+    metrics_reset();
+    char dir[] = "/tmp/logagent-test-cp-renum-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char path[512], log[600], text[1024];
+    scratch_path(path, sizeof(path));
+    snprintf(log, sizeof(log), "%s/0.log", dir);
+    write_file(log, "2026-12-12T16:01:03.000000001Z stdout F a line of some length\n");
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    unsigned long long other = (unsigned long long)st.st_dev + 1;
+    unsigned long long ino   = (unsigned long long)st.st_ino;
+    snprintf(text, sizeof(text), "logagent-positions 1\n%llu %llu 10 %s\nseen %llu %llu 0 50\n",
+             other, ino, log, other, ino);
+    write_file(path, text);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_gc(cp, nullptr);
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(cp, (dev_t)other, st.st_ino, 0, log, &off));
+    CHECK_U64(counted("logagent_files_gone_undelivered_total"), 0);
+    CHECK_U64(counted("logagent_bytes_gone_undelivered_total"), 0);
+    checkpoint_close(cp);
+    unlink(log);
+    rmdir(dir);
+    scratch_done(path);
+    metrics_reset();
+}
+
 /* A positions file written by a newer version is set aside, not read as
  * nothing and written over. It is what that version finds its files by when
  * the roll back is rolled forward again; and this version, which cannot
@@ -2422,6 +2650,14 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-newer-file-outlives-a-start-that-writes-nothing",
              test_a_newer_file_outlives_a_start_that_writes_nothing);
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
+    test_run("checkpoint/a-file-longer-than-its-position-says-how-long",
+             test_a_file_longer_than_its_position_says_how_long);
+    test_run("checkpoint/a-size-without-its-position-says-nothing",
+             test_a_size_without_its_position_says_nothing);
+    test_run("checkpoint/a-file-gone-with-bytes-not-delivered-is-counted",
+             test_a_file_gone_with_bytes_not_delivered_is_counted);
+    test_run("checkpoint/a-file-on-a-renumbered-device-is-not-called-gone",
+             test_a_file_on_a_renumbered_device_is_not_called_gone);
     test_run("checkpoint/gc-does-not-take-unseen-for-gone", test_gc_does_not_take_unseen_for_gone);
     test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
     test_run("checkpoint/the-directory-must-be-usable", test_the_directory_must_be_usable);

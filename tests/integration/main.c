@@ -1020,17 +1020,41 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     snprintf(first, sizeof(first), "%s.20260821-120000", p);
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
     snprintf(third, sizeof(third), "%s.20260821-140000", p);
+    size_t delivered = it_file_size(p);
     append_numbered(p, "owed", 1, 4);
+    size_t owed = it_file_size(p) - delivered;
     CHECK(rename(p, first) == 0);
     append_numbered(p, "middle", 1, 3);
+    size_t middle = it_file_size(p);
     CHECK(compress_like_the_kubelet(first));
     CHECK(rename(p, second) == 0);
     append_numbered(p, "third", 1, 2);
+    size_t latest = it_file_size(p);
     CHECK(compress_like_the_kubelet(second));
     CHECK(rename(p, third) == 0);
     append_numbered(p, "post", 1, 2);
 
     env_start(&e, "end");
+    /* What the restart found waiting under other names, and how much of it:
+     * two compressed copies, one from its position and one whole, and the
+     * latest rotation, plain and whole. */
+    unsigned long long n = 0;
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 2,
+                         10000));
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"plain\"}", 1, 10000));
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", &n));
+    CHECK_U64(n, 2);
+    CHECK(it_metric(e.port, "logagent_rotated_bytes_read_total{from=\"compressed\"}", &n));
+    CHECK_U64(n, owed + middle);
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total{from=\"plain\"}", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_rotated_bytes_read_total{from=\"plain\"}", &n));
+    CHECK_U64(n, latest);
+    /* Read where they were left, not again: no position was set aside. */
+    CHECK(it_metric(e.port, "logagent_files_reread_total", &n));
+    CHECK_U64(n, 0);
+    CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
+    CHECK_U64(n, 0);
     if (expect_lines(&e, 16, 10000)) {
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
@@ -1062,6 +1086,9 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
         CHECK(has_message(&l, "later-1"));
         it_free_lines(&l);
     }
+    /* Drained, they are not found waiting again. */
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
+    CHECK_U64(n, 0);
 
 out:
     env_stop(&e);
@@ -1369,8 +1396,150 @@ static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
         CHECK(has_message(&l, "new-3"));
         it_free_lines(&l);
     }
+    /* Counted as what it is: a file shorter than its position, and one read
+     * from its first byte with a position on record, all of it. */
+    unsigned long long n = 0;
+    CHECK(it_metric(e.port, "logagent_file_shrinks_total", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_files_reread_total{why=\"another_file\"}", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_reread_bytes_total{why=\"another_file\"}", &n));
+    CHECK_U64(n, (unsigned long long)st.st_size);
+    CHECK(it_metric(e.port, "logagent_files_reread_total{why=\"no_positions\"}", &n));
+    CHECK_U64(n, 0);
     env_stop(&e);
     free(p);
+    env_done(&e);
+}
+
+/* A positions file this version cannot read is a replay of every file on the
+ * node, and the start says how much of one: each file there is read from its
+ * first byte, counted with what it holds. A file that turns up afterwards is
+ * a new one, and is not. */
+static void scenario_a_replay_for_want_of_positions_is_counted(void)
+{
+    env e;
+    env_init(&e);
+    char *a = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "default", "web-2", UID_B, "app", "0.log");
+    char  rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", a);
+    append_numbered(a, "old", 1, 4);
+    CHECK(rename(a, rotated) == 0);
+    append_numbered(a, "live", 1, 3);
+    append_numbered(b, "other", 1, 2);
+    size_t there = it_file_size(rotated) + it_file_size(a) + it_file_size(b);
+
+    FILE *f = fopen(e.positions, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("logagent-positions 9\nsomething a later version writes\n", f);
+        fclose(f);
+    }
+
+    env_start(&e, "end");
+    if (expect_lines(&e, 9, 8000)) {
+        unsigned long long n = 0;
+        CHECK(it_metric(e.port, "logagent_files_reread_total{why=\"no_positions\"}", &n));
+        CHECK_U64(n, 3);
+        CHECK(it_metric(e.port, "logagent_reread_bytes_total{why=\"no_positions\"}", &n));
+        CHECK_U64(n, there);
+
+        char *c = it_make_container_dir(e.root, "default", "web-3", UID_C, "app", "0.log");
+        append_numbered(c, "new", 1, 2);
+        CHECK(expect_lines(&e, 11, 8000));
+        CHECK(it_metric(e.port, "logagent_files_reread_total", &n));
+        CHECK_U64(n, 3);
+        CHECK(it_metric(e.port, "logagent_reread_bytes_total", &n));
+        CHECK_U64(n, there);
+        free(c);
+    }
+    env_stop(&e);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
+/* What a start cannot ask a file that is gone: whether it held more than was
+ * delivered of it. The run before wrote down how long each file was beside
+ * its position, so the start can say: nothing of a file that was delivered
+ * to its end before it went, and all that was waiting of one whose
+ * destination was taking nothing when the agent was killed. */
+static void scenario_a_file_gone_while_down_is_counted(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *kept = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *sent = it_make_container_dir(e.root, "prod", "web-0", UID_B, "app", "0.log");
+    char *held = it_make_container_dir(e.root, "prod", "job-0", UID_C, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint: { interval: 100ms }\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+    append_numbered(kept, "stays", 1, 3);
+    append_numbered(sent, "delivered", 1, 3);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 6, 10000));
+    env_stop(&e);
+    CHECK_U64(count_lines_saying(e.positions, "seen "), 0);
+
+    /* Delivered to its end, and gone: nothing is missing. */
+    CHECK(unlink(sent) == 0);
+    env_start_config(&e);
+    unsigned long long n = 1;
+    CHECK(it_metric(e.port, "logagent_files_gone_undelivered_total", &n));
+    CHECK_U64(n, 0);
+    CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
+    CHECK_U64(n, 0);
+
+    /* The destination takes nothing, and the agent is killed with a file
+     * read and not delivered -- which is then deleted before the next
+     * start. */
+    it_stub_respond(&stub, 503);
+    append_numbered(held, "never-taken", 1, 4);
+    size_t waiting = it_file_size(held);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\",kind=\"server\"}", 1,
+                         10000));
+    bool written = false;
+    for (int i = 0; i < 50 && !written; i++) {
+        it_sleep_ms(100);
+        written = count_lines_saying(e.positions, "seen ") == 1;
+    }
+    CHECK(written);
+    it_kill(&e.proc);
+    CHECK(unlink(held) == 0);
+
+    it_stub_respond(&stub, 204);
+    env_start_config(&e);
+    CHECK(it_metric(e.port, "logagent_files_gone_undelivered_total", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
+    CHECK_U64(n, waiting);
+    CHECK(agent_logged(&e, "job-0", 2000));
+    CHECK_U64(count_lines_saying(e.errlog, "that were not delivered"), 1);
+
+    /* Said by the start that found it, and by no later one. */
+    env_stop(&e);
+    env_start_config(&e);
+    CHECK(it_metric(e.port, "logagent_files_gone_undelivered_total", &n));
+    CHECK_U64(n, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(kept);
+    free(sent);
+    free(held);
     env_done(&e);
 }
 
@@ -4423,6 +4592,15 @@ static void scenario_es_a_rewritten_files_documents_are_new_documents(void)
     env_start_config(&e);
     unsetenv("NODE_NAME");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 15000));
+    /* Told from the file its position was taken from, which is not a file
+     * shorter than its position: it is as long as it was. */
+    unsigned long long n = 0;
+    CHECK(it_metric(e.port, "logagent_files_reread_total{why=\"another_file\"}", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_reread_bytes_total{why=\"another_file\"}", &n));
+    CHECK_U64(n, it_file_size(log));
+    CHECK(it_metric(e.port, "logagent_file_shrinks_total", &n));
+    CHECK_U64(n, 0);
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
     for (int i = 0; i < 5; i++) {
         es_id_of(body, after[i], new_ids[i]);
@@ -33323,6 +33501,10 @@ int main(int argc, char **argv)
     test_run("a position without a birth is not vouched for",
              scenario_a_position_without_a_birth_is_not_vouched_for);
     test_run("unreadable positions are counted", scenario_unreadable_positions_are_counted);
+    test_run("a replay for want of positions is counted",
+             scenario_a_replay_for_want_of_positions_is_counted);
+    test_run("a file gone while the agent was down is counted",
+             scenario_a_file_gone_while_down_is_counted);
     test_run("malformed lines still ship", scenario_malformed_lines_still_ship);
     test_run("binary and UTF-8 payloads", scenario_binary_and_utf8_payloads);
     test_run("overlong line is cut", scenario_overlong_line_is_cut);
