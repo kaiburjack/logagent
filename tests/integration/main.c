@@ -207,6 +207,22 @@ static void env_config(env *e, const char *fmt, ...)
  * puts it back. */
 static const char *g_agent_level = "warn";
 
+/* Until the agent says it is ready. The listener opens before the wait for
+ * the first pod metadata, and before the first directory scan: an open port
+ * says little. Ready, it has scanned, and every file it found has its
+ * starting offset decided -- so a line a scenario appends after this is
+ * read, whatever -b says. Up to an enrich.kubernetes.startup_grace (2 s) on
+ * top of the start. */
+static void env_wait_started(env *e)
+{
+    if (!it_wait_port(e->port, 5000))
+        test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
+    else if (!it_port_is_pids(e->port, e->proc.pid))
+        test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
+    else if (!it_wait_ready(e->port, 8000))
+        test_failf(__FILE__, __LINE__, "agent on %s did not become ready", e->addr);
+}
+
 /* Starts the agent against the configuration file. Only the settings a
  * scenario cannot know in advance are still passed as flags. */
 static void env_start_config_on(env *e, int port)
@@ -223,10 +239,7 @@ static void env_start_config_on(env *e, int port)
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
         return;
     }
-    if (!it_wait_port(e->port, 5000))
-        test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
-    else if (!it_port_is_pids(e->port, e->proc.pid))
-        test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
+    env_wait_started(e);
 }
 
 /* The same, on a port of its own. */
@@ -249,12 +262,7 @@ static void env_start(env *e, const char *begin)
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
         return;
     }
-    /* The listener opens only after the first directory scan, so this also
-     * guarantees existing files have had their starting offset decided. */
-    if (!it_wait_port(e->port, 5000))
-        test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
-    else if (!it_port_is_pids(e->port, e->proc.pid))
-        test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
+    env_wait_started(e);
 }
 
 /* Graceful stop: the agent flushes, drains its queues and writes positions. */
@@ -3122,6 +3130,7 @@ static void scenario_a_second_agent_waits_for_the_position_file(void)
 
     env_stop(&a);
     CHECK(it_wait_port(b.port, 5000));
+    CHECK(it_wait_ready(b.port, 8000));
     write_lines(log, 2, "after");
     CHECK(it_wait_lines(b.out, 2, 10000));
     it_sleep_ms(300);
