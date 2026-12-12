@@ -177,6 +177,33 @@ def a_agent_freeze(node):
     return {'pids': pids, 'secs': secs}
 
 
+AWAY = 'chaos.logagent.dev/agent-away'
+
+
+def a_agent_away(node):
+    """No agent on the node for longer than three rotations of a fast pod
+    (one about every 80 s), and none of its files held open meanwhile: the
+    kubelet compresses the rotation the agent was reading, and a whole file
+    is written, rotated and compressed with no agent to see it."""
+    secs = random.randint(240, 300)
+    kc('label', 'node', node, f'{AWAY}=true', '--overwrite')
+    deadline = now() + 120
+    while now() < deadline and node_sh(node, PIDS_AGENT).stdout.split():
+        time.sleep(1)
+    gone = not node_sh(node, PIDS_AGENT).stdout.split()
+    sleep(secs)
+    kc('label', 'node', node, f'{AWAY}-')
+    ok = wait_rollout('logagent-dev', 'ds/logagent', 240)
+    return {'secs': secs, 'gone': gone, 'back': ok}
+
+
+def agents_back():
+    """No node left without its agent, as a cut-short a_agent_away leaves one."""
+    for n in WORKERS:
+        kc('label', 'node', n, f'{AWAY}-')
+    wait_rollout('logagent-dev', 'ds/logagent', 240)
+
+
 def a_agents_rollout(_node):
     kc('-n', 'logagent-dev', 'rollout', 'restart', 'ds/logagent')
     ok = wait_rollout('logagent-dev', 'ds/logagent', 400)
@@ -371,7 +398,7 @@ ACTIONS = [
     (a_agent_partition, 4), (a_node_reboot, 3), (a_node_kill, 3), (a_node_power_loss, 3),
     (a_kubelet_restart, 3), (a_containerd_restart, 2), (a_apiserver_outage, 1),
     (a_sink_outage, 4), (a_cp_outage, 2), (a_cp_kill, 3), (a_pod_delete, 8), (a_deploy_roll, 2),
-    (a_drain, 2),
+    (a_drain, 2), (a_agent_away, 1),
 ]
 WHOLE = {a_agents_rollout, a_apiserver_outage, a_cluster_restart, a_sink_outage, a_cp_outage,
          a_cp_kill, a_deploy_roll}
@@ -548,6 +575,7 @@ def finish():
     Elasticsearch has taken no document for a minute."""
     STOP.set()
     wait_nodes(ALL_NODES, 600)
+    agents_back()
     for n in WORKERS:
         node_sh(n, 'mkdir -p /var/lib/chaos-ledger && touch /var/lib/chaos-ledger/STOP')
     event('stopped')

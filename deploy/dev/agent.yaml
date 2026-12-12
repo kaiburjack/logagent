@@ -296,6 +296,16 @@ spec:
       automountServiceAccountToken: false
       tolerations:
         - {operator: Exists}
+      # Every node but one the chaos drill (tools/perf/drills/chaos) is
+      # keeping the agent off: it labels the node, and the DaemonSet controller
+      # deletes the pod there until the label goes.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: chaos.logagent.dev/agent-away
+                    operator: DoesNotExist
       # Root, because the runtime writes /var/log/pods as root with 0640 and
       # the reader must be the owner -- that is the whole requirement, so
       # everything else is off: every capability dropped, no escalation
