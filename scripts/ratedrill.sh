@@ -73,6 +73,15 @@
 # once everything is delivered and the agent has been left alone for REST
 # seconds, ten unless said, what it holds at rest: REST=40 is past the half
 # minute after which a connection that is no longer needed is closed.
+#
+# The counters are read once a second while the writing goes on, which with
+# 110 containers is two renderings of a 200 KB /metrics a second -- half the
+# agent's page faults and a good part of its processor time, and nothing a
+# node pays, where it is scraped every ten seconds at most. SCRAPE_EVERY=10
+# reads them as such a node is read, for a processor time that is the
+# agent's own; "furthest behind" is then seen only every that many seconds:
+#
+#   FILES=110 BUSY=3 QUIET_EVERY=2 RATE=3000 DELAY_MS=50 SCRAPE_EVERY=10 sh scripts/ratedrill.sh
 set -e
 ulimit -n 4096 2>/dev/null || true
 BIN=${BIN:-./build/logagent}
@@ -81,6 +90,7 @@ SECS=${SECS:-15}
 FILES=${FILES:-1}
 BUSY=${BUSY:-$FILES}   # how many of them do the writing; see below
 QUIET_EVERY=${QUIET_EVERY:-0}
+SCRAPE_EVERY=${SCRAPE_EVERY:-1}
 DELAY_MS=${DELAY_MS:-0}
 OUTAGE=${OUTAGE:-0:0}
 STUB_PORT=${STUB_PORT:-19701}
@@ -206,6 +216,13 @@ s0=; s1=
 t=0; behind=0; peak=0; at_stop_read=0; at_stop_sent=0; out_mark=0; out_read=; out_peak=0
 while [ $t -lt $((SECS + 120)) ]; do
     sleep 1; t=$((t + 1))
+    [ $t -lt $SECS ] && [ $((t % SCRAPE_EVERY)) -ne 0 ] && [ $out_for -le 6 ] && {
+        rss=$(awk '/^VmRSS/{print $2}' /proc/$PID/status 2>/dev/null || echo 0)
+        [ "${rss:-0}" -gt $peak ] && peak=$rss
+        [ $t -eq 2 ] && s0=$(snap)
+        [ $t -eq $((SECS - 1)) ] && s1=$(snap)
+        continue
+    }
     sent=$(metric logagent_sink_sent_total)
     rss=$(awk '/^VmRSS/{print $2}' /proc/$PID/status 2>/dev/null || echo 0)
     [ "${rss:-0}" -gt $peak ] && peak=$rss
