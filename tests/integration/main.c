@@ -3039,10 +3039,17 @@ static void scenario_reload_refuses_an_empty_file(void)
     CHECK(f != nullptr);
     if (f)
         fclose(f);
+    unsigned long long ok = 0;
+    CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
+    CHECK_U64(ok, 1); /* from the start: nothing was refused */
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
     unsigned long long applied = 0;
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
     CHECK_U64(applied, 0);
+    /* And it stands: the file is not what the agent runs on, for as long as
+     * nothing is done about it. */
+    CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
+    CHECK_U64(ok, 0);
 
     it_append_cri(log, TS, "stdout", "F", "two");
     if (expect_lines(&e, 2, 5000)) {
@@ -3050,6 +3057,21 @@ static void scenario_reload_refuses_an_empty_file(void)
         CHECK(has_message(&l, "two"));
         it_free_lines(&l);
     }
+
+    /* Put right, it is over. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
+    CHECK_U64(ok, 1);
+    CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &applied));
+    CHECK_U64(applied, 1);
     env_stop(&e);
     free(log);
     env_done(&e);

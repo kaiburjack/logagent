@@ -232,6 +232,7 @@ struct agent {
         metric *log_suppressed;
         metric *reloads;
         metric *reload_errors;
+        metric *reload_ok;
         metric *live_bytes;
         metric *live_records;
         metric *overlay_rules;
@@ -448,6 +449,14 @@ static void want_descriptors(const config *c, bool control_plane);
 
 static config *reload_load(agent *a, char *err, size_t errcap, bool *again);
 
+/* A reload that was refused: counted, and standing -- the process runs on
+ * a configuration older than the file -- until one is applied. */
+static void reload_refused(agent *a)
+{
+    metric_inc(a->m.reload_errors);
+    metric_set(a->m.reload_ok, 0);
+}
+
 static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -467,7 +476,7 @@ static void reload_config(agent *a)
                   "its directory did not exist then; restart it to read the file (keeping the "
                   "running configuration)",
                   a->config_path, a->control_plane ? "control plane" : "agent");
-        metric_inc(a->m.reload_errors);
+        reload_refused(a);
         return;
     }
 
@@ -493,7 +502,7 @@ static void reload_config(agent *a)
              * start from is broken, and the next restart -- a rollout, an
              * eviction -- is a control plane that does not come up. */
             log_error("reload: %s (keeping the running configuration)", err);
-            metric_inc(a->m.reload_errors);
+            reload_refused(a);
             return;
         }
         /* The command line still wins: -l keeps overriding the file's level
@@ -507,6 +516,8 @@ static void reload_config(agent *a)
         } else {
             log_info("control plane: nothing here is reloadable; ignoring");
         }
+        /* Read, and good to start from: what a refusal said is over. */
+        metric_set(a->m.reload_ok, 1);
         config_free(cp_next);
         return;
     }
@@ -517,7 +528,7 @@ static void reload_config(agent *a)
         return;
     if (!next) {
         log_error("reload: %s (keeping the running configuration)", err);
-        metric_inc(a->m.reload_errors);
+        reload_refused(a);
         return;
     }
     apply_overrides(next, &a->ov);
@@ -528,7 +539,7 @@ static void reload_config(agent *a)
     if (!config_reload_ok(a->cfg, next, err, sizeof(err)) ||
         !plan_sinks(a, next, &plan, err, sizeof(err))) {
         log_error("reload refused: %s", err);
-        metric_inc(a->m.reload_errors);
+        reload_refused(a);
         plan_free(&plan);
         config_free(next);
         return;
@@ -588,6 +599,7 @@ static void reload_config(agent *a)
     config_free(old);
 
     metric_inc(a->m.reloads);
+    metric_set(a->m.reload_ok, 1);
     log_info("configuration reloaded from %s", a->config_path);
 }
 
@@ -2887,6 +2899,15 @@ static void register_metrics(agent *a)
                        "Configuration reloads, by outcome.", "outcome");
     a->m.reloads       = metrics_series(reloads, "applied");
     a->m.reload_errors = metrics_series(reloads, "rejected");
+    a->m.reload_ok     = metrics_series(
+        metrics_define("logagent_config_last_reload_successful", METRIC_GAUGE,
+                       "Whether the latest reload of the configuration was applied: 0 from a "
+                       "reload that was refused until one is applied, while the process runs "
+                       "on an older configuration than its file; 1 otherwise, and from the "
+                       "start.",
+                       nullptr),
+        nullptr);
+    metric_set(a->m.reload_ok, 1);
 
     /* What only an agent can mean. A control plane holds no records, and it
      * distributes the pushed documents rather than applying them -- its own

@@ -3944,6 +3944,12 @@ A reload is all-or-nothing. The new file is parsed and validated into a complete
 object first; if anything is wrong the running configuration is untouched and the error names
 the line. File positions and open descriptors are never disturbed.
 
+`logagent_config_reloads_total{outcome}` counts each attempt, as `applied` or `rejected`, and
+`logagent_config_last_reload_successful` is how things stand: 1 from the start and after a reload
+that was applied, 0 from one that was refused until the next that is applied. At 0 the process
+runs on an older configuration than its file holds, and the line that said why is as far back in
+its log as the refusal is; the `LogagentConfigNotApplied` alert reads it.
+
 These need a restart, and saying so is better than pretending to apply them. Each sizes
 something that already exists — a buffer, an open socket, the tree being scanned — and none of
 it can be rebuilt underneath work that is already in flight. A reload that changes one is
