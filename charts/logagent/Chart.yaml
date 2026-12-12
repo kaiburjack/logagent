@@ -3,9 +3,9 @@ name: logagent
 description: A Kubernetes log agent in C, run as a DaemonSet, shipping container logs to Loki, Elasticsearch, Google Cloud Logging or an OpenTelemetry collector
 type: application
 # version and appVersion are both the logagent release; release-please sets
-# them (x-release-please-version). 0.0.0 means "unreleased".
-version: 0.0.0 # x-release-please-version
-appVersion: "0.0.0" # x-release-please-version
+# them (x-release-please-version). 0.1.0 means "unreleased".
+version: 0.1.0 # x-release-please-version
+appVersion: "0.1.0" # x-release-please-version
 kubeVersion: ">=1.30.0-0"
 home: https://github.com/kaiburjack/logagent
 icon: https://raw.githubusercontent.com/kaiburjack/logagent/main/docs/icon.svg
@@ -29,7 +29,7 @@ annotations:
   # checks it.
   artifacthub.io/images: |
     - name: logagent
-      image: ghcr.io/kaiburjack/logagent:0.0.0 # x-release-please-version
+      image: ghcr.io/kaiburjack/logagent:0.1.0 # x-release-please-version
   artifacthub.io/links: |
     - name: Configuration
       url: https://github.com/kaiburjack/logagent/blob/main/docs/config.md
