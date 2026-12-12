@@ -8990,7 +8990,7 @@ static void scenario_batches_in_flight_is_a_ceiling(void)
     gcp_stubs_start_parallel(&g, &e, 200, 20);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    write_lines(log, 300, "the first lot");
+    write_lines_stamped(log, TS, 300, "the first lot");
 
     env_config(&e,
                "input:\n"
@@ -9008,8 +9008,12 @@ static void scenario_batches_in_flight_is_a_ceiling(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 300, 10000));
+    /* Each lot in one write, and the next only once the last is answered:
+     * a batch is never ready while another is out. Line by line, a writer
+     * slower than the batch timeout makes a lot two batches, and an answer
+     * held up as long has the second ask for a lane, as it should. */
     for (int lot = 2; lot <= 5; lot++) {
-        write_lines(log, 300, "another lot");
+        write_lines_stamped(log, TS, 300, "another lot");
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}",
                              300ull * (unsigned)lot, 10000));
     }
