@@ -1,6 +1,5 @@
 #include "checkpoint.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -11,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "dirread.h"
 #include "log.h"
 #include "metrics.h"
 #include "util.h"
@@ -749,20 +749,19 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
     memcpy(dir, e->path, dir_len);
     dir[dir_len] = '\0';
 
-    DIR *d = opendir(dir);
-    if (!d) {
+    dirread d;
+    if (!dirread_open(&d, dir)) {
         *unknown = errno != ENOENT && errno != ENOTDIR;
         return nullptr;
     }
 
-    char                *found = nullptr;
-    const struct dirent *de;
-    while (!found && (de = readdir(d)) != nullptr) {
-        if (strncmp(de->d_name, base, base_len) != 0 || de->d_name[base_len] != '.')
+    char       *found = nullptr;
+    const char *name;
+    while (!found && (name = dirread_next(&d, nullptr)) != nullptr) {
+        if (strncmp(name, base, base_len) != 0 || name[base_len] != '.')
             continue;
         char candidate[PATH_MAX];
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, de->d_name) >=
-            (int)sizeof(candidate))
+        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, name) >= (int)sizeof(candidate))
             continue;
         struct stat st;
         if (stat(candidate, &st) != 0 || st.st_ino != e->ino)
@@ -774,7 +773,10 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
             *birth = born;
         }
     }
-    closedir(d);
+    /* Read only part of the way, the file may be in the rest of it. */
+    if (!found && d.error && d.error != ENOENT)
+        *unknown = true;
+    dirread_close(&d);
     return found;
 }
 
@@ -783,14 +785,14 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
  * tree. */
 static bool tree_is_there(const char *root)
 {
-    DIR *d = opendir(root);
-    if (!d)
+    dirread d;
+    if (!dirread_open(&d, root))
         return false;
-    bool                 any = false;
-    const struct dirent *de;
-    while (!any && (de = readdir(d)) != nullptr)
-        any = strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0;
-    closedir(d);
+    bool        any = false;
+    const char *name;
+    while (!any && (name = dirread_next(&d, nullptr)) != nullptr)
+        any = strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+    dirread_close(&d);
     return any;
 }
 

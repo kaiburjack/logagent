@@ -2094,6 +2094,65 @@ static void scenario_a_wave_of_records_reuses_the_last(void)
     env_done(&e);
 }
 
+static unsigned long long metric_now(int port, const char *name);
+static void               write_lines(const char *log, int n, const char *msg);
+
+/* A rescan reads every directory of the pod log tree -- the root, each pod's,
+ * each container's: on a node of a hundred containers, two hundred of them
+ * every input.scan_interval and at every rotation. Read through opendir(),
+ * each was a block libc allocated and closedir() freed, which musl's
+ * allocator may hand back to the kernel at once: on a production-shaped
+ * node the most frequent page fault left. A scan now allocates nothing.
+ *
+ * Counted by the agent's own count of its allocations, over a second of
+ * scans: in the static binary that count sees libc's calloc inside
+ * opendir(), where glibc's shared library keeps its malloc to itself. The
+ * bar is one allocation a scan, and the scrapes that read the count make a
+ * few of their own: sixteen. */
+static void scenario_a_rescan_allocates_nothing(void)
+{
+    enum { PODS = 60 };
+    env e;
+    env_init(&e);
+    char *logs[PODS];
+    for (int i = 0; i < PODS; i++) {
+        char pod[32], uid[40];
+        snprintf(pod, sizeof(pod), "web-%d", i);
+        snprintf(uid, sizeof(uid), "%08d-0000-4000-8000-000000000000", i);
+        logs[i] = it_make_container_dir(e.root, "prod", pod, uid, "app", "0.log");
+        write_lines(logs[i], 1, "one line a pod");
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(expect_lines(&e, PODS, 8000));
+    unsigned long long scans0 = metric_now(e.port, "logagent_scans_total");
+    CHECK(it_wait_metric(e.port, "logagent_scans_total", scans0 + 3, 5000));
+
+    const char        *made    = "logagent_alloc_calls_total{kind=\"allocate\"}";
+    unsigned long long allocs0 = metric_now(e.port, made);
+    scans0                     = metric_now(e.port, "logagent_scans_total");
+    it_sleep_ms(1000);
+    unsigned long long scans   = metric_now(e.port, "logagent_scans_total") - scans0;
+    unsigned long long allocs  = metric_now(e.port, made) - allocs0;
+    CHECK(scans >= 5);
+    if (allocs > scans + 32)
+        test_failf(__FILE__, __LINE__, "%llu scans of %d directories made %llu allocations",
+                   scans, 1 + 2 * PODS, allocs);
+
+    env_stop(&e);
+    for (int i = 0; i < PODS; i++)
+        free(logs[i]);
+    env_done(&e);
+}
+
 static void scenario_a_push_keeps_its_room(void)
 {
     retention_for("loki", "/loki/api/v1/push", "", nullptr);
@@ -32357,6 +32416,7 @@ int main(int argc, char **argv)
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("a push keeps its room", scenario_a_push_keeps_its_room);
     test_run("a wave of records reuses the last", scenario_a_wave_of_records_reuses_the_last);
+    test_run("a rescan allocates nothing", scenario_a_rescan_allocates_nothing);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
     test_run("JSON: an implausible time is not believed",

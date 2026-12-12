@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "dirread.h"
 #include "log.h"
 #include "loop.h"
 #include "memstat.h"
@@ -4087,8 +4088,136 @@ static void test_an_earlier_instance_that_cannot_be_read_holds_nobody(void)
     env_done(&v);
 }
 
+/* ------------------------------------------------------------- dirread -- */
+
+/* Every entry once, across as many reads as the directory takes: two hundred
+ * names of sixty bytes are twenty kilobytes of entries, ten times the
+ * reader's buffer. With its type, and from the start again after a rewind. */
+static void test_dirread_lists_every_entry_once(void)
+{
+    enum { FILES = 200 };
+    char root[] = "/tmp/logagent-test-dirread-XXXXXX";
+    CHECK(mkdtemp(root) != nullptr);
+    char path[PATH_MAX];
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof(path),
+                 "%s/%03d-a-name-as-long-as-a-pod-directorys-namespace_pod_uid", root, i);
+        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0)
+            close(fd);
+    }
+    snprintf(path, sizeof(path), "%s/sub", root);
+    CHECK(mkdir(path, 0755) == 0);
+
+    dirread d;
+    for (int lap = 0; lap < 2; lap++) {
+        if (lap == 0)
+            CHECK(dirread_open(&d, root));
+        else
+            CHECK(dirread_rewind(&d));
+        bool          seen[FILES] = { false };
+        int           files = 0, dots = 0, subs = 0, other = 0;
+        const char   *name;
+        unsigned char type;
+        while ((name = dirread_next(&d, &type)) != nullptr) {
+            int i;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+                dots++;
+                CHECK(type == DT_DIR);
+            } else if (strcmp(name, "sub") == 0) {
+                subs++;
+                CHECK(type == DT_DIR);
+            } else if (sscanf(name, "%3d-", &i) == 1 && i >= 0 && i < FILES && !seen[i]) {
+                seen[i] = true;
+                files++;
+                CHECK(type == DT_REG);
+            } else {
+                other++;
+            }
+            /* The second lap stops half way, for the rewind below. */
+            if (lap == 1 && files == FILES / 2)
+                break;
+        }
+        if (lap == 0) {
+            CHECK_U64((uint64_t)files, FILES);
+            CHECK_U64((uint64_t)dots, 2);
+            CHECK_U64((uint64_t)subs, 1);
+            CHECK_U64((uint64_t)other, 0);
+            CHECK_U64((uint64_t)d.error, 0);
+            /* The end stays the end. */
+            CHECK(dirread_next(&d, nullptr) == nullptr);
+            CHECK_U64((uint64_t)d.error, 0);
+        } else {
+            CHECK_U64((uint64_t)files, FILES / 2);
+        }
+    }
+    /* And after a rewind part of the way through, the whole of it again. */
+    CHECK(dirread_rewind(&d));
+    int all = 0;
+    while (dirread_next(&d, nullptr) != nullptr)
+        all++;
+    CHECK_U64((uint64_t)all, FILES + 3);
+    dirread_close(&d);
+    CHECK_U64((uint64_t)d.fd, (uint64_t)-1);
+
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof(path),
+                 "%s/%03d-a-name-as-long-as-a-pod-directorys-namespace_pod_uid", root, i);
+        unlink(path);
+    }
+    snprintf(path, sizeof(path), "%s/sub", root);
+    rmdir(path);
+    rmdir(root);
+}
+
+/* What cannot be opened says why as open(2) does, and a read that fails says
+ * so in error rather than as an end: a directory removed while it was open
+ * reads as ENOENT -- which the scan takes for a directory with nothing in it
+ * -- and a descriptor that is not one any more as EBADF. Both stay. */
+static void test_dirread_failures_say_why(void)
+{
+    char root[] = "/tmp/logagent-test-dirread-XXXXXX";
+    CHECK(mkdtemp(root) != nullptr);
+    char path[PATH_MAX];
+    dirread d;
+
+    snprintf(path, sizeof(path), "%s/absent", root);
+    CHECK(!dirread_open(&d, path));
+    CHECK_U64((uint64_t)errno, ENOENT);
+
+    snprintf(path, sizeof(path), "%s/file", root);
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    CHECK(!dirread_open(&d, path));
+    CHECK_U64((uint64_t)errno, ENOTDIR);
+    unlink(path);
+
+    snprintf(path, sizeof(path), "%s/gone", root);
+    CHECK(mkdir(path, 0755) == 0);
+    CHECK(dirread_open(&d, path));
+    CHECK(rmdir(path) == 0);
+    CHECK(dirread_next(&d, nullptr) == nullptr);
+    CHECK_U64((uint64_t)d.error, ENOENT);
+    CHECK(dirread_next(&d, nullptr) == nullptr);
+    CHECK_U64((uint64_t)d.error, ENOENT);
+    dirread_close(&d);
+
+    CHECK(dirread_open(&d, root));
+    CHECK(close(d.fd) == 0);
+    CHECK(dirread_next(&d, nullptr) == nullptr);
+    CHECK_U64((uint64_t)d.error, EBADF);
+    d.fd = -1;
+    dirread_close(&d);
+    rmdir(root);
+}
+
 void suite_watcher(void)
 {
+    test_run("watcher/dirread-lists-every-entry-once", test_dirread_lists_every_entry_once);
+    test_run("watcher/dirread-failures-say-why", test_dirread_failures_say_why);
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);
     test_run("watcher/position-at-the-end-replays-nothing", test_position_at_the_end_replays_nothing);
     test_run("watcher/past-the-end-replays-nothing", test_position_past_the_end_replays_nothing);

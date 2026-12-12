@@ -225,10 +225,10 @@ bool memstat_live_reliable(void)
     uint64_t made_before  = g_mallocs + g_callocs;
     uint64_t freed_before = g_frees;
 
-    /* opendir allocates and closedir releases, both inside libc, and the agent
-     * never calls either through anything but the watcher's scan -- which is
-     * exactly where the phantom blocks came from. Any libc pair would do; this
-     * one is the pair that was wrong. */
+    /* opendir allocates and closedir releases, both inside libc: a pair whose
+     * halves a static link may count one and not the other, which is where
+     * phantom blocks come from. Any libc pair would do; this one is known to
+     * have been uneven. */
     DIR *d = opendir("/");
     if (d)
         closedir(d);

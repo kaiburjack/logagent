@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "dirread.h"
 #include "log.h"
 #include "metrics.h"
 #include "util.h"
@@ -1309,13 +1310,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
 /* ---------------------------------------------------------------- scan -- */
 
-static bool entry_is_dir(const char *parent, const struct dirent *de, char *path, size_t path_cap)
+static bool entry_is_dir(const char *parent, const char *name, unsigned char type, char *path,
+                         size_t path_cap)
 {
-    if (snprintf(path, path_cap, "%s/%s", parent, de->d_name) >= (int)path_cap)
+    if (snprintf(path, path_cap, "%s/%s", parent, name) >= (int)path_cap)
         return false;
-    if (de->d_type == DT_DIR)
+    if (type == DT_DIR)
         return true;
-    if (de->d_type != DT_UNKNOWN && de->d_type != DT_LNK)
+    if (type != DT_UNKNOWN && type != DT_LNK)
         return false;
 
     struct stat st;
@@ -1943,10 +1945,21 @@ static void adopt_named(watcher *w, const char *dir, const char *name, bool curr
         adopt_rotated(w, path, &st);
 }
 
+/* After a directory's last entry: a read that failed part of the way through
+ * left the rest of it unseen, which scan_failed() says. A directory removed
+ * while it was read reads as ENOENT, and has nothing in it to miss. */
+static void scan_read_out(watcher *w, const char *dir, const dirread *d)
+{
+    if (d->error && d->error != ENOENT) {
+        errno = d->error;
+        scan_failed(w, dir);
+    }
+}
+
 static void scan_container_dir(watcher *w, const char *dir)
 {
-    DIR *d = opendir(dir);
-    if (!d) {
+    dirread d;
+    if (!dirread_open(&d, dir)) {
         if (errno != ENOENT)
             scan_failed(w, dir);
         return;
@@ -1961,20 +1974,20 @@ static void scan_container_dir(watcher *w, const char *dir)
      * and is not opened before one it has none for. And the latest instance,
      * so that an earlier one's file read to its end is known for one nobody
      * will write to again (adopt_file). */
-    const struct dirent *de;
-    uint32_t             count  = 0;
-    bool                 sorted = true;
+    const char *name;
+    uint32_t    count    = 0;
+    bool        sorted   = true;
     w->scan_names.len    = 0;
     w->scan_latest       = 0;
     w->scan_latest_known = false;
-    while ((de = readdir(d)) != nullptr) {
-        if (de->d_name[0] == '.')
+    while ((name = dirread_next(&d, nullptr)) != nullptr) {
+        if (name[0] == '.')
             continue;
-        bool current = is_current_log(de->d_name);
-        if (!current && !is_rotated_log(de->d_name))
+        bool current = is_current_log(name);
+        if (!current && !is_rotated_log(name))
             continue;
         uint64_t instance;
-        if (current && log_instance(de->d_name, &instance) &&
+        if (current && log_instance(name, &instance) &&
             (!w->scan_latest_known || instance > w->scan_latest)) {
             w->scan_latest       = instance;
             w->scan_latest_known = true;
@@ -1983,12 +1996,13 @@ static void scan_container_dir(watcher *w, const char *dir)
             continue;
         size_t at = w->scan_names.len;
         if ((count == w->scan_files_cap && !grow_scan_files(w)) ||
-            buf_append(&w->scan_names, de->d_name, strlen(de->d_name) + 1) != 0) {
+            buf_append(&w->scan_names, name, strlen(name) + 1) != 0) {
             sorted = false;
             continue;
         }
-        w->scan_files[count++] = rank_of(de->d_name, current, at);
+        w->scan_files[count++] = rank_of(name, current, at);
     }
+    scan_read_out(w, dir, &d);
 
     if (sorted) {
         /* Nothing to sort is no array at all, which qsort may not be given. */
@@ -1996,23 +2010,25 @@ static void scan_container_dir(watcher *w, const char *dir)
             qsort(w->scan_files, count, sizeof(*w->scan_files), by_written);
         for (uint32_t i = 0; i < count; i++)
             adopt_named(w, dir, w->scan_names.p + w->scan_files[i].at, w->scan_files[i].current);
+    } else if (!dirread_rewind(&d)) {
+        scan_failed(w, dir);
     } else {
         /* No memory to put them in order: in the order they are listed. */
-        rewinddir(d);
-        while ((de = readdir(d)) != nullptr) {
-            bool current = is_current_log(de->d_name);
-            if (de->d_name[0] != '.' && (current || is_rotated_log(de->d_name)))
-                adopt_named(w, dir, de->d_name, current);
+        while ((name = dirread_next(&d, nullptr)) != nullptr) {
+            bool current = is_current_log(name);
+            if (name[0] != '.' && (current || is_rotated_log(name)))
+                adopt_named(w, dir, name, current);
         }
+        scan_read_out(w, dir, &d);
     }
     w->scan_latest_known = false;
-    closedir(d);
+    dirread_close(&d);
 }
 
 static void scan_pod_dir(watcher *w, const char *dir)
 {
-    DIR *d = opendir(dir);
-    if (!d) {
+    dirread d;
+    if (!dirread_open(&d, dir)) {
         if (errno != ENOENT)
             scan_failed(w, dir);
         return;
@@ -2020,15 +2036,17 @@ static void scan_pod_dir(watcher *w, const char *dir)
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
-    const struct dirent *de;
-    while ((de = readdir(d)) != nullptr) {
-        if (de->d_name[0] == '.')
+    const char   *name;
+    unsigned char type;
+    while ((name = dirread_next(&d, &type)) != nullptr) {
+        if (name[0] == '.')
             continue;
         char path[PATH_MAX];
-        if (entry_is_dir(dir, de, path, sizeof(path)))
+        if (entry_is_dir(dir, name, type, path, sizeof(path)))
             scan_container_dir(w, path);
     }
-    closedir(d);
+    scan_read_out(w, dir, &d);
+    dirread_close(&d);
 }
 
 /* A rule now discards everything from a file being read: it stops where
@@ -2084,22 +2102,31 @@ void watcher_scan(watcher *w)
         free(w->scan_failed_dir[i]);
     w->scan_failed_dirs = 0;
 
-    DIR *d = opendir(w->cfg.pods_dir);
-    if (!d) {
+    dirread d;
+    if (!dirread_open(&d, w->cfg.pods_dir)) {
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(errno));
         w->scan_incomplete = true;
         w->scan_failed_all = true;
     } else {
         add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
-        const struct dirent *de;
-        while ((de = readdir(d)) != nullptr) {
-            if (de->d_name[0] == '.')
+        const char   *name;
+        unsigned char type;
+        while ((name = dirread_next(&d, &type)) != nullptr) {
+            if (name[0] == '.')
                 continue;
             char path[PATH_MAX];
-            if (entry_is_dir(w->cfg.pods_dir, de, path, sizeof(path)))
+            if (entry_is_dir(w->cfg.pods_dir, name, type, path, sizeof(path)))
                 scan_pod_dir(w, path);
         }
-        closedir(d);
+        /* The tree itself, read only part of the way: every pod after the
+         * failure is unseen. */
+        if (d.error) {
+            log_warn("watcher: cannot read %s: %s; retiring nothing this scan", w->cfg.pods_dir,
+                     strerror(d.error));
+            w->scan_incomplete = true;
+            w->scan_failed_all = true;
+        }
+        dirread_close(&d);
     }
     if (!w->scan_incomplete)
         sweep_dir_watches(w);
@@ -2107,9 +2134,9 @@ void watcher_scan(watcher *w)
     /* Anything the scan did not find has been renamed or deleted. Keep reading
      * it -- the fd still refers to the original inode -- but stop expecting it
      * to reappear. Unless the scan fell short where the file is, in which
-     * case not being found says nothing: a tree retired on one failed
-     * opendir() is every file in it closed after the linger and reopened
-     * from its checkpoint. */
+     * case not being found says nothing: a tree retired on one directory
+     * that could not be read is every file in it closed after the linger and
+     * reopened from its checkpoint. */
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
         if (src->seen || src->retired || scan_missed(w, src->path))
