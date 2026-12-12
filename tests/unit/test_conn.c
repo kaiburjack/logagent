@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "conn.h"
+#include "grpc.h"
 #include "http.h"
 #include "loop.h"
 #include "mono.h"
@@ -579,6 +580,72 @@ static void test_a_request_deadline_in_the_handshake_moves_on(void)
     conn_crypto_free();
 }
 
+static void on_call_answer(void *ud, const grpc_response *r)
+{
+    answer *a = ud;
+    a->done   = true;
+    a->status = r->ok ? r->code : -1;
+    snprintf(a->error, sizeof(a->error), "%s", r->ok || !r->error ? "" : r->error);
+}
+
+/* And through a gRPC client, whose calls go over HTTP/2: the same two
+ * addresses, the same deadline before the connection's own, and the same
+ * outcome -- the address's failure, said as the step that did not finish,
+ * and the next call at the second address. */
+static void test_a_call_deadline_in_the_handshake_moves_on(void)
+{
+    if (!conn_tls_available() || !grpc_available()) {
+        printf("  (skipped: a build without TLS or HTTP/2)\n");
+        return;
+    }
+    uint16_t port   = 0;
+    int      first  = listen_at("127.0.0.2", &port);
+    int      second = first >= 0 ? listen_at("127.0.0.3", &port) : -1;
+    if (first < 0 || second < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2 and 127.0.0.3 on one port)\n");
+        if (first >= 0)
+            close(first);
+        return;
+    }
+    CHECK(fcntl(first, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(fcntl(second, F_SETFL, O_NONBLOCK) == 0);
+    conn_set_resolver(resolve_twins, release_twins);
+
+    evloop     *loop = loop_new();
+    grpc_config cfg  = { .host               = "twins.conn.test",
+                         .port               = port,
+                         .tls                = true,
+                         .insecure           = true,
+                         .connect_timeout_ms = 10000,
+                         .request_timeout_ms = 300,
+                         .max_response_bytes = 4096 };
+    grpc_client *gc  = loop ? grpc_new(loop, &cfg) : nullptr;
+    CHECK(gc != nullptr);
+    for (int round = 0; gc && round < 2; round++) {
+        answer a = { 0 };
+        CHECK(grpc_call(gc, "/twins.Test/Call", nullptr, "", 0, on_call_answer, &a));
+        for (int k = 0; k < 400 && !a.done; k++) {
+            loop_run_once(loop, 10);
+            grpc_tick(gc, now_mono_ms());
+        }
+        CHECK(a.done);
+        CHECK(a.status == -1);
+        CHECK(strstr(a.error, "TLS handshake") != nullptr);
+        CHECK(strstr(a.error, round == 0 ? "at 127.0.0.2" : "at 127.0.0.3") != nullptr);
+    }
+    CHECK(reached(first));
+    CHECK(reached(second));
+    CHECK(!reached(first));
+    if (gc)
+        grpc_free(gc);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    close(first);
+    close(second);
+    conn_crypto_free();
+}
+
 /* `n` requests in turn from a client of its own; the connections the server
  * took for them. */
 static unsigned requests_over(mini_server *m, uint16_t port, int n)
@@ -884,6 +951,8 @@ void suite_conn(void)
              test_a_failed_handshake_moves_on_to_the_next_address);
     test_run("conn/a-request-deadline-in-the-handshake-moves-on",
              test_a_request_deadline_in_the_handshake_moves_on);
+    test_run("conn/a-call-deadline-in-the-handshake-moves-on",
+             test_a_call_deadline_in_the_handshake_moves_on);
     test_run("conn/a-worn-connection-is-let-go-between-requests",
              test_a_worn_connection_is_let_go_between_requests);
     test_run("conn/an-answer-that-came-during-a-freeze-is-read",

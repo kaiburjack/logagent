@@ -910,6 +910,13 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
         hc->deadline_ms = now_ms + hc->request_timeout_ms;
     }
     if (now_ms >= hc->deadline_ms) {
+        /* Still connecting, or in the handshake: the address's failure, as
+         * the connection's own deadline would have made it, so that the
+         * next attempt starts at the name's next address (conn.h). */
+        if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
+            finish_error(hc, "%s", conn_error(hc->c));
+            return 60000;
+        }
         finish_error(hc, "no response within %ums", hc->request_timeout_ms);
         return 60000;
     }
