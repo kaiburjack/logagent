@@ -1140,8 +1140,21 @@ typedef struct {
     size_t body_have; /* what fitted in the capture buffer */
 } stub_req;
 
-/* `pace_us` is a pause before every body read past the first, for the slow
- * stub: with it the upload is taken at a rate the scenario controls. */
+static long long stub_mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000L;
+}
+
+/* `pace_us` is the time between body reads past the first, for the slow
+ * stub: with it the upload is taken at a rate the scenario controls. The
+ * pace is kept by the clock -- a read is due every `pace_us` from the first,
+ * and one that comes late, the stub having been kept off the processor, is
+ * followed at once by those that came due meanwhile. Paused before every
+ * read instead, a starved stub takes the body at a fraction of the rate, and
+ * what the client's kernel still holds after its last write takes longer to
+ * drain than the timeout such a scenario sets. */
 static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodycap,
                               unsigned pace_us)
 {
@@ -1203,13 +1216,19 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
         req->body_have = take;
     }
 
+    long long paced_from = pace_us ? stub_mono_us() : 0;
+    long long paced_nth  = 0;
     while (have < (size_t)req->body_len) {
         char   chunkbuf[65536];
         size_t chunk = (size_t)req->body_len - have;
         if (chunk > sizeof(chunkbuf))
             chunk = sizeof(chunkbuf);
-        if (pace_us)
-            usleep(pace_us);
+        if (pace_us) {
+            long long due = paced_from + ++paced_nth * (long long)pace_us;
+            long long now = stub_mono_us();
+            if (now < due)
+                usleep((useconds_t)(due - now));
+        }
         ssize_t r = read(fd, chunkbuf, chunk);
         if (r <= 0)
             return false;
@@ -2544,8 +2563,18 @@ static void stub_serve(it_stub *s, int lfd)
                     break; /* close, as a real apiserver eventually does */
                 }
 
-                stub_write_u64(s, "lclists", stub_read_count(s, "lclists") + 1);
+                unsigned long lcnth = stub_read_count(s, "lclists") + 1;
+                stub_write_u64(s, "lclists", lcnth);
+                /* Held, when the case says so, until it lets go. Counted
+                 * first, which is how the case knows the client is here:
+                 * it has taken every answer before this one and can take
+                 * none after it for as long as the case looks at it. */
+                while (stub_read_count(s, "lclisthold") == lcnth)
+                    usleep(10000);
                 unsigned long lcrefuse = stub_read_count(s, "lcliststatus");
+                unsigned long lcfirst  = stub_read_count(s, "lclistfirst");
+                if (lcfirst && lcnth > lcfirst)
+                    lcrefuse = 0;
                 if (lcrefuse) {
                     int rlen = snprintf(payload, sizeof(payload), "stub says %lu", lcrefuse);
                     n = snprintf(resp, sizeof(resp),
@@ -2946,6 +2975,8 @@ static const struct {
     { "watchbyrv", APISERVER },
     { "logconfigs", APISERVER },
     { "lcliststatus", APISERVER },
+    { "lclistfirst", APISERVER },
+    { "lclisthold", APISERVER },
     { "lcwatchstatus", APISERVER },
     { "lcwatch", APISERVER },
 };
@@ -3522,6 +3553,20 @@ void it_stub_refuse_logconfig_list(const it_stub *s, int status)
 {
     stub_reads(s, "lcliststatus");
     stub_write_u64(s, "lcliststatus", (unsigned long)status);
+}
+
+void it_stub_refuse_first_logconfig_lists(const it_stub *s, int status, unsigned times)
+{
+    stub_reads(s, "lcliststatus");
+    stub_reads(s, "lclistfirst");
+    stub_write_u64(s, "lclistfirst", times);
+    stub_write_u64(s, "lcliststatus", (unsigned long)status);
+}
+
+void it_stub_hold_logconfig_list(const it_stub *s, unsigned nth)
+{
+    stub_reads(s, "lclisthold");
+    stub_write_u64(s, "lclisthold", nth);
 }
 
 void it_stub_refuse_logconfigs(const it_stub *s, int status)

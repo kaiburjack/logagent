@@ -5514,12 +5514,13 @@ static void scenario_es_upload_outlasts_the_timeout(void)
     env_start_config(&e);
 
     /* Four hundred lines of sixty kilobytes: twenty-four megabytes, which
-     * the stub takes at about six a second. The client's kernel swallows the
-     * first few megabytes without blocking, so this is well past that: the
-     * agent's own writes are still going three seconds in, against a
-     * two-second timeout, with never more than ten milliseconds of quiet --
-     * and once the last write lands, what the kernel still holds drains in
-     * well under the two seconds the reply then has to arrive in. */
+     * the stub takes over some fourteen seconds. The client's kernel
+     * swallows the first few megabytes without blocking, so this is well
+     * past that: the agent's own writes are still going three seconds in,
+     * against a two-second timeout, with never more than ten milliseconds
+     * of quiet -- and once the last write lands, what the kernel still
+     * holds drains in well under the two seconds the reply then has to
+     * arrive in. */
     static char line[60000];
     memset(line, 'y', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
@@ -15692,7 +15693,7 @@ static void scenario_an_ended_pod_gives_its_slot_back(void)
     env_done(&e);
 }
 
-static void k8s_config_for(env *e, int port, const char *extra)
+static void k8s_config_resync(env *e, int port, const char *resync, const char *extra)
 {
     char token[PATH_MAX];
     write_token(e, token, sizeof(token));
@@ -15712,13 +15713,36 @@ static void k8s_config_for(env *e, int port, const char *extra)
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
-               "    resync: 1s\n"
+               "    resync: %s\n"
                "%s"
                "sinks:\n"
                "  - { name: out, type: stdout, path: \"%s\" }\n"
                "routes:\n"
                "  - { match: {}, sinks: [out] }\n",
-               port, token, extra, e->out);
+               port, token, resync, extra, e->out);
+}
+
+/* With a resync every second, which is what brings a change in the stub's
+ * list to the agent in a case that waits for one. */
+static void k8s_config_for(env *e, int port, const char *extra)
+{
+    k8s_config_resync(e, port, "1s", extra);
+}
+
+/* How many requests a backoff that doubles from a second allows in `ms`,
+ * counted from the first: the jitter takes a quarter off a wait at most, so
+ * the second follows the first by no less than 750 ms, the third by 2250,
+ * the fourth by 5250. Counted from any moment before the first, it allows
+ * no fewer -- which is what lets a case hold a count against the time since
+ * it started the agent, whenever it gets to look: a runner that looks late
+ * finds a count the time allows, and an agent that asks at the floor is over
+ * it within seconds on any runner. */
+static unsigned backoff_allows(long long ms)
+{
+    unsigned k = 1;
+    while (k < 16 && 750LL * ((1LL << k) - 1) <= ms)
+        k++;
+    return k;
 }
 
 /* The point of the whole exercise: a record carries the application's name,
@@ -16206,16 +16230,35 @@ static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The ERROR expires a watch that had said nothing yet, so the relist
-     * waits a second or so: time to take the events away before it. */
-    CHECK(it_wait_metric(e.port, "logagent_k8s_events_total", 1, 8000));
-    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 1);
-    it_stub_set_watch(&api, "");
-    CHECK(it_stub_watches(&api) == 1);
-    it_sleep_ms(2500);
-    CHECK(it_stub_watches(&api) >= 2);
-    CHECK_U64(metric_now(e.port, "logagent_k8s_events_total"), 1);
-    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 1);
+    /* Every watch the stub serves says the same two lines, so however many
+     * there have been by the time this looks, each was one event -- the
+     * ERROR -- and none put a pod in the cache. Three of them: the relist
+     * after a watch that expired as it opened waits a second, the next
+     * two. */
+    for (int waited = 0; waited < 20000 && it_stub_watches(&api) < 3; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_watches(&api) >= 3);
+
+    /* The stub's count and the agent's are read one after the other. Read
+     * again until the agent has counted the last watch's event and the stub
+     * has served no other watch meanwhile: then both are of the same
+     * watches, and the pods are counted before the next relist could have
+     * swept one away. */
+    unsigned           watches = 0;
+    unsigned long long events  = 0;
+    unsigned long long pods    = 0;
+    bool               settled = false;
+    for (int i = 0; i < 200 && !settled; i++) {
+        watches = it_stub_watches(&api);
+        events  = metric_now(e.port, "logagent_k8s_events_total");
+        pods    = metric_now(e.port, "logagent_k8s_pods");
+        settled = events >= watches && it_stub_watches(&api) == watches;
+        if (!settled)
+            it_sleep_ms(50);
+    }
+    CHECK(settled);
+    CHECK_U64(events, watches);
+    CHECK_U64(pods, 1);
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -17174,23 +17217,40 @@ static void scenario_k8s_refused_watch_backs_off(void)
     it_stub_refuse_watch(&api, 403);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    k8s_config_for(&e, port, "");
+    /* No resync within the case: one that came due while a watch was still
+     * waiting for its refusal would list and watch again by itself, and
+     * the watches counted here have to be the backoff's alone. */
+    k8s_config_resync(&e, port, "1h", "");
     setenv("NODE_NAME", "test-node", 1);
+    long long started = it_now_ms();
     env_start_config(&e);
 
-    /* The first watch, and then five and a half seconds of whatever follows.
-     * With the delays doubling there is room for two more in that -- the
-     * jitter puts the third no later than 3.75 s and the fourth no earlier
-     * than 5.25 s after the third's earliest moment, so three is the count.
-     * At the floor there would be five or more. A slow build makes fewer,
-     * never more, so the ceiling is what is asserted. */
+    /* The first watch, and then six seconds of whatever follows, the count
+     * held each time against what a doubling backoff allows in the time
+     * since the agent was started (see backoff_allows): three watches are
+     * the usual, and at the floor there would be six or more. */
     for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 1; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_watches(&api) >= 1);
-    it_sleep_ms(5500);
-    unsigned watches = it_stub_watches(&api);
-    CHECK(watches >= 2); /* it does keep trying */
-    CHECK(watches <= 4);
+    long long seen    = it_now_ms();
+    unsigned  watches = 0;
+    long long elapsed = 0;
+    bool      early   = false;
+    while (!early && it_now_ms() - seen < 6000) {
+        watches = it_stub_watches(&api);
+        elapsed = it_now_ms() - started;
+        early   = watches > backoff_allows(elapsed);
+        if (!early)
+            it_sleep_ms(50);
+    }
+    if (early)
+        test_failf(__FILE__, __LINE__, "%u watches %lld ms after the agent was started", watches,
+                   elapsed);
+    test_checks++;
+    /* It does keep trying. */
+    for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 2; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_watches(&api) >= 2);
 
     /* The list half still works, and what it brought is in use. */
     write_lines(log, 1, "still labelled");
@@ -17216,7 +17276,8 @@ static void scenario_k8s_refused_watch_backs_off(void)
  * anything is a strike, as a refused watch is: relisting at once from there
  * is a full list a few milliseconds, for as long as the apiserver keeps
  * doing it, aimed at the control plane. So the relists back off -- one, two,
- * four seconds -- and in five and a half seconds there are a handful. */
+ * four seconds -- and there are never more than a doubling backoff allows
+ * in the time since the agent was started (see backoff_allows). */
 static void expiring_watch_case(bool as_event)
 {
     env e;
@@ -17237,19 +17298,32 @@ static void expiring_watch_case(bool as_event)
         it_stub_refuse_watch(&api, 410);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    k8s_config_for(&e, port, "");
+    /* No resync within the case: a list of the resync's own is not one
+     * the backoff spaced. */
+    k8s_config_resync(&e, port, "1h", "");
     setenv("NODE_NAME", "test-node", 1);
+    long long started = it_now_ms();
     env_start_config(&e);
 
     for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 1; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_watches(&api) >= 1);
-    it_sleep_ms(5500);
-    unsigned long long lists = metric_now(e.port, "logagent_k8s_lists_total");
-    CHECK(lists >= 2); /* it does relist */
-    if (lists > 6)
-        test_failf(__FILE__, __LINE__, "%llu lists in five and a half seconds", lists);
+    long long          seen    = it_now_ms();
+    unsigned long long lists   = 0;
+    long long          elapsed = 0;
+    bool               early   = false;
+    while (!early && it_now_ms() - seen < 6000) {
+        lists   = metric_now(e.port, "logagent_k8s_lists_total");
+        elapsed = it_now_ms() - started;
+        early   = lists > backoff_allows(elapsed);
+        if (!early)
+            it_sleep_ms(100);
+    }
+    if (early)
+        test_failf(__FILE__, __LINE__, "%llu lists %lld ms after the agent was started", lists,
+                   elapsed);
     test_checks++;
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 2, 15000)); /* it does relist */
 
     /* And what the lists bring is in use throughout. */
     write_lines(log, 1, "still labelled");
@@ -23192,7 +23266,14 @@ out:
  * the LogConfig document is the keepalive after it. The document caught up
  * goes out first, the keepalive straight after it, and the waiting file is
  * decided then. Sent after the keepalive instead, the document waited for
- * the next one -- twenty seconds as the control plane is set by default. */
+ * the next one -- twenty seconds as the control plane is set by default.
+ *
+ * The replica is moved on by a bookmark on its watch, and lists its
+ * LogConfigs once: a list is followed by a compile a moment later, and a
+ * replica with one pending keeps the stamp it has until the keepalive
+ * after. Listing every second, it would have one pending at a keepalive
+ * often enough, on a runner short of processors, to be two and three
+ * keepalives late. */
 static void scenario_cp_a_caught_up_logconfig_is_heard_at_once(void)
 {
     env e, ce;
@@ -23212,7 +23293,13 @@ static void scenario_cp_a_caught_up_logconfig_is_heard_at_once(void)
     int         tel = 0;
     char       *log = nullptr;
     char        remembered[PATH_MAX];
-    const char *slow = REPLICA_CONFIG "  keepalive: 10s\n";
+    const char *slow = "  overrides:\n"
+                       "    configmap: logagent-overrides\n"
+                       "    key: overrides.yaml\n"
+                       "    poll: 1s\n"
+                       "  logconfigs:\n"
+                       "    resync: 1h\n"
+                       "  keepalive: 10s\n";
     snprintf(remembered, sizeof(remembered), "%s.logconfig", e.positions);
     if (cp_start_at(&ce, &cp, p_ahead, &tel, slow, fan) < 0)
         goto out;
@@ -23253,6 +23340,8 @@ static void scenario_cp_a_caught_up_logconfig_is_heard_at_once(void)
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
 
     it_stub_set_logconfigs(&behind, LC_ELSEWHERE("90"));
+    it_stub_set_logconfig_watch(&behind, "{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"LogConfig\","
+                                         "\"metadata\":{\"resourceVersion\":\"90\"}}}\n");
     CHECK(wait_file_holds(remembered, "# resourceVersion 90", 25000));
     bool decided = false;
     for (int i = 0; i < 30 && !decided; i++) {
@@ -25176,7 +25265,13 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
  * seconds later. The refusal is asked again before it is believed, and the
  * control plane is not ready meanwhile. Believing the first, it was ready at
  * once with a document holding none of the cluster's LogConfigs, handed that
- * to every agent that subscribed, and looked again five minutes later. */
+ * to every agent that subscribed, and looked again five minutes later.
+ *
+ * The stub refuses the first two lists and serves the third by itself, and
+ * holds the second unanswered while this looks at the control plane: taking
+ * the refusal back from here would have to be done in the moment between the
+ * second list and the third, which is the one that would be believed, and
+ * looking would have to be done before it. */
 static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
 {
     static const int refusals[] = { 404, 403 };
@@ -25191,7 +25286,8 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
         CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
         it_stub_set_pods(&api, CP_TWO_PODS);
         it_stub_set_logconfigs(&api, LC_LIST_ONE);
-        it_stub_refuse_logconfig_list(&api, refusals[r]);
+        it_stub_refuse_first_logconfig_lists(&api, refusals[r], 2);
+        it_stub_hold_logconfig_list(&api, 2);
 
         setenv("POD_NAMESPACE", "logagent-ns", 1);
         it_proc cp  = { 0 };
@@ -25204,19 +25300,23 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
             return;
         }
 
-        /* Refused twice, and not ready for it. */
-        for (int waited = 0; waited < 10000 && it_stub_logconfig_lists(&api) < 2; waited += 20)
+        /* Refused once, and asking again: it is where the first refusal
+         * left it for as long as the stub holds the second list. Not ready
+         * there, and nothing counted as an error. */
+        for (int waited = 0; waited < 15000 && it_stub_logconfig_lists(&api) < 2; waited += 20)
             it_sleep_ms(20);
         CHECK(it_stub_logconfig_lists(&api) >= 2);
         char *ready = it_http_get(tel, "/readyz");
         CHECK(ready && strstr(ready, "200") == nullptr);
         free(ready);
         CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total"), 0);
+        it_stub_hold_logconfig_list(&api, 0);
 
-        /* The refusal is over, and the LogConfig is there. */
-        it_stub_refuse_logconfig_list(&api, 0);
-        CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 8000));
+        /* Refused a second time, asked a third, and the LogConfig is there. */
+        CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 15000));
+        CHECK(it_stub_logconfig_lists(&api) >= 3);
         CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
+        CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total"), 0);
 
         it_kill(&cp);
         it_stub_stop(&api);

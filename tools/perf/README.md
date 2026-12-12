@@ -133,6 +133,16 @@ own queries and thresholds: a case for every alert, in which that alert fires,
 the number that stands for it has left green, and every other alert and number
 has not.
 
+## itest-loaded.sh -- the integration suite on a contended machine (builder)
+
+`RUNS=3 sh tools/perf/itest-loaded.sh [itest filter]` -- the suite `RUNS`
+times with `LOAD` busy loops beside it (default: one for each processor there
+is to run on), each run's output in `data/itest-loaded/`. A case that fails
+here and passes alone is waiting on a clock where it should be waiting on the
+agent. It finds the cases that are sensitive to a late runner; which step has
+to be late is found by forcing one, a sleep in a throwaway copy of the case or
+of the stub, until the failure is the same line.
+
 ## coverage.sh -- what the tests run (builder)
 
 `coverage.sh [itest filter]` -- clang's source-based coverage of `src/` over

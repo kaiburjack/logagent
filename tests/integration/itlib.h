@@ -199,10 +199,12 @@ typedef struct {
 #define IT_STUB_RESET (-1) /* close the connection without answering */
 #define IT_STUB_INTERIM (-2) /* say 100 Continue first, then answer 204 */
 #define IT_STUB_EARLY (-3) /* answer 413 off the headers, never read the body */
-/* Take the body sixty-four kilobytes every ten milliseconds behind a receive
- * window small enough that the client has to wait for each one, then answer
- * 200: an upload that outlasts a short request timeout while never once
- * going quiet. Only as the status a stub is *started* with, because the
+/* Take the body a read every ten milliseconds, each no more than a receive
+ * window set small enough that the client has to wait for it -- under two
+ * megabytes a second -- then answer 200: an upload that outlasts a short
+ * request timeout while never once going quiet. The ten milliseconds are the clock's: a stub kept off the
+ * processor takes what came due meanwhile at once, so the upload takes as
+ * long on a starved runner as on an idle one. Only as the status a stub is *started* with, because the
  * window is set on the listening socket. The client's own kernel still
  * absorbs a few megabytes before its writes block, so a body that is meant
  * to be seen uploading slowly has to be well past that. */
@@ -379,6 +381,15 @@ void     it_stub_set_logconfigs(const it_stub *s, const char *json);
  * LISTs were asked for, however they were answered. */
 void     it_stub_refuse_logconfig_list(const it_stub *s, int status);
 unsigned it_stub_logconfig_lists(const it_stub *s);
+/* The same for the first `times` LISTs the stub is asked for and no more:
+ * the ones after are served. For a refusal that has to end between two
+ * particular requests, which a case cannot time from outside. */
+void     it_stub_refuse_first_logconfig_lists(const it_stub *s, int status, unsigned times);
+/* The LIST with this number, counted from one, is left unanswered until the
+ * hold is taken away with zero: the client stays where the answers before it
+ * left it, for a case to look at it there. it_stub_logconfig_lists() counts
+ * the LIST as soon as it is held. The stub answers nothing else meanwhile. */
+void     it_stub_hold_logconfig_list(const it_stub *s, unsigned nth);
 /* The fast lane for a mid-run change: the client rewatches within 250ms of
  * a stream ending, where a relist waits for the resync timer. Events are
  * served once and consumed. Keep the list in agreement -- a resync can
