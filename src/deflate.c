@@ -72,9 +72,11 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
 /* How far down a chain to look. The most recent position is the same place
  * in the record before, but it is not always the first in the chain: a key
  * that occurs several times in one record puts those occurrences in front of
- * it. Four steps are a twelfth less work than eight and cost up to one per
- * cent of size on a cluster's own logs; sixteen are a tenth more work for
- * under half a per cent.
+ * it. On this cluster's own Elasticsearch and OTLP bodies, four steps are
+ * 1.5% less work than eight and 4% larger -- 8% on OTLP, whose records carry
+ * the same attribute keys at several places -- and sixteen are 7.5% more
+ * work for 3.4% smaller, nearly all of it OTLP's. A drill's mixed bodies
+ * flatter the shorter chain: 14% less work there, for 2% larger.
  *
  * There is no length at which the looking stops early. A match of sixty-four
  * is not good enough when one of two hundred and fifty-eight is a chain step
@@ -94,16 +96,14 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
  * ended -- the next record has the same shape -- and one that begins
  * somewhere inside is found at the next position that is in, at most a stride
  * further on, and begun from where it really begins: see the main loop.
- * Putting every position in is a hash and two stores a byte, and was two
- * thirds of the encoder's work. With these values it does half to two thirds
- * less, and what comes out is between a third of a per cent and two per cent
- * larger.
+ * Putting every position in is a hash and two stores a byte: on this
+ * cluster's own bodies it takes 3.7 times as long as these values, for the
+ * same size to a tenth of a per cent.
  *
- * The neighbours, each measured against these: a stride of eight is 6% to
- * 15% more work for at most half a per cent of size, and one of thirty-two is
- * 3% to 8% less for as much again the other way; edges of eight are 5% to
- * 13% more work and the same size, edges of two 3% less and a fifth of a per
- * cent larger. */
+ * The neighbours, each measured against these on the same bodies: a stride of
+ * sixteen is 11% more work for 0.4% smaller, and one of sixty-four is 5% less
+ * for 0.3% larger; edges of eight are 17% more work for nothing smaller, edges
+ * of two 8% less and 0.7% larger -- 1.3% on OTLP. */
 #ifndef DF_INSERT_LONG
 #define DF_INSERT_LONG 32u
 #endif
@@ -111,7 +111,7 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
 #define DF_INSERT_EDGE 4u
 #endif
 #ifndef DF_INSERT_STRIDE
-#define DF_INSERT_STRIDE 16u
+#define DF_INSERT_STRIDE 32u
 #endif
 static_assert(DF_INSERT_STRIDE >= 1u, "a stride of nothing does not advance");
 static_assert(DF_INSERT_LONG > 2u * DF_INSERT_EDGE, "a long match has an inside");
