@@ -5,8 +5,13 @@
 # not depend on anyone having clicked Save. Apply both:
 #
 #   kubectl create configmap grafana-dashboards -n monitoring \
-#       --from-file=charts/logagent/files/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
+#       --from-file=charts/logagent/files/dashboards/ --dry-run=client -o yaml | \
+#       kubectl apply --server-side -f -
 #   kubectl apply -f deploy/gke/grafana.yaml
+#
+# Server-side, because the dashboards are more than `kubectl apply` can keep in
+# its last-applied-configuration annotation: an object's annotations may hold
+# 262144 bytes, and applied the plain way the apiserver refuses the ConfigMap.
 #
 #   kubectl -n monitoring port-forward svc/grafana 3000:3000
 #   open http://localhost:3000

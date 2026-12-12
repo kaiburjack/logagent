@@ -1,22 +1,36 @@
 {{- if .Values.grafanaDashboard.enabled }}
-# The agent's dashboard, files/dashboards/logagent.json, for Grafana's
-# dashboard sidecar: its panels pointed at grafanaDashboard.datasourceUid, its
-# times in the viewer's timezone.
+# The agent's dashboards, files/dashboards/, for Grafana's dashboard sidecar:
+# the detailed one, logagent.json, and the one screen for operations,
+# logagent-operations.json. Their panels are pointed at
+# grafanaDashboard.datasourceUid, their times are in the viewer's timezone.
+#
+# A ConfigMap each, and each written without its file's indentation.
+# `kubectl apply`, and whatever applies as it does, keeps the object it applied
+# in an annotation, and an object's annotations may hold 262144 bytes:
+# indented, the detailed dashboard alone is more. scripts/chart-lint.sh holds
+# each rendered ConfigMap to that.
+{{- range $suffix, $file := dict "" "logagent.json" "-operations" "logagent-operations.json" }}
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "logagent.fullname" . }}-dashboard
-  namespace: {{ include "logagent.namespace" . }}
+  name: {{ include "logagent.fullname" $ }}-dashboard{{ $suffix }}
+  namespace: {{ include "logagent.namespace" $ }}
   labels:
-    {{- include "logagent.labels" . | nindent 4 }}
-    {{- with .Values.grafanaDashboard.labels }}
+    {{- include "logagent.labels" $ | nindent 4 }}
+    {{- with $.Values.grafanaDashboard.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
-  {{- with .Values.grafanaDashboard.annotations }}
+  {{- with $.Values.grafanaDashboard.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 data:
-  logagent.json: |-
-    {{- .Files.Get "files/dashboards/logagent.json" | replace "\"uid\": \"prometheus\"" (printf "\"uid\": %s" (toJson .Values.grafanaDashboard.datasourceUid)) | replace "\"timezone\": \"Europe/Berlin\"" "\"timezone\": \"browser\"" | nindent 4 }}
+  {{ $file }}: |-
+    {{- $dashboard := $.Files.Get (printf "files/dashboards/%s" $file) | replace "\"uid\": \"prometheus\"" (printf "\"uid\": %s" (toJson $.Values.grafanaDashboard.datasourceUid)) | replace "\"timezone\": \"Europe/Berlin\"" "\"timezone\": \"browser\"" | fromJson }}
+    {{- if hasKey $dashboard "Error" }}
+    {{- fail (printf "files/dashboards/%s: %s" $file (get $dashboard "Error")) }}
+    {{- end }}
+    {{- toRawJson $dashboard | nindent 4 }}
+{{- end }}
 {{- end }}

@@ -20,6 +20,8 @@
 # a new chart version alone must change no pod template (with the image
 # pinned, by tag or by digest: otherwise the image itself changes, as it
 # should), since a changed pod template rolls every pod for nothing;
+# each dashboard's ConfigMap is small enough for `kubectl apply` to keep in
+# its last-applied-configuration annotation;
 # then helm-unittest runs charts/logagent/tests/*_test.yaml and helm-docs must
 # leave charts/logagent/README.md unchanged (it is regenerated in place, so
 # after a failure the file is up to date and only needs committing).
@@ -136,6 +138,26 @@ for pin in image.tag=1.2.3 "image.digest=sha256:$(printf '%064d' 0)"; do
     fi
   done
 done
+echo "::endgroup::"
+
+echo "::group::each dashboard's ConfigMap fits in the annotation an apply keeps of it"
+# `kubectl apply`, and Argo CD as it applies by default, write the object they
+# applied into the last-applied-configuration annotation, as JSON, and the
+# apiserver refuses an object whose annotations come to more than 262144
+# bytes. Counted here as that JSON is written: every byte of each rendered
+# ConfigMap, one more for each quote and backslash, five more for each of
+# < > &, which Go writes as \u003c and the like.
+tool helm template logagent "$CHART" --namespace logagent --set grafanaDashboard.enabled=true \
+  --show-only templates/grafana-dashboard.yaml > "$WORK/dashboard.yaml"
+if ! LC_ALL=C awk -v max=262144 '
+    function said() { if (name != "") { printf "%s: %d of %d bytes\n", name, n, max; if (n > max) bad = 1 } }
+    /^---$/ { said(); n = 0; name = ""; next }
+    /^  name: / { name = $2 }
+    { n += length($0) + 1; line = $0; n += gsub(/["\\]/, "", line); n += 5 * gsub(/[<>&]/, "", line) }
+    END { said(); exit bad }' "$WORK/dashboard.yaml"; then
+  echo "::error file=$CHART/files/dashboards::a dashboard's ConfigMap is too large to be applied with kubectl apply: its last-applied-configuration annotation would pass 262144 bytes"
+  exit 1
+fi
 echo "::endgroup::"
 
 echo "::group::helm-unittest"

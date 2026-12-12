@@ -242,8 +242,9 @@ prometheusRule:
   labels: {}
 
 grafanaDashboard:
-  # -- A ConfigMap with the agent's Grafana dashboard
-  # (files/dashboards/logagent.json), for Grafana's dashboard sidecar
+  # -- ConfigMaps with the agent's two Grafana dashboards (files/dashboards/:
+  # the detailed `logagent` and the one screen for operations, `logagent
+  # operations`), for Grafana's dashboard sidecar
   enabled: false
   # -- Labels the sidecar looks for
   labels:

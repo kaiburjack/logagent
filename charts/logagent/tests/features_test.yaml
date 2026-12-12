@@ -86,18 +86,43 @@ tests:
         template: prometheusrule.yaml
       - hasDocuments: {count: 0}
         template: grafana-dashboard.yaml
-  - it: ships the dashboard for Grafana's sidecar, on the configured datasource
+  - it: ships the dashboards for Grafana's sidecar, on the configured datasource
     template: grafana-dashboard.yaml
     set:
       grafanaDashboard.enabled: true
       grafanaDashboard.datasourceUid: mimir
       grafanaDashboard.annotations: {grafana_folder: Logging}
     asserts:
+      - hasDocuments: {count: 2}
       - equal: {path: metadata.labels.grafana_dashboard, value: "1"}
       - equal: {path: metadata.annotations.grafana_folder, value: Logging}
-      - matchRegex: {path: 'data["logagent.json"]', pattern: '"uid": "mimir"'}
-      - notMatchRegex: {path: 'data["logagent.json"]', pattern: '"uid": "prometheus"'}
-      - matchRegex: {path: 'data["logagent.json"]', pattern: '"timezone": "browser"'}
+      - equal: {path: metadata.name, value: rel-logagent-dashboard}
+        documentIndex: 0
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '"uid":"logagent"'}
+        documentIndex: 0
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '"uid":"mimir"'}
+        documentIndex: 0
+      - notMatchRegex: {path: 'data["logagent.json"]', pattern: '"uid": ?"prometheus"'}
+        documentIndex: 0
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '"timezone":"browser"'}
+        documentIndex: 0
+      # One line: see the template's header, and scripts/chart-lint.sh for its size.
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '^\{"annotations":.*\}$'}
+        documentIndex: 0
+      - notMatchRegex: {path: 'data["logagent.json"]', pattern: '\n'}
+        documentIndex: 0
+      - equal: {path: metadata.name, value: rel-logagent-dashboard-operations}
+        documentIndex: 1
+      - matchRegex: {path: 'data["logagent-operations.json"]', pattern: '"uid":"logagent-operations"'}
+        documentIndex: 1
+      - matchRegex: {path: 'data["logagent-operations.json"]', pattern: '"uid":"mimir"'}
+        documentIndex: 1
+      - notMatchRegex: {path: 'data["logagent-operations.json"]', pattern: '"uid": ?"prometheus"'}
+        documentIndex: 1
+      - matchRegex: {path: 'data["logagent-operations.json"]', pattern: '"timezone":"browser"'}
+        documentIndex: 1
+      - notMatchRegex: {path: 'data["logagent-operations.json"]', pattern: '\n'}
+        documentIndex: 1
   - it: binds the control plane's roles to an existing ServiceAccount
     set:
       controlPlane.enabled: true

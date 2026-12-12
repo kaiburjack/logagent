@@ -4194,6 +4194,63 @@ the newcomer is closed unanswered. Each of these is counted in
 held, and a probe that came then was turned away with the rest. A connection answered and
 closed, or closed by its peer, is not counted.
 
+## Alerts and dashboards
+
+The chart carries alert rules and two Grafana dashboards, off until asked for:
+`prometheusRule.enabled` for the rules, as a PrometheusRule, and `grafanaDashboard.enabled` for
+the dashboards, as ConfigMaps for Grafana's sidecar. Without the chart they are
+`charts/logagent/files/prometheus-rules.yaml`, an ordinary rule file, and the JSON in
+`charts/logagent/files/dashboards/`.
+
+Every alert is a `warning`, carries the `pod` it is about where there is one, and says in its
+description what it means and what to look at:
+
+| Alert | Fires when |
+|---|---|
+| `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then |
+| `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise |
+| `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes |
+| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes |
+| `LogagentPodCacheFull` | a pod found no room in a pod cache (`max_pods`) |
+| `LogagentRecordsDropped` | a sink discarded records its destination will never take |
+| `LogagentRecordsLostToMemory` | records were discarded for want of memory |
+| `LogagentSinkFailing` | requests to a sink have failed for ten minutes |
+| `LogagentSinkMisconfigured` | they fail as `resolve`, `tls` or `auth`, which waiting does not mend, for five minutes |
+| `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes |
+| `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes |
+| `LogagentBacklogAbandoned` | deleted files were let go unread (`input.max_deleted_bytes`) |
+| `LogagentPositionsNotWritten` | the positions file could not be written |
+| `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |
+| `LogagentPositionsNotRead` | a start found no positions to go by and is sending files again; for the hour after it |
+| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes |
+| `LogagentLogFilesUnreadable` | log files could not be opened or read |
+| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes |
+| `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules |
+| `LogagentRestarting` | a process has started three times in half an hour |
+| `LogagentStalled` | a process was not running for more than ten seconds of ten minutes |
+| `LogagentConfigNotApplied` | a reload was refused five minutes ago and none has been applied since |
+| `LogagentLogConfigRejected` | the control plane has held a LogConfig resource to be invalid for ten minutes |
+| `LogagentPushedRulesRefused` | agents refused an override or LogConfig document the control plane pushed |
+| `LogagentLogConfigLeftOut` | agents have left LogConfig resources out of what they hold, for ten minutes |
+| `LogagentSandboxUnavailable` | a sandbox layer that was asked for is not there, for five minutes |
+
+None of them fires for a node whose agent is not running at all: a scrape that finds nothing is
+the scraper's to report, as `up == 0` or as a DaemonSet with fewer pods ready than nodes.
+
+*logagent operations* is the dashboard to keep open. It is one screen of twelve numbers, three
+charts and a table: what is delivered, what was lost, how late and how far behind the agents
+are, and how many of them are unwell, have an old view of the cluster, trouble with files, or
+configuration that is not applied. A number is green while it is as it should be and amber or
+red on the conditions the alerts above fire on, mostly without their wait; each says in its
+description what it counts and which alerts are its own. Every alert's condition is behind one
+of the numbers, so the screen says what is wrong where no rules are loaded too. The table at
+its foot lists the alerts that are firing, which it can only where the rules are loaded into
+the Prometheus the dashboard reads.
+
+*logagent* is the dashboard to go to from there: every metric the agent has, in rows by
+subject, with what each means and what to do about it in the panel's description. The two link
+to each other and keep the time range and the node selected.
+
 ## Command-line overrides
 
 Flags win over the file and survive reloads, which is what someone debugging with `-l debug`

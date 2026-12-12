@@ -123,6 +123,16 @@ Build, unit suite plain, under ASan, as static arm64 and as amd64 under the
 emulator, the analyzers, the fuzz replay, and the integration suite against the
 glibc and the static musl agent; one line a pass.
 
+## rules-test.sh -- the alert rules and the operations dashboard (workstation)
+
+`sh tools/perf/rules-test.sh` -- promtool, from the Prometheus image, checks
+`charts/logagent/files/prometheus-rules.yaml` and runs two tests against it.
+`rules-test.yaml` is made-up series and the alerts that must and must not come
+of them. `dashboard-test.py` writes the other from the operations dashboard's
+own queries and thresholds: a case for every alert, in which that alert fires,
+the number that stands for it has left green, and every other alert and number
+has not.
+
 ## coverage.sh -- what the tests run (builder)
 
 `coverage.sh [itest filter]` -- clang's source-based coverage of `src/` over

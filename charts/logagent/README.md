@@ -151,7 +151,9 @@ end log collection mid-batch instead of showing a regression on the memory graph
 Every pod serves Prometheus metrics on `/metrics` (`telemetry.port`). Choose one way to scrape:
 the `prometheus.io/*` pod annotations (`metrics.podAnnotations`, on by default), or
 `serviceMonitor.enabled` for the Prometheus Operator. `prometheusRule.enabled` adds the
-agent's alerts and `grafanaDashboard.enabled` its dashboard, for Grafana's sidecar.
+agent's alerts and `grafanaDashboard.enabled` its two dashboards, for Grafana's sidecar:
+*logagent operations* is one screen that says whether anything is wrong, on the conditions the
+alerts fire on, and *logagent* is every metric the agent has, row by row, for finding out why.
 
 ## Requirements
 
@@ -211,7 +213,7 @@ Kubernetes: `>=1.30.0-0`
 | fullnameOverride | string | `""` | Override the full resource name prefix |
 | grafanaDashboard.annotations | object | `{}` | Annotations, e.g. `grafana_folder` for the sidecar's folder |
 | grafanaDashboard.datasourceUid | string | `"prometheus"` | The uid of the Prometheus datasource the panels query (kube-prometheus-stack provisions `prometheus`) |
-| grafanaDashboard.enabled | bool | `false` | A ConfigMap with the agent's Grafana dashboard (files/dashboards/logagent.json), for Grafana's dashboard sidecar |
+| grafanaDashboard.enabled | bool | `false` | ConfigMaps with the agent's two Grafana dashboards (files/dashboards/: the detailed `logagent` and the one screen for operations, `logagent operations`), for Grafana's dashboard sidecar |
 | grafanaDashboard.labels | object | `{"grafana_dashboard":"1"}` | Labels the sidecar looks for |
 | hostPaths.logs | string | `"/var/log"` | Node directory holding the container logs, mounted read-only at the same path (`config.input.pods_dir` must be below it) |
 | hostPaths.positions | string | `""` | Node directory for the agent's read positions, which survive restarts and upgrades (default: `/var/lib/logagent/<namespace>-<fullname>`, so two releases on one node never share a position file) |

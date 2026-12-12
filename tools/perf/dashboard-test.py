@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Writes promtool's test of the operations dashboard's numbers, on stdout.
+
+    python3 tools/perf/dashboard-test.py [dashboard.json] > tools/perf/data/dashboard-test.yaml
+
+tools/perf/rules-test.sh runs this and then promtool. The queries are read out
+of charts/logagent/files/dashboards/logagent-operations.json, so what is tested
+is what the dashboard asks; the thresholds are read there too, and a number is
+"not green" from its second threshold on.
+
+A case is three processes -- agents a and b, control plane c -- that are well,
+with one thing made wrong for a. It names the alerts that must be firing an
+hour and a half in, and the numbers that must have left green by then; every
+other alert must be silent, every other number green, and the table of firing
+alerts must list those alerts and no other. Each alert has a case of its own,
+which is how "every alert's condition is behind one of the numbers" is held
+to.
+"""
+import json
+import sys
+
+DASHBOARD = sys.argv[1] if len(sys.argv) > 1 else 'charts/logagent/files/dashboards/logagent-operations.json'
+RULES = '../../../charts/logagent/files/prometheus-rules.yaml'
+AT = '90m'
+PODS = {'a': 'node="n1", role="agent"', 'b': 'node="n2", role="agent"',
+        'c': 'node="n1", role="control_plane"'}
+MIB = 1024 * 1024
+
+
+def s(name, pod, more=''):
+    """One series of a process, with the labels a scrape gives all of them."""
+    return '%s{pod="%s", %s%s}' % (name, pod, PODS[pod], ', ' + more if more else '')
+
+
+FLAT0, RISING = '0+0x120', '0+60x120'
+# A process that started again an hour in; and the value it had from then.
+AGAIN = '0+0x59 3600+0x60'
+
+
+def then(value):
+    return '0+0x59 %d+0x60' % value
+
+
+def well():
+    w = {}
+    for p in PODS:
+        w[s('logagent_start_time_seconds', p)] = FLAT0
+        w[s('logagent_config_last_reload_successful', p)] = '1+0x120'
+        w[s('logagent_loop_stalled_ms_total', p)] = FLAT0
+        w[s('logagent_sandbox_info', p, 'layer="landlock", state="in_force"')] = '1+0x120'
+        w[s('logagent_sandbox_info', p, 'layer="seccomp", state="off"')] = '1+0x120'
+    for p in ('a', 'b'):
+        w[s('logagent_sink_sent_total', p, 'sink="loki"')] = '0+600x120'
+        w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="rejected"')] = FLAT0
+        # Read again by the next start, and what the configuration asked for:
+        # neither is a loss.
+        w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="shutdown"')] = RISING
+        w[s('logagent_records_dropped_total', p, 'reason="routing_rule"')] = RISING
+        w[s('logagent_records_dropped_total', p, 'reason="out_of_memory"')] = FLAT0
+        w[s('logagent_deleted_bytes_abandoned_total', p)] = FLAT0
+        w[s('logagent_bytes_gone_undelivered_total', p)] = FLAT0
+        w[s('logagent_sink_delay_seconds', p, 'sink="loki"')] = '2+0x120'
+        w[s('logagent_unread_bytes', p)] = '4096+0x120'
+        w[s('logagent_sink_errors_total', p, 'sink="loki", kind="server"')] = FLAT0
+        w[s('logagent_sink_errors_total', p, 'sink="loki", kind="auth"')] = FLAT0
+        w[s('logagent_cp_client_stale_seconds', p)] = '5+0x120'
+        w[s('logagent_file_open_errors_total', p)] = FLAT0
+        w[s('logagent_read_errors_total', p)] = FLAT0
+        w[s('logagent_watch_errors_total', p)] = FLAT0
+        w[s('logagent_file_limit_hits_total', p)] = FLAT0
+        w[s('logagent_files_deferred', p)] = FLAT0
+        w[s('logagent_checkpoint_write_failures_total', p)] = FLAT0
+        w[s('logagent_reread_bytes_total', p, 'why="no_positions"')] = FLAT0
+        # A file that was replaced under its name: sent again, and no trouble.
+        w[s('logagent_reread_bytes_total', p, 'why="another_file"')] = '500+0x120'
+        w[s('logagent_logconfig_resources_left_out', p)] = FLAT0
+        w[s('logagent_overlay_errors_total', p)] = FLAT0
+        w[s('logagent_logconfig_errors_total', p)] = FLAT0
+        w[s('logagent_resident_memory_bytes', p)] = '4000000+0x120'
+    w[s('logagent_k8s_stale_seconds', 'c')] = '10+0x120'
+    w[s('logagent_cp_logconfig_stale_seconds', 'c')] = '10+0x120'
+    w[s('logagent_k8s_pods_refused_total', 'c')] = FLAT0
+    w[s('logagent_cp_connects_denied_total', 'c')] = FLAT0
+    w[s('logagent_cp_logconfigs_rejected', 'c')] = FLAT0
+    # A control plane holds every pod of the cluster: its memory is not an
+    # agent's, and the number is the agents'.
+    w[s('logagent_resident_memory_bytes', 'c')] = '50000000+0x120'
+    return w
+
+
+# (name, what is wrong, the alerts firing, the numbers not green)
+CASES = [
+    ('all is well', {}, [], []),
+    ('a sink discards records',
+     {s('logagent_sink_dropped_total', 'a', 'sink="loki", reason="rejected"'): RISING},
+     ['RecordsDropped'], ['Lost']),
+    ('no memory for records',
+     {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory"'): RISING},
+     ['RecordsLostToMemory'], ['Lost']),
+    ('deleted files let go unread',
+     {s('logagent_deleted_bytes_abandoned_total', 'a'): RISING},
+     ['BacklogAbandoned'], ['Lost unread']),
+    ('a start finds files gone',
+     {s('logagent_start_time_seconds', 'a'): AGAIN,
+      s('logagent_bytes_gone_undelivered_total', 'a'): then(4096)},
+     ['LogsGoneUndelivered'], ['Lost unread']),
+    # What a start found stays on its counters for as long as it runs: it is
+    # news for the hour after, and on the dashboard while the start is in view.
+    ('files a start found gone, long ago',
+     {s('logagent_bytes_gone_undelivered_total', 'a'): '4096+0x120'},
+     [], []),
+    ('a start without its positions, long ago',
+     {s('logagent_reread_bytes_total', 'a', 'why="no_positions"'): '1000000+0x120'},
+     [], []),
+    ('records wait a minute and a half',
+     {s('logagent_sink_delay_seconds', 'a', 'sink="loki"'): '100+0x120'},
+     [], ['Oldest waiting']),
+    ('records wait past five minutes',
+     {s('logagent_sink_delay_seconds', 'a', 'sink="loki"'): '400+0x120'},
+     ['LogsLate'], ['Oldest waiting']),
+    ('a backlog that holds',
+     {s('logagent_unread_bytes', 'a'): '%d+0x120' % (20 * MIB)},
+     [], ['Unread backlog']),
+    ('a backlog that grows',
+     {s('logagent_unread_bytes', 'a'): '%d+%dx120' % (70 * MIB, MIB)},
+     ['BacklogGrowing'], ['Unread backlog']),
+    ('a destination that is down',
+     {s('logagent_sink_errors_total', 'a', 'sink="loki", kind="server"'): RISING},
+     ['SinkFailing'], ['Sinks failing']),
+    ('a destination that refuses the credentials',
+     {s('logagent_sink_errors_total', 'a', 'sink="loki", kind="auth"'): RISING},
+     ['SinkFailing', 'SinkMisconfigured'], ['Sinks failing']),
+    ('a process that keeps starting',
+     {s('logagent_start_time_seconds', 'a'): '0+0x59 3600+0x4 3900+0x4 4200+0x4 4500+0x4 4800+0x40'},
+     ['Restarting'], ['Processes/unwell']),
+    ('a process that is not running',
+     {s('logagent_loop_stalled_ms_total', 'a'): '0+3000x120'},
+     ['Stalled'], ['Processes/unwell']),
+    ('a sandbox layer that is not there',
+     {s('logagent_sandbox_info', 'a', 'layer="seccomp", state="off"'): None,
+      s('logagent_sandbox_info', 'a', 'layer="seccomp", state="unavailable"'): '1+0x120'},
+     ['SandboxUnavailable'], ['Processes/unwell']),
+    ('a pod watch gone quiet',
+     {s('logagent_k8s_stale_seconds', 'c'): '400+0x120'},
+     ['EnrichmentStale'], ['Metadata trouble']),
+    ('the LogConfig watch gone quiet',
+     {s('logagent_cp_logconfig_stale_seconds', 'c'): '400+0x120'},
+     ['LogConfigStale'], ['Metadata trouble']),
+    ('an agent that hears nothing from the control plane',
+     {s('logagent_cp_client_stale_seconds', 'a'): '400+0x120'},
+     ['ControlPlaneStale'], ['Metadata trouble']),
+    ('a pod cache with no room',
+     {s('logagent_k8s_pods_refused_total', 'c'): RISING},
+     ['PodCacheFull'], ['Metadata trouble']),
+    ('a control plane that refuses agents',
+     {s('logagent_cp_connects_denied_total', 'c'): RISING},
+     ['ControlPlaneRefusing'], ['Metadata trouble']),
+    ('log files that cannot be opened',
+     {s('logagent_file_open_errors_total', 'a'): RISING},
+     ['LogFilesUnreadable'], ['File trouble']),
+    ('log files that cannot be read',
+     {s('logagent_read_errors_total', 'a'): RISING},
+     ['LogFilesUnreadable'], ['File trouble']),
+    ('watches that cannot be set',
+     {s('logagent_watch_errors_total', 'a'): RISING},
+     ['WatchesFailing'], ['File trouble']),
+    ('as many files open as may be',
+     {s('logagent_file_limit_hits_total', 'a'): RISING},
+     ['FileLimitReached'], ['File trouble']),
+    # Files wait for a moment whenever a pod starts: the alert is still
+    # pending, and the table of firing alerts has no row for it.
+    ('files held unread for five minutes',
+     {s('logagent_files_deferred', 'a'): '0+0x84 3+0x35'},
+     [], []),
+    ('files held unread',
+     {s('logagent_files_deferred', 'a'): '3+0x120'},
+     ['FilesWaiting'], ['File trouble']),
+    ('a positions file that cannot be written',
+     {s('logagent_checkpoint_write_failures_total', 'a'): RISING},
+     ['PositionsNotWritten'], ['File trouble']),
+    ('a start without its positions',
+     {s('logagent_start_time_seconds', 'a'): AGAIN,
+      s('logagent_reread_bytes_total', 'a', 'why="no_positions"'): then(1000000)},
+     ['PositionsNotRead'], ['File trouble']),
+    ('a reload that was refused',
+     {s('logagent_config_last_reload_successful', 'a'): '0+0x120'},
+     ['ConfigNotApplied'], ['Config not applied']),
+    ('a LogConfig held to be invalid',
+     {s('logagent_cp_logconfigs_rejected', 'c'): '2+0x120'},
+     ['LogConfigRejected'], ['Config not applied']),
+    ('a pushed override refused',
+     {s('logagent_overlay_errors_total', 'a'): RISING},
+     ['PushedRulesRefused'], ['Config not applied']),
+    ('a pushed LogConfig document refused',
+     {s('logagent_logconfig_errors_total', 'a'): RISING},
+     ['PushedRulesRefused'], ['Config not applied']),
+    ('a LogConfig left out',
+     {s('logagent_logconfig_resources_left_out', 'a'): '1+0x120'},
+     ['LogConfigLeftOut'], ['Config not applied']),
+    ('an agent near its memory budget',
+     {s('logagent_resident_memory_bytes', 'a'): '30000000+0x120'},
+     [], ['Memory, top agent']),
+]
+# The table of firing alerts, in the case that fires two for one sink: a row
+# an alert, a pod and a sink, whose value is when it began, in milliseconds.
+TABLE_CASE = 'a destination that refuses the credentials'
+TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki"}',
+              '{alertname="LogagentSinkMisconfigured", pod="a", sink="loki"}']
+TABLE_SINCE = 60000
+
+
+def grafana(expr):
+    for var, value in (('$__rate_interval', '2m'), ('$__range_s', '3600'), ('$__range', '1h'),
+                       ('$node', '.*')):
+        expr = expr.replace(var, value)
+    return expr
+
+
+def numbers(dashboard):
+    """Every number that has a colour to leave green for: (name, query, from where)."""
+    out = []
+    for panel in dashboard['panels']:
+        if panel['type'] != 'stat':
+            continue
+        for t in panel['targets']:
+            steps = panel['fieldConfig']['defaults']['thresholds']['steps']
+            for o in panel['fieldConfig']['overrides']:
+                if o['matcher'] == {'id': 'byName', 'options': t.get('legendFormat')}:
+                    steps = next(p['value']['steps'] for p in o['properties'] if p['id'] == 'thresholds')
+            if len(steps) < 2:
+                continue
+            name = panel['title'] + ('/' + t['legendFormat'] if len(panel['targets']) > 1 else '')
+            out.append((name, grafana(t['expr']), steps[1]['value']))
+    return out
+
+
+def block(text, indent):
+    return ''.join(' ' * indent + line + '\n' for line in text.split('\n'))
+
+
+def main():
+    dashboard = json.load(open(DASHBOARD))
+    tiles = numbers(dashboard)
+    table = grafana(next(p for p in dashboard['panels'] if p['type'] == 'table')['targets'][0]['expr'])
+    names = [n for n, _, _ in tiles]
+    rules = open('charts/logagent/files/prometheus-rules.yaml').read()
+    out = ['# Written by tools/perf/dashboard-test.py from %s.\n' % DASHBOARD,
+           'rule_files:\n  - %s\nevaluation_interval: 1m\n\ntests:\n' % RULES]
+    covered = set()
+    for name, wrong, alerts, amber in CASES:
+        for a in alerts:
+            if '- alert: Logagent%s\n' % a not in rules:
+                sys.exit('%s: no alert Logagent%s in the rules' % (name, a))
+        for n in amber:
+            if n not in names:
+                sys.exit('%s: no number "%s" on the dashboard; it has %s' % (name, n, names))
+        covered.update(alerts)
+        amber = set(amber) | ({'Alerts firing'} if alerts else set())
+        series = well()
+        for key, values in wrong.items():
+            if values is None:
+                del series[key]
+            else:
+                series[key] = values
+        out.append('  # %s\n  - interval: 1m\n    input_series:\n' % name)
+        for key in sorted(series):
+            out.append("      - series: '%s'\n        values: '%s'\n" % (key, series[key]))
+        out.append('    promql_expr_test:\n')
+        out.append('      - expr: group by (alertname) (ALERTS{alertstate="firing"})\n'
+                   '        eval_time: %s\n' % AT)
+        if alerts:
+            out.append('        exp_samples:\n')
+            for a in sorted(alerts):
+                out.append("          - labels: '{alertname=\"Logagent%s\"}'\n            value: 1\n" % a)
+        for n, expr, at in tiles:
+            out.append('      # %s\n      - expr: |\n%s' % (n, block('(\n%s\n) >= bool %r' % (expr, at), 10)))
+            out.append("        eval_time: %s\n        exp_samples:\n          - labels: '{}'\n"
+                       "            value: %d\n" % (AT, 1 if n in amber else 0))
+        # The table lists the alerts that are firing, and no other.
+        out.append('      - expr: |\n%s        eval_time: %s\n'
+                   % (block('group by (alertname) (\n%s\n)' % table, 10), AT))
+        if alerts:
+            out.append('        exp_samples:\n')
+            for a in sorted(alerts):
+                out.append("          - labels: '{alertname=\"Logagent%s\"}'\n            value: 1\n" % a)
+        if name == TABLE_CASE:
+            out.append('      - expr: |\n%s        eval_time: %s\n        exp_samples:\n' % (block(table, 10), AT))
+            for row in TABLE_ROWS:
+                out.append("          - labels: '%s'\n            value: %d\n" % (row, TABLE_SINCE))
+        out.append('\n')
+    every = set(line.split('Logagent', 1)[1] for line in rules.split('\n') if '- alert: Logagent' in line)
+    if every - covered:
+        sys.exit('alerts with no case here: %s' % ', '.join(sorted(every - covered)))
+    sys.stdout.write(''.join(out))
+
+
+if __name__ == '__main__':
+    main()

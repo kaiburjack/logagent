@@ -151,7 +151,9 @@ end log collection mid-batch instead of showing a regression on the memory graph
 Every pod serves Prometheus metrics on `/metrics` (`telemetry.port`). Choose one way to scrape:
 the `prometheus.io/*` pod annotations (`metrics.podAnnotations`, on by default), or
 `serviceMonitor.enabled` for the Prometheus Operator. `prometheusRule.enabled` adds the
-agent's alerts and `grafanaDashboard.enabled` its dashboard, for Grafana's sidecar.
+agent's alerts and `grafanaDashboard.enabled` its two dashboards, for Grafana's sidecar:
+*logagent operations* is one screen that says whether anything is wrong, on the conditions the
+alerts fire on, and *logagent* is every metric the agent has, row by row, for finding out why.
 
 {{ template "chart.requirementsSection" . }}
 
