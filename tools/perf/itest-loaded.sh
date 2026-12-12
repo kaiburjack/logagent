@@ -26,7 +26,12 @@ while [ "$i" -lt "$LOAD" ]; do
     pids="$pids $!"
     i=$((i + 1))
 done
-trap 'kill $pids 2>/dev/null' EXIT INT TERM
+# Waited for as well as stopped: the builder's first process collects nobody,
+# and a loop this script left behind would hold a process id until the pod
+# is restarted.
+# shellcheck disable=SC2086 # the ids are words
+trap 'kill $pids 2>/dev/null; wait $pids 2>/dev/null' EXIT
+trap 'exit 130' INT TERM
 
 r=1
 bad=0
