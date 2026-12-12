@@ -87,6 +87,29 @@ cannot fail is not a TLS client.
 `scripts/repro.sh` runs one agent against a synthetic tree and prints its log, for when a
 scenario fails and you want to see why.
 
+## Loading the agents
+
+The Spring Boot application logs when it is called, and `deploy/dev/loadgen` calls it; that is
+the realistic load, and an expensive one, since an application spends far more on a request than
+on the line it writes about it. To see what the agents do with many lines, and little else
+happening on their nodes, there is `deploy/dev/loggen`: one small program that writes the same
+lines at a rate it is given, and a Deployment that runs it out of the working tree, as the
+agents are run.
+
+```sh
+scripts/devpod.sh run make                             # build/loggen, beside the agent
+kubectl apply -f deploy/dev/loggen/loggen.yaml         # no replicas: nothing is written yet
+kubectl -n demo scale deploy/loggen --replicas=5       # a pod a node, 1000 lines a second each
+kubectl -n demo set env deploy/loggen RATE=20000       # lines a second, each pod
+kubectl -n demo set env deploy/loggen FORMAT=json LINE_BYTES=1024
+kubectl -n demo scale deploy/loggen --replicas=0       # quiet again
+```
+
+`FORMAT` is `spring`, `json` or `logfmt`. Every line ends in its number, `seq`, counted from 1 by
+each pod, so what arrived can be held against what was written; and once a minute a pod writes
+how many lines it wrote and the processor time that took. `loggen.yaml` says how to put every
+replica on one node, and `loggen.c` what else can be set.
+
 ## Layout
 
 ```

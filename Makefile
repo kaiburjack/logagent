@@ -395,11 +395,19 @@ override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
         analyze-tidy fuzz fuzz-build fuzz-merge fuzz-regress valgrind leakdrill \
         static static-amd64 static-arm64 test-amd64 test-arm64 test-noh2 native-static clean
 
-all: $(BIN)
+all: $(BIN) $(BUILD)/loggen
 
 $(BIN): $(OBJ) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# The development cluster's log line generator, deploy/dev/loggen: one file
+# and none of the agent's. Built with the agent because it is run the way the
+# development agents are, out of this tree, so that a node's build/loggen is
+# as current as its build/logagent; and under the agent's warnings.
+$(BUILD)/loggen: deploy/dev/loggen/loggen.c
+	@mkdir -p $(@D)
+	$(CC) -D_GNU_SOURCE -std=c2y -O2 -g $(WARNINGS) -o $@ $<
 
 $(BUILD)/%.o: src/%.c
 	@mkdir -p $(@D)

@@ -1,0 +1,89 @@
+# Log lines at a set rate, for next to no processor time: what to load an
+# agent with when the agent is what is being looked at.
+#
+# The other way to make this cluster log is deploy/dev/loadgen driving the
+# gateway, and it costs what an application costs: a processor and more in
+# each gateway for a few thousand lines a second, on the node whose agent is
+# being watched. loggen (loggen.c, beside this file) writes the gateway's
+# lines and does nothing else.
+#
+# It runs out of the working tree, as the development agents do: `make` in the
+# builder leaves it at build/loggen, and the pod needs no image of its own.
+#
+#   scripts/devpod.sh run make
+#   kubectl apply -f deploy/dev/loggen/loggen.yaml
+#
+# Nothing is written until it is asked for -- the Deployment has no replicas,
+# because a generator left running fills Loki's and Elasticsearch's disks for
+# as long as nobody remembers it:
+#
+#   kubectl -n demo scale deploy/loggen --replicas=1       # 1000 lines a second
+#   kubectl -n demo set env deploy/loggen RATE=20000       # each replica
+#   kubectl -n demo set env deploy/loggen FORMAT=json LINE_BYTES=1024
+#   kubectl -n demo scale deploy/loggen --replicas=5       # a pod a node
+#   kubectl -n demo scale deploy/loggen --replicas=0       # and quiet again
+#
+# RATE, FORMAT (spring, json, logfmt), LINE_BYTES, TICK_MS, STATS_SECS and SECS
+# are described at the top of loggen.c. Every line ends in seq=<n>, counted
+# from 1 by each pod, and once a minute a pod writes how many lines it wrote
+# and the processor time that took.
+#
+# Replicas spread over the nodes, so five of them load five agents alike. To
+# load one agent instead, name its node:
+#
+#   kubectl -n demo patch deploy/loggen --type merge \
+#       -p '{"spec":{"template":{"spec":{"nodeName":"logagent-worker4"}}}}'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loggen
+  namespace: demo
+spec:
+  replicas: 0
+  selector:
+    matchLabels: {app: loggen}
+  template:
+    metadata:
+      labels: {app: loggen}
+      annotations:
+        # No sidecar: this is about the lines, and a proxy beside it would
+        # write its own.
+        sidecar.istio.io/inject: "false"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: loggen}
+      # It stops at SIGTERM, between two lines.
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: loggen
+          # Only for its C library, as with the agent in agent.yaml; and not
+          # pulled, for the same reason as there.
+          image: gcr.io/distroless/base-nossl-debian13:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/work/build/loggen"]
+          env:
+            - {name: RATE, value: "1000"}
+            - {name: FORMAT, value: spring}
+            # FORMAT=spring writes local time with its offset, as Spring Boot does.
+            - {name: TZ, value: Europe/Berlin}
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work, readOnly: true}
+      volumes:
+        - name: work
+          hostPath: {path: /work, type: Directory}
