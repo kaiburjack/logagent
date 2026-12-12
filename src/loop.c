@@ -60,6 +60,12 @@ struct evloop {
      * process was not running for: see loop_stalled_ms(). */
     uint64_t     looked_ms;
     uint64_t     stalled_ms;
+    /* When the last wait ended, once one has, and the stretches since a
+     * wait's end that ran past each of LOOP_SLOW_MS before the next wait
+     * began: see loop_slow_turns(). */
+    uint64_t     woke_ms;
+    bool         woke;
+    uint64_t     slow[_Countof(LOOP_SLOW_MS)];
 };
 
 /* A gap between two looks at the clock longer than what was expected of it
@@ -298,6 +304,32 @@ uint64_t loop_stalled_ms(const evloop *l)
     return l->stalled_ms;
 }
 
+uint64_t loop_slow_turns(const evloop *l, size_t bound)
+{
+    return bound < _Countof(l->slow) ? l->slow[bound] : 0;
+}
+
+/* A wait ended at `now`: what runs from here to the next wait is one
+ * stretch. */
+static void woke(evloop *l, uint64_t now)
+{
+    l->woke_ms = now;
+    l->woke    = true;
+}
+
+/* The next wait begins: the stretch since the last one ended is over, and
+ * counted under every bound it ran past. Before the first wait there is no
+ * stretch -- that is the start, with nothing listening yet. */
+static void turn_done(evloop *l)
+{
+    if (!l->woke)
+        return;
+    uint64_t ran = l->now_ms > l->woke_ms ? l->now_ms - l->woke_ms : 0;
+    for (size_t i = 0; i < _Countof(LOOP_SLOW_MS); i++)
+        if (ran > LOOP_SLOW_MS[i])
+            l->slow[i]++;
+}
+
 uint64_t loop_now_ms(const evloop *l)
 {
     return l->now_ms;
@@ -390,11 +422,16 @@ int loop_run_once(evloop *l, int max_wait_ms)
     /* Waiting, and so not CPU -- which is the point of separating it. How
      * long is the clock's to say: the unit tests' stopped clock waits for
      * nothing and, when nothing came, moves on by the wait instead (mono.h). */
+    turn_done(l);
     phase_switch(PHASE_IDLE);
     int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, mono_wait_ms(timeout));
     if (n < 0) {
-        if (errno == EINTR)
+        if (errno == EINTR) {
+            /* A wait all the same, however it ended: what it took is not
+             * the next stretch's. */
+            woke(l, now_mono_ms());
             return 0;
+        }
         log_error("epoll_wait failed: %s", strerror(errno));
         return -1;
     }
@@ -403,6 +440,7 @@ int loop_run_once(evloop *l, int max_wait_ms)
 
     l->now_ms = now_mono_ms();
     looked(l, l->now_ms, timeout > 0 ? (uint64_t)timeout : 0);
+    woke(l, l->now_ms);
 
     /* Each batch gets a number and every registration remembers the batch it
      * was made in. An event in this array can only belong to a registration

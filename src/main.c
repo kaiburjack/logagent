@@ -223,6 +223,8 @@ struct agent {
         metric *rss;
         metric *loop_timers;
         metric *loop_fds;
+        metric *loop_stalled;
+        metric *loop_slow[_Countof(LOOP_SLOW_MS)];
         metric *cpu_ms;
         metric *instructions;
         metric *phase[PHASE_COUNT];
@@ -1989,6 +1991,31 @@ static bool enter_sandbox(agent *a)
     char what[48];
     sandbox_describe(&r, what, sizeof(what));
     log_info("sandbox: %s", what);
+
+    /* The same, for whoever asks a fleet rather than one pod's first lines:
+     * which layers each process is in and, of one it is not in, whether
+     * that was chosen or is what the node had to offer. */
+    metric_family *info = metrics_definev(
+        "logagent_sandbox_info", METRIC_GAUGE,
+        "The state of each layer of the process sandbox, always 1. `in_force`; `off`, turned "
+        "off under security in the configuration; or `unavailable`, asked for and not to be "
+        "had from this kernel or under this container runtime, so that the process runs "
+        "without it. `abi` is the Landlock ABI in force, which decides what Landlock restricts.",
+        (const char *[]){ "layer", "state", "abi" }, 3);
+    char abi[12];
+    snprintf(abi, sizeof(abi), "%d", r.landlock_abi);
+    const char *landlock[3] = { "landlock",
+                                !a->sandbox.landlock ? "off"
+                                : r.landlock_abi > 0 ? "in_force"
+                                                     : "unavailable",
+                                r.landlock_abi > 0 ? abi : nullptr };
+    const char *seccomp[3]  = { "seccomp",
+                                !a->sandbox.seccomp ? "off"
+                                : r.seccomp         ? "in_force"
+                                                    : "unavailable",
+                                nullptr };
+    metric_set(metrics_seriesv(info, landlock, 3), 1);
+    metric_set(metrics_seriesv(info, seccomp, 3), 1);
     return true;
 }
 
@@ -2451,6 +2478,9 @@ static void sample_gauges(void *ud)
     metric_set(a->m.rss, read_rss_bytes());
     metric_set(a->m.loop_timers, loop_timers_held(a->loop));
     metric_set(a->m.loop_fds, loop_fds_watched(a->loop));
+    metric_set(a->m.loop_stalled, loop_stalled_ms(a->loop));
+    for (size_t i = 0; i < _Countof(LOOP_SLOW_MS); i++)
+        metric_set(a->m.loop_slow[i], loop_slow_turns(a->loop, i));
     metric_set(a->m.cpu_ms, cpustat_cpu_ms());
     for (int p = 0; p < PHASE_COUNT; p++)
         metric_set(a->m.phase[p], phase_ns[p] / 1000000u);
@@ -2801,6 +2831,26 @@ static void register_metrics(agent *a)
                        "inotify and signal descriptors.",
                        nullptr),
         nullptr);
+    a->m.loop_stalled = metrics_series(
+        metrics_define("logagent_loop_stalled_ms_total", METRIC_COUNTER,
+                       "Milliseconds the process was not running when its event loop expected "
+                       "to be: each gap of over a second between two of the loop's looks at the "
+                       "clock that neither its work nor its wait accounts for -- a call that "
+                       "blocked, a process stopped or frozen, a node that gave it no CPU. "
+                       "Nothing is read, sent or answered in that time, a probe included.",
+                       nullptr),
+        nullptr);
+    metric_family *slow = metrics_define(
+        "logagent_loop_slow_turns_total", METRIC_COUNTER,
+        "Times the event loop ran for longer than `over` between two waits for events: its "
+        "callbacks, timers and reading in one stretch, in which no connection is answered -- "
+        "a destination's, a scrape's, the kubelet's probe. One past 1s is counted under "
+        "100ms as well.",
+        "over");
+    static_assert(_Countof(LOOP_SLOW_MS) == 2 && LOOP_SLOW_MS[0] == 100 && LOOP_SLOW_MS[1] == 1000,
+                  "the label values below name the loop's bounds");
+    a->m.loop_slow[0] = metrics_series(slow, "100ms");
+    a->m.loop_slow[1] = metrics_series(slow, "1s");
     metric_family *phases = metrics_define(
         "logagent_phase_ms_total", METRIC_COUNTER,
         "Milliseconds the event loop spent in each part of itself. The parts are "

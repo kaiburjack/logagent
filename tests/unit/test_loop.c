@@ -9,8 +9,10 @@
  * of it when it began -- is still reached. And the tests' clock, which the
  * loop moves on rather than sleeping (mono.h). */
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -349,6 +351,107 @@ static void test_what_is_held_is_counted(void)
     loop_free(l);
 }
 
+/* Something the loop calls that takes `ud` milliseconds to come back. */
+static void takes(void *ud)
+{
+    mono_advance((uint64_t)(uintptr_t)ud);
+}
+
+static bool work_takes(void *ud)
+{
+    takes(ud);
+    return false;
+}
+
+/* A stretch between two waits is counted, once the next wait begins, under
+ * every bound it ran past -- whatever in it took the time, a timer, the work
+ * or the two together. A wait is no part of one, however long it was, and a
+ * stretch of exactly a bound has not run past it. */
+static void test_a_long_stretch_between_waits_is_counted(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+
+    CHECK(loop_run_once(l, 5000) == 0);
+    CHECK(loop_run_once(l, 5000) == 0);
+    CHECK_U64(loop_slow_turns(l, 0), 0);
+    CHECK_U64(loop_slow_turns(l, 1), 0);
+
+    CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)150) != nullptr);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(loop_slow_turns(l, 0), 0); /* still in it */
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(loop_slow_turns(l, 0), 1);
+    CHECK_U64(loop_slow_turns(l, 1), 0);
+
+    CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)100) != nullptr);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(loop_slow_turns(l, 0), 1);
+
+    /* Neither half is past a second, nor a gap the loop would call time
+     * not running; the stretch is 1200 ms all the same. */
+    CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)600) != nullptr);
+    CHECK(loop_run_once(l, 1000) == 0);
+    loop_set_work(l, work_takes, (void *)(uintptr_t)600);
+    CHECK(loop_run_once(l, 1000) == 0);
+    loop_set_work(l, nullptr, nullptr);
+    CHECK_U64(loop_slow_turns(l, 0), 2);
+    CHECK_U64(loop_slow_turns(l, 1), 1);
+    CHECK_U64(loop_stalled_ms(l), 0);
+
+    /* One call that does not come back for three seconds is both. */
+    CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)3000) != nullptr);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(loop_slow_turns(l, 0), 3);
+    CHECK_U64(loop_slow_turns(l, 1), 2);
+    CHECK_U64(loop_stalled_ms(l), 3000);
+
+    CHECK_U64(loop_slow_turns(l, _Countof(LOOP_SLOW_MS)), 0);
+    loop_free(l);
+}
+
+static void stopped_for_a_while(int sig)
+{
+    (void)sig;
+    mono_advance(30000);
+}
+
+/* A process stopped while it waited and then continued has its wait ended
+ * by the signal, with nothing to dispatch. That is time not running, which
+ * the loop counts as such; it is not a stretch of the loop's own, and the
+ * turn after it is as short as it was. */
+static void test_a_wait_a_signal_ended_is_a_wait(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    CHECK(loop_run_once(l, 0) == 0);
+
+    struct sigaction on = { .sa_handler = stopped_for_a_while }, was;
+    sigemptyset(&on.sa_mask);
+    CHECK(sigaction(SIGALRM, &on, &was) == 0);
+    struct itimerval in = { .it_value = { .tv_usec = 20000 } };
+    CHECK(setitimer(ITIMER_REAL, &in, nullptr) == 0);
+
+    /* No timer and no limit: only the signal ends this. */
+    uint64_t at = now_mono_ms();
+    CHECK(loop_run_once(l, -1) == 0);
+    CHECK_U64(now_mono_ms() - at, 30000);
+    CHECK(sigaction(SIGALRM, &was, nullptr) == 0);
+
+    CHECK(loop_run_once(l, 0) == 0);
+    CHECK(loop_run_once(l, 0) == 0);
+    CHECK_U64(loop_stalled_ms(l), 30000);
+    CHECK_U64(loop_slow_turns(l, 0), 0);
+    CHECK_U64(loop_slow_turns(l, 1), 0);
+    loop_free(l);
+}
+
 void suite_loop(void)
 {
     test_run("loop/room-for-every-lane", test_room_for_every_lane);
@@ -359,4 +462,7 @@ void suite_loop(void)
     test_run("loop/an-unlimited-wait-is-waited", test_an_unlimited_wait_is_waited);
     test_run("loop/a-running-clock-sleeps-the-wait", test_a_running_clock_sleeps_the_wait);
     test_run("loop/what-is-held-is-counted", test_what_is_held_is_counted);
+    test_run("loop/a-long-stretch-between-waits-is-counted",
+             test_a_long_stretch_between_waits_is_counted);
+    test_run("loop/a-wait-a-signal-ended-is-a-wait", test_a_wait_a_signal_ended_is_a_wait);
 }

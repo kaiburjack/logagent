@@ -84,6 +84,17 @@ uint64_t loop_now_ms(const evloop *l);
  * taken nothing -- counts time in which nothing was tried. */
 uint64_t loop_stalled_ms(const evloop *l);
 
+/* How many times the loop ran for longer than LOOP_SLOW_MS[bound] between
+ * the end of one wait for events and the start of the next: its callbacks,
+ * its timers and its work in one stretch, in which no connection is
+ * answered -- a destination's, a scrape's, the kubelet's probe. One past a
+ * longer bound is counted under each shorter one too. Whatever made it long
+ * counts: work that did not yield, a call that blocked, a process stopped
+ * in the middle of it. Time not running while it waited is not a stretch;
+ * that is loop_stalled_ms()'s alone. */
+static constexpr uint64_t LOOP_SLOW_MS[] = { 100, 1000 };
+uint64_t loop_slow_turns(const evloop *l, size_t bound);
+
 /* The timers held, armed or not, and the descriptors watched: what every
  * owner that is gone has to have given back. Walks the tables; for a gauge,
  * not a hot path. */

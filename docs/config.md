@@ -3781,6 +3781,28 @@ of inline assembly. That granularity belongs to callgrind, which has it
 already: deterministic, per function rather than per phase, and free because it
 is not running in production. `scripts/allocdrill.sh` documents the recipe.
 
+### When the loop did not come round
+
+Everything waits its turn on the one thread: a destination's answer, a scrape,
+the kubelet's probe. Two counters say when a turn was long in coming.
+
+| metric | |
+|---|---|
+| `logagent_loop_slow_turns_total{over}` | times the loop ran for longer than `over` -- `100ms`, `1s` -- between two waits for events; one past a second is counted under both |
+| `logagent_loop_stalled_ms_total` | milliseconds the process was not running when the loop expected to be: each gap of over a second that neither its work nor its wait accounts for |
+
+A slow turn is the loop's own doing: reading, parsing and sending that did not
+yield, or a call that blocked. Its phase is in `logagent_phase_ms_total` over
+the same minutes. Past `1s` is where a probe with the kubelet's default
+timeout goes unanswered, so `over="1s"` moving on a node whose pod restarts on
+its liveness probe is the reason, and `over="100ms"` moving on its own is the
+room there is left.
+
+Stalled time is that and what was done to the process: stopped, frozen by its
+cgroup, or given no CPU by a node that had none to give -- which a slow turn
+does not count while the loop was waiting, since it was owed nothing then.
+Stalled time without slow turns is the node; with them, the agent.
+
 ### What a log line costs
 
 Two counters say what the agent is spending, and they answer different
@@ -3961,6 +3983,13 @@ by a reload. A layer the kernel or the container runtime does not offer is skipp
 warning naming why, and the agent runs without it. Any other failure stops the agent before it
 reads anything. The startup log says what is in force, as `sandbox: landlock:v5+seccomp`, or
 the part of that there is, or `off`.
+
+`logagent_sandbox_info{layer, state}` says the same to a scrape, one series a layer and always
+1: `state` is `in_force`, `off` for a layer the configuration turned off, or `unavailable` for
+one that was asked for and that this kernel or container runtime does not offer. The Landlock
+series of a layer in force carries the ABI as `abi`. Across a fleet,
+`count by (layer, state, abi) (logagent_sandbox_info)` is which nodes run without a layer and
+whether that was chosen; the chart's `LogagentSandboxUnavailable` alert fires on `unavailable`.
 
 **Landlock** (Linux 5.13 and later, with `landlock` in the kernel's `lsm=` list) restricts the
 file system

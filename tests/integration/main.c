@@ -2670,6 +2670,24 @@ static void scenario_sandbox_in_force(void)
     CHECK(proc_status_field(e.proc.pid, "NoNewPrivs") == 1);
     CHECK(proc_status_field(e.proc.pid, "Seccomp") == 2);
 
+    /* And said to a scrape, a layer the kernel lacks as that. */
+    unsigned long long is = 0;
+    CHECK(it_metric(e.port, "logagent_sandbox_info{layer=\"seccomp\",state=\"in_force\"}", &is));
+    CHECK_U64(is, 1);
+    is = 0;
+    CHECK(it_metric(e.port,
+                    landlock ? "logagent_sandbox_info{layer=\"landlock\",state=\"in_force\"}"
+                             : "logagent_sandbox_info{layer=\"landlock\",state=\"unavailable\"}",
+                    &is));
+    CHECK_U64(is, 1);
+    char *scrape = it_http_get(e.port, "/metrics");
+    CHECK(scrape && (strstr(scrape, "layer=\"landlock\",state=\"in_force\",abi=\"") != nullptr) ==
+                        landlock);
+    free(scrape);
+    is = 0;
+    CHECK(it_metric(e.port, "logagent_sandbox_info", &is));
+    CHECK_U64(is, 2);
+
     it_append_cri(log, TS, "stdout", "F", "before-reload");
     bool ok = expect_lines(&e, 1, 5000);
 
@@ -2720,6 +2738,35 @@ static void scenario_sandbox_in_force(void)
     if (!ok)
         show_agent_log(&e);
     free(log);
+    env_done(&e);
+}
+
+/* A layer turned off in the configuration is said to a scrape as that,
+ * apart from one the node could not give, and the other layer as it is. */
+static void scenario_sandbox_layer_turned_off(void)
+{
+    env e;
+    env_init(&e);
+    env_config(&e,
+               "security: { landlock: false }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    unsigned long long is = 0;
+    CHECK(it_metric(e.port, "logagent_sandbox_info{layer=\"landlock\",state=\"off\"}", &is));
+    CHECK_U64(is, 1);
+    is = 0;
+    CHECK(it_metric(e.port, "logagent_sandbox_info{layer=\"seccomp\",state=\"in_force\"}", &is));
+    CHECK_U64(is, 1);
+    is = 0;
+    CHECK(it_metric(e.port, "logagent_sandbox_info", &is));
+    CHECK_U64(is, 2);
+
+    env_stop(&e);
     env_done(&e);
 }
 
@@ -6010,6 +6057,37 @@ static void scenario_phase_accounting(void)
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
+    env_done(&e);
+}
+
+/* Time the process did not run is said as that. Both of the loop's counters
+ * are there from the first scrape, for a rate to begin from; stopped for two
+ * and a half seconds, the loop finds a gap its wait does not account for and
+ * counts it. Not that either reads zero before: a runner with no CPU to give
+ * is a stall too, and a true one. */
+static void scenario_loop_stall_is_counted(void)
+{
+    env e;
+    env_init(&e);
+    env_config(&e,
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    unsigned long long before = 0, slow = 0;
+    CHECK(it_metric(e.port, "logagent_loop_stalled_ms_total", &before));
+    CHECK(it_metric(e.port, "logagent_loop_slow_turns_total{over=\"100ms\"}", &slow));
+    CHECK(it_metric(e.port, "logagent_loop_slow_turns_total{over=\"1s\"}", &slow));
+
+    CHECK(kill(e.proc.pid, SIGSTOP) == 0);
+    it_sleep_ms(2500);
+    CHECK(kill(e.proc.pid, SIGCONT) == 0);
+    CHECK(it_wait_metric(e.port, "logagent_loop_stalled_ms_total", before + 1500, 5000));
+
+    env_stop(&e);
     env_done(&e);
 }
 
@@ -33059,6 +33137,7 @@ int main(int argc, char **argv)
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("reload refuses an empty file", scenario_reload_refuses_an_empty_file);
     test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
+    test_run("a sandbox layer turned off is said as off", scenario_sandbox_layer_turned_off);
     test_run("without a directory it can write its positions in, the agent stops at once",
              scenario_no_directory_for_the_positions);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
@@ -33195,6 +33274,7 @@ int main(int argc, char **argv)
     test_run("es sink records what it had to do", scenario_es_record_flags);
     test_run("es sink writes no name twice", scenario_es_duplicate_keys);
     test_run("phase accounting adds up", scenario_phase_accounting);
+    test_run("time not running is counted as stalled", scenario_loop_stall_is_counted);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",

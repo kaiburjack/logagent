@@ -168,3 +168,25 @@ groups:
             metadata and pushed configuration kept beside it may be out of date too.
             The agent's log names the file. Check the hostPath volume the positions
             live on: full, read-only, or gone.
+  # What the process is confined to. Not delivery: an agent without a layer
+  # of its sandbox reads and sends as it does with it, which is why nothing
+  # above would ever say that one is missing.
+  - name: logagent-sandbox
+    rules:
+      # A layer that was asked for and is not there. `off` is left out: that
+      # is the configuration's choice, made by whoever this would tell, and
+      # it is how a node that cannot offer a layer is said to be known.
+      - alert: LogagentSandboxUnavailable
+        expr: logagent_sandbox_info{state="unavailable"} == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} runs without {{ $labels.layer }}"
+          description: >-
+            security.{{ $labels.layer }} is on and this node did not offer it, so the
+            process runs without that layer of its sandbox. Its log says why at startup.
+            For Landlock: a kernel before 5.13, one without landlock in its lsm= boot
+            list, or a container runtime whose seccomp profile refuses Landlock's calls.
+            For seccomp: a runtime profile that refuses seccomp itself, or an
+            architecture the filter is not built for. Where the node cannot be changed,
+            turning the layer off in the configuration says so.
