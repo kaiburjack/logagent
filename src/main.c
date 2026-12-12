@@ -1958,8 +1958,10 @@ static void start_resolver(void *ud)
     (void)conn_resolver_start(a->loop);
 }
 
-/* Last thing before the loop runs: every file, socket and descriptor the
- * startup needed exists, and what is left is what the policy allows. */
+/* Once every socket the agent listens on is bound and every file only the
+ * startup reads has been read: what is left is what the policy allows. For
+ * an agent, before the wait for the first pod list; for a control plane,
+ * before its loop runs. */
 static bool enter_sandbox(agent *a)
 {
     /* Read lazily by the C library on the first conversion, so made here:
@@ -3260,6 +3262,30 @@ int main(int argc, char **argv)
     pipeline_configure(a.pipe, a.cfg, a.sinks, a.sink_count);
     pipeline_set_self(a.pipe, getenv("POD_NAMESPACE"), getenv("POD_NAME"));
 
+    /* The telemetry listener and the sandbox, before the wait for the first
+     * pod list: the probes are answered while the agent waits -- /readyz
+     * says not yet -- and the sandbox starts the thread host names are
+     * looked up on (conn.h). Before it, a lookup holds the loop: the pod
+     * metadata's first connection is made during the wait, and a node that
+     * comes up before the cluster's DNS answers held it ten seconds a name.
+     * What is opened after it -- the recalled documents and pods beside the
+     * checkpoint, the log files, the configuration's directory to watch --
+     * is what the agent opens at run time too, and the policy allows. */
+    const http_server_config tcfg = {
+        .listen    = a.cfg->telemetry.listen,
+        .ready     = is_ready,
+        .ready_ud  = &a,
+        .sample    = sample_gauges,
+        .sample_ud = &a,
+        .what      = "/metrics, /healthz and /readyz",
+        .name      = "telemetry",
+    };
+    a.server = http_server_start_cfg(a.loop, &tcfg);
+    if (!a.server)
+        goto out;
+    if (!enter_sandbox(&a))
+        goto out;
+
     /* Pod metadata: the pods on this node, from the apiserver or from a
      * control plane. A filter that asks about a label or annotation the cache
      * cannot answer yet sets its files aside rather than guessing, and they
@@ -3388,22 +3414,9 @@ int main(int argc, char **argv)
     watcher_set_room(a.watcher, pipeline_room, a.pipe);
     watcher_set_stall(a.watcher, pipeline_stall, a.pipe);
 
-    /* Record the starting positions before serving anything, so that a crash
-     * seconds after start still resumes instead of skipping ahead. */
+    /* Record the starting positions before anything is read, so that a
+     * crash seconds after start still resumes instead of skipping ahead. */
     watcher_checkpoint(a.watcher);
-
-    const http_server_config tcfg = {
-        .listen    = a.cfg->telemetry.listen,
-        .ready     = is_ready,
-        .ready_ud  = &a,
-        .sample    = sample_gauges,
-        .sample_ud = &a,
-        .what      = "/metrics, /healthz and /readyz",
-        .name      = "telemetry",
-    };
-    a.server = http_server_start_cfg(a.loop, &tcfg);
-    if (!a.server)
-        goto out;
 
     /* On the built-in defaults too: a file that appears is read. */
     setup_config_watch(&a);
@@ -3415,9 +3428,6 @@ int main(int argc, char **argv)
 
     a.tick_bound = loop_timer_new(a.loop, nullptr, nullptr);
     loop_set_work(a.loop, agent_work, &a);
-
-    if (!enter_sandbox(&a))
-        goto out;
 
     /* Not when told to stop while starting: the drain follows at once. */
     a.ready = !loop_stopping(a.loop);

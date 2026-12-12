@@ -13416,6 +13416,59 @@ static void scenario_sigterm_ends_the_startup_wait(void)
     env_done(&e);
 }
 
+/* The probes are answered while the agent waits for its first pod metadata
+ * -- here a control plane that does not answer, for up to a startup_grace
+ * of 20 s: alive, and not ready yet. The telemetry listener was bound only
+ * once the wait was over, and the sandbox, which starts the thread host
+ * names are looked up on, was entered after it: until then every lookup,
+ * the control plane's among them, held the loop. */
+static void scenario_the_probes_are_answered_during_the_startup_wait(void)
+{
+    env e;
+    env_init(&e);
+    int nobody = next_port();
+    env_config(&e,
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 20s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               nobody, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    e.port = next_port();
+    snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-c", e.config,     (char *)"-d", e.pods,
+        (char *)"-p",     e.positions,  (char *)"-a", e.addr,       (char *)"-l",
+        (char *)"info",   nullptr,
+    };
+    CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
+    char *live = nullptr;
+    for (int i = 0; i < 30 && !live; i++) {
+        it_sleep_ms(100);
+        live = it_http_get(e.port, "/healthz");
+    }
+    CHECK(live && strncmp(live, "HTTP/1.1 200", 12) == 0);
+    free(live);
+    char *ready = it_http_get(e.port, "/readyz");
+    CHECK(ready && strncmp(ready, "HTTP/1.1 503", 12) == 0);
+    free(ready);
+    CHECK(wait_said(&e, "sandbox:", 3000));
+    CHECK(!wait_said(&e, "no pod list after", 0));
+
+    CHECK(it_signal(&e.proc, SIGTERM) == 0);
+    CHECK(it_wait(&e.proc, 6000) == 0);
+    it_kill(&e.proc);
+    unsetenv("NODE_NAME");
+    env_done(&e);
+}
+
 /* A removed sink whose destination is failing, and the agent frozen --
  * SIGSTOP, a cgroup freeze -- for longer than shutdown.drain_timeout while
  * the destination comes back. The time it was frozen it tried nothing, and
@@ -33071,6 +33124,8 @@ int main(int argc, char **argv)
     test_run("reload lets go of a removed sink that cannot deliver",
              scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
     test_run("sigterm ends the startup wait", scenario_sigterm_ends_the_startup_wait);
+    test_run("the probes are answered during the startup wait",
+             scenario_the_probes_are_answered_during_the_startup_wait);
     test_run("a freeze does not count against a removed sink",
              scenario_a_freeze_does_not_count_against_a_removed_sink);
     test_run("reload hands a changed sink's lines to the new one",

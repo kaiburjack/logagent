@@ -668,11 +668,11 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
     } fprog = { .len = (unsigned short)n, .filter = prog }; /* struct sock_fprog */
 
     /* SECCOMP_SET_MODE_FILTER with SECCOMP_FILTER_FLAG_TSYNC: every thread,
-     * though there is one. */
+     * the one host names are looked up on too (sandbox_on_confined). */
     long rc = syscall(SYS_seccomp, 1, 1, &fprog);
     if (rc == 0) {
         out->seccomp = true;
-        log_info("sandbox: seccomp filter in force: no programs, processes, threads, "
+        log_info("sandbox: seccomp filter in force: no programs, processes, new threads, "
                  "listeners, ptrace, namespaces, io_uring, BPF, perf events, userfaultfd, "
                  "keyrings or MPTCP sockets");
         return true;
