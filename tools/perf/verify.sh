@@ -3,7 +3,8 @@
 #   scripts/devpod.sh run 'sh tools/perf/verify.sh'
 # Every job of .github/workflows/ci.yml that runs in a container has its pass
 # here, so that a push is green before it is made; the chart job's lint is
-# scripts/chart-lint.sh on a machine with helm, when the chart changed.
+# scripts/chart-lint.sh on a machine with helm, when the chart changed, and
+# the Lint workflow is tools/perf/lint.sh on the workstation.
 # One line per pass; each pass's whole output is in /tmp/v-<pass>.log, and
 # the exit status is non-zero when any pass failed. The passes run one after
 # another: the integration runs share port ranges.

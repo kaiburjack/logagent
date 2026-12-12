@@ -18,7 +18,7 @@
 set -u
 A=${A:?A=binary}; B=${B:?B=binary}
 ROUNDS=${ROUNDS:-3}; SECS=${SECS:-20}; ONLY=${ONLY:-}
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/../../.." || exit 1
 
 rate() {
     out=$(FILES=110 BUSY=3 QUIET_EVERY=2 RATE=3000 DELAY_MS=50 SCRAPE_EVERY=10 SECS=$SECS REST=3 BIN=./$2 \
