@@ -152,7 +152,11 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
             for (bool first = true; podcache_blob_next(&p, &left, &k, &v); first = false) {
                 TRY(buf_puts(b, first ? "{\"name\":\"" : ",{\"name\":\""));
                 TRY(buf_append_json_escaped(b, k, strlen(k)));
-                TRY(buf_puts(b, "\",\"state\":{\"terminated\":{}}}"));
+                TRY(buf_puts(b, "\","));
+                /* Which instance terminated, as the kubelet counts them. */
+                if (*v)
+                    TRY(buf_printf(b, "\"restartCount\":%s,", v));
+                TRY(buf_puts(b, "\"state\":{\"terminated\":{}}}"));
             }
             TRY(buf_puts(b, "]"));
         }
@@ -175,7 +179,9 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
  * an agent that moves from one to the other is told by the stamp whether what
  * it is given is older than what it has. Unstamped when there is nothing to
  * stamp it with -- a ConfigMap that does not exist, a CRD that is not
- * installed -- and an unstamped document is applied as it comes. */
+ * installed. An agent applies an unstamped override document as it comes,
+ * and holds an unstamped LogConfig document back while it has a stamped one,
+ * for as long as it would one older (docguard.h). */
 static bool emit_doc(buf *b, const char *kind, const char *version, const char *text, size_t len)
 {
     buf_reset(b);
@@ -657,8 +663,28 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     }
 
     /* Which node this is, from the connection rather than from anything it
-     * asked for. See the header comment. */
-    const char *node = podcache_node_of_ip(cp->cache, r->peer);
+     * asked for alone. See the header comment. The node it names settles
+     * which of several pods holding its address it is, and one that holds
+     * it alone on another node is refused: that is a pod on a node gone
+     * down that still holds the address the network gave this agent, with
+     * the agent's own pod not in the cache yet -- served, the agent would
+     * be sent that node's pods, and never its own, for as long as it stays
+     * subscribed. Asked again, it is found. */
+    char named[256];
+    if (!r->query || !url_query_get(r->query, r->query_len, "node", named, sizeof(named)))
+        named[0] = '\0';
+    const char *node = podcache_node_of_ip(cp->cache, r->peer, named);
+    if (node && *node && named[0] && strcmp(node, named) != 0) {
+        metric_inc(cp->m_connects_denied);
+        log_warn("control plane: %s asked to subscribe for node %s, but the pod holding that "
+                 "address is on %s; refusing until a pod on %s holds it",
+                 r->peer, named, node, named);
+        (void)http_respond(c, 409, "Conflict", "text/plain",
+                           "the pod holding this address is on another node\n",
+                           sizeof("the pod holding this address is on another node\n") - 1,
+                           false);
+        return HTTP_ROUTE_DONE;
+    }
     if (!node || !*node) {
         metric_inc(cp->m_connects_denied);
         log_warn("control plane: %s asked to subscribe but no pod holds that address; "

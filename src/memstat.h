@@ -49,6 +49,11 @@ typedef struct {
 
 void memstat_read(memstat_counts *out);
 
+/* Nothing the calling thread allocates or frees is counted from here on. For
+ * a thread other than the loop's whose blocks never outlive what it does
+ * with them, so that the counts stay those of the loop. */
+void memstat_thread_uncounted(void);
+
 /* Allocations made and not yet freed: a count of blocks, not of bytes.
  *
  * Computed here rather than left to whoever reads the counters, because it is

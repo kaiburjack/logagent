@@ -481,6 +481,21 @@ static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
     }
 }
 
+/* A file that waits to be decided and finds the table full: it is held
+ * unread all the same, its start where it would be, but a deletion before
+ * it is decided is not seen, and what it held then not counted. */
+static void note_deferred_full(watcher *w, const char *path)
+{
+    w->scan_deferred_full++;
+    if (!w->deferred_full_warned) {
+        w->deferred_full_warned = true;
+        log_warn("watcher: too many files waiting to be decided (their pods' metadata, or the "
+                 "control plane's word on the rules); %s (and others) are held unread, and what "
+                 "they hold is not counted if they are deleted before they are decided",
+                 path);
+    }
+}
+
 static bool scan_missed(const watcher *w, const char *path);
 static bool went_on_past_the_stop(const source *src);
 
@@ -676,62 +691,68 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
     uint64_t offset;
     *recorded = false;
     if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
-        if (offset > (uint64_t)st->st_size &&
-            !checkpoint_birth_confirmed(w->cp, st->st_dev, st->st_ino, birth)) {
-            /* Shorter than its position, and nothing says it is the file the
-             * position was taken from: without a birth time on one side, the
-             * number and the name are all that matched -- and the filesystem
-             * hands a freed number to the next file it makes, which a rotation
-             * while the agent was down does at this very name. Such a file is
-             * unread from its first byte, and reading it from there is the
-             * half of the trade that loses nothing. With the birth on both
-             * sides it is the file, and what follows holds. */
-            log_warn("checkpoint for %s is %llu byte(s) past its end and nothing says it is "
-                     "the same file: reading it from the start",
-                     path, (unsigned long long)(offset - (uint64_t)st->st_size));
-            metric_inc(w->m.shrinks);
-            checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, 0);
-            return 0;
-        }
         if (offset > (uint64_t)st->st_size) {
             /* Shorter than the position taken from it, and it shrank while
              * nothing was watching: a file truncated under a running agent is
-             * noticed by the tailer's handle_eof(), which does start it over.
-             * Only a restart arrives here.
+             * noticed by the tailer, which does start it over. Only a restart
+             * arrives here, and it asks the file what it is.
              *
              * The kubelet never truncates a container log in place -- it
              * rotates by rename, and the renamed file keeps every byte it had
-             * -- so at this inode a shorter file is one whose tail never
-             * reached the disk. The position did: it is fsynced and renamed
-             * into place, which the appends it describes are not, so a machine
-             * that goes down uncleanly comes back with the file behind the
-             * offset taken from it.
+             * -- so at this inode a shorter file is most often one whose tail
+             * never reached the disk. The position did: it is fsynced and
+             * renamed into place, which the appends it describes are not, so
+             * a machine that goes down uncleanly comes back with the file
+             * behind the offset taken from it. Nothing below that offset is
+             * owed to anybody -- an offset is only written once every sink
+             * has acknowledged it -- and the file is resumed at its end
+             * (checkpoint_cut puts the position there at once: a file read to
+             * its end and written no more is not opened, and nothing else
+             * would move it).
              *
-             * Nothing below that offset is owed to anybody. An offset is only
-             * written once every sink has acknowledged it, so the whole of
-             * what survived has already been delivered, and resuming at its
-             * end loses none of it. Starting over sends all of it again.
+             * The guard says which it is wherever it can: when the file is as
+             * long as the offset it was taken at, the bytes before that are
+             * the ones read there (the file lost its tail), or they are not
+             * (it was cut in place and written again, or it is another file
+             * handed the number at this name) and every byte of it is unread.
+             * Where the guard cannot say, the birth time does: with it on both
+             * sides this is the file, and it lost its tail. Without either,
+             * the number and the name are all that matched -- and the
+             * filesystem hands a freed number to the next file it makes,
+             * which a rotation while the agent was down does at this very
+             * name -- and the file is read from its first byte, the half of
+             * that trade that loses nothing.
              *
-             * Something that does truncate a log in place while the agent is
-             * down is read from here rather than from zero, and whatever it
-             * wrote between the truncation and this scan is missed. That is
-             * the half of the trade worth taking: it is bounded by one file's
-             * length, where a replay is bounded by nothing and lands on every
-             * sink at once.
-             *
-             * The position is put at that end there and then
-             * (checkpoint_cut): a file read to its end and written no more is
-             * not opened, and nothing else would move it -- every scan said
-             * the shrink again, and lines the file gained after all, fewer
-             * than it lost, stayed below the old position and were never
-             * read. */
+             * What remains is a file cut in place while the agent was down
+             * and written again to less than its guard's offset, with a birth
+             * that matches: resumed at its end, what it was written is not
+             * collected. That is bounded by one guard's offset, where a
+             * replay is bounded by nothing and lands on every sink at once;
+             * on the files the kubelet writes it does not arise. */
+            uint64_t size   = (uint64_t)st->st_size;
+            int      agrees = -1;
+            int      fd     = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+            if (fd >= 0) {
+                agrees = checkpoint_guard_agrees(w->cp, st->st_dev, st->st_ino, birth, fd, size);
+                close(fd);
+            }
+            metric_inc(w->m.shrinks);
+            if (agrees == 0 ||
+                (agrees < 0 && !checkpoint_birth_confirmed(w->cp, st->st_dev, st->st_ino, birth))) {
+                log_warn("checkpoint for %s is %llu byte(s) past its end and %s: reading it from "
+                         "the start",
+                         path, (unsigned long long)(offset - size),
+                         agrees == 0 ? "what it holds before its guard is not what was read "
+                                       "there"
+                                     : "nothing says it is the same file");
+                checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, 0);
+                return 0;
+            }
             log_warn("checkpoint for %s is %llu byte(s) past its end: that much was delivered "
                      "and is no longer in the file, resuming at %llu",
-                     path, (unsigned long long)(offset - (uint64_t)st->st_size),
-                     (unsigned long long)st->st_size);
-            metric_inc(w->m.shrinks);
-            checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, (uint64_t)st->st_size);
-            return (uint64_t)st->st_size;
+                     path, (unsigned long long)(offset - size), (unsigned long long)size);
+            checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, size);
+            return size;
         }
         *recorded = true;
         return offset;
@@ -857,9 +878,15 @@ static uint64_t vouched_offset(watcher *w, const source *src, const struct stat 
         !checkpoint_disowns(w->cp, src->dev, src->ino, src->birth_ns, src->fd,
                             (uint64_t)opened->st_size, &at))
         return offset;
-    log_warn("checkpoint for %s was taken from another file: what it holds before byte %llu "
-             "is not what was read there, reading it from the start",
-             src->path, (unsigned long long)at);
+    if ((uint64_t)opened->st_size < at)
+        log_warn("checkpoint for %s may have been taken from another file: it is shorter than "
+                 "byte %llu, where the position's guard was read, and nothing says it is the "
+                 "same file; reading it from the start",
+                 src->path, (unsigned long long)at);
+    else
+        log_warn("checkpoint for %s was taken from another file: what it holds before byte "
+                 "%llu is not what was read there, reading it from the start",
+                 src->path, (unsigned long long)at);
     metric_inc(w->m.shrinks);
     *recorded = false;
     return 0;
@@ -1031,9 +1058,17 @@ static bool log_instance(const char *name, uint64_t *out)
 
 /* Whether the container writes no more, as far as the pod cache knows: its
  * pod has ended, or its instance has terminated. */
-static bool container_finished(const watcher *w, const pod_identity *pod)
+/* Whether the instance of a container the file at `path` is written by --
+ * "<instance>.log"; not known for a rotated one -- writes no more. */
+static bool container_finished(const watcher *w, const pod_identity *pod, const char *path)
 {
-    return w->t.meta.finished && pod->namespace_ && w->t.meta.finished(w->t.meta.ud, pod);
+    if (!w->t.meta.finished || !pod->namespace_)
+        return false;
+    const char *slash    = path ? strrchr(path, '/') : nullptr;
+    uint64_t    instance = POD_INSTANCE_UNKNOWN;
+    if (path && !log_instance(slash ? slash + 1 : path, &instance))
+        instance = POD_INSTANCE_UNKNOWN;
+    return w->t.meta.finished(w->t.meta.ud, pod, instance);
 }
 
 /* Whether the file at path is an earlier instance's than the latest file in
@@ -1054,7 +1089,7 @@ static bool file_finished(const watcher *w, const char *path)
         return true;
     pod_identity id = { 0 };
     source_parse_path(path, &id);
-    bool finished = container_finished(w, &id);
+    bool finished = container_finished(w, &id, path);
     pod_identity_free(&id);
     return finished;
 }
@@ -1150,10 +1185,33 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * stop standing where a position would. */
     checkpoint_owed owed;
     if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, false, &owed)) {
-        if (verdict == FILTER_UNKNOWN)
-            w->scan_deferred++;
-        else
+        if (verdict != FILTER_UNKNOWN) {
+            /* Its wait is over; where it starts is the stop's to say, and
+             * not the entry's, which a look that does not start it now
+             * would otherwise find next time. */
+            deferred_remove(w, st->st_dev, st->st_ino);
             adopt_owing(w, path, st, birth, owed, false);
+            return;
+        }
+        /* Waiting as every file waiting is, in the table: what it owes is
+         * counted if it is deleted first, and the word on the rules looks at
+         * it at once (watcher_deferred_count). */
+        w->scan_deferred++;
+        uint64_t size  = (uint64_t)st->st_size;
+        uint64_t to    = owed.until < size ? owed.until : size;
+        uint64_t bytes = to > owed.from ? to - owed.from : 0;
+        if (owed.resume && size > owed.resume)
+            bytes += size - owed.resume;
+        deferred *d = deferred_find(w, st->st_dev, st->st_ino, path);
+        if (!d)
+            d = deferred_add(w, st->st_dev, st->st_ino, path, 0, false, false, false);
+        if (d) {
+            d->seen    = true;
+            d->decided = false;
+            d->owed    = bytes;
+        } else {
+            note_deferred_full(w, path);
+        }
         return;
     }
 
@@ -1217,16 +1275,22 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * file can be followed: a look that cannot open it now, at the file
          * limit say, or a start that comes before one that can, starts it
          * here and not at its end as of then. */
-        offset = (uint64_t)st->st_size;
-        log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
-                 "end (%llu)",
-                 path, (unsigned long long)offset);
+        offset            = (uint64_t)st->st_size;
         pending->decided  = false;
         pending->offset   = offset;
         pending->recorded = false;
         pending->seen     = true;
-        pending->marked   = false;
-        checkpoint_place(w->cp, st->st_dev, st->st_ino, birth, offset, path);
+        if (verdict == FILTER_UNKNOWN) {
+            /* Nothing is decided: it waits from here with its mark in place,
+             * as below, and the mark is lifted when the rules deliver. */
+            pending->marked = true;
+        } else {
+            log_info("watcher: reading %s again: the rules can deliver from it now, starting at "
+                     "its end (%llu)",
+                     path, (unsigned long long)offset);
+            pending->marked = false;
+            checkpoint_place(w->cp, st->st_dev, st->st_ino, birth, offset, path);
+        }
     } else if (pending) {
         offset   = pending->offset;
         recorded = pending->recorded;
@@ -1265,13 +1329,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             hold_start(w, st, birth, offset, path);
         } else {
             hold_start(w, st, birth, offset, path);
-            w->scan_deferred_full++;
-            if (!w->deferred_full_warned) {
-                w->deferred_full_warned = true;
-                log_warn("watcher: too many files waiting to be decided (their pods' metadata, "
-                         "or the control plane's word on the rules), ignoring %s (and others)",
-                         path);
-            }
+            note_deferred_full(w, path);
         }
         return;
     }
@@ -1835,7 +1893,8 @@ static void order_containers(watcher *w)
      * more to whatever end it has, as one newly superseded is. */
     for (uint32_t i = 0; i < w->count; i++) {
         source *src      = w->sources[i];
-        bool    finished = src->superseded || src->outlived || container_finished(w, &src->pod);
+        bool    finished = src->superseded || src->outlived ||
+                        container_finished(w, &src->pod, src->path);
         if (finished && !src->finished && !src->retired && src->fd >= 0)
             src->maybe_more = true;
         src->finished = finished;

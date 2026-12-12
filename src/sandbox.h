@@ -100,6 +100,13 @@ typedef struct {
     bool seccomp;
 } sandbox_result;
 
+/* What sandbox_apply runs once the file system rules are in force and before
+ * the seccomp filter, which forbids starting a thread: where a thread the
+ * agent needs is started, held to both -- Landlock's rules go to the threads
+ * a restricted one starts, and the filter is put on every thread there is.
+ * Run whatever is applied, nothing included. */
+void sandbox_on_confined(void (*fn)(void *ud), void *ud);
+
 /* Puts p in force on this process. False, with a message in err, when a layer
  * the kernel offers could not be applied: the caller must not run. */
 [[nodiscard]] bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err,

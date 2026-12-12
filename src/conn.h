@@ -120,6 +120,15 @@ ssize_t conn_write(conn *c, const void *p, size_t n);
  * epoll on a hung-up socket that nobody reads spins forever. */
 void conn_want_write(conn *c, bool yes);
 
+/* Whether the socket has something the loop has not handed over yet: data,
+ * or -- connecting -- the connect's outcome. Asked when a deadline has
+ * passed. The deadlines are judged before the loop reads its sockets, and a
+ * process that was not running for a while -- stopped, frozen by its cgroup,
+ * given no CPU -- finds them passed with the answer that came meanwhile
+ * unread; failing the attempt then sends it again, or gives up on an address
+ * that answered. Such a deadline is put off once, for the read. */
+bool conn_has_news(const conn *c);
+
 /* Enforces the connect and handshake deadline. Call from the owner's tick. */
 void conn_tick(conn *c, uint64_t now_ms);
 
@@ -159,6 +168,16 @@ typedef int  conn_resolver(const char *host, const char *service, const struct a
                            struct addrinfo **res);
 typedef void conn_resolver_release(struct addrinfo *res);
 void         conn_set_resolver(conn_resolver *fn, conn_resolver_release *release);
+
+/* Starts looking names up on a thread of their own (resolver.h), so that a
+ * resolver that does not answer holds up the connections waiting for it and
+ * nothing else. To be called once, before the seccomp filter, which forbids
+ * starting a thread, is applied. False, said, when the thread cannot be
+ * started: names are then looked up on the loop. */
+bool conn_resolver_start(evloop *l);
+
+/* Stops it, at exit. */
+void conn_resolver_stop(void);
 
 /* Lets go of the TLS library's cryptography, which the first TLS connection
  * started and every one after shares: at exit, once no connection is left,

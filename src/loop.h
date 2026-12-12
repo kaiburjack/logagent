@@ -60,6 +60,8 @@ void loop_set_work(evloop *l, loop_work_fn fn, void *ud);
 /* Runs until loop_stop(). Returns 0 on a clean stop, -1 on a fatal error. */
 int  loop_run(evloop *l);
 void loop_stop(evloop *l);
+/* Whether loop_stop() was called. */
+bool loop_stopping(const evloop *l);
 
 /* One iteration: work function, epoll_wait, dispatch, timers. Sleeps at most
  * max_wait_ms, and less if the work function or a timer says so.
@@ -73,6 +75,14 @@ int loop_run_once(evloop *l, int max_wait_ms);
 /* Monotonic milliseconds, sampled once per iteration. Callbacks should use
  * this instead of calling the clock again. */
 uint64_t loop_now_ms(const evloop *l);
+
+/* How long, in all, the loop has found its process was not running when it
+ * expected to be: a gap of over a second between two of its looks at the
+ * clock that neither its work nor its wait accounts for -- SIGSTOP, a
+ * cgroup freeze, a node that gave it no CPU. The monotonic clock runs on
+ * through that, and something timed on it -- how long a destination has
+ * taken nothing -- counts time in which nothing was tried. */
+uint64_t loop_stalled_ms(const evloop *l);
 
 /* The timers held, armed or not, and the descriptors watched: what every
  * owner that is gone has to have given back. Walks the tables; for a gauge,

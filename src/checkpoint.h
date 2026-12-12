@@ -87,6 +87,14 @@ bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint
 bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                const char *path, uint64_t *out_offset);
 
+/* What the guard of this inode's entry says of the file open at `fd`, `size`
+ * bytes long: 1 when the bytes before its offset are the ones read there --
+ * whatever the file lost or gained since, this is the file it was taken
+ * from -- 0 when they are not, -1 when nothing can say: no guard, a mark, a
+ * file not as long as the guard's offset, or a read that came short. */
+int checkpoint_guard_agrees(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
+                            uint64_t size);
+
 /* Whether the position recorded for this inode belongs to another file than
  * the one open at `fd`, `size` bytes long: what it holds before the guard
  * the entry took -- a few bytes read before some offset, kept in
@@ -94,9 +102,11 @@ bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint6
  * written over by appending to it, so such a file is another one handed the
  * number, or one cut and written again in place, and nothing it holds was
  * read. The entry then starts it over: position 0, and a guard taken from it
- * afresh. *at is the guard's offset. False when nothing can say: no guard, or
- * a file not as long as it, which a machine that went down uncleanly leaves
- * behind with its tail lost. */
+ * afresh. *at is the guard's offset. A file not as long as that offset is
+ * one a machine that went down uncleanly left behind with its tail lost, or
+ * another: with the position within it, disowned unless a birth time on both
+ * sides says it is the file. False when nothing can say: no guard, or a file
+ * shorter than the position too, which the start settles. */
 bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
                         uint64_t size, uint64_t *at);
 

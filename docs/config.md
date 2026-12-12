@@ -371,9 +371,17 @@ list says what the pod is. Read before it, the lines the pod wrote while the
 agent was down would be routed as if it had no labels, and dropped. A file
 the rules settle without the pod -- a path that is dropped, a route that
 takes everything -- is read or left at once, as ever. So is one that a route
-behind the label's delivers from, once `startup_grace` is over: with neither
-an apiserver nor a control plane answering, its records go where that route
-sends them, as enrichment never blocks.
+behind the label's delivers from, once `startup_grace` is over, as enrichment
+never blocks.
+
+With neither an apiserver nor a control plane answering by the end of
+`startup_grace`, a pod the last run knew is taken to be what it knew of it,
+until the list: its labels and annotations route its lines -- a label route
+takes them rather than the route behind it, and a pod annotated to ship
+nowhere ships nothing. That knowledge never discards: a file of such a pod
+that the rules would not collect, or deliver nothing from, waits unread for
+the list, its position kept. A pod the last run did not know -- one started
+while the agent was down -- is routed as one with no labels.
 
 **What is kept of a pod is bounded, and what is left out is chosen.** A pod's
 labels and annotations are held up to `max_labels_per_pod` of each (32) and
@@ -964,7 +972,12 @@ link is not cut off mid-upload; a server that stops reading, or that takes
 longer than `timeout` to answer once it has everything, fails the attempt.
 A connect or TLS handshake gets ten seconds, or `timeout` when that is
 shorter; one that does not finish in time is the address's failure, and
-the next attempt goes to the name's next address.
+the next attempt goes to the name's next address. A timeout found passed
+with the answer already waiting in the socket is put off once, for the
+agent to read it: an agent that was not running for a while -- stopped,
+frozen by its cgroup, given no CPU -- finds its timeouts passed before it
+has read what came in meanwhile, and failing the attempt then sends the
+batch again.
 
 ### What a drop was
 
@@ -2514,7 +2527,9 @@ agent says when it subscribes which version it holds, and a replica that sent it
 sends the document again once its watch passes that version. A deleted ConfigMap leaves an empty
 document that carries one past the last version its replica read: a replica that still holds that
 version, not having seen the deletion yet, does not bring the overrides back, and a ConfigMap made
-again is newer than both. One that stays behind is a history that went back — etcd restored from a
+again is newer than both. A LogConfig document with no version at all, from a replica that takes
+the CRD for not installed, is held back the same way while the agent holds a stamped one. One that
+stays behind is a history that went back — etcd restored from a
 snapshot without `--bump-revision` — and after five minutes on one subscription in which every
 document was older, the newest of them is put in force, with a warning. Not while the replica cannot
 read the apiserver: one cut off from it stays ready, since a stale answer beats none, and goes on
@@ -2826,7 +2841,12 @@ rather than hand its agents a document with none of the cluster's LogConfigs in 
 that holds LogConfigs believes a 404 only once it has lasted a minute: a CRD uninstalled in the
 open takes its resources with it first, and the watch sees each go, so a 404 while some are held is
 an apiserver that has not registered the CRD again yet; believed, it would take every team's
-routes, parsers and collect rules from every agent. The RBAC is a ClusterRole of its own, bound only to the
+routes, parsers and collect rules from every agent. A control plane that starts while the
+apiserver restarts holds none, and can take a 404 that lasts longer than its three answers for
+"not installed"; the document it then sends carries no `resourceVersion`, and an agent that holds
+one that does holds it back as it holds back an older one (below): the document stamped by the
+next list, a moment later, is the one it applies, and with the CRD really gone the empty one is
+applied after five minutes. The RBAC is a ClusterRole of its own, bound only to the
 control plane: the agents' role stays pods-only.
 
 Watch `logagent_logconfig_rules` (what each agent holds, by section),
@@ -3068,27 +3088,31 @@ changed, a descriptor table that was full at that moment — holds positions thi
 have. The agent says so at `error`, reads every file from its start rather than skipping to its
 end, and leaves the file as it is, so that a later start can still read it.
 
-That holds for a file the position is known to be about, which is what the birth time
-recorded beside the inode says. Without one — a position file from before births were
-recorded, a filesystem that keeps none — the inode number and the name are all that matched,
-and the filesystem hands a freed number to the next file it makes: a rotation while the agent
-was down does that at this very name. A new `0.log` shorter than the old one's position is read
-from byte zero, which is the half of the trade that loses nothing. One that has grown past it is
-told apart by what it holds: each position keeps a guard, the 32 bytes the run that took it read
-before some offset of the file, hashed, in `<checkpoint.path>.guards`. A file only ever appended
-to holds those bytes there for as long as it exists, so a file as long as that offset that holds
-others is not the one recorded, and is read from byte zero too. A position is given a birth, and
+That holds for a file the position is known to be about. Each position keeps a guard, the 32
+bytes the run that took it read before some offset of the file, hashed, in
+`<checkpoint.path>.guards`. A file only ever appended to holds those bytes there for as long as
+it exists, so a file as long as that offset says what it is, longer than its position or
+shorter: holding them, it is the file recorded — one shorter than its position lost its tail and
+is resumed at its end — and holding others it is not, and is read from byte zero. Where the
+guard cannot say — a file shorter than the offset it was taken at — the birth time recorded
+beside the inode does. Without one — a position file from before births were recorded, a
+filesystem that keeps none — the inode number and the name are all that matched, and the
+filesystem hands a freed number to the next file it makes: a rotation while the agent was down
+does that at this very name. Such a file shorter than the old one's position is read from byte
+zero, which is the half of the trade that loses nothing. A position is given a birth, and
 a guard, by a run that reads its file, never by finding a file at its name — and the guard again
 when the run finds the file cut and written again in place, or follows its number to another
 name, because what it was taken from is not there any more. Each guard names its file, and is
 read back for that file's position only.
 
-`logagent_file_shrinks_total` counts all three, and every such file says so at `warn`:
+`logagent_file_shrinks_total` counts every one of them, and every such file says so at `warn`:
 
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end: that much was delivered
     and is no longer in the file, resuming at 8473742
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end and nothing says it is
     the same file: reading it from the start
+    checkpoint for /var/log/pods/… is 4096 byte(s) past its end and what it holds before
+    its guard is not what was read there: reading it from the start
     checkpoint for /var/log/pods/… was taken from another file: what it holds before byte
     8473742 is not what was read there, reading it from the start
 
@@ -3107,9 +3131,10 @@ sink holding the agent back gives all the time it needs, the file is only longer
 starts 32 bytes early and finds again the bytes it last read there, or the file is one that was
 cut and written again.
 One truncated in place while the agent is *down* is told apart the same way once it is written
-past where its guard was taken, and is read from byte zero. Until then it cannot be told apart
-from one that lost its tail, and is resumed at the end of what is there: whatever was written
-between the truncation and the first scan is not collected. That loss is bounded by one guard's
+past where its guard was taken, and is read from byte zero, whether it has grown past its old
+position by then or not. Until then it cannot be told apart from one that lost its tail, and is
+resumed at the end of what is there: whatever was written between the truncation and the first
+scan is not collected. That loss is bounded by one guard's
 offset, where a replay is bounded by nothing and lands on every sink at once. The kubelet does
 not truncate container logs in place — it rotates by rename, and a renamed file keeps every byte
 it had — so on the files this agent reads the case does not arise.
@@ -3868,7 +3893,9 @@ sizes included since they seed its queue:
 A sink that is leaving whose destination takes nothing for `shutdown.drain_timeout` lets go of
 what it holds, saying so at warn: to the sink that took its name, while that has room, and
 otherwise counted in `logagent_sink_dropped_total{reason="removed"}`, so that the files'
-positions move on rather than waiting on a destination that was taken away. An agent stopped
+positions move on rather than waiting on a destination that was taken away. Time the agent was
+not running -- stopped, frozen by its cgroup, given no CPU -- is not counted: it tried nothing
+then. An agent stopped
 while a sink is still leaving drains it with the rest and settles nothing it could not deliver:
 the next start reads those lines again and delivers them where the configuration then says.
 
@@ -3959,7 +3986,8 @@ node needs `security.landlock: false`.
 
 **seccomp** installs a filter that refuses, with `EPERM`, the system calls the agent never makes
 once it runs: `execve` and `execveat`; `fork`, `vfork`, `clone` and `clone3`, so no process and
-no thread; `ptrace`, `process_vm_readv` and `process_vm_writev`; `unshare` and `setns`;
+no thread beyond the one that looks up host names, which is started once Landlock's rules are in
+place and before the filter, and is bound by both; `ptrace`, `process_vm_readv` and `process_vm_writev`; `unshare` and `setns`;
 `listen`, since `listen` on an unbound socket would bind it to a port the Landlock rule does not
 see; `io_uring_setup`, since io_uring acts without system calls a filter sees; `bpf`,
 `perf_event_open` (the instruction counter is opened before), `userfaultfd`, `add_key`,

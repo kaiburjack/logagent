@@ -2,6 +2,7 @@
 #include "podcache.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,6 +54,9 @@ struct podcache {
     uint32_t pod_count;
     uint32_t generation;
     bool     synced;
+    /* Before the first snapshot, a recalled pod is known: see
+     * podcache_know_recalled. */
+    bool recalled_known;
 
     podcache_observer_fn observer;
     void                *observer_ud;
@@ -524,7 +528,8 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
 
 /* The names in `parent`'s lists, in the key/value layout the other blobs use
  * so that everything downstream of it is shared, with an empty value -- with
- * `terminated`, of the entries whose state says so. */
+ * `terminated`, of the entries whose state says so, and their restartCount as
+ * the value: the instance that terminated (pod_meta.finished). */
 static char *flatten_list_names(const json_value *parent, const char *const *lists, size_t nlists,
                                 bool terminated, uint32_t max_count, uint32_t *out_count)
 {
@@ -547,10 +552,15 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
             jstr nm = jstr_of(json_object_get(item, "name"));
             if (!nm.s || nm.len == 0)
                 continue;
-            if (b.len + nm.len + 2 > PODCACHE_MAX_META_BYTES)
+            char              count[24] = "";
+            const json_value *rc        = terminated ? json_object_get(item, "restartCount") : nullptr;
+            if (rc && rc->kind == JSON_NUMBER && rc->u.num.is_int && rc->u.num.i >= 0)
+                snprintf(count, sizeof(count), "%llu", (unsigned long long)rc->u.num.i);
+            size_t clen = strlen(count);
+            if (b.len + nm.len + clen + 2 > PODCACHE_MAX_META_BYTES)
                 break;
             if (buf_append(&b, nm.s, nm.len) != 0 || buf_append(&b, "", 1) != 0 ||
-                buf_append(&b, "", 1) != 0) {
+                buf_append(&b, count, clen + 1) != 0) {
                 buf_free(&b);
                 *out_count = 0;
                 return nullptr;
@@ -990,9 +1000,9 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
 static bool meta_known(void *ud, const pod_identity *id)
 {
     podcache *pc = ud;
-    if (!pc->synced)
-        return false;
-    return pod_lookup(pc, id) != nullptr;
+    if (pc->synced)
+        return pod_lookup(pc, id) != nullptr;
+    return pc->recalled_known && podcache_recalled_only(pc, id);
 }
 
 static const char *meta_label(void *ud, const pod_identity *id, const char *key)
@@ -1020,13 +1030,21 @@ static uint32_t meta_generation(void *ud)
     return ((const podcache *)ud)->generation;
 }
 
-static bool meta_finished(void *ud, const pod_identity *id)
+static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
 {
     const pod_entry *e = pod_lookup(ud, id);
     if (!e)
         return false;
-    return e->ended != POD_NOT_ENDED ||
-           (id->container && blob_get(e->done, e->done_count, id->container) != nullptr);
+    if (e->ended != POD_NOT_ENDED)
+        return true;
+    const char *count = id->container ? blob_get(e->done, e->done_count, id->container) : nullptr;
+    if (!count)
+        return false;
+    /* The instance that terminated, where the status said: a later one's
+     * file is being written. */
+    if (*count && instance != POD_INSTANCE_UNKNOWN)
+        return instance <= strtoull(count, nullptr, 10);
+    return true;
 }
 
 void podcache_pod_meta(podcache *pc, pod_meta *out)
@@ -1194,6 +1212,23 @@ bool podcache_synced(const podcache *pc)
     return pc->synced;
 }
 
+void podcache_know_recalled(podcache *pc)
+{
+    /* What the cache says about every recalled pod changes: see
+     * podcache_set_synced. */
+    if (!pc->recalled_known)
+        pc->generation++;
+    pc->recalled_known = true;
+}
+
+bool podcache_recalled_only(const podcache *pc, const pod_identity *id)
+{
+    if (pc->synced)
+        return false;
+    const pod_entry *e = pod_lookup(pc, id);
+    return e && e->recalled;
+}
+
 void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
@@ -1219,14 +1254,20 @@ const pod_entry *podcache_node_first(const podcache *pc, const char *node)
     return nullptr;
 }
 
-const char *podcache_node_of_ip(const podcache *pc, const char *ip)
+const char *podcache_node_of_ip(const podcache *pc, const char *ip, const char *named)
 {
     if (!pc->ip_buckets || !ip || !*ip)
         return nullptr;
-    for (const pod_entry *e = pc->ip_buckets[fnv(ip) & pc->mask]; e; e = e->next_by_ip)
-        if (e->pod_ip && strcmp(e->pod_ip, ip) == 0)
+    const char *first = nullptr;
+    for (const pod_entry *e = pc->ip_buckets[fnv(ip) & pc->mask]; e; e = e->next_by_ip) {
+        if (!e->pod_ip || strcmp(e->pod_ip, ip) != 0)
+            continue;
+        if (named && *named && e->node && strcmp(e->node, named) == 0)
             return e->node;
-    return nullptr;
+        if (!first)
+            first = e->node;
+    }
+    return first;
 }
 
 /* --------------------------------------------------------------- lifetime -- */

@@ -42,6 +42,9 @@
 #include "record.h"
 #include "source.h"
 
+/* An instance of a container not known: see pod_meta.finished. */
+static constexpr uint64_t POD_INSTANCE_UNKNOWN = UINT64_MAX;
+
 /* Sinks are addressed by bit position in the configured order. Eight is well
  * past what a node needs: each one is an independent queue and an independent
  * copy of every record routed to it. */
@@ -64,12 +67,17 @@ typedef struct pod_meta {
      * something per file rather than per record compares this instead of
      * looking the answer up a hundred thousand times a second. Optional. */
     uint32_t (*generation)(void *ud);
-    /* Whether the container writes no more: its pod has ended, Succeeded or
-     * Failed, or its instance has terminated -- an init container that has
+    /* Whether the container's instance `instance` -- the kubelet's restart
+     * count, which names its file, "<instance>.log"; POD_INSTANCE_UNKNOWN for
+     * one not known -- writes no more: its pod has ended, Succeeded or
+     * Failed, or that instance has terminated -- an init container that has
      * run, or any container between an exit and its next start, whose next
-     * instance writes a file of its own. False when that is not known.
+     * instance writes a file of its own. A status that says the container
+     * terminated says it of the instance its restart count names, and not
+     * of a later one: the kubelet starts the next before the status that
+     * says the last one ended is read. False when that is not known.
      * Optional. */
-    bool (*finished)(void *ud, const pod_identity *id);
+    bool (*finished)(void *ud, const pod_identity *id, uint64_t instance);
     void *ud;
 } pod_meta;
 

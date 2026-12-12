@@ -76,6 +76,7 @@ struct h2_client {
     h2_phase phase;
     int32_t  stream_id;
     uint64_t deadline_ms;
+    bool     late_look; /* the deadline was put off once (conn_has_news) */
 
     /* Bumped by every request and by h2_disconnect(). A done callback is
      * allowed to start the next request, so every frame that unwinds after
@@ -544,8 +545,10 @@ static bool pump_send(h2_client *hc, uint32_t seq)
          * took, as the HTTP/1.1 client's does: a timeout on the server's
          * silence rather than on the whole exchange, so a large batch over a
          * slow link is not cut off mid-upload on every attempt. */
-        if (hc->out_is_body)
+        if (hc->out_is_body) {
             hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+            hc->late_look   = false;
+        }
         if (hc->seq != seq)
             return false;
     }
@@ -852,6 +855,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->done      = done;
     hc->ud        = ud;
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+    hc->late_look   = false;
 
     /* A peer that sent GOAWAY will refuse the next stream, and nghttp2 knows
      * it before we ask. Without this the batch is submitted, refused, reported
@@ -899,6 +903,12 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
         return 60000;
     }
 
+    if (now_ms >= hc->deadline_ms && !hc->late_look && conn_has_news(hc->c)) {
+        /* What came while the process was not running is read after this
+         * is judged: put off once, for the loop to read it (conn.h). */
+        hc->late_look   = true;
+        hc->deadline_ms = now_ms + hc->request_timeout_ms;
+    }
     if (now_ms >= hc->deadline_ms) {
         finish_error(hc, "no response within %ums", hc->request_timeout_ms);
         return 60000;

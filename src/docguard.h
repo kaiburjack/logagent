@@ -31,6 +31,17 @@
  * again, first, so the patience is counted from what it says -- not from
  * what one cut off before a restore sent, which nobody holds any more.
  *
+ * An unstamped document -- built from nothing the apiserver gave a version
+ * for -- has nothing to compare, and is put in force as it comes, except
+ * where the guard is told otherwise (unstamped_waits): the LogConfig
+ * document is unstamped when the replica takes the CRD for not installed,
+ * which a replica started while the apiserver is restarting does for a
+ * moment (the apiserver answers 404 for a CRD it has not registered yet).
+ * Put in force over a stamped one, it would empty every agent's LogConfig
+ * rules until the CRD answered again. Held back instead, like an older
+ * document, it is superseded by the stamped one a moment later -- or, with
+ * the CRD really gone, put in force after the patience.
+ *
  * No I/O and no clock of its own: the caller says what time it is.
  */
 #ifndef LOGAGENT_DOCGUARD_H
@@ -47,6 +58,9 @@ static constexpr uint64_t DOCGUARD_PATIENCE_MS = 5u * 60u * 1000u;
 typedef struct {
     /* The resourceVersion of the document in force; 0 when it carried none. */
     uint64_t held;
+    /* An unstamped document is held back while a stamped one is in force,
+     * as an older one is; set after docguard_init. */
+    bool unstamped_waits;
     /* While documents arrive older than it: since when they have, and the
      * newest of them -- its version, and its text (nullptr when it could not
      * be kept). */
@@ -64,12 +78,16 @@ void docguard_free(docguard *g);
 
 /* A document pushed now, stamped `rv` (0 when unstamped). True: put it in
  * force -- it is the same as or newer than the one in force, or carries no
- * version to compare -- and tell the guard with docguard_taken() if it went.
- * False: it is older and is held back, kept if it is the newest held back. */
+ * version to compare and the guard does not hold such back -- and tell the
+ * guard with docguard_taken() if it went. False: it is older, or unstamped
+ * under a stamped one with unstamped_waits, and is held back, kept if it is
+ * the newest held back. */
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms);
 
 /* The document stamped `rv` is in force: the guard holds its version from
- * here on, an unstamped one leaving the version where it was. A document the
+ * here on, an unstamped one leaving the version where it was -- or, with
+ * unstamped_waits, making it 0: once the unstamped document is in force,
+ * the next is no older than it. A document the
  * agent refused is not, and the version stays that of the one that is: a
  * newer one refused must not make every document between the two "older". */
 void docguard_taken(docguard *g, uint64_t rv);

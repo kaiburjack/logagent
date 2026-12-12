@@ -56,7 +56,25 @@ struct evloop {
     uint64_t     now_ms;
     uint64_t     dispatch_seq;
     bool         stop;
+    /* The loop's last look at the clock, and what its looks have found the
+     * process was not running for: see loop_stalled_ms(). */
+    uint64_t     looked_ms;
+    uint64_t     stalled_ms;
 };
+
+/* A gap between two looks at the clock longer than what was expected of it
+ * by this much is a stall. Work is bounded to milliseconds a turn. */
+static constexpr uint64_t LOOP_STALL_MS = 1000;
+
+/* The clock read at `now`, `expected` after the last look: what is past that
+ * by more than LOOP_STALL_MS is time the process did not run. */
+static void looked(evloop *l, uint64_t now, uint64_t expected)
+{
+    uint64_t gap = now > l->looked_ms ? now - l->looked_ms : 0;
+    if (gap > expected + LOOP_STALL_MS)
+        l->stalled_ms += gap - expected;
+    l->looked_ms = now;
+}
 
 evloop *loop_new(void)
 {
@@ -69,7 +87,8 @@ evloop *loop_new(void)
         free(l);
         return nullptr;
     }
-    l->now_ms = now_mono_ms();
+    l->now_ms    = now_mono_ms();
+    l->looked_ms = l->now_ms;
     return l;
 }
 
@@ -269,6 +288,16 @@ void loop_stop(evloop *l)
     l->stop = true;
 }
 
+bool loop_stopping(const evloop *l)
+{
+    return l->stop;
+}
+
+uint64_t loop_stalled_ms(const evloop *l)
+{
+    return l->stalled_ms;
+}
+
 uint64_t loop_now_ms(const evloop *l)
 {
     return l->now_ms;
@@ -338,7 +367,9 @@ int loop_run_once(evloop *l, int max_wait_ms)
 {
     struct epoll_event events[LOOP_MAX_EVENTS];
 
+    /* Since the last look: the previous turn's sockets and timers. */
     l->now_ms = now_mono_ms();
+    looked(l, l->now_ms, 0);
 
     bool work_pending = false;
     if (l->work) {
@@ -349,6 +380,7 @@ int loop_run_once(evloop *l, int max_wait_ms)
         /* The work function runs for up to its budget, and a timer due
          * within that would otherwise wait out its whole delay again. */
         l->now_ms = now_mono_ms();
+        looked(l, l->now_ms, 0);
     }
 
     int timeout = next_timeout_ms(l, work_pending);
@@ -370,6 +402,7 @@ int loop_run_once(evloop *l, int max_wait_ms)
         mono_waited(timeout);
 
     l->now_ms = now_mono_ms();
+    looked(l, l->now_ms, timeout > 0 ? (uint64_t)timeout : 0);
 
     /* Each batch gets a number and every registration remembers the batch it
      * was made in. An event in this array can only belong to a registration

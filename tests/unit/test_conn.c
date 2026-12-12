@@ -6,6 +6,9 @@
  */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -446,6 +449,7 @@ typedef struct {
     size_t   have[8];
     char     in[8][4096];
     unsigned accepted;
+    unsigned answered;
 } mini_server;
 
 static void mini_serve(mini_server *m)
@@ -487,6 +491,7 @@ static void mini_serve(mini_server *m)
         static const char ok[] = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
         (void)send(m->fd[i], ok, sizeof(ok) - 1, MSG_NOSIGNAL);
         m->have[i] = 0;
+        m->answered++;
     }
 }
 
@@ -625,6 +630,250 @@ static void test_a_worn_connection_is_let_go_between_requests(void)
     mini_stop(&m);
 }
 
+/* The agent is frozen -- SIGSTOP, a cgroup freeze, a node starved of CPU --
+ * after a request went out, and the answer comes in meanwhile. On the first
+ * turn after, the request's deadline is judged before the loop reads the
+ * socket: the request failed with the answer unread, and the batch went
+ * again, a duplicate wherever the destination does not drop one. The
+ * deadline is put off once for what the socket holds, and the answer is
+ * read. */
+static void test_an_answer_that_came_during_a_freeze_is_read(void)
+{
+    mini_server m = { .l = -1 };
+    for (size_t i = 0; i < 8; i++)
+        m.fd[i] = -1;
+    uint16_t port = 0;
+    m.l           = listen_at("127.0.0.1", &port);
+    CHECK(m.l >= 0);
+    if (m.l < 0)
+        return;
+    (void)fcntl(m.l, F_SETFL, O_NONBLOCK);
+
+    evloop      *loop = loop_new();
+    http_config  cfg  = { .host = "127.0.0.1", .port = port, .request_timeout_ms = 1000 };
+    http_client *hc   = loop ? http_new(loop, &cfg) : nullptr;
+    CHECK(hc != nullptr);
+    if (hc) {
+        static const char body[64] = { 0 };
+        answer            a        = { 0 };
+        CHECK(http_request(hc, "POST", "/", nullptr, 0, body, sizeof(body), on_answer, &a));
+        /* Sent, and answered by the server -- but not read by the client. */
+        for (int k = 0; k < 500 && m.answered == 0 && !a.done; k++) {
+            loop_run_once(loop, 2);
+            mini_serve(&m);
+        }
+        CHECK_U64(m.answered, 1);
+        CHECK(!a.done);
+        /* The freeze: the deadline is long past on the first look after. */
+        http_tick(hc, now_mono_ms() + 5000);
+        for (int k = 0; k < 100 && !a.done; k++)
+            loop_run_once(loop, 2);
+        CHECK(a.done);
+        CHECK_U64((uint64_t)a.status, 204);
+        CHECK_U64(m.accepted, 1);
+        http_free(hc);
+    }
+    if (loop)
+        loop_free(loop);
+    mini_stop(&m);
+}
+
+/* The same for a connect the kernel finished while the agent was frozen:
+ * not timed out, and the address not marked failed. */
+static void test_a_connect_that_finished_during_a_freeze_is_kept(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.1", &port);
+    CHECK(l >= 0);
+    if (l < 0)
+        return;
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host = "127.0.0.1", .port = port, .connect_timeout_ms = 1000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        int rc = conn_open(c);
+        CHECK(rc == 0);
+        CHECK(conn_state_of(c) == CONN_CONNECTING);
+        if (conn_state_of(c) == CONN_CONNECTING) {
+            /* Loopback: the kernel has it done at once. */
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20L * 1000 * 1000 };
+            nanosleep(&ts, nullptr);
+            conn_tick(c, now_mono_ms() + 5000);
+            CHECK(conn_state_of(c) != CONN_FAILED);
+            CHECK(settle(loop, c) == CONN_READY);
+        }
+        conn_free(c);
+    }
+    if (loop)
+        loop_free(loop);
+    close(l);
+}
+
+/* A resolver that takes its time, as one that gets no answer does -- ten
+ * seconds a name in a pod -- and counts how often it is asked. */
+static atomic_int g_slow_asked;
+
+static int resolve_slow(const char *host, const char *service, const struct addrinfo *hints,
+                        struct addrinfo **res)
+{
+    atomic_fetch_add(&g_slow_asked, 1);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 400L * 1000 * 1000 };
+    nanosleep(&ts, nullptr);
+    if (strcmp(host, "slow.conn.test") != 0)
+        return EAI_NONAME;
+    struct addrinfo h = *hints;
+    h.ai_flags        = AI_NUMERICHOST;
+    return getaddrinfo("127.0.0.1", service, &h, res);
+}
+
+static void note_time(void *ud)
+{
+    *(uint64_t *)ud = now_mono_ms();
+}
+
+/* A node comes up before the cluster's DNS answers, and every name the agent
+ * sends to is a lookup that waits out the resolver's timeout. Made on the
+ * loop, each was that long of nothing read, nothing sent and no probe
+ * answered, and the kubelet restarted an agent that was only waiting. The
+ * lookup is the resolver thread's: conn_open returns at once, the loop
+ * turns while it is out, and two connections to one name wait on one
+ * lookup. */
+static void test_a_lookup_does_not_hold_the_loop(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.1", &port);
+    CHECK(l >= 0);
+    if (l < 0)
+        return;
+    conn_set_resolver(resolve_slow, nullptr);
+    atomic_store(&g_slow_asked, 0);
+
+    evloop *loop = loop_new();
+    CHECK(loop && conn_resolver_start(loop));
+    conn_config cfg = { .host = "slow.conn.test", .port = port, .connect_timeout_ms = 5000 };
+    conn       *a   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    conn       *b   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(a && b);
+    if (a && b) {
+        uint64_t fired = 0;
+        uint64_t t0    = now_mono_ms();
+        loop_timer_add(loop, 50, 0, note_time, &fired);
+        CHECK(conn_open(a) == 0);
+        CHECK(conn_open(b) == 0);
+        CHECK(now_mono_ms() - t0 < 200);
+        for (int i = 0; i < 300 && (conn_state_of(a) == CONN_CONNECTING ||
+                                    conn_state_of(b) == CONN_CONNECTING);
+             i++)
+            loop_run_once(loop, 10);
+        CHECK(fired != 0 && fired - t0 < 300);
+        CHECK(conn_state_of(a) == CONN_READY);
+        CHECK(conn_state_of(b) == CONN_READY);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 1);
+    }
+    conn_free(a);
+    conn_free(b);
+    conn_resolver_stop();
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    close(l);
+}
+
+/* A lookup that outlasts the connect timeout fails the attempt at the
+ * deadline, as a connect would, and goes on: its answer is in the cache for
+ * the next attempt, which connects without asking again. */
+static void test_a_slow_lookup_fails_at_the_deadline_and_is_kept(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.1", &port);
+    CHECK(l >= 0);
+    if (l < 0)
+        return;
+    conn_set_resolver(resolve_slow, nullptr);
+    atomic_store(&g_slow_asked, 0);
+
+    evloop *loop = loop_new();
+    CHECK(loop && conn_resolver_start(loop));
+    conn_config cfg = { .host = "slow.conn.test", .port = port, .connect_timeout_ms = 100 };
+    conn       *c   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        uint64_t t0 = now_mono_ms();
+        CHECK(conn_open(c) == 0);
+        while (conn_state_of(c) == CONN_CONNECTING && now_mono_ms() - t0 < 2000) {
+            loop_run_once(loop, 10);
+            conn_tick(c, now_mono_ms());
+        }
+        CHECK(conn_state_of(c) == CONN_FAILED);
+        CHECK(now_mono_ms() - t0 < 300);
+        CHECK(strstr(conn_error(c), "resolving slow.conn.test timed out") != nullptr);
+
+        /* The answer comes in after all. */
+        while (now_mono_ms() - t0 < 800)
+            loop_run_once(loop, 10);
+        conn_close(c);
+        CHECK(conn_open(c) == 0);
+        CHECK(settle(loop, c) == CONN_READY);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 1);
+    }
+    conn_free(c);
+    conn_resolver_stop();
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    close(l);
+}
+
+/* A lookup that fails on this machine -- out of memory or descriptors --
+ * says nothing about the name and is not remembered: the connections waiting
+ * on it fail with it, and the next attempt asks again. */
+static int resolve_local_failure(const char *host, const char *service,
+                                 const struct addrinfo *hints, struct addrinfo **res)
+{
+    (void)host;
+    (void)service;
+    (void)hints;
+    (void)res;
+    atomic_fetch_add(&g_slow_asked, 1);
+    errno = EMFILE;
+    return EAI_SYSTEM;
+}
+
+static void test_a_lookup_failing_here_fails_its_waiters_and_is_asked_again(void)
+{
+    conn_set_resolver(resolve_local_failure, nullptr);
+    atomic_store(&g_slow_asked, 0);
+    evloop *loop = loop_new();
+    CHECK(loop && conn_resolver_start(loop));
+    conn_config cfg = { .host = "local.conn.test", .port = 9, .connect_timeout_ms = 5000 };
+    conn       *a   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    conn       *b   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(a && b);
+    if (a && b) {
+        CHECK(conn_open(a) == 0);
+        CHECK(conn_open(b) == 0);
+        for (int i = 0; i < 200 && (conn_state_of(a) == CONN_CONNECTING ||
+                                    conn_state_of(b) == CONN_CONNECTING);
+             i++)
+            loop_run_once(loop, 10);
+        CHECK(conn_state_of(a) == CONN_FAILED);
+        CHECK(conn_state_of(b) == CONN_FAILED);
+        CHECK(strstr(conn_error(a), "cannot resolve local.conn.test") != nullptr);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 1);
+        conn_close(a);
+        CHECK(conn_open(a) == 0);
+        CHECK(settle(loop, a) == CONN_FAILED);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 2);
+    }
+    conn_free(a);
+    conn_free(b);
+    conn_resolver_stop();
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+}
+
 void suite_conn(void)
 {
     test_run("conn/a-quiet-connection-is-probed", test_a_quiet_connection_is_probed);
@@ -637,4 +886,13 @@ void suite_conn(void)
              test_a_request_deadline_in_the_handshake_moves_on);
     test_run("conn/a-worn-connection-is-let-go-between-requests",
              test_a_worn_connection_is_let_go_between_requests);
+    test_run("conn/an-answer-that-came-during-a-freeze-is-read",
+             test_an_answer_that_came_during_a_freeze_is_read);
+    test_run("conn/a-connect-that-finished-during-a-freeze-is-kept",
+             test_a_connect_that_finished_during_a_freeze_is_kept);
+    test_run("conn/a-lookup-does-not-hold-the-loop", test_a_lookup_does_not_hold_the_loop);
+    test_run("conn/a-slow-lookup-fails-at-the-deadline-and-is-kept",
+             test_a_slow_lookup_fails_at_the_deadline_and_is_kept);
+    test_run("conn/a-lookup-failing-here-fails-its-waiters-and-is-asked-again",
+             test_a_lookup_failing_here_fails_its_waiters_and_is_asked_again);
 }

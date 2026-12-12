@@ -13376,6 +13376,104 @@ static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
     env_done(&e);
 }
 
+/* A SIGTERM while the agent waits for its first pod metadata -- up to
+ * enrich.kubernetes.startup_grace, here a control plane that does not
+ * answer -- ends the wait: the kubelet's grace period runs from the signal,
+ * and waited out, the rest of the start, the drain and the last checkpoint
+ * had what was left of it, or none. */
+static void scenario_sigterm_ends_the_startup_wait(void)
+{
+    env e;
+    env_init(&e);
+    int nobody = next_port();
+    env_config(&e,
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 20s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               nobody, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    e.port = next_port();
+    snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-c", e.config,     (char *)"-d", e.pods,
+        (char *)"-p",     e.positions,  (char *)"-a", e.addr,       (char *)"-l",
+        (char *)"info",   nullptr,
+    };
+    CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
+    it_sleep_ms(1000);
+    CHECK(it_signal(&e.proc, SIGTERM) == 0);
+    CHECK(it_wait(&e.proc, 6000) == 0);
+    it_kill(&e.proc); /* still there when it did not */
+    unsetenv("NODE_NAME");
+    env_done(&e);
+}
+
+/* A removed sink whose destination is failing, and the agent frozen --
+ * SIGSTOP, a cgroup freeze -- for longer than shutdown.drain_timeout while
+ * the destination comes back. The time it was frozen it tried nothing, and
+ * counted, the first turn after let go of what the sink held without one
+ * try. It is not counted: the sink tries again, and delivers. */
+static void scenario_a_freeze_does_not_count_against_a_removed_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+    it_stub_keep(&stub);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    keep_and_gone_config(&e, port, "2s");
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    append_numbered(log, "held", 1, 5);
+    CHECK(expect_lines(&e, 5, 6000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"gone\"}", 1, 6000));
+
+    keep_only_config(&e, "2s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "sink gone: removed; it delivers what it holds, then closes", 3000));
+
+    CHECK(kill(e.proc.pid, SIGSTOP) == 0);
+    it_stub_respond(&stub, 204);
+    it_sleep_ms(4000);
+    CHECK(kill(e.proc.pid, SIGCONT) == 0);
+
+    CHECK(wait_said(&e, "sink gone: delivered what it held; closed", 10000));
+    CHECK(!wait_said(&e, "letting go of what it holds", 0));
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gone\",reason=\"removed\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
+    char *kept = loki_kept_plain(&stub);
+    CHECK(kept != nullptr);
+    if (kept) {
+        for (int i = 1; i <= 5; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "held-%d", i);
+            CHECK_U64(times_in(kept, want), 1);
+        }
+        free(kept);
+    }
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A removed sink whose destination never comes back does not hold the files'
  * positions for ever: once it has taken nothing for shutdown.drain_timeout it
  * lets go of what it holds -- said at warn, counted as dropped for "removed"
@@ -14723,6 +14821,113 @@ static void scenario_cp_an_init_container_gives_its_slot_back(void)
     init_container_gives_its_slot_back(true);
 }
 
+/* A container exits and the kubelet starts it again before the status that
+ * says it terminated is read: for a moment, the apiserver says terminated
+ * while the next instance, 1.log, already writes. That status is the
+ * instance its restartCount names, 0, and not the next: 1.log is not
+ * finished. Taken by the container's name, every time the reading caught up
+ * with 1.log it shipped the half of a line the runtime had written as a
+ * record of its own, and the rest as another. Straight from the apiserver,
+ * or told by a control plane. */
+static void a_terminated_status_is_its_instances(bool via_cp)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"
+                     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"web-0\","
+                     "\"resourceVersion\":\"1\"},\"spec\":{\"nodeName\":\"test-node\"},"
+                     "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\","
+                     "\"containerStatuses\":[{\"name\":\"web\",\"restartCount\":0,\"state\":"
+                     "{\"terminated\":{\"exitCode\":1}}}]}}]}");
+
+    it_proc cp = { 0 };
+    char    source[256];
+    if (via_cp) {
+        int tel = 0;
+        setenv("POD_NAMESPACE", "logagent-ns", 1);
+        int fan = cp_start(&e, &cp, api_port, &tel, "");
+        unsetenv("POD_NAMESPACE");
+        if (fan < 0) {
+            it_stub_stop(&api);
+            env_done(&e);
+            return;
+        }
+        CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
+        snprintf(source, sizeof(source),
+                 "    source: control_plane\n"
+                 "    control_plane:\n"
+                 "      endpoint: \"127.0.0.1:%d\"\n",
+                 fan);
+    } else {
+        char token[PATH_MAX];
+        write_token(&e, token, sizeof(token));
+        snprintf(source, sizeof(source),
+                 "    plaintext: true\n"
+                 "    endpoint: \"127.0.0.1:%d\"\n"
+                 "    token_file: \"%s\"\n",
+                 api_port, token);
+    }
+
+    char *old  = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
+    char *next = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "1.log");
+    write_lines(old, 2, "the instance that exited");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    startup_grace: 2s\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               source, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(expect_lines(&e, 2, 8000));
+
+    it_append_cri(next, TS, "stdout", "P", "the first half of a line, ");
+    it_sleep_ms(1500);
+    it_append_cri(next, TS, "stdout", "F", "and the rest of it");
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 3);
+    CHECK(find_message(&l, "the first half of a line, and the rest of it") != nullptr);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    if (via_cp)
+        it_kill(&cp);
+    it_stub_stop(&api);
+    free(old);
+    free(next);
+    env_done(&e);
+}
+
+static void scenario_a_terminated_status_is_its_instances(void)
+{
+    a_terminated_status_is_its_instances(false);
+}
+
+static void scenario_cp_a_terminated_status_is_its_instances(void)
+{
+    a_terminated_status_is_its_instances(true);
+}
+
 /* A container's files are read in the order it wrote them, and at the file
  * limit that is also the order they are opened in: the earliest with
  * something owed is given the place there is. The order a directory lists
@@ -15928,6 +16133,192 @@ static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
     it_stub_stop(&api);
     free(log);
     free(other);
+    env_done(&e);
+}
+
+/* The same restart with a route that takes everything behind the label's,
+ * and a pod annotated to ship nowhere. Past the grace, with no list, a pod
+ * the last run knew is what it knew of it: its lines go where its labels
+ * send them, and those of a pod that asked never to leave the node stay
+ * there. Routed as if they had no labels, the first pod's went to the route
+ * behind, and the second's were shipped. A pod started while the agent was
+ * down is one nothing is known of: its lines go where a pod with no labels'
+ * would. */
+static void scenario_k8s_a_restart_routes_known_pods_by_what_it_knew(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    static const char PODS[] =
+        "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":["
+        "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+        "\"name\":\"api-0\",\"resourceVersion\":\"1\","
+        "\"labels\":{\"app\":\"checkout\"}}},"
+        "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\","
+        "\"name\":\"secret-0\",\"resourceVersion\":\"2\","
+        "\"annotations\":{\"logagent.dev/sinks\":\"none\"}}}]}";
+    it_stub_set_pods(&api, PODS);
+
+    char *log    = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *secret = it_make_container_dir(e.root, "prod", "secret-0", UID_C, "app", "0.log");
+    char  token[PATH_MAX], remembered[PATH_MAX + 8], rest[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    snprintf(remembered, sizeof(remembered), "%s.pods", e.positions);
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [checkout] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 2, 8000));
+    write_lines(log, 2, "before the restart");
+    write_lines(secret, 2, "a secret before the restart");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(wait_file_holds(remembered, UID_C, 5000));
+    env_stop(&e);
+
+    /* While it is down, and after: no list. */
+    it_stub_refuse_lists(&api, 503);
+    char *other = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(log, 3, "while it was down");
+    write_lines(secret, 3, "a secret while it was down");
+    write_lines(other, 3, "a new pod while it was down");
+    env_start_config(&e);
+
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "while it was down") >= 3 &&
+              count_lines_saying(rest, "a new pod while it was down") >= 3;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    write_lines(secret, 2, "a secret after the restart");
+    write_lines(log, 1, "after the restart");
+    CHECK(wait_file_holds(e.out, "after the restart", 5000));
+    it_wait_settled(rest, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "while it was down"), 3);
+    CHECK_U64(count_lines_saying(rest, "while it was down"), 3);
+    CHECK_U64(count_lines_saying(rest, "a new pod while it was down"), 3);
+    CHECK_U64(count_lines_saying(rest, "secret"), 0);
+    CHECK_U64(count_lines_saying(e.out, "secret"), 0);
+
+    /* The list says the same: nothing moves. */
+    it_stub_refuse_lists(&api, 0);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    it_wait_settled(rest, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "while it was down"), 3);
+    CHECK_U64(count_lines_saying(rest, "secret"), 0);
+    CHECK_U64(count_lines_saying(e.out, "secret"), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    free(secret);
+    free(other);
+    env_done(&e);
+}
+
+/* What a restart knows of a pod from the last run discards nothing. The
+ * agent comes back with a route that drops app=noisy, the pod it knew as
+ * noisy was relabelled while it was down, and no list answers: the pod's
+ * file waits, its position kept, and once the list says what the pod is its
+ * lines go where that says. Decided by what the last run knew, the file was
+ * taken for one the rules discard, its position replaced by a mark, and the
+ * lines written while the agent was down were never read. */
+static void scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("noisy"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX], remembered[PATH_MAX + 8];
+    write_token(&e, token, sizeof(token));
+    snprintf(remembered, sizeof(remembered), "%s.pods", e.positions);
+#define KNEW_CONFIG                                                                           \
+    "input:\n"                                                                             \
+    "  start_position: beginning\n"                                                        \
+    "enrich:\n"                                                                            \
+    "  kubernetes:\n"                                                                      \
+    "    enabled: true\n"                                                                  \
+    "    plaintext: true\n"                                                                \
+    "    startup_grace: 200ms\n"                                                           \
+    "    endpoint: \"127.0.0.1:%d\"\n"                                                     \
+    "    token_file: \"%s\"\n"                                                             \
+    "    resync: 1s\n"                                                                     \
+    "sinks:\n"                                                                             \
+    "  - { name: rest, type: stdout, path: \"%s\" }\n"                                     \
+    "routes:\n"                                                                            \
+    "%s"                                                                                   \
+    "  - { match: {}, sinks: [rest] }\n"
+    env_config(&e, KNEW_CONFIG, port, token, e.out, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "before the restart");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(wait_file_holds(remembered, UID_A, 5000));
+    env_stop(&e);
+
+    /* While it is down: relabelled, and a route that drops noisy. */
+    it_stub_refuse_lists(&api, 503);
+    it_stub_set_pods(&api, POD_LIST("quiet"));
+    write_lines(log, 3, "while it was down");
+    env_config(&e, KNEW_CONFIG, port, token, e.out,
+               "  - { match: { label: \"app=noisy\" }, action: drop }\n");
+#undef KNEW_CONFIG
+    env_start_config(&e);
+    it_sleep_ms(1500); /* past the grace, and a scan */
+    CHECK_U64(count_lines_saying(e.out, "while it was down"), 0);
+
+    it_stub_refuse_lists(&api, 0);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "while it was down") >= 3;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "while it was down"), 3);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
     env_done(&e);
 }
 
@@ -17141,6 +17532,47 @@ static void scenario_override_written_down_after_a_failed_write(void)
 
     CHECK(rmdir(in_the_way) == 0);
     CHECK(wait_file_holds(doc, "noisy-0", 5000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* Two pods hold the agent's address: its own, and one on a node that went
+ * down -- Running in the apiserver until the object is deleted -- which a
+ * network whose addresses are the cluster's, not each node's, gave it to
+ * before. Listed after the agent's own, that one's node was the one the
+ * subscription was for: the agent was sent that node's pods and never its
+ * own, for as long as it stayed subscribed. The node it names settles which
+ * of the two it is. */
+#define CP_TWO_PODS_AND_ONE_GONE                                                                   \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"checkout\"}},"                                 \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"                   \
+    "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":\"noisy-0\","              \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"noisy\"}},"                                    \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}},"                   \
+    "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\",\"name\":\"web-0\","                \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"web\"}},"                                      \
+    "\"spec\":{\"nodeName\":\"gone-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}"
+
+static void scenario_cp_a_shared_address_is_settled_by_the_named_node(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { .pods = CP_TWO_PODS_AND_ONE_GONE };
+    if (!cp_env_start(&e, &ce, "overrides: []\n", "1s")) {
+        env_done(&e);
+        return;
+    }
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 2, 8000));
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -18824,10 +19256,10 @@ static void scenario_cp_ui_reported_names_crowd_out_no_sink(void)
         env_done(&e);
         return;
     }
-    static const char junk[] = "GET /v1/subscribe?node=node-a&sinks=match,sinks,pod,drop,"
+    static const char junk[] = "GET /v1/subscribe?node=test-node&sinks=match,sinks,pod,drop,"
                                "routes,action,namespace,prod HTTP/1.1\r\n"
                                "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
-    static const char real[] = "GET /v1/subscribe?node=node-b&sinks=loki HTTP/1.1\r\n"
+    static const char real[] = "GET /v1/subscribe?node=test-node&sinks=loki HTTP/1.1\r\n"
                                "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
     int a = it_dial(ce.fan);
     CHECK(a >= 0 && write(a, junk, sizeof(junk) - 1) == (ssize_t)(sizeof(junk) - 1));
@@ -32613,6 +33045,9 @@ int main(int argc, char **argv)
              scenario_an_init_container_gives_its_slot_back);
     test_run("cp: an init container gives its slot back",
              scenario_cp_an_init_container_gives_its_slot_back);
+    test_run("a terminated status is its instance's", scenario_a_terminated_status_is_its_instances);
+    test_run("cp: a terminated status is its instance's",
+             scenario_cp_a_terminated_status_is_its_instances);
     test_run("the limit opens a container's files in order",
              scenario_the_limit_opens_a_containers_files_in_order);
     test_run("start at end holds for files opened later",
@@ -32635,6 +33070,9 @@ int main(int argc, char **argv)
              scenario_reload_removes_a_sink_once_it_has_delivered);
     test_run("reload lets go of a removed sink that cannot deliver",
              scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
+    test_run("sigterm ends the startup wait", scenario_sigterm_ends_the_startup_wait);
+    test_run("a freeze does not count against a removed sink",
+             scenario_a_freeze_does_not_count_against_a_removed_sink);
     test_run("reload hands a changed sink's lines to the new one",
              scenario_reload_hands_a_changed_sinks_lines_to_the_new_one);
     test_run("reload then stop keeps what a replaced sink held",
@@ -32680,6 +33118,10 @@ int main(int argc, char **argv)
              scenario_cp_ended_pods_leave_room_for_live_ones);
     test_run("k8s: a restart routes by labels it cannot see yet",
              scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet);
+    test_run("k8s: a restart routes known pods by what it knew",
+             scenario_k8s_a_restart_routes_known_pods_by_what_it_knew);
+    test_run("k8s: what a restart knew of a pod discards nothing",
+             scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing);
     test_run("k8s: a pod deleted across a crash keeps its labels",
              scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
     test_run("k8s: a pods file too large says so", scenario_k8s_a_pods_file_too_large_says_so);
@@ -32720,6 +33162,8 @@ int main(int argc, char **argv)
     test_run("cp: keeps the agents' sink annotation", scenario_cp_keeps_the_agents_sink_annotation);
     test_run("override from the configmap", scenario_override_from_the_configmap);
     test_run("cp replica says it cannot read", scenario_cp_replica_says_it_cannot_read);
+    test_run("cp: a shared address is settled by the named node",
+             scenario_cp_a_shared_address_is_settled_by_the_named_node);
     test_run("override written down after a failed write",
              scenario_override_written_down_after_a_failed_write);
     test_run("route by message", scenario_route_by_message);

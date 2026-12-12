@@ -288,9 +288,9 @@ static void test_node_and_address_indexes(void)
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", nullptr, "node-a", "10.0.0.1")));
     CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "api-1", "2", nullptr, "node-b", "10.0.0.2")));
 
-    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1"), "node-a");
-    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.2"), "node-b");
-    CHECK(podcache_node_of_ip(pc, "10.0.0.9") == nullptr);
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1", nullptr), "node-a");
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.2", nullptr), "node-b");
+    CHECK(podcache_node_of_ip(pc, "10.0.0.9", nullptr) == nullptr);
 
     unsigned on_a = 0;
     for (const pod_entry *e = podcache_node_first(pc, "node-a"); e; e = e->next_by_node)
@@ -328,7 +328,7 @@ static void test_an_ended_pod_gives_up_its_address(void)
                                "10.0.0.1");
         CHECK(podcache_put(pc, order ? live : done));
         CHECK(podcache_put(pc, order ? done : live));
-        CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1"), "node-b");
+        CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1", nullptr), "node-b");
         podcache_free(pc);
     }
 
@@ -340,14 +340,42 @@ static void test_an_ended_pod_gives_up_its_address(void)
         return;
     CHECK(podcache_put(pc, pod(&a, UUID_A, "batch", "job-2-fghij", "1", nullptr, "node-a",
                                "10.0.0.7")));
-    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.7"), "node-a");
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.7", nullptr), "node-a");
     CHECK(podcache_put(pc, pod(&a, UUID_A, "batch", "job-2-fghij", "2", nullptr, "node-a",
                                ENDED("10.0.0.7", "Failed"))));
-    CHECK(podcache_node_of_ip(pc, "10.0.0.7") == nullptr);
+    CHECK(podcache_node_of_ip(pc, "10.0.0.7", nullptr) == nullptr);
     /* It is still the node's pod: only the address went. */
     CHECK(podcache_node_first(pc, "node-a") != nullptr);
 
     podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Two live pods holding one address -- one on a node that went down, which
+ * keeps it until the object is deleted, and one the network gave it to
+ * since -- are told apart by the node the subscriber names, whichever the
+ * chain reaches first. */
+static void test_a_shared_address_is_settled_by_the_named_node(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    for (int order = 0; order < 2; order++) {
+        podcache *pc = fresh(true);
+        CHECK(pc != nullptr);
+        if (!pc)
+            return;
+        json_value *gone = pod(&a, UUID_A, "prod", "web-0", "1", nullptr, "node-a", "10.0.0.1");
+        json_value *here = pod(&a, HASH_A, "logagent", "agent-xyz", "2", nullptr, "node-b",
+                               "10.0.0.1");
+        CHECK(podcache_put(pc, order ? here : gone));
+        CHECK(podcache_put(pc, order ? gone : here));
+        CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1", "node-b"), "node-b");
+        CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1", "node-a"), "node-a");
+        const char *other = podcache_node_of_ip(pc, "10.0.0.1", "node-c");
+        CHECK(other && (strcmp(other, "node-a") == 0 || strcmp(other, "node-b") == 0));
+        CHECK(podcache_node_of_ip(pc, "10.0.0.9", "node-b") == nullptr);
+        podcache_free(pc);
+    }
     arena_free(&a);
 }
 
@@ -361,7 +389,7 @@ static void test_node_index_is_off_by_default(void)
     if (!pc)
         return;
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", nullptr, "node-a", "10.0.0.1")));
-    CHECK(podcache_node_of_ip(pc, "10.0.0.1") == nullptr);
+    CHECK(podcache_node_of_ip(pc, "10.0.0.1", nullptr) == nullptr);
     CHECK(podcache_node_first(pc, "node-a") == nullptr);
     podcache_free(pc);
     arena_free(&a);
@@ -723,9 +751,9 @@ static void test_finished_is_said(void)
     pod_identity bad  = id_of("batch", "job-2", "done-2");
     pod_identity none = id_of("batch", "job-3", "done-3");
     ok.container      = (char *)"main";
-    CHECK(m.finished(m.ud, &ok));
-    CHECK(m.finished(m.ud, &bad));
-    CHECK(!m.finished(m.ud, &none));
+    CHECK(m.finished(m.ud, &ok, POD_INSTANCE_UNKNOWN));
+    CHECK(m.finished(m.ud, &bad, POD_INSTANCE_UNKNOWN));
+    CHECK(!m.finished(m.ud, &none, POD_INSTANCE_UNKNOWN));
 
     /* A running pod whose init container has run. */
     CHECK(podcache_put(
@@ -739,9 +767,9 @@ static void test_finished_is_said(void)
     pod_identity whole = init;
     init.container    = (char *)"init";
     app.container     = (char *)"app";
-    CHECK(m.finished(m.ud, &init));
-    CHECK(!m.finished(m.ud, &app));
-    CHECK(!m.finished(m.ud, &whole));
+    CHECK(m.finished(m.ud, &init, POD_INSTANCE_UNKNOWN));
+    CHECK(!m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
+    CHECK(!m.finished(m.ud, &whole, POD_INSTANCE_UNKNOWN));
 
     /* The same again changes nothing anybody memoises. */
     uint32_t gen = m.generation(m.ud);
@@ -765,23 +793,36 @@ static void test_finished_is_said(void)
     CHECK(m.generation(m.ud) != gen);
     pod_identity debug = init;
     debug.container    = (char *)"debug";
-    CHECK(m.finished(m.ud, &app));
-    CHECK(m.finished(m.ud, &init));
-    CHECK(m.finished(m.ud, &debug));
+    CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
+    CHECK(m.finished(m.ud, &init, POD_INSTANCE_UNKNOWN));
+    CHECK(m.finished(m.ud, &debug, POD_INSTANCE_UNKNOWN));
     CHECK(podcache_put(
         pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
                          "\"api-0\",\"resourceVersion\":\"4\"},\"status\":{\"phase\":\"Running\","
                          "\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"running\":{}},"
                          "\"lastState\":{\"terminated\":{\"exitCode\":1}}}]}}")));
-    CHECK(!m.finished(m.ud, &app));
-    CHECK(!m.finished(m.ud, &init));
+    CHECK(!m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
+    CHECK(!m.finished(m.ud, &init, POD_INSTANCE_UNKNOWN));
+
+    /* A status that says the container terminated says it of the instance
+     * its restartCount names, and not of the next, which the kubelet starts
+     * before that status is read. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-0\",\"resourceVersion\":\"5\"},\"status\":{\"phase\":\"Running\","
+                         "\"containerStatuses\":[{\"name\":\"app\",\"restartCount\":3,\"state\":"
+                         "{\"terminated\":{\"exitCode\":1}}}]}}")));
+    CHECK(m.finished(m.ud, &app, 2));
+    CHECK(m.finished(m.ud, &app, 3));
+    CHECK(!m.finished(m.ud, &app, 4));
+    CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
 
     /* A running pod that ends says so, for every container. */
     CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
-                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"5\"},"
+                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"6\"},"
                                         "\"status\":{\"phase\":\"Failed\"}}")));
-    CHECK(m.finished(m.ud, &app));
-    CHECK(m.finished(m.ud, &whole));
+    CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
+    CHECK(m.finished(m.ud, &whole, POD_INSTANCE_UNKNOWN));
 
     /* Written down and taken back, a pod's status is not: it is not said to
      * be finished until a list says so again. */
@@ -793,9 +834,9 @@ static void test_finished_is_said(void)
         CHECK_U64(podcache_recall(again, text.p, text.len), 3);
         pod_meta m2;
         podcache_pod_meta(again, &m2);
-        CHECK(!m2.finished(m2.ud, &ok));
+        CHECK(!m2.finished(m2.ud, &ok, POD_INSTANCE_UNKNOWN));
         CHECK(podcache_put(again, ended(&a, "done-1", "job-1", "1", "Succeeded")));
-        CHECK(m2.finished(m2.ud, &ok));
+        CHECK(m2.finished(m2.ud, &ok, POD_INSTANCE_UNKNOWN));
         podcache_free(again);
     }
     buf_free(&text);
@@ -1625,6 +1666,8 @@ void suite_podcache(void)
              test_a_recalled_static_pod_answers_for_its_hash);
     test_run("podcache/node-and-address-indexes", test_node_and_address_indexes);
     test_run("podcache/ended-pod-gives-up-its-address", test_an_ended_pod_gives_up_its_address);
+    test_run("podcache/a-shared-address-is-settled-by-the-named-node",
+             test_a_shared_address_is_settled_by_the_named_node);
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
     test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
     test_run("podcache/metadata-bytes-are-capped", test_metadata_bytes_are_capped);

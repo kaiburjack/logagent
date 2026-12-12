@@ -70,10 +70,14 @@ non-blocking connection and is told "not now" until epoll says otherwise; a TLS 
 needs to read in the middle of a write suspends itself rather than spinning. Failed batches are
 retried indefinitely with backoff, which is only safe *because* of the rule above: the queue
 fills, the pipeline refuses, the tailer stops, and the data waits on disk rather than in memory.
-The one call that can still block the loop is `getaddrinfo`, so answers are cached for a minute,
-failures for ten seconds -- a resolver that is down is the lookup that blocks longest, and a sink
-reconnecting on its backoff must not pay it on every attempt -- and `logagent_dns_block_ms_total`
-measures exactly what it costs. An answer keeps every address it gives, and a connection goes
+The one call that blocks is `getaddrinfo`, and it is made on a thread of its own: a connection
+whose name is being looked up is connecting, against its connect timeout, while the loop goes on,
+and every connection to one name waits on the one lookup. A node that comes up before the
+cluster's DNS answers costs ten seconds a name, and on the loop that was ten seconds of nothing
+read, nothing sent and no probe answered. Answers are cached for a minute, failures for ten
+seconds -- a resolver that is down is the lookup that takes longest, and a sink reconnecting on
+its backoff must not pay it on every attempt. Where the thread cannot run the lookup is made on
+the loop, and `logagent_dns_block_ms_total` measures what that costs. An answer keeps every address it gives, and a connection goes
 through them: one refused at an address goes straight on to the next, one that times out sends
 the next attempt to the next, and the address last connected to is tried first. `localhost` is
 `::1` and then `127.0.0.1` wherever IPv6 is configured, and a server bound to `0.0.0.0` refuses

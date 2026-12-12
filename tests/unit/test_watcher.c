@@ -875,6 +875,47 @@ static void test_a_short_file_written_past_its_old_end_is_read_once(void)
     env_done(&v);
 }
 
+/* A file cut in place while the agent is down and written again, to more
+ * than where its guard was taken and less than its position: what it holds
+ * is all new. Its length says only that it is short, which a file that lost
+ * its tail is too; the guard tells them apart, and this one is read from its
+ * first byte -- once: its stale guard does not survive to disown it at the
+ * next start and have it read again. */
+static void test_a_file_rewritten_short_of_its_position_is_read_from_the_start(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "old", 1, 8);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w); /* the guard: at the end of the eighth line */
+    append_lines(v.log, "old", 9, 10);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 10);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    CHECK(truncate(v.log, 0) == 0);
+    append_lines(v.log, "new", 1, 9);
+    v.n = 0;
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "new-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-9"), 1);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    v.n = 0;
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    env_done(&v);
+}
+
 /* The shrunken file must not drag its neighbours back to the start with it:
  * the decision is per source, and a scan settles several at once. */
 static void test_a_shrink_leaves_other_files_alone(void)
@@ -1832,6 +1873,47 @@ static void test_what_a_stop_owes_waits_for_the_rules(void)
     env_done(&v);
 }
 
+/* A file that owes and waits for the rules at a start is in the waiting
+ * table like any waiting file: deleted before the rules come -- its pod
+ * deleted while the agent was down -- what it owed is counted and said, as
+ * it is for a rotated file. Outside the table, it went without a count, and
+ * the rules' arrival did not look at it until the next periodic scan. */
+static void test_a_stop_waiting_for_the_rules_counts_its_deletion(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+
+    v.nheld   = 0;
+    g_verdict = FILTER_UNKNOWN;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before,
+              (uint64_t)st.st_size);
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
 /* And with the agent killed rather than stopped, the moment the rule has
  * stopped the file: the stop is on disk before anything is done under it. */
 static void test_what_a_stop_left_in_flight_survives_a_kill(void)
@@ -2354,6 +2436,52 @@ static void test_both_limits_are_said(void)
     CHECK_U64((uint64_t)captured(&c, "waiting to be decided"), 1);
     CHECK_U64((uint64_t)captured(&c, "file limit"), 1);
     unlink(c.path);
+    env_done(&v);
+}
+
+/* A file the rules discard, met again while the rules cannot be asked -- the
+ * control plane's word on them gone, its pod not known: it waits with its
+ * mark in place, and nothing says it is read again. Lifted then, the mark
+ * was replaced on disk by a position for a file that was not read, and a
+ * crash left a position where the rules were discarding. Once the rules
+ * deliver from it, it is read from where the wait began. */
+static void test_a_discarded_file_waits_with_its_mark(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = true;
+    append_lines(v.log, "discarded", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    CHECK(checkpoint_skipped(v.cp, st.st_dev, st.st_ino, born, v.log));
+
+    g_unroutable = false;
+    g_verdict    = FILTER_UNKNOWN;
+    stderr_capture c;
+    capture_begin(&c);
+    log_set_level(LOG_INFO);
+    watcher_scan(v.w);
+    pump(&v);
+    capture_end(&c);
+    CHECK_U64((uint64_t)captured(&c, "the rules can deliver from it now"), 0);
+    unlink(c.path);
+    CHECK(checkpoint_skipped(v.cp, st.st_dev, st.st_ino, born, v.log));
+    CHECK_U64((uint64_t)v.n, 0);
+
+    append_lines(v.log, "after", 1, 2);
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK(has_message(&v, "after-1"));
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(!checkpoint_skipped(v.cp, st.st_dev, st.st_ino, born, v.log));
     env_done(&v);
 }
 
@@ -4327,6 +4455,10 @@ void suite_watcher(void)
     test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
     test_run("watcher/a-short-file-written-past-its-old-end-is-read-once",
              test_a_short_file_written_past_its_old_end_is_read_once);
+    test_run("watcher/a-stop-waiting-for-the-rules-counts-its-deletion",
+             test_a_stop_waiting_for_the_rules_counts_its_deletion);
+    test_run("watcher/a-file-rewritten-short-of-its-position-is-read-from-the-start",
+             test_a_file_rewritten_short_of_its_position_is_read_from_the_start);
     test_run("watcher/a-finished-file-found-short-is-put-at-its-end",
              test_a_finished_file_found_short_is_put_at_its_end);
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
@@ -4428,6 +4560,8 @@ void suite_watcher(void)
              test_a_waiting_rotation_read_and_deleted_is_not_counted);
     test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",
              test_a_discarded_file_is_not_waiting_on_metadata);
+    test_run("watcher/a-discarded-file-waits-with-its-mark",
+             test_a_discarded_file_waits_with_its_mark);
     test_run("watcher/an-unreadable-directory-holds-back-only-its-own",
              test_an_unreadable_directory_holds_back_only_its_own);
     test_run("watcher/a-rotated-file-that-cannot-be-read-is-not-held",

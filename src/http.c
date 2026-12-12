@@ -80,6 +80,7 @@ struct http_client {
     size_t       chunk_pos;
 
     uint64_t      deadline_ms;
+    bool          late_look; /* the deadline was put off once (conn_has_news) */
     http_done_fn  done;
     http_chunk_fn on_chunk; /* set for a streaming request; see http.h */
     void         *ud;
@@ -231,6 +232,7 @@ static bool resend_fresh(http_client *hc)
     hc->sent        = 0;
     hc->phase       = HP_CONNECTING;
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+    hc->late_look   = false;
     if (conn_open(hc->c) != 0)
         finish_error(hc, conn_error(hc->c));
     return true;
@@ -350,6 +352,7 @@ static void try_send(http_client *hc)
          * bound on the batch size instead, and one nothing shrinks a batch
          * to fit. */
         hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+        hc->late_look   = false;
     }
 
     conn_want_write(hc->c, false);
@@ -914,8 +917,10 @@ static void try_recv(http_client *hc)
          * Then loop: a TLS record can hold more application data than one
          * read asked for, and epoll will not tell us about bytes already
          * decrypted. Read until CONN_AGAIN. */
-        if (hc->on_chunk)
+        if (hc->on_chunk) {
             hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+            hc->late_look   = false;
+        }
     }
 }
 
@@ -1167,6 +1172,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->on_chunk = on_chunk;
     hc->ud       = ud;
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+    hc->late_look   = false;
 
     hc->seq++;
 
@@ -1277,6 +1283,13 @@ void http_tick(http_client *hc, uint64_t now_ms)
     }
 
     if (now_ms >= hc->deadline_ms) {
+        /* What came while the process was not running is read after this
+         * is judged: put off once, for the loop to read it (conn.h). */
+        if (!hc->late_look && conn_has_news(hc->c)) {
+            hc->late_look   = true;
+            hc->deadline_ms = now_ms + hc->request_timeout_ms;
+            return;
+        }
         if (hc->phase == HP_SENDING && hc->in.len) {
             /* The peer answered early and then neither read the rest of the
              * upload nor hung up. What it said is the verdict, if it is all

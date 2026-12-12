@@ -690,6 +690,23 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
 
 #endif /* __linux__ */
 
+static void (*g_confined)(void *ud);
+static void *g_confined_ud;
+
+void sandbox_on_confined(void (*fn)(void *ud), void *ud)
+{
+    g_confined    = fn;
+    g_confined_ud = ud;
+}
+
+static void confined(void)
+{
+    void (*fn)(void *) = g_confined;
+    g_confined         = nullptr;
+    if (fn)
+        fn(g_confined_ud);
+}
+
 bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t errcap)
 {
     *out = (sandbox_result){ 0 };
@@ -698,8 +715,10 @@ bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t err
                  "are not applied");
     if (!p->seccomp)
         log_warn("sandbox: security.seccomp is off: the process may start programs");
-    if (!p->landlock && !p->seccomp)
+    if (!p->landlock && !p->seccomp) {
+        confined();
         return true;
+    }
 
 #if defined(__linux__)
     if (p->overflow)
@@ -711,6 +730,7 @@ bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t err
         return fail(err, errcap, "prctl(PR_SET_NO_NEW_PRIVS): %s", strerror(errno));
     if (p->landlock && !apply_landlock(p, out, err, errcap))
         return false;
+    confined();
     if (p->seccomp && !apply_seccomp(out, err, errcap))
         return false;
     if (SANDBOX_RELAXED)
@@ -720,6 +740,7 @@ bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t err
 #else
     (void)err;
     (void)errcap;
+    confined();
     log_debug("sandbox: not supported on this system; nothing applied");
     return true;
 #endif

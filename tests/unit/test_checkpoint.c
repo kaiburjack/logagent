@@ -181,7 +181,8 @@ static bool disowned(checkpoint *cp, const char *path, uint64_t *at)
 /* A guard is the bytes a run read before an offset, kept beside the
  * positions: a file that holds them there is the one recorded, and one that
  * holds others is not -- its entry starts over at 0, and takes the next guard
- * from it. A file not as long as the guard's offset says nothing. The guard
+ * from it. A file not as long as the guard's offset or the position says
+ * nothing. The guard
  * goes from disk with its entry, before a position for another file handed
  * the number is written: left behind, it would disown that file at the next
  * start and replay it whole. */
@@ -225,7 +226,8 @@ static void test_a_guard_says_whose_position_it_is(void)
     uint64_t at = 0, off = 0;
     CHECK(!disowned(cp, log, &at));
 
-    /* Shorter than the guard's offset: nothing to say. */
+    /* Shorter than the guard's offset and the position: nothing to say
+     * here -- the start settles a position past the end. */
     write_file(log, "2026");
     CHECK(!disowned(cp, log, &at));
 
@@ -303,6 +305,150 @@ static bool disowns_as(checkpoint *cp, const char *log, dev_t dev, ino_t ino)
     bool     d  = checkpoint_disowns(cp, dev, ino, 0, fd, (uint64_t)st.st_size, &at);
     close(fd);
     return d;
+}
+
+/* A guard is taken where the reading is, and the position is where the
+ * sinks have acknowledged up to, which can be short of it. Without birth
+ * times, a file at the recorded number and name that is shorter than the
+ * guard's offset and longer than the position is another one -- two
+ * rotations while the agent was down, and the number handed on -- or the
+ * file with its tail lost. Resumed at the position, the other file lost
+ * everything before it; read from the start, the same file sends again what
+ * was acknowledged. */
+static void test_a_file_short_of_its_guard_is_not_vouched_for(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    int  fa  = mkstemp(a);
+    CHECK(fa >= 0);
+    if (fa >= 0)
+        close(fa);
+    char first[301], next[201];
+    memset(first, 'f', sizeof(first) - 1);
+    first[sizeof(first) - 1] = '\0';
+    memset(next, 'x', sizeof(next) - 1);
+    next[sizeof(next) - 1] = '\0';
+    write_file(a, first);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *s = src_at(a, st.st_dev, st.st_ino, 100);
+    if (s) {
+        s->read_offset = 300;
+        memcpy(s->guard, first + 300 - SOURCE_GUARD, SOURCE_GUARD);
+        s->guard_len = SOURCE_GUARD;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    write_file(a, next);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, a, &off));
+        CHECK_U64(off, 100);
+        CHECK(disowns_as(cp, a, st.st_dev, st.st_ino));
+        checkpoint_close(cp);
+    }
+    unlink(a);
+    scratch_done(path);
+}
+
+/* A file cut in place and written again while the agent runs is read from
+ * its start, and the guard taken from the new content goes with positions
+ * in it. The positions on disk are the old content's until the next are
+ * written -- and a restart before then, the positions write failing or the
+ * node going down, found the new guard beside the old position: it vouched
+ * for it, and the new content was resumed there, everything before it never
+ * read. The old guard stays on disk until the positions after the cut are,
+ * and disowns the old position. */
+static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
+{
+    char path[512], tmp[540];
+    scratch_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    int  fa  = mkstemp(a);
+    CHECK(fa >= 0);
+    if (fa >= 0)
+        close(fa);
+    char old_text[1201], new_text[1301];
+    memset(old_text, 'o', sizeof(old_text) - 1);
+    old_text[sizeof(old_text) - 1] = '\0';
+    memset(new_text, 'n', sizeof(new_text) - 1);
+    new_text[sizeof(new_text) - 1] = '\0';
+    write_file(a, old_text);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_read(cp, a, st.st_dev, st.st_ino, old_text);
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    /* Cut and written again; read again from the start, 40 bytes so far. */
+    write_file(a, new_text);
+    source *s = src_at(a, st.st_dev, st.st_ino, 40);
+    if (s) {
+        s->cuts        = 1;
+        s->read_offset = 40;
+        memcpy(s->guard, new_text + 40 - SOURCE_GUARD, SOURCE_GUARD);
+        s->guard_len = SOURCE_GUARD;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    CHECK(mkdir(tmp, 0700) == 0); /* the positions cannot be written */
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK(rmdir(tmp) == 0);
+    checkpoint_close(cp); /* and the agent is killed */
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, a, &off));
+        CHECK(off <= 40 || disowns_as(cp, a, st.st_dev, st.st_ino));
+        checkpoint_close(cp);
+    }
+
+    /* And once the positions after the cut are written, the new guard is
+     * the one on disk: it vouches for them. */
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        s = src_at(a, st.st_dev, st.st_ino, 40);
+        if (s) {
+            s->cuts        = 1;
+            s->read_offset = 40;
+            memcpy(s->guard, new_text + 40 - SOURCE_GUARD, SOURCE_GUARD);
+            s->guard_len = SOURCE_GUARD;
+            checkpoint_update(cp, s);
+            source_release(s);
+        }
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+    }
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, a, &off));
+        CHECK_U64(off, 40);
+        CHECK(!disowns_as(cp, a, st.st_dev, st.st_ino));
+        checkpoint_close(cp);
+    }
+    unlink(a);
+    scratch_done(path);
 }
 
 /* Without birth times an entry outlives its file by up to a minute, and the
@@ -617,6 +763,64 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     scratch_done(path);
 }
 
+/* A rotation the filesystem did not keep: the positions were written after
+ * the kubelet renamed 0.log to 0.log.<stamp>, and a power cut took the
+ * rename back -- a filesystem that does not put a rename in one directory
+ * on disk before a write in another, or the two directories on two
+ * filesystems. The file is at its old name again, with the number and birth
+ * its entry names, and the collector follows it there. Dropped, the file
+ * was read again from its first byte. Another file at that name is not
+ * this one. */
+static void test_gc_follows_a_rotation_the_filesystem_lost(void)
+{
+    char dir[] = "/tmp/logagent-test-cp-rot-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char log[600], rotated[600], other[600], path[512];
+    snprintf(log, sizeof(log), "%s/0.log", dir);
+    snprintf(rotated, sizeof(rotated), "%s/0.log.20261212-000000", dir);
+    snprintf(other, sizeof(other), "%s/1.log", dir);
+    FILE *f = fopen(log, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("0123456789abcdefghij", f);
+        fclose(f);
+    }
+    f = fopen(other, "we");
+    CHECK(f != nullptr);
+    if (f)
+        fclose(f);
+    struct stat st, ost;
+    CHECK(stat(log, &st) == 0);
+    CHECK(stat(other, &ost) == 0);
+    uint64_t born = path_birth_ns(log);
+
+    scratch_path(path, sizeof(path));
+    f = fopen(path, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 2\n%llu %llu 10 %llu %s\n", (unsigned long long)st.st_dev,
+                (unsigned long long)st.st_ino, (unsigned long long)born, rotated);
+        /* 1.log's number, at a rotated name of 2.log: 1.log is not it. */
+        fprintf(f, "%llu %llu 7 %llu %s/2.log.20261212-000000\n", (unsigned long long)ost.st_dev,
+                (unsigned long long)ost.st_ino, (unsigned long long)path_birth_ns(other), dir);
+        fclose(f);
+    }
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        checkpoint_gc(cp, nullptr);
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+        CHECK_U64(off, 10);
+        CHECK(!checkpoint_lookup(cp, ost.st_dev, ost.st_ino, path_birth_ns(other), other, &off));
+        checkpoint_close(cp);
+    }
+    unlink(log);
+    unlink(other);
+    rmdir(dir);
+    scratch_done(path);
+}
+
 /* An entry recorded without a birth, met by the collector at its name with
  * its number: the file there is the one recorded, or a later one the
  * filesystem gave the freed number to, and nothing the collector sees says
@@ -768,6 +972,54 @@ static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
         CHECK_U64(off, 500);
         CHECK(checkpoint_voices(cp, 64, 100, 0, lock, at));
         CHECK_U64(lock[0], 2);
+        checkpoint_close(cp);
+    }
+    unlink(path);
+    char voices[540];
+    snprintf(voices, sizeof(voices), "%s.voices", path);
+    unlink(voices);
+}
+
+/* A voices file that cannot be written holds the positions back with it: a
+ * restart between the failed flush and the next one finds the positions as
+ * they were before the lock, not past a lock no file holds -- which would
+ * read on with the voice to learn again, and group what it reads again
+ * otherwise than the first run did. */
+static void test_a_failed_voices_write_holds_the_positions_back(void)
+{
+    char path[512], tmp[540];
+    scratch_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.voices.tmp", path);
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *a = src_at(PATH_A, 64, 100, 100);
+    if (a) {
+        checkpoint_update(cp, a);
+        source_release(a);
+    }
+    CHECK(checkpoint_flush(cp) == 0);
+    CHECK(mkdir(tmp, 0700) == 0); /* the voices file cannot be written */
+    a = src_at(PATH_A, 64, 100, 500);
+    if (a) {
+        a->ml_auto[0]    = 2;
+        a->ml_auto_at[0] = 10;
+        checkpoint_update(cp, a);
+        source_release(a);
+    }
+    CHECK(checkpoint_flush(cp) != 0);
+    checkpoint_close(cp); /* and the agent is killed */
+    CHECK(rmdir(tmp) == 0);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2] = { 0 };
+        uint64_t at[2]   = { 0 };
+        uint64_t off     = 0;
+        CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+        CHECK(off == 100 || checkpoint_voices(cp, 64, 100, 0, lock, at));
         checkpoint_close(cp);
     }
     unlink(path);
@@ -1929,6 +2181,12 @@ void suite_checkpoint(void)
     test_run("checkpoint/voices-come-back", test_voices_come_back);
     test_run("checkpoint/a-failed-voices-write-is-written-at-the-next-flush",
              test_a_failed_voices_write_is_written_at_the_next_flush);
+    test_run("checkpoint/a-file-short-of-its-guard-is-not-vouched-for",
+             test_a_file_short_of_its_guard_is_not_vouched_for);
+    test_run("checkpoint/a-guard-taken-after-a-cut-waits-for-its-position",
+             test_a_guard_taken_after_a_cut_waits_for_its_position);
+    test_run("checkpoint/a-failed-voices-write-holds-the-positions-back",
+             test_a_failed_voices_write_holds_the_positions_back);
     test_run("checkpoint/voices-are-written-before-the-positions",
              test_voices_are_written_before_the_positions);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
@@ -1967,6 +2225,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",
              test_a_renumbered_device_keeps_its_positions);
     test_run("checkpoint/a-hold-leaves-what-is-there", test_a_hold_leaves_what_is_there);
+    test_run("checkpoint/gc-follows-a-rotation-the-filesystem-lost",
+             test_gc_follows_a_rotation_the_filesystem_lost);
     test_run("checkpoint/gc-does-not-vouch-for-an-unknown-birth",
              test_gc_does_not_vouch_for_an_unknown_birth);
 }

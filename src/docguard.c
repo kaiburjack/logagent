@@ -26,7 +26,7 @@ void docguard_free(docguard *g)
 
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms)
 {
-    if (rv == 0 || rv >= g->held) {
+    if (rv >= g->held || (rv == 0 && !g->unstamped_waits)) {
         /* The latest word, and nothing held back outlives it. */
         forget_older(g);
         return true;
@@ -54,7 +54,7 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
 
 void docguard_taken(docguard *g, uint64_t rv)
 {
-    if (rv)
+    if (rv || g->unstamped_waits)
         g->held = rv;
 }
 

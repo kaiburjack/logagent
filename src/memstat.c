@@ -25,7 +25,11 @@
  * that is only read once a second. They are published by the sampler instead.
  *
  * Not atomic, and correct anyway: logagent runs one event loop on one thread,
- * which is the assumption the rest of the tree is built on. */
+ * which is the assumption the rest of the tree is built on. The one other
+ * thread there is -- the resolver's, resolver.c -- is not counted at all
+ * (memstat_thread_uncounted): its blocks are made and freed by the C
+ * library inside getaddrinfo and freeaddrinfo, and none of them outlives the
+ * lookup or reaches the loop. */
 static uint64_t g_mallocs;
 static uint64_t g_callocs;
 static uint64_t g_reallocs;
@@ -47,9 +51,11 @@ static uint64_t g_frees;
  * asked for. Dynamically linked the inner call never reaches us and the depth
  * is always zero, so this changes nothing there.
  *
- * Not atomic, for the reason the counters above are not: one event loop, one
- * thread. */
-static unsigned g_depth;
+ * One per thread: a depth the resolver's thread left above zero while the
+ * loop's own calls read it would leave the loop's allocations uncounted from
+ * then on, and an increment of each thread's racing the other's could lose
+ * one and do the same for good. */
+static _Thread_local unsigned g_depth;
 
 /* Allocation failures on demand, for the unit tests, which link a copy of
  * this file built with LOGAGENT_ALLOC_FAULTS: what the agent does when an
@@ -247,7 +253,16 @@ bool memstat_counting(void)
     return true;
 }
 
+void memstat_thread_uncounted(void)
+{
+    /* As if inside a wrapper already, for the life of the thread: only the
+     * outermost call is counted, and none of this thread's is outermost. */
+    g_depth = 1;
+}
+
 #else /* the link did not wrap the allocator */
+
+void memstat_thread_uncounted(void) {}
 
 void memstat_read(memstat_counts *out)
 {

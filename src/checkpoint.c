@@ -65,6 +65,14 @@ typedef struct {
     uint64_t guard_hash;
     uint8_t  guard_len;
     uint32_t guard_cuts;
+    /* The guard taken before the file was cut, while the positions on disk
+     * are still the ones it goes with: written in place of the new guard
+     * until the next positions are (checkpoint_flush). prior_len 0: there
+     * was none. */
+    bool     prior;
+    uint64_t prior_at;
+    uint64_t prior_hash;
+    uint8_t  prior_len;
 } cp_entry;
 
 struct checkpoint {
@@ -186,6 +194,9 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->guard_at   = 0;
     e->guard_hash = 0;
     e->guard_len  = 0;
+    e->guard_cuts = 0;
+    e->prior      = false;
+    e->prior_len  = 0;
     e->path     = strdup(path);
     if (!e->path)
         return nullptr;
@@ -472,17 +483,39 @@ bool checkpoint_update_kept(checkpoint *cp, const source *src)
     return true;
 }
 
+int checkpoint_guard_agrees(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
+                            uint64_t size)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || e->skip || !e->guard_len || size < e->guard_at)
+        return -1;
+    uint8_t held[SOURCE_GUARD];
+    size_t  n   = e->guard_len <= sizeof(held) ? e->guard_len : sizeof(held);
+    ssize_t got = pread(fd, held, n, (off_t)(e->guard_at - n));
+    if (got != (ssize_t)n)
+        return -1;
+    return guard_hash(held, n) == e->guard_hash ? 1 : 0;
+}
+
 bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
                         uint64_t size, uint64_t *at)
 {
     cp_entry *e = find(cp, dev, ino, birth);
-    if (!e || e->skip || !e->guard_len || size < e->guard_at)
+    if (!e || e->skip || !e->guard_len)
         return false;
-    uint8_t held[SOURCE_GUARD];
-    size_t  n   = e->guard_len <= sizeof(held) ? e->guard_len : sizeof(held);
-    ssize_t got = pread(fd, held, n, (off_t)(e->guard_at - n));
-    if (got != (ssize_t)n || guard_hash(held, n) == e->guard_hash)
+    if (size < e->guard_at) {
+        /* Shorter than where its guard was read: the file lost its tail, or
+         * it is another. Only a birth on both sides says which; without
+         * one, a position within the file and short of the guard -- taken
+         * while the sinks had not caught up with the reading -- is not
+         * believed. One past the file's end is the start's to settle
+         * (initial_offset in watcher.c). */
+        if (e->offset == 0 || e->offset > size ||
+            checkpoint_birth_confirmed(cp, dev, ino, birth))
+            return false;
+    } else if (checkpoint_guard_agrees(cp, dev, ino, birth, fd, size) != 0) {
         return false;
+    }
     *at              = e->guard_at;
     e->offset        = 0;
     e->guard_len     = 0;
@@ -553,8 +586,19 @@ void checkpoint_update(checkpoint *cp, const source *src)
      * are what they were when they were read, and any one guard says what
      * the file is -- until it is cut and written again, when they are not
      * there any more. */
-    if (e->guard_len && e->guard_cuts != src->cuts)
+    if (e->guard_len && e->guard_cuts != src->cuts) {
+        /* The positions on disk are still the old content's, and the guard
+         * that tells it from the new is kept with them until the positions
+         * that follow the cut are written; the cut is written soon. */
+        if (!e->prior) {
+            e->prior      = true;
+            e->prior_at   = e->guard_at;
+            e->prior_hash = e->guard_hash;
+            e->prior_len  = e->guard_len;
+        }
         drop_guard(cp, e);
+        cp->urgent = true;
+    }
     if (!e->guard_len && src->guard_len) {
         e->guard_at      = src->read_offset;
         e->guard_len     = src->guard_len;
@@ -736,15 +780,33 @@ bool checkpoint_urgent(const checkpoint *cp)
     return cp->urgent;
 }
 
+/* Whether the file at `candidate` is the entry's: its number, and its
+ * birth -- on a device that now goes by another number the birth alone says
+ * it, known on both sides. `dev` and `birth` are what it goes by. */
+static bool is_entrys(const cp_entry *e, const char *candidate, dev_t *dev, uint64_t *birth)
+{
+    struct stat st;
+    if (stat(candidate, &st) != 0 || st.st_ino != e->ino)
+        return false;
+    uint64_t born = path_birth_ns(candidate);
+    if (st.st_dev == e->dev ? !same_birth(e->birth, born) : e->birth == 0 || e->birth != born)
+        return false;
+    *dev   = st.st_dev;
+    *birth = born;
+    return true;
+}
+
 /* Where an entry's inode went when its path stopped pointing at it: the same
  * directory, under the recorded name with a rotation suffix. The kubelet
  * renames a log rather than copying it, so the inode is the same and the name
- * is the old one with a timestamp on the end. Returns the new path, or
- * nullptr when no sibling carries the inode -- the file is gone, or was
- * replaced by a copy, which is not this file. `unknown` is set when that
- * could not be found out: the directory is there and could not be read.
- * On a device that now goes by another number the birth alone says it, known
- * on both sides; `dev` and `birth` are what the file found goes by. */
+ * is the old one with a timestamp on the end. And the other way: a rotated
+ * name's entry, met at the name before the rotation -- written down after
+ * the rename, which a power cut then took back on a filesystem that put the
+ * positions on disk first. Returns the new path, or nullptr when no sibling
+ * carries the inode -- the file is gone, or was replaced by a copy, which is
+ * not this file. `unknown` is set when that could not be found out: the
+ * directory is there and could not be read. `dev` and `birth` are what the
+ * file found goes by. */
 static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint64_t *birth)
 {
     *unknown          = false;
@@ -775,20 +837,28 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
         char candidate[PATH_MAX];
         if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, name) >= (int)sizeof(candidate))
             continue;
-        struct stat st;
-        if (stat(candidate, &st) != 0 || st.st_ino != e->ino)
-            continue;
-        uint64_t born = path_birth_ns(candidate);
-        if (st.st_dev == e->dev ? same_birth(e->birth, born) : e->birth != 0 && e->birth == born) {
-            found  = strdup(candidate);
-            *dev   = st.st_dev;
-            *birth = born;
-        }
+        if (is_entrys(e, candidate, dev, birth))
+            found = strdup(candidate);
     }
     /* Read only part of the way, the file may be in the rest of it. */
     if (!found && d.error && d.error != ENOENT)
         *unknown = true;
     dirread_close(&d);
+
+    /* "0.log.20261212-000000" back at "0.log". */
+    const char *dot = strstr(base, ".log.");
+    if (!found && dot) {
+        char candidate[PATH_MAX];
+        size_t keep = (size_t)(dot - e->path) + 4;
+        if (keep < sizeof(candidate)) {
+            memcpy(candidate, e->path, keep);
+            candidate[keep] = '\0';
+            if (is_entrys(e, candidate, dev, birth)) {
+                found    = strdup(candidate);
+                *unknown = false;
+            }
+        }
+    }
     return found;
 }
 
@@ -1052,16 +1122,56 @@ static bool guard_line(FILE *f, const cp_entry *e)
                    (unsigned long long)e->guard_hash, e->path) >= 0;
 }
 
+/* The guard that goes with the positions on disk: the one taken before a cut
+ * while the positions that follow the cut are not written yet. */
+static bool guard_line_on_disk(FILE *f, const cp_entry *e)
+{
+    if (!e->prior)
+        return guard_line(f, e);
+    cp_entry was   = *e;
+    was.guard_at   = e->prior_at;
+    was.guard_hash = e->prior_hash;
+    was.guard_len  = e->prior_len;
+    return guard_line(f, &was);
+}
+
 /* The guards, in `<path>.guards`: taken about once in a file's life, and
  * written then, and when an entry that had one goes -- before the positions,
  * so a guard that answered for a file the positions no longer name is gone
  * from disk before a position for the next file handed its number is on it.
- * When they cannot be written the file is removed instead (checkpoint_flush). */
-static bool write_guards(checkpoint *cp)
+ * A guard taken after a cut is the other way round: the positions on disk
+ * are the old content's until the next are written, and the guard before
+ * them is the one taken from the old content (`on_disk`); the new one goes
+ * after them. Written first, a restart between the two found the new
+ * content's guard beside the old content's position, which it vouched for,
+ * and resumed the new content there. When they cannot be written the file
+ * is removed instead (checkpoint_flush). */
+static bool write_guards(checkpoint *cp, bool on_disk)
 {
-    return write_beside(cp, ".guards", CHECKPOINT_GUARDS_MAGIC, guard_line,
+    return write_beside(cp, ".guards", CHECKPOINT_GUARDS_MAGIC,
+                        on_disk ? guard_line_on_disk : guard_line,
                         "a restart cannot tell a file handed a recorded inode number from the "
                         "one recorded");
+}
+
+static bool drop_guards_file(const checkpoint *cp);
+
+/* The guards taken after a cut, once positions that go with them are on
+ * disk. */
+static bool settle_priors(checkpoint *cp)
+{
+    bool any = false;
+    for (uint32_t i = 0; i < cp->count; i++) {
+        any                    = any || cp->entries[i].prior;
+        cp->entries[i].prior   = false;
+    }
+    if (!any)
+        return true;
+    if (write_guards(cp, false) || drop_guards_file(cp)) {
+        cp->guards_dirty = false;
+        return true;
+    }
+    return false;
 }
 
 /* Reads the guards back onto the entries the positions file gave. A file
@@ -1108,6 +1218,8 @@ static void load_guards(checkpoint *cp)
         e->guard_at   = at;
         e->guard_len  = (uint8_t)len;
         e->guard_hash = hash;
+        /* Of the file as this run finds it, which has not been seen cut. */
+        e->guard_cuts = 0;
     }
     if (!ok)
         log_warn("checkpoint: %s is not a guards file; files resume where their positions say "
@@ -1194,14 +1306,19 @@ int checkpoint_flush(checkpoint *cp)
         return -1;
     }
 
+    /* No positions past a lock the voices file does not hold (write_voices):
+     * they wait for it, and a restart meanwhile reads again from where they
+     * were -- what it reads is grouped as the first run grouped it. */
     if (cp->voices_dirty && write_voices(cp))
         cp->voices_dirty = false;
-    if (cp->guards_dirty && write_guards(cp))
+    else if (cp->voices_dirty)
+        return -1; /* counted and said by write_beside */
+    if (cp->guards_dirty && write_guards(cp, true))
         cp->guards_dirty = false;
     else if (cp->guards_dirty && !drop_guards_file(cp))
         return -1; /* a guard left on disk must not meet the position after it */
     if (!cp->dirty)
-        return cp->voices_dirty || cp->guards_dirty ? -1 : 0;
+        return settle_priors(cp) && !cp->guards_dirty ? 0 : -1;
 
     buf tmp_path = BUF_INIT;
     if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0) {
@@ -1271,6 +1388,8 @@ int checkpoint_flush(checkpoint *cp)
     } else {
         cp->dirty = false;
         log_debug("checkpoint: wrote %u position(s) to %s", cp->count, cp->path);
+        if (!settle_priors(cp))
+            rc = -1;
     }
 
     buf_free(&tmp_path);

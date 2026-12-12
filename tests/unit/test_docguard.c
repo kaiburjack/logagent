@@ -202,9 +202,45 @@ static void test_an_empty_document_is_one(void)
     docguard_free(&g);
 }
 
+/* With unstamped_waits, an unstamped document under a stamped one waits as
+ * an older one does: a stamped one ends the wait, and one that carries on
+ * unstamped for the whole patience is put in force -- and from then on the
+ * guard holds no version, and the next unstamped one goes at once. Under no
+ * stamped one, it goes at once too. */
+static void test_unstamped_waits_under_a_stamped_one(void)
+{
+    docguard g;
+    docguard_init(&g, 100);
+    g.unstamped_waits = true;
+    CHECK(!offer(&g, 0, "", 0));
+    CHECK(g.behind);
+    CHECK(offer(&g, 120, "x", 1000));
+    CHECK_U64(g.held, 120);
+    CHECK(!g.behind);
+
+    CHECK(!offer(&g, 0, "", 2000));
+    CHECK(docguard_due(&g, 2000 + DOCGUARD_PATIENCE_MS - 1, &(size_t){ 0 }, &(uint64_t){ 0 }) ==
+          nullptr);
+    size_t   len  = 1;
+    uint64_t rv   = 1;
+    char    *text = docguard_due(&g, 2000 + DOCGUARD_PATIENCE_MS, &len, &rv);
+    CHECK(text != nullptr);
+    CHECK_U64(len, 0);
+    CHECK_U64(rv, 0);
+    free(text);
+    docguard_taken(&g, 0);
+    CHECK_U64(g.held, 0);
+    CHECK(offer(&g, 0, "", 2000 + DOCGUARD_PATIENCE_MS + 1));
+    CHECK(offer(&g, 90, "y", 2000 + DOCGUARD_PATIENCE_MS + 2));
+    CHECK_U64(g.held, 90);
+    docguard_free(&g);
+}
+
 void suite_docguard(void)
 {
     test_run("docguard/newer-and-unstamped-go-in-force", test_newer_and_unstamped_go_in_force);
+    test_run("docguard/unstamped-waits-under-a-stamped-one",
+             test_unstamped_waits_under_a_stamped_one);
     test_run("docguard/a-refused-document-holds-nothing-back",
              test_a_refused_document_holds_nothing_back);
     test_run("docguard/older-is-held-back", test_older_is_held_back);

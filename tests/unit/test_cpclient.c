@@ -282,11 +282,73 @@ static void test_what_is_held_back_ends_with_its_subscription(void)
         loop_free(l);
 }
 
+/* A replica started while the apiserver restarts lists the LogConfig CRD,
+ * hears 404 three times before the apiserver has registered it, takes it
+ * for not installed and sends the empty set, unstamped. Put in force, it
+ * emptied the agent's LogConfig rules -- and its files that only those
+ * rules delivered were marked done with and resumed at their end a second
+ * later, their backlog never read. Held back, the stamped set that follows
+ * when the CRD answers is the next in force. */
+static void test_an_unstamped_logconfig_set_does_not_empty_a_stamped_one(void)
+{
+    evloop *l = loop_new();
+    replica r = { .listener = -1 };
+    CHECK(l != nullptr && replica_open(&r));
+    took            t   = { 0 };
+    took            lc  = { 0 };
+    cpclient_config cfg = {
+        .endpoint           = r.endpoint,
+        .node               = "node-a",
+        .sinks              = "out",
+        .max_labels_per_pod = 8,
+        .max_pods           = 64,
+        .reconnect_min_ms   = 250,
+        .reconnect_max_ms   = 30000,
+        .on_override        = take,
+        .on_override_ud     = &t,
+        .on_logconfig       = take,
+        .on_logconfig_ud    = &lc,
+        .logconfig_rv       = 100,
+    };
+    cpclient *cc = l ? cpclient_new(l, &cfg) : nullptr;
+    CHECK(cc != nullptr);
+    if (cc) {
+        int fd = subscription(&r, l, cc);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            CHECK(send_frame(fd, "{\"type\":\"ADDED\",\"kind\":\"LogConfig\","
+                                 "\"object\":{\"text\":\"\"}}") &&
+                  send_frame(fd, "{\"type\":\"SYNCED\",\"kind\":\"Pod\","
+                                 "\"resourceVersion\":\"7\"}") &&
+                  send_frame(fd, "{\"type\":\"KEEPALIVE\"}"));
+            for (int i = 0; i < 50; i++)
+                turn(l, cc);
+            CHECK_U64(lc.taken, 0);
+            CHECK(!cpclient_documents_in_force(cc));
+
+            CHECK(send_frame(fd, "{\"type\":\"ADDED\",\"kind\":\"LogConfig\","
+                                 "\"resourceVersion\":\"120\",\"object\":{\"text\":\"x\"}}") &&
+                  send_frame(fd, "{\"type\":\"KEEPALIVE\"}"));
+            for (int i = 0; i < 50; i++)
+                turn(l, cc);
+            CHECK_U64(lc.taken, 1);
+            CHECK_U64(lc.rv, 120);
+            close(fd);
+        }
+        cpclient_free(cc);
+    }
+    replica_close(&r);
+    if (l)
+        loop_free(l);
+}
+
 void suite_cpclient(void)
 {
     test_run("cpclient/silence-puts-nothing-in-force", test_silence_puts_nothing_in_force);
     test_run("cpclient/a-replica-heard-throughout-is-followed",
              test_a_replica_heard_throughout_is_followed);
+    test_run("cpclient/an-unstamped-logconfig-set-does-not-empty-a-stamped-one",
+             test_an_unstamped_logconfig_set_does_not_empty_a_stamped_one);
     test_run("cpclient/what-is-held-back-ends-with-its-subscription",
              test_what_is_held_back_ends_with_its_subscription);
 }

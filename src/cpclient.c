@@ -163,8 +163,9 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 typedef bool (*document_fn)(void *ud, const char *text, size_t len, uint64_t rv);
 
 /* The resourceVersion a pushed document is stamped with, 0 for none: a
- * ConfigMap that does not exist, a CRD that is not installed, a control plane
- * from before the stamp. */
+ * ConfigMap that does not exist, a CRD that is not installed -- or one a
+ * replica takes for not installed (docguard.h) -- a control plane from
+ * before the stamp. */
 static uint64_t stamp_of(const json_value *ev)
 {
     char rv[24];
@@ -409,8 +410,8 @@ static void on_done(void *ud, const http_response *r)
     }
     if (r->status == 409) {
         fail(cc, now,
-             "subscribing: the control plane does not recognise this pod's address, so it "
-             "cannot tell which node to send");
+             "subscribing: the control plane cannot tell this pod's node from its address "
+             "yet (no pod holds it, or only one on another node)");
         return;
     }
     if (r->status != 200) {
@@ -651,6 +652,9 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->on_logconfig_ud = cfg->on_logconfig_ud;
     docguard_init(&cc->override, cfg->override_rv);
     docguard_init(&cc->logconfig, cfg->logconfig_rv);
+    /* See docguard.h: unstamped is what a replica sends that takes the CRD
+     * for not installed, which it can for a moment while it is. */
+    cc->logconfig.unstamped_waits = true;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
     if (cfg->sinks)
         str_copy(cc->sinks, sizeof(cc->sinks), cfg->sinks);

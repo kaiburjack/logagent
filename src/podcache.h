@@ -231,6 +231,18 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below);
 void podcache_set_synced(podcache *pc, bool synced);
 bool podcache_synced(const podcache *pc);
 
+/* Until the first snapshot, no pod is known -- not even one the last run
+ * knew, which may have changed while the agent was down. A start that waited
+ * for that snapshot and did not get it calls this: from then until the
+ * snapshot, a pod recalled from what the last run wrote down is known, and
+ * what that run knew of it is taken as what it is. Its lines are routed by
+ * its labels and annotations then, rather than as a pod's with none. */
+void podcache_know_recalled(podcache *pc);
+
+/* Whether what is known of the pod comes only from what the last run wrote
+ * down: a recalled pod, before the first snapshot. */
+bool podcache_recalled_only(const podcache *pc, const pod_identity *id);
+
 uint32_t podcache_count(const podcache *pc);
 
 /* Fills in the pod_meta view that route.c and the filters already speak. */
@@ -272,8 +284,13 @@ const pod_entry *podcache_node_first(const podcache *pc, const char *node);
 
 /* Which node a pod IP belongs to, or nullptr if no pod holds that address. This
  * is how a subscriber's node is established from its connection rather than
- * from anything it claims. */
-const char *podcache_node_of_ip(const podcache *pc, const char *ip);
+ * from anything it claims alone. Several pods can hold one address for a
+ * while -- one on a node that went down holds it until the object is
+ * deleted, and a network whose addresses are the cluster's rather than each
+ * node's gives it to a pod elsewhere meanwhile -- and when one of them is on
+ * `named`, the node the subscriber says it is on, that is the answer; when
+ * none is, or nothing is named, the first one's node. */
+const char *podcache_node_of_ip(const podcache *pc, const char *ip, const char *named);
 
 /* Walks a "key\0value\0" blob. Call with *left set to the pair count; returns
  * false when there are none remaining. */

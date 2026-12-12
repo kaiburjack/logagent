@@ -102,6 +102,7 @@ typedef struct {
     bool       replaced;   /* a sink of its name took its place */
     uint64_t   failing_ms; /* since when its destination has taken nothing; 0 while it takes */
     uint64_t   taken;      /* sink_taken() when last looked at */
+    uint64_t   stalled_ms; /* loop_stalled_ms() when last looked at */
 } retiring_sink;
 
 /* What a reload does to the sinks: decided, and everything about them that
@@ -338,6 +339,13 @@ static bool pods_listed(const agent *a)
     return !pc || podcache_synced(pc);
 }
 
+/* Whether what is known of a pod is only what the last run wrote down. */
+static bool pod_recalled_only(const agent *a, const pod_identity *id)
+{
+    const podcache *pc = podsrc_cache(a);
+    return pc && podcache_recalled_only(pc, id);
+}
+
 /* The watcher's two questions about a file, asked of the pipeline. Rules
  * nobody has said still hold -- recalled from disk, or the configured ones
  * alone where a document could not be read -- discard nothing: a file they
@@ -355,12 +363,17 @@ static bool pods_listed(const agent *a)
  * the lines its pod wrote while the agent was down, routed as if it had no
  * labels. One that a rule behind delivers from is read once
  * enrich.kubernetes.startup_grace is over, as enrichment never blocks: its
- * records go where the rules send a pod with no labels. What no label could
- * change is decided at once, as ever. */
+ * records go where the rules send a pod with no labels -- or, for a pod the
+ * last run knew, where they send a pod with the labels it knew
+ * (podcache_know_recalled). What the last run knew discards nothing either:
+ * a file of such a pod that it would not collect, or would deliver nothing
+ * from, waits for the list as one under unsettled rules does. What no label
+ * could change is decided at once, as ever. */
 static bool file_routes_nowhere(void *ud, const pod_identity *id)
 {
     const agent *a = ud;
-    return documents_settled(a) && pipeline_routes_nowhere(a->pipe, id);
+    return documents_settled(a) && !pod_recalled_only(a, id) &&
+           pipeline_routes_nowhere(a->pipe, id);
 }
 
 static filter_result file_verdict(void *ud, const pod_identity *id)
@@ -370,7 +383,7 @@ static filter_result file_verdict(void *ud, const pod_identity *id)
     if (verdict != FILTER_SUPPRESS &&
         (verdict != FILTER_ACCEPT || pipeline_delivers_now(a->pipe, id)))
         return verdict;
-    if (!documents_settled(a))
+    if (!documents_settled(a) || pod_recalled_only(a, id))
         return FILTER_UNKNOWN;
     if (verdict == FILTER_ACCEPT && !pods_listed(a) && pipeline_delivery_waits_on_pod(a->pipe, id))
         return FILTER_UNKNOWN;
@@ -1098,7 +1111,11 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
 static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, const char *what)
 {
     a->retiring[a->retiring_count++] = (retiring_sink){
-        .s = s, .lane = lane, .replaced = successor != nullptr, .taken = sink_taken(s) };
+        .s          = s,
+        .lane       = lane,
+        .replaced   = successor != nullptr,
+        .taken      = sink_taken(s),
+        .stalled_ms = loop_stalled_ms(a->loop) };
     if (successor) {
         uint32_t passed = sink_pass_queue(s, successor);
         log_info("sink %s: %s changed; the new settings take its %u queued record(s) and all "
@@ -1205,6 +1222,15 @@ static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
         uint64_t taken = sink_taken(r->s);
         bool     took  = taken != r->taken;
         r->taken       = taken;
+        /* Nor while the agent was not running -- stopped, frozen, given no
+         * CPU: it tried nothing then, and the destination may have come back
+         * at any point of it. Counted, the first turn after a freeze longer
+         * than drain_timeout let go of everything at once, without one try
+         * after it. */
+        uint64_t stalled = loop_stalled_ms(a->loop);
+        if (r->failing_ms && stalled > r->stalled_ms)
+            r->failing_ms += stalled - r->stalled_ms;
+        r->stalled_ms = stalled;
         if (took || (!sink_retrying(r->s) && !sink_holds_aside(r->s))) {
             r->failing_ms = 0;
         } else {
@@ -1924,6 +1950,14 @@ static bool is_ready(void *ud);
 static bool is_live(void *ud);
 static void sample_gauges(void *ud);
 
+/* The resolver's thread, started where the sandbox lets one be started and
+ * holds it to its rules. */
+static void start_resolver(void *ud)
+{
+    agent *a = ud;
+    (void)conn_resolver_start(a->loop);
+}
+
 /* Last thing before the loop runs: every file, socket and descriptor the
  * startup needed exists, and what is left is what the policy allows. */
 static bool enter_sandbox(agent *a)
@@ -1938,6 +1972,7 @@ static bool enter_sandbox(agent *a)
     sandbox_policy_from_config(&a->sandbox, a->cfg, a->config_path, a->control_plane);
     sandbox_result r;
     char           err[512] = { 0 };
+    sandbox_on_confined(start_resolver, a);
     if (!sandbox_apply(&a->sandbox, &r, err, sizeof(err))) {
         log_error("sandbox: %s", err);
         return false;
@@ -3314,16 +3349,20 @@ int main(int argc, char **argv)
              * Loki stream labels, where they become a stream of their own that
              * never merges with the right one. The cost of waiting is a couple
              * of hundred milliseconds of logs staying on disk, where they were
-             * anyway. It is bounded, and it is never fatal. */
+             * anyway. It is bounded, and it is never fatal. A SIGTERM ends it:
+             * the kubelet's grace period runs from there. */
             uint64_t deadline = now_mono_ms() + a.cfg->enrich.startup_grace_ms;
-            while (!podsrc_ready(&a) && now_mono_ms() < deadline) {
+            while (!podsrc_ready(&a) && now_mono_ms() < deadline && !loop_stopping(a.loop)) {
                 podsrc_tick(&a, now_mono_ms());
                 if (loop_run_once(a.loop, 20) != 0)
                     break;
             }
-            if (!podsrc_ready(&a))
-                log_info("kubernetes: no pod list after %llums; starting without it",
+            if (!podsrc_ready(&a)) {
+                log_info("kubernetes: no pod list after %llums; starting without it, with what "
+                         "the last run knew of its pods",
                          (unsigned long long)a.cfg->enrich.startup_grace_ms);
+                podcache_know_recalled(podsrc_cache(&a));
+            }
         }
     }
 
@@ -3380,7 +3419,8 @@ int main(int argc, char **argv)
     if (!enter_sandbox(&a))
         goto out;
 
-    a.ready = true;
+    /* Not when told to stop while starting: the drain follows at once. */
+    a.ready = !loop_stopping(a.loop);
     log_info("tracking %u file(s)", watcher_source_count(a.watcher));
     rc = loop_run(a.loop) == 0 ? 0 : 1;
 
@@ -3423,6 +3463,7 @@ out:
         loop_del_fd(a.loop, a.sigfd);
         close(a.sigfd);
     }
+    conn_resolver_stop();
     loop_free(a.loop);
     gauge_files_close();
     cpustat_free();
