@@ -49,7 +49,19 @@ tests:
     set:
       config.shutdown.drain_timeout: 30s
     asserts:
-      - failedTemplate: {errorPattern: "terminationGracePeriodSeconds \\(30\\) must exceed config.shutdown.drain_timeout \\(30s\\)"}
+      - failedTemplate: {errorPattern: "terminationGracePeriodSeconds \\(30\\) must exceed config.shutdown.drain_timeout \\(30s\\) by at least 10s"}
+  - it: refuses a drain that leaves the last checkpoint no room
+    template: configmap.yaml
+    set:
+      config.shutdown.drain_timeout: 29s
+    asserts:
+      - failedTemplate: {errorPattern: "terminationGracePeriodSeconds \\(30\\) must exceed config.shutdown.drain_timeout \\(29s\\) by at least 10s"}
+  - it: takes a drain ten seconds short of the grace period
+    template: configmap.yaml
+    set:
+      config.shutdown.drain_timeout: 20s
+    asserts:
+      - matchRegex: {path: 'data["config.yaml"]', pattern: "drain_timeout: 20s"}
   - it: refuses the control plane without pod metadata
     template: configmap.yaml
     set:

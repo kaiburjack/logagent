@@ -289,6 +289,10 @@ spec:
       # The kind control-plane node is tainted; a log agent belongs on every
       # node including that one.
       serviceAccountName: logagent
+      # As the chart has it: the kubelet then neither evicts the agent nor
+      # lets the kernel pick it first when the node runs out of memory, and
+      # what a drill finds here is what production would.
+      priorityClassName: system-node-critical
       automountServiceAccountToken: false
       tolerations:
         - {operator: Exists}
@@ -334,8 +338,14 @@ spec:
             failureThreshold: 60
           readinessProbe:
             httpGet: {path: /readyz, port: telemetry}
+            timeoutSeconds: 5
+          # A minute of failures before a restart, as the chart has it: an
+          # agent catching up after a node boot gets little CPU while every
+          # other pod starts.
           livenessProbe:
             httpGet: {path: /healthz, port: telemetry}
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
             # No memory limit. The agent is budgeted at 32 MB and the

@@ -69,7 +69,7 @@ The chart owns a few keys and refuses them in `config`:
 
 `config.input.pods_dir` must be below `hostPaths.logs` (mounted read-only) or an
 `extraVolumeMounts` path, and `terminationGracePeriodSeconds` must exceed
-`config.shutdown.drain_timeout`.
+`config.shutdown.drain_timeout` by at least ten seconds.
 
 **Credentials** never go into `config`: a sink names a file (`password_file`, `api_key_file`,
 `header_file`) from a Secret you mount:
@@ -220,7 +220,7 @@ Kubernetes: `>=1.30.0-0`
 | image.repository | string | `"ghcr.io/kaiburjack/logagent"` | Image repository (the static musl build, `FROM scratch`) |
 | image.tag | string | `""` | Image tag (default: the chart's appVersion, unless `digest` is set) |
 | imagePullSecrets | list | `[]` | Image pull secrets, as `{name: ...}` entries (a bare name works too) |
-| livenessProbe | object | `{"httpGet":{"path":"/healthz","port":"telemetry"}}` | Liveness probe |
+| livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"timeoutSeconds":5}` | Liveness probe. A minute of failures before a restart, each given five seconds: an agent catching up after a node boot can get a percent of a core (it requests 25m) while every other pod on the node starts, and a loop turn then takes seconds of wall time. Restarted for it, it would start its catch-up over and wait in CrashLoopBackOff, behind rotation the while. |
 | metrics.podAnnotations | bool | `true` | `prometheus.io/scrape`, `port` and `path` annotations on the pods, for a Prometheus that discovers pods by annotation |
 | nameOverride | string | `""` | Override the chart name used in resource names |
 | namespaceOverride | string | `""` | Install into this namespace instead of the release's (for an umbrella chart) |
@@ -232,7 +232,7 @@ Kubernetes: `>=1.30.0-0`
 | prometheusRule.enabled | bool | `false` | Create a Prometheus Operator PrometheusRule with the agent's alerts (files/prometheus-rules.yaml): stale pod metadata, records dropped or late, a failing sink, a growing backlog, positions not written |
 | prometheusRule.labels | object | `{}` | Extra labels, e.g. the one your Prometheus selects rules by |
 | rbac.create | bool | `true` | Create the ClusterRole (pods: get, list, watch) and binding the agents need to ask the apiserver for pod metadata. Not created, and no token mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`. |
-| readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"}}` | Readiness probe |
+| readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"},"timeoutSeconds":5}` | Readiness probe |
 | resources | object | `{"limits":{"cpu":"1"},"requests":{"cpu":"25m","memory":"48Mi"}}` | The agent's resources. No memory limit on purpose: the agent holds itself to fixed ceilings, and a limit would end the node's log collection mid-batch instead of showing a regression on the memory graphs. |
 | revisionHistoryLimit | int | `10` | Old DaemonSet revisions kept for `kubectl rollout undo` |
 | rollOnConfigChange | bool | `true` | Roll the agents when `config` changes (`checksum/config`). The agent also reloads its file in place when the ConfigMap changes, sinks included, but refuses a reload that changes a setting it cannot apply without a restart (docs/config.md, "Reload"), so with this off such a change waits for the next restart. |
@@ -250,7 +250,7 @@ Kubernetes: `>=1.30.0-0`
 | serviceMonitor.scrapeTimeout | string | `"10s"` | Scrape timeout |
 | startupProbe | object | `{"failureThreshold":120,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe: every second until the first success, so Ready follows startup within a second instead of a probe period later. Two minutes: an agent is ready once it has waited for the first pod list (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its node, and one killed before that waits as long again on the next start. The chart refuses a probe shorter than the grace and thirty seconds. |
 | telemetry.port | int | `9550` | Port of the telemetry listener: `/metrics`, `/healthz`, `/readyz` |
-| terminationGracePeriodSeconds | int | `30` | Grace period on shutdown. The agent drains its sinks for `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a grace period that is not longer. |
+| terminationGracePeriodSeconds | int | `30` | Grace period on shutdown. The agent drains its sinks for `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a grace period that is not at least ten seconds longer, which the last checkpoint and the exit need after the drain. |
 | test.image.pullPolicy | string | `"IfNotPresent"` | Its pull policy |
 | test.image.repository | string | `"docker.io/library/busybox"` | Image of the `helm test` pod (busybox's wget) |
 | test.image.tag | string | `"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"` | Its tag, with the digest (Dependabot updates both) |

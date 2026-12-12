@@ -121,7 +121,8 @@ revisionHistoryLimit: 10
 
 # -- Grace period on shutdown. The agent drains its sinks for
 # `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a
-# grace period that is not longer.
+# grace period that is not at least ten seconds longer, which the last
+# checkpoint and the exit need after the drain.
 terminationGracePeriodSeconds: 30
 
 # -- Annotations of the DaemonSet
@@ -165,11 +166,18 @@ readinessProbe:
   httpGet:
     path: /readyz
     port: telemetry
-# -- Liveness probe
+  timeoutSeconds: 5
+# -- Liveness probe. A minute of failures before a restart, each given five
+# seconds: an agent catching up after a node boot can get a percent of a core
+# (it requests 25m) while every other pod on the node starts, and a loop turn
+# then takes seconds of wall time. Restarted for it, it would start its
+# catch-up over and wait in CrashLoopBackOff, behind rotation the while.
 livenessProbe:
   httpGet:
     path: /healthz
     port: telemetry
+  timeoutSeconds: 5
+  failureThreshold: 6
 
 # -- Tolerations: every node, tainted or not, has logs to collect
 tolerations:

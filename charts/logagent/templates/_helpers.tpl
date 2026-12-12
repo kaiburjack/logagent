@@ -358,10 +358,11 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- if not $found }}
 {{- fail (printf "config.input.pods_dir (%s) is not below hostPaths.logs (%s) or an extraVolumeMounts path: the agent could not see it" $pods .Values.hostPaths.logs) }}
 {{- end }}
-{{- /* shutdown: the drain must fit in the grace period */}}
+{{- /* shutdown: the drain must fit in the grace period, with room for the
+     turn under way when the signal came, the last checkpoint and the exit */}}
 {{- $drain := include "logagent.ms" (dig "shutdown" "drain_timeout" "5s" $c) }}
-{{- if and $drain (ge (int64 $drain) (mul (int64 .Values.terminationGracePeriodSeconds) 1000)) }}
-{{- fail (printf "terminationGracePeriodSeconds (%v) must exceed config.shutdown.drain_timeout (%s)" .Values.terminationGracePeriodSeconds (dig "shutdown" "drain_timeout" "" $c)) }}
+{{- if and $drain (gt (add (int64 $drain) 10000) (mul (int64 .Values.terminationGracePeriodSeconds) 1000)) }}
+{{- fail (printf "terminationGracePeriodSeconds (%v) must exceed config.shutdown.drain_timeout (%s) by at least 10s" .Values.terminationGracePeriodSeconds (dig "shutdown" "drain_timeout" "" $c)) }}
 {{- end }}
 {{- /* chart-managed keys */}}
 {{- include "logagent.ensureMap" (dict "m" $c "k" "checkpoint") }}

@@ -69,7 +69,7 @@ The chart owns a few keys and refuses them in `config`:
 
 `config.input.pods_dir` must be below `hostPaths.logs` (mounted read-only) or an
 `extraVolumeMounts` path, and `terminationGracePeriodSeconds` must exceed
-`config.shutdown.drain_timeout`.
+`config.shutdown.drain_timeout` by at least ten seconds.
 
 **Credentials** never go into `config`: a sink names a file (`password_file`, `api_key_file`,
 `header_file`) from a Secret you mount:
