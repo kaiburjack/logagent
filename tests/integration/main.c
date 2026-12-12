@@ -277,6 +277,14 @@ static void env_stop(env *e)
         it_kill(&e->proc);
         test_failf(__FILE__, __LINE__, "agent exited with %d, not 0", rc);
     }
+    /* A metric family that found its table full is dropped with one line
+     * and exported never: whatever the scenario was about, that is a
+     * failure of it. */
+    it_lines l = it_read_lines(e->errlog);
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "metrics: family table full"))
+            test_failf(__FILE__, __LINE__, "agent: %s", l.line[i]);
+    it_free_lines(&l);
 }
 
 /* A scenario that failed says what its agent said last, which is where the
@@ -21601,6 +21609,114 @@ static void scenario_full_table_fans_correctly(void)
     env_done(&e);
 }
 
+/* The table of metric families is a fixed size, and a family that finds it
+ * full is dropped with one error line and exported never. This is the agent
+ * that defines the most of them: a sink of every kind, one of them with
+ * several batches in flight, per-workload metrics, and pod metadata from a
+ * control plane, whose client has more families than the watch it stands in
+ * for. That is every family an agent has but logagent_instructions_total,
+ * which is defined where the processor counts them. Whatever family is added
+ * anywhere is defined here, and the one too many fails this. */
+static void scenario_every_metric_family_fits(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub k8s;
+    int     k8s_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/k8sstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&k8s, k8s_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&k8s, CP_POD_LIST("checkout"));
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, k8s_port, &tel, "");
+    if (fan < 0) {
+        it_stub_stop(&k8s);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    it_stub loki, es, otlp;
+    int     lport = next_port(), eport = next_port(), oport = next_port();
+    snprintf(dir, sizeof(dir), "%s/loki", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 204));
+    snprintf(dir, sizeof(dir), "%s/es", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&es, eport, dir, 200));
+    it_stub_set_reply(&es, "{\"took\":3,\"errors\":false}");
+    snprintf(dir, sizeof(dir), "%s/otlp", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&otlp, oport, dir, 200));
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    batches_in_flight: 2\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out, loki, es, otlp, gcp] }\n",
+               fan, e.out, lport, eport, oport, g.api_port, g.meta_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    /* Every sink has delivered, so whatever a sink defines at its first
+     * request is defined. */
+    write_lines(log, 2, "to every kind of sink");
+    expect_lines(&e, 2, 8000);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 8000));
+
+    /* The control plane writes to the same log, and env_stop reads it once
+     * more for what the agent defines on its way out. */
+    CHECK_U64(count_lines_saying(e.errlog, "metrics: family table full"), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&k8s);
+    it_stub_stop(&loki);
+    it_stub_stop(&es);
+    it_stub_stop(&otlp);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_control_plane_end_to_end(void)
 {
     env e;
@@ -33869,6 +33985,7 @@ int main(int argc, char **argv)
     test_run("partial drop keeps its position", scenario_partial_drop_keeps_its_position);
     test_run("sinks none is not read", scenario_sinks_none_is_not_read);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
+    test_run("every metric family fits its table", scenario_every_metric_family_fits);
     test_run("cp: reload keeps a renamed sink annotation",
              scenario_cp_reload_keeps_a_renamed_sink_annotation);
     test_run("cp: keeps the agents' sink annotation", scenario_cp_keeps_the_agents_sink_annotation);
