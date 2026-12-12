@@ -1,0 +1,135 @@
+# The chaos drill's containers (tools/perf/drills/chaos/chaos.py applies
+# this, with the generator in the ConfigMap chaos-gen from gen.pl):
+#
+#   steady  10 pods, 50 lines/s on stdout and 5 on stderr, live until stopped
+#   fast     5 pods, 400 lines/s: about 130 KB/s, so the kubelet rotates
+#            each log every 80 s at its default 10 MiB
+#   crashy   5 pods, 100 lines/s, each instance dying after 20-90 s in one of
+#            three ways (exit after a line, SIGKILL, a last line without its
+#            newline): a new N.log per instance, and a crash loop's backoff
+#
+# Jobs of short-lived pods, deleted as soon as they finish, are made by
+# chaos.py as it goes. Every pod writes its ledger to /var/lib/chaos-ledger
+# on its node.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: chaos
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: steady
+  namespace: chaos
+spec:
+  replicas: 10
+  selector:
+    matchLabels: {app: steady}
+  template:
+    metadata:
+      labels: {app: steady, drill: chaos}
+    spec:
+      terminationGracePeriodSeconds: 10
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway,
+           labelSelector: {matchLabels: {app: steady}}}
+      containers:
+        - name: gen
+          image: docker.io/library/debian:trixie-slim
+          imagePullPolicy: IfNotPresent
+          command: [perl, /gen/gen.pl]
+          env:
+            - {name: RATE, value: "50"}
+            - {name: ERATE, value: "5"}
+            - {name: CONTAINER, value: gen}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+          volumeMounts:
+            - {name: gen, mountPath: /gen}
+            - {name: ledger, mountPath: /ledger}
+      volumes:
+        - name: gen
+          configMap: {name: chaos-gen}
+        - name: ledger
+          hostPath: {path: /var/lib/chaos-ledger, type: DirectoryOrCreate}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fast
+  namespace: chaos
+spec:
+  replicas: 5
+  selector:
+    matchLabels: {app: fast}
+  template:
+    metadata:
+      labels: {app: fast, drill: chaos}
+    spec:
+      terminationGracePeriodSeconds: 10
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway,
+           labelSelector: {matchLabels: {app: fast}}}
+      containers:
+        - name: gen
+          image: docker.io/library/debian:trixie-slim
+          imagePullPolicy: IfNotPresent
+          command: [perl, /gen/gen.pl]
+          env:
+            - {name: RATE, value: "400"}
+            - {name: CONTAINER, value: gen}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+          volumeMounts:
+            - {name: gen, mountPath: /gen}
+            - {name: ledger, mountPath: /ledger}
+      volumes:
+        - name: gen
+          configMap: {name: chaos-gen}
+        - name: ledger
+          hostPath: {path: /var/lib/chaos-ledger, type: DirectoryOrCreate}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crashy
+  namespace: chaos
+spec:
+  replicas: 5
+  selector:
+    matchLabels: {app: crashy}
+  template:
+    metadata:
+      labels: {app: crashy, drill: chaos}
+    spec:
+      terminationGracePeriodSeconds: 10
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway,
+           labelSelector: {matchLabels: {app: crashy}}}
+      containers:
+        - name: gen
+          image: docker.io/library/debian:trixie-slim
+          imagePullPolicy: IfNotPresent
+          command: [perl, /gen/gen.pl]
+          env:
+            - {name: RATE, value: "100"}
+            - {name: ERATE, value: "2"}
+            - {name: LIFE_LO, value: "20"}
+            - {name: LIFE_HI, value: "90"}
+            - {name: CONTAINER, value: gen}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+          volumeMounts:
+            - {name: gen, mountPath: /gen}
+            - {name: ledger, mountPath: /ledger}
+      volumes:
+        - name: gen
+          configMap: {name: chaos-gen}
+        - name: ledger
+          hostPath: {path: /var/lib/chaos-ledger, type: DirectoryOrCreate}
