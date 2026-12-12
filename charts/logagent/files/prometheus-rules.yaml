@@ -62,6 +62,38 @@ groups:
           description: >-
             This agent's pod metadata is frozen. Check whether the control plane is
             up and whether this node can reach it.
+
+      # The control plane's side of the same silence, when it is a refusal:
+      # a token that is not the one it has, an agent asking for a node its
+      # pod is not on, or every subscriber slot taken. One refusal is an
+      # agent that asked before its own pod was known; ten minutes of them
+      # is not.
+      - alert: LogagentControlPlaneRefusing
+        expr: sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} keeps refusing agents that ask to subscribe"
+          description: >-
+            Agents are asking this control plane for their pods and being turned
+            away, so they enrich from what they last knew
+            (LogagentControlPlaneStale). Its log says which agent and why: a bearer
+            token that does not match, an agent asking for a node its pod is not on,
+            or control_plane.max_subscribers reached -- a cluster with more nodes
+            than slots.
+
+      # A cache with no room for a pod: its lines are delivered, without its
+      # labels, and a rule that asks about one does not match them.
+      - alert: LogagentPodCacheFull
+        expr: sum by (pod) (increase(logagent_k8s_pods_refused_total[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has no room for {{ $value | humanize }} pods in its cache"
+          description: >-
+            More pods than enrich.kubernetes.max_pods. The ones left out are read and
+            delivered without their labels and annotations, so label-derived fields
+            are missing and rules that ask about a label do not match their lines.
+            Raise max_pods; on a control plane the default is already 32768.
   # Whether what the containers write gets where it is going. The rules
   # above are about the agent's picture of the cluster; these are about
   # the records: lost, late, piling up unread, or no longer safe across a
@@ -108,6 +140,24 @@ groups:
             batch is retried and reading stops when the queue is full -- but the
             records are as late as the outage is long. The pod's log quotes the
             destination's answer.
+
+      # The failures that waiting does not mend. LogagentSinkFailing fires
+      # for these too, later, and says no more than that attempts fail; the
+      # kind is what there is to do.
+      - alert: LogagentSinkMisconfigured
+        expr: sum by (pod, sink, kind) (rate(logagent_sink_errors_total{kind=~"resolve|tls|auth"}[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} cannot send to {{ $labels.sink }}: {{ $labels.kind }}"
+          description: >-
+            Every attempt has failed the same way for five minutes, and will until
+            something is changed. resolve: the host in the sink's url gives no
+            address -- the name, or the cluster's DNS. tls: no TLS session -- ca_file,
+            the certificate's names and dates, or a plain http port. auth: the
+            destination answered 401 or 403 -- the credential, or what its role may
+            write. The batch is retried and nothing is lost yet, but reading stops
+            once the queue is full.
 
       # How long the oldest record a sink holds has waited since it was read.
       # Five minutes is well past any batch timeout and any ordinary retry.
@@ -168,6 +218,192 @@ groups:
             metadata and pushed configuration kept beside it may be out of date too.
             The agent's log names the file. Check the hostPath volume the positions
             live on: full, read-only, or gone.
+
+      # What a start found, which is counted once, by the start. A rate sees
+      # nothing of it on a pod that is new -- its first sample already holds
+      # the count -- so these two read the count itself, for the hour after
+      # the start.
+      #
+      # Files the run before had not finished delivering, gone: the least
+      # that was lost while no agent ran on the node.
+      - alert: LogagentLogsGoneUndelivered
+        expr: logagent_bytes_gone_undelivered_total > 0 and (time() - logagent_start_time_seconds) < 3600
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} came back to {{ $value | humanize1024 }}B of logs deleted before they were delivered"
+          description: >-
+            Log files this node's agent had read part of were deleted while no agent
+            ran here -- rotated out by the kubelet, or their pods deleted -- holding
+            lines that had not been delivered, and no rotated or compressed copy has
+            them. Those lines are lost, and what the containers wrote after the
+            agent's last look is not in the count. The agent's log names each file at
+            startup. Look at how long the agent was away (LogagentRestarting, the
+            DaemonSet's rollout) and whether a sink was failing before it stopped.
+
+      # A start that could not read its positions reads every file on the
+      # node from its first byte.
+      - alert: LogagentPositionsNotRead
+        expr: logagent_reread_bytes_total{why="no_positions"} > 0 and ignoring (why) (time() - logagent_start_time_seconds) < 3600
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} started without its positions and is sending {{ $value | humanize1024 }}B again"
+          description: >-
+            The positions file was there and could not be used -- unreadable, not a
+            positions file, or written by a later version before a roll back -- so
+            every log on the node is read from its first byte, and what was delivered
+            before is delivered again. A destination that refuses old entries answers
+            with rejections (LogagentRecordsDropped). The agent's log says at startup
+            why the file could not be read; one from a later version is kept beside
+            it for the roll forward.
+  # What is on the node and not being read. Nothing above says so: a file
+  # the agent does not have open is not late, and not behind.
+  - name: logagent-input
+    rules:
+      # More log files than the agent may have open. The ones past the limit
+      # wait for others to close, and the kubelet does not wait for them.
+      - alert: LogagentFileLimitReached
+        expr: increase(logagent_file_limit_hits_total[5m]) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} is at input.max_open_files and leaves log files unread"
+          description: >-
+            This node has more log files than the agent may hold open. The ones past
+            the limit are not read until others close, and one the kubelet rotates
+            away and deletes meanwhile is lost unread. Raise input.max_open_files --
+            the agent asks for the descriptors itself -- or look at
+            logagent_files_held_after_rotation: files held open for a sink that takes
+            nothing count against the limit.
+
+      - alert: LogagentLogFilesUnreadable
+        expr: (sum by (pod) (increase(logagent_file_open_errors_total[15m])) > 0) or (sum by (pod) (increase(logagent_read_errors_total[15m])) > 0)
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} failed to open or read log files {{ $value | humanize }} times in 15 minutes"
+          description: >-
+            Log files are on the node and the agent cannot open or read them: a
+            permission on /var/log/pods, a security profile, or a disk returning
+            errors. Nothing is collected from those files while it lasts; a file is
+            tried again at every scan. The agent's log names the file and the error.
+
+      # Files are still found and read without a watch, by the scan, so this
+      # is lateness and CPU rather than loss.
+      - alert: LogagentWatchesFailing
+        expr: increase(logagent_watch_errors_total[5m]) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} cannot set inotify watches"
+          description: >-
+            The kernel refuses new inotify watches, which on a busy node is
+            fs.inotify.max_user_watches or max_user_instances used up -- by
+            everything on the node, not only by this agent. Files without a watch
+            are read once every input.scan_interval instead of as they are written,
+            so their lines arrive late. Raise the sysctl on the node.
+
+      # Files held unread until something can decide about them. Seconds at
+      # a start; a quarter of an hour is a decision that is not coming.
+      - alert: LogagentFilesWaiting
+        expr: logagent_files_deferred > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has held {{ $value | humanize }} log files unread for 15 minutes"
+          description: >-
+            These files wait for what decides whether and how they are read: their
+            pod's metadata, or after a restart the control plane's rules. Nothing is
+            collected from them meanwhile, and what the kubelet rotates away is lost.
+            LogagentEnrichmentStale or LogagentControlPlaneStale usually says why;
+            check that the agent can reach the apiserver or the control plane.
+
+  # The process itself, agent or control plane.
+  - name: logagent-process
+    rules:
+      # Three starts of one container in half an hour. A rollout makes new
+      # pods and does not count.
+      - alert: LogagentRestarting
+        expr: changes(logagent_start_time_seconds[30m]) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has restarted {{ $value | humanize }} times in 30 minutes"
+          description: >-
+            The container keeps starting over. Its last words are in
+            kubectl logs --previous, and the reason the kubelet gives in kubectl
+            describe pod: OOMKilled is the memory limit, a failed liveness probe is a
+            process that stopped answering, an exit code is the agent stopping
+            itself -- a configuration it cannot start from, or a positions directory
+            it cannot write. Each start reads again what the one before had not had
+            acknowledged.
+
+      # Time the process was not running when it expected to be, in gaps of
+      # more than a second: zero on a healthy node.
+      - alert: LogagentStalled
+        expr: increase(logagent_loop_stalled_ms_total[10m]) / 1000 > 10
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} was not running for {{ $value | humanizeDuration }} of the last 10 minutes"
+          description: >-
+            The process was stopped, or given no CPU, for seconds at a time: a node
+            that is overloaded or swapping, a CPU limit far below what the node's
+            logs need, a frozen cgroup, a paused VM. While it does not run nothing is
+            read or sent, connections time out, and its probes go unanswered. Look at
+            the node before the agent.
+
+  # Configuration that is written down and not what is running.
+  - name: logagent-configuration
+    rules:
+      - alert: LogagentConfigNotApplied
+        expr: logagent_config_last_reload_successful == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} refused its configuration and runs on the one before"
+          description: >-
+            The configuration file changed and the reload was refused: it does not
+            parse, or it changes something only a restart can. The process keeps
+            running on what it had, and the pod's log says at error what was wrong.
+            A file that does not parse is also one the next restart cannot start
+            from. logagent -t -c on the file says the same without touching the pod.
+
+      # LogConfig resources the control plane could not compile: left out,
+      # with the reason written to their status, while the rest stay in
+      # force. The most across replicas, which all read the same resources.
+      - alert: LogagentLogConfigRejected
+        expr: max by (namespace) (logagent_cp_logconfigs_rejected) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} LogConfig resources are not in force"
+          description: >-
+            The control plane read them and could not use them, so the workloads they
+            are about are collected as if they were not there. kubectl get logconfigs
+            -A shows which, and each one's status says why.
+
+      # A pushed document an agent could not put in force: it keeps the rules
+      # it has. Counted per agent, and said once for the fleet.
+      - alert: LogagentPushedRulesRefused
+        expr: count by (namespace) ((increase(logagent_overlay_errors_total[15m]) > 0) or (increase(logagent_logconfig_errors_total[15m]) > 0)) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} agents refused rules pushed by the control plane"
+          description: >-
+            The control plane sent an override or LogConfig document these agents
+            could not apply, and they route by the rules they had before. Their logs
+            quote what was wrong with it. An agent older than its control plane
+            refuses what it does not know: check that a rollout finished.
+
+      - alert: LogagentLogConfigLeftOut
+        expr: count by (namespace) (logagent_logconfig_resources_left_out > 0) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} agents leave LogConfig resources out"
+          description: >-
+            A LogConfig resource names a sink these agents do not have, so they leave
+            that resource out and apply the rest. Either the sink is missing from the
+            agents' configuration or the resource names it wrongly; each agent's log
+            says which resource and which sink.
+
   # What the process is confined to. Not delivery: an agent without a layer
   # of its sandbox reads and sends as it does with it, which is why nothing
   # above would ever say that one is missing.

@@ -78,7 +78,8 @@ tests:
       - equal: {path: metadata.labels.release, value: prometheus}
       - equal: {path: 'spec.groups[0].rules[0].alert', value: LogagentEnrichmentStale}
       - matchRegex: {path: 'spec.groups[0].rules[0].annotations.summary', pattern: '^\{\{ \$labels\.pod \}\} has not heard'}
-      - lengthEqual: {path: spec.groups, count: 2}
+      - lengthEqual: {path: spec.groups, count: 6}
+      - equal: {path: 'spec.groups[5].name', value: logagent-sandbox}
   - it: creates no PrometheusRule or dashboard by default
     asserts:
       - hasDocuments: {count: 0}

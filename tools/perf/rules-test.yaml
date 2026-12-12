@@ -1,0 +1,250 @@
+# What the alert rules do with series made up for the purpose: promtool's
+# rule tests, run by tools/perf/rules-test.sh. Each case asks for the ALERTS
+# series a rule makes, which says whether it fires, for what, and when --
+# without the annotations, which are prose.
+rule_files:
+  - ../../charts/logagent/files/prometheus-rules.yaml
+evaluation_interval: 1m
+
+tests:
+  # What a start found is counted once, by the start: the rules read the
+  # count itself, for the hour after the start. The clock starts at zero.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x180'
+      - series: 'logagent_bytes_gone_undelivered_total{pod="a"}'
+        values: '4096+0x180'
+      - series: 'logagent_reread_bytes_total{pod="a", why="no_positions"}'
+        values: '1000000+0x180'
+      - series: 'logagent_reread_bytes_total{pod="a", why="another_file"}'
+        values: '5+0x180'
+      # A start that found nothing.
+      - series: 'logagent_start_time_seconds{pod="b"}'
+        values: '0+0x180'
+      - series: 'logagent_bytes_gone_undelivered_total{pod="b"}'
+        values: '0+0x180'
+      - series: 'logagent_reread_bytes_total{pod="b", why="no_positions"}'
+        values: '0+0x180'
+      - series: 'logagent_reread_bytes_total{pod="b", why="another_file"}'
+        values: '700+0x180'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentLogsGoneUndelivered"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogsGoneUndelivered", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentLogsGoneUndelivered"}
+        eval_time: 2h
+      - expr: ALERTS{alertname="LogagentPositionsNotRead"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentPositionsNotRead", alertstate="firing", pod="a", severity="warning", why="no_positions"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentPositionsNotRead"}
+        eval_time: 2h
+
+  # A sink failing in a way waiting does not mend is said by its kind, after
+  # five minutes; one whose destination is down is LogagentSinkFailing's.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_errors_total{pod="a", sink="loki", kind="auth"}'
+        values: '0+2x30'
+      - series: 'logagent_sink_errors_total{pod="a", sink="loki", kind="server"}'
+        values: '0+0x30'
+      - series: 'logagent_sink_errors_total{pod="b", sink="es", kind="server"}'
+        values: '0+2x30'
+      - series: 'logagent_sink_errors_total{pod="b", sink="es", kind="auth"}'
+        values: '0+0x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing"}
+        eval_time: 4m
+      - expr: ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing"}
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing", pod="a", sink="loki", kind="auth", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="es", severity="warning"}'
+            value: 1
+
+  # Three starts of one container in half an hour; one is a restart.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '100+0x4 400+0x4 700+0x4 1000+0x20'
+      - series: 'logagent_start_time_seconds{pod="b"}'
+        values: '100+0x4 400+0x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentRestarting"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentRestarting", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+
+  # More than ten seconds of not running in ten minutes.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_loop_stalled_ms_total{pod="a"}'
+        values: '0+3000x20'
+      - series: 'logagent_loop_stalled_ms_total{pod="b"}'
+        values: '0+0x5 1500+0x15'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentStalled"}
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentStalled", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+
+  # Files that cannot be opened are said where no read has ever failed, and
+  # no series says so: the two counters are asked one by one.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a"}'
+        values: '0+1x20'
+      - series: 'logagent_file_open_errors_total{pod="b"}'
+        values: '0+0x20'
+      - series: 'logagent_read_errors_total{pod="b", exported_pod="web-1"}'
+        values: '0+1x20'
+      - series: 'logagent_file_open_errors_total{pod="c"}'
+        values: '0+0x20'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentLogFilesUnreadable"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="b", severity="warning"}'
+            value: 1
+
+  # At the file limit, out of watches, files waiting: each for as long as
+  # its rule says, and not for a moment of it.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_limit_hits_total{pod="a"}'
+        values: '0+5x30'
+      - series: 'logagent_file_limit_hits_total{pod="b"}'
+        values: '0+0x5 5+0x25'
+      - series: 'logagent_watch_errors_total{pod="a"}'
+        values: '0+1x30'
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x30'
+      - series: 'logagent_files_deferred{pod="b"}'
+        values: '3+0x5 0+0x25'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentFileLimitReached", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentFileLimitReached", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentWatchesFailing", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentWatchesFailing", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentFilesWaiting", alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertname="LogagentFilesWaiting", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentFilesWaiting", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+
+  # Configuration that is not what is running: a reload refused and not put
+  # right, resources the control plane could not compile -- once for its
+  # replicas -- and documents the agents refused or left out, once for the
+  # fleet with how many of them.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '1+0x3 0+0x20'
+      - series: 'logagent_config_last_reload_successful{pod="b"}'
+        values: '1+0x3 0+0x2 1+0x20'
+      - series: 'logagent_cp_logconfigs_rejected{namespace="logs", pod="cp-1"}'
+        values: '2+0x30'
+      - series: 'logagent_cp_logconfigs_rejected{namespace="logs", pod="cp-2"}'
+        values: '2+0x30'
+      - series: 'logagent_overlay_errors_total{namespace="logs", pod="a"}'
+        values: '0+0x5 1+0x25'
+      - series: 'logagent_logconfig_errors_total{namespace="logs", pod="a"}'
+        values: '0+0x30'
+      - series: 'logagent_overlay_errors_total{namespace="logs", pod="b"}'
+        values: '0+0x30'
+      - series: 'logagent_logconfig_errors_total{namespace="logs", pod="b"}'
+        values: '0+0x5 1+0x25'
+      - series: 'logagent_overlay_errors_total{namespace="logs", pod="c"}'
+        values: '0+0x30'
+      - series: 'logagent_logconfig_errors_total{namespace="logs", pod="c"}'
+        values: '0+0x30'
+      - series: 'logagent_logconfig_resources_left_out{namespace="logs", pod="a"}'
+        values: '1+0x30'
+      - series: 'logagent_logconfig_resources_left_out{namespace="logs", pod="b"}'
+        values: '0+0x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentConfigNotApplied", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentConfigNotApplied", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentLogConfigRejected", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogConfigRejected", alertstate="firing", namespace="logs", severity="warning"}'
+            value: 1
+      - expr: count by (namespace) ((increase(logagent_overlay_errors_total[15m]) > 0) or (increase(logagent_logconfig_errors_total[15m]) > 0))
+        eval_time: 12m
+        exp_samples:
+          - labels: '{namespace="logs"}'
+            value: 2
+      - expr: ALERTS{alertname="LogagentPushedRulesRefused", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentPushedRulesRefused", alertstate="firing", namespace="logs", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentLogConfigLeftOut", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogConfigLeftOut", alertstate="firing", namespace="logs", severity="warning"}'
+            value: 1
+
+  # A control plane that keeps refusing, and one that refused an agent once;
+  # a pod cache with no room.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="cp-1"}'
+        values: '0+3x30'
+      - series: 'logagent_cp_connects_denied_total{pod="cp-2"}'
+        values: '0+0x5 1+0x25'
+      - series: 'logagent_k8s_pods_refused_total{pod="a"}'
+        values: '0+0x5 4+0x25'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing", pod="cp-1", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentPodCacheFull", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentPodCacheFull", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+
+  # A sandbox layer that was asked for and is not there, and one turned off.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sandbox_info{pod="a", layer="landlock", state="unavailable"}'
+        values: '1+0x20'
+      - series: 'logagent_sandbox_info{pod="a", layer="seccomp", state="in_force"}'
+        values: '1+0x20'
+      - series: 'logagent_sandbox_info{pod="b", layer="landlock", state="off"}'
+        values: '1+0x20'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentSandboxUnavailable", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSandboxUnavailable", alertstate="firing", pod="a", layer="landlock", state="unavailable", severity="warning"}'
+            value: 1
