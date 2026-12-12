@@ -162,6 +162,17 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
 bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
                      bool rotated, checkpoint_owed *out);
 
+/* The position of a file found shorter than it, put back to `offset`: the
+ * file's end, which the tail a machine that went down uncleanly never wrote is
+ * no longer before, or its first byte when the position is not known to be
+ * this file's. A guard taken past `offset` goes with it -- the bytes it
+ * describes are not there, and the file written on past it holds others,
+ * which would say at the next start that it is another file and have all of
+ * it read again. Written at once: a start before the next interval's write
+ * would find the position past the end again, and lines the file gained
+ * below it since would be skipped. */
+void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset);
+
 /* A position for this file in place of whatever entry it has: where its
  * reading resumes now that the rules let it go on. */
 void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,

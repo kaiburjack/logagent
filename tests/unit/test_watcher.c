@@ -779,6 +779,102 @@ static void test_the_resumed_position_is_written_back(void)
     env_done(&v);
 }
 
+static void next_instance(const env *v, char *out, size_t cap);
+
+/* A finished file found shorter than its position -- an earlier instance's,
+ * whose tail a node that went down uncleanly never wrote to the disk -- is not
+ * opened, being read to the end it has and written no more. Its position is
+ * put at that end all the same: a scan after it, and a restart, have nothing
+ * to decide. Left past the end, every scan said the shrink again and counted
+ * it, every ten seconds for as long as the kubelet kept the file -- for a
+ * DaemonSet's pod, for ever -- and the count operators read as the node
+ * losing writes rose with it. And should the file grow after all, what it
+ * grows by is read: the position it is checked against is its end, not a
+ * point past it that the new lines stay below. */
+static void test_a_finished_file_found_short_is_put_at_its_end(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    record_born_position(&v, v.log, size + 997);
+    char next[320];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "new", 1, 2);
+
+    uint64_t before = shrinks();
+    env_open(&v, true);
+    pump(&v);
+    for (int i = 0; i < 3; i++)
+        watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(shrinks() - before, 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-2"), 1);
+    CHECK(!has_message(&v, "old-10"));
+
+    /* Written down, and a restart finds nothing to say. */
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+    v.n    = 0;
+    before = shrinks();
+    env_open(&v, true);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(shrinks() - before, 0);
+
+    /* Lines it gains after all, fewer bytes than were lost: read. */
+    append_lines(v.log, "late", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "late-2"), 1);
+    env_done(&v);
+}
+
+/* A file found shorter than its position, and written on past where it was
+ * before: what it holds is read once. Its guard -- the bytes the run before
+ * read just before the position it took -- was taken from the tail that
+ * never reached the disk, and the file holds other bytes there once it is
+ * that long again. Kept, the guard said at the next restart that the file
+ * was another one, and every byte of it was read and sent again. */
+static void test_a_short_file_written_past_its_old_end_is_read_once(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    uint64_t kept = append_lines(v.log, "old", 1, 8);
+    append_lines(v.log, "old", 9, 10);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 10);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    /* The node went down: its last two lines were in the page cache only. */
+    CHECK(truncate(v.log, (off_t)kept) == 0);
+    v.n = 0;
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    append_lines(v.log, "new", 1, 5);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    v.n = 0;
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK(!has_message(&v, "old-1"));
+    env_done(&v);
+}
+
 /* The shrunken file must not drag its neighbours back to the start with it:
  * the decision is per source, and a scan settles several at once. */
 static void test_a_shrink_leaves_other_files_alone(void)
@@ -4229,6 +4325,10 @@ void suite_watcher(void)
     test_run("watcher/shrink-is-counted", test_a_shrink_is_counted);
     test_run("watcher/agreement-is-not-counted", test_an_agreeing_position_is_not_counted);
     test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
+    test_run("watcher/a-short-file-written-past-its-old-end-is-read-once",
+             test_a_short_file_written_past_its_old_end_is_read_once);
+    test_run("watcher/a-finished-file-found-short-is-put-at-its-end",
+             test_a_finished_file_found_short_is_put_at_its_end);
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
     test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);

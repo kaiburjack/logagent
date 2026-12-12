@@ -690,6 +690,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
                      "the same file: reading it from the start",
                      path, (unsigned long long)(offset - (uint64_t)st->st_size));
             metric_inc(w->m.shrinks);
+            checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, 0);
             return 0;
         }
         if (offset > (uint64_t)st->st_size) {
@@ -716,12 +717,20 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
              * wrote between the truncation and this scan is missed. That is
              * the half of the trade worth taking: it is bounded by one file's
              * length, where a replay is bounded by nothing and lands on every
-             * sink at once. */
+             * sink at once.
+             *
+             * The position is put at that end there and then
+             * (checkpoint_cut): a file read to its end and written no more is
+             * not opened, and nothing else would move it -- every scan said
+             * the shrink again, and lines the file gained after all, fewer
+             * than it lost, stayed below the old position and were never
+             * read. */
             log_warn("checkpoint for %s is %llu byte(s) past its end: that much was delivered "
                      "and is no longer in the file, resuming at %llu",
                      path, (unsigned long long)(offset - (uint64_t)st->st_size),
                      (unsigned long long)st->st_size);
             metric_inc(w->m.shrinks);
+            checkpoint_cut(w->cp, st->st_dev, st->st_ino, birth, (uint64_t)st->st_size);
             return (uint64_t)st->st_size;
         }
         *recorded = true;

@@ -636,6 +636,18 @@ bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint
            (strcmp(e->path, path) == 0 || rotated_from(e->path, path));
 }
 
+void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset)
+{
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || e->skip || e->offset <= offset)
+        return;
+    if (e->guard_at > offset)
+        drop_guard(cp, e);
+    e->offset  = offset;
+    cp->dirty  = true;
+    cp->urgent = true;
+}
+
 void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                       const char *path)
 {
