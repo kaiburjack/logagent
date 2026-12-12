@@ -3257,6 +3257,7 @@ int main(int argc, char **argv)
     if (!a.cp)
         goto out;
     checkpoint_gc(a.cp, a.cfg->input.pods_dir);
+    checkpoint_owe_later_copies(a.cp);
 
     if (!build_sinks(&a))
         goto out;

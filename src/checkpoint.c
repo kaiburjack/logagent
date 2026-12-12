@@ -935,6 +935,20 @@ static bool look_at(void *ud, const unsigned char *p, size_t n)
     return l->at < l->need;
 }
 
+/* How much the gzip file open at `fd` decodes to, from its trailer: the
+ * length of its last member, which for the kubelet's one member is all of
+ * it. */
+static bool copy_length(int fd, struct stat *st, uint64_t *len)
+{
+    unsigned char tail[4];
+    if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_size < 18 ||
+        pread(fd, tail, sizeof(tail), st->st_size - 4) != (ssize_t)sizeof(tail))
+        return false;
+    *len = (uint32_t)tail[0] | (uint32_t)tail[1] << 8 | (uint32_t)tail[2] << 16 |
+           (uint32_t)tail[3] << 24;
+    return true;
+}
+
 /* Whether the gzip file at `path` is the copy of the file `e` was about,
  * with something in it past the position: its guard bytes are the ones it
  * holds there -- or, with no guard, it is `exact`, the copy of the rotated
@@ -949,15 +963,9 @@ static bool is_copy_of(const cp_entry *e, const char *path, bool exact, struct s
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0)
         return false;
-    bool          is   = false;
-    uint64_t      past = e->skip ? e->until : e->offset;
-    unsigned char tail[4];
-    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= 18 &&
-        pread(fd, tail, sizeof(tail), st->st_size - 4) == (ssize_t)sizeof(tail)) {
-        uint32_t isize = (uint32_t)tail[0] | (uint32_t)tail[1] << 8 | (uint32_t)tail[2] << 16 |
-                         (uint32_t)tail[3] << 24;
-        is = isize > past;
-    }
+    uint64_t len  = 0;
+    uint64_t past = e->skip ? e->until : e->offset;
+    bool     is   = copy_length(fd, st, &len) && len > past;
     if (is && e->guard_len) {
         is        = false;
         void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -1050,6 +1058,100 @@ static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct 
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
     return true;
+}
+
+/* The restart count a name of the kubelet's begins with -- "<N>.log",
+ * "<N>.log.<stamp>", "<N>.log.<stamp>.gz" -- or false for another name. */
+static bool instance_of(const char *name, uint64_t *instance)
+{
+    const char *p = name;
+    uint64_t    n = 0;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (UINT64_MAX - 9) / 10)
+            return false;
+        n = n * 10 + (uint64_t)(*p - '0');
+    }
+    if (p == name || strncmp(p, ".log", 4) != 0 || (p[4] != '\0' && p[4] != '.'))
+        return false;
+    *instance = n;
+    return true;
+}
+
+static bool is_copy_name(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 3 && strcmp(name + n - 3, ".gz") == 0;
+}
+
+/* The copies in the directory of `path`, a copy that still owes, that its
+ * container wrote after it -- later in the same instance, which the stamps
+ * in the names order, or in any later instance -- and no entry names. */
+static void owe_copies_after(checkpoint *cp, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    uint64_t    instance;
+    if (!slash || slash == path || !instance_of(slash + 1, &instance))
+        return;
+    const char *name = slash + 1;
+    char        dir[PATH_MAX];
+    size_t      dir_len = (size_t)(slash - path);
+    if (dir_len >= sizeof(dir))
+        return;
+    memcpy(dir, path, dir_len);
+    dir[dir_len] = '\0';
+
+    dirread d;
+    if (!dirread_open(&d, dir))
+        return;
+    const char *n;
+    while ((n = dirread_next(&d, nullptr)) != nullptr) {
+        uint64_t of;
+        if (!is_copy_name(n) || !instance_of(n, &of) || of < instance ||
+            (of == instance && strcmp(n, name) <= 0))
+            continue;
+        char candidate[PATH_MAX];
+        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, n) >= (int)sizeof(candidate))
+            continue;
+        struct stat st;
+        if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        uint64_t birth = path_birth_ns(candidate);
+        if (find(cp, st.st_dev, st.st_ino, birth))
+            continue;
+        if (!insert(cp, st.st_dev, st.st_ino, birth, 0, candidate, false))
+            continue;
+        cp->dirty = true;
+        log_info("checkpoint: %s was written after %s, which had not been read to its end, "
+                 "and is read from its first byte",
+                 candidate, path);
+    }
+    dirread_close(&d);
+}
+
+void checkpoint_owe_later_copies(checkpoint *cp)
+{
+    /* What is entered here owes from its first byte, and is later than the
+     * copy that entered it: it adds no copy to look after. */
+    uint32_t count = cp->count;
+    for (uint32_t i = 0; i < count; i++) {
+        const cp_entry *e = &cp->entries[i];
+        if (e->skip || !is_copy_name(e->path))
+            continue;
+        int fd = open(e->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0)
+            continue;
+        struct stat st;
+        uint64_t    len   = 0;
+        bool        owing = copy_length(fd, &st, &len) && len > e->offset;
+        close(fd);
+        if (!owing)
+            continue;
+        /* Copied: an entry made below can move the table. */
+        char *path = strdup(e->path);
+        if (path)
+            owe_copies_after(cp, path);
+        free(path);
+    }
 }
 
 void checkpoint_gc(checkpoint *cp, const char *root)
@@ -1606,11 +1708,9 @@ bool checkpoint_unknown(const checkpoint *cp)
 
 bool checkpoint_names_compressed(const checkpoint *cp)
 {
-    for (uint32_t i = 0; i < cp->count; i++) {
-        size_t n = strlen(cp->entries[i].path);
-        if (n > 3 && strcmp(cp->entries[i].path + n - 3, ".gz") == 0)
+    for (uint32_t i = 0; i < cp->count; i++)
+        if (is_copy_name(cp->entries[i].path))
             return true;
-    }
     return false;
 }
 

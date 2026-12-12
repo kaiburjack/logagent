@@ -470,8 +470,13 @@ bytes at the position's guard are the ones it read there, and reads the rest
 from it. The copy is decompressed into a file in the positions' directory
 (`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
 file did while it is read, and none after. A copy is read only for what a
-position says is owed; one no position names is never read, since it may
-already have been delivered in full.
+position says is owed, with one exception at start: a container's files are
+read one after another, so the copies it made after one that still owes were
+not read at all -- files written, rotated and compressed while the agent was
+down, which no position names -- and they are read whole, in order. Any other
+copy no position names may have been delivered in full, and is not read.
+Copies are read before the container's uncompressed files, in the order of
+the stamps in their names.
 
 A file nothing will write to again is let go of the same way: an instance's
 `N.log` once its container has a later one or its status says it has terminated

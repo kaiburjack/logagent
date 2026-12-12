@@ -982,12 +982,27 @@ static bool compress_like_the_kubelet(const char *path)
     return ok;
 }
 
-/* Down for two rotations, and the kubelet compressed the first of them --
- * with lines in it the agent had not read -- and deleted the plain file.
- * The position follows the file into the compressed copy, and what it owed
- * is read from what the copy decodes to: every line once, the rotation in
- * the middle and the file after it too. Drained, it is not read again. */
-static void scenario_restart_reads_what_a_compressed_rotation_owed(void)
+/* Where the first output line saying exactly `msg` is, or SIZE_MAX. */
+static size_t index_of_message(const it_lines *l, const char *msg)
+{
+    for (size_t i = 0; i < l->count; i++) {
+        char *m   = it_json_str(l->line[i], "message");
+        bool  hit = m && strcmp(m, msg) == 0;
+        free(m);
+        if (hit)
+            return i;
+    }
+    return SIZE_MAX;
+}
+
+/* Down for three rotations. The file the agent was reading was rotated with
+ * lines in it not read yet, and compressed by the kubelet at the next
+ * rotation; the file after it was written, rotated and compressed while the
+ * agent was down, with no position to say so; the one after that is a plain
+ * rotation, then the live file. The position follows its file into the
+ * compressed copy, the copy after it is read whole, and everything goes out
+ * once, in the order it was written. Drained, nothing is read again. */
+static void scenario_restart_reads_what_compressed_rotations_owed(void)
 {
     env e;
     env_init(&e);
@@ -999,26 +1014,40 @@ static void scenario_restart_reads_what_a_compressed_rotation_owed(void)
         goto out;
     env_stop(&e);
 
-    append_numbered(p, "owed", 1, 4);
-    char first[PATH_MAX], second[PATH_MAX];
+    /* What the kubelet does at each rotation: compress every rotated file
+     * but the latest, then rename the live one aside. */
+    char first[PATH_MAX], second[PATH_MAX], third[PATH_MAX];
     snprintf(first, sizeof(first), "%s.20260821-120000", p);
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    snprintf(third, sizeof(third), "%s.20260821-140000", p);
+    append_numbered(p, "owed", 1, 4);
     CHECK(rename(p, first) == 0);
     append_numbered(p, "middle", 1, 3);
-    CHECK(rename(p, second) == 0);
     CHECK(compress_like_the_kubelet(first));
+    CHECK(rename(p, second) == 0);
+    append_numbered(p, "third", 1, 2);
+    CHECK(compress_like_the_kubelet(second));
+    CHECK(rename(p, third) == 0);
     append_numbered(p, "post", 1, 2);
 
     env_start(&e, "end");
-    if (expect_lines(&e, 14, 10000)) {
+    if (expect_lines(&e, 16, 10000)) {
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
-        CHECK_U64(l.count, 14);
-        CHECK_U64(count_message(&l, "pre-5"), 1);
-        CHECK_U64(count_message(&l, "owed-1"), 1);
-        CHECK_U64(count_message(&l, "owed-4"), 1);
-        CHECK_U64(count_message(&l, "middle-3"), 1);
-        CHECK_U64(count_message(&l, "post-2"), 1);
+        CHECK_U64(l.count, 16);
+        static const char *const in_order[] = { "pre-5",    "owed-1",  "owed-4", "middle-1",
+                                                "middle-3", "third-1", "third-2", "post-1",
+                                                "post-2" };
+        size_t                   was        = 0;
+        for (size_t i = 0; i < sizeof(in_order) / sizeof(in_order[0]); i++) {
+            CHECK_U64(count_message(&l, in_order[i]), 1);
+            size_t at = index_of_message(&l, in_order[i]);
+            if (i > 0 && !(at != SIZE_MAX && at > was))
+                fprintf(stderr, "       %s is line %zu, not after %s (line %zu)\n", in_order[i],
+                        at, in_order[i - 1], was);
+            CHECK(i == 0 || (at != SIZE_MAX && at > was));
+            was = at;
+        }
         it_free_lines(&l);
     }
     CHECK(agent_never_logged(&e, "cannot derive pod identity"));
@@ -1026,10 +1055,10 @@ static void scenario_restart_reads_what_a_compressed_rotation_owed(void)
     env_stop(&e);
     append_numbered(p, "later", 1, 1);
     env_start(&e, "end");
-    if (expect_lines(&e, 15, 8000)) {
+    if (expect_lines(&e, 17, 8000)) {
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
-        CHECK_U64(l.count, 15);
+        CHECK_U64(l.count, 17);
         CHECK(has_message(&l, "later-1"));
         it_free_lines(&l);
     }
@@ -32924,8 +32953,8 @@ int main(int argc, char **argv)
              scenario_restart_drains_a_file_rotated_while_down);
     test_run("restart reads a file rotated twice while down",
              scenario_restart_reads_a_file_rotated_twice_while_down);
-    test_run("restart reads what a compressed rotation owed",
-             scenario_restart_reads_what_a_compressed_rotation_owed);
+    test_run("restart reads what compressed rotations owed",
+             scenario_restart_reads_what_compressed_rotations_owed);
     test_run("loki a large stream goes in pieces", scenario_loki_a_large_stream_goes_in_pieces);
     test_run("loki a container's earlier instance goes first",
              scenario_loki_a_containers_earlier_instance_goes_first);

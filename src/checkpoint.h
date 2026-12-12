@@ -274,6 +274,17 @@ const char *checkpoint_dir(const checkpoint *cp);
  * file that says none of its files was ever read. Nullptr skips that check. */
 void checkpoint_gc(checkpoint *cp, const char *root);
 
+/* Once at start, after checkpoint_gc() and before anything is read: the
+ * kubelet's compressed copies no entry names that a container wrote after a
+ * copy that still owes -- later rotations of the same instance, by the
+ * stamps in the names, and those of a later instance -- entered at their
+ * first byte. A container's files are read one after another, so nothing
+ * after a file that still owes was read: such a copy is of a file written,
+ * rotated and compressed while the agent was down, which no position could
+ * name. Only at start: later on, a file the watcher has open is read through
+ * its descriptor, and its copy must not be read as well. */
+void checkpoint_owe_later_copies(checkpoint *cp);
+
 
 /* Whether a position file was already on disk when this one was opened. False
  * means the agent has never collected on this node, which is the only time it

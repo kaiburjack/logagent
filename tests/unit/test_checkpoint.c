@@ -922,6 +922,103 @@ static void test_gc_leaves_a_held_file_alone(void)
     rmdir(dir);
 }
 
+/* The offset `path`'s entry has, or UINT64_MAX when it has none. */
+static uint64_t entry_offset(const checkpoint *cp, const char *path)
+{
+    struct stat st;
+    uint64_t    off = 0;
+    if (stat(path, &st) != 0 || !checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, path, &off))
+        return UINT64_MAX;
+    return off;
+}
+
+/* Copies a container wrote after a copy that still owes, which no entry
+ * names, are entered at their first byte: later in the instance by their
+ * stamps, and of any later instance. Earlier copies, plain files, another
+ * container's and a copy with an entry of its own are left as they are; a
+ * copy read to its end, or one the rules stopped, enters nothing. */
+static void test_later_copies_are_owed_from_their_first_byte(void)
+{
+    for (int round = 0; round < 3; round++) {
+        char top[] = "/tmp/logagent-test-cp-later-XXXXXX";
+        CHECK(mkdtemp(top) != nullptr);
+        char dir[600], other_dir[600];
+        snprintf(dir, sizeof(dir), "%s/app", top);
+        snprintf(other_dir, sizeof(other_dir), "%s/sidecar", top);
+        CHECK(mkdir(dir, 0o700) == 0 && mkdir(other_dir, 0o700) == 0);
+
+        static const char TEXT[] = "2026-12-12T12:00:00.000000001Z stdout F a line of a rotation\n";
+        char owing[700], earlier[700], later[700], known[700], next_instance[700];
+        char plain[700], live[700], elsewhere[700], path[512];
+        snprintf(owing, sizeof(owing), "%s/0.log.20261212-120000.gz", dir);
+        snprintf(earlier, sizeof(earlier), "%s/0.log.20261212-110000.gz", dir);
+        snprintf(later, sizeof(later), "%s/0.log.20261212-130000.gz", dir);
+        snprintf(known, sizeof(known), "%s/0.log.20261212-140000.gz", dir);
+        snprintf(next_instance, sizeof(next_instance), "%s/1.log.20261212-100000.gz", dir);
+        snprintf(plain, sizeof(plain), "%s/0.log.20261212-150000", dir);
+        snprintf(live, sizeof(live), "%s/1.log", dir);
+        snprintf(elsewhere, sizeof(elsewhere), "%s/0.log.20261212-130000.gz", other_dir);
+        const char *copies[] = { owing, earlier, later, known, next_instance, elsewhere };
+        for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++)
+            write_gz(copies[i], TEXT);
+        write_file(plain, TEXT);
+        write_file(live, TEXT);
+
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        struct stat st;
+        CHECK(stat(owing, &st) == 0);
+        uint64_t len = sizeof(TEXT) - 1;
+        if (round == 2) {
+            checkpoint_owed owed = { .until = len };
+            checkpoint_stop(cp, st.st_dev, st.st_ino, path_birth_ns(owing), owing, &owed);
+        } else {
+            checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(owing),
+                             round == 0 ? 10 : len, owing);
+        }
+        /* Read to its end: an entry of its own, which owes nothing. */
+        CHECK(stat(known, &st) == 0);
+        checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(known), len, known);
+
+        checkpoint_owe_later_copies(cp);
+        bool owes = round == 0;
+        CHECK(checkpoint_names_compressed(cp));
+        CHECK_U64(entry_offset(cp, later), owes ? 0 : UINT64_MAX);
+        CHECK_U64(entry_offset(cp, next_instance), owes ? 0 : UINT64_MAX);
+        CHECK_U64(entry_offset(cp, known), len);
+        CHECK_U64(entry_offset(cp, earlier), UINT64_MAX);
+        CHECK_U64(entry_offset(cp, plain), UINT64_MAX);
+        CHECK_U64(entry_offset(cp, live), UINT64_MAX);
+        CHECK_U64(entry_offset(cp, elsewhere), UINT64_MAX);
+
+        /* Again: nothing more, and what was entered is where it was. */
+        checkpoint_owe_later_copies(cp);
+        CHECK_U64(entry_offset(cp, later), owes ? 0 : UINT64_MAX);
+        CHECK(checkpoint_flush(cp) == 0);
+        checkpoint_close(cp);
+
+        /* Written down: a start after this one finds them entered. */
+        cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (cp) {
+            CHECK_U64(entry_offset(cp, later), owes ? 0 : UINT64_MAX);
+            checkpoint_close(cp);
+        }
+
+        for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++)
+            unlink(copies[i]);
+        unlink(plain);
+        unlink(live);
+        rmdir(dir);
+        rmdir(other_dir);
+        rmdir(top);
+        scratch_done(path);
+    }
+}
+
 static void test_gc_follows_a_rotation_the_filesystem_lost(void)
 {
     char dir[] = "/tmp/logagent-test-cp-rot-XXXXXX";
@@ -2379,6 +2476,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc-follows-a-gone-file-into-its-compressed-copy",
              test_gc_follows_a_gone_file_into_its_compressed_copy);
     test_run("checkpoint/gc-leaves-a-held-file-alone", test_gc_leaves_a_held_file_alone);
+    test_run("checkpoint/later-copies-are-owed-from-their-first-byte",
+             test_later_copies_are_owed_from_their_first_byte);
     test_run("checkpoint/gc-follows-a-rotation-the-filesystem-lost",
              test_gc_follows_a_rotation_the_filesystem_lost);
     test_run("checkpoint/gc-does-not-vouch-for-an-unknown-birth",

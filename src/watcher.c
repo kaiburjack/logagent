@@ -1889,7 +1889,10 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
  * alone, so a file has the same place whatever name it is known by -- the
  * live one it was adopted at, the one it was rotated to, or none once the
  * kubelet has compressed it away. Where the filesystem keeps no birth times
- * the names have to do: the rotations by their stamps, then the live file. A
+ * the names have to do: the rotations by their stamps, then the live file.
+ * The kubelet's compressed copies come first, by their stamps: it compresses
+ * every rotation but the latest, and a copy is made when the next rotation
+ * is, so its birth is later than that of the file written after it. A
  * file rotated while it was being read is known by the live name, and the
  * scan after the rotation finds it under the rotated one and keeps the
  * stamp; one whose rotated name no scan saw -- two rotations between two
@@ -1902,6 +1905,7 @@ typedef struct {
     size_t   dir;      /* the length of its directory, which is its container */
     bool     ranked;   /* a name of the kubelet's, which the rest is read from */
     uint64_t instance; /* the restart count the name begins with */
+    bool     copy;     /* the kubelet's compressed copy of a rotation */
     unsigned kind;     /* by name: 0 rotated, 1 rotated to a name no scan saw, 2 live */
     uint64_t when;     /* its birth time, or by name the stamp it was rotated at */
 } file_place;
@@ -1939,6 +1943,7 @@ static void place_of(source *src, file_place *f)
         return;
     if (p[4] == '.') {
         f->when = rotation_stamp(src->path);
+        f->copy = src->compressed;
     } else if (p[4] != '\0') {
         return;
     } else if (!src->retired) {
@@ -1972,6 +1977,8 @@ static int place_cmp(const void *pa, const void *pb)
         return 0;
     if (a->instance != b->instance)
         return a->instance < b->instance ? -1 : 1;
+    if (a->copy != b->copy)
+        return a->copy ? -1 : 1;
     if (a->kind != b->kind)
         return a->kind < b->kind ? -1 : 1;
     if (a->when != b->when)
@@ -2032,6 +2039,8 @@ static void order_containers(watcher *w)
             by_birth = false;
     }
     for (uint32_t i = 0; by_birth && i < w->count; i++) {
+        if (by[i].copy)
+            continue;
         by[i].kind = 0;
         by[i].when = by[i].src->birth_ns;
     }
