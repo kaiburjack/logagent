@@ -1440,8 +1440,10 @@ static void test_static_labels(void)
            "resource_attributes");
     reject("sinks:\n  - { name: s, type: stdout, static_labels: { env: v } }\n",
            "for a loki or an elasticsearch sink");
+#if LOGAGENT_HAVE_TLS /* without it a Cloud Logging sink is refused for that, first */
     reject("sinks:\n  - { name: g, type: cloud_logging, static_labels: { env: v } }\n",
            "for a loki or an elasticsearch sink");
+#endif
     /* A promoted field would be a parent of the sink's own members. */
     reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
            "label_fields: [fields] }\n",
