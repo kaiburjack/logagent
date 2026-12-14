@@ -265,6 +265,16 @@ struct source {
      * superseded or outlived, its instance has terminated, or its pod has
      * ended. */
     bool           finished;
+    /* The record of how its container's instance ended is still to be made
+     * at its end (input.termination_records; say_end() in watcher.c), and
+     * since when the pod's status is waited for there to say how -- zero
+     * before it is. `end_sent`: the record was made, and is on its way. */
+    bool           end_owed;
+    bool           end_sent;
+    /* The file was deleted, not renamed: no later file is its instance's,
+     * and the record is still this one's to be followed by (say_end). */
+    bool           end_gone;
+    uint64_t       end_wait_ms;
 
     /* io state */
     int      fd;
@@ -524,6 +534,15 @@ void source_rest(source *src);
 /* Records currently in flight from this source. */
 uint32_t source_inflight(const source *src);
 bool     source_ring_full(const source *src);
+
+/* Whether the record of how its container's instance ended is still to be
+ * delivered: not made yet, or made and not acknowledged. It is the last
+ * record of its file, so it is acknowledged when nothing of the file is in
+ * flight. What the positions keep for a restart (checkpoint_owes_end). */
+static inline bool source_owes_end(const source *src)
+{
+    return src->end_owed || (src->end_sent && source_inflight(src) > 0);
+}
 
 /* Resets read position and line-assembly state, for truncation or for
  * resuming at a checkpointed offset. */

@@ -142,6 +142,23 @@ void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
 bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                        uint8_t lock[2], uint64_t at[2]);
 
+/* Whether this file still owes the record of how its container's instance
+ * ended (source_owes_end), as the source that read it last had it: kept
+ * beside the positions in `<path>.ends`, for a file read and acknowledged to
+ * its end before that record was -- which a start does not open again, and
+ * so has to be told. False when nothing is known of the file. */
+bool checkpoint_owes_end(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
+
+/* No file owes one: input.termination_records is off. */
+void checkpoint_owe_no_ends(checkpoint *cp);
+
+/* Since when files have owed that record, in nanoseconds since the epoch as
+ * the filesystem stamps files, or zero for not at all: when the setting came
+ * on, kept in the same file across the starts it stays on for.
+ * checkpoint_ends_begin() says it is on, at `now_ns` where it was not. */
+uint64_t checkpoint_ends_since(const checkpoint *cp);
+void     checkpoint_ends_begin(checkpoint *cp, uint64_t now_ns);
+
 /* Moves an existing entry's offset without touching its name, or does nothing
  * and says so when there is none. For a file that has rotated away while it
  * still holds bytes nobody has acknowledged: the source knows the file by the

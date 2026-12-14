@@ -45,6 +45,10 @@ data:
       # inflight_per_file is left out: it then follows the sink below, a batch
       # of ten thousand, so the one sidecar this cluster puts its whole load
       # through can fill a batch by itself.
+      # How a container instance ended, as a record after its last line:
+      # what a crash loop or a memory kill in this cluster looks like in the
+      # sinks.
+      termination_records: true
 
     checkpoint:
       path: /var/lib/logagent/positions

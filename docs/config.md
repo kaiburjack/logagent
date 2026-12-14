@@ -20,6 +20,8 @@ input:
   pods_dir: /var/log/pods
   start_position: end          # 'end' or 'beginning', for files already on disk
   collect_self: false          # tail our own container log? see "Feeding itself"
+  termination_records: false   # after a container's last line, how it ended:
+                               # see "How a container ended"
   read_chunk: 64KB
   max_line_bytes: 256KB
   max_record_bytes: 256KB
@@ -729,6 +731,101 @@ follow from the next line each of them writes: a filter lets their files in or
 stops reading them where they are, a route takes their records elsewhere, a
 field says the new value. A namespace that is deleted takes its pods with it,
 and what is still read of their files keeps the labels it had.
+
+### How a container ended
+
+A container that is killed for its memory writes nothing about it: its log
+stops, and the reason is in its pod's status. With
+
+```yaml
+input:
+  termination_records: true
+```
+
+the log of every container instance that has ended is followed by one record
+more, made from what the status says of that instance:
+
+```
+container terminated: OOMKilled (exit code 137, restart 2)
+```
+
+It is a record of that container like any line it wrote: it has the pod's
+labels and fields, the rules route, drop and mask it as they do the lines,
+and the sinks count it. It is an `error` on `stderr` when the exit code is
+not zero or the status names a signal, and an `info` on `stdout` for a clean
+exit. Its fields are
+
+| field | |
+|---|---|
+| `event` | `container_terminated`, on every such record and on nothing else the agent makes |
+| `reason` | the status's word for it -- `OOMKilled`, `Error`, `Completed`, `ContainerCannotRun`, ... -- where it gives one |
+| `exit_code` | the exit code |
+| `signal` | the signal's number, where the status names one |
+| `restart_count` | which instance it was: 0 for the first, and the number in the name of its log file |
+
+and its time is the last nanosecond of the second the status's `finishedAt`
+names -- the status gives no fraction -- so it sorts after everything the
+instance wrote in that second. What the container left in its termination
+message is not in it. A route can tell these records by the field:
+`where: 'field.event = "container_terminated"'` sends them somewhere of
+their own, or drops them for a workload that ends all day.
+
+The setting is off by default: it is a record the container did not write.
+It needs the pods (`enrich.kubernetes.enabled`), from the apiserver or from
+a control plane, and no permission beyond theirs; a reload applies it.
+
+**When it is made.** Once the instance's log is read to its end and the
+status says how the instance ended, which the kubelet reports within a second
+or two of the exit: after a container that exits and is started again, as
+its previous state; while one waits to be started again in its back-off,
+`CrashLoopBackOff` included; after one that will not be started again; and
+when its pod ends. The record follows the file the instance was writing when
+it ended, not one the kubelet rotated away before. A pod that is deleted
+takes its logs with it, often sooner than its last status arrives: a log
+that is deleted while it is read is read to its end as any deleted file is,
+and its record follows it. An instance that could not be started --
+`StartError`, `ContainerCannotRun` -- leaves an empty log, and that is
+followed by its record too. The lines of the next instance do not wait: they
+are read and sent as they come, and a status that arrives after some of them
+puts the record behind them, with the earlier time it has.
+
+**When there is none.** A status says how two instances of a container ended
+at most, the one its restart count names and the one before -- and only the
+first of these while the container waits to be started again. So a log whose
+instance the status has moved past gets no record -- the backlog of a
+container that restarted several times while no agent ran, or while no sink
+took what it wrote -- and nor does one whose pod was deleted before its status
+said, or whose status gives no exit code or no time, which is what the
+kubelet reports of a container the runtime lost track of. A status that has
+not said yet is waited for, for thirty seconds from the file's end, and no
+longer. `logagent_termination_records_total` counts the records made and
+`logagent_termination_records_unknown_total` the logs that went without.
+Under a control plane, the control plane is what tells an agent the status:
+one from a version that does not know the setting says nothing of how
+instances ended, and every log goes without.
+
+**Across a restart of the agent.** A log read and acknowledged to its end is
+not opened again by the next start, so which files still owe their record is
+written beside the positions, in `<checkpoint.path>.ends`, before a position
+reaches a file's end. An agent that stops, or is killed, between a
+container's last line and the acknowledgement of the record makes the record
+when it starts again; so does one that was not running when the container
+ended, for as long as the log is still on the node -- a log deleted while no
+agent ran has nothing left to follow. The record is delivered at least once,
+as lines are, and is the same whenever it is made -- its time and its text
+come from the status, and its identity from the file -- so a destination that
+tells a repeat by what a record is takes one made twice as one: the `_id` in
+Elasticsearch, the `insertId` in Cloud Logging, and Loki, which keeps one of
+two entries of a stream with the same time and text.
+
+**Turned on, it is about the logs read from then on.** A log that was read
+to its end before the setting was on is not opened for it, and nor is an
+empty one that was there before -- every init container that ever finished
+without a word -- so turning it on replays nothing; a log that is still being
+read, or still has lines to read, gets its record when it ends. Since when
+the setting has been on is kept in the same file beside the positions.
+Turned off, nothing is owed any more, also not by a later start with it on
+again.
 
 ### Per-workload metrics
 
@@ -4209,7 +4306,8 @@ one that drops a workload's logs does not quietly stop applying. A LogConfig res
 one is left out, said at warn and in `logagent_logconfig_resources_left_out`, with the rest of
 the document in force, as it would be had the agent started that way. Everything else in the
 file applies in place: routes, filters, parsing, multiline, redaction and the log level, the
-sinks (below), and also `input.collect_self`, `input.scan_interval`, `input.read_interval`,
+sinks (below), and also `input.collect_self`, `input.termination_records`,
+`input.scan_interval`, `input.read_interval`,
 `input.rotated_linger`, `input.max_deleted_bytes`, `input.max_open_files`,
 `input.inflight_per_file`, `input.iteration_budget`, `checkpoint.interval`,
 `shutdown.drain_timeout`, and the four parts of `enrich` that are not about the watch —

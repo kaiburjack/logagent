@@ -13,6 +13,7 @@
  * some controllers write large ones -- last-applied-configuration in
  * particular, which is the whole manifest. */
 static constexpr int PODCACHE_MAX_META_BYTES = 4096;
+static constexpr uint64_t NS_A_SECOND = UINT64_C(1000000000);
 /* A value no longer than this is stored before any that is longer. What a
  * rule asks about is short -- a team, a tier, "none" -- and what fills a pod's
  * annotations is not: a sidecar's status, a network attachment, a checksum
@@ -345,6 +346,7 @@ static void entry_free(pod_entry *e)
     free(e->annotations);
     free(e->containers);
     free(e->done);
+    free(e->ends);
     nsl_unref(e->ns_labels);
     free(e);
 }
@@ -650,10 +652,195 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
     return b.p; /* ownership moves to the caller */
 }
 
+/* What one container's status says has ended.
+ *
+ * The kubelet makes a status from the two latest containers the runtime has
+ * of that name: `state` and `restartCount` from the latest, `lastState` from
+ * the one before. Then, for a container it is waiting to start again -- in
+ * its back-off, or with an image that will not pull -- it moves the latest
+ * one's `state.terminated` to `lastState` and writes `state.waiting` in its
+ * place. So a `lastState.terminated` is the instance before the one the
+ * count names, except there, where it is that very instance: which is the
+ * case exactly when it names the container the status itself names, by
+ * `containerID`. What a control plane sends and an agent writes down says
+ * that case as `state.terminated`, which it is.
+ *
+ * A container the runtime has lost track of -- its state wiped by a reboot
+ * -- is reported as waiting with no container named, and with the count and
+ * the `lastState` the status had before: the counted instance's own where
+ * the container had exited and waited, the one before's where it ran, and
+ * nothing in the status to say which. */
+typedef struct {
+    bool              done;    /* the instance the count names has terminated */
+    bool              counted; /* the status gives a restart count */
+    /* The status says of neither instance how it ended, and takes nothing
+     * back: a container the runtime has lost track of. */
+    bool              unsure;
+    uint64_t          count;
+    const json_value *cur;  /* how that instance ended, or nullptr */
+    const json_value *prev; /* how the one before it ended, or nullptr */
+} status_ends;
+
+static void status_ends_of(const json_value *item, status_ends *out)
+{
+    *out = (status_ends){ 0 };
+    const json_value *rc = json_object_get(item, "restartCount");
+    if (rc && rc->kind == JSON_NUMBER && rc->u.num.is_int && rc->u.num.i >= 0) {
+        out->counted = true;
+        out->count   = (uint64_t)rc->u.num.i;
+    }
+    const json_value *st = json_object_get(json_object_get(item, "state"), "terminated");
+    const json_value *ls = json_object_get(json_object_get(item, "lastState"), "terminated");
+    if (st) {
+        out->done = true;
+        out->cur  = st;
+        out->prev = ls;
+        return;
+    }
+    if (!ls)
+        return;
+    jstr id  = jstr_of(json_object_get(item, "containerID"));
+    jstr was = jstr_of(json_object_get(ls, "containerID"));
+    if (id.s && id.len && was.s && was.len == id.len && memcmp(id.s, was.s, id.len) == 0) {
+        out->done = true;
+        out->cur  = ls;
+    } else if (!(id.s && id.len) && json_object_get(json_object_get(item, "state"), "waiting")) {
+        out->unsure = true;
+    } else {
+        out->prev = ls;
+    }
+}
+
+/* A status's `terminated` as what is kept of it. False for one that does not
+ * say how the instance ended, or when: a container the runtime lost track
+ * of is reported terminated with neither. */
+static bool termination_of(const json_value *t, pod_termination *out)
+{
+    if (!t || t->kind != JSON_OBJECT)
+        return false;
+    const json_value *code = json_object_get(t, "exitCode");
+    jstr              at   = jstr_of(json_object_get(t, "finishedAt"));
+    uint64_t          ns;
+    if (!code || code->kind != JSON_NUMBER || !code->u.num.is_int || code->u.num.i < INT32_MIN ||
+        code->u.num.i > INT32_MAX)
+        return false;
+    /* The time that stands for none is the first second of the year one. */
+    if (!at.s || at.len < 20 || memcmp(at.s, "1970", 4) < 0 ||
+        !rfc3339_parse(at.s, at.len, &ns) || ns < NS_A_SECOND)
+        return false;
+    *out = (pod_termination){ .exit_code  = (int32_t)code->u.num.i,
+                              .finished_s = ns / NS_A_SECOND };
+    const json_value *sig = json_object_get(t, "signal");
+    if (sig && sig->kind == JSON_NUMBER && sig->u.num.is_int && sig->u.num.i > 0 &&
+        sig->u.num.i <= INT32_MAX)
+        out->signal = (int32_t)sig->u.num.i;
+    /* A word, whatever the status holds: it is written into a record. */
+    jstr why = jstr_of(json_object_get(t, "reason"));
+    for (size_t i = 0; why.s && i < why.len && i + 1 < sizeof(out->reason); i++) {
+        unsigned char c = (unsigned char)why.s[i];
+        out->reason[i]  = isalnum(c) || c == '.' || c == '-' ? (char)c : '_';
+    }
+    return true;
+}
+
+/* An end as the value of its pair, and back. */
+static int end_put(char *out, size_t cap, uint64_t instance, const pod_termination *t)
+{
+    return snprintf(out, cap, "%llu %d %d %llu %s", (unsigned long long)instance,
+                    (int)t->exit_code, (int)t->signal, (unsigned long long)t->finished_s,
+                    t->reason);
+}
+
+static bool end_get(const char *v, uint64_t *instance, pod_termination *t)
+{
+    unsigned long long inst, at;
+    int                code, sig, used = 0;
+    if (sscanf(v, "%llu %d %d %llu %n", &inst, &code, &sig, &at, &used) != 4 || !used)
+        return false;
+    *instance = inst;
+    *t        = (pod_termination){ .exit_code = code, .signal = sig, .finished_s = at };
+    str_copy(t->reason, sizeof(t->reason), v + used);
+    return true;
+}
+
+/* One more pair of `name` in the blob of ends. False with no memory for it;
+ * one there is no room for is left out. */
+static bool end_add(buf *b, jstr name, const char *v, size_t vlen, uint32_t max_count,
+                    uint32_t *count)
+{
+    if (*count >= max_count || b->len + name.len + vlen + 2 > PODCACHE_MAX_META_BYTES)
+        return true;
+    if (buf_append(b, name.s, name.len) != 0 || buf_append(b, "", 1) != 0 ||
+        buf_append(b, v, vlen + 1) != 0)
+        return false;
+    (*count)++;
+    return true;
+}
+
+/* How instances of the pod's containers ended: a pair for each one a status
+ * says it of (status_ends_of), the container's name and end_put's value.
+ * Of a container whose status does not say, what `held` -- the pod as it is
+ * kept -- has of it. */
+static char *flatten_ends(const json_value *pod, const pod_entry *held, uint32_t max_count,
+                          uint32_t *out_count, bool *oom)
+{
+    static const char *const LISTS[] = { "initContainerStatuses", "containerStatuses",
+                                         "ephemeralContainerStatuses" };
+    *out_count = 0;
+    const json_value *status = json_object_get(pod, "status");
+    if (!status)
+        return nullptr;
+
+    buf b = BUF_INIT;
+    for (size_t l = 0; l < _Countof(LISTS); l++) {
+        const json_value *arr = json_object_get(status, LISTS[l]);
+        if (!arr || arr->kind != JSON_ARRAY)
+            continue;
+        for (uint32_t i = 0; i < arr->u.arr.count; i++) {
+            const json_value *item = arr->u.arr.items[i];
+            jstr              nm   = jstr_of(json_object_get(item, "name"));
+            status_ends       se;
+            status_ends_of(item, &se);
+            if (!nm.s || nm.len == 0)
+                continue;
+            bool ok = true;
+            if (se.unsure) {
+                const char *p    = held ? held->ends : nullptr, *k, *v;
+                uint32_t    left = held ? held->end_count : 0;
+                while (ok && podcache_blob_next(&p, &left, &k, &v))
+                    if (strlen(k) == nm.len && memcmp(k, nm.s, nm.len) == 0)
+                        ok = end_add(&b, nm, v, strlen(v), max_count, out_count);
+            }
+            const json_value *said[2] = { se.cur, se.count ? se.prev : nullptr };
+            for (int k = 0; ok && k < 2 && se.counted && !se.unsure; k++) {
+                pod_termination t;
+                char            v[128];
+                if (!termination_of(said[k], &t))
+                    continue;
+                int vlen = end_put(v, sizeof(v), se.count - (uint64_t)k, &t);
+                if (vlen >= 0 && (size_t)vlen < sizeof(v))
+                    ok = end_add(&b, nm, v, (size_t)vlen, max_count, out_count);
+            }
+            if (!ok) {
+                buf_free(&b);
+                *out_count = 0;
+                *oom       = true;
+                return nullptr;
+            }
+        }
+    }
+    if (*out_count == 0) {
+        buf_free(&b);
+        return nullptr;
+    }
+    return b.p;
+}
+
 /* The names in `parent`'s lists, in the key/value layout the other blobs use
  * so that everything downstream of it is shared, with an empty value -- with
- * `terminated`, of the entries whose state says so, and their restartCount as
- * the value: the instance that terminated (pod_meta.finished). */
+ * `terminated`, of the entries whose status says so (status_ends_of), and
+ * their restartCount as the value: the instance that terminated
+ * (pod_meta.finished). */
 static char *flatten_list_names(const json_value *parent, const char *const *lists, size_t nlists,
                                 bool terminated, uint32_t max_count, uint32_t *out_count,
                                 bool *oom)
@@ -671,16 +858,17 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
             if (*out_count >= max_count)
                 break;
             const json_value *item = arr->u.arr.items[i];
-            if (terminated &&
-                !json_object_get(json_object_get(item, "state"), "terminated"))
+            status_ends       se   = { 0 };
+            if (terminated)
+                status_ends_of(item, &se);
+            if (terminated && !se.done)
                 continue;
             jstr nm = jstr_of(json_object_get(item, "name"));
             if (!nm.s || nm.len == 0)
                 continue;
-            char              count[24] = "";
-            const json_value *rc        = terminated ? json_object_get(item, "restartCount") : nullptr;
-            if (rc && rc->kind == JSON_NUMBER && rc->u.num.is_int && rc->u.num.i >= 0)
-                snprintf(count, sizeof(count), "%llu", (unsigned long long)rc->u.num.i);
+            char count[24] = "";
+            if (se.counted)
+                snprintf(count, sizeof(count), "%llu", (unsigned long long)se.count);
             size_t clen = strlen(count);
             if (b.len + nm.len + clen + 2 > PODCACHE_MAX_META_BYTES)
                 break;
@@ -713,8 +901,9 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
 }
 
 /* The containers whose instance has terminated: an init container that has
- * run, or any container between an exit and its next start. Its file is
- * written to no more -- a next instance writes one of its own. */
+ * run, or any container between an exit and its next start, waiting for it
+ * included. Its file is written to no more -- a next instance writes one of
+ * its own. */
 static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint32_t *out_count,
                                 bool *oom)
 {
@@ -1143,6 +1332,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count, &oom)
                                      : nullptr;
     char    *done   = flatten_terminated(pod, pc->max_labels, &done_count, &oom);
+    uint32_t end_count = 0;
+    char    *ends   = flatten_ends(pod, e, 2 * pc->max_labels, &end_count, &oom);
     char    *owner  = owner_of(meta, &oom);
 
     /* The labels of its namespace. From the namespaces this cache is told
@@ -1188,7 +1379,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
         blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
-        blob_same(done, done_count, e->done, e->done_count) && str_same(owner, e->owner) &&
+        blob_same(done, done_count, e->done, e->done_count) &&
+        blob_same(ends, end_count, e->ends, e->end_count) && str_same(owner, e->owner) &&
         (nsl_keep || nsl_same(nsl, e->ns_labels)) && strcmp(mirror, e->mirror_of) == 0) {
         /* Nothing we store actually changed.
          *
@@ -1208,6 +1400,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(anns);
         free(ctrs);
         free(done);
+        free(ends);
         free(owner);
         /* The same pairs, and the namespace's own copy of them where that
          * is what was found: the pod points at it from here on. */
@@ -1283,6 +1476,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(e->annotations);
         free(e->containers);
         free(e->done);
+        free(e->ends);
         free(e->owner);
     }
 
@@ -1298,6 +1492,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->container_count = ctr_count;
     e->done            = done;
     e->done_count      = done_count;
+    e->ends            = ends;
+    e->end_count       = end_count;
     e->owner           = owner;
     if (!nsl_keep) {
         nsl_unref(e->ns_labels);
@@ -1334,6 +1530,7 @@ no_memory:
     free(anns);
     free(ctrs);
     free(done);
+    free(ends);
     free(owner);
     nsl_unref(nsl);
     if (e)
@@ -1446,13 +1643,54 @@ static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
     if (e->ended != POD_NOT_ENDED)
         return true;
     const char *count = id->container ? blob_get(e->done, e->done_count, id->container) : nullptr;
-    if (!count)
+    if (!count) {
+        /* Or the status says how this instance, or a later one, ended. */
+        const char *p    = e->ends, *k, *v;
+        uint32_t    left = e->end_count;
+        while (id->container && instance != POD_INSTANCE_UNKNOWN &&
+               podcache_blob_next(&p, &left, &k, &v)) {
+            uint64_t        of;
+            pod_termination t;
+            if (strcmp(k, id->container) == 0 && end_get(v, &of, &t) && of >= instance)
+                return true;
+        }
         return false;
+    }
     /* The instance that terminated, where the status said: a later one's
      * file is being written. */
     if (*count && instance != POD_INSTANCE_UNKNOWN)
         return instance <= strtoull(count, nullptr, 10);
     return true;
+}
+
+static pod_end_known meta_terminated(void *ud, const pod_identity *id, uint64_t instance,
+                                     pod_termination *out)
+{
+    if (!id->container || instance == POD_INSTANCE_UNKNOWN)
+        return POD_END_NEVER;
+    const pod_entry *e = pod_lookup(ud, id);
+    if (!e)
+        return POD_END_NOT_YET;
+    bool        later = false;
+    const char *p     = e->ends, *k, *v;
+    uint32_t    left  = e->end_count;
+    while (podcache_blob_next(&p, &left, &k, &v)) {
+        uint64_t        of;
+        pod_termination t;
+        if (strcmp(k, id->container) != 0 || !end_get(v, &of, &t))
+            continue;
+        if (of == instance) {
+            *out = t;
+            return POD_END_KNOWN;
+        }
+        later |= of > instance;
+    }
+    /* A status that says it of a later instance has moved on; a pod that has
+     * ended, or is gone, has no status to come. One taken back from what was
+     * written down may still be listed, with a newer one. */
+    if (later || e->ended != POD_NOT_ENDED || (e->deleted && !e->recalled))
+        return POD_END_NEVER;
+    return POD_END_NOT_YET;
 }
 
 static bool meta_namespace_known(void *ud, const pod_identity *id)
@@ -1469,6 +1707,7 @@ static const char *meta_namespace_label(void *ud, const pod_identity *id, const 
 
 void podcache_pod_meta(podcache *pc, pod_meta *out)
 {
+    out->terminated      = meta_terminated;
     out->namespace_known = meta_namespace_known;
     out->namespace_label = meta_namespace_label;
     out->known      = meta_known;
@@ -1564,34 +1803,94 @@ int podcache_write_owner(buf *b, const char *owner)
     return 0;
 }
 
+/* The end of `name`'s instance `instance` among the pod's, or false. */
+static bool end_find(const pod_entry *e, const char *name, uint64_t instance, pod_termination *out)
+{
+    const char *p    = e->ends, *k, *v;
+    uint32_t    left = e->end_count;
+    while (podcache_blob_next(&p, &left, &k, &v)) {
+        uint64_t of;
+        if (strcmp(k, name) == 0 && end_get(v, &of, out) && of == instance)
+            return true;
+    }
+    return false;
+}
+
+/* `"terminated":{...}` with what is kept of how the instance ended, or with
+ * nothing for one of which nothing is. */
+static int write_terminated(buf *b, const pod_termination *t)
+{
+    if (!t)
+        return buf_puts_lit(b, "{\"terminated\":{}}");
+    char when[32];
+    size_t n = rfc3339_format(t->finished_s * NS_A_SECOND, when, sizeof(when));
+    if (buf_printf(b, "{\"terminated\":{\"exitCode\":%d", (int)t->exit_code) != 0 ||
+        (t->signal && buf_printf(b, ",\"signal\":%d", (int)t->signal) != 0) ||
+        (t->reason[0] && (buf_puts_lit(b, ",\"reason\":") != 0 ||
+                          json_write_string(b, t->reason, strlen(t->reason)) != 0)) ||
+        buf_puts_lit(b, ",\"finishedAt\":") != 0 || json_write_string(b, when, n) != 0)
+        return -1;
+    return buf_puts_lit(b, "}}");
+}
+
 int podcache_write_status(buf *b, const pod_entry *e, bool counted_only)
 {
-    uint32_t    done = 0;
+    uint32_t    said = 0;
     const char *p    = e->done;
     uint32_t    left = e->done_count;
     const char *k, *v;
     while (podcache_blob_next(&p, &left, &k, &v))
-        done += !counted_only || *v;
-    if (!e->ended && !done)
+        said += !counted_only || *v;
+    /* And the containers that run, of whose instance before this one the
+     * status says how it ended. */
+    p    = e->ends;
+    left = e->end_count;
+    while (podcache_blob_next(&p, &left, &k, &v))
+        said += !blob_get(e->done, e->done_count, k);
+    if (!e->ended && !said)
         return 0;
     if (buf_puts_lit(b, ",\"status\":{") != 0)
         return -1;
     if (e->ended && buf_printf(b, "\"phase\":\"%s\"%s",
                                e->ended == POD_FAILED ? "Failed" : "Succeeded",
-                               done ? "," : "") != 0)
+                               said ? "," : "") != 0)
         return -1;
-    if (done) {
+    if (said) {
         if (buf_puts_lit(b, "\"containerStatuses\":[") != 0)
             return -1;
-        p    = e->done;
-        left = e->done_count;
-        for (bool first = true; podcache_blob_next(&p, &left, &k, &v);) {
+        bool first = true;
+        p          = e->done;
+        left       = e->done_count;
+        while (podcache_blob_next(&p, &left, &k, &v)) {
             if (counted_only && !*v)
                 continue;
+            pod_termination cur, prev;
+            uint64_t        count    = *v ? strtoull(v, nullptr, 10) : 0;
+            bool            has_cur  = *v && end_find(e, k, count, &cur);
+            bool            has_prev = *v && count && end_find(e, k, count - 1, &prev);
             if (buf_puts(b, first ? "{\"name\":" : ",{\"name\":") != 0 ||
                 json_write_string(b, k, strlen(k)) != 0 ||
                 (*v && buf_printf(b, ",\"restartCount\":%s", v) != 0) ||
-                buf_puts_lit(b, ",\"state\":{\"terminated\":{}}}") != 0)
+                buf_puts_lit(b, ",\"state\":") != 0 ||
+                write_terminated(b, has_cur ? &cur : nullptr) != 0 ||
+                (has_prev && (buf_puts_lit(b, ",\"lastState\":") != 0 ||
+                              write_terminated(b, &prev) != 0)) ||
+                buf_puts_lit(b, "}") != 0)
+                return -1;
+            first = false;
+        }
+        p    = e->ends;
+        left = e->end_count;
+        while (podcache_blob_next(&p, &left, &k, &v)) {
+            uint64_t        of;
+            pod_termination prev;
+            if (blob_get(e->done, e->done_count, k) || !end_get(v, &of, &prev))
+                continue;
+            if (buf_puts(b, first ? "{\"name\":" : ",{\"name\":") != 0 ||
+                json_write_string(b, k, strlen(k)) != 0 ||
+                buf_printf(b, ",\"restartCount\":%llu,\"lastState\":",
+                           (unsigned long long)of + 1) != 0 ||
+                write_terminated(b, &prev) != 0 || buf_puts_lit(b, "}") != 0)
                 return -1;
             first = false;
         }

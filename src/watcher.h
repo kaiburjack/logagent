@@ -73,6 +73,13 @@ typedef struct {
      * The cost of waiting is one descriptor and one inotify watch per rotated
      * file, for this long after it goes quiet. */
     uint64_t    rotated_linger_ms;
+    /* input.termination_records: at the end of the log of a container
+     * instance that has ended, a record of how it did, from its pod's
+     * status. `end_wait_ms` is how long a file read to its end waits for a
+     * status that has not said yet: the kubelet reports an exit within a
+     * second or two, and a status that will never say is not waited for. */
+    bool        termination_records;
+    uint64_t    end_wait_ms;
     /* Label the tailer's counters with the application and container they
      * belong to. See enrich.workload_metrics. */
     bool        workload_metrics;

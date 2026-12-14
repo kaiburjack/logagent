@@ -53,6 +53,21 @@ static constexpr unsigned ROUTE_MAX_SINKS = 8u;
 /* The pod cache, filled from the apiserver watch. All three callbacks may be
  * nullptr, which is the state before that watch exists: then nothing is known,
  * every metadata condition is undecidable, and the rules above apply. */
+/* How an instance of a container ended, as its pod's status says. */
+typedef struct {
+    int32_t  exit_code;
+    int32_t  signal;     /* 0 when none is said */
+    uint64_t finished_s; /* finishedAt, in seconds since the epoch */
+    char     reason[64]; /* a word -- OOMKilled, Error, Completed -- or empty */
+} pod_termination;
+
+/* What is known of how an instance ended (pod_meta.terminated). */
+typedef enum {
+    POD_END_NEVER   = -1, /* not known, and no later status will say */
+    POD_END_NOT_YET = 0,  /* not known: the pod is, or a status that says may come */
+    POD_END_KNOWN   = 1,
+} pod_end_known;
+
 typedef struct pod_meta {
     /* Whether this pod is in the cache at all. This is what separates "the pod
      * has no such label" (a definite no) from "we have never seen this pod" (a
@@ -78,6 +93,13 @@ typedef struct pod_meta {
      * says the last one ended is read. False when that is not known.
      * Optional. */
     bool (*finished)(void *ud, const pod_identity *id, uint64_t instance);
+    /* How the container's instance `instance` ended, into *out when it is
+     * known. A status says it of two instances at most, the one its restart
+     * count names and the one before, so one that says it of a later
+     * instance will never say it of this one; nor will the status of a pod
+     * that is gone, or has ended. Optional. */
+    pod_end_known (*terminated)(void *ud, const pod_identity *id, uint64_t instance,
+                                pod_termination *out);
     /* The labels of the pod's namespace: whether they are known for this
      * pod, and one of them by key. They are known where the namespaces are
      * watched (enrich.kubernetes.namespaces) and the pod's has been seen;

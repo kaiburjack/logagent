@@ -25,6 +25,7 @@
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
+#define CHECKPOINT_ENDS_MAGIC "logagent-ends 1"
 #define CHECKPOINT_GUARDS_MAGIC "logagent-guards 2"
 /* Lines that do not name their file: what an entry was when they were
  * written says nothing about what it is now, and they are not read. */
@@ -71,6 +72,9 @@ typedef struct {
     uint64_t seen;
     uint8_t  voice[2];    /* the source's ml_auto */
     uint64_t voice_at[2]; /* and its ml_auto_at */
+    /* The record of how the file's container instance ended is still to be
+     * delivered (source_owes_end). */
+    bool     end_owed;
     /* What the file held before guard_at, as read there: guard_len bytes,
      * hashed. Taken from the first look that has read any, and again when
      * what it was taken from is gone: the file cut and read from its start
@@ -105,6 +109,8 @@ struct checkpoint {
     bool      gc_held;         /* the last collection was not done, and said so */
     bool      voices_dirty;    /* the voices file is not what the entries hold */
     bool      guards_dirty;    /* nor the guards file */
+    bool      ends_dirty;      /* nor the ends file */
+    uint64_t  ends_since;      /* checkpoint_ends_since() */
     /* A collection has been done: the first is the one that looks at what
      * the run before left (checkpoint_gc). */
     bool      collected;
@@ -176,6 +182,7 @@ static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birt
     /* The files beside the positions name the entry the same way. */
     cp->voices_dirty |= learnt && has_voice(e);
     cp->guards_dirty |= learnt && e->guard_len != 0;
+    cp->ends_dirty |= learnt && e->end_owed;
 }
 
 /* FNV-1a: what a guard is kept as. */
@@ -225,6 +232,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->seen     = 0;
     memset(e->voice, 0, sizeof(e->voice));
     memset(e->voice_at, 0, sizeof(e->voice_at));
+    e->end_owed   = false;
     e->guard_at   = 0;
     e->guard_hash = 0;
     e->guard_len  = 0;
@@ -416,6 +424,7 @@ static void load(checkpoint *cp)
 
 static void load_voices(checkpoint *cp);
 static void load_guards(checkpoint *cp);
+static void load_ends(checkpoint *cp);
 
 static void parent_dir(char *dir, size_t cap, const char *path);
 
@@ -461,6 +470,7 @@ checkpoint *checkpoint_open(const char *path)
     load(cp);
     load_voices(cp);
     load_guards(cp);
+    load_ends(cp);
     return cp;
 }
 
@@ -548,11 +558,25 @@ static void take_voices(checkpoint *cp, cp_entry *e, const source *src)
     }
 }
 
+/* And whether it still owes its file's end. A mark's file is not read: it
+ * owes none. */
+static void take_end(checkpoint *cp, cp_entry *e, const source *src)
+{
+    bool owed = source_owes_end(src) && !e->skip;
+    if (e->end_owed != owed) {
+        e->end_owed    = owed;
+        cp->dirty      = true;
+        cp->ends_dirty = true;
+    }
+}
+
 bool checkpoint_update_kept(checkpoint *cp, const source *src)
 {
     if (!checkpoint_update_position(cp, src->dev, src->ino, src->birth_ns, src->safe_offset))
         return false;
-    take_voices(cp, find(cp, src->dev, src->ino, src->birth_ns), src);
+    cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
+    take_voices(cp, e, src);
+    take_end(cp, e, src);
     return true;
 }
 
@@ -605,6 +629,7 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
         return;
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
+    cp->ends_dirty |= e->end_owed;
     free(e->path);
     *e = cp->entries[cp->count - 1];
     cp->count--;
@@ -690,12 +715,11 @@ void checkpoint_update(checkpoint *cp, const source *src)
         e->resume = 0;
         e->offset = src->safe_offset;
         cp->dirty = true;
-        return;
-    }
-    if (e->offset != src->safe_offset) {
+    } else if (e->offset != src->safe_offset) {
         e->offset = src->safe_offset;
         cp->dirty = true;
     }
+    take_end(cp, e, src);
 }
 
 void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t size)
@@ -746,6 +770,8 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     point_at(cp, e, path);
     if (!e->skip || owes(e))
         cp->urgent = true;
+    cp->ends_dirty |= e->end_owed;
+    e->end_owed = false;
     e->skip   = true;
     e->offset = 0;
     e->until  = 0;
@@ -1130,9 +1156,12 @@ static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct 
     e->ino   = st->st_ino;
     e->birth = birth;
     cp->dirty = true;
-    /* The files beside the positions name it by the file it is about. */
+    /* The files beside the positions name it by the file it is about. A
+     * copy is no instance's last file: it owes no end. */
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
+    cp->ends_dirty |= e->end_owed;
+    e->end_owed = false;
     return true;
 }
 
@@ -1303,6 +1332,13 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         if (moved) {
             free(cp->entries[i].path);
             cp->entries[i].path = moved;
+            /* Under a rotated name it is not its instance's last file, and
+             * owes no record of how that ended. */
+            if (cp->entries[i].end_owed) {
+                cp->entries[i].end_owed = false;
+                cp->dirty               = true;
+                cp->ends_dirty          = true;
+            }
             if (cp->entries[i].birth != 0)
                 learn_identity(cp, &cp->entries[i], dev, birth);
             followed++;
@@ -1337,6 +1373,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         }
         cp->voices_dirty |= has_voice(&cp->entries[i]);
         cp->guards_dirty |= cp->entries[i].guard_len != 0;
+        cp->ends_dirty |= cp->entries[i].end_owed;
         free(cp->entries[i].path);
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
@@ -1493,6 +1530,32 @@ static bool write_voices(checkpoint *cp)
 {
     return write_beside(cp, ".voices", CHECKPOINT_VOICES_MAGIC, voice_line,
                         "a restart may group what it reads again differently");
+}
+
+static bool end_line(FILE *f, const cp_entry *e)
+{
+    return !e->end_owed ||
+           fprintf(f, "%llu %llu %llu\n", (unsigned long long)e->dev, (unsigned long long)e->ino,
+                   (unsigned long long)e->birth) >= 0;
+}
+
+/* The files that still owe the record of how their container's instance
+ * ended, in `<path>.ends`. Written when one starts or stops owing it, which
+ * is twice in a file's life, and before the positions: a file is not opened
+ * again once its position is its end, so a position there with no word of
+ * what the file owes would be a record never made, while the word ahead of
+ * the position has a restart make it again, as it reads again what was not
+ * acknowledged. */
+static bool write_ends(checkpoint *cp)
+{
+    char head[sizeof(CHECKPOINT_ENDS_MAGIC) + 40];
+    if (cp->ends_since)
+        snprintf(head, sizeof(head), CHECKPOINT_ENDS_MAGIC "\nsince %llu",
+                 (unsigned long long)cp->ends_since);
+    else
+        snprintf(head, sizeof(head), CHECKPOINT_ENDS_MAGIC);
+    return write_beside(cp, ".ends", head, end_line,
+                        "a restart may not say how a container that ended meanwhile did");
 }
 
 /* A guard and the name of the file it was taken from: read back, it is that
@@ -1659,6 +1722,47 @@ static void load_voices(checkpoint *cp)
     buf_free(&path);
 }
 
+/* Reads back which entries owe their file's end. A file that is not there,
+ * or a line that names no entry, says nothing; nor does a mark's. */
+static void load_ends(checkpoint *cp)
+{
+    buf path = BUF_INIT;
+    if (buf_printf(&path, "%s.ends", cp->path) != 0) {
+        buf_free(&path);
+        return;
+    }
+    FILE *f = fopen(path.p, "re");
+    if (!f) {
+        if (errno != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
+            metric_inc(cp->m_write_failures);
+        }
+        buf_free(&path);
+        return;
+    }
+    char line[256];
+    bool ok = fgets(line, sizeof(line), f) &&
+              strncmp(line, CHECKPOINT_ENDS_MAGIC "\n", sizeof(CHECKPOINT_ENDS_MAGIC)) == 0;
+    while (ok && fgets(line, sizeof(line), f)) {
+        unsigned long long dev, ino, birth, since;
+        if (sscanf(line, "since %llu", &since) == 1) {
+            cp->ends_since = since;
+            continue;
+        }
+        if (sscanf(line, "%llu %llu %llu", &dev, &ino, &birth) != 3)
+            continue;
+        cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
+        if (e && !e->skip)
+            e->end_owed = true;
+    }
+    if (!ok)
+        log_warn("checkpoint: %s is not an ends file; a container that ended while the agent "
+                 "was not running may go without the record of how",
+                 path.p);
+    fclose(f);
+    buf_free(&path);
+}
+
 /* The guards file taken away, when it could not be written: one that says
  * what an entry that went said would disown the next file handed its number
  * at the next start, where without it every entry resumes as one without a
@@ -1680,7 +1784,7 @@ static bool drop_guards_file(const checkpoint *cp)
 int checkpoint_flush(checkpoint *cp)
 {
     cp->urgent = false;
-    if (!cp->dirty && !cp->voices_dirty && !cp->guards_dirty)
+    if (!cp->dirty && !cp->voices_dirty && !cp->guards_dirty && !cp->ends_dirty)
         return 0;
     /* What was loaded is not what the file holds, so writing it out would
      * discard the difference -- and the positions taken since are not kept,
@@ -1697,6 +1801,12 @@ int checkpoint_flush(checkpoint *cp)
         cp->voices_dirty = false;
     else if (cp->voices_dirty)
         return -1; /* counted and said by write_beside */
+    /* Nor a position at a file's end without the word that it owes its end
+     * (write_ends). */
+    if (cp->ends_dirty && write_ends(cp))
+        cp->ends_dirty = false;
+    else if (cp->ends_dirty)
+        return -1;
     if (cp->guards_dirty && write_guards(cp, true))
         cp->guards_dirty = false;
     else if (cp->guards_dirty && !drop_guards_file(cp))
@@ -1795,6 +1905,40 @@ bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birt
         at[s]   = e->voice_at[s];
     }
     return true;
+}
+
+bool checkpoint_owes_end(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    return e && e->end_owed && !e->skip;
+}
+
+void checkpoint_owe_no_ends(checkpoint *cp)
+{
+    for (uint32_t i = 0; i < cp->count; i++) {
+        if (cp->entries[i].end_owed) {
+            cp->entries[i].end_owed = false;
+            cp->dirty               = true;
+            cp->ends_dirty          = true;
+        }
+    }
+    if (cp->ends_since) {
+        cp->ends_since = 0;
+        cp->ends_dirty = true;
+    }
+}
+
+uint64_t checkpoint_ends_since(const checkpoint *cp)
+{
+    return cp->ends_since;
+}
+
+void checkpoint_ends_begin(checkpoint *cp, uint64_t now_ns)
+{
+    if (cp->ends_since || !now_ns)
+        return;
+    cp->ends_since = now_ns;
+    cp->ends_dirty = true;
 }
 
 bool checkpoint_existed(const checkpoint *cp)

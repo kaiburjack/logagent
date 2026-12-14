@@ -397,6 +397,11 @@ static filter_result file_verdict(void *ud, const pod_identity *id)
     return verdict;
 }
 
+/* How long the log of a container instance that has ended waits at its end
+ * for the pod's status to say how it ended, before it goes without the
+ * record of that (input.termination_records). */
+static constexpr uint64_t TERMINATION_WAIT_MS = 30000;
+
 static void watcher_config_from(agent *a, const config *cfg, watcher_config *out)
 {
     *out = (watcher_config){
@@ -411,6 +416,8 @@ static void watcher_config_from(agent *a, const config *cfg, watcher_config *out
         .max_record_bytes  = cfg->input.max_record_bytes,
         .iteration_budget  = cfg->input.iteration_budget,
         .rotated_linger_ms = cfg->input.rotated_linger_ms,
+        .termination_records = cfg->input.termination_records,
+        .end_wait_ms       = TERMINATION_WAIT_MS,
         .max_deleted_bytes = cfg->input.max_deleted_bytes,
         .workload_metrics  = cfg->enrich.workload_metrics,
         .pod_meta          = &a->meta,

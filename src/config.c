@@ -732,6 +732,8 @@ static bool bind_input(binder *b, yaml_node *root)
 
     if (!bind_string(b, n, "pods_dir", "input.pods_dir", &in->pods_dir) ||
         !bind_bool(b, n, "collect_self", "input.collect_self", &in->collect_self) ||
+        !bind_bool(b, n, "termination_records", "input.termination_records",
+                   &in->termination_records) ||
         !bind_bool(b, n, "skip_unrouted", "input.skip_unrouted", &in->skip_unrouted))
         return false;
 
@@ -2518,6 +2520,7 @@ config *config_defaults(void)
     c->input.pods_dir          = "/var/log/pods";
     c->input.start_at_end      = true;
     c->input.collect_self      = false;
+    c->input.termination_records = false;
     c->input.skip_unrouted     = true;
     c->input.read_chunk        = 64u * 1024u;
     c->input.max_line_bytes    = 256u * 1024u;
@@ -2768,6 +2771,14 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
              "a label of a namespace is asked about, and nothing watches the namespaces: set "
              "enrich.kubernetes.namespaces: true (the agent, or its control plane, needs to "
              "list and watch namespaces)");
+        ok = false;
+    }
+    /* How an instance ended is what its pod's status says. */
+    if (ok && c->input.termination_records && !c->enrich.kubernetes) {
+        yaml_node *in = yaml_map_get(root, "input");
+        yaml_node *tr = in ? yaml_map_get(in, "termination_records") : nullptr;
+        berr(&b, tr ? tr->line : 0,
+             "input.termination_records needs the pods, and enrich.kubernetes.enabled is false");
         ok = false;
     }
     if (ok && !settle_keep_first(c)) {

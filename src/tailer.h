@@ -56,6 +56,15 @@ typedef struct {
     bool        joined;      /* several physical lines joined by a multiline rule */
     bool        malformed;   /* raw bytes that failed CRI parsing */
     uint32_t    line_count;
+    /* Not read from the file: what the agent itself says at its end, of how
+     * the container's instance ended (tailer_emit_end). Its severity and its
+     * fields are given with it, and nothing in its message is parsed or
+     * joined. It ends one byte past the file, which no line of it does, and
+     * its acknowledgement settles the file's end. */
+    bool             made;
+    log_severity     severity;
+    const log_field *fields;
+    uint32_t         field_count;
 } entry;
 
 /* Returns false to refuse the entry, which stops this source for now. */
@@ -224,6 +233,18 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms);
  * complete it, which the linger before tailer_flush() allows for. Returns
  * false when the emission was refused, so the caller comes back. */
 bool tailer_flush_eof(tailer *t, source *src);
+
+/* Hands over the record of how the container's instance `instance` ended, as
+ * the last record of its file: "container terminated: OOMKilled (exit code
+ * 137, restart 2)", an error for an exit code that is not zero and on
+ * stderr, with the fields `event` (container_terminated), `reason` where one
+ * is given, `exit_code`, `signal` where one is given, and `restart_count`.
+ * Its time is the end of the second the instance finished in, which the
+ * status gives no fraction of: after every line written in it. The same
+ * record whenever it is made, for a destination that tells a repeat by what
+ * a record is. For a file read to its end with nothing buffered; false when
+ * it was refused, to be offered again. */
+bool tailer_emit_end(tailer *t, source *src, uint64_t instance, const pod_termination *end);
 
 /* Whether a finished file holds its container's last line unended: a
  * fragment tailer_flush_eof() delivers whole. */

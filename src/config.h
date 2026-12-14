@@ -292,6 +292,12 @@ typedef struct {
      * the self-exclusion notes in watcher.c and pipeline.c. */
     bool collect_self;
 
+    /* At the end of the log of a container instance that has ended, a
+     * record of how it did -- its exit code, the signal and the reason its
+     * pod's status gives. Off by default: it is a record the container did
+     * not write. Needs the pods (enrich.kubernetes). */
+    bool termination_records;
+
     /* Stop reading a container's log when the rules discard every record it
      * could produce.
      *

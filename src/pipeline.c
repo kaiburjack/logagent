@@ -1260,7 +1260,17 @@ bool pipeline_emit(void *ud, const entry *e)
     pipeline *p = ud;
 
     parsed_line pl;
-    parse_line(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl);
+    if (e->made) {
+        /* What the agent says of the file, not a line of it: it is what it
+         * was made as, and goes where the rules send a record like it. */
+        parsed_line_reset(&pl);
+        pl.severity = e->severity;
+        for (uint32_t i = 0; i < e->field_count && i < PARSE_MAX_FIELDS; i++)
+            pl.fields[pl.field_count++] = e->fields[i];
+        pl.keys_plain = true;
+    } else {
+        parse_line(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl);
+    }
 
     /* Which of the two parsers recognised the line, settled here because in a
      * moment it stops being answerable: `matched` is one flag and both of them
@@ -1274,7 +1284,7 @@ bool pipeline_emit(void *ud, const entry *e)
     /* Not JSON: try whatever format this container's lines are in. Second
      * rather than first because JSON is unambiguous and cheap to reject, and
      * because a workload that logs JSON should not be second-guessed. */
-    if (!pl.matched) {
+    if (!pl.matched && !e->made) {
         text_mode mode = text_mode_for(p, e->src);
         if (mode == TEXT_AUTO) {
             /* Detection with the stream's last winner as the hint: one
@@ -1312,8 +1322,10 @@ bool pipeline_emit(void *ud, const entry *e)
      * line before it -- a program that dates its lines, whose last one
      * before the crash heads the group -- is the process dying too, at
      * whatever level that line was written. */
-    if ((pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
-        (e->joined && pl.severity != LOG_SEV_FATAL && multiline_go_dump_within(e->msg, e->msg_len)))
+    if (!e->made &&
+        ((pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
+         (e->joined && pl.severity != LOG_SEV_FATAL &&
+          multiline_go_dump_within(e->msg, e->msg_len))))
         pl.severity = LOG_SEV_FATAL;
 
     /* Still unknown, but fields were lifted: one of them may be a level
@@ -1321,7 +1333,7 @@ bool pipeline_emit(void *ud, const entry *e)
      * access log carries response_code and no level at all. Here rather
      * than in any one parser, so every format that lifts the field gets
      * the same answer. */
-    if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count)
+    if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count && !e->made)
         (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);
 
     /* Whether a parser named a message of its own, or the whole line is
@@ -1338,7 +1350,9 @@ bool pipeline_emit(void *ud, const entry *e)
      *
      * A sink needs the answer because a message that *is* the line, on a line
      * whose fields were lifted, says everything the attributes already say. */
-    bool msg_parsed = pl.msg && !(pl.msg == e->msg && pl.msg_len == e->msg_len);
+    /* A made entry's text is its message, with its fields beside it: nobody
+     * lifted those from the text. */
+    bool msg_parsed = e->made || (pl.msg && !(pl.msg == e->msg && pl.msg_len == e->msg_len));
     if (!pl.msg) {
         /* Nothing recognised it: the line is the message, which is what a log
          * line is when nobody can say more about it. */

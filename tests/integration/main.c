@@ -15618,6 +15618,296 @@ static void scenario_cp_a_terminated_status_is_its_instances(void)
     a_terminated_status_is_its_instances(true);
 }
 
+/* One pod on this node whose container `web` has the status given. */
+#define WEB_POD(rv, status)                                                                       \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"" rv "\"},\"items\":[{"            \
+    "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"web-0\","              \
+    "\"resourceVersion\":\"" rv "\"},\"spec\":{\"nodeName\":\"test-node\"},"                      \
+    "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\","                                  \
+    "\"containerStatuses\":[{\"name\":\"web\"," status "}]}}]}"
+
+/* How many of the output's lines are records of how an instance ended. */
+static size_t ends_in(const it_lines *l)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->count; i++)
+        n += strstr(l->line[i], "\"event\":\"container_terminated\"") != nullptr;
+    return n;
+}
+
+/* With input.termination_records, the log of a container instance that has
+ * ended is followed by a record of how: what the pod's status says of the
+ * instance, as an error on stderr for an exit that is not clean, with the
+ * reason, the exit code and the restart count as fields, at the time the
+ * instance finished. Of an instance the kubelet has already replaced, which
+ * the status says as the last state; and of one it is waiting to start
+ * again, which the status says as the last state too, of the instance its
+ * count names. Each once, also across a restart of the agent. Straight from
+ * the apiserver, or told by a control plane. */
+static void an_end_follows_its_log(bool via_cp)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, WEB_POD("1", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                        "\"state\":{\"running\":{}}"));
+
+    it_proc cp = { 0 };
+    char    source[512];
+    if (via_cp) {
+        int tel = 0;
+        setenv("POD_NAMESPACE", "logagent-ns", 1);
+        int fan = cp_start(&e, &cp, api_port, &tel, "");
+        unsetenv("POD_NAMESPACE");
+        if (fan < 0) {
+            it_stub_stop(&api);
+            env_done(&e);
+            return;
+        }
+        CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
+        snprintf(source, sizeof(source),
+                 "    source: control_plane\n"
+                 "    control_plane:\n"
+                 "      endpoint: \"127.0.0.1:%d\"\n",
+                 fan);
+    } else {
+        char token[PATH_MAX];
+        write_token(&e, token, sizeof(token));
+        snprintf(source, sizeof(source),
+                 "    plaintext: true\n"
+                 "    resync: 1s\n"
+                 "    endpoint: \"127.0.0.1:%d\"\n"
+                 "    token_file: \"%s\"\n",
+                 api_port, token);
+    }
+
+    char *first  = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
+    char *second = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "1.log");
+    write_lines(first, 2, "before it was killed");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  termination_records: true\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    startup_grace: 2s\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               source, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* Killed for its memory, and started again: the next instance writes,
+     * and the status counts it and says how the last one ended. */
+    write_lines(second, 1, "after the restart");
+    it_stub_set_pods(&api,
+                     WEB_POD("2", "\"restartCount\":1,\"containerID\":\"containerd://c1\","
+                                  "\"state\":{\"running\":{}},\"lastState\":{\"terminated\":"
+                                  "{\"exitCode\":137,\"reason\":\"OOMKilled\",\"startedAt\":"
+                                  "\"2026-08-21T08:00:00Z\",\"finishedAt\":"
+                                  "\"2026-08-21T09:00:05Z\",\"containerID\":"
+                                  "\"containerd://c0\"}}"));
+    /* Not on to the next status before this one is read: a status says how
+     * the instance before the one it counts ended only until that one ends
+     * too. */
+    if (!expect_lines(&e, 4, 60000)) {
+        test_failf(__FILE__, __LINE__, "no record of how the first instance ended");
+        goto out;
+    }
+    it_lines    l    = it_read_lines(e.out);
+    const char *said = find_message(&l, "container terminated: OOMKilled (exit code 137, "
+                                        "restart 0)");
+    CHECK(said != nullptr);
+    if (said) {
+        CHECK(strstr(said, "\"ts\":\"2026-08-21T09:00:05.999999999Z\"") != nullptr);
+        CHECK(strstr(said, "\"stream\":\"stderr\"") != nullptr);
+        CHECK(strstr(said, "\"severity\":\"ERROR\"") != nullptr);
+        CHECK(strstr(said, "\"container\":\"web\"") != nullptr);
+        CHECK(strstr(said, "\"event\":\"container_terminated\"") != nullptr);
+        CHECK(strstr(said, "\"reason\":\"OOMKilled\"") != nullptr);
+        CHECK(strstr(said, "\"exit_code\":\"137\"") != nullptr);
+        CHECK(strstr(said, "\"restart_count\":\"0\"") != nullptr);
+        CHECK(strstr(said, "\"signal\"") == nullptr);
+        if (test_failures != e.failures_before)
+            fprintf(stderr, "    the record: %s\n", said);
+    }
+    CHECK(find_message(&l, "after the restart") != nullptr);
+    it_free_lines(&l);
+
+    /* That one exits too, and waits to be started: the status still counts
+     * it, names its container, and says how it ended as the last state. */
+    it_stub_set_pods(&api,
+                     WEB_POD("3", "\"restartCount\":1,\"containerID\":\"containerd://c1\","
+                                  "\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}},"
+                                  "\"lastState\":{\"terminated\":{\"exitCode\":143,\"signal\":15,"
+                                  "\"reason\":\"Error\",\"finishedAt\":\"2026-08-21T09:00:20Z\","
+                                  "\"containerID\":\"containerd://c1\"}}"));
+    CHECK(expect_lines(&e, 5, 60000));
+    CHECK(it_wait_metric(e.port, "logagent_termination_records_total", 2, 8000));
+    it_wait_settled(e.out, 1500, 6000);
+    l    = it_read_lines(e.out);
+    said = find_message(&l, "container terminated: Error (exit code 143, signal 15, restart 1)");
+    CHECK(said != nullptr);
+    if (said) {
+        CHECK(strstr(said, "\"signal\":\"15\"") != nullptr);
+        CHECK(strstr(said, "\"restart_count\":\"1\"") != nullptr);
+    }
+    CHECK_U64(l.count, 5);
+    CHECK_U64(ends_in(&l), 2);
+    it_free_lines(&l);
+    unsigned long long unknown = 1;
+    CHECK(it_metric(e.port, "logagent_termination_records_unknown_total", &unknown));
+    CHECK_U64(unknown, 0);
+
+    /* Stopped and started: both are said, and stay said once. */
+    env_stop(&e);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    it_wait_settled(e.out, 1500, 6000);
+    l = it_read_lines(e.out);
+    CHECK_U64(l.count, 5);
+    CHECK_U64(ends_in(&l), 2);
+    it_free_lines(&l);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    if (via_cp)
+        it_kill(&cp);
+    it_stub_stop(&api);
+    free(first);
+    free(second);
+    env_done(&e);
+}
+
+static void scenario_an_end_follows_its_log(void)
+{
+    an_end_follows_its_log(false);
+}
+
+static void scenario_cp_an_end_follows_its_log(void)
+{
+    an_end_follows_its_log(true);
+}
+
+/* The agent is killed with a container's log read and acknowledged to its
+ * end, and the container ends while no agent runs. A file like that is not
+ * opened again -- it is read, and nothing will be written to it -- except
+ * that it owes the record of how its instance ended, which the positions
+ * say: the agent that starts makes it, reads no line again, and a start
+ * after that makes nothing more. Without the setting no such record is
+ * made at all. */
+static void an_end_outlives_the_agent(bool asked)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, WEB_POD("1", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                        "\"state\":{\"running\":{}}"));
+
+    char *log = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
+    write_lines(log, 3, "all it ever wrote");
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "%s"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    resync: 1s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               asked ? "  termination_records: true\n" : "", port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(expect_lines(&e, 3, 8000));
+    char ends[PATH_MAX + 8];
+    snprintf(ends, sizeof(ends), "%s.ends", e.positions);
+    for (int i = 0; i < 100 && (position_offset(e.positions) != (unsigned long long)st.st_size ||
+                                (asked && access(ends, F_OK) != 0));
+         i++)
+        it_sleep_ms(100);
+    CHECK_U64(position_offset(e.positions), (unsigned long long)st.st_size);
+    CHECK((access(ends, F_OK) == 0) == asked);
+
+    it_kill(&e.proc);
+    it_stub_set_pods(&api, WEB_POD("2", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                        "\"state\":{\"terminated\":{\"exitCode\":137,\"reason\":"
+                                        "\"OOMKilled\",\"finishedAt\":\"2026-08-21T09:00:05Z\","
+                                        "\"containerID\":\"containerd://c0\"}}"));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    if (asked)
+        CHECK(expect_lines(&e, 4, 60000));
+    it_wait_settled(e.out, 1500, 6000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, asked ? 4 : 3);
+    CHECK_U64(ends_in(&l), asked ? 1 : 0);
+    CHECK_U64(count_message(&l, "all it ever wrote"), 3);
+    CHECK((find_message(&l, "container terminated: OOMKilled (exit code 137, restart 0)") !=
+           nullptr) == asked);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    it_wait_settled(e.out, 1500, 6000);
+    l = it_read_lines(e.out);
+    CHECK_U64(l.count, asked ? 4 : 3);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_an_end_outlives_the_agent(void)
+{
+    an_end_outlives_the_agent(true);
+}
+
+static void scenario_no_end_is_recorded_unasked(void)
+{
+    an_end_outlives_the_agent(false);
+}
+
 /* A container's files are read in the order it wrote them, and at the file
  * limit that is also the order they are opened in: the earliest with
  * something owed is given the place there is. The order a directory lists
@@ -30534,6 +30824,106 @@ static void scenario_otlp_trace_ids(void)
     free(log);
 }
 
+/* A pod that is deleted takes its logs with it, sooner than the status that
+ * says how its containers ended reaches the agent: the log is read to its
+ * end through the descriptor that is open, and the record of the end still
+ * follows it. And where a sink sends a message and no line (body: message),
+ * the record's text is its message: it has fields beside it, and nobody
+ * lifted them from that text. */
+static void scenario_an_end_follows_a_deleted_log(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api, otlp;
+    int     api_port = next_port(), otlp_port = next_port();
+    char    dir[PATH_MAX], odir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    snprintf(odir, sizeof(odir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_mkdirs(odir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    CHECK(it_stub_start(&otlp, otlp_port, odir, 200));
+    it_stub_set_pods(&api, WEB_POD("1", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                        "\"state\":{\"running\":{}}"));
+
+    char  token[PATH_MAX];
+    char *log = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
+    write_token(&e, token, sizeof(token));
+    write_lines(log, 2, "before the pod was deleted");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  termination_records: true\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    resync: 1s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    compression: none\n"
+               "    body: message\n"
+               "    batch_timeout: 200ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out, otlp] }\n",
+               api_port, token, e.out, otlp_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 10000));
+
+    /* The kubelet removes the container, and its log, before the status
+     * that says it terminated is read; the pod goes a moment after. */
+    CHECK(unlink(log) == 0);
+    it_sleep_ms(600);
+    it_stub_set_pods(&api, WEB_POD("2", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                        "\"state\":{\"terminated\":{\"exitCode\":143,\"signal\":15,"
+                                        "\"reason\":\"Error\",\"finishedAt\":"
+                                        "\"2026-08-21T09:00:05Z\",\"containerID\":"
+                                        "\"containerd://c0\"}}"));
+    CHECK(expect_lines(&e, 3, 60000));
+    it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
+                           "\"items\":[]}");
+    it_wait_settled(e.out, 1500, 6000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 3);
+    CHECK(find_message(&l, "container terminated: Error (exit code 143, signal 15, restart 0)") !=
+          nullptr);
+    it_free_lines(&l);
+    unsigned long long unknown = 1;
+    CHECK(it_metric(e.port, "logagent_termination_records_unknown_total", &unknown));
+    CHECK_U64(unknown, 0);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+    pb_field resource, scope_logs, rec, f, sv;
+    if (ot_last_request(&otlp, false) && ot_group(0, &resource, &scope_logs)) {
+        unsigned n = ot_record_count(&scope_logs);
+        CHECK(n >= 1 && ot_record(&scope_logs, n - 1, &rec));
+        CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "event", &f));
+        CHECK(pb_str_is(&f, "container_terminated"));
+        CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+        CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+        CHECK(pb_str_is(&sv, "container terminated: Error (exit code 143, signal 15, restart 0)"));
+    } else {
+        test_failf(__FILE__, __LINE__, "no request to read");
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    it_stub_stop(&otlp);
+    free(log);
+    env_done(&e);
+}
+
 /* body: message sends the text only when a parser named one, so a line lifted
  * entirely into fields does not travel twice -- and only entirely: a line
  * whose fields hold less than it does keeps its text. */
@@ -35328,6 +35718,11 @@ int main(int argc, char **argv)
     test_run("a terminated status is its instance's", scenario_a_terminated_status_is_its_instances);
     test_run("cp: a terminated status is its instance's",
              scenario_cp_a_terminated_status_is_its_instances);
+    test_run("an end follows its log", scenario_an_end_follows_its_log);
+    test_run("cp: an end follows its log", scenario_cp_an_end_follows_its_log);
+    test_run("an end outlives the agent", scenario_an_end_outlives_the_agent);
+    test_run("no end is recorded unasked", scenario_no_end_is_recorded_unasked);
+    test_run("an end follows a deleted log", scenario_an_end_follows_a_deleted_log);
     test_run("the limit opens a container's files in order",
              scenario_the_limit_opens_a_containers_files_in_order);
     test_run("start at end holds for files opened later",

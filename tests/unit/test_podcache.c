@@ -1710,6 +1710,325 @@ static void test_what_is_cut_is_chosen(void)
     metrics_reset();
 }
 
+/* How an instance of a container ended is in its pod's status twice over:
+ * `state.terminated` says it of the instance the restart count names, and
+ * `lastState.terminated` of the one before -- or, while the container waits
+ * to be started again, of that same instance, which the status then names
+ * by its container ID in both places, and which writes no more either. Each
+ * is known by the instance it is of, which names the file it wrote, and by
+ * nothing else: a status that gives no exit code or no time says of no
+ * instance how it ended. */
+static void test_how_an_instance_ended(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK(m.terminated != nullptr);
+    if (!m.terminated) {
+        podcache_free(pc);
+        arena_free(&a);
+        return;
+    }
+#define STATUS_POD(rv, statuses)                                                                  \
+    "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
+    "\"resourceVersion\":\"" rv "\"},\"status\":{\"phase\":\"Running\"," statuses "}}"
+#define OOM_AT_NOON                                                                               \
+    "{\"exitCode\":137,\"reason\":\"OOMKilled\",\"startedAt\":\"2026-12-14T11:00:00Z\","         \
+    "\"finishedAt\":\"2026-12-14T12:00:00Z\",\"containerID\":\"containerd://c2\"}"
+#define ERROR_AT_ELEVEN                                                                           \
+    "{\"exitCode\":1,\"signal\":0,\"reason\":\"Error\",\"finishedAt\":\"2026-12-14T11:00:00Z\"," \
+    "\"containerID\":\"containerd://c1\"}"
+    static constexpr uint64_t NOON = 1797249600; /* 2026-12-14T12:00:00Z */
+    pod_identity app = id_of("prod", "api-0", "live-1");
+    app.container    = (char *)"app";
+    pod_identity init = app;
+    init.container    = (char *)"init";
+    pod_identity none = id_of("prod", "api-9", "live-9");
+    none.container    = (char *)"app";
+    pod_termination t;
+
+    /* A pod not heard of may be yet. */
+    CHECK(m.terminated(m.ud, &none, 0, &t) == POD_END_NOT_YET);
+
+    /* Exited and not started again: the status says how the instance it
+     * counts ended, and how the one before it did. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("1", "\"initContainerStatuses\":[{\"name\":\"init\","
+                                         "\"restartCount\":0,\"state\":{\"terminated\":"
+                                         "{\"exitCode\":0,\"reason\":\"Completed\","
+                                         "\"finishedAt\":\"2026-12-14T10:59:58Z\"}}}],"
+                                         "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":2,\"containerID\":"
+                                         "\"containerd://c2\",\"state\":{\"terminated\":"
+                                         OOM_AT_NOON "},\"lastState\":{\"terminated\":"
+                                         ERROR_AT_ELEVEN "}}]"))));
+    memset(&t, 0xff, sizeof(t));
+    CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 137);
+    CHECK_U64((uint64_t)t.signal, 0);
+    CHECK_STR(t.reason, "OOMKilled");
+    CHECK_U64(t.finished_s, NOON);
+    CHECK(m.terminated(m.ud, &app, 1, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 1);
+    CHECK_U64((uint64_t)t.signal, 0);
+    CHECK_STR(t.reason, "Error");
+    CHECK_U64(t.finished_s, NOON - 3600);
+    /* Of an earlier one no status says any more; of a later one, one may. */
+    CHECK(m.terminated(m.ud, &app, 0, &t) == POD_END_NEVER);
+    CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
+    CHECK(m.terminated(m.ud, &app, POD_INSTANCE_UNKNOWN, &t) == POD_END_NEVER);
+    CHECK(m.terminated(m.ud, &init, 0, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 0);
+    CHECK_STR(t.reason, "Completed");
+    CHECK(m.finished(m.ud, &app, 2));
+
+    /* What a control plane tells its agents, and what an agent writes down,
+     * says as much: read back, each instance ended as it did. */
+    buf text = BUF_INIT;
+    MUST_OK(podcache_save(pc, &text));
+    podcache *again = fresh(false);
+    CHECK(again != nullptr);
+    if (again) {
+        CHECK_U64(podcache_recall(again, text.p, text.len), 1);
+        pod_meta m2;
+        podcache_pod_meta(again, &m2);
+        CHECK(m2.terminated(m2.ud, &app, 2, &t) == POD_END_KNOWN);
+        CHECK_U64((uint64_t)t.exit_code, 137);
+        CHECK_STR(t.reason, "OOMKilled");
+        CHECK_U64(t.finished_s, NOON);
+        CHECK(m2.terminated(m2.ud, &app, 1, &t) == POD_END_KNOWN);
+        CHECK_U64((uint64_t)t.exit_code, 1);
+        CHECK(m2.terminated(m2.ud, &init, 0, &t) == POD_END_KNOWN);
+        /* A pod taken back may still be listed, with more to say. */
+        CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_NOT_YET);
+        CHECK(m2.finished(m2.ud, &app, 2));
+        CHECK(!m2.finished(m2.ud, &app, 3));
+        podcache_free(again);
+    }
+
+    /* Started again: the status counts the new instance, which runs, and
+     * says how the last one ended. */
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("2", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":3,\"containerID\":"
+                                         "\"containerd://c3\",\"state\":{\"running\":{}},"
+                                         "\"lastState\":{\"terminated\":" OOM_AT_NOON "}}]"))));
+    CHECK(m.generation(m.ud) != gen);
+    CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 137);
+    CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
+    CHECK(m.terminated(m.ud, &app, 1, &t) == POD_END_NEVER);
+    /* An instance that is known to have ended writes no more, and nor does
+     * one before it; the one that runs does. */
+    CHECK(m.finished(m.ud, &app, 2));
+    CHECK(m.finished(m.ud, &app, 1));
+    CHECK(!m.finished(m.ud, &app, 3));
+    CHECK(!m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
+    buf_reset(&text);
+    MUST_OK(podcache_save(pc, &text));
+    again = fresh(false);
+    CHECK(again != nullptr);
+    if (again) {
+        CHECK_U64(podcache_recall(again, text.p, text.len), 1);
+        pod_meta m2;
+        podcache_pod_meta(again, &m2);
+        CHECK(m2.terminated(m2.ud, &app, 2, &t) == POD_END_KNOWN);
+        CHECK_U64((uint64_t)t.exit_code, 137);
+        CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_NOT_YET);
+        CHECK(!m2.finished(m2.ud, &app, 3));
+        CHECK(m2.finished(m2.ud, &app, 2));
+        podcache_free(again);
+    }
+
+    /* It exits again and waits to be started: the status still counts that
+     * instance and names its container, and says how it ended as the last
+     * state. It writes no more. */
+#define TERM_AT_FIVE_PAST                                                                         \
+    "{\"exitCode\":143,\"signal\":15,\"reason\":\"Error\","                                       \
+    "\"finishedAt\":\"2026-12-14T12:05:00Z\",\"containerID\":\"containerd://c3\"}"
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("3", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":3,\"containerID\":"
+                                         "\"containerd://c3\",\"state\":{\"waiting\":{\"reason\":"
+                                         "\"CrashLoopBackOff\"}},\"lastState\":{\"terminated\":"
+                                         TERM_AT_FIVE_PAST "}}]"))));
+    CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 143);
+    CHECK_U64((uint64_t)t.signal, 15);
+    CHECK_U64(t.finished_s, NOON + 300);
+    CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_NEVER);
+    CHECK(m.finished(m.ud, &app, 3));
+    CHECK(!m.finished(m.ud, &app, 4));
+    buf_reset(&text);
+    MUST_OK(podcache_save(pc, &text));
+    again = fresh(false);
+    CHECK(again != nullptr);
+    if (again) {
+        CHECK_U64(podcache_recall(again, text.p, text.len), 1);
+        pod_meta m2;
+        podcache_pod_meta(again, &m2);
+        CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_KNOWN);
+        CHECK_U64((uint64_t)t.exit_code, 143);
+        CHECK_U64((uint64_t)t.signal, 15);
+        CHECK(m2.finished(m2.ud, &app, 3));
+        CHECK(!m2.finished(m2.ud, &app, 4));
+        podcache_free(again);
+    }
+
+    /* The same status again changes nothing anybody memoises. */
+    gen = m.generation(m.ud);
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("4", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":3,\"containerID\":"
+                                         "\"containerd://c3\",\"state\":{\"waiting\":{\"reason\":"
+                                         "\"CrashLoopBackOff\"}},\"lastState\":{\"terminated\":"
+                                         TERM_AT_FIVE_PAST "}}]"))));
+    CHECK_U64(m.generation(m.ud), gen);
+
+    /* Waiting for a container the runtime has made and not started, or has
+     * none of: the last state is the instance before the one counted, whose
+     * container is another, and the one counted has not ended. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("5", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":4,\"containerID\":"
+                                         "\"containerd://c4\",\"state\":{\"waiting\":{}},"
+                                         "\"lastState\":{\"terminated\":" TERM_AT_FIVE_PAST
+                                         "}}]"))));
+    CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 143);
+    CHECK(m.terminated(m.ud, &app, 4, &t) == POD_END_NOT_YET);
+    CHECK(!m.finished(m.ud, &app, 4));
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("6", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":4,\"state\":{\"waiting\":{\"reason\":"
+                                         "\"ContainerCreating\"}},\"lastState\":{\"terminated\":"
+                                         TERM_AT_FIVE_PAST "}}]"))));
+    CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+    CHECK(m.terminated(m.ud, &app, 4, &t) == POD_END_NOT_YET);
+    CHECK(!m.finished(m.ud, &app, 4));
+
+    /* Terminated with nothing said of how, or at no time -- a container the
+     * runtime lost track of is reported so -- is an instance that writes no
+     * more, and one nothing is known of. A reason is a word: anything else
+     * in it is not passed on. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, STATUS_POD("7", "\"containerStatuses\":[{\"name\":\"app\","
+                                         "\"restartCount\":4,\"state\":{\"terminated\":{}}},"
+                                         "{\"name\":\"side\",\"restartCount\":1,\"state\":"
+                                         "{\"terminated\":{\"exitCode\":0,\"finishedAt\":"
+                                         "\"0001-01-01T00:00:00Z\"}}},"
+                                         "{\"name\":\"late\",\"restartCount\":1,\"state\":"
+                                         "{\"terminated\":{\"exitCode\":137,\"reason\":"
+                                         "\"ContainerStatusUnknown\",\"finishedAt\":null}}},"
+                                         "{\"name\":\"odd\",\"restartCount\":0,\"state\":"
+                                         "{\"terminated\":{\"exitCode\":3,\"reason\":"
+                                         "\"Not A\\nWord\",\"finishedAt\":"
+                                         "\"2026-12-14T12:00:00Z\"}}}]"))));
+    pod_identity side = app, odd = app, late = app;
+    side.container    = (char *)"side";
+    odd.container     = (char *)"odd";
+    late.container    = (char *)"late";
+    CHECK(m.finished(m.ud, &app, 4));
+    CHECK(m.terminated(m.ud, &app, 4, &t) == POD_END_NOT_YET);
+    CHECK(m.finished(m.ud, &side, 1));
+    CHECK(m.terminated(m.ud, &side, 1, &t) == POD_END_NOT_YET);
+    CHECK(m.finished(m.ud, &late, 1));
+    CHECK(m.terminated(m.ud, &late, 1, &t) == POD_END_NOT_YET);
+    CHECK(m.terminated(m.ud, &odd, 0, &t) == POD_END_KNOWN);
+    CHECK_U64((uint64_t)t.exit_code, 3);
+    CHECK_STR(t.reason, "Not_A_Word");
+
+    /* A pod that has ended has said all it will, and so has one that is
+     * gone and kept for its files. */
+    CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
+                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"8\"},"
+                                        "\"status\":{\"phase\":\"Failed\",\"containerStatuses\":["
+                                        "{\"name\":\"odd\",\"restartCount\":0,\"state\":"
+                                        "{\"terminated\":{\"exitCode\":3,\"finishedAt\":"
+                                        "\"2026-12-14T12:00:00Z\"}}}]}}")));
+    CHECK(m.terminated(m.ud, &odd, 0, &t) == POD_END_KNOWN);
+    CHECK_STR(t.reason, "");
+    CHECK(m.terminated(m.ud, &app, 4, &t) == POD_END_NEVER);
+#undef STATUS_POD
+#undef OOM_AT_NOON
+#undef ERROR_AT_ELEVEN
+#undef TERM_AT_FIVE_PAST
+
+    buf_free(&text);
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* A container the runtime has lost track of is reported as waiting with no
+ * container named, and with the count and the last state the status had.
+ * That last state is the counted instance's own where the container had
+ * exited and waited to be started, and the one before's where it ran, and
+ * the status does not say which: what is known of how the container's
+ * instances ended stays as it is, and nothing is learnt from it. */
+static void test_a_lost_container_says_nothing_new(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+#define LOST_POD(rv, status)                                                                      \
+    "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
+    "\"resourceVersion\":\"" rv "\"},\"status\":{\"phase\":\"Running\","                          \
+    "\"containerStatuses\":[{\"name\":\"app\",\"restartCount\":3," status "}]}}"
+#define TERM_OF_C3                                                                                \
+    "\"lastState\":{\"terminated\":{\"exitCode\":143,\"signal\":15,\"reason\":\"Error\","         \
+    "\"finishedAt\":\"2026-12-14T12:05:00Z\",\"containerID\":\"containerd://c3\"}}"
+    pod_identity app = id_of("prod", "api-0", "live-1");
+    app.container    = (char *)"app";
+    pod_termination t;
+
+    /* It had exited, and waited: the last state is instance 3's. */
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (pc) {
+        podcache_set_synced(pc, true);
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+        CHECK(podcache_put(
+            pc, pod_text(&a, LOST_POD("1", "\"containerID\":\"containerd://c3\",\"state\":"
+                                           "{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}},"
+                                           TERM_OF_C3))));
+        CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+        CHECK(podcache_put(
+            pc, pod_text(&a, LOST_POD("2", "\"state\":{\"waiting\":{\"reason\":"
+                                           "\"ContainerCreating\"}}," TERM_OF_C3))));
+        CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+        CHECK_U64((uint64_t)t.exit_code, 143);
+        CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_NEVER);
+        CHECK(m.finished(m.ud, &app, 3));
+        podcache_free(pc);
+    }
+
+    /* Heard of like that first: of neither instance. */
+    pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (pc) {
+        podcache_set_synced(pc, true);
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+        CHECK(podcache_put(
+            pc, pod_text(&a, LOST_POD("2", "\"state\":{\"waiting\":{\"reason\":"
+                                           "\"ContainerCreating\"}}," TERM_OF_C3))));
+        CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
+        CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_NOT_YET);
+        CHECK(!m.finished(m.ud, &app, 3));
+        podcache_free(pc);
+    }
+#undef LOST_POD
+#undef TERM_OF_C3
+    arena_free(&a);
+}
+
 /* The annotation kept first can be changed, and a pod stored again is kept by
  * the new one: four short annotations stand ahead of "route", with room for
  * four. Storing it again changes what the cache holds, so the generation
@@ -1872,7 +2191,9 @@ static void test_a_pod_is_stored_whole_or_not_at_all(void)
     "\"ownerReferences\":[{\"kind\":\"StatefulSet\",\"name\":\"api\",\"controller\":true}]},"     \
     "\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\"}]},"                     \
     "\"status\":{\"podIP\":\"10.0.0.1\",\"containerStatuses\":[{\"name\":\"app\","                \
-    "\"restartCount\":2,\"state\":{\"terminated\":{}}}]},"                                        \
+    "\"restartCount\":2,\"state\":{\"terminated\":{\"exitCode\":137,\"reason\":\"OOMKilled\","   \
+    "\"finishedAt\":\"2026-12-14T12:00:00Z\"}},\"lastState\":{\"terminated\":{\"exitCode\":1,"    \
+    "\"finishedAt\":\"2026-12-14T11:00:00Z\"}}}]},"                                               \
     "\"namespaceLabels\":{\"team\":\"payments\"}}"
     const json_value *one = pod_text(&a, POD_SAYING("1", "1.4.2"));
     const json_value *two = pod_text(&a, POD_SAYING("2", "1.5.0"));
@@ -1912,6 +2233,9 @@ static void test_a_pod_is_stored_whole_or_not_at_all(void)
             CHECK_STR(said[3] ? said[3] : "(none)", "StatefulSet/api");
             CHECK_STR(said[4] ? said[4] : "(none)", "payments");
             CHECK(m.finished(m.ud, &id, 2));
+            pod_termination how;
+            CHECK(m.terminated(m.ud, &id, 2, &how) == POD_END_KNOWN);
+            CHECK(m.terminated(m.ud, &id, 1, &how) == POD_END_KNOWN);
             const pod_entry *e = podcache_node_first(pc, "node-a");
             CHECK(e != nullptr && e->container_count == 1);
         } else {
@@ -2268,6 +2592,8 @@ void suite_podcache(void)
     test_run("podcache/namespace-labels-travel-with-the-pod",
              test_namespace_labels_travel_with_the_pod);
     test_run("podcache/what-is-cut-is-chosen", test_what_is_cut_is_chosen);
+    test_run("podcache/how-an-instance-ended", test_how_an_instance_ended);
+    test_run("podcache/a-lost-container-says-nothing-new", test_a_lost_container_says_nothing_new);
     test_run("podcache/the-kept-annotation-can-change", test_the_kept_annotation_can_change);
     test_run("podcache/a-label-that-is-read-is-kept", test_a_label_that_is_read_is_kept);
     test_run("podcache/a-pod-is-stored-whole-or-not-at-all",

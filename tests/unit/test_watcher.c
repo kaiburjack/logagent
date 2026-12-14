@@ -96,6 +96,19 @@ typedef struct {
     /* Count what arrives and keep only the first SINK_MAX of it, for a case
      * that reads thousands of lines and cares how, not what. */
     bool uncounted;
+    /* input.termination_records, and how long a status is waited for (a
+     * minute when zero); `meta`: the watcher is given the pods all the same. */
+    bool     ends;
+    bool     meta;
+    uint64_t end_wait_ms;
+    /* How many entries the watcher made of its own (entry.made), and the
+     * last of them. */
+    int          made;
+    log_severity made_severity;
+    log_stream   made_stream;
+    uint64_t     made_ts, made_end, made_safe;
+    char         made_fields[256];
+    bool         made_src_live; /* its file was known by a live log's name */
     /* The file the last entry came from. */
     source *last_src;
     struct {
@@ -118,6 +131,26 @@ static bool collect(void *ud, const entry *e)
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
     memcpy(v->msg[v->n], e->msg, l);
     v->msg[v->n][l] = '\0';
+    if (e->made) {
+        v->made++;
+        v->made_severity = e->severity;
+        v->made_stream   = e->stream;
+        v->made_ts       = e->ts_ns;
+        v->made_end      = e->end_offset;
+        v->made_safe     = e->safe_end;
+        size_t at        = 0;
+        v->made_fields[0] = '\0';
+        for (uint32_t i = 0; i < e->field_count; i++) {
+            int n = snprintf(v->made_fields + at, sizeof(v->made_fields) - at, "%s%.*s=%.*s",
+                             i ? "," : "", (int)e->fields[i].key_len, e->fields[i].key,
+                             (int)e->fields[i].val_len, e->fields[i].val);
+            if (n < 0 || (size_t)n >= sizeof(v->made_fields) - at)
+                break;
+            at += (size_t)n;
+        }
+        size_t plen      = e->src->path ? strlen(e->src->path) : 0;
+        v->made_src_live = plen > 4 && strcmp(e->src->path + plen - 4, ".log") == 0;
+    }
     str_copy(v->ns[v->n], sizeof(v->ns[v->n]),
              e->src->pod.namespace_ ? e->src->pod.namespace_ : "");
     str_copy(v->ctr[v->n], sizeof(v->ctr[v->n]),
@@ -298,6 +331,9 @@ static void record_nothing_v2(const env *v)
     }
 }
 
+/* The pods of the cases about how an instance ended: defined with them. */
+static const pod_meta *pods_meta(void);
+
 static watcher_config env_cfg(const env *v, bool start_at_end)
 {
     watcher_config cfg = {
@@ -318,6 +354,11 @@ static watcher_config env_cfg(const env *v, bool start_at_end)
     if (v->filtered) {
         cfg.accept         = verdict_now;
         cfg.routes_nowhere = unroutable_now;
+    }
+    if (v->ends || v->meta) {
+        cfg.pod_meta            = pods_meta();
+        cfg.termination_records = v->ends;
+        cfg.end_wait_ms         = v->end_wait_ms ? v->end_wait_ms : 60000;
     }
     return cfg;
 }
@@ -4457,6 +4498,885 @@ static void test_dirread_failures_say_why(void)
     rmdir(root);
 }
 
+/* ---------------------------------------------- how an instance ended -- */
+
+/* The second the instance below ended in: 2026-08-21T09:00:05Z, after the
+ * lines' TS. */
+static constexpr uint64_t ENDED_S = 1787302805;
+
+/* The pods, as far as these cases need them: the one container there is,
+ * whose instance `instance` -- and every one before it -- has ended when
+ * `ended` says so, and what the status says of how. */
+static struct {
+    bool            ended;
+    uint64_t        instance;
+    pod_end_known   known;
+    pod_termination end;
+    uint32_t        gen;
+} g_pods;
+
+static bool pods_known(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return true;
+}
+
+static const char *pods_none(void *ud, const pod_identity *id, const char *key)
+{
+    (void)ud;
+    (void)id;
+    (void)key;
+    return nullptr;
+}
+
+static uint32_t pods_generation(void *ud)
+{
+    (void)ud;
+    return g_pods.gen;
+}
+
+static bool pods_finished(void *ud, const pod_identity *id, uint64_t instance)
+{
+    (void)ud;
+    (void)id;
+    return g_pods.ended && instance != POD_INSTANCE_UNKNOWN && instance <= g_pods.instance;
+}
+
+static pod_end_known pods_terminated(void *ud, const pod_identity *id, uint64_t instance,
+                                     pod_termination *out)
+{
+    (void)ud;
+    (void)id;
+    if (instance != g_pods.instance)
+        return POD_END_NEVER;
+    if (g_pods.known == POD_END_KNOWN)
+        *out = g_pods.end;
+    return g_pods.known;
+}
+
+static const pod_meta g_meta = {
+    .known      = pods_known,
+    .label      = pods_none,
+    .annotation = pods_none,
+    .generation = pods_generation,
+    .finished   = pods_finished,
+    .terminated = pods_terminated,
+};
+
+static const pod_meta *pods_meta(void)
+{
+    return &g_meta;
+}
+
+/* The status as of now, which the watcher is told of as the agent's is: by
+ * the pods having changed. */
+static void pods_say(bool ended, pod_end_known known, int exit_code, int sig, const char *reason)
+{
+    g_pods.ended = ended;
+    g_pods.known = known;
+    g_pods.end   = (pod_termination){ .exit_code = exit_code, .signal = sig, .finished_s = ENDED_S };
+    str_copy(g_pods.end.reason, sizeof(g_pods.end.reason), reason);
+    g_pods.gen++;
+}
+
+static void pods_reset(void)
+{
+    uint32_t gen = g_pods.gen + 1;
+    memset(&g_pods, 0, sizeof(g_pods));
+    g_pods.gen = gen;
+}
+
+static uint64_t ends_said(void)
+{
+    return rendered_total("logagent_termination_records_total");
+}
+
+static uint64_t ends_unknown(void)
+{
+    return rendered_total("logagent_termination_records_unknown_total");
+}
+
+/* With input.termination_records, the log of a container instance that has
+ * ended is followed by one record more: how the instance ended, as the pod's
+ * status says. It is not a line of the file -- its severity and fields are
+ * given with it -- and it is the same record whenever it is made: its time
+ * is the end of the second the instance finished in, and it ends one byte
+ * past the file, where no line does. Its acknowledgement settles the file's
+ * end, and it is made once. */
+static void test_an_ended_instance_is_said_at_its_logs_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+    uint64_t said = ends_said();
+
+    uint64_t size = append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_U64((uint64_t)v.made, 0);
+
+    /* Killed for its memory: the status says so. */
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[2], "container terminated: OOMKilled (exit code 137, restart 0)");
+    CHECK_STR(v.made_fields,
+              "event=container_terminated,reason=OOMKilled,exit_code=137,restart_count=0");
+    CHECK(v.made_severity == LOG_SEV_ERROR);
+    CHECK(v.made_stream == LOG_STREAM_STDERR);
+    CHECK_U64(v.made_ts, ENDED_S * UINT64_C(1000000000) + 999999999);
+    CHECK_U64(v.made_end, size + 1);
+    CHECK_U64(v.made_safe, size);
+
+    /* Once: whatever passes, however long, and a look at the tree. The file
+     * is let go like any that is finished with. */
+    mono_advance(400); /* past the linger */
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    CHECK_U64(ends_said() - said, 1);
+
+    /* And a start after it finds it said. */
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    env_done(&v);
+}
+
+/* A clean exit is no error, and is said on stdout; a signal is named. */
+static void test_an_end_says_what_the_status_does(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    pods_say(true, POD_END_KNOWN, 0, 0, "");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[1], "container terminated (exit code 0, restart 0)");
+    CHECK_STR(v.made_fields, "event=container_terminated,exit_code=0,restart_count=0");
+    CHECK(v.made_severity == LOG_SEV_INFO);
+    CHECK(v.made_stream == LOG_STREAM_STDOUT);
+    env_done(&v);
+
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+    append_lines(v.log, "line", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    pods_say(true, POD_END_KNOWN, 143, 15, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[1], "container terminated: Error (exit code 143, signal 15, restart 0)");
+    CHECK_STR(v.made_fields,
+              "event=container_terminated,reason=Error,exit_code=143,signal=15,restart_count=0");
+    CHECK(v.made_severity == LOG_SEV_ERROR);
+    env_done(&v);
+}
+
+/* A file is not opened again once it is read and acknowledged to its end and
+ * nothing more will be written to it. So a start is told which files still
+ * owe the record: an agent that stops with the record made and not
+ * acknowledged makes it again, as it reads again what was not acknowledged;
+ * so does one that was not running when the container ended. Acknowledged,
+ * it is not made again. */
+static void test_an_end_is_owed_across_a_restart(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    /* The record is with a sink that has not confirmed it when the agent
+     * stops. Every line has been: the position is the file's end. */
+    v.hold = true;
+    pods_say(true, POD_END_KNOWN, 1, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.nheld, 1);
+    v.nheld = 0;
+    v.hold  = false;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 2);
+    CHECK_U64((uint64_t)v.n, 4); /* and no line read again */
+    CHECK_STR(v.msg[3], "container terminated: Error (exit code 1, restart 0)");
+
+    /* Confirmed this time. */
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 2);
+    env_done(&v);
+
+    /* The container ends while no agent runs: the one that was killed had
+     * read its log to the end, and written that down. */
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    watcher_checkpoint(v.w);
+    env_crash(&v, false);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[2], "container terminated: OOMKilled (exit code 137, restart 0)");
+    env_done(&v);
+}
+
+/* Off, which is the default, nothing is made and nothing is written down
+ * about it; and turned on, the setting is about the files read from then
+ * on: a log read to its end before is not opened for it. */
+static void test_no_end_is_said_unasked(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.meta      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    mono_advance(400);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    watcher_checkpoint(v.w);
+    char        ends[300];
+    struct stat st;
+    snprintf(ends, sizeof(ends), "%s.ends", v.positions);
+    CHECK(stat(ends, &st) != 0);
+
+    v.ends = true;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_U64((uint64_t)v.made, 0);
+    env_done(&v);
+
+    /* Turned off, what was owed is not: a start with it off makes nothing,
+     * and nor does a later one with it on again. */
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    snprintf(ends, sizeof(ends), "%s.ends", v.positions);
+    CHECK(stat(ends, &st) == 0);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    v.ends = false;
+    v.meta = true; /* the pods are known all the same: the file is not opened */
+    env_crash(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    v.ends = true;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64((uint64_t)v.n, 2);
+    env_done(&v);
+}
+
+/* The setting is one a reload applies: on, the logs being read owe their
+ * end from then; off, none does. */
+static void test_a_reload_turns_ends_on_and_off(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.meta  = true;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    watcher_config cfg = env_cfg(&v, false);
+    cfg.termination_records = true;
+    cfg.end_wait_ms         = 60000;
+    watcher_reconfigure(v.w, &cfg);
+    pods_say(true, POD_END_KNOWN, 2, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    env_done(&v);
+
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    cfg                     = env_cfg(&v, false);
+    cfg.termination_records = false;
+    watcher_reconfigure(v.w, &cfg);
+    pods_say(true, POD_END_KNOWN, 2, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    env_done(&v);
+
+    /* Turned off with a record made and not confirmed: that is not owed
+     * either, to a start that has the setting on again. */
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    v.hold = true;
+    pods_say(true, POD_END_KNOWN, 2, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    cfg                     = env_cfg(&v, false);
+    cfg.termination_records = false;
+    watcher_reconfigure(v.w, &cfg);
+    watcher_checkpoint(v.w);
+    v.nheld = 0;
+    v.hold  = false;
+    env_crash(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    env_done(&v);
+}
+
+/* The status that says how an instance ended comes after the file's end,
+ * by as long as the kubelet takes to report it: the file waits for it past
+ * its linger -- closed like any finished file, and not let go -- for a time
+ * and no longer, and not at all for a status that will never say. A file
+ * that goes without is counted. */
+static void test_an_end_waits_for_the_status_and_not_for_ever(void)
+{
+    env v;
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+    uint64_t unknown = ends_unknown();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    source *src = v.last_src;
+    CHECK(src != nullptr);
+    if (!src) {
+        env_done(&v);
+        return;
+    }
+
+    /* Ended, and how is not known yet. */
+    pods_say(true, POD_END_NOT_YET, 0, 0, "");
+    pump(&v);
+    mono_advance(400); /* past the linger */
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    CHECK(src->fd < 0); /* a descriptor is not what waits */
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    CHECK_U64(ends_unknown() - unknown, 0);
+    env_done(&v);
+
+    /* Never said in time. */
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    pods_say(true, POD_END_NOT_YET, 0, 0, "");
+    pump(&v);
+    mono_advance(4000);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    CHECK_U64(ends_unknown() - unknown, 0);
+    mono_advance(1100);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(ends_unknown() - unknown, 1);
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    /* And not owed any more: a start does not open the file for it. */
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    env_done(&v);
+
+    /* A status that has moved on: not waited for. */
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    pods_say(true, POD_END_NEVER, 0, 0, "");
+    pump(&v);
+    CHECK_U64(ends_unknown() - unknown, 2);
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    env_done(&v);
+}
+
+/* The next instance's log does not wait for the status of the one before:
+ * its lines go out, and the record of how that one ended when it is known. */
+static void test_the_next_instance_does_not_wait_for_an_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    /* Restarted: the kubelet's next file is there before any status. */
+    char next[400];
+    snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    append_lines(next, "new", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    CHECK(has_message(&v, "new-2"));
+    CHECK_U64((uint64_t)v.made, 0);
+
+    pods_say(false, POD_END_KNOWN, 1, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[4], "container terminated: Error (exit code 1, restart 0)");
+    append_lines(next, "new", 3, 3);
+    pump(&v);
+    CHECK(has_message(&v, "new-3"));
+    CHECK_U64((uint64_t)v.made, 1);
+    env_done(&v);
+}
+
+/* A sink with no room turns the record away like any other; it is offered
+ * again, and made once. */
+static void test_an_end_a_full_sink_refused_is_offered_again(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    v.room = 2;
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 1); /* not let go before it is said */
+    v.room = 0;
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 3);
+    env_done(&v);
+}
+
+/* A finished file whose last bytes have no newline lets them go when it is
+ * closed, as a record cut short. The record of how the instance ended comes
+ * after that one, and the file is closed and let go all the same. */
+static void test_an_end_follows_a_last_line_with_no_newline(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    append_raw(v.log, TS " stdout F cut off in the mid");
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    source *src = v.last_src;
+
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0); /* not ahead of what the file still holds */
+    mono_advance(400);              /* past the linger */
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[2], "cut off in the mid");
+    CHECK_STR(v.msg[3], "container terminated: OOMKilled (exit code 137, restart 0)");
+    CHECK(src != nullptr);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    env_done(&v);
+}
+
+/* A pod that is deleted takes its logs with it within a second of its
+ * containers' end, sooner than its status reaches the agent: a log that is
+ * deleted is its instance's last file still, as one rotated away is not,
+ * and says how the instance ended -- read through the descriptor that is
+ * open, or closed already and waiting for the status. */
+static void test_a_deleted_log_still_says_its_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    pods_say(true, POD_END_KNOWN, 143, 15, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_STR(v.msg[2], "container terminated: Error (exit code 143, signal 15, restart 0)");
+    mono_advance(400);
+    pump(&v);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    env_done(&v);
+
+    env_init(&v);
+    v.track       = true;
+    v.ends        = true;
+    v.linger_ms   = 300;
+    v.end_wait_ms = 5000;
+    pods_reset();
+    uint64_t unknown = ends_unknown();
+    append_lines(v.log, "line", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    source *src = v.last_src;
+    pods_say(true, POD_END_NOT_YET, 0, 0, "");
+    pump(&v);
+    mono_advance(400);
+    pump(&v);
+    CHECK(src != nullptr && src->fd < 0);
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    CHECK_U64((uint64_t)v.made, 0);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_STR(v.msg[2], "container terminated: OOMKilled (exit code 137, restart 0)");
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    CHECK_U64(ends_unknown() - unknown, 0);
+    env_done(&v);
+}
+
+/* The file's last change, moved by `by` seconds. */
+static void touch_by(const char *path, long by)
+{
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    struct timespec at[2] = { st.st_atim, st.st_mtim };
+    at[1].tv_sec += by;
+    CHECK(utimensat(AT_FDCWD, path, at, 0) == 0);
+}
+
+/* An instance that could not be started writes nothing, and its log can be
+ * found when its status already says it ended: an empty file nothing will
+ * be written to, which is not opened to be read. It is for its end, when it
+ * was made since the setting came on -- and not when it is older, which is
+ * every silent init container a node has: turning the setting on says
+ * nothing of those, at the start it is turned on with or at a later one. */
+static void test_an_empty_log_found_ended_says_its_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_raw(v.log, "");
+    touch_by(v.log, -3600);
+    pods_say(true, POD_END_KNOWN, 0, 0, "Completed");
+    env_open(&v, false);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    env_restart(&v, false);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+
+    /* The next instance cannot be started, and its status says so before a
+     * look finds its log. */
+    char next[400];
+    snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    g_pods.instance = 1;
+    pods_say(true, POD_END_KNOWN, 128, 0, "StartError");
+    append_raw(next, "");
+    touch_by(next, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "container terminated: StartError (exit code 128, restart 1)");
+    mono_advance(400);
+    pump(&v);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1); /* once */
+    env_restart(&v, false);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1); /* also by the next start */
+
+    /* And one more, started and ended while no agent runs. */
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+    char third[400];
+    snprintf(third, sizeof(third), "%.*s2.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    g_pods.instance = 2;
+    pods_say(true, POD_END_KNOWN, 128, 0, "StartError");
+    append_raw(third, "");
+    touch_by(third, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 2);
+    CHECK_STR(v.msg[1], "container terminated: StartError (exit code 128, restart 2)");
+    env_done(&v);
+
+    /* Turned off and on again, the setting is new: what was made while it
+     * was off is as old as what was there before it ever was on. */
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+    append_lines(v.log, "line", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    v.ends = false;
+    env_restart(&v, false);
+    pump(&v);
+    snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
+    g_pods.instance = 1;
+    pods_say(true, POD_END_KNOWN, 128, 0, "StartError");
+    append_raw(next, "");
+    watcher_scan(v.w);
+    pump(&v);
+    touch_by(next, -2);
+    v.ends = true;
+    env_restart(&v, false);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    env_done(&v);
+}
+
+/* A read that fails leaves a file with more in it than was read, and with
+ * nothing to hand over: the record of how the instance ended does not go
+ * ahead of the lines a later look reads, and is made once, after them. */
+static void test_no_end_ahead_of_what_a_failed_read_left(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    source *src = v.last_src;
+    CHECK(src != nullptr);
+    if (!src) {
+        env_done(&v);
+        return;
+    }
+    append_lines(v.log, "late", 1, 3);
+    int wfd = open(v.log, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, src->fd) == src->fd);
+    close(wfd);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pass(&v);
+    pump(&v);
+    CHECK(src->read_failed);
+    CHECK_U64((uint64_t)v.made, 0);
+    mono_advance(400); /* closed, and found again longer than it was read */
+    pump(&v);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 7);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK(has_message(&v, "late-3"));
+    CHECK_STR(v.msg[6], "container terminated: OOMKilled (exit code 137, restart 0)");
+    env_done(&v);
+}
+
+/* How many files the ends file says owe their record. */
+static int ends_listed(const env *v)
+{
+    char ends[160];
+    snprintf(ends, sizeof(ends), "%s.ends", v->positions);
+    FILE *f = fopen(ends, "re");
+    if (!f)
+        return -1;
+    char               line[128];
+    int                n = 0;
+    unsigned long long a, b, c;
+    while (fgets(line, sizeof(line), f))
+        n += sscanf(line, "%llu %llu %llu", &a, &b, &c) == 3;
+    fclose(f);
+    return n;
+}
+
+/* A log rotated while no agent runs is found again under its rotated name,
+ * and its position with it. Under that name it is not its instance's last
+ * file: what was written down of it owing the record goes when the
+ * position is found to be a rotated file's. */
+static void test_a_position_under_a_rotated_name_owes_no_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.ends  = true;
+    pods_reset();
+
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK_U64((uint64_t)ends_listed(&v), 1);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    v.cp = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    if (v.cp) {
+        checkpoint_gc(v.cp, nullptr);
+        checkpoint_flush(v.cp);
+        CHECK_U64((uint64_t)ends_listed(&v), 0);
+        checkpoint_close(v.cp);
+    }
+    env_open(&v, false);
+    env_done(&v);
+}
+
+/* A log the kubelet rotated away is not its instance's last file: the
+ * record follows the file the instance was writing when it ended. */
+static void test_a_rotated_log_says_no_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.ends      = true;
+    v.linger_ms = 300;
+    pods_reset();
+
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "new", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    pump(&v);
+    mono_advance(400);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 5);
+    CHECK_STR(v.msg[4], "container terminated: OOMKilled (exit code 137, restart 0)");
+    CHECK(v.last_src != nullptr && v.made_src_live);
+    env_done(&v);
+}
+
 void suite_watcher(void)
 {
     test_run("watcher/dirread-lists-every-entry-once", test_dirread_lists_every_entry_once);
@@ -4480,6 +5400,28 @@ void suite_watcher(void)
              test_a_file_rewritten_short_of_its_position_is_read_from_the_start);
     test_run("watcher/a-finished-file-found-short-is-put-at-its-end",
              test_a_finished_file_found_short_is_put_at_its_end);
+    test_run("watcher/an-ended-instance-is-said-at-its-logs-end",
+             test_an_ended_instance_is_said_at_its_logs_end);
+    test_run("watcher/an-end-says-what-the-status-does", test_an_end_says_what_the_status_does);
+    test_run("watcher/an-end-is-owed-across-a-restart", test_an_end_is_owed_across_a_restart);
+    test_run("watcher/no-end-is-said-unasked", test_no_end_is_said_unasked);
+    test_run("watcher/a-reload-turns-ends-on-and-off", test_a_reload_turns_ends_on_and_off);
+    test_run("watcher/an-end-waits-for-the-status-and-not-for-ever",
+             test_an_end_waits_for_the_status_and_not_for_ever);
+    test_run("watcher/the-next-instance-does-not-wait-for-an-end",
+             test_the_next_instance_does_not_wait_for_an_end);
+    test_run("watcher/an-end-a-full-sink-refused-is-offered-again",
+             test_an_end_a_full_sink_refused_is_offered_again);
+    test_run("watcher/an-end-follows-a-last-line-with-no-newline",
+             test_an_end_follows_a_last_line_with_no_newline);
+    test_run("watcher/a-deleted-log-still-says-its-end", test_a_deleted_log_still_says_its_end);
+    test_run("watcher/an-empty-log-found-ended-says-its-end",
+             test_an_empty_log_found_ended_says_its_end);
+    test_run("watcher/no-end-ahead-of-what-a-failed-read-left",
+             test_no_end_ahead_of_what_a_failed_read_left);
+    test_run("watcher/a-rotated-log-says-no-end", test_a_rotated_log_says_no_end);
+    test_run("watcher/a-position-under-a-rotated-name-owes-no-end",
+             test_a_position_under_a_rotated_name_owes_no_end);
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
     test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);

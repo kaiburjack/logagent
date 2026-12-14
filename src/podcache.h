@@ -120,6 +120,13 @@ typedef struct pod_entry {
     char    *done;
     uint32_t done_count;
 
+    /* How instances of its containers ended, in the same layout: the
+     * container's name, and "<instance> <exit code> <signal> <finishedAt>
+     * <reason>" -- one pair for each instance the status says it of, two a
+     * container at most. See pod_meta.terminated. */
+    char    *ends;
+    uint32_t end_count;
+
     /* The labels of the pod's namespace, or nullptr while they are not
      * known: from the namespaces this cache is told of
      * (podcache_config.namespaces), where every pod of a namespace points
@@ -347,19 +354,23 @@ bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const 
 [[nodiscard]] int podcache_write_owner(buf *b, const char *owner);
 
 /* What of a pod's status an agent goes by, as the apiserver would write it:
- * `,"status":{...}` with the phase of a pod that has ended and the
- * containers whose instance has terminated, each with its restartCount where
- * that is known; nothing for a pod with neither. With `counted_only`, a
- * terminated container whose restartCount is not known is left out: said of
- * every instance, it is not true across a restart. For the control plane's
- * frames and podcache_save. 0, or -1 when the buffer cannot grow. */
+ * `,"status":{...}` with the phase of a pod that has ended, the containers
+ * whose instance has terminated, each with its restartCount where that is
+ * known, and how the instances ended of which the status says -- the one
+ * the count names as `state.terminated`, the one before it as
+ * `lastState.terminated`; nothing for a pod with none of these. With
+ * `counted_only`, a terminated container whose restartCount is not known is
+ * left out: said of every instance, it is not true across a restart. For
+ * the control plane's frames and podcache_save. 0, or -1 when the buffer
+ * cannot grow. */
 [[nodiscard]] int podcache_write_status(buf *b, const pod_entry *e, bool counted_only);
 
 /* Every pod the cache holds, deleted ones kept for their files too, as one
  * apiserver-shaped Pod object a line -- UID, namespace, name, resourceVersion,
  * labels, annotations, owner, and what of its status has ended for good: the
- * phase of a pod that has ended, and the containers whose instance has
- * terminated, with its restartCount (podcache_write_status). What an agent
+ * phase of a pod that has ended, the containers whose instance has
+ * terminated, with its restartCount, and how instances ended
+ * (podcache_write_status). What an agent
  * writes down so that a pod deleted while it was not running, or before it
  * had read the last of the pod's files, is still known for them after a
  * restart. */

@@ -1,6 +1,7 @@
 #include "tailer.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -220,7 +221,7 @@ static bool emit_entry(tailer *t, entry *e)
      * head before it, and ship it as a record of its own. From the group's
      * start it reads the group again, whole, as the record delivered. */
     int self    = e->stream == LOG_STREAM_STDERR ? 1 : 0;
-    e->safe_end = e->end_offset;
+    e->safe_end = e->made ? e->start_offset : e->end_offset;
     for (int pi = 0; pi < 2; pi++) {
         if (pi == self && pi == t->closing_pi && e->end_offset == t->closing_end)
             continue;
@@ -1396,6 +1397,47 @@ bool tailer_flush(tailer *t, source *src)
         }
     }
     return true;
+}
+
+bool tailer_emit_end(tailer *t, source *src, uint64_t instance, const pod_termination *end)
+{
+    char msg[192], code[16], sig[16], count[24];
+    bool failed = end->exit_code != 0 || end->signal != 0;
+    int  clen   = snprintf(code, sizeof(code), "%d", (int)end->exit_code);
+    int  slen   = snprintf(sig, sizeof(sig), "%d", (int)end->signal);
+    int  rlen   = snprintf(count, sizeof(count), "%llu", (unsigned long long)instance);
+    int  mlen   = snprintf(msg, sizeof(msg), "container terminated%s%s (exit code %s%s%s, restart %s)",
+                           end->reason[0] ? ": " : "", end->reason, code,
+                           end->signal ? ", signal " : "", end->signal ? sig : "", count);
+    if (mlen < 0 || (size_t)mlen >= sizeof(msg))
+        mlen = (int)sizeof(msg) - 1;
+
+    log_field f[5];
+    uint32_t  n = 0;
+#define FIELD(k, v, vlen) ((log_field){ (k), sizeof(k) - 1, (v), (uint32_t)(vlen) })
+    f[n++] = FIELD("event", "container_terminated", sizeof("container_terminated") - 1);
+    if (end->reason[0])
+        f[n++] = FIELD("reason", end->reason, strlen(end->reason));
+    f[n++] = FIELD("exit_code", code, clen);
+    if (end->signal)
+        f[n++] = FIELD("signal", sig, slen);
+    f[n++] = FIELD("restart_count", count, rlen);
+#undef FIELD
+
+    entry e = {
+        .src          = src,
+        .ts_ns        = end->finished_s * UINT64_C(1000000000) + UINT64_C(999999999),
+        .start_offset = src->read_offset,
+        .end_offset   = src->read_offset + 1,
+        .stream       = failed ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
+        .msg          = msg,
+        .msg_len      = (size_t)mlen,
+        .made         = true,
+        .severity     = failed ? LOG_SEV_ERROR : LOG_SEV_INFO,
+        .fields       = f,
+        .field_count  = n,
+    };
+    return emit_entry(t, &e);
 }
 
 bool tailer_flush_eof(tailer *t, source *src)

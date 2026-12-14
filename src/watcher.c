@@ -11,6 +11,7 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dirread.h"
@@ -177,6 +178,10 @@ struct watcher {
     uint32_t cursor; /* round-robin start, so no file can starve another */
 
     bool        rescan_pending;
+    /* The pod cache's generation when the files were last asked whether
+     * their container has ended (note_finished), with
+     * input.termination_records. */
+    uint32_t    end_gen;
     bool        draining; /* see watcher_drain_begin() */
     /* A source stopped mid-read because its in-flight ring or a sink queue was
      * full. It has more to give the moment those records are released. */
@@ -248,6 +253,8 @@ struct watcher {
         metric *deleted_abandoned;
         metric *files_discovered;
         metric *files_retired;
+        metric *ends_said;
+        metric *ends_unknown;
         metric *scans;
         metric *inotify_events;
         metric *open_errors;
@@ -1087,10 +1094,34 @@ static bool log_instance(const char *name, uint64_t *out)
     return true;
 }
 
+/* The instance of its container that the file at `path` is the log of,
+ * where its name says: "<instance>.log", the file the instance writes to
+ * last. */
+static bool instance_of(const char *path, uint64_t *instance)
+{
+    const char *slash = path ? strrchr(path, '/') : nullptr;
+    return path && log_instance(slash ? slash + 1 : path, instance);
+}
+
 /* Whether the container writes no more, as far as the pod cache knows: its
  * pod has ended, or its instance has terminated. */
 /* Whether the instance of a container the file at `path` is written by --
  * "<instance>.log"; not known for a rotated one -- writes no more. */
+/* A file's stamp, and the time as the filesystem stamps files with it: the
+ * kernel's coarse clock, so that a file made after it was read here is not
+ * stamped before it. */
+static uint64_t stamp_ns(const struct timespec *ts)
+{
+    return (uint64_t)ts->tv_sec * 1000000000u + (uint64_t)ts->tv_nsec;
+}
+
+static uint64_t now_file_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME_COARSE, &ts);
+    return stamp_ns(&ts);
+}
+
 static bool container_finished(const watcher *w, const pod_identity *pod, const char *path)
 {
     if (!w->t.meta.finished || !pod->namespace_)
@@ -1381,7 +1412,19 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * kubelet keeps it -- a finished Job's for days -- and a node's new
      * containers would wait for those. Should it grow all the same, a later
      * look finds it longer than where it was read to, and opens it. */
-    if (offset >= (uint64_t)st->st_size && file_finished(w, path)) {
+    /* Unless it still owes the record of how its instance ended: read and
+     * acknowledged to its end by a run that stopped before that record was.
+     * It is opened for it, and closed once it is made or will not be. */
+    /* Or was never read and is as new as the setting: the empty log of an
+     * instance that could not be started, found when its status already
+     * says it ended. An older one is every silent init container the node
+     * has, of which turning the setting on says nothing. */
+    bool     owes_end = false;
+    uint64_t instance;
+    if (w->cfg.termination_records && instance_of(path, &instance))
+        owes_end = checkpoint_owes_end(w->cp, st->st_dev, st->st_ino, birth) ||
+                   (!recorded && stamp_ns(&st->st_mtim) >= checkpoint_ends_since(w->cp));
+    if (offset >= (uint64_t)st->st_size && file_finished(w, path) && !owes_end) {
         if (!recorded)
             hold_start(w, st, birth, offset, path);
         return;
@@ -1401,6 +1444,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
     src->outlived = outlived_at(w, path);
+    src->end_owed = w->cfg.termination_records && instance_of(path, &instance);
     char who[SOURCE_DESCRIBE_MAX];
     log_debug("watcher: tailing %s from offset %llu (%s)", source_describe(src, who, sizeof who),
               (unsigned long long)offset, path);
@@ -2054,6 +2098,20 @@ static void set_ahead(source *src, source *ahead)
     src->told_at = 0;
 }
 
+/* What will be written to no more. A file found finished is read once more
+ * to whatever end it has, as one newly superseded is. */
+static void note_finished(watcher *w)
+{
+    for (uint32_t i = 0; i < w->count; i++) {
+        source *src      = w->sources[i];
+        bool    finished = src->superseded || src->outlived ||
+                        container_finished(w, &src->pod, src->path);
+        if (finished && !src->finished && !src->retired && src->fd >= 0)
+            src->maybe_more = true;
+        src->finished = finished;
+    }
+}
+
 /* After a scan: each file's `ahead`, the latest file of its container written
  * before it that still owes anything, and whether a later instance has
  * started. A scan is where files are found, and a file found after a later
@@ -2109,17 +2167,7 @@ static void order_containers(watcher *w)
         }
     }
     free(by);
-
-    /* What will be written to no more. A file found finished is read once
-     * more to whatever end it has, as one newly superseded is. */
-    for (uint32_t i = 0; i < w->count; i++) {
-        source *src      = w->sources[i];
-        bool    finished = src->superseded || src->outlived ||
-                        container_finished(w, &src->pod, src->path);
-        if (finished && !src->finished && !src->retired && src->fd >= 0)
-            src->maybe_more = true;
-        src->finished = finished;
-    }
+    note_finished(w);
 }
 
 /* Whether src waits for the file its container wrote before it. Lets go of
@@ -2697,6 +2745,17 @@ static void on_scan_timer(void *ud)
  * runs the pass anyway. So the timer is set for the soonest of these, and not
  * at all when there is none: a node with nothing joined and nothing rotating
  * sleeps until something happens. */
+/* Whether the file is one whose end is still to be said: its container's
+ * live log, read as the rules have it. A rotated file is not its instance's
+ * last, a stop reads only what it owed, and a file the filter keeps out is
+ * not read at all. Its source is kept until it is said, or will not be; its
+ * descriptor is not, and the file is closed when any finished file is. */
+static bool end_awaited(const source *src)
+{
+    return src->end_owed && (src->end_gone || (src->finished && !src->retired)) &&
+           !src->compressed && !src->excluded && !src->forget_position && !src->read_failed;
+}
+
 static void arm_due(watcher *w, uint64_t now)
 {
     uint64_t due = UINT64_MAX;
@@ -2709,6 +2768,14 @@ static void arm_due(watcher *w, uint64_t now)
             due = src->idle_since_ms + w->cfg.rotated_linger_ms;
         if (src->fd < 0 && tailer_has_buffered(src) && now + WATCHER_TICK_MS < due)
             due = now + WATCHER_TICK_MS;
+        /* A file whose end is still to be said: until the wait for the pod's
+         * status is over, or for another try at a sink that was full. */
+        if (end_awaited(src) && spent(src) && !tailer_has_buffered(src)) {
+            uint64_t at = src->end_wait_ms ? src->end_wait_ms + w->cfg.end_wait_ms
+                                           : now + WATCHER_TICK_MS;
+            if (at < due)
+                due = at;
+        }
     }
     if (due == UINT64_MAX) {
         loop_timer_disarm(w->loop, w->due_timer);
@@ -2809,6 +2876,97 @@ static void checkpoint_stopped(watcher *w, source *src)
     checkpoint_stop(w->cp, src->dev, src->ino, src->birth_ns, src->path, &owed);
 }
 
+/* What became of a file a look did not find at its name. */
+typedef enum { GONE_NOT, GONE_ROTATED, GONE_DELETED } gone_how;
+
+/* A file a look did not find was renamed or deleted, and for the record of
+ * how its instance ended the two differ: the kubelet rotates a log by
+ * renaming it and the instance writes on in a new file of that name, where
+ * a log that is deleted -- a pod's, with the pod, within a second of its
+ * containers' end -- is the last its instance wrote. Deleted is no name and
+ * no link left. A rotated file the kubelet removed has left its name to the
+ * file the runtime opened before that; and one still at its name was missed
+ * by the look, and is neither. */
+static gone_how how_gone(source *src)
+{
+    if (src->end_gone)
+        return GONE_DELETED;
+    struct stat at;
+    if (lstat(src->path, &at) == 0)
+        return at.st_dev == src->dev && at.st_ino == src->ino ? GONE_NOT : GONE_ROTATED;
+    if (errno != ENOENT)
+        return GONE_NOT;
+    if (src->fd >= 0 && !src->unlinked)
+        return GONE_ROTATED;
+    src->end_gone = true;
+    return GONE_DELETED;
+}
+
+/* At the end of a file nothing will be written to again, the record of how
+ * its container's instance ended (input.termination_records), once: when
+ * the file is read to its end with nothing of it left to hand over -- open
+ * still, or closed with its last bytes let go -- and the pod's status says
+ * how. A status that has not said yet is waited for, for end_wait_ms; one
+ * that never will -- it has moved on to later instances, or the pod is gone
+ * -- is not, and the file then has no such record. Nothing later in the
+ * container's log waits for it. */
+static void say_end(watcher *w, source *src, uint64_t now)
+{
+    if (!src->end_owed)
+        return;
+    if (src->compressed || src->forget_position || (src->retired && src->excluded)) {
+        src->end_owed = false; /* not its instance's last file, or not read on */
+        return;
+    }
+    if (src->retired) {
+        gone_how how = how_gone(src);
+        if (how == GONE_ROTATED)
+            src->end_owed = false;
+        if (how != GONE_DELETED)
+            return;
+    }
+    /* What the file holds past a read that failed is read by a later look,
+     * and the record follows that. A deleted file has no later look. */
+    if (src->read_failed) {
+        if (src->end_gone) {
+            src->end_owed = false;
+            metric_inc(w->m.ends_unknown);
+        }
+        return;
+    }
+    /* A deleted log is written to no more, whatever its pod's status says
+     * by now. */
+    if (!(src->finished || src->end_gone) || src->excluded || !spent(src) ||
+        tailer_has_buffered(src))
+        return;
+
+    uint64_t        instance;
+    pod_termination end;
+    pod_end_known   known = POD_END_NEVER;
+    if (instance_of(src->path, &instance) && w->t.meta.terminated && src->pod.namespace_)
+        known = w->t.meta.terminated(w->t.meta.ud, &src->pod, instance, &end);
+    if (known == POD_END_KNOWN) {
+        if (!tailer_emit_end(&w->t, src, instance, &end)) {
+            src->end_wait_ms = 0; /* a full sink: offered again at the next tick */
+            return;
+        }
+        src->end_owed = false;
+        src->end_sent = true;
+        metric_inc(w->m.ends_said);
+        return;
+    }
+    if (!src->end_wait_ms)
+        src->end_wait_ms = now ? now : 1;
+    if (known == POD_END_NEVER || now - src->end_wait_ms >= w->cfg.end_wait_ms) {
+        char who[SOURCE_DESCRIBE_MAX];
+        log_debug("watcher: %s: its pod's status %s how the instance ended; no record of it",
+                  source_describe(src, who, sizeof(who)),
+                  known == POD_END_NEVER ? "will not say" : "has not said in time");
+        src->end_owed = false;
+        metric_inc(w->m.ends_unknown);
+    }
+}
+
 static void reap(watcher *w)
 {
     uint64_t now = now_mono_ms();
@@ -2858,6 +3016,7 @@ static void reap(watcher *w)
         if ((src->retired || src->finished) && src->fd >= 0 && src->eof && !src->maybe_more &&
             (src->join_active || tailer_last_line_open(src)))
             tailer_flush_eof(&w->t, src);
+        say_end(w, src, now);
 
         /* `eof` means the last read came back empty, which is not the same as
          * the file being finished: whoever holds the descriptor may write to
@@ -2924,7 +3083,9 @@ static void reap(watcher *w)
 
         /* Hold on until every record has been acknowledged, so the final
          * checkpoint for this inode reflects what actually shipped. */
-        if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
+        /* And until its end is said, or will not be (say_end). */
+        if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0 &&
+            !end_awaited(src)) {
             if (src->forget_position && src->revive) {
                 /* The rules can deliver from it again, and have since
                  * before its last records were acknowledged: reading
@@ -2963,6 +3124,17 @@ bool watcher_work(void *ud)
     }
     if (w->count == 0)
         return false;
+
+    /* An instance that has ended is said at its file's end as soon as its
+     * pod's status says so, and not at the next scan: the files are asked
+     * whenever the pods changed. */
+    if (w->cfg.termination_records && w->t.meta.generation) {
+        uint32_t gen = w->t.meta.generation(w->t.meta.ud);
+        if (gen != w->end_gen) {
+            w->end_gen = gen;
+            note_finished(w);
+        }
+    }
 
     /* A multiline group is normally closed by the next entry that starts one.
      * A container that falls silent right after a stack trace would leave it
@@ -3116,6 +3288,11 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->loop = loop;
     w->cfg  = *cfg;
     w->cp   = cp;
+    /* What a run with the setting on left owed is not owed with it off. */
+    if (!cfg->termination_records)
+        checkpoint_owe_no_ends(cp);
+    else
+        checkpoint_ends_begin(cp, now_file_ns());
 
     w->pods_dir = strdup(cfg->pods_dir);
     if (!w->pods_dir) {
@@ -3192,6 +3369,18 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         metrics_series(metrics_define("logagent_files_retired_total", METRIC_COUNTER,
                                       "Log files finished with and closed.", nullptr),
                        nullptr);
+    w->m.ends_said = metrics_series(
+        metrics_define("logagent_termination_records_total", METRIC_COUNTER,
+                       "Records made at the end of a container instance's log of how the "
+                       "instance ended (input.termination_records).",
+                       nullptr),
+        nullptr);
+    w->m.ends_unknown = metrics_series(
+        metrics_define("logagent_termination_records_unknown_total", METRIC_COUNTER,
+                       "Logs of ended container instances that got no such record: the pod's "
+                       "status did not say how the instance ended, in time or at all.",
+                       nullptr),
+        nullptr);
     w->m.scans = metrics_series(
         metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", nullptr),
         nullptr);
@@ -3344,8 +3533,31 @@ void watcher_free(watcher *w)
     free(w);
 }
 
+/* input.termination_records as it is now set: off, no file owes a record
+ * any more, in this run or on disk; on, every container's live log that is
+ * being read does from here. */
+static void set_termination_records(watcher *w, bool on)
+{
+    w->cfg.termination_records = on;
+    if (on)
+        checkpoint_ends_begin(w->cp, now_file_ns());
+    else
+        checkpoint_owe_no_ends(w->cp);
+    for (uint32_t i = 0; i < w->count; i++) {
+        source  *src = w->sources[i];
+        uint64_t instance;
+        src->end_owed = on && src->fd >= 0 && !src->retired && !src->compressed &&
+                        !src->end_sent && instance_of(src->path, &instance);
+        src->end_sent &= on; /* off, one that is on its way is not owed either */
+        src->end_wait_ms = 0;
+    }
+}
+
 void watcher_reconfigure(watcher *w, const watcher_config *cfg)
 {
+    if (cfg->termination_records != w->cfg.termination_records)
+        set_termination_records(w, cfg->termination_records);
+    w->cfg.end_wait_ms       = cfg->end_wait_ms;
     w->cfg.start_at_end      = cfg->start_at_end;
     w->cfg.max_open_files    = cfg->max_open_files;
     w->cfg.iteration_budget  = cfg->iteration_budget;
