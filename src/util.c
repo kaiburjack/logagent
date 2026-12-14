@@ -1255,37 +1255,39 @@ typedef struct {
 
 enum : uint8_t { GLOB_LIT, GLOB_ANY, GLOB_CLASS, GLOB_STAR };
 
-/* The pattern's positions, read as glob_backtrack reads them: a run of '*'
- * is one, an unclosed '[' and a trailing '\' are themselves. */
+/* The position of a pattern that begins at p, read as glob_backtrack reads
+ * it -- a run of '*' is one, an unclosed '[' and a trailing '\' are
+ * themselves -- and where the next one begins. */
+static const char *glob_unit_at(const char *p, glob_unit *u)
+{
+    if (*p == '*') {
+        *u = (glob_unit){ p, GLOB_STAR, 0 };
+        while (*p == '*')
+            p++;
+        return p;
+    }
+    if (*p == '?') {
+        *u = (glob_unit){ p, GLOB_ANY, 0 };
+        return p + 1;
+    }
+    const char *end = *p == '[' ? class_end(p) : nullptr;
+    if (end) {
+        *u = (glob_unit){ p, GLOB_CLASS, 0 };
+        return end;
+    }
+    if (*p == '\\' && p[1]) {
+        *u = (glob_unit){ p, GLOB_LIT, (uint8_t)p[1] };
+        return p + 2;
+    }
+    *u = (glob_unit){ p, GLOB_LIT, (uint8_t)*p };
+    return p + 1;
+}
+
 static size_t glob_units(const char *p, glob_unit *u)
 {
     size_t m = 0;
-    while (*p) {
-        if (*p == '*') {
-            u[m++] = (glob_unit){ p, GLOB_STAR, 0 };
-            while (*p == '*')
-                p++;
-            continue;
-        }
-        if (*p == '?') {
-            u[m++] = (glob_unit){ p, GLOB_ANY, 0 };
-            p++;
-            continue;
-        }
-        const char *end = *p == '[' ? class_end(p) : nullptr;
-        if (end) {
-            u[m++] = (glob_unit){ p, GLOB_CLASS, 0 };
-            p      = end;
-            continue;
-        }
-        if (*p == '\\' && p[1]) {
-            u[m++] = (glob_unit){ p, GLOB_LIT, (uint8_t)p[1] };
-            p += 2;
-            continue;
-        }
-        u[m++] = (glob_unit){ p, GLOB_LIT, (uint8_t)*p };
-        p++;
-    }
+    while (*p)
+        p = glob_unit_at(p, &u[m++]);
     return m;
 }
 
@@ -1523,6 +1525,150 @@ bool line_error_led(const char *s, size_t len)
 bool glob_match(const char *pattern, const char *s)
 {
     return glob_match_n(pattern, s, strlen(s));
+}
+
+/* How likely a byte is to be met in a log line, as a rank: the byte of a
+ * piece that is searched for is the one met least, so that most of the line
+ * is passed sixteen bytes a step. Nothing depends on it but the time. */
+static unsigned glob_byte_rank(unsigned char c)
+{
+    if (c == ' ' || c == 'e' || c == 't' || c == 'a' || c == 'o' || c == 'i' || c == 'n' ||
+        c == 's' || c == 'r')
+        return 0;
+    if ((c >= 'a' && c <= 'z') || c == '"' || c == ':' || c == ',' || c == '=' || c == '.' ||
+        c == '-' || c == '_' || c == '/')
+        return 1;
+    if (c >= '0' && c <= '9')
+        return 2;
+    return 3;
+}
+
+bool glob_plan_make(glob_plan *g, arena *a, const char *pattern)
+{
+    *g = (glob_plan){ .pattern = pattern, .kind = GLOB_PLAN_GENERAL };
+
+    /* What the pattern is made of: text and stars only, or more. */
+    size_t    stars = 0, text = 0;
+    glob_unit u;
+    for (const char *p = pattern; *p;) {
+        p = glob_unit_at(p, &u);
+        if (u.kind == GLOB_ANY || u.kind == GLOB_CLASS)
+            return true;
+        if (u.kind == GLOB_STAR)
+            stars++;
+        else
+            text++;
+    }
+    if (stars > UINT16_MAX)
+        return true;
+
+    /* The text with its escapes taken out, a piece after a piece, and the
+     * pieces between two stars each: there is one fewer of those than there
+     * are stars. */
+    char       *bytes = arena_alloc(a, text + 1);
+    glob_piece *mid   = stars > 1 ? arena_calloc(a, (stars - 1) * sizeof(*mid)) : nullptr;
+    if (!bytes || (stars > 1 && !mid))
+        return false;
+
+    size_t at = 0, piece = 0, seen = 0, from = 0;
+    for (const char *p = pattern;; ) {
+        bool end = *p == '\0';
+        if (!end)
+            p = glob_unit_at(p, &u);
+        if (!end && u.kind == GLOB_LIT) {
+            bytes[at++] = (char)u.lit;
+            continue;
+        }
+        /* A star, or the end: the piece before it is whole. */
+        size_t len = at - from;
+        if (seen == 0) {
+            g->head     = bytes + from;
+            g->head_len = (uint32_t)len;
+        }
+        if (end && seen > 0) {
+            g->tail     = bytes + from;
+            g->tail_len = (uint32_t)len;
+        } else if (seen > 0 && len > 0 && piece + 1 < stars) {
+            /* Between two stars, of which there is one fewer than stars. */
+            glob_piece *m = &mid[piece++];
+            m->s          = bytes + from;
+            m->len        = (uint32_t)len;
+            for (size_t k = 1; k < len; k++)
+                if (glob_byte_rank((unsigned char)m->s[k]) >
+                    glob_byte_rank((unsigned char)m->s[m->at]))
+                    m->at = (uint32_t)k;
+        }
+        if (end)
+            break;
+        from = at;
+        seen++;
+    }
+    bytes[at] = '\0';
+    if (!g->tail)
+        g->tail = bytes + at;
+    g->mid       = mid;
+    g->mid_count = (uint16_t)piece;
+    g->min_len   = at;
+    if (stars == 0)
+        g->kind = GLOB_PLAN_EXACT;
+    else if (at == 0)
+        g->kind = GLOB_PLAN_ALL;
+    else if (stars == 1 && g->head_len == at)
+        g->kind = GLOB_PLAN_BEGINS;
+    else
+        g->kind = GLOB_PLAN_PIECES;
+    return true;
+}
+
+/* The first place the piece is at in [p, end), or nullptr; *spent is the
+ * bytes compared at places it was not, and past `budget` the answer is
+ * nullptr with *spent above it. */
+static const char *glob_piece_find(const glob_piece *m, const char *p, const char *end,
+                                   size_t *spent, size_t budget)
+{
+    if ((size_t)(end - p) < m->len)
+        return nullptr;
+    const unsigned char c     = (unsigned char)m->s[m->at];
+    const char         *q     = p + m->at;
+    const char         *q_end = end - (m->len - 1 - m->at);
+    while (q < q_end) {
+        const char *hit = mem_find(q, c, (size_t)(q_end - q));
+        if (!hit)
+            return nullptr;
+        if (mem_eq(hit - m->at, m->s, m->len))
+            return hit - m->at;
+        *spent += m->len;
+        if (*spent > budget)
+            return nullptr;
+        q = hit + 1;
+    }
+    return nullptr;
+}
+
+bool glob_plan_match_pieces(const glob_plan *g, const char *s, size_t n)
+{
+    if (g->kind != GLOB_PLAN_PIECES)
+        return glob_match_n(g->pattern, s, n);
+
+    if (n < g->min_len || !mem_eq(s, g->head, g->head_len) ||
+        !mem_eq(s + n - g->tail_len, g->tail, g->tail_len))
+        return false;
+
+    /* Each piece at the first place it fits after the one before: text has
+     * one way to match, so the first place leaves the most for the rest.
+     * Spent like the backtracking is, and past that the pattern is matched
+     * the way one that costs is. */
+    const char *p      = s + g->head_len;
+    const char *end    = s + n - g->tail_len;
+    size_t      spent  = 0;
+    size_t      budget = n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
+    for (uint16_t i = 0; i < g->mid_count; i++) {
+        p = glob_piece_find(&g->mid[i], p, end, &spent, budget);
+        if (!p)
+            return spent > budget && glob_match_n(g->pattern, s, n);
+        p += g->mid[i].len;
+    }
+    return true;
 }
 
 bool parse_size(const char *s, uint64_t *out_bytes)

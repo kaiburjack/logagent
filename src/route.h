@@ -82,6 +82,13 @@ typedef struct pod_meta {
      * something per file rather than per record compares this instead of
      * looking the answer up a hundred thousand times a second. Optional. */
     uint32_t (*generation)(void *ud);
+    /* A number that stays what it is for as long as nothing the cache says
+     * of this one pod changes -- whether it is known, its labels, its
+     * annotations, its owner, its namespace's labels -- where `generation`
+     * moves with every pod's. For what is made of one pod's metadata and
+     * costs something to make: asked once the generation has moved, and
+     * not for every record. Optional. */
+    uint64_t (*changed)(void *ud, const pod_identity *id);
     /* Whether the container's instance `instance` -- the kubelet's restart
      * count, which names its file, "<instance>.log"; POD_INSTANCE_UNKNOWN for
      * one not known -- writes no more: its pod has ended, Succeeded or
@@ -203,6 +210,8 @@ match_result expr_eval(const expr *e, const route_input *in, const pod_meta *met
  * asked for the same reasons. */
 bool expr_is_file_scoped(const expr *e);
 bool expr_needs_meta(const expr *e);
+/* Whether it asks anything of the pod: by its names, or of the pod cache. */
+bool expr_names_pod(const expr *e);
 /* Whether it asks about a label of the pod's namespace. */
 bool expr_needs_namespaces(const expr *e);
 
@@ -226,6 +235,11 @@ bool match_rule_is_specific(const match_rule *m);
 /* True when the rule needs the pod cache. Used to warn at startup about a
  * filter that cannot do anything yet. */
 bool match_rule_needs_meta(const match_rule *m);
+
+/* True when the rule asks anything of the pod a file belongs to -- its
+ * namespace, its name, its container, or what the pod cache says of it. A
+ * rule that does not is the same rule for every file. */
+bool match_rule_names_pod(const match_rule *m);
 
 /* Path-derived conditions only; ignores everything else. */
 bool match_rule_matches_path(const match_rule *m, const pod_identity *id);

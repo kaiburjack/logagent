@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cond.h"
 #include "log.h"
 #include "route.h"
 #include "util.h"
@@ -114,6 +115,10 @@ struct expr {
             double       lit_num;
             bool         lit_sev_ok;
             log_severity lit_sev;
+            /* A test of the record itself -- its stream, severity, a field
+             * or the message -- as the program of a file takes it; null for
+             * a test of the pod. See cond.h. */
+            struct expr_leaf *leaf;
         } test;
     } u;
     /* The text this whole expression was parsed from, on the root node only.
@@ -121,6 +126,14 @@ struct expr {
      * rather than reconstructing it. */
     const char *text;
 };
+
+struct expr_leaf {
+    cond_leaf  leaf;
+    glob_plan  glob;
+    cond_order order;
+};
+
+static bool leaves_make(arena *a, struct expr *e);
 
 /* ------------------------------------------------------------------ lex -- */
 
@@ -575,7 +588,7 @@ expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errca
     }
 
     e->text = arena_strndup(a, text, len);
-    if (!e->text) {
+    if (!e->text || !leaves_make(a, e)) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
         return nullptr;
@@ -603,6 +616,23 @@ bool expr_needs_meta(const expr *e)
     case EX_TEST:
         return e->u.test.acc == ACC_LABEL || e->u.test.acc == ACC_ANNOTATION ||
                e->u.test.acc == ACC_NS_LABEL || e->u.test.acc == ACC_OWNER;
+    }
+    return false;
+}
+
+bool expr_names_pod(const expr *e)
+{
+    if (!e)
+        return false;
+    switch (e->kind) {
+    case EX_OR:
+    case EX_AND:
+        return expr_names_pod(e->u.bin.l) || expr_names_pod(e->u.bin.r);
+    case EX_NOT:
+        return expr_names_pod(e->u.un);
+    case EX_TEST:
+        return e->u.test.acc != ACC_STREAM && e->u.test.acc != ACC_SEVERITY &&
+               e->u.test.acc != ACC_FIELD && e->u.test.acc != ACC_MSG;
     }
     return false;
 }
@@ -672,7 +702,7 @@ static match_result not3(match_result a)
     return MATCH_UNKNOWN;
 }
 
-static bool value_number(const char *s, size_t len, double *out)
+bool expr_value_number(const char *s, size_t len, double *out)
 {
     if (!s || len == 0 || len >= EXPR_NUM_MAX)
         return false;
@@ -699,7 +729,7 @@ static bool compare(const struct expr *e, const char *val, size_t len)
 
     int cmp;
     double v;
-    if (e->u.test.lit_num_ok && value_number(val, len, &v)) {
+    if (e->u.test.lit_num_ok && expr_value_number(val, len, &v)) {
         cmp = v < e->u.test.lit_num ? -1 : v > e->u.test.lit_num ? 1 : 0;
     } else {
         size_t llen = strlen(e->u.test.lit);
@@ -802,6 +832,132 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
     if (!v)
         return absent_satisfies(e) ? MATCH_YES : MATCH_NO;
     return compare(e, v, strlen(v)) ? MATCH_YES : MATCH_NO;
+}
+
+/* ------------------------------------------------------------ for a file --
+ *
+ * See cond.h. A test of the record is written down once, when the
+ * expression is parsed; what is asked of the pod is answered for each file,
+ * by the evaluator above and no other. */
+
+static bool of_the_record(accessor acc)
+{
+    return acc == ACC_STREAM || acc == ACC_SEVERITY || acc == ACC_FIELD || acc == ACC_MSG;
+}
+
+static bool leaf_make(arena *a, struct expr *e)
+{
+    if (!of_the_record(e->u.test.acc))
+        return true;
+    struct expr_leaf *lf = arena_calloc(a, sizeof(*lf));
+    if (!lf)
+        return false;
+    e->u.test.leaf = lf;
+    cond_leaf *l   = &lf->leaf;
+
+    if (e->u.test.acc == ACC_STREAM || e->u.test.acc == ACC_SEVERITY) {
+        /* Two streams and eight severities: the answer for each of them. */
+        l->on = COND_ON_BITS;
+        for (unsigned st = 0; st < 2; st++) {
+            log_stream  stream = st ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT;
+            const char *name   = log_stream_name(stream);
+            for (unsigned sev = 0; sev <= LOG_SEV_FATAL; sev++) {
+                bool holds = e->u.test.acc == ACC_STREAM
+                                 ? compare(e, name, strlen(name))
+                                 : compare_severity(e, (log_severity)sev);
+                if (holds)
+                    l->bits |= (uint16_t)(1u << cond_bit(stream, (log_severity)sev));
+            }
+        }
+        return true;
+    }
+
+    l->on = e->u.test.acc == ACC_MSG ? COND_ON_MSG : COND_ON_FIELD;
+    if (e->u.test.acc == ACC_FIELD) {
+        size_t key_len = strlen(e->u.test.key);
+        l->key         = e->u.test.key;
+        l->key_len     = (uint16_t)key_len;
+        l->unfit       = key_len > UINT16_MAX;
+    }
+    switch (e->u.test.op) {
+    case OP_PRESENT:
+        l->is = COND_IS_PRESENT;
+        break;
+    case OP_EQ:
+    case OP_NE:
+        if (!glob_plan_make(&lf->glob, a, e->u.test.lit))
+            return false;
+        /* A pattern every value matches asks only whether there is one. */
+        l->is       = lf->glob.kind == GLOB_PLAN_ALL ? COND_IS_PRESENT : COND_IS_GLOB;
+        l->u.glob   = &lf->glob;
+        l->inverted = e->u.test.op == OP_NE;
+        l->absent   = absent_satisfies(e);
+        break;
+    default:
+        lf->order = (cond_order){
+            .lit     = e->u.test.lit,
+            .lit_len = (uint32_t)strlen(e->u.test.lit),
+            .op      = e->u.test.op == OP_LT   ? COND_LT
+                       : e->u.test.op == OP_LE ? COND_LE
+                       : e->u.test.op == OP_GT ? COND_GT
+                                               : COND_GE,
+            .num_ok  = e->u.test.lit_num_ok,
+            .num     = e->u.test.lit_num,
+        };
+        l->is      = COND_IS_ORDER;
+        l->u.order = &lf->order;
+        break;
+    }
+    return true;
+}
+
+static bool leaves_make(arena *a, struct expr *e)
+{
+    switch (e->kind) {
+    case EX_OR:
+    case EX_AND:
+        return leaves_make(a, e->u.bin.l) && leaves_make(a, e->u.bin.r);
+    case EX_NOT:
+        return leaves_make(a, e->u.un);
+    case EX_TEST:
+        return leaf_make(a, e);
+    }
+    return true;
+}
+
+cond_ref expr_residual(const expr *e, bool met, const pod_identity *id, const pod_meta *meta,
+                       cond_build *b)
+{
+    if (!e)
+        return met ? COND_TRUE : COND_FALSE;
+
+    switch (e->kind) {
+    case EX_OR:
+    case EX_AND: {
+        /* Met, an `and` wants both met and an `or` either; unmet, an `and`
+         * wants either unmet and an `or` both. Where the left settles it
+         * the right is not looked at, as it is not when one is evaluated. */
+        bool     both = (e->kind == EX_AND) == met;
+        cond_ref l    = expr_residual(e->u.bin.l, met, id, meta, b);
+        if (l == (both ? COND_FALSE : COND_TRUE))
+            return l;
+        cond_ref r = expr_residual(e->u.bin.r, met, id, meta, b);
+        return both ? cond_both(b, l, r) : cond_either(b, l, r);
+    }
+    case EX_NOT:
+        return expr_residual(e->u.un, !met, id, meta, b);
+    case EX_TEST:
+        break;
+    }
+
+    if (e->u.test.leaf)
+        return cond_test(b, &e->u.test.leaf->leaf, !met);
+
+    /* Of the pod: answered now, for every record of the file. One that
+     * cannot be answered yet is neither met nor unmet. */
+    route_input  in = { .id = id };
+    match_result r  = eval_test(e, &in, meta);
+    return r == (met ? MATCH_YES : MATCH_NO) ? COND_TRUE : COND_FALSE;
 }
 
 match_result expr_eval(const expr *e, const route_input *in, const pod_meta *meta)

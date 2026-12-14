@@ -282,6 +282,7 @@ void source_release(source *src)
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
     free(src->fields);
+    free(src->edit);
     free(src); /* the path lives in this block */
 }
 
@@ -376,6 +377,29 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
     *slot       = copy;
     src->serial = next_serial();
     return true;
+}
+
+bool source_edit_stale(source *src, const struct pod_meta *meta, uint32_t tables)
+{
+    if (src->edit_tables != tables) {
+        src->edit_tables = tables;
+        return true;
+    }
+    if (!src->edit_asked)
+        return false;
+    uint32_t gen = meta && meta->generation ? meta->generation(meta->ud) : 0;
+    if (src->edit_meta_gen == gen)
+        return false;
+    /* Something in the cache changed, and that is looked into once. */
+    src->edit_meta_gen = gen;
+    return !meta || !meta->changed || meta->changed(meta->ud, &src->pod) != src->edit_pod;
+}
+
+void source_edit_made(source *src, const struct pod_meta *meta, bool asked)
+{
+    src->edit_asked    = asked;
+    src->edit_meta_gen = asked && meta && meta->generation ? meta->generation(meta->ud) : 0;
+    src->edit_pod      = asked && meta && meta->changed ? meta->changed(meta->ud, &src->pod) : 0;
 }
 
 void source_resolve_workload(source *src, const struct pod_meta *meta,

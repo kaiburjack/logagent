@@ -97,6 +97,12 @@ redact:                        # masking off unless keys or shapes are given
       keys: []                 # this workload's business is secrets
       shapes: []
 
+edit:                          # no rules unless written: see "Editing fields"
+  - match: { namespace: payments }
+    remove: [card_hint, "debug_*"]
+    rename: { lvl: level }
+    set: { team: payments }
+
 sinks:
   - { name: dev, type: stdout, path: "-" }
   - name: loki
@@ -2596,6 +2602,122 @@ values are counted by `logagent_redactions_total`, which carries the workload la
 `enrich.workload_metrics` is on: "which workload is leaking secrets into its logs" is the
 question this section exists to make answerable. Per-application redaction through LogConfig
 resources is a planned follow-up; today the section lives in the ConfigMap alone.
+
+## Editing fields
+
+`edit:` changes the fields of a record before it is routed: a field is removed, renamed, or
+set. It is for the fields nobody wants to pay to store, the ones two teams spell differently,
+and the constant a dashboard wants on every record of one workload.
+
+```yaml
+edit:
+  - remove: [trace_flags, "debug_*"]          # every record, of every pod
+  - match: { namespace: payments }
+    remove: [card_hint]
+    rename: { lvl: level }
+    set: { team: payments }
+  - match: { where: "code >= 500 && path = /api/*" }
+    set: { failed: "1" }
+```
+
+| key | |
+|---|---|
+| `match` | a [match block](#match-blocks), with everything a route can test: the pod's names, its labels, annotations, owner and its namespace's labels, the record's stream, severity, fields and message, and a `where:` expression. Left out, the rule applies to every record |
+| `remove` | a list of field names, or of globs over names: `"debug_*"` removes every field whose name begins so |
+| `rename` | `old: new`. A record with no field `old` is left as it is. One that already has a field `new` loses it to the renamed one: no record has two fields of one name |
+| `set` | `name: value`. The value is the text written, not an expression, and a field already there has its value replaced |
+
+A rule has at least one of `remove`, `rename` and `set`.
+
+**Every rule that matches is applied, in the order written**, each to the record as the rules
+before it left it. So a rule can test a field an earlier rule set, and a field an earlier rule
+removed is gone for the rules after it. Within one rule the order is fixed: `remove`, then
+`rename`, then `set`.
+
+**The fields are the ones lifted out of the line** by a parser (see [Parsing](#parsing)), and
+whatever a rule before set. The message, the severity, the timestamp and what the sinks write
+about the pod -- its namespace, its labels,
+[`enrich.fields`](#more-of-a-pod-on-every-record) -- are not fields in this sense and are not
+edited here. With `parse.json.lift_fields: false` there is nothing to edit but what the rules
+themselves set.
+
+**Edits run after redaction and before routing.** A rule sees a masked value as `[REDACTED]`
+and never the secret. A route's `field:` condition, its `where:` and a sink's `label_fields`
+see the fields as the rules left them, which is what makes "mark it here, route on the mark
+there" work:
+
+```yaml
+edit:
+  - match: { message: "*healthz*" }
+    set: { probe: "1" }
+routes:
+  - { match: { field: "probe=1" }, action: drop }
+  - { match: {}, sinks: [loki] }
+```
+
+**A condition about a pod that is not known yet does not hold.** A rule that names a label, an
+annotation, an owner or a namespace's label applies to a pod's records once the pod cache
+knows the pod -- as a route does -- and until then the record goes on without that rule's
+changes. Rules that name only the record, or the namespace, pod and container names, wait for
+nothing.
+
+**The limits are checked when the file is loaded.** At most 1024 rules, and at most 64
+removals, renames and sets in one of them. A name is 1 to 128 bytes with no control character
+in it, and a value that is set is no longer than `parse.json.max_field_bytes`. A record holds
+128 fields, so the distinct fields the rules set and `parse.json.max_fields` have to come to
+128 at most together -- which is what lets a `set` always find room.
+
+`logagent_fields_edited_total` counts the fields removed, renamed and set on records that went
+on to a sink, and carries the workload labels when `enrich.workload_metrics` is on. The section
+is read again by a reload, and applies from the next line of a file already being read. It
+lives in the ConfigMap alone: a LogConfig resource does not carry edit rules.
+
+### What the rules cost
+
+The rules are not walked as they are written, one after another, for every record. They are
+made into a small program, and a record is run through that.
+
+- **A program for each file, with its pod as a constant.** What a rule says of the namespace,
+  the pod, the container, the labels, the annotations, the owner and the namespace's labels is
+  decided when the program is made. A rule the pod cannot meet is not in the file's program,
+  and one it always meets has no test left in it. Of 300 rules written for thirty teams, a file
+  runs its own few; a file no rule is about runs nothing.
+- **One program for every file, where no rule names a pod.** `remove: [trace_flags]` for
+  everybody is made once when the configuration is loaded, and no file keeps a copy.
+- **Made again only for a reason.** When the rules change. And, for a program whose making
+  asked the pod cache anything, when that pod changes -- its labels, its annotations, its
+  namespace's labels -- and not when some other pod on the node does. A file in `shop` whose
+  only label rules are `payments`' never asked, and is never made again for a pod.
+
+Inside a program, a record pays for what it can still decide:
+
+- The record's fields are gone through once, for every name any rule asks about; what is
+  removed from every record is removed in that same pass.
+- A field compared with one value after another -- a hundred rules, each for one `logger` --
+  is looked up among them once.
+- What an earlier test settled is not asked again. After `code >= 500` held, `code >= 400` is
+  not tested and `code < 300` is known to fail; after `path=/api/*` failed, `path=/api/v1/*`
+  is passed over. The same goes for a field a rule before removed or set.
+- Rules for another stream or severity cost one comparison together.
+
+Measured as instructions a record, under callgrind with the builder's compiler, on records
+of twelve fields:
+
+| rules | by the program | applied as written |
+|---|---|---|
+| 6, all of other pods | 0 | 1448 |
+| 1: two names removed | 293 | 412 |
+| 1: a removal, a rename and a set | 653 | 1009 |
+| 1: a severity, a number and a message pattern | 274 | 1016 |
+| 8 with conditions on fields | 1289 | 3936 |
+| 300, six of them this pod's | 1159 | 53671 |
+| 40 under one condition | 436 | 10838 |
+| 100, each for one value of a field | 698 | 48761 |
+| 5 removing 200 names | 449 | 21487 |
+
+Making a program costs from two thousand instructions to a few hundred thousand, the long
+tables of rules about one field the most, and it is paid when the rules or the pod change, not
+for a record. `tools/perf/bench/edit/cg.sh` is the measurement.
 
 ## Filtering which files are read
 

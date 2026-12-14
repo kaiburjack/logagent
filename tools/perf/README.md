@@ -67,6 +67,12 @@ binary on it: absolute numbers move with the workstation's load.
   between runs: alternate the two builds, three pairs at least. For where the
   time goes on the workstation, `sample <pid> 6` while it runs with many
   rounds gives deflate.c lines.
+- `edit/cg.sh [tag]` (builder, after `make`) -- instructions a record for the
+  edit rules, per scenario of `edit/bench.c`: the file's program, the same
+  rules written out by hand in C where bench.c has them (what machine code
+  made for the rules could come to), the rules applied as they are written,
+  and what making the program costs. `edit/cg.sh <tag> <scenario> [mode]`
+  says where one scenario's go, by function.
 - `parse-diff/run.sh [rev] [arch] [secs]` -- differential fuzzer: `parse_line`
   at a revision against the tree's, every field compared, under ASan.
 - `size/variants.sh [arch...]` (builder) -- the release binary, and beside it

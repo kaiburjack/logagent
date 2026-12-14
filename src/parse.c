@@ -4,11 +4,6 @@
 
 #include "json.h"
 
-/* Applied to keys as well as values: a key long enough to matter is not a key,
- * it is a payload someone put in the wrong place. */
-static constexpr int MAX_KEY_BYTES = 128;
-/* Appended to a value that had to be cut, so a reader can tell. */
-
 void parse_config_defaults(json_parse_config *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -461,7 +456,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             if (!lifting)
                 continue;
             bool null = v->kind == JSON_NULL;
-            if (out->field_count >= max || key_len == 0 || key_len > MAX_KEY_BYTES) {
+            if (out->field_count >= max || key_len == 0 || key_len > PARSE_MAX_KEY_BYTES) {
                 /* Left out, and the record says so -- unless it is a null,
                  * which would not have been a field anyway: see below. */
                 out->lift_incomplete |= !(null && !cfg->lift_nulls);

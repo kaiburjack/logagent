@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "edit.h"
 #include "log.h"
 #include "loop.h"
 #include "metrics.h"
@@ -19,6 +20,7 @@ enum {
     PM_TEXT,
     PM_FIELDS,
     PM_REDACTIONS,
+    PM_EDITS,
     PM_DROPPED_RULE,
     PM_DROPPED_UNROUTED,
     PM_DROPPED_OOM,
@@ -63,6 +65,16 @@ struct pipeline {
     route_table merged;
     route_rule *merge_buf;
     uint32_t    merge_cap;
+    /* Where a file's edit program is made before it is the file's. */
+    edit_work   edit_work;
+    /* The one program of every file, where no edit rule asks anything of a
+     * pod (edit_table.per_file): made once for the rules of generation
+     * edit_common_tables, and no file keeps one of its own. Steps as a
+     * file's has them: 1 does nothing, 0 could not be made. */
+    cond_insn *edit_common;
+    uint32_t   edit_common_tables;
+    uint16_t   edit_common_steps;
+    uint16_t   edit_common_room;
     /* Moved on every rebuild of `merged`, and by a change of pod metadata
      * source: what each file's memo of the rules its records can match is
      * good for. Never 0, which a file with no memo yet carries. */
@@ -559,6 +571,10 @@ pipeline *pipeline_new(void)
         metrics_definev("logagent_redactions_total", METRIC_COUNTER,
                         "Sensitive values masked out of records before delivery.", W,
                         SOURCE_LABEL_COUNT);
+    p->fam[PM_EDITS] =
+        metrics_definev("logagent_fields_edited_total", METRIC_COUNTER,
+                        "Fields of records removed, renamed or set by the edit rules.", W,
+                        SOURCE_LABEL_COUNT);
 
     /* This one is about the agent rather than about a workload. */
     p->self_skipped = metrics_series(
@@ -629,6 +645,8 @@ void pipeline_free(pipeline *p)
     buf_free(&p->rendered);
     buf_free(&p->redacted);
     free(p->merge_buf);
+    edit_work_free(&p->edit_work);
+    free(p->edit_common);
     free(p);
 }
 
@@ -1025,6 +1043,8 @@ bool pipeline_needs_pod_metadata(const pipeline *p)
         if (match_rule_needs_meta(&p->cfg->routes.rules[i].match))
             return true;
     }
+    if (p->cfg->edit.needs_meta)
+        return true;
     uint32_t            cn = 0;
     const collect_rule *cr = config_logconfig_collect(p->lc, &cn);
     for (uint32_t i = 0; i < cn; i++) {
@@ -1168,6 +1188,64 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
             return &t->rules[i];
     }
     return nullptr;
+}
+
+/* The program just made, kept in `*at`, a block of `*room` steps that is
+ * grown for it. The number of steps: 0, the rules as they are written,
+ * when there is no memory for it. */
+static uint16_t edits_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
+{
+    /* One step is the end, and nothing before it: no rule applies, which is
+     * most files, and there is nothing to keep. */
+    if (n <= 1)
+        return n;
+    if (n > *room) {
+        cond_insn *grown = realloc(*at, (size_t)n * sizeof(*grown));
+        if (!grown)
+            return 0;
+        *at   = grown;
+        *room = n;
+    }
+    memcpy(*at, p->edit_work.prog, (size_t)n * sizeof(**at));
+    return n;
+}
+
+/* The edit program a record of this file is run through, and into *steps
+ * how many steps it has. Rules that ask nothing of a pod are one program,
+ * made when they change and every file's; any others are a program of the
+ * file's own, made when its records first need it and again when the rules
+ * change or what it was made of -- what the cache says of its pod -- does.
+ * Kept by the file and not as "the last file's": records come from every
+ * file in turn. */
+static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
+{
+    const edit_table *t = &p->cfg->edit;
+    if (!t->per_file) {
+        if (p->edit_common_tables != p->merged_gen) {
+            static const pod_identity NO_POD = { 0 };
+            p->edit_common_tables            = p->merged_gen;
+            p->edit_common_steps =
+                edits_kept(p, edit_program(t, &NO_POD, &p->meta, &p->edit_work), &p->edit_common,
+                           &p->edit_common_room);
+        }
+        /* What the file had of its own, under rules that named pods. */
+        if (src->edit_room) {
+            free(src->edit);
+            src->edit        = nullptr;
+            src->edit_room   = 0;
+            src->edit_steps  = 0;
+            src->edit_tables = 0;
+        }
+        *steps = p->edit_common_steps;
+        return p->edit_common;
+    }
+    if (source_edit_stale(src, &p->meta, p->merged_gen)) {
+        src->edit_steps = edits_kept(p, edit_program(t, &src->pod, &p->meta, &p->edit_work),
+                                     &src->edit, &src->edit_room);
+        source_edit_made(src, &p->meta, p->edit_work.asked_pod);
+    }
+    *steps = src->edit_steps;
+    return src->edit;
 }
 
 /* Which document a matched rule came from, counted once per record that
@@ -1394,6 +1472,23 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg         = pl.msg ? pl.msg : (e->msg ? e->msg : ""),
         .msg_len     = pl.msg ? pl.msg_len : e->msg_len,
     };
+
+    /* The edit rules, after masking and before routing: a rule sees what
+     * masking left, and a route sees the fields the sinks will. What a rule
+     * sets or renames points into the configuration, which outlives this
+     * call; the record made below copies it. */
+    uint32_t lifted = pl.field_count;
+    uint32_t edited = 0;
+    if (p->cfg->edit.count) {
+        uint16_t         steps;
+        const cond_insn *prog = edits_for(p, e->src, &steps);
+        if (steps > 1)
+            edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain);
+        else if (steps == 0)
+            edited = edit_apply(&p->cfg->edit, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
+                                &pl.keys_plain);
+        pl.field_count = in.field_count;
+    }
     /* The pod's own answer stands in for the table's, whatever the table
      * would have said -- a rule that drops, a rule that delivers, or no rule
      * at all. That is what pipeline_routes_nowhere() promises about a file
@@ -1476,9 +1571,11 @@ bool pipeline_emit(void *ud, const entry *e)
     /* Fields are fields whoever lifted them, so this one stays merged. Only
      * its help text was claiming otherwise. */
     if (pl.matched)
-        metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
+        metric_add(pm(p, e->src, PM_FIELDS), lifted);
     if (masked)
         metric_add(pm(p, e->src, PM_REDACTIONS), masked);
+    if (edited)
+        metric_add(pm(p, e->src, PM_EDITS), edited);
 
     record_spec spec = {
         .src         = e->src,

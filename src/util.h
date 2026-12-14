@@ -424,6 +424,45 @@ bool glob_match_linear(const char *pattern, const char *s, size_t n);
 /* Frees the automata glob_match_n keeps, on the way out. */
 void glob_cache_free(void);
 
+/* A pattern read once, for one that is matched on every record. Most of the
+ * patterns people write are text between stars -- "kube-*", "*timeout*",
+ * "exact" -- and such a pattern is a comparison at either end and a search
+ * for each piece between: the line is passed sixteen bytes a step where
+ * glob_match_n reads the pattern again for each of its bytes. A pattern
+ * with a '?' or a bracket expression is matched by glob_match_n; the answer
+ * is glob_match_n's for every pattern and every subject, and no pattern
+ * costs more here than it does there. */
+typedef struct {
+    const char *s;
+    uint32_t    len;
+    uint32_t    at; /* the byte of it that is searched for */
+} glob_piece;
+
+enum : uint8_t {
+    GLOB_PLAN_GENERAL, /* as glob_match_n has it */
+    GLOB_PLAN_ALL,     /* stars only: every subject */
+    GLOB_PLAN_EXACT,   /* no star: the subject is `head` */
+    GLOB_PLAN_BEGINS,  /* "head*": begins with `head` */
+    GLOB_PLAN_PIECES,  /* begins with `head`, ends with `tail`, `mid` between */
+};
+
+typedef struct {
+    const char       *pattern; /* as written, and borrowed */
+    const char       *head;
+    const char       *tail;
+    const glob_piece *mid;
+    size_t            min_len; /* no shorter subject matches */
+    uint32_t          head_len;
+    uint32_t          tail_len;
+    uint16_t          mid_count;
+    uint8_t           kind;
+} glob_plan;
+
+/* Reads `pattern`, which the plan borrows, with what it keeps of it in `a`.
+ * False when that could not be had. */
+[[nodiscard]] bool glob_plan_make(glob_plan *g, arena *a, const char *pattern);
+bool               glob_plan_match_pieces(const glob_plan *g, const char *s, size_t n);
+
 /* "512", "64KB", "4MB", "1GiB" -> bytes. Binary multipliers. */
 bool parse_size(const char *s, uint64_t *out_bytes);
 /* "250ms", "5s", "10m", "2h" -> milliseconds. A unit is required. */
@@ -718,6 +757,29 @@ static inline uint64_t swar_load_short(const unsigned char *p, size_t n)
         return 0x3030303000000000u | (uint64_t)head << 16 | tail;
     }
     return 0x3030303030303000u | p[0];
+}
+
+/* A plan against a subject. A name and a name with a star after it are
+ * most of what is written, and are a comparison here. */
+static inline bool glob_plan_match(const glob_plan *g, const char *s, size_t n)
+{
+    switch (g->kind) {
+    case GLOB_PLAN_EXACT:
+        return n == g->head_len && mem_eq(s, g->head, n);
+    case GLOB_PLAN_BEGINS:
+        return n >= g->head_len && mem_eq(s, g->head, g->head_len);
+    case GLOB_PLAN_ALL:
+        return true;
+    default:
+        return glob_plan_match_pieces(g, s, n);
+    }
+}
+
+/* The byte every subject the plan matches begins with, or -1 where there
+ * is no one such byte to name. */
+static inline int glob_plan_first(const glob_plan *g)
+{
+    return g->kind != GLOB_PLAN_GENERAL && g->head_len ? (unsigned char)g->head[0] : -1;
 }
 
 /* The first byte c in the n bytes at s, or nullptr: memchr's question and

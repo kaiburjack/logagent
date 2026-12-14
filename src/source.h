@@ -238,6 +238,23 @@ struct source {
     uint8_t  route_always; /* bit i: route_rule[i] matches every record */
     bool     route_more;
 
+    /* The configuration's edit rules as this file's records meet them: a
+     * program of edit_steps steps (edit.h), in a block of its own that is
+     * kept for the next one made. One step is a program that does nothing,
+     * and none is a program that could not be made -- the rules are then
+     * applied as they are written. Good for the rules it was made from
+     * (edit_tables; 0 is none made) and, where making it asked the pod
+     * cache anything (edit_asked), for what the cache said of this pod
+     * then: edit_meta_gen is the cache's generation when that was last
+     * looked into, edit_pod the pod's own stamp. See source_edit_stale(). */
+    struct cond_insn *edit;
+    uint64_t          edit_pod;
+    uint32_t          edit_tables;
+    uint32_t          edit_meta_gen;
+    bool              edit_asked;
+    uint16_t          edit_steps;
+    uint16_t          edit_room;
+
     /* The file of the same container written before this one that still owes
      * something -- an earlier instance's log, or this one's rotation -- or
      * nullptr. While there is one, this file is not read. A reference, given
@@ -518,6 +535,19 @@ static inline const char *source_field(const source *src, const char *name, size
  * config.h. */
 void source_resolve_workload(source *src, const struct pod_meta *meta,
                              const label_fallbacks *fallbacks, uint32_t cfg_gen);
+
+/* Whether the file's edit program has to be made again: the rules are not
+ * the ones it was made from (`tables`, never 0), or it was made of what the
+ * pod cache said of the file's pod, and that has changed. Another pod's
+ * change is not a reason, where the cache can tell the two apart
+ * (pod_meta.changed); and a record that finds nothing changed asks the
+ * cache for one number at most. After a true, make the program and say so
+ * with source_edit_made(). */
+bool source_edit_stale(source *src, const struct pod_meta *meta, uint32_t tables);
+
+/* The program has been made, from the rules source_edit_stale() was last
+ * asked about; `asked` is whether making it asked the pod cache anything. */
+void source_edit_made(source *src, const struct pod_meta *meta, bool asked);
 
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */

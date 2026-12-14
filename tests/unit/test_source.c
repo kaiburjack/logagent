@@ -574,6 +574,99 @@ static const label_fallbacks FB_K8S_APP[WL_COUNT] = {
     { { nullptr }, 0 },
 };
 
+/* A file's edit program is made again when its rules change, or when what
+ * the pod cache said of its own pod does -- and only if making it asked the
+ * cache anything. Another pod's change moves the cache's generation and
+ * nothing else: that is looked into once, and not for every record. */
+static uint64_t g_pod_stamp;
+static uint32_t g_stamp_asks;
+static uint32_t g_gen_asks;
+
+static uint64_t stamp_of_the_pod(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    g_stamp_asks++;
+    return g_pod_stamp;
+}
+
+static uint32_t counted_generation(void *ud)
+{
+    g_gen_asks++;
+    return ((fake_cache *)ud)->generation;
+}
+
+static void test_edit_program_is_made_again_for_its_own_pod(void)
+{
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 1, .known = true };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .generation = counted_generation,
+                     .changed    = stamp_of_the_pod,
+                     .ud         = &f };
+    g_pod_stamp  = 10;
+    g_stamp_asks = g_gen_asks = 0;
+
+    /* None made yet; then one that asked the cache about its pod. */
+    CHECK(source_edit_stale(s, &m, 1));
+    source_edit_made(s, &m, true);
+    CHECK(!source_edit_stale(s, &m, 1));
+
+    /* A record that finds nothing changed costs one number. */
+    uint32_t stamps = g_stamp_asks, gens = g_gen_asks;
+    for (unsigned i = 0; i < 100; i++)
+        CHECK(!source_edit_stale(s, &m, 1));
+    CHECK_U64(g_stamp_asks, stamps);
+    CHECK_U64(g_gen_asks, gens + 100);
+
+    /* Another pod changed: found out once. */
+    f.generation = 2;
+    CHECK(!source_edit_stale(s, &m, 1));
+    CHECK_U64(g_stamp_asks, stamps + 1);
+    for (unsigned i = 0; i < 100; i++)
+        CHECK(!source_edit_stale(s, &m, 1));
+    CHECK_U64(g_stamp_asks, stamps + 1);
+
+    /* This pod changed. */
+    f.generation = 3;
+    g_pod_stamp  = 11;
+    CHECK(source_edit_stale(s, &m, 1));
+    source_edit_made(s, &m, true);
+    CHECK(!source_edit_stale(s, &m, 1));
+
+    /* The rules changed, and the program made of them asked the cache
+     * nothing: whatever the cache comes to say, it is not asked again. */
+    CHECK(source_edit_stale(s, &m, 2));
+    source_edit_made(s, &m, false);
+    stamps = g_stamp_asks;
+    gens   = g_gen_asks;
+    f.generation = 4;
+    g_pod_stamp  = 12;
+    for (unsigned i = 0; i < 100; i++)
+        CHECK(!source_edit_stale(s, &m, 2));
+    CHECK_U64(g_stamp_asks, stamps);
+    CHECK_U64(g_gen_asks, gens);
+
+    /* A cache that cannot tell one pod's change from another's: any change
+     * is a reason. */
+    m.changed = nullptr;
+    CHECK(source_edit_stale(s, &m, 3));
+    source_edit_made(s, &m, true);
+    CHECK(!source_edit_stale(s, &m, 3));
+    f.generation = 5;
+    CHECK(source_edit_stale(s, &m, 3));
+    source_edit_made(s, &m, true);
+    CHECK(!source_edit_stale(s, &m, 3));
+
+    /* And no cache at all: the rules alone. */
+    CHECK(source_edit_stale(s, nullptr, 4));
+    source_edit_made(s, nullptr, false);
+    CHECK(!source_edit_stale(s, nullptr, 4));
+
+    source_release(s);
+}
+
 /* A pod the cache cannot answer for must not overwrite an identity it has
  * already given.
  *
@@ -1422,6 +1515,8 @@ void suite_source(void)
     test_run("record/keeps-source-alive", test_record_keeps_source_alive);
     test_run("record/accounting", test_record_accounting);
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
+    test_run("source/edit-program-is-made-again-for-its-own-pod",
+             test_edit_program_is_made_again_for_its_own_pod);
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
     test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
     test_run("source/pod-fields-resolve", test_pod_fields_resolve);

@@ -2493,6 +2493,224 @@ static bool bind_routes(binder *b, yaml_node *root)
     return bind_route_list(b, n, "routes", ROUTE_FROM_CONFIG, &b->c->routes);
 }
 
+/* ------------------------------------------------------------------ edit --
+ *
+ *     edit:
+ *       - match: { container: api }
+ *         remove: [trace_flags, "debug_*"]
+ *         rename: { lvl: level }
+ *         set:    { team: payments }
+ *
+ * See edit.h. A removal names a field or is a pattern over the keys; a
+ * rename and a set name fields as they are spelled, with nothing in the name
+ * a pattern. */
+
+/* A name a rule gives a field: as long as a key lifted out of a line can
+ * be, and nothing in it that a terminal would act on. */
+static bool edit_name_ok(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n > PARSE_MAX_KEY_BYTES)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 || s[i] == 0x7f)
+            return false;
+    return true;
+}
+
+static bool edit_step(binder *b, int line, const char *path, edit_rule *r, cond_insn step)
+{
+    if (r->act_count == EDIT_MAX_ACTS) {
+        berr(b, line, "%s removes, renames and sets more than %u fields; write a second rule",
+             path, EDIT_MAX_ACTS);
+        return false;
+    }
+    r->acts[r->act_count++] = step;
+    return true;
+}
+
+static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_rule *r)
+{
+    arena *a = &b->c->arena;
+    char   sub[96];
+
+    snprintf(sub, sizeof(sub), "%s.match", path);
+    if (!bind_match(b, item, "match", sub, &r->match))
+        return false;
+    r->line = item->line;
+    r->acts = arena_calloc(a, EDIT_MAX_ACTS * sizeof(*r->acts));
+    if (!r->acts) {
+        berr(b, item->line, "out of memory");
+        return false;
+    }
+
+    yaml_node *remove = yaml_map_get(item, "remove");
+    yaml_node *rename = yaml_map_get(item, "rename");
+    yaml_node *set    = yaml_map_get(item, "set");
+    if (!remove && !rename && !set) {
+        berr(b, item->line, "%s does nothing: it takes remove, rename or set", path);
+        return false;
+    }
+
+    if (remove) {
+        snprintf(sub, sizeof(sub), "%s.remove", path);
+        if (!want_kind(b, remove, YAML_SEQ, sub))
+            return false;
+        for (uint32_t i = 0; i < remove->u.seq.count; i++) {
+            const char *s;
+            if (!yaml_as_string(remove->u.seq.items[i], &s) || !*s || strlen(s) > UINT16_MAX) {
+                berr(b, remove->u.seq.items[i]->line,
+                     "%s[%u] must be the name of a field, or a pattern over names", sub, i);
+                return false;
+            }
+            glob_plan *g = arena_calloc(a, sizeof(*g));
+            if (!g || !glob_plan_make(g, a, s)) {
+                berr(b, remove->line, "out of memory");
+                return false;
+            }
+            /* A pattern with nothing in it to match is the name it spells. */
+            cond_insn step = g->kind == GLOB_PLAN_EXACT
+                                 ? (cond_insn){ .op  = EDIT_REMOVE,
+                                                .key = g->head,
+                                                .n   = (uint16_t)g->head_len }
+                                 : (cond_insn){ .op = EDIT_REMOVE_GLOB, .arg = g };
+            if (!edit_step(b, remove->line, path, r, step))
+                return false;
+        }
+    }
+
+    if (rename) {
+        snprintf(sub, sizeof(sub), "%s.rename", path);
+        if (!want_kind(b, rename, YAML_MAP, sub))
+            return false;
+        for (const yaml_pair *e = rename->u.map.first; e; e = e->next) {
+            /* yaml_map_get is what marks the pair read: see bind_kv_map. */
+            yaml_node  *v = yaml_map_get(rename, e->key);
+            const char *to;
+            if (!*e->key || strlen(e->key) > UINT16_MAX || !v || !yaml_as_string(v, &to) ||
+                !edit_name_ok(to)) {
+                berr(b, e->line,
+                     "%s: \"%s\" must be given a name of 1 to %d bytes, with no control "
+                     "character in it",
+                     sub, e->key, PARSE_MAX_KEY_BYTES);
+                return false;
+            }
+            if (strcmp(e->key, to) == 0) {
+                berr(b, e->line, "%s renames \"%s\" to the name it has", sub, e->key);
+                return false;
+            }
+            edit_text *t = arena_calloc(a, sizeof(*t));
+            if (!t) {
+                berr(b, e->line, "out of memory");
+                return false;
+            }
+            *t = (edit_text){ .s = to, .len = (uint32_t)strlen(to) };
+            if (!edit_step(b, e->line, path, r,
+                           (cond_insn){ .op    = EDIT_RENAME,
+                                        .key   = e->key,
+                                        .n     = (uint16_t)strlen(e->key),
+                                        .arg   = t,
+                                        .flags = record_name_is_plain(to, t->len) ? EDIT_F_PLAIN
+                                                                                  : 0 }))
+                return false;
+        }
+    }
+
+    if (set) {
+        snprintf(sub, sizeof(sub), "%s.set", path);
+        if (!want_kind(b, set, YAML_MAP, sub))
+            return false;
+        for (const yaml_pair *e = set->u.map.first; e; e = e->next) {
+            yaml_node  *v = yaml_map_get(set, e->key);
+            const char *val;
+            if (!edit_name_ok(e->key)) {
+                berr(b, e->line,
+                     "%s: \"%s\" cannot name a field: 1 to %d bytes, with no control "
+                     "character among them",
+                     sub, e->key, PARSE_MAX_KEY_BYTES);
+                return false;
+            }
+            if (!v || !yaml_as_string(v, &val)) {
+                berr(b, e->line, "%s.%s must be a value", sub, e->key);
+                return false;
+            }
+            /* No longer than a value lifted out of a line is let be. */
+            if (strlen(val) > b->c->json.max_field_bytes) {
+                berr(b, e->line,
+                     "%s.%s is %zu bytes, and parse.json.max_field_bytes lets a field have %zu",
+                     sub, e->key, strlen(val), b->c->json.max_field_bytes);
+                return false;
+            }
+            edit_text *t = arena_calloc(a, sizeof(*t));
+            if (!t) {
+                berr(b, e->line, "out of memory");
+                return false;
+            }
+            *t           = (edit_text){ .s = val, .len = (uint32_t)strlen(val) };
+            size_t n     = strlen(e->key);
+            if (!edit_step(b, e->line, path, r,
+                           (cond_insn){ .op    = EDIT_SET,
+                                        .key   = e->key,
+                                        .n     = (uint16_t)n,
+                                        .arg   = t,
+                                        .flags = record_name_is_plain(e->key, n) ? EDIT_F_PLAIN
+                                                                                 : 0 }))
+                return false;
+        }
+    }
+
+    if (r->act_count == 0) {
+        berr(b, item->line, "%s does nothing: its remove, rename and set are all empty", path);
+        return false;
+    }
+    if (!edit_rule_ready(r, a)) {
+        berr(b, item->line, "out of memory");
+        return false;
+    }
+    return true;
+}
+
+static bool bind_edit(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "edit");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, "edit"))
+        return false;
+    if (n->u.seq.count > EDIT_MAX_RULES) {
+        berr(b, n->line, "edit takes at most %u rules", EDIT_MAX_RULES);
+        return false;
+    }
+    edit_table *t = &b->c->edit;
+    if (n->u.seq.count == 0)
+        return true;
+    t->rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*t->rules));
+    if (!t->rules) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[32];
+        snprintf(path, sizeof(path), "edit[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path) || !bind_edit_rule(b, item, path, &t->rules[i]))
+            return false;
+    }
+    t->count = n->u.seq.count;
+    edit_table_ready(t);
+
+    /* A record holds so many fields and no more, and the sinks count on it:
+     * what a line can have lifted and what the rules can add have to fit. */
+    if (b->c->json.max_fields + t->adds > PARSE_MAX_FIELDS) {
+        berr(b, n->line,
+             "edit sets %u fields of its own and parse.json.max_fields lets a line have %u: "
+             "together they are past the %d a record holds",
+             t->adds, b->c->json.max_fields, PARSE_MAX_FIELDS);
+        return false;
+    }
+    return true;
+}
+
 /* -------------------------------------------------------------- defaults -- */
 
 /* Every configuration object ever built -- a loaded file or a pushed overlay
@@ -2761,7 +2979,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
               bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_security(&b, root) &&
               bind_enrich(&b, root) &&
               bind_control_plane(&b, root) &&
-              bind_parse(&b, root) && bind_redact(&b, root) &&
+              bind_parse(&b, root) && bind_redact(&b, root) && bind_edit(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root) && enrich_fields_fit_sinks(&b);
     /* A rule about a namespace's label never holds where no namespace is
      * known, and a filter made of one waits for ever: said here, where it

@@ -80,6 +80,7 @@ int main(int argc, char **argv)
         { "logconfig", suite_logconfig },
         { "lcstore", suite_lcstore },
         { "expr", suite_expr },
+        { "edit", suite_edit },
         { "matching", suite_matching },
         { "redact", suite_redact },
         { "checkpoint", suite_checkpoint },

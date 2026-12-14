@@ -2466,6 +2466,108 @@ static void write_ns_labels(void *ud, podcache_op op, const pod_entry *e, const 
  * plane -- has a namespace's labels from the pod it is sent, and from what
  * it wrote down when it last ran. A pod that says nothing of them is one
  * whose are unknown: the control plane does not watch namespaces. */
+/* What the cache says of one pod is stamped: the stamp moves when that pod
+ * changes, or its namespace's labels, or when it comes or goes, and stays
+ * while other pods do. That is what lets what was made of one pod's
+ * metadata outlive the changes of the rest of the node. */
+static void test_a_pods_stamp_moves_with_that_pod(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh_with_namespaces();
+    CHECK(pc != nullptr);
+    if (!pc) {
+        arena_free(&a);
+        return;
+    }
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK(m.changed != nullptr);
+    if (!m.changed) {
+        podcache_free(pc);
+        arena_free(&a);
+        return;
+    }
+    pod_identity web    = id_of("shop", "web-0", UUID_A);
+    pod_identity db     = id_of("data", "db-0", UUID_B);
+    pod_identity absent = id_of("shop", "web-9", UUID_C);
+    pod_identity etcd   = id_of("kube-system", "etcd-node1", HASH_A);
+
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "1", "{\"team\":\"store\"}")));
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "2", "{\"team\":\"dba\"}")));
+    podcache_namespace_set_synced(pc);
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "3", "{\"app\":\"web\"}", nullptr,
+                               nullptr)));
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "4", "{\"app\":\"db\"}", nullptr,
+                               nullptr)));
+
+    /* Before the whole picture no pod is known, whatever is held of it, and
+     * the picture completing changes that: any change is this pod's. */
+    uint64_t w = m.changed(m.ud, &web);
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "5", "{\"app\":\"db2\"}", nullptr,
+                               nullptr)));
+    CHECK(m.changed(m.ud, &web) != w);
+    /* The pod itself the last to have changed before it: its stamp then is
+     * the cache's generation, and still not what was said before. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "5", "{\"app\":\"web1\"}", nullptr,
+                               nullptr)));
+    w = m.changed(m.ud, &web);
+    podcache_set_synced(pc, true);
+    CHECK(m.known(m.ud, &web));
+    CHECK(m.changed(m.ud, &web) != w);
+
+    /* Another pod changes: the generation moves, this pod's stamp does not.
+     * A pod that is not held, and one found by something other than its
+     * UID, have no stamp of their own to stand still. */
+    w              = m.changed(m.ud, &web);
+    uint64_t d     = m.changed(m.ud, &db);
+    uint64_t none  = m.changed(m.ud, &absent);
+    uint64_t named = m.changed(m.ud, &etcd);
+    uint32_t gen   = m.generation(m.ud);
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "6", "{\"app\":\"db3\"}", nullptr,
+                               nullptr)));
+    CHECK(m.generation(m.ud) != gen);
+    CHECK_U64(m.changed(m.ud, &web), w);
+    CHECK(m.changed(m.ud, &db) != d);
+    CHECK(m.changed(m.ud, &absent) != none);
+    CHECK(m.changed(m.ud, &etcd) != named);
+
+    /* Said again as it was, nothing moves. */
+    d = m.changed(m.ud, &db);
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "7", "{\"app\":\"db3\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(m.changed(m.ud, &db), d);
+
+    /* Its own labels. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "8", "{\"app\":\"web2\"}", nullptr,
+                               nullptr)));
+    CHECK(m.changed(m.ud, &web) != w);
+    CHECK_U64(m.changed(m.ud, &db), d);
+
+    /* Its namespace's: the pods of that namespace, and only they. */
+    w = m.changed(m.ud, &web);
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "9", "{\"team\":\"retail\"}")));
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
+    CHECK(m.changed(m.ud, &web) != w);
+    CHECK_U64(m.changed(m.ud, &db), d);
+
+    /* A pod that arrives is a change of what was said of it before. */
+    none = m.changed(m.ud, &absent);
+    w    = m.changed(m.ud, &web);
+    CHECK(podcache_put(pc, pod(&a, UUID_C, "shop", "web-9", "10", nullptr, nullptr, nullptr)));
+    CHECK(m.changed(m.ud, &absent) != none);
+    CHECK_U64(m.changed(m.ud, &web), w);
+
+    /* And one that goes. */
+    podcache_remove(pc, UUID_A);
+    CHECK(!m.known(m.ud, &web));
+    CHECK(m.changed(m.ud, &web) != w);
+    CHECK_U64(m.changed(m.ud, &db), d);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 static void test_namespace_labels_travel_with_the_pod(void)
 {
     arena a;
@@ -2589,6 +2691,7 @@ static void test_namespace_labels_travel_with_the_pod(void)
 void suite_podcache(void)
 {
     test_run("podcache/a-pod-has-its-namespaces-labels", test_a_pod_has_its_namespaces_labels);
+    test_run("podcache/a-pods-stamp-moves-with-that-pod", test_a_pods_stamp_moves_with_that_pod);
     test_run("podcache/namespace-labels-travel-with-the-pod",
              test_namespace_labels_travel_with_the_pod);
     test_run("podcache/what-is-cut-is-chosen", test_what_is_cut_is_chosen);

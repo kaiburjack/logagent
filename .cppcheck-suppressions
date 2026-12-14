@@ -53,6 +53,27 @@ unusedFunction:src/tailer.c
 # constexpr, whose value it can see.
 badBitmaskCheck:src/sink_loki.c
 
+# Labels as values, which run() in edit.c goes from one step of a program to
+# the next by: a table of `&&label`, and `goto *table[op]`. cppcheck reads the
+# `&&` as the boolean operator and the goto as an expression statement, and
+# then finds every label unused. All three in a dozen lines that gcc and clang
+# take without a word, -Wall -Wextra:
+#     enum { ADD, END };
+#     int run(const unsigned char *ops)
+#     {
+#         static const void *const OPS[] = { [ADD] = &&add, [END] = &&end };
+#         int n = 0;
+#         goto *OPS[*ops];
+#     add:
+#         n++;
+#         goto *OPS[*++ops];
+#     end:
+#         return n;
+#     }
+assignBoolToPointer:src/edit.c
+constStatement:src/edit.c
+unusedLabel:src/edit.c
+
 # Where const belongs on a local, mostly. Real, and not worth a diff that
 # touches every function in the tree to settle.
 constParameterCallback

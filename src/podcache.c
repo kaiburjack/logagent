@@ -1066,7 +1066,7 @@ static void ns_stamp_pod(podcache *pc, pod_entry *e, const ns_entry *n)
     e->ns_labels = nsl_ref(n->labels);
     if (same)
         return;
-    pc->generation++;
+    e->changed = ++pc->generation;
     if (pc->observer && !e->deleted)
         pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
 }
@@ -1267,7 +1267,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
             pc->deleted_count--;
             pc->pod_count++;
             relink(pc, e);
-            pc->generation++;
+            e->changed = ++pc->generation;
             metric_set(pc->m_pods, pc->pod_count);
             if (pc->observer)
                 pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
@@ -1511,7 +1511,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
 
     relink(pc, e);
 
-    pc->generation++;
+    e->changed = ++pc->generation;
     metric_set(pc->m_pods, pc->pod_count);
     if (pc->observer)
         pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, prev_node);
@@ -1635,6 +1635,19 @@ static uint32_t meta_generation(void *ud)
     return ((const podcache *)ud)->generation;
 }
 
+/* Of a pod found by its UID in a cache that has the whole picture, every
+ * answer above is read off its entry, and the entry says when it changed.
+ * Of any other -- one not held, one found by its name or its manifest's
+ * hash, any before the first snapshot -- an answer can change with another
+ * pod's entry, and it is the cache's generation that says so. The two are
+ * never the same number. */
+static uint64_t meta_changed(void *ud, const pod_identity *id)
+{
+    const podcache  *pc = ud;
+    const pod_entry *e  = pc->synced && id->pod_uid ? cache_find(pc, id->pod_uid) : nullptr;
+    return e ? (uint64_t)1 << 32 | e->changed : pc->generation;
+}
+
 static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
 {
     const pod_entry *e = pod_lookup(ud, id);
@@ -1715,6 +1728,7 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->annotation = meta_annotation;
     out->owner      = meta_owner;
     out->generation = meta_generation;
+    out->changed    = meta_changed;
     out->finished   = meta_finished;
     out->ud         = pc;
 }

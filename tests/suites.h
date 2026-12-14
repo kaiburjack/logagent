@@ -33,6 +33,7 @@ void suite_overlay(void);
 void suite_logconfig(void);
 void suite_lcstore(void);
 void suite_expr(void);
+void suite_edit(void);
 void suite_matching(void);
 void suite_redact(void);
 void suite_checkpoint(void);

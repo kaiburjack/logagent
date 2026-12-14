@@ -145,6 +145,10 @@ typedef struct pod_entry {
      * guessing at it. */
     uint64_t rv;
 
+    /* The cache's generation when what is kept of the pod last changed, its
+     * namespace's labels among that. See pod_meta.changed. */
+    uint32_t changed;
+
     bool seen; /* set by a snapshot sweep; anything unseen afterwards is gone */
 
     /* Stopped for good -- a finished Job's pod, which the apiserver keeps

@@ -37,6 +37,9 @@ static constexpr int PARSE_MAX_KEYS = 16;
  * json-envoy case -- and parse.json.max_fields is what an operator actually
  * turns up; this is only the point past which no configuration can go. */
 static constexpr int PARSE_MAX_FIELDS = 128;
+/* The longest key the JSON lifter takes: a key long enough to matter is not
+ * a key, it is a payload someone put in the wrong place. */
+static constexpr int PARSE_MAX_KEY_BYTES = 128;
 
 /* A set of lifted-field indices: which ones an httpRequest already carries,
  * which ones were promoted to labels, and so on.

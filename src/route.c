@@ -15,6 +15,13 @@ static bool field_matches(const char *pattern, const char *value)
     return value != nullptr && glob_match(pattern, value);
 }
 
+bool match_rule_names_pod(const match_rule *m)
+{
+    return m->namespace_ != nullptr || m->pod != nullptr || m->container != nullptr ||
+           m->label.key != nullptr || m->annotation.key != nullptr || m->owner != nullptr ||
+           m->namespace_label.key != nullptr || expr_names_pod(m->where);
+}
+
 bool match_rule_needs_meta(const match_rule *m)
 {
     return m->label.key != nullptr || m->annotation.key != nullptr || m->owner != nullptr ||

@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "edit.h"
 #include "log.h"
 #include "multiline.h"
 #include "workload.h"
@@ -590,6 +591,7 @@ typedef struct config {
     sink_config sinks[CONFIG_MAX_SINKS];
     uint32_t    sink_count;
     route_table routes;
+    edit_table  edit; /* what is done to a record's fields before it is routed */
 } config;
 
 /* The built-in configuration: one stdout sink, a catch-all route, no filters,

@@ -12559,6 +12559,143 @@ static void scenario_redact_follows_a_reload(void)
     env_done(&e);
 }
 
+/* ----------------------------------------------------------- edit rules -- */
+
+static void edit_config(env *e, const char *edit)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { field: \"quiet=1\" }, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               edit, e->out);
+}
+
+/* Whether the record whose message is `msg` came out, and with `has` in it
+ * and without `lacks`; either may be nullptr. */
+static bool edited_as(env *e, const char *msg, const char *has, const char *lacks)
+{
+    char marker[128];
+    snprintf(marker, sizeof(marker), "\"message\":\"%s\"", msg);
+    bool     ok = false;
+    it_lines l  = it_read_lines(e->out);
+    for (size_t i = 0; i < l.count; i++) {
+        if (!strstr(l.line[i], marker))
+            continue;
+        ok = (!has || strstr(l.line[i], has)) && (!lacks || !strstr(l.line[i], lacks));
+        if (!ok)
+            fprintf(stderr, "  the record \"%s\" is: %s\n", msg, l.line[i]);
+        break;
+    }
+    it_free_lines(&l);
+    return ok;
+}
+
+/* The edit rules change the fields a record reaches its sinks with, and a
+ * route sees them changed. Rules that name no pod are one program for every
+ * file; a reload to rules that name one gives each file its own, from the
+ * next line of files already being read; and a reload back gives that up. */
+static void scenario_edit_rules_change_the_fields(void)
+{
+    env e;
+    env_init(&e);
+    char *api = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *web = it_make_container_dir(e.root, "shop", "web-0", UID_B, "web", "0.log");
+    edit_config(&e, "edit:\n"
+                    "  - remove: [trace_flags, \"debug_*\"]\n"
+                    "  - rename: { usr: user }\n"
+                    "  - match: { field: \"code=5*\" }\n"
+                    "    set: { failed: \"1\" }\n"
+                    "  - match: { message: \"*healthz*\" }\n"
+                    "    set: { quiet: \"1\" }\n");
+    env_start_config(&e);
+
+    it_append_cri(api, TS, "stdout", "F",
+                  "{\"msg\":\"one\",\"trace_flags\":\"01\",\"debug_sql\":\"select\","
+                  "\"usr\":\"bob\",\"code\":\"503\"}");
+    it_append_cri(web, TS, "stdout", "F",
+                  "{\"msg\":\"two\",\"usr\":\"eve\",\"code\":\"200\",\"keep\":\"me\"}");
+    it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"GET /healthz\",\"code\":\"200\"}");
+    bool ok = expect_lines(&e, 2, 8000);
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK_U64(it_count_lines(e.out), 2);
+        CHECK(edited_as(&e, "one", "\"user\":\"bob\"", "trace_flags"));
+        CHECK(edited_as(&e, "one", "\"failed\":\"1\"", "debug_sql"));
+        CHECK(edited_as(&e, "one", "\"code\":\"503\"", "\"usr\""));
+        CHECK(edited_as(&e, "two", "\"user\":\"eve\"", "failed"));
+        CHECK(edited_as(&e, "two", "\"keep\":\"me\"", "\"usr\""));
+        /* Two removed, one renamed and one set; one renamed. What was set
+         * on the record a route then dropped is not counted: it is the
+         * records that go on to a sink that are. */
+        CHECK(it_wait_metric(e.port, "logagent_fields_edited_total", 5, 3000));
+        unsigned long long edits = 0, dropped = 0;
+        CHECK(it_metric(e.port, "logagent_fields_edited_total", &edits));
+        CHECK_U64(edits, 5);
+        CHECK(it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
+                        &dropped));
+        CHECK_U64(dropped, 1);
+
+        /* Rules of a namespace and of a container: each file its own. */
+        edit_config(&e, "edit:\n"
+                        "  - match: { namespace: prod }\n"
+                        "    set: { where: prod-only }\n"
+                        "  - match: { container: web }\n"
+                        "    remove: [code]\n");
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"three\",\"code\":\"1\",\"usr\":\"bob\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"four\",\"code\":\"2\",\"usr\":\"eve\"}");
+        ok = expect_lines(&e, 4, 8000);
+    }
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK(edited_as(&e, "three", "\"where\":\"prod-only\"", "\"user\""));
+        CHECK(edited_as(&e, "three", "\"code\":\"1\"", nullptr));
+        CHECK(edited_as(&e, "four", "\"usr\":\"eve\"", "\"code\""));
+        CHECK(edited_as(&e, "four", nullptr, "prod-only"));
+
+        /* And rules of no pod again. */
+        edit_config(&e, "edit:\n"
+                        "  - set: { all: \"1\" }\n"
+                        "  - match: { where: \"code >= 2\" }\n"
+                        "    rename: { code: status }\n");
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"five\",\"code\":\"1\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"six\",\"code\":\"2\"}");
+        ok = expect_lines(&e, 6, 8000);
+    }
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK(edited_as(&e, "five", "\"all\":\"1\"", "prod-only"));
+        CHECK(edited_as(&e, "five", "\"code\":\"1\"", "status"));
+        CHECK(edited_as(&e, "six", "\"all\":\"1\"", "\"code\""));
+        CHECK(edited_as(&e, "six", "\"status\":\"2\"", nullptr));
+
+        /* No rules at all: the fields as they were written. */
+        edit_config(&e, "");
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"seven\",\"code\":\"2\"}");
+        if (expect_lines(&e, 7, 8000)) {
+            it_wait_settled(e.out, 400, 3000);
+            CHECK(edited_as(&e, "seven", "\"code\":\"2\"", "\"all\""));
+        }
+    }
+
+    env_stop(&e);
+    free(api);
+    free(web);
+    env_done(&e);
+}
+
 /* The JSON lifter pulls api_key out of the object and the sinks serialise
  * the lifted field -- so the field, not only the message, must be masked. */
 static void scenario_redact_lifted_field(void)
@@ -17383,6 +17520,88 @@ static void scenario_k8s_watch_updates_the_label(void)
     unsetenv("NODE_NAME");
     it_stub_stop(&api);
     free(log);
+    env_done(&e);
+}
+
+#define EDIT_POD_LIST(rv, app)                                                                \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"" rv "\"},\"items\":[{"       \
+    "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
+    "\"resourceVersion\":\"" rv "\",\"labels\":{\"app\":\"" app "\"}}}]}"
+
+/* A rule that names a label applies to the records of a pod once the pod is
+ * known, not before, and stops when the pod's label says otherwise -- while
+ * the records of a pod the cache has never heard of go unedited by it, and a
+ * rule that names no label applies to them all along. */
+static void scenario_edit_rules_follow_the_pods_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}");
+
+    char *log   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *other = it_make_container_dir(e.root, "shop", "web-0", UID_B, "web", "0.log");
+    k8s_config_for(&e, port,
+                   "parse:\n"
+                   "  json: { enabled: true }\n"
+                   "edit:\n"
+                   "  - match: { label: \"app=checkout\" }\n"
+                   "    set: { team: pay }\n"
+                   "  - match: { namespace: shop, label: \"app=web\" }\n"
+                   "    set: { team: web }\n"
+                   "  - match: { field: \"code=5*\" }\n"
+                   "    set: { failed: \"1\" }\n");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+
+    /* Neither pod is known. */
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"one\",\"code\":\"500\"}");
+    it_append_cri(other, TS, "stdout", "F", "{\"msg\":\"two\",\"code\":\"200\"}");
+    bool ok = expect_lines(&e, 2, 8000);
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK(edited_as(&e, "one", "\"failed\":\"1\"", "\"team\""));
+        CHECK(edited_as(&e, "two", nullptr, "\"team\""));
+        CHECK(edited_as(&e, "two", nullptr, "\"failed\""));
+
+        /* The first of them is, with the label. */
+        it_stub_set_pods(&api, EDIT_POD_LIST("2", "checkout"));
+        CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 10000));
+        it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"three\",\"code\":\"200\"}");
+        it_append_cri(other, TS, "stdout", "F", "{\"msg\":\"four\",\"code\":\"503\"}");
+        ok = expect_lines(&e, 4, 8000);
+    }
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK(edited_as(&e, "three", "\"team\":\"pay\"", "\"failed\""));
+        CHECK(edited_as(&e, "four", "\"failed\":\"1\"", "\"team\""));
+
+        /* Relabelled: seen by the list after next at the latest. */
+        unsigned long long lists = 0;
+        CHECK(it_metric(e.port, "logagent_k8s_lists_total", &lists));
+        it_stub_set_pods(&api, EDIT_POD_LIST("3", "payments"));
+        CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", lists + 2, 15000));
+        it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"five\",\"code\":\"500\"}");
+        ok = expect_lines(&e, 5, 8000);
+    }
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK(edited_as(&e, "five", "\"failed\":\"1\"", "\"team\""));
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    free(other);
     env_done(&e);
 }
 
@@ -35526,6 +35745,8 @@ int main(int argc, char **argv)
     test_run("multiline per-container rules", scenario_multiline_per_container_rules);
     test_run("redact masks a pair", scenario_redact_masks_a_pair);
     test_run("redact follows a reload", scenario_redact_follows_a_reload);
+    test_run("edit rules change the fields", scenario_edit_rules_change_the_fields);
+    test_run("edit rules follow the pod's labels", scenario_edit_rules_follow_the_pods_labels);
     test_run("redact masks a lifted field", scenario_redact_lifted_field);
     test_run("redact masks shapes in text", scenario_redact_shapes_in_text);
     test_run("redact per-workload opt-out", scenario_redact_per_workload_optout);
