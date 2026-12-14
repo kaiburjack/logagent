@@ -37,7 +37,7 @@ spec:
     spec:
       containers:
         - name: traefik
-          image: docker.io/library/traefik:v3.7
+          image: docker.io/library/traefik:v3.8
           env:
             - {name: TZ, value: Europe/Berlin}
           args:

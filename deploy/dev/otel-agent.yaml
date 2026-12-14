@@ -266,7 +266,7 @@ spec:
       containers:
         - name: otel-agent
           # The newest release when this was written (2026-11-24).
-          image: otel/opentelemetry-collector-contrib:0.166.0
+          image: otel/opentelemetry-collector-contrib:0.167.0
           imagePullPolicy: IfNotPresent
           args: ["--config=/etc/otel-agent/config.yaml"]
           securityContext:
