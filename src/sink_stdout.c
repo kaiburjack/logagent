@@ -57,6 +57,14 @@ static int format_record(buf *b, const record *r)
         append_field(b, WORKLOAD_KEYS[WL_COMPONENT], r->src->workload[WL_COMPONENT]) != 0)
         return -1;
 
+    /* The pod's own fields (enrich.fields), beside what else is the pod's. */
+    const char *fp    = r->src->fields;
+    uint32_t    fleft = r->src->field_count;
+    const char *fname, *fval;
+    while (source_field_next(&fp, &fleft, &fname, &fval))
+        if (append_field(b, fname, fval) != 0)
+            return -1;
+
     if (r->severity != LOG_SEV_UNKNOWN &&
         append_field(b, "severity", log_severity_name(r->severity)) != 0)
         return -1;

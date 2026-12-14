@@ -1359,6 +1359,8 @@ bool pipeline_emit(void *ud, const entry *e)
 
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
                             p->cfg->generation);
+    source_resolve_fields(e->src, &p->meta, p->cfg->enrich.fields, p->cfg->enrich.field_count,
+                          p->cfg->generation);
     resolve_sink_override(p, e->src);
     /* After the workload: resolving it can give the file a new serial, and
      * the memo is keyed on that. */

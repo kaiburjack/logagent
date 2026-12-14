@@ -501,8 +501,8 @@ static void test_record_cache_keeps_blocks_for_the_next(void)
 typedef struct {
     uint32_t    generation;
     bool        known;
-    const char *keys[4];
-    const char *vals[4];
+    const char *keys[8]; /* a label's, or "ann:" and an annotation's */
+    const char *vals[8];
     unsigned    count;
 } fake_cache;
 
@@ -518,6 +518,17 @@ static const char *fake_label(void *ud, const pod_identity *id, const char *key)
     (void)id;
     for (unsigned i = 0; i < f->count; i++) {
         if (strcmp(f->keys[i], key) == 0)
+            return f->vals[i];
+    }
+    return nullptr;
+}
+
+static const char *fake_annotation(void *ud, const pod_identity *id, const char *key)
+{
+    fake_cache *f = ud;
+    (void)id;
+    for (unsigned i = 0; i < f->count; i++) {
+        if (strncmp(f->keys[i], "ann:", 4) == 0 && strcmp(f->keys[i] + 4, key) == 0)
             return f->vals[i];
     }
     return nullptr;
@@ -617,6 +628,199 @@ static void test_workload_reresolves_on_reload(void)
     f.vals[1] = "changed-underneath";
     source_resolve_workload(s, &m, FB_K8S_APP, 2);
     CHECK_STR(s->workload[WL_APP], "from-k8s-app");
+
+    source_release(s);
+}
+
+/* enrich.fields, as three of them: a version from either of two labels, a
+ * commit from an annotation, a team from a label or failing that an
+ * annotation. */
+static const pod_field FIELDS[] = {
+    { .name = "version", .labels = { { "app.kubernetes.io/version", "version" }, 2 } },
+    { .name = "commit", .annotations = { { "example.com/commit" }, 1 } },
+    { .name        = "team",
+      .labels      = { { "team" }, 1 },
+      .annotations = { { "example.com/team" }, 1 } },
+};
+
+static const char *field_of(const source *s, const char *name)
+{
+    const char *v = source_field(s, name, strlen(name));
+    return v ? v : "(none)";
+}
+
+/* A file carries the fields its pod has something for, from the first place
+ * named that has it, and its records are encoded again when one changes --
+ * and only then. */
+static void test_pod_fields_resolve(void)
+{
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 1,
+                     .known      = true,
+                     .keys       = { "version", "ann:example.com/commit", "ann:example.com/team",
+                                     "ann:version", "commit" },
+                     .vals       = { "1.4.2", "9f3c2ab", "payments", "an annotation's",
+                                     "a label's" },
+                     .count      = 5 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .annotation = fake_annotation,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    /* Nothing configured is nothing done, whatever there is to ask. */
+    uint64_t serial = s->serial;
+    source_resolve_fields(s, nullptr, nullptr, 0, 1);
+    source_resolve_fields(s, &m, nullptr, 0, 1);
+    CHECK(s->fields == nullptr);
+    CHECK_U64(s->serial, serial);
+
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_U64(s->field_count, 3);
+    CHECK_STR(field_of(s, "version"), "1.4.2");   /* the second label named */
+    CHECK_STR(field_of(s, "commit"), "9f3c2ab");  /* the annotation, not the label of that name */
+    CHECK_STR(field_of(s, "team"), "payments");   /* no label: the annotation */
+    CHECK_STR(field_of(s, "tea"), "(none)");
+    CHECK(s->serial != serial);
+    serial = s->serial;
+
+    /* In the order they were configured, for whoever walks them. */
+    const char *p = s->fields, *k, *v;
+    uint32_t    left = s->field_count;
+    CHECK(source_field_next(&p, &left, &k, &v));
+    CHECK_STR(k, "version");
+    CHECK(source_field_next(&p, &left, &k, &v));
+    CHECK_STR(k, "commit");
+    CHECK(source_field_next(&p, &left, &k, &v));
+    CHECK_STR(k, "team");
+    CHECK_STR(v, "payments");
+    CHECK(!source_field_next(&p, &left, &k, &v));
+
+    /* Nothing has moved, so nothing is asked. */
+    f.vals[0] = "changed-underneath";
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_STR(field_of(s, "version"), "1.4.2");
+    CHECK_U64(s->serial, serial);
+
+    /* Some other pod changed: asked, the same answer, and nothing to encode
+     * again. */
+    f.vals[0]    = "1.4.2";
+    f.generation = 2;
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_U64(s->serial, serial);
+
+    /* A label is taken before an annotation, and the first label before the
+     * second. A value that is empty is a field the pod does not have. */
+    f.keys[5]    = "team";
+    f.vals[5]    = "checkout";
+    f.keys[6]    = "app.kubernetes.io/version";
+    f.vals[6]    = "2.0.0";
+    f.count      = 7;
+    f.vals[1]    = "";
+    f.generation = 3;
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_U64(s->field_count, 2);
+    CHECK_STR(field_of(s, "version"), "2.0.0");
+    CHECK_STR(field_of(s, "commit"), "(none)");
+    CHECK_STR(field_of(s, "team"), "checkout");
+    CHECK(s->serial != serial);
+    serial = s->serial;
+
+    /* A pod the cache cannot answer for is not a pod without labels. */
+    f.known      = false;
+    f.count      = 0;
+    f.generation = 4;
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_STR(field_of(s, "version"), "2.0.0");
+    CHECK_U64(s->serial, serial);
+
+    /* One that it can, and that has lost them, is. */
+    f.known      = true;
+    f.generation = 5;
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK(s->fields == nullptr);
+    CHECK_U64(s->field_count, 0);
+    CHECK(s->serial != serial);
+
+    source_release(s);
+}
+
+/* A reload that names other fields, or none, is taken up by a file that is
+ * open, whatever the pod cache's generation. */
+static void test_pod_fields_reresolve_on_reload(void)
+{
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 7,
+                     .known      = true,
+                     .keys       = { "version", "team" },
+                     .vals       = { "1.4.2", "payments" },
+                     .count      = 2 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .annotation = fake_annotation,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_U64(s->field_count, 2);
+
+    static const pod_field ONLY_TEAM[] = {
+        { .name = "owner", .labels = { { "team" }, 1 } },
+    };
+    uint64_t serial = s->serial;
+    source_resolve_fields(s, &m, ONLY_TEAM, 1, 2);
+    CHECK_U64(s->field_count, 1);
+    CHECK_STR(field_of(s, "owner"), "payments");
+    CHECK_STR(field_of(s, "version"), "(none)");
+    CHECK(s->serial != serial);
+
+    serial = s->serial;
+    source_resolve_fields(s, &m, nullptr, 0, 3);
+    CHECK(s->fields == nullptr);
+    CHECK(s->serial != serial);
+
+    source_release(s);
+}
+
+/* A label's value is a few plain characters. An annotation's is whatever
+ * somebody wrote, and it is on every record of the pod: no more than 256
+ * bytes of it travel, cut between characters, and what a destination would
+ * refuse a whole push over -- a byte that is not UTF-8, a control character,
+ * U+FFFD -- is an underscore. */
+static void test_pod_field_values_are_made_safe(void)
+{
+    source *s = make_source(8);
+
+    /* 254 bytes, then a three-byte character that straddles the limit. */
+    char long_value[400];
+    memset(long_value, 'x', 254);
+    memcpy(long_value + 254, "\xE2\x82\xAC", 3);
+    memset(long_value + 257, 'y', 100);
+    long_value[357] = '\0';
+
+    fake_cache f = { .generation = 1,
+                     .known      = true,
+                     .keys       = { "ann:example.com/commit", "version", "team" },
+                     .vals       = { long_value,
+                                     "a\tb\nc\x7f"
+                                     "d\xff"
+                                     "e\xEF\xBF\xBD"
+                                     "f\xC3",
+                                     "gr\xC3\xBCn" },
+                     .count      = 3 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .annotation = fake_annotation,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
+    CHECK_U64(s->field_count, 3);
+    const char *commit = field_of(s, "commit");
+    CHECK_U64(strlen(commit), 254);
+    CHECK(commit[253] == 'x');
+    CHECK_STR(field_of(s, "version"), "a_b_c_d_e_f_");
+    CHECK_STR(field_of(s, "team"), "gr\xC3\xBCn");
 
     source_release(s);
 }
@@ -1087,6 +1291,9 @@ void suite_source(void)
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
     test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
+    test_run("source/pod-fields-resolve", test_pod_fields_resolve);
+    test_run("source/pod-fields-reresolve-on-reload", test_pod_fields_reresolve_on_reload);
+    test_run("source/pod-field-values-are-made-safe", test_pod_field_values_are_made_safe);
     test_run("source/label-values-never-empty", test_label_values_never_empty);
     test_run("source/seek-resets-line-assembly", test_seek_resets_line_assembly);
     test_run("record/told-apart-by-its-stamp", test_a_record_is_told_apart_by_its_stamp);

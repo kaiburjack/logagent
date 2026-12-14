@@ -33724,6 +33724,535 @@ static void remove_copy(void)
     rmdir(g_copy_dir);
 }
 
+/* --------------------------------------------------------- pod fields -- */
+
+/* One pod, api-0, as the apiserver lists it: the application and the version
+ * it runs as labels, and behind `ahead` short annotations that sort before
+ * them, the commit it was built from and the team that owns it. */
+static void fields_pod_list(char *out, size_t cap, unsigned rv, const char *version, int ahead)
+{
+    char   ann[2048];
+    size_t at = 0;
+    ann[0]    = '\0';
+    for (int i = 0; i < ahead; i++)
+        at += (size_t)snprintf(ann + at, sizeof(ann) - at, "\"a.example/%02d\":\"x\",", i);
+    snprintf(out, cap,
+             "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"%u\"},\"items\":[{"
+             "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+             "\"resourceVersion\":\"%u\",\"labels\":{\"app\":\"checkout\",\"version\":\"%s\"},"
+             "\"annotations\":{%s\"example.com/git-commit\":\"9f3c2ab\","
+             "\"example.com/team\":\"payments\"}},"
+             "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}",
+             rv, rv, version, ann);
+}
+
+/* A list that began after this was called has been stored: the one under
+ * way when it was called may have been asked for before, the one after it
+ * was not. */
+static bool listed_again(const env *e)
+{
+    unsigned long long lists = 0;
+    return it_metric(e->port, "logagent_k8s_lists_total", &lists) &&
+           it_wait_metric(e->port, "logagent_k8s_lists_total", lists + 2, 10000);
+}
+
+/* A member of line `n` of the stdout sink's file, or "(none)". */
+static void out_member(const env *e, size_t n, const char *key, char *out, size_t cap)
+{
+    it_lines l = it_read_lines(e->out);
+    char    *v = n < l.count ? it_json_str(l.line[n], key) : nullptr;
+    snprintf(out, cap, "%s", v ? v : "(none)");
+    free(v);
+    it_free_lines(&l);
+}
+
+#define FIELDS_VERSION_COMMIT                                                                      \
+    "  fields:\n"                                                                                  \
+    "    version: [app.kubernetes.io/version, version]\n"                                          \
+    "    commit: { annotations: [example.com/git-commit] }\n"
+
+/* What a pod says of itself beside the application it is -- the version it
+ * runs, the commit it was built from -- is on every record of its
+ * containers, by the name the configuration gives it: from a label, or from
+ * an annotation, which a pod with more annotations than are kept keeps for
+ * being named. A reload that names another is taken up by the files that are
+ * open, a pod that changes changes its records from there on, and a reload
+ * that names none leaves none. */
+static void scenario_pod_fields_reach_records(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    /* Six annotations ahead of the two, and four kept. */
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 6);
+    it_stub_set_pods(&api, pods);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "    max_labels_per_pod: 4\n" FIELDS_VERSION_COMMIT);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+
+    char got[128];
+    it_append_cri(log, TS, "stdout", "F", "which version said this");
+    if (expect_lines(&e, 1, 8000)) {
+        out_member(&e, 0, "version", got, sizeof(got));
+        CHECK_STR(got, "1.4.2");
+        out_member(&e, 0, "commit", got, sizeof(got));
+        CHECK_STR(got, "9f3c2ab");
+        out_member(&e, 0, "team", got, sizeof(got));
+        CHECK_STR(got, "(none)");
+        out_member(&e, 0, "app", got, sizeof(got));
+        CHECK_STR(got, "checkout");
+    }
+
+    /* A third, from an annotation that was not kept: the pods are read
+     * again to keep it. */
+    k8s_config_for(&e, port,
+                   "    max_labels_per_pod: 4\n" FIELDS_VERSION_COMMIT
+                   "    team: { labels: [team], annotations: [example.com/team] }\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    CHECK(listed_again(&e));
+    it_append_cri(log, TS, "stdout", "F", "and whose it is");
+    if (expect_lines(&e, 2, 8000)) {
+        out_member(&e, 1, "team", got, sizeof(got));
+        CHECK_STR(got, "payments");
+        out_member(&e, 1, "commit", got, sizeof(got));
+        CHECK_STR(got, "9f3c2ab");
+    }
+
+    /* The pod is rolled to another version. */
+    fields_pod_list(pods, sizeof(pods), 2, "1.5.0", 6);
+    it_stub_set_pods(&api, pods);
+    CHECK(listed_again(&e));
+    it_append_cri(log, TS, "stdout", "F", "after the roll");
+    if (expect_lines(&e, 3, 8000)) {
+        out_member(&e, 2, "version", got, sizeof(got));
+        CHECK_STR(got, "1.5.0");
+        out_member(&e, 2, "team", got, sizeof(got));
+        CHECK_STR(got, "payments");
+    }
+
+    /* And no fields are no fields, on a file that had some. */
+    k8s_config_for(&e, port, "    max_labels_per_pod: 4\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
+    it_append_cri(log, TS, "stdout", "F", "with none asked for");
+    if (expect_lines(&e, 4, 8000)) {
+        out_member(&e, 3, "version", got, sizeof(got));
+        CHECK_STR(got, "(none)");
+        out_member(&e, 3, "team", got, sizeof(got));
+        CHECK_STR(got, "(none)");
+        out_member(&e, 3, "app", got, sizeof(got));
+        CHECK_STR(got, "checkout");
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* Whether some entry of a Loki push has `name` among its structured metadata
+ * with that value -- or, with a null value, has it at all:
+ * PushRequest{streams=1} / StreamAdapter{entries=2} /
+ * EntryAdapter{structuredMetadata=3} / LabelPairAdapter{name=1,value=2}.
+ * The last pair of a name is the one Loki keeps, and the one asked about. */
+static bool loki_metadata_is(const char *body, size_t len, const char *name, const char *value)
+{
+    buf plain = BUF_INIT;
+    if (!snappy_ref_uncompress(body, len, &plain)) {
+        buf_free(&plain);
+        return false;
+    }
+    bool      found = false;
+    pb_reader top;
+    pb_read_init(&top, plain.p, plain.len);
+    pb_field f;
+    while (pb_read(&top, &f)) {
+        if (f.field != 1 || f.wire != PB_WIRE_LEN)
+            continue;
+        pb_reader stream;
+        pb_read_init(&stream, f.data, f.len);
+        pb_field sf;
+        while (pb_read(&stream, &sf)) {
+            if (sf.field != 2 || sf.wire != PB_WIRE_LEN)
+                continue;
+            bool      has = false, is = false;
+            pb_reader entry;
+            pb_read_init(&entry, sf.data, sf.len);
+            pb_field ef;
+            while (pb_read(&entry, &ef)) {
+                pb_field k, v;
+                if (ef.field != 3 || ef.wire != PB_WIRE_LEN ||
+                    !pb_first(ef.data, ef.len, 1, &k) || !pb_str_is(&k, name))
+                    continue;
+                has = true;
+                is  = value && pb_first(ef.data, ef.len, 2, &v) && pb_str_is(&v, value);
+            }
+            found = found || (value ? is : has);
+        }
+    }
+    buf_free(&plain);
+    return found;
+}
+
+/* Where each sink writes them. Loki as a line's structured metadata, or as
+ * a stream label when label_fields names one; Elasticsearch where a pod's
+ * labels go in a document; OTLP on the Resource, by the conventions' name
+ * for a pod's label; Cloud Logging among the entry's labels. A line that
+ * says the same name of itself changes none of that, and a pod that changes
+ * is encoded again by every one of them. */
+static void scenario_pod_fields_on_every_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     k8s_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/k8sstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, k8s_port, dir, 200, IT_STUB_APISERVER));
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 0);
+    it_stub_set_pods(&api, pods);
+
+    it_stub loki, lokil, es, otlp;
+    int     loki_port = next_port(), lokil_port = next_port(), es_port = next_port(),
+            otlp_port = next_port();
+    struct {
+        it_stub    *stub;
+        int         port, status;
+        const char *name;
+    } STUBS[] = {
+        { &loki, loki_port, 204, "loki" },
+        { &lokil, lokil_port, 204, "lokil" },
+        { &es, es_port, 200, "es" },
+        { &otlp, otlp_port, 200, "otlp" },
+    };
+    for (size_t i = 0; i < _Countof(STUBS); i++) {
+        snprintf(dir, sizeof(dir), "%s/%sstub", e.root, STUBS[i].name);
+        CHECK(it_mkdirs(dir) == 0);
+        CHECK(it_stub_start(STUBS[i].stub, STUBS[i].port, dir, STUBS[i].status));
+    }
+    it_stub_set_reply(&es, "{\"took\":3,\"errors\":false}");
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n" FIELDS_VERSION_COMMIT
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: lokil\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    labels: [namespace, container]\n"
+               "    label_fields: [version]\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "    compression: none\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, lokil, es, otlp, gcp] }\n",
+               k8s_port, token, loki_port, lokil_port, es_port, otlp_port, g.api_port,
+               g.meta_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+
+    static const char *const SINKS[] = { "loki", "lokil", "es", "otlp", "gcp" };
+    static char              body[256 * 1024];
+    buf                      labels = BUF_INIT;
+
+    /* One line at a time, and each sink's request for it read before the
+     * next is written: the first says nothing of itself, the second says a
+     * version of its own every way a line can, the third is written after
+     * the pod was rolled. */
+    static const char *const LINES[] = {
+        "said by 1.4.2",
+        "{\"message\":\"and a line with a version of its own\",\"version\":\"the line's\","
+        "\"logging.googleapis.com/labels\":{\"version\":\"the application's\","
+        "\"tenant\":\"acme\"}}",
+        "said after the roll",
+    };
+    for (unsigned n = 0; n < _Countof(LINES); n++) {
+        const char *version = n < 2 ? "1.4.2" : "1.5.0";
+        char        want[256];
+        if (n == 2) {
+            fields_pod_list(pods, sizeof(pods), 2, "1.5.0", 0);
+            it_stub_set_pods(&api, pods);
+            CHECK(listed_again(&e));
+        }
+        it_append_cri(log, TS, "stdout", "F", LINES[n]);
+        for (size_t i = 0; i < _Countof(SINKS); i++) {
+            char metric[96];
+            snprintf(metric, sizeof(metric), "logagent_sink_sent_total{sink=\"%s\"}", SINKS[i]);
+            CHECK(it_wait_metric(e.port, metric, n + 1, 10000));
+        }
+
+        /* Loki, as it is by default: beside the line, and no stream's label. */
+        size_t blen = it_stub_last_body(&loki, body, sizeof(body));
+        CHECK(blen > 0 && loki_metadata_is(body, blen, "version", version));
+        CHECK(loki_metadata_is(body, blen, "commit", "9f3c2ab"));
+        buf_reset(&labels);
+        CHECK(loki_stream_labels(body, blen, &labels));
+        CHECK(labels.p && !strstr(labels.p, "version=") && !strstr(labels.p, "commit="));
+
+        /* Loki with the version named in label_fields: the stream's label,
+         * the pod's whatever the line says, and said once. */
+        blen = it_stub_last_body(&lokil, body, sizeof(body));
+        buf_reset(&labels);
+        CHECK(blen > 0 && loki_stream_labels(body, blen, &labels));
+        snprintf(want, sizeof(want), "{namespace=\"prod\",container=\"app\",version=\"%s\"}\n",
+                 version);
+        CHECK_STR(labels.p ? labels.p : "", want);
+        CHECK(loki_metadata_is(body, blen, "commit", "9f3c2ab"));
+        if (n != 1)
+            CHECK(!loki_metadata_is(body, blen, "version", nullptr));
+
+        /* Elasticsearch: a pod's labels have a place, and a line's another. */
+        CHECK(it_stub_last_body(&es, body, sizeof(body)) > 0);
+        snprintf(want, sizeof(want), "\"kubernetes.labels.version\":\"%s\"", version);
+        CHECK(strstr(body, want) != nullptr);
+        CHECK(strstr(body, "\"kubernetes.labels.commit\":\"9f3c2ab\"") != nullptr);
+        if (n == 1)
+            CHECK(strstr(body, "\"labels.version\":\"the line's\"") != nullptr);
+
+        /* OTLP: of the Resource. */
+        pb_field resource, scope_logs, f;
+        CHECK(ot_last_request(&otlp, false));
+        CHECK(ot_group(0, &resource, &scope_logs));
+        CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.label.version", &f));
+        CHECK(pb_str_is(&f, version));
+        CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.label.commit", &f));
+        CHECK(pb_str_is(&f, "9f3c2ab"));
+
+        /* Cloud Logging: among the entry's labels, beside the workload's,
+         * and not restated by the application's own. */
+        CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+        snprintf(want, sizeof(want), "\"app\":\"checkout\",\"version\":\"%s\",\"commit\":\"9f3c2ab\"",
+                 version);
+        CHECK(strstr(body, want) != nullptr);
+        if (n == 1) {
+            CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
+            CHECK(strstr(body, "the application's") == nullptr);
+        }
+    }
+    buf_free(&labels);
+
+    for (size_t i = 0; i < _Countof(SINKS); i++) {
+        char               metric[96];
+        unsigned long long dropped = 0;
+        snprintf(metric, sizeof(metric), "logagent_sink_dropped_total{sink=\"%s\"}", SINKS[i]);
+        it_metric(e.port, metric, &dropped);
+        CHECK_U64(dropped, 0);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    for (size_t i = 0; i < _Countof(STUBS); i++)
+        it_stub_stop(STUBS[i].stub);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+#if LOGAGENT_HAVE_H2
+/* The same over gRPC, where an entry's labels are map entries and not the
+ * members of an object. */
+static void scenario_pod_fields_gcp_grpc(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     k8s_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/k8sstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, k8s_port, dir, 200, IT_STUB_APISERVER));
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 0);
+    it_stub_set_pods(&api, pods);
+
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n" FIELDS_VERSION_COMMIT
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    transport: grpc\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               k8s_port, token, gg.api_port, gg.g.meta_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"message\":\"paid\",\"logging.googleapis.com/labels\":"
+                  "{\"version\":\"the application's\",\"tenant\":\"acme\"}}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(grpc_entry_label(&entry, "version", &f) && pb_str_is(&f, "1.4.2"));
+    CHECK(grpc_entry_label(&entry, "commit", &f) && pb_str_is(&f, "9f3c2ab"));
+    CHECK(grpc_entry_label(&entry, "app", &f) && pb_str_is(&f, "checkout"));
+    CHECK(grpc_entry_label(&entry, "tenant", &f) && pb_str_is(&f, "acme"));
+    CHECK(memmem(g_pb_body, g_pb_len, "the application's", 17) == nullptr);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+#endif /* LOGAGENT_HAVE_H2 */
+
+/* What an agent knows of a pod is what its control plane kept of it. The
+ * annotations the agents' fields read are kept there as the one they name
+ * their sinks by is: read from the agents' ConfigMap. Thirty-six short
+ * annotations stand ahead of the commit, and thirty-two are kept. */
+static void scenario_cp_keeps_the_annotations_fields_read(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}");
+    it_stub_set_configmap(&api, "enrich:\n" FIELDS_VERSION_COMMIT
+                                "sinks:\n"
+                                "  - { name: out, type: stdout, path: \"-\" }\n"
+                                "routes:\n"
+                                "  - { match: {}, sinks: [out] }\n");
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  agent_config:\n"
+                           "    configmap: logagent\n"
+                           "    key: overrides.yaml\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    /* The agents' ConfigMap is in, and with it what they read: the pod
+     * arrives after, so whichever list stores it stores it by that. */
+    CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 2, "1.4.2", 36);
+    it_stub_set_pods(&api, pods);
+    /* Stored, with six of the thirty-eight left out. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_metadata_cut_total", 6, 8000));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n" FIELDS_VERSION_COMMIT
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+
+    char got[128];
+    it_append_cri(log, TS, "stdout", "F", "built from which commit");
+    if (expect_lines(&e, 1, 8000)) {
+        out_member(&e, 0, "version", got, sizeof(got));
+        CHECK_STR(got, "1.4.2");
+        out_member(&e, 0, "commit", got, sizeof(got));
+        CHECK_STR(got, "9f3c2ab");
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -34334,6 +34863,12 @@ int main(int argc, char **argv)
     test_run("deferred file that shrank starts over",
              scenario_deferred_file_that_shrank_starts_over);
     test_run("k8s workload dimensions", scenario_k8s_workload_dimensions);
+    test_run("pod fields reach records", scenario_pod_fields_reach_records);
+    test_run("pod fields on every sink", scenario_pod_fields_on_every_sink);
+#if LOGAGENT_HAVE_H2
+    test_run("pod fields over cloud logging grpc", scenario_pod_fields_gcp_grpc);
+#endif
+    test_run("cp: keeps the annotations fields read", scenario_cp_keeps_the_annotations_fields_read);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",
              scenario_route_istio_text_access_log);

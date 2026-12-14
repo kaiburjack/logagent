@@ -177,6 +177,18 @@ struct source {
     uint32_t workload_gen;     /* the pod-cache generation they were resolved at */
     uint32_t workload_cfg_gen; /* ... and the configuration generation */
 
+    /* What else of its pod every record of this file carries: the labels and
+     * annotations enrich.fields names, as "name\0value\0" pairs in one
+     * allocation -- `field_count` of them, `fields_len` bytes -- or nullptr
+     * for none. A value is as it travels: cut to POD_FIELD_VALUE_MAX, and
+     * UTF-8 with no control character in it. Resolved as the workload is,
+     * and here rather than on each record for the same reason. */
+    char    *fields;
+    uint32_t field_count;
+    uint32_t fields_len;
+    uint32_t fields_gen;
+    uint32_t fields_cfg_gen;
+
     /* The metric series this file's lines are counted in, by number: see
      * source_metric(). They follow from the labels above, so the table is
      * good for the `serial` it was filled at, and for the registry it was
@@ -447,6 +459,33 @@ bool source_set_workload(source *src, workload_dim dim, const char *value);
  * Called from the tailer rather than only from the pipeline because the tailer
  * counts bytes before the first record exists, and a byte counted under the
  * wrong application is a byte counted wrongly. */
+/* Resolves `fields` -- the configuration's enrich.fields, `count` of them --
+ * from the pod cache, at most once per metadata generation: for each, the
+ * first of its labels the pod carries, and failing those the first of its
+ * annotations. A field the pod has nothing for, or an empty value for, is
+ * not among the file's. */
+struct pod_field;
+void source_resolve_fields(source *src, const struct pod_meta *meta,
+                           const struct pod_field *fields, uint32_t count, uint32_t cfg_gen);
+
+/* Walks a file's fields: begin with *p = src->fields and *left =
+ * src->field_count; false when there are no more. */
+static inline bool source_field_next(const char **p, uint32_t *left, const char **name,
+                                     const char **value)
+{
+    if (!*p || *left == 0)
+        return false;
+    *name = *p;
+    *p += strlen(*p) + 1;
+    *value = *p;
+    *p += strlen(*p) + 1;
+    (*left)--;
+    return true;
+}
+
+/* The file's field of that name, or nullptr. */
+const char *source_field(const source *src, const char *name, size_t name_len);
+
 /* Resolves every dimension from the pod cache, at most once per metadata
  * generation. `fallbacks` is indexed by workload_dim; it is the config's
  * enrich.workload, passed as an opaque array so that source.c need not include

@@ -422,6 +422,15 @@ typedef struct {
      * nothing for it. */
     label_fallbacks workload[WL_COUNT];
 
+    /* enrich.fields: see pod_field in workload.h. */
+    pod_field fields[POD_FIELDS_MAX];
+    uint32_t  field_count;
+
+    /* The annotations a pod with more than fit keeps before its others, one
+     * a line: the one it names its sinks with, and those `fields` reads.
+     * Nullptr for none. Made when the file is read. */
+    const char *keep_annotations;
+
     /* Label every counter that belongs to one container's log with the
      * application and the container it came from, so "which workload is
      * producing all this" and "which workload is dropping records" are

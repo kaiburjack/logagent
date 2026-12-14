@@ -281,6 +281,7 @@ void source_release(source *src)
     free(src->series);
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
+    free(src->fields);
     free(src); /* the path lives in this block */
 }
 
@@ -424,6 +425,103 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
          * has just run out of memory. */
         (void)source_set_workload(src, (workload_dim)d, v);
     }
+}
+
+const char *source_field(const source *src, const char *name, size_t name_len)
+{
+    const char *p    = src->fields;
+    uint32_t    left = src->field_count;
+    const char *k, *v;
+    while (source_field_next(&p, &left, &k, &v))
+        if (strlen(k) == name_len && memcmp(k, name, name_len) == 0)
+            return v;
+    return nullptr;
+}
+
+/* A value as it travels, terminator and all: no more than POD_FIELD_VALUE_MAX
+ * bytes of it, cut between characters, and every byte that is not UTF-8,
+ * every control character and every U+FFFD an underscore. A label's value
+ * has none of those; an annotation's is whatever somebody wrote, and a sink
+ * that sends one of them as a Loki label has the whole push refused. */
+static int append_clean(buf *b, const char *v)
+{
+    size_t len = strlen(v);
+    size_t n   = utf8_cut(v, len, len < POD_FIELD_VALUE_MAX ? len : POD_FIELD_VALUE_MAX);
+    if (buf_reserve(b, n + 1) != 0)
+        return -1;
+    char *out = b->p + b->len;
+    for (size_t i = 0; i < n;) {
+        const unsigned char *p  = (const unsigned char *)v + i;
+        size_t               sl = utf8_seq_len(p, n - i);
+        if (sl == 0 || *p < 0x20 || *p == 0x7f) {
+            *out++ = '_';
+            i++;
+        } else if (sl == 3 && memcmp(p, "\xEF\xBF\xBD", 3) == 0) {
+            *out++ = '_';
+            i += 3;
+        } else {
+            memcpy(out, p, sl);
+            out += sl;
+            i += sl;
+        }
+    }
+    *out++ = '\0';
+    b->len = (size_t)(out - b->p);
+    return 0;
+}
+
+void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_field *fields,
+                           uint32_t count, uint32_t cfg_gen)
+{
+    /* Nearly every agent, and every record of it: no fields are configured
+     * and the file has none. */
+    if (count == 0 && !src->fields)
+        return;
+    if (count && (!meta || !meta->label))
+        return;
+
+    uint32_t gen = count && meta->generation ? meta->generation(meta->ud) : 1;
+    if (src->fields_gen == gen && src->fields_cfg_gen == cfg_gen)
+        return;
+    /* As for the workload: a pod the cache cannot answer for is not a pod
+     * with no such label, and the file keeps what it was last told. */
+    if (count && meta->known && !meta->known(meta->ud, &src->pod))
+        return;
+
+    buf      b = BUF_INIT;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const pod_field *f = &fields[i];
+        const char      *v = nullptr;
+        for (uint32_t k = 0; k < f->labels.count && !v; k++)
+            v = meta->label(meta->ud, &src->pod, f->labels.labels[k]);
+        for (uint32_t k = 0; meta->annotation && k < f->annotations.count && !v; k++)
+            v = meta->annotation(meta->ud, &src->pod, f->annotations.labels[k]);
+        if (!v || !*v)
+            continue;
+        if (buf_append(&b, f->name, strlen(f->name) + 1) != 0 || append_clean(&b, v) != 0) {
+            /* Not stamped: the next record asks again, and until one is
+             * answered the file says what it said. */
+            buf_free(&b);
+            return;
+        }
+        n++;
+    }
+    src->fields_gen     = gen;
+    src->fields_cfg_gen = cfg_gen;
+
+    if (n == src->field_count && b.len == src->fields_len &&
+        (b.len == 0 || memcmp(b.p, src->fields, b.len) == 0)) {
+        buf_free(&b);
+        return;
+    }
+    free(src->fields);
+    src->fields      = n ? b.p : nullptr; /* ownership moves */
+    src->field_count = n;
+    src->fields_len  = n ? (uint32_t)b.len : 0;
+    if (!n)
+        buf_free(&b);
+    src->serial = next_serial(); /* what this file encodes to has changed */
 }
 
 /* The ring grows to what a sink outage needs and would otherwise keep that

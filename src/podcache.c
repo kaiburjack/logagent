@@ -491,12 +491,26 @@ static int store_pair(buf *b, const json_member *m)
     return 1;
 }
 
+/* Whether `key` is one of the lines of `list`. */
+static bool is_a_line_of(const char *list, const char *key, size_t klen)
+{
+    for (const char *p = list; *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t      n  = nl ? (size_t)(nl - p) : strlen(p);
+        if (n == klen && memcmp(p, key, klen) == 0)
+            return true;
+        p += n + (nl ? 1 : 0);
+    }
+    return false;
+}
+
 /* Flattens a JSON object of strings into "key\0value\0...", within the
  * configured count and the byte ceiling. Returns nullptr when there is
  * nothing to store, which is the common case for annotations.
  *
- * What does not fit is left out, and what is left out is chosen: `first`, if
- * the object has it, is stored before anything else; then the pairs with
+ * What does not fit is left out, and what is left out is chosen: the keys
+ * `first` lists, one a line, are stored before anything else, those of them
+ * the object has; then the pairs with
  * short values, in the order the apiserver gives them; then the rest. Taken
  * in key order alone, a pod with enough annotations sorting ahead of the one
  * that names its sinks -- a mesh's, a monitoring agent's -- has that one cut,
@@ -516,8 +530,7 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
         for (const json_member *m = obj->u.obj.first; m; m = m->next) {
             if (!m->value || m->value->kind != JSON_STRING)
                 continue;
-            bool is_first = first_len && m->key_len == first_len &&
-                            memcmp(m->key, first, first_len) == 0;
+            bool is_first = first_len && is_a_line_of(first, m->key, m->key_len);
             bool is_short = m->value->u.str.len <= PODCACHE_SHORT_VALUE;
             if (pass != (is_first ? THE_FIRST : is_short ? THE_SHORT : THE_REST))
                 continue;

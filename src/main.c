@@ -587,13 +587,14 @@ static void reload_config(agent *a)
         cpclient_set_sinks(a->cpc, names);
     }
     /* A pod with more annotations than fit keeps the one that names its sinks
-     * before any other, and that is now this one: the pods held are read
-     * again to be stored keeping it, or a pod that names its sinks by it but
-     * had it cut is routed as if it named none. */
+     * and those enrich.fields reads before any other, and those are now
+     * these: the pods held are read again to be stored keeping them, or a
+     * pod that names its sinks by one but had it cut is routed as if it
+     * named none. */
     if (a->k8s)
-        (void)k8s_keep_annotation(a->k8s, next->enrich.sink_annotation);
+        (void)k8s_keep_annotation(a->k8s, next->enrich.keep_annotations);
     else if (a->cpc)
-        (void)cpclient_keep_annotation(a->cpc, next->enrich.sink_annotation);
+        (void)cpclient_keep_annotation(a->cpc, next->enrich.keep_annotations);
 
     plan_free(&plan);
     config_free(old);
@@ -2074,15 +2075,22 @@ static void on_agents_config(void *ud)
                  err);
         return;
     }
-    const char *key = ac->enrich.sink_annotation;
-    if (k8s_keep_annotation(a->k8s, key)) {
-        if (key && *key)
-            log_info("control plane: the agents name their sinks by the annotation %s; the pods "
-                     "are listed again to keep it before their others",
-                     key);
-        else
-            log_info("control plane: the agents name no sink annotation; the pods are listed "
-                     "again to keep none before their others");
+    const char *keys = ac->enrich.keep_annotations;
+    if (k8s_keep_annotation(a->k8s, keys)) {
+        if (keys && *keys) {
+            /* One a line, and said on one. */
+            char said[512];
+            str_copy(said, sizeof(said), keys);
+            for (char *p = said; *p; p++)
+                if (*p == '\n')
+                    *p = ' ';
+            log_info("control plane: the agents read the pod annotation(s) %s; the pods are "
+                     "listed again to keep them before their others",
+                     said);
+        } else {
+            log_info("control plane: the agents read no pod annotation by name; the pods are "
+                     "listed again to keep none before their others");
+        }
     }
     config_free(ac);
 }
@@ -2109,7 +2117,7 @@ static int run_control_plane(agent *a)
         .plaintext          = a->cfg->enrich.plaintext,
         .resync_ms          = a->cfg->enrich.resync_ms,
         .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
-        .keep_annotation    = a->cfg->enrich.sink_annotation,
+        .keep_annotation    = a->cfg->enrich.keep_annotations,
         .max_pods           = config_max_pods(a->cfg, true),
     };
     if (!(a->k8s = k8s_new(a->loop, &kcfg)))
@@ -3384,7 +3392,7 @@ int main(int argc, char **argv)
             .plaintext          = a.cfg->enrich.plaintext,
             .resync_ms          = a.cfg->enrich.resync_ms,
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-            .keep_annotation    = a.cfg->enrich.sink_annotation,
+            .keep_annotation    = a.cfg->enrich.keep_annotations,
             .max_pods           = config_max_pods(a.cfg, false),
         };
         if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
@@ -3407,7 +3415,7 @@ int main(int argc, char **argv)
                 .token_file         = a.cfg->enrich.control_plane.token_file,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-            .keep_annotation    = a.cfg->enrich.sink_annotation,
+            .keep_annotation    = a.cfg->enrich.keep_annotations,
                 .max_pods           = config_max_pods(a.cfg, false),
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,

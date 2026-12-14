@@ -1231,6 +1231,133 @@ static void test_loki_label_fields(void)
 /* The cluster's name and the static labels are on every record a sink sends:
  * a name or a value the destination refuses is every push refused, so each is
  * held to what it takes when the file is read. */
+/* enrich.fields: a name, and the pod labels or annotations its value is read
+ * from. The names are on every record of every sink, so each is held to what
+ * all of them take; the annotations named are the ones a pod with too many
+ * keeps. */
+static void test_enrich_fields(void)
+{
+    config *c = config_defaults();
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->enrich.field_count, 0);
+        config_free(c);
+    }
+
+    c = load("enrich:\n"
+             "  fields:\n"
+             "    version: [app.kubernetes.io/version, version]\n"
+             "    tier: tier\n"
+             "    commit: { annotations: [example.com/git-commit] }\n"
+             "    team: { labels: team, annotations: [example.com/team, example.com/owner] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        const enrich_config *en = &c->enrich;
+        CHECK_U64(en->field_count, 4);
+        CHECK_STR(en->fields[0].name, "version");
+        CHECK_U64(en->fields[0].labels.count, 2);
+        CHECK_STR(en->fields[0].labels.labels[0], "app.kubernetes.io/version");
+        CHECK_STR(en->fields[0].labels.labels[1], "version");
+        CHECK_U64(en->fields[0].annotations.count, 0);
+        CHECK_STR(en->fields[1].name, "tier");
+        CHECK_U64(en->fields[1].labels.count, 1);
+        CHECK_STR(en->fields[1].labels.labels[0], "tier");
+        CHECK_STR(en->fields[2].name, "commit");
+        CHECK_U64(en->fields[2].labels.count, 0);
+        CHECK_U64(en->fields[2].annotations.count, 1);
+        CHECK_STR(en->fields[2].annotations.labels[0], "example.com/git-commit");
+        CHECK_STR(en->fields[3].name, "team");
+        CHECK_U64(en->fields[3].labels.count, 1);
+        CHECK_U64(en->fields[3].annotations.count, 2);
+        /* The annotation a pod names its sinks with, and the three read
+         * here, one a line. */
+        CHECK_STR(en->keep_annotations ? en->keep_annotations : "",
+                  "logagent.dev/sinks\nexample.com/git-commit\nexample.com/team\n"
+                  "example.com/owner");
+        config_free(c);
+    } else {
+        test_failf(__FILE__, __LINE__, "enrich.fields refused: %s", g_err);
+    }
+
+    /* With no sink annotation and no field of an annotation, none is kept;
+     * with one of the two, that one. */
+    c = load("enrich:\n  sink_annotation: \"\"\n  fields: { version: version }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(c->enrich.keep_annotations == nullptr);
+        config_free(c);
+    }
+    c = load("enrich:\n  sink_annotation: \"\"\n"
+             "  fields: { commit: { annotations: example.com/commit } }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_STR(c->enrich.keep_annotations ? c->enrich.keep_annotations : "",
+                  "example.com/commit");
+        config_free(c);
+    }
+    c = load("enrich:\n  workload_metrics: false\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_STR(c->enrich.keep_annotations ? c->enrich.keep_annotations : "",
+                  "logagent.dev/sinks");
+        config_free(c);
+    }
+
+    /* A name no sink could write, and one every record already has. */
+    reject("enrich:\n  fields: { \"app.version\": version }\n", "not a usable field name");
+    reject("enrich:\n  fields: { Version: version }\n", "not a usable field name");
+    reject("enrich:\n  fields: { namespace: team }\n", "already has");
+    reject("enrich:\n  fields: { app: team }\n", "already has");
+    reject("enrich:\n  fields: { cluster: team }\n", "already has");
+    reject("enrich:\n  fields: { severity: team }\n", "already has");
+    reject("enrich:\n  fields: { truncated: team }\n", "already has");
+    reject("enrich:\n  fields: { pod_uid: team }\n", "already has");
+    reject("enrich:\n  fields: { message: team }\n", "already has");
+    reject("enrich:\n  fields: { fields: team }\n", "already has");
+    /* Nowhere to read it from, and a setting that is not one. */
+    reject("enrich:\n  fields: { version: {} }\n", "names no label and no annotation");
+    reject("enrich:\n  fields: { version: [] }\n", "names no label and no annotation");
+    reject("enrich:\n  fields: { version: \"\" }\n", "must not be empty");
+    reject("enrich:\n  fields: { version: { label: version } }\n", "{ labels: [...]");
+    reject("enrich:\n  fields: { version: { labels: version, label: v } }\n", "unknown setting");
+    reject("enrich:\n  fields: [version]\n", "enrich.fields");
+    reject("enrich:\n  fields: { a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h, i: i }\n",
+           "at most 8");
+    c = load("enrich:\n  fields: { a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h }\n");
+    CHECK(c != nullptr);
+    config_free(c);
+
+    /* Named twice on a record of some sink. */
+    reject("enrich:\n  fields: { env: environment }\n"
+           "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\", "
+           "static_labels: { env: live } }\n",
+           "static_labels of sink \"l\"");
+    reject("enrich:\n  fields: { version: version }\n"
+           "sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", "
+           "resource_attributes: { \"k8s.pod.label.version\": \"1\" } }\n",
+           "resource_attributes of sink \"o\"");
+    reject("enrich:\n  fields: { version: version }\n"
+           "sinks:\n  - { name: g, type: cloud_logging, url: \"http://x:1/v2/entries:write\", "
+           "project: p, location: l, cluster: c, label_fields: [version] }\n",
+           "label_fields of sink \"g\"");
+    /* Not twice: an Elasticsearch document has a place for each, an OTLP
+     * Resource a name of its own for the pod's, and label_fields is how a
+     * Loki sink makes a stream label of the pod's field. */
+    c = load("enrich:\n  fields: { env: environment, version: version }\n"
+             "sinks:\n"
+             "  - { name: e, type: elasticsearch, url: \"http://es:9200\", index: logs, "
+             "static_labels: { env: live } }\n"
+             "  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", "
+             "resource_attributes: { version: \"1\" } }\n"
+             "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [version] }\n"
+             "routes:\n  - { match: {}, sinks: [e, o, l] }\n");
+    CHECK(c != nullptr);
+    if (c)
+        config_free(c);
+    else
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+}
+
 static void test_static_labels(void)
 {
     config *c = load("sinks:\n"
@@ -2598,6 +2725,7 @@ void suite_config(void)
     test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/static-labels", test_static_labels);
+    test_run("config/enrich-fields", test_enrich_fields);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);

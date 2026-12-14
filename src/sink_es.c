@@ -580,6 +580,19 @@ static bool identity_memo(es_sink *es, const record *r)
             return false;
     }
 
+    /* The pod's own fields (enrich.fields), where Filebeat and the Elastic
+     * agent write a pod's labels. Under a name with dots in it, as the
+     * workload is and for the same reason. */
+    const char *fp    = src->fields;
+    uint32_t    fleft = src->field_count;
+    const char *fname, *fval;
+    while (source_field_next(&fp, &fleft, &fname, &fval)) {
+        if (buf_puts_lit(b, ",\"kubernetes.labels.") != 0 || buf_puts(b, fname) != 0 ||
+            buf_puts_lit(b, "\":\"") != 0 ||
+            buf_append_json_escaped(b, fval, strlen(fval)) != 0 || buf_putc(b, '"') != 0)
+            return false;
+    }
+
     es->id_src    = src;
     es->id_ino    = src->ino;
     es->id_stream = r->stream;

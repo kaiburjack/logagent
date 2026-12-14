@@ -90,8 +90,8 @@ typedef struct {
 
     uint64_t resync_ms;          /* re-LIST this often even while healthy */
     uint32_t max_labels_per_pod; /* beyond this the rest are dropped */
-    /* The annotation a pod names its sinks with: kept whatever else of a
-     * pod's metadata has to go. */
+    /* The annotations kept whatever else of a pod's metadata has to go, one
+     * a line: podcache_config.keep_annotation. */
     const char *keep_annotation;
     uint32_t max_pods;
 
@@ -159,9 +159,9 @@ void k8s_pod_meta(k8s *k, pod_meta *out);
  * across a restart. nullptr when the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 
-/* The annotation the cache keeps, changed (podcache_keep_annotation): the pods
- * are listed again at once, so that those already held are stored by it too.
- * True when it changed. */
+/* The annotations the cache keeps, changed (podcache_keep_annotation): the
+ * pods are listed again at once, so that those already held are stored by
+ * them too. True when they changed. */
 bool k8s_keep_annotation(k8s *k, const char *key);
 
 /* The resourceVersion this client's cache is whole up to: the watermark a

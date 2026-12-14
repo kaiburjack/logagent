@@ -925,6 +925,8 @@ static bool label_taken(const gcp_sink *gs, const record *r, field_mask mask, co
         if (r->src->workload[d] && strlen(WORKLOAD_KEYS[d]) == klen &&
             memcmp(WORKLOAD_KEYS[d], key, klen) == 0)
             return true;
+    if (source_field(r->src, key, klen))
+        return true;
     gcp_marker mk[GCP_MAX_MARKERS];
     unsigned   nmk = entry_markers(r, gs->fit.cut, mk);
     for (unsigned i = 0; i < nmk; i++)
@@ -1801,6 +1803,11 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
          *
          * Pairs only: whoever writes the object owns the braces, because a
          * record's own label_fields go inside the same one. */
+        /* And the pod's own fields (enrich.fields), which are the same kind
+         * of fact: labels.version beside labels.app. */
+        const char *fp    = r->src->fields;
+        uint32_t    fleft = r->src->field_count;
+        const char *fname, *fval;
         gs->lbl_memo.len = 0;
         if (is_grpc(gs)) {
             /* Complete map entries, which concatenate: protobuf has no object
@@ -1813,6 +1820,9 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
                                      r->src->workload[d]) != 0)
                     return false;
             }
+            while (source_field_next(&fp, &fleft, &fname, &fval))
+                if (pb_map_entry_str(&gs->lbl_memo, PB_ENTRY_LABELS, fname, fval) != 0)
+                    return false;
         } else {
             bool any = false;
             for (unsigned d = 0; d < WL_COUNT; d++) {
@@ -1820,6 +1830,12 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
                     continue;
                 if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
                     put_kv(&gs->lbl_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
+                    return false;
+                any = true;
+            }
+            while (source_field_next(&fp, &fleft, &fname, &fval)) {
+                if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
+                    put_kv(&gs->lbl_memo, fname, fval) != 0)
                     return false;
                 any = true;
             }

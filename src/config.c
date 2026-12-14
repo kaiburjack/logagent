@@ -865,6 +865,158 @@ static bool bind_workload(binder *b, yaml_node *map, enrich_config *en)
     return true;
 }
 
+/* Whether a name is one a record already has something under, in some sink:
+ * the path's and the workload's facts, the cluster, the severity, what the
+ * agent had to do to the entry, and the members a stdout sink's line is made
+ * of. A field of the pod's by one of these names would be two of the name on
+ * the same record. */
+static bool enrich_name_taken(const char *name)
+{
+    static const char *const TAKEN[] = {
+        "cluster", "severity", RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED,
+        RECORD_MARK_JOINED, "ts", "message", "fields", "lines",
+    };
+    if (sink_label_bit_named(name))
+        return true;
+    for (size_t i = 0; i < _Countof(TAKEN); i++)
+        if (strcmp(name, TAKEN[i]) == 0)
+            return true;
+    return false;
+}
+
+/* enrich.fields: a name, and where on the pod its value is.
+ *
+ *     fields:
+ *       version: [app.kubernetes.io/version, version]
+ *       commit:  { annotations: [example.com/git-commit] }
+ *       team:    { labels: [team], annotations: [example.com/team] }
+ *
+ * A list, or one name, is pod labels -- as enrich.workload's are, and for
+ * the same reason: it is what nearly every entry is. The map says which,
+ * and is how an annotation is named; labels are tried before annotations. */
+static bool bind_enrich_fields(binder *b, yaml_node *map, enrich_config *en)
+{
+    yaml_node *n = yaml_map_get(map, "fields");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "enrich.fields"))
+        return false;
+    if (n->u.map.count > POD_FIELDS_MAX) {
+        berr(b, n->line, "enrich.fields takes at most %d entries", POD_FIELDS_MAX);
+        return false;
+    }
+
+    en->field_count = 0;
+    for (const yaml_pair *e = n->u.map.first; e; e = e->next) {
+        char path[128];
+        snprintf(path, sizeof(path), "enrich.fields.%s", e->key);
+        if (!record_name_is_plain(e->key, strlen(e->key))) {
+            berr(b, e->line,
+                 "enrich.fields: \"%s\" is not a usable field name; use lowercase letters, "
+                 "digits and underscores, starting with a letter",
+                 e->key);
+            return false;
+        }
+        if (enrich_name_taken(e->key)) {
+            berr(b, e->line,
+                 "enrich.fields: \"%s\" is a name every record already has something under",
+                 e->key);
+            return false;
+        }
+
+        pod_field *f = &en->fields[en->field_count];
+        *f           = (pod_field){ .name = e->key };
+        /* yaml_map_get is what marks the pair read: see bind_kv_map. */
+        yaml_node *v = yaml_map_get(n, e->key);
+        if (v && v->kind == YAML_MAP) {
+            char sub[160];
+            snprintf(sub, sizeof(sub), "%s.labels", path);
+            if (!bind_fallbacks(b, v, "labels", sub, &f->labels))
+                return false;
+            snprintf(sub, sizeof(sub), "%s.annotations", path);
+            if (!bind_fallbacks(b, v, "annotations", sub, &f->annotations))
+                return false;
+        } else if (!bind_fallbacks(b, n, e->key, path, &f->labels)) {
+            return false;
+        }
+        if (f->labels.count + f->annotations.count == 0) {
+            berr(b, e->line,
+                 "%s names no label and no annotation to read it from: it takes a list of pod "
+                 "labels, or { labels: [...], annotations: [...] }",
+                 path);
+            return false;
+        }
+        en->field_count++;
+    }
+    return true;
+}
+
+/* A field of the pod's is written where each sink writes what it knows of
+ * the pod, and may not be named as something else the sink writes there. */
+static bool enrich_fields_fit_sinks(binder *b)
+{
+    const config *c = b->c;
+    for (uint32_t i = 0; i < c->enrich.field_count; i++) {
+        const char *name = c->enrich.fields[i].name;
+        for (uint32_t k = 0; k < c->sink_count; k++) {
+            const sink_config *s    = &c->sinks[k];
+            const char        *with = nullptr;
+            /* In Loki a stream label and a piece of a line's metadata by one
+             * name are two answers to one question. An Elasticsearch
+             * document has fields.* for the one and kubernetes.labels.* for
+             * the other. */
+            if (strcmp(s->type, "loki") == 0)
+                for (uint32_t j = 0; j < s->static_label_count && !with; j++)
+                    if (strcmp(s->static_labels[j].name, name) == 0)
+                        with = "static_labels";
+            /* A Resource has the pod's fields as k8s.pod.label.<name>. */
+            for (uint32_t j = 0; j < s->resource_attr_count && !with; j++) {
+                const char *attr = s->resource_attributes[j].name;
+                if (strncmp(attr, POD_FIELD_OTLP_PREFIX, sizeof(POD_FIELD_OTLP_PREFIX) - 1) == 0 &&
+                    strcmp(attr + sizeof(POD_FIELD_OTLP_PREFIX) - 1, name) == 0)
+                    with = "resource_attributes";
+            }
+            /* Cloud Logging has one map of labels an entry: the pod's fields
+             * are in it, and so is a field promoted out of the line. Loki's
+             * label_fields is how a pod's field is made a stream label. */
+            if (strcmp(s->type, "cloud_logging") == 0)
+                for (uint32_t j = 0; j < s->label_field_count && !with; j++)
+                    if (strcmp(s->label_fields[j], name) == 0)
+                        with = "label_fields";
+            if (with) {
+                berr(b, 0,
+                     "enrich.fields: \"%s\" is also named in the %s of sink \"%s\"; it would "
+                     "be on a record twice",
+                     name, with, s->name);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* enrich.keep_annotations, from the settings that read an annotation. */
+static bool settle_keep_annotations(config *c)
+{
+    enrich_config *en = &c->enrich;
+    buf            b  = BUF_INIT;
+    bool           ok = true;
+    if (en->sink_annotation && *en->sink_annotation)
+        ok = buf_puts(&b, en->sink_annotation) == 0;
+    for (uint32_t i = 0; ok && i < en->field_count; i++)
+        for (uint32_t k = 0; ok && k < en->fields[i].annotations.count; k++)
+            ok = (b.len == 0 || buf_putc(&b, '\n') == 0) &&
+                 buf_puts(&b, en->fields[i].annotations.labels[k]) == 0;
+    en->keep_annotations = nullptr;
+    if (ok && b.len) {
+        if (buf_putc(&b, '\0') == 0)
+            en->keep_annotations = arena_strdup(&c->arena, b.p);
+        ok = en->keep_annotations != nullptr;
+    }
+    buf_free(&b);
+    return ok;
+}
+
 static bool bind_shutdown(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "shutdown");
@@ -972,7 +1124,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
      * scalar everywhere else, which is right everywhere else. */
     if (!bind_string_allow_empty(b, n, "sink_annotation", "enrich.sink_annotation",
                                  &en->sink_annotation) ||
-        !bind_workload(b, n, en) ||
+        !bind_workload(b, n, en) || !bind_enrich_fields(b, n, en) ||
         !bind_bool(b, n, "workload_metrics", "enrich.workload_metrics", &en->workload_metrics))
         return false;
 
@@ -2496,7 +2648,11 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
               bind_enrich(&b, root) &&
               bind_control_plane(&b, root) &&
               bind_parse(&b, root) && bind_redact(&b, root) &&
-              bind_sinks(&b, root) && bind_routes(&b, root);
+              bind_sinks(&b, root) && bind_routes(&b, root) && enrich_fields_fit_sinks(&b);
+    if (ok && !settle_keep_annotations(c)) {
+        berr(&b, 0, "out of memory reading enrich");
+        ok = false;
+    }
     /* JSON parsing reaches as far as a line may be: a separate, smaller cap
      * here would ship a long JSON event as a plain message with none of its
      * fields, and nothing in the file would say why. */
@@ -3526,8 +3682,9 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         /* The apiserver watch is built once, at startup, from all of these --
          * there is no k8s_reconfigure -- so a reload that changed one would be
          * accepted and then ignored, which is the failure this whole list
-         * exists to prevent. enrich.sink_annotation, enrich.workload and
-         * enrich.workload_metrics are deliberately absent: those do apply. */
+         * exists to prevent. enrich.sink_annotation, enrich.workload,
+         * enrich.fields and enrich.workload_metrics are deliberately absent:
+         * those do apply. */
         { cur->enrich.kubernetes != next->enrich.kubernetes, "enrich.kubernetes.enabled" },
         { differs(cur->enrich.endpoint, next->enrich.endpoint), "enrich.kubernetes.endpoint" },
         { differs(cur->enrich.ca_file, next->enrich.ca_file), "enrich.kubernetes.ca_file" },

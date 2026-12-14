@@ -45,4 +45,25 @@ typedef struct label_fallbacks {
     uint32_t    count;
 } label_fallbacks;
 
+/* A fact of a pod's own that every record of its containers carries: the
+ * version it runs, the team it belongs to. The three dimensions above say
+ * what a pod is; these are whatever else a cluster writes on its pods and
+ * wants beside the line -- from a label, or from an annotation, where the
+ * things too long or too free for a label go. enrich.fields names them.
+ *
+ * Eight at most, and 256 bytes of a value: each is on every record a sink
+ * sends, and an annotation is as long as whoever wrote it liked. */
+static constexpr int    POD_FIELDS_MAX      = 8;
+static constexpr size_t POD_FIELD_VALUE_MAX = 256;
+
+/* What an OTLP Resource calls one: the semantic conventions' name for a
+ * pod's label, with the field's name where the label's key goes. */
+#define POD_FIELD_OTLP_PREFIX "k8s.pod.label."
+
+typedef struct pod_field {
+    const char     *name;        /* what the records call it */
+    label_fallbacks labels;      /* the pod labels to try, in order */
+    label_fallbacks annotations; /* and after them, its annotations */
+} pod_field;
+
 #endif /* LOGAGENT_WORKLOAD_H */

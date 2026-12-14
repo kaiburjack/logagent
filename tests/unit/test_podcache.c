@@ -1763,6 +1763,20 @@ static void test_the_kept_annotation_can_change(void)
     const char *route = m.annotation(m.ud, &id, "route");
     CHECK_STR(route ? route : "", "cheap");
 
+    /* Several, one a line: each is kept, where the pod has it. */
+    CHECK(podcache_keep_annotation(pc, "logagent.dev/sinks\nabsent\nroute"));
+    CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks\nabsent\nroute"));
+    CHECK(podcache_put(pc, v));
+    route = m.annotation(m.ud, &id, "route");
+    CHECK_STR(route ? route : "", "cheap");
+    CHECK(m.annotation(m.ud, &id, "absent") == nullptr);
+    CHECK(m.annotation(m.ud, &id, "a/3") != nullptr); /* one kept, and three of the four */
+    CHECK(m.annotation(m.ud, &id, "a/4") == nullptr);
+    /* A line is a whole name: "rout" is not one of them. */
+    CHECK(podcache_keep_annotation(pc, "rout\nroute2"));
+    CHECK(podcache_put(pc, v));
+    CHECK(m.annotation(m.ud, &id, "route") == nullptr);
+
     CHECK(podcache_keep_annotation(pc, ""));
     CHECK(!podcache_keep_annotation(pc, nullptr));
 

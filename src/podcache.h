@@ -161,8 +161,10 @@ typedef struct {
     bool track_node;
     /* Optional gauge, set to the entry count whenever it changes. */
     metric *pods;
-    /* The annotation that is kept whatever else has to go: the one a pod
-     * names its sinks with. Copied. Nullptr or "" for none. */
+    /* The annotations that are kept whatever else has to go, one a line: the
+     * one a pod names its sinks with, and those enrich.fields reads (the
+     * configuration's enrich.keep_annotations). Copied. Nullptr or "" for
+     * none. */
     const char *keep_annotation;
 } podcache_config;
 
@@ -269,12 +271,12 @@ typedef void (*podcache_observer_fn)(void *ud, podcache_op op, const pod_entry *
 
 void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud);
 
-/* The annotation a pod with more than fit keeps before any other
- * (podcache_config.keep_annotation), changed: nullptr or "" for none. A pod
- * already held keeps what it was stored with until it is read again, which
- * whoever changes this asks for. True when it changed; false when it is the
- * one there was, or there is no memory for the new one, which leaves the
- * old in place. */
+/* The annotations a pod with more than fit keeps before any other
+ * (podcache_config.keep_annotation), changed: one a line, nullptr or "" for
+ * none. A pod already held keeps what it was stored with until it is read
+ * again, which whoever changes this asks for. True when they changed; false
+ * when they are the ones there were, or there is no memory for the new ones,
+ * which leaves the old in place. */
 bool podcache_keep_annotation(podcache *pc, const char *key);
 
 

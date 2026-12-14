@@ -52,6 +52,9 @@ enrich:
     app:       [app, app.kubernetes.io/name, k8s-app, app.kubernetes.io/component, component]
     instance:  [app.kubernetes.io/instance, release]
     component: [app.kubernetes.io/component, component]
+  # fields:                                 # more of a pod, on every record
+  #   version: [app.kubernetes.io/version, version]
+  #   commit:  { annotations: [example.com/git-commit] }
   sink_annotation: logagent.dev/sinks   # a pod may name its own destinations
   workload_metrics: false               # label counters by workload
   kubernetes:
@@ -389,16 +392,18 @@ while the agent was down -- is routed as one with no labels.
 labels and annotations are held up to `max_labels_per_pod` of each (32) and
 four kilobytes of each -- annotations are whatever a controller writes, and
 some write a great deal. When a pod has more than fits, the annotation named
-by `enrich.sink_annotation` is kept before anything else, then the pairs with
+by `enrich.sink_annotation` and those `enrich.fields` reads are kept before
+anything else, then the pairs with
 short values in the order the apiserver gives them, then the long ones: what
 a rule asks about is a team or a tier, and what fills the space is a
 sidecar's status. Anything left out is counted in
 `logagent_k8s_metadata_cut_total` and said once per pod, because a rule that
 names a key that was cut simply does not match. Under a control plane an agent
 knows of a pod what the control plane kept of it: the control plane's own
-`max_labels_per_pod` bounds every agent's, and the annotation it keeps first is
-the agents' `enrich.sink_annotation`, read from their ConfigMap (see
-[Seeing what is being overridden](#seeing-what-is-being-overridden)) -- its
+`max_labels_per_pod` bounds every agent's, and the annotations it keeps first
+are the agents' -- their `enrich.sink_annotation` and what their
+`enrich.fields` reads -- taken from their ConfigMap (see
+[Seeing what is being overridden](#seeing-what-is-being-overridden)); its
 own only until that is read.
 
 **A deleted pod is remembered for as long as its files are read.** The
@@ -595,6 +600,56 @@ churns. On records they cost nothing, which is where they stay.
 A pod without that label contributes nothing -- the field, the label and the
 entry label are all left out rather than sent empty, because an empty label
 value is a real one to Loki and a real one to Prometheus.
+
+### More of a pod on every record
+
+The three dimensions say what a pod is. What else a cluster writes on its
+pods -- the version they run, the commit they were built from, the team that
+answers for them -- goes on their records by name:
+
+```yaml
+enrich:
+  fields:
+    version: [app.kubernetes.io/version, version]
+    commit:  { annotations: [example.com/git-commit] }
+    team:    { labels: [team], annotations: [example.com/team] }
+```
+
+Each entry is a name for the records and where on the pod its value is. A
+list, or a single name, is pod labels, tried in order as a workload
+dimension's are. The map form says which: `labels`, `annotations`, or both,
+the labels tried first. A pod that carries none of them, or carries one
+empty, has no such field, and nothing is sent in its place.
+
+| sink | where it appears |
+|---|---|
+| stdout | a member of the line, `"version":"1.4.2"`, beside `app` |
+| Loki | structured metadata, `version="1.4.2"`; a stream label instead when the sink's `label_fields` names it |
+| Elasticsearch | `kubernetes.labels.version` |
+| OpenTelemetry | the Resource attribute `k8s.pod.label.version` |
+| Cloud Logging | `labels.version` on the entry |
+
+The place is the same whether the value was read from a label or from an
+annotation: a query asks for the version, not for how a manifest spelled it.
+
+A Loki stream label is the one that costs something, and the rule for
+`label_fields` holds here as it does for a field out of a line: a version or
+a team has a handful of values and is worth it, a commit has one per build
+and is not. Named there, the pod's value is the label even on a line that
+has a field of the same name.
+
+At most eight fields. A name is lowercase letters, digits and underscores,
+starting with a letter, and may not be one a record already has -- `app`,
+`namespace`, `cluster`, `severity` and the like -- nor one a sink was given
+for something else: a Loki sink's `static_labels`, a Cloud Logging sink's
+`label_fields`. A value travels up to 256 bytes of it, and a byte that is not
+UTF-8 or is a control character goes as an underscore: a label's value has
+neither, an annotation's is whatever was written.
+
+The value follows the pod. A pod that is relabelled says the new value from
+the next line on; the lines of a pod that has been deleted keep what it said
+last. The annotations named here are among those a pod with too many keeps
+(see [Pod metadata](#pod-metadata)), and the setting is taken on a reload.
 
 ### Per-workload metrics
 
@@ -915,6 +970,11 @@ and indexing it would give Loki one stream per request. At most four are
 allowed, names are validated the way Loki validates label names -- it rejects
 the whole push for a malformed one -- and a record that does not carry the
 field is left without the label rather than given an empty one.
+
+A name in `enrich.fields` can be listed here as well, and then the label is
+the pod's: `label_fields: [version]` with a `version` field read from the
+pod's labels gives `{app="checkout", version="1.4.2"}`, one stream per
+version of the application rather than one per value some line carries.
 
 A label whose value is unknown is left out rather than sent empty, because an
 empty label in Loki is a real value and would become its own stream. That is
@@ -1246,6 +1306,7 @@ which Elasticsearch expands at index time.
 | `container.name`, `host.name` | the same two facts, in ECS's own spellings |
 | `service.name` | the pod's `app` label -- the ECS field for "which software is this", and what Kibana groups by |
 | `kubernetes.workload.app`, `.instance`, `.component` | the three workload dimensions, under the names the rest of the agent uses |
+| `kubernetes.labels.<name>` | each of `enrich.fields` the pod has a value for, where Filebeat writes a pod's labels |
 | `orchestrator.cluster.name` | the `cluster` setting, when given: the ECS field for which cluster |
 | `fields.<name>` | each entry of `static_labels`, where Filebeat's own `fields:` setting writes |
 | `log.truncated`, `log.reassembled`, `log.joined_lines` | what the agent had to do to produce the entry, and only when it did any of it |
@@ -1526,7 +1587,7 @@ Each entry is stored with:
 | `timestamp` | the container runtime's timestamp for the line |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<offset>` |
-| `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, whatever the agent had to do to the entry (`truncated`, `reassembled`, `joined_lines`), and any lifted field named in `label_fields` |
+| `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, each of `enrich.fields` it has a value for, whatever the agent had to do to the entry (`truncated`, `reassembled`, `joined_lines`), and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `trace`, `spanId`, `traceSampled`, `sourceLocation`, `operation` | the line's own `logging.googleapis.com/...` members, when it is JSON and carries them; see below |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
@@ -1545,8 +1606,8 @@ documents for the purpose, and expects them where that agent puts them:
 | `logging.googleapis.com/labels` | entry `labels`, beside the agent's own |
 
 Each leaves the payload, so nothing is stored twice. The application's labels do not restate
-one the agent gave the entry: the workload's `app`, `instance` and `component`, a marker like
-`truncated`, and a name in `label_fields` keep the agent's value, since a map holds a key once
+one the agent gave the entry: the workload's `app`, `instance` and `component`, a name in
+`enrich.fields`, a marker like `truncated`, and a name in `label_fields` keep the agent's value, since a map holds a key once
 and the API refuses the whole request over a repeat. At most 32 are taken, with keys up to 512
 bytes. A member that is not the shape its name promises -- a `sourceLocation` that is not an
 object, a `trace_sampled` that is neither `true` nor `false`, a value cut at
@@ -1821,6 +1882,7 @@ The `Resource` — what is true of the file:
 | `service.name` | the pod's `app` label, falling back to the container name |
 | `service.namespace`, `service.instance.id` | the namespace and the `instance` label |
 | `k8s.workload.component` | the pod's `component` label |
+| `k8s.pod.label.<name>` | each of `enrich.fields` the pod has a value for |
 | whatever `resource_attributes` lists | you |
 
 The `LogRecord` — what is true of the line:
@@ -4018,8 +4080,8 @@ file applies in place: routes, filters, parsing, multiline, redaction and the lo
 sinks (below), and also `input.collect_self`, `input.scan_interval`, `input.read_interval`,
 `input.rotated_linger`, `input.max_deleted_bytes`, `input.max_open_files`,
 `input.inflight_per_file`, `input.iteration_budget`, `checkpoint.interval`,
-`shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
-`sink_annotation`, `workload` and `workload_metrics`. `input.start_position` is taken as well
+`shutdown.drain_timeout`, and the four parts of `enrich` that are not about the watch —
+`sink_annotation`, `workload`, `fields` and `workload_metrics`. `input.start_position` is taken as well
 and has nothing left to decide: it applies only to what a node's first start finds (see
 [Restarts](#restarts)), and that start is over.
 

@@ -613,6 +613,19 @@ static bool build_resource(otlp_sink *os, const record *r)
     if (PUT_LIT(os, b, F, "k8s.workload.component", src->workload[WL_COMPONENT]) != 0)
         return false;
 
+    /* The pod's own fields (enrich.fields), where the conventions have a
+     * pod's labels: true of the file, as everything here is. */
+    const char *fp    = src->fields;
+    uint32_t    fleft = src->field_count;
+    const char *fname, *fval;
+    while (source_field_next(&fp, &fleft, &fname, &fval)) {
+        char key[sizeof(POD_FIELD_OTLP_PREFIX) + 64];
+        int  klen = snprintf(key, sizeof(key), POD_FIELD_OTLP_PREFIX "%s", fname);
+        if (klen < 0 || (size_t)klen >= sizeof(key) ||
+            put_attr(os, b, F, key, (size_t)klen, fval, strlen(fval)) != 0)
+            return false;
+    }
+
     for (uint32_t i = 0; i < os->attr_count; i++) {
         if (put_attr(os, b, F, os->attr_names[i], strlen(os->attr_names[i]), os->attr_values[i],
                      strlen(os->attr_values[i])) != 0)

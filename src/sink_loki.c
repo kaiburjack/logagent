@@ -397,8 +397,28 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
 
     /* Fields from the line itself. A record that does not carry the field is
      * left without the label rather than given an empty one, which keeps
-     * "no status code" and "status code empty" from being the same stream. */
+     * "no status code" and "status code empty" from being the same stream.
+     *
+     * And fields of the pod's (enrich.fields), which a name here promotes
+     * the same way. The pod's is the one taken where a line has a field of
+     * the same name: it is the agent's answer, as the other labels are, and
+     * the same for every line of the file. */
     for (uint32_t f = 0; f < ls->label_field_count; f++) {
+        const char *pods =
+            source_field(r->src, ls->label_fields[f], ls->label_field_lens[f]);
+        if (pods) {
+            /* Clean already, and cut here to what a label's value may be. */
+            char   value[128];
+            size_t plen = strlen(pods);
+            size_t n    = utf8_cut(pods, plen, plen < sizeof(value) - 1 ? plen : sizeof(value) - 1);
+            *cut += n < plen;
+            memcpy(value, pods, n);
+            value[n] = '\0';
+            if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
+                return false;
+            at = (size_t)v;
+            continue;
+        }
         record_field_iter it;
         log_field         lf;
         for (record_fields_begin(r, &it); record_field_next(&it, &lf);) {
@@ -496,7 +516,10 @@ static bool names_a_label_field(const loki_sink *ls, const record *r)
     for (record_fields_begin(r, &it); record_field_next(&it, &lf);)
         for (uint32_t f = 0; f < ls->label_field_count; f++)
             if (lf.key_len == ls->label_field_lens[f] &&
-                memcmp(lf.key, ls->label_fields[f], lf.key_len) == 0)
+                memcmp(lf.key, ls->label_fields[f], lf.key_len) == 0 &&
+                /* Not when the pod says it: then the line's is not the
+                 * label, and the stream is the file's whatever the line. */
+                !source_field(r->src, lf.key, lf.key_len))
                 return true;
     return false;
 }
@@ -893,6 +916,21 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
                 continue;
             if (!put_metadata_raw_to(&ls->id_memo, FACTS[i].name, FACTS[i].name_len,
                                      FACTS[i].value, strlen(FACTS[i].value)))
+                return false;
+        }
+        /* The pod's own fields, on the same terms: one that label_fields
+         * made a stream label is said there. Their names are plain and their
+         * values clean (source_resolve_fields), so they go as they are. */
+        const char *fp    = r->src->fields;
+        uint32_t    fleft = r->src->field_count;
+        const char *fname, *fval;
+        while (source_field_next(&fp, &fleft, &fname, &fval)) {
+            size_t nlen     = strlen(fname);
+            bool   promoted = false;
+            for (uint32_t f = 0; f < ls->label_field_count && !promoted; f++)
+                promoted = ls->label_field_lens[f] == nlen &&
+                           memcmp(ls->label_fields[f], fname, nlen) == 0;
+            if (!promoted && !put_metadata_raw_to(&ls->id_memo, fname, nlen, fval, strlen(fval)))
                 return false;
         }
         ls->id_src    = r->src;
