@@ -42,7 +42,17 @@ static void test_cpu_ms_goes_forwards(void)
      * reads a decrease as a restart. */
     CHECK(after >= before);
     /* And it moved: a constant, or the wall clock read while nothing waits,
-     * would satisfy "not backwards" just as well. */
+     * would satisfy "not backwards" just as well. Not necessarily at once:
+     * a virtual machine's kernel can take the time a processor was away
+     * from it for time spent on interrupts, and charge a process nothing
+     * for tens of milliseconds of its work. A clock that still has not
+     * moved after seconds of it is one that does not. */
+    for (int more = 0; more < 2000 && after == before; more++) {
+        CHECK(burn() != 0);
+        uint64_t now = cpustat_cpu_ms();
+        CHECK(now >= after);
+        after = now;
+    }
     CHECK(after > before);
     /* And it is process time, not wall time: a few million multiplications
      * cost something, and nothing here waits. */

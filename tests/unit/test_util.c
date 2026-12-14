@@ -872,25 +872,44 @@ static void test_glob_bounded(void)
     CHECK(!glob_match("*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 }
 
+static double seconds_between(const struct timespec *t0, const struct timespec *t1)
+{
+    return (double)(t1->tv_sec - t0->tv_sec) + (double)(t1->tv_nsec - t0->tv_nsec) / 1e9;
+}
+
 /* CPU time of matching `pattern` against `lines` subjects of `n` bytes laid
  * end to end in `s`: the least of three tries, so that a busy machine is not
- * taken for a slow matcher. None of them matches. */
+ * taken for a slow matcher. None of them matches.
+ *
+ * A try counts when the process's clock and the wall's agree on it. Each is
+ * wrong in one direction: the wall's is long when something else ran in
+ * between, and the process's is short -- nothing at all, for tens of
+ * milliseconds at a time -- on a virtual machine whose kernel takes the time
+ * a processor was away from it for time spent on interrupts, which it
+ * charges to no process. A try both took for about the same is one neither
+ * was wrong about. Negative when no three such tries were had. */
 static double glob_seconds(const char *pattern, const char *s, size_t n, size_t lines)
 {
-    double best = 1e9;
-    for (int t = 0; t < 3; t++) {
-        struct timespec t0, t1;
+    double best  = 1e9;
+    int    count = 0;
+    for (int t = 0; t < 400 && count < 3; t++) {
+        struct timespec c0, c1, w0, w1;
         size_t          hits = 0;
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        clock_gettime(CLOCK_MONOTONIC, &w0);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c0);
         for (size_t i = 0; i < lines; i++)
             hits += glob_match_n(pattern, s + i * n, n);
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1);
+        clock_gettime(CLOCK_MONOTONIC, &w1);
         CHECK_U64(hits, 0);
-        double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double took = seconds_between(&c0, &c1), wall = seconds_between(&w0, &w1);
+        if (took <= 0 || took * 2 < wall)
+            continue;
+        count++;
         if (took < best)
             best = took;
     }
-    return best;
+    return count == 3 ? best : -1;
 }
 
 /* A LogConfig's globs are written by whoever owns a namespace and run on
@@ -934,12 +953,13 @@ static void test_glob_hostile_patterns(void)
     const char *hostile[] = { runs, anys, sets, half };
     double      base_long  = glob_seconds("*b", s, LONG, 1);
     double      base_short = glob_seconds("*b", s, SHORT, LONG / SHORT);
+    CHECK(base_long > 0 && base_short > 0);
     for (size_t p = 0; p < _Countof(hostile); p++) {
         CHECK(strlen(hostile[p]) <= MAX);
         double on_long  = glob_seconds(hostile[p], s, LONG, 1);
         double on_short = glob_seconds(hostile[p], s, SHORT, LONG / SHORT);
-        CHECK(on_long < 32 * base_long);
-        CHECK(on_short < 32 * base_short);
+        CHECK(on_long > 0 && on_long < 32 * base_long);
+        CHECK(on_short > 0 && on_short < 32 * base_short);
     }
 
     /* And the answers are the ones backtracking gives. */
