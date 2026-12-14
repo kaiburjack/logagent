@@ -51,6 +51,20 @@ enum : uint8_t { COND_LT, COND_LE, COND_GT, COND_GE };
 
 bool cond_order_holds(const cond_order *o, const char *val, size_t len);
 
+/* The two halves of that, for one who reads a value's number once and asks
+ * several orderings of it: what it says of a value that spells the number
+ * `v`, where the ordering is against a number (num_ok); and of any other. */
+static inline bool cond_order_of_number(const cond_order *o, double v)
+{
+    switch (o->op) {
+    case COND_LT: return v < o->num;
+    case COND_LE: return v <= o->num;
+    case COND_GT: return v > o->num;
+    default:      return v >= o->num;
+    }
+}
+bool cond_order_of_bytes(const cond_order *o, const char *val, size_t len);
+
 /* A value as the number it spells, in what a JSON number is spelled with;
  * false for anything else, which then compares as text. The second is the
  * expression language's own reading, in expr.c, which the first gives the
@@ -271,13 +285,17 @@ int cond_follows(const cond_insn *a, bool held, const cond_insn *b);
  * up in it, and the answer for a field is its key's number or that the
  * program has no use for it.
  *
- * The lookup is by the key's length first, a word for each length there
- * is: most fields have a length none of the program's keys has, and are
- * passed on that word. Of the rest most are passed on their first byte:
- * where one key has that length the word has the byte it begins with, and
- * where several have, the bytes they begin with are a bit each. What is
- * left is compared -- with the one key, or with the few that three of the
- * field's bytes pick. */
+ * The lookup is by the key's length first, and has for each length what
+ * settles a field of it in a few instructions. Most lengths one key has at
+ * most: its first bytes and its last are there, read as two words, and a
+ * field of that length is compared with them without the key being read. A
+ * length several keys have has them in slots, one each, picked by one or
+ * two bytes of the key -- chosen when the table is made so that no two keys
+ * of the length come to one slot -- and a field is compared with the one
+ * key its bytes pick, by the first bytes that key has with it (`arg`).
+ * Where no two bytes tell a length's keys apart, or there are too many to
+ * try, a number made of all the bytes picks the slot, and the slots behind
+ * it follow. */
 static constexpr uint16_t COND_NO_KEY        = 0xFFFF;
 static constexpr unsigned COND_KEYS_MAX      = 4096;
 static constexpr unsigned COND_KEY_BYTES_MAX = 255;
@@ -304,44 +322,55 @@ static inline void cond_keys_reset(cond_keys *ck, cond_insn *keys, uint16_t room
  * length no table takes. */
 uint16_t cond_key(cond_keys *ck, const char *key, size_t key_len, bool *unfit);
 
-/* The lookup of these keys: how many sixteen-bit words it takes, and the
- * words, which `words` has room for. 0 when it is more than a program
- * holds. cond_keys_table returns how many of the words come before the
- * lengths. */
+/* The lookup of these keys in sixteen-bit words: how many `words` has to
+ * have room for, and the words filled in, which returns how many of them
+ * the lookup is. */
 uint32_t cond_keys_words(const cond_keys *ck);
-uint32_t cond_keys_table(cond_keys *ck, uint16_t *words);
+uint32_t cond_keys_table(const cond_keys *ck, uint16_t *words);
 
-/* The lookup as a record's fields are put to it: a word a length, 0 where
- * no key has it, and else which class in its low byte and above that the
- * first byte of the key, where the class is one key. The classes follow
- * the lengths, and behind them are the slots of the lengths several keys
- * have; before the lengths, when there is such a length, are the bytes
- * those keys begin with, a bit each. No key begins with a byte of 0: they
- * are written in a configuration. */
+/* The lengths the keys have, a bit each by the length's low six bits: what
+ * a pass over a record's fields holds in a register, to pass most of them
+ * on without reading anything but their length. */
+uint64_t cond_keys_lengths(const cond_keys *ck);
+
+/* What the lookup has for a length, by its `kind`. One key: its number
+ * (`at`), its head -- the bytes cond_head() reads -- and, of a key longer
+ * than that, its last eight bytes. Several, or none: where the length's
+ * slots begin (`at`, counted from the first of all slots in COND_CLASS_STEP
+ * words), the mask that picks one, and what it is that picks: the key's
+ * byte at `p`; that and COND_CLASS_TIMES the one at `q`; or all its bytes
+ * (cond_hash). A slot is the number of a key or COND_NO_KEY. A length no
+ * key has is all zeroes, which is the first slots by a key's first byte,
+ * and they have none. */
+typedef struct {
+    uint64_t head, tail;
+    uint16_t at, mask;
+    uint8_t  p, q, spare;
+    uint8_t  kind;
+} cond_class;
+
+enum : uint8_t { COND_CLASS_BYTE, COND_CLASS_ONE, COND_CLASS_BYTES, COND_CLASS_HASHED };
+
+static constexpr unsigned COND_CLASS_TIMES = 31;
+static constexpr unsigned COND_CLASS_STEP  = 8;
+
+/* The lookup as a record's fields are put to it: a class a length, from
+ * none to the longest, and behind them the slots. */
 typedef struct {
     const cond_insn *keys;
     const uint8_t   *lengths;
-    const uint8_t   *classes;
+    const uint8_t   *slots;
     uint32_t         longest;
 } cond_lookup;
-
-static constexpr uint32_t COND_FIRSTS_BYTES = 32;
 
 static inline void cond_lookup_at(cond_lookup *l, const cond_insn *keys, const uint8_t *lengths,
                                   uint32_t longest)
 {
     l->keys    = keys;
     l->lengths = lengths;
-    l->classes = lengths + 2 * ((size_t)longest + 1);
+    l->slots   = lengths + sizeof(cond_class) * ((size_t)longest + 1);
     l->longest = longest;
 }
-
-/* A length's keys: the one key of that length when `mask` is 0; else where
- * its slots begin, counted in words from the classes, and the mask that
- * picks one. */
-typedef struct {
-    uint16_t first, mask;
-} cond_class;
 
 static inline uint16_t cond_word(const uint8_t *words, size_t i)
 {
@@ -350,42 +379,116 @@ static inline uint16_t cond_word(const uint8_t *words, size_t i)
     return w;
 }
 
-/* Three bytes of a key or a value of at least one byte, as a number to pick
- * a slot by. */
-static inline unsigned cond_mix(const char *s, size_t len)
+/* The head of a key of `n` bytes, one at least: all of a key of eight
+ * bytes or fewer, read so that two keys of one length have one head only if
+ * they are the same bytes; and the first eight of a longer one. A key in a
+ * table has its head with it, as its `arg`. */
+static constexpr uint32_t COND_HEAD_BYTES = sizeof(uint64_t);
+static_assert(sizeof(void *) == sizeof(uint64_t), "a key's head is kept where a step points");
+
+[[gnu::always_inline]] static inline uint64_t cond_head(const char *s, uint32_t n)
 {
+    if (n >= COND_HEAD_BYTES) {
+        uint64_t w;
+        memcpy(&w, s, sizeof(w));
+        return w;
+    }
+    if (n >= sizeof(uint32_t)) {
+        uint32_t a, b;
+        memcpy(&a, s, sizeof(a));
+        memcpy(&b, s + (n - sizeof(b)), sizeof(b));
+        return (uint64_t)b << 32 | a;
+    }
     const unsigned char *u = (const unsigned char *)s;
-    return ((u[0] * 31u + u[len >> 1]) * 31u + u[len - 1]) * 31u + (unsigned)len;
+    return (uint64_t)u[n - 1] << 16 | (uint64_t)u[n >> 1] << 8 | u[0];
 }
 
-/* Which class the key these bytes are can be in, or 0 for none: all that
- * most of a record's fields are put to. */
-[[gnu::always_inline]] static inline unsigned cond_key_class(const cond_lookup *l, const char *key,
-                                                             uint32_t len)
+static inline uint64_t cond_key_head(const cond_insn *k)
 {
-    /* No key has no length: a field longer than any key is looked up as
-     * that. */
-    unsigned e = cond_word(l->lengths, len <= l->longest ? len : 0);
-    if (!e)
-        return 0;
-    unsigned first = e >> 8, c = (unsigned char)key[0];
-    if (first ? c != first : !((l->lengths - COND_FIRSTS_BYTES)[c >> 3] >> (c & 7) & 1u))
-        return 0;
-    return e & 0xFFu;
+    return (uint64_t)(uintptr_t)k->arg;
 }
 
-/* The number of the key these bytes are among the keys of class `which`,
- * or COND_NO_KEY. Not inline: where a record's fields are passed one after
- * another, the pass is the few instructions above and this is beside it. */
-unsigned cond_key_in(const cond_insn *keys, const uint8_t *classes, unsigned which,
-                     const char *key, uint32_t len);
+/* The last eight bytes of a key longer than its head. */
+[[gnu::always_inline]] static inline uint64_t cond_tail(const char *s, uint32_t n)
+{
+    uint64_t w;
+    memcpy(&w, s + (n - sizeof(w)), sizeof(w));
+    return w;
+}
 
-/* The number of the key these bytes are, or COND_NO_KEY. */
+/* A number of all the bytes of a key or a value that has a byte at least,
+ * to pick a slot by: read by the word, the last word from the end. Two
+ * that differ in any byte differ in it, but for chance. */
+static inline uint32_t cond_hash(const char *s, size_t n)
+{
+    static constexpr uint64_t K = 0x9E3779B97F4A7C15u;
+    uint64_t                  h = n, w;
+    if (n >= sizeof(w)) {
+        for (size_t i = 0; n - i > sizeof(w); i += sizeof(w)) {
+            memcpy(&w, s + i, sizeof(w));
+            h = (h ^ w) * K;
+        }
+        memcpy(&w, s + (n - sizeof(w)), sizeof(w));
+    } else if (n >= sizeof(uint32_t)) {
+        uint32_t a, b;
+        memcpy(&a, s, sizeof(a));
+        memcpy(&b, s + (n - sizeof(b)), sizeof(b));
+        w = (uint64_t)a << 32 | b;
+    } else {
+        const unsigned char *u = (const unsigned char *)s;
+        w                      = (uint64_t)u[0] << 16 | (uint64_t)u[n >> 1] << 8 | u[n - 1];
+    }
+    h = (h ^ w) * K;
+    /* What the top bytes of a word did is in the top bits only: folded
+     * down, and spread again. */
+    h ^= h >> 32;
+    return (uint32_t)(h * K >> 32);
+}
+
+/* Out of the way of what most fields come to, and given nothing by its
+ * address, so that a pass keeps what it has at hand in registers: whether
+ * these bytes are a key's behind the head they share with it; and the
+ * number of the key these bytes are among those in `slots`, which all the
+ * bytes pick one of by `mask`, or COND_NO_KEY. */
+bool     cond_key_rest(const char *have, const char *key, uint32_t len);
+unsigned cond_key_hashed(const cond_insn *keys, const uint8_t *slots, unsigned mask,
+                         const char *key, uint32_t len);
+
+/* The number of the key these bytes are, or COND_NO_KEY. Inline: where a
+ * record's fields are passed one after another this is what each field of a
+ * key's length is put to, and for most of them it is one comparison. */
 [[gnu::always_inline]] static inline unsigned cond_key_find(const cond_lookup *l, const char *key,
                                                            uint32_t len)
 {
-    unsigned which = cond_key_class(l, key, len);
-    return which ? cond_key_in(l->keys, l->classes, which, key, len) : COND_NO_KEY;
+    /* No key is empty, and none is longer than the longest. */
+    if (len - 1 >= l->longest)
+        return COND_NO_KEY;
+    cond_class c;
+    memcpy(&c, l->lengths + sizeof(c) * len, sizeof(c));
+    if (c.kind == COND_CLASS_ONE) {
+        if (cond_head(key, len) != c.head)
+            return COND_NO_KEY;
+        if (len > COND_HEAD_BYTES) {
+            if (cond_tail(key, len) != c.tail)
+                return COND_NO_KEY;
+            if (len > 2 * COND_HEAD_BYTES && !cond_key_rest(l->keys[c.at].key, key, len))
+                return COND_NO_KEY;
+        }
+        return c.at;
+    }
+    const uint8_t       *slots = l->slots + 2 * COND_CLASS_STEP * (size_t)c.at;
+    const unsigned char *u     = (const unsigned char *)key;
+    unsigned             pick  = u[c.p];
+    if (c.kind != COND_CLASS_BYTE) {
+        if (c.kind == COND_CLASS_HASHED)
+            return cond_key_hashed(l->keys, slots, c.mask, key, len);
+        pick += u[c.q] * COND_CLASS_TIMES;
+    }
+    unsigned k = cond_word(slots, pick & c.mask);
+    /* Most fields of the length are past here with no key in their slot. */
+    if (k == COND_NO_KEY || cond_head(key, len) != cond_key_head(&l->keys[k]))
+        return COND_NO_KEY;
+    return len <= COND_HEAD_BYTES || cond_key_rest(l->keys[k].key, key, len) ? k : COND_NO_KEY;
 }
 
 /* Where a record's field under each key is, a byte a key: its place among
@@ -399,11 +502,11 @@ static constexpr uint8_t COND_NO_FIELD = 0xFF;
  * slot the test whose value it is. `slots` has `mask` + 1 words, each the
  * place in the program of a COND_FIELD_IS or 0; a value none of them has
  * goes on to the step's `no`. */
-static inline uint16_t cond_among(const cond_insn *prog, const cond_insn *s, const uint8_t *slots,
+static inline unsigned cond_among(const cond_insn *prog, const cond_insn *s, const uint8_t *slots,
                                   const char *val, uint32_t len)
 {
     unsigned mask = s->len;
-    for (unsigned h = len ? cond_mix(val, len) : 0;; h++) {
+    for (unsigned h = len ? cond_hash(val, len) : 0;; h++) {
         unsigned at = cond_word(slots, h & mask);
         if (!at)
             return s->no;

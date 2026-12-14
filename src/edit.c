@@ -35,9 +35,20 @@ static constexpr uint8_t EDIT_K_NEVER   = 1u << 4;
 static constexpr uint8_t EDIT_F_ALWAYS = 1u << 1;
 static constexpr uint8_t EDIT_F_SKIP   = 1u << 2;
 /* The head: the program leaves fields out of every record. */
-static constexpr uint8_t EDIT_H_DROPS = 1u << 0;
+/* A pattern of the pass that is a beginning and a star: `key` is the
+ * beginning and `n` its length, and a field's key is put to them and not to
+ * the plan. */
+static constexpr uint8_t EDIT_P_BEGINS = 1u << 0;
+
+static constexpr uint8_t EDIT_H_DROPS    = 1u << 0;
+static constexpr uint8_t EDIT_H_PATTERNS = 1u << 1; /* and by a pattern */
+static constexpr uint8_t EDIT_H_PLANS    = 1u << 2; /* one of them not EDIT_P_BEGINS */
+
+/* A test of a field that a record can come to before any other field of it
+ * is asked about, and from which the tests of that one field can take it to
+ * the end: the field is looked for alone. */
+static constexpr uint8_t EDIT_F_FIRST = 1u << 3;
 /* The bytes a key can begin with, a bit each. */
-static constexpr uint32_t FIRSTS_BYTES = COND_FIRSTS_BYTES;
 
 bool edit_rule_ready(edit_rule *r, arena *a)
 {
@@ -898,8 +909,15 @@ static uint32_t hoist(edit_work *w, uint32_t len, cond_insn *keys, uint16_t key_
             cond_insn *q = roomy(w->pats, &w->pats_room, pats + 1, sizeof(*q));
             if (!q)
                 return UINT32_MAX;
-            w->pats         = q;
-            w->pats[pats++] = (cond_insn){ .op = EDIT_REMOVE_GLOB, .arg = s->arg };
+            w->pats            = q;
+            const glob_plan *g = s->arg;
+            w->pats[pats]      = (cond_insn){ .op = EDIT_REMOVE_GLOB, .arg = g };
+            if (g->kind == GLOB_PLAN_BEGINS && g->head_len <= COND_KEY_BYTES_MAX) {
+                w->pats[pats].flags = EDIT_P_BEGINS;
+                w->pats[pats].n     = (uint16_t)g->head_len;
+                w->pats[pats].key   = g->head;
+            }
+            pats++;
             s->flags |= EDIT_F_SKIP;
             break;
         }
@@ -919,18 +937,197 @@ static uint32_t hoist(edit_work *w, uint32_t len, cond_insn *keys, uint16_t key_
     return pats;
 }
 
-/* The bytes a key one of the patterns takes can begin with, a bit each. */
-static void firsts_of(const cond_insn *pats, uint32_t pat_count, uint8_t *firsts)
+/* The keys are given the numbers the program has them by, and the steps
+ * told them: first the keys that go from every record, which the pass
+ * knows by their being first; then those the steps remove; then the rest,
+ * as the steps come to them.
+ *
+ * A field removed after a field removed, with no way to the second but from
+ * the first -- a rule's list of names, or a rule after a rule under one
+ * condition -- is one step for as long as the keys' numbers follow one
+ * another (EDIT_REMOVE_KEYS): a record that has none of those fields, which
+ * is most records, is then past eight of them in one comparison. The keys
+ * are numbered here so that they do follow one another, where no step
+ * before has numbered them otherwise.
+ *
+ * `order` is given the keys in the order of their numbers, `*named` how
+ * many of them go from every record, `*len` the steps there are before and
+ * after. Returns how many keys are numbered. */
+static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint16_t *order,
+                         uint16_t *named)
 {
-    memset(firsts, 0, FIRSTS_BYTES);
+    static constexpr uint8_t SEEN = 0x40;
+    static constexpr uint8_t DEAD = 0x80;
+    static constexpr uint8_t WAYS = 0x03;
+
+    cond_insn *prog  = w->prog;
+    uint16_t  *num   = order + ck->count;
+    uint8_t   *into  = w->mark;
+    uint16_t   count = 0;
+    uint32_t   steps = *len;
+
+    for (uint16_t k = 0; k < ck->count; k++)
+        num[k] = COND_NO_KEY;
+#define NUMBER(k) \
+    ((uint16_t)(num[k] != COND_NO_KEY ? num[k] : (order[count] = (k), num[k] = count++)))
+#define WAY_TO(v)                  \
+    do {                           \
+        if ((into[v] & WAYS) < 2u) \
+            into[v]++;             \
+    } while (0)
+
+    for (uint16_t k = 0; k < ck->count; k++)
+        if (ck->keys[k].flags & EDIT_K_NAMED)
+            (void)NUMBER(k);
+    *named = count;
+
+    /* How many ways there are to each step: one, or more. */
+    memset(into, 0, steps);
+    into[1] = 1;
+    for (uint32_t u = 1; u < steps; u++) {
+        const cond_insn *s = &prog[u];
+        if (s->op == EDIT_END)
+            continue;
+        WAY_TO(s->no);
+        if (s->op < COND_ACTS) {
+            WAY_TO(s->yes);
+            if (has_gone(s->op))
+                WAY_TO(s->gone);
+        }
+    }
+
+    /* The removals, and those that follow one another as one step. */
+    for (uint32_t u = 1; u < steps; u++) {
+        cond_insn *s = &prog[u];
+        if (s->op != EDIT_REMOVE || (into[u] & (SEEN | DEAD)))
+            continue;
+        const uint16_t first = NUMBER(s->n);
+        uint32_t       keys  = 1, next = s->no;
+        for (;; keys++) {
+            const cond_insn *t = &prog[next];
+            if (t->op != EDIT_REMOVE || into[next] != 1 || keys == COND_KEYS_MAX)
+                break;
+            /* The next number, which a key that has none yet is given only
+             * when it is the next there is. */
+            if (num[t->n] == COND_NO_KEY ? count != first + keys : num[t->n] != first + keys)
+                break;
+            (void)NUMBER(t->n);
+            into[next] |= DEAD;
+            next = t->no;
+        }
+        into[u] |= SEEN;
+        s->n = first;
+        if (keys > 1) {
+            s->op  = EDIT_REMOVE_KEYS;
+            s->len = keys;
+            s->no  = (uint16_t)next;
+        }
+    }
+
+    /* The rest of the keys, and the steps that are left. */
+    uint16_t *map = w->map;
+    uint16_t  n   = 1;
+    map[0]        = 0;
+    for (uint32_t u = 1; u < steps; u++)
+        map[u] = (into[u] & DEAD) ? 0 : n++;
+    for (uint32_t u = 1; u < steps; u++) {
+        if (into[u] & DEAD)
+            continue;
+        cond_insn *s = &prog[map[u]];
+        *s           = prog[u];
+        if (s->op == EDIT_END)
+            continue;
+        s->no = map[s->no];
+        if (s->op < COND_ACTS) {
+            s->yes = map[s->yes];
+            if (has_gone(s->op))
+                s->gone = map[s->gone];
+            if (cond_asks_fields(s->op))
+                s->n = NUMBER(s->n);
+        } else if (s->op == EDIT_RENAME) {
+            const uint16_t from = NUMBER(s->n);
+            s->n                = from;
+            s->yes              = NUMBER(s->yes);
+        } else if (s->op == EDIT_SET) {
+            s->n = NUMBER(s->n);
+        }
+    }
+#undef NUMBER
+#undef WAY_TO
+    *len = n;
+    return count;
+}
+
+/* The bytes a key one of the patterns takes can begin with, a bit each by
+ * the byte's low six bits: all of them where a pattern does not say. */
+static uint64_t firsts_of(const cond_insn *pats, uint32_t pat_count)
+{
+    uint64_t firsts = 0;
     for (uint32_t d = 0; d < pat_count; d++) {
         int c = glob_plan_first(pats[d].arg);
-        if (c < 0) {
-            memset(firsts, 0xFF, FIRSTS_BYTES);
-            return;
-        }
-        firsts[c >> 3] |= (uint8_t)(1u << (c & 7));
+        if (c < 0)
+            return UINT64_MAX;
+        firsts |= (uint64_t)1 << (c & 63);
     }
+    return firsts;
+}
+
+/* The steps looked at in marking the tests a field is looked for alone at:
+ * more than these and the test is not marked, which costs a record nothing
+ * it did not cost before. */
+static constexpr uint32_t FIRST_STEPS = 32;
+
+typedef struct {
+    cond_insn *prog;
+    uint16_t   seen[FIRST_STEPS];
+    uint32_t   count;
+} looking;
+
+/* Whether the step was looked at before, or no more are. */
+static bool looked_at(looking *l, uint32_t u)
+{
+    for (uint32_t i = 0; i < l->count; i++)
+        if (l->seen[i] == u)
+            return true;
+    if (l->count == FIRST_STEPS)
+        return true;
+    l->seen[l->count++] = (uint16_t)u;
+    return false;
+}
+
+/* Whether a record can come from the step `u` to the end with nothing asked
+ * of it on the way but its stream, its severity, its message and its field
+ * under `key`. The values of a COND_FIELD_AMONG are not followed: a value
+ * that is none of them is. */
+static bool ends_on(looking *l, uint32_t u, unsigned key)
+{
+    const cond_insn *s = &l->prog[u];
+    if (s->op == EDIT_END)
+        return true;
+    if (s->op >= COND_ACTS || (cond_asks_fields(s->op) && s->n != key) || looked_at(l, u))
+        return false;
+    if (s->op != COND_FIELD_AMONG && ends_on(l, s->yes, key))
+        return true;
+    return ends_on(l, s->no, key) || (has_gone(s->op) && ends_on(l, s->gone, key));
+}
+
+/* The tests of a field a record can come to first, from `u` on, are marked
+ * where the field's own tests can end the program. */
+static void first_marked(looking *l, uint32_t u)
+{
+    cond_insn *s = &l->prog[u];
+    if (s->op >= COND_ACTS)
+        return;
+    if (cond_asks_fields(s->op)) {
+        looking from = { .prog = l->prog };
+        if (ends_on(&from, u, s->n))
+            s->flags |= EDIT_F_FIRST;
+        return;
+    }
+    if (looked_at(l, u))
+        return;
+    first_marked(l, s->yes);
+    first_marked(l, s->no);
 }
 
 /* The pod cache as the making of a program asks it: through here, so that
@@ -1102,52 +1299,54 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
         w->prog[0] = w->prog[1];
         return 1;
     }
-    uint32_t slots = 0;
+    /* The keys that are still asked about are numbered, the removals that
+     * follow one another made one step. */
+    uint16_t *order = w->aux;
+    uint16_t  named;
+    uint16_t  keys  = numbered(w, &len, &ck, order, &named);
+    uint32_t  slots = 0;
     if (!rows(w, &len, &slots))
         return 0;
 
-    /* The keys that are still asked about, in a table of their own behind
-     * the steps; the patterns; the words. */
-    if (len + ck.count + pats > STEPS_MAX || !steps_room(w, len + ck.count + pats))
+    /* The keys in a table of their own behind the steps; the patterns; the
+     * words. */
+    if (len + keys + pats > STEPS_MAX || !steps_room(w, len + keys + pats))
         return 0;
     cond_insn *prog = w->prog;
     cond_keys  fin;
-    cond_keys_reset(&fin, &prog[len], ck.count);
+    cond_keys_reset(&fin, &prog[len], keys);
     bool unfit = false;
-    for (uint16_t key = 0; key < ck.count; key++)
-        if (ck.keys[key].flags & EDIT_K_NAMED)
-            (void)cond_key(&fin, ck.keys[key].key, ck.keys[key].n, &unfit);
-    uint16_t named = fin.count;
-    for (uint32_t i = 1; i < len; i++) {
-        cond_insn *s = &prog[i];
-        if (s->op == EDIT_END || s->op == EDIT_REMOVE_GLOB ||
-            (s->op < COND_ACTS && !cond_asks_fields(s->op)))
-            continue;
-        s->n = cond_key(&fin, ck.keys[s->n].key, ck.keys[s->n].n, &unfit);
-        if (s->op == EDIT_RENAME)
-            s->yes = cond_key(&fin, ck.keys[s->yes].key, ck.keys[s->yes].n, &unfit);
-    }
+    for (uint16_t key = 0; key < keys; key++)
+        (void)cond_key(&fin, ck.keys[order[key]].key, ck.keys[order[key]].n, &unfit);
     for (uint16_t key = 0; key < fin.count; key++)
         if (key < named || pattern_takes(w->pats, pats, &fin.keys[key]))
             fin.keys[key].flags |= EDIT_K_DROP;
 
-    uint32_t at = len + fin.count;
-    for (uint32_t d = 0; d < pats; d++)
-        prog[at++] = w->pats[d];
+    /* A record that needs no pass for what goes from every one of them has
+     * its first field looked for alone, where that can be all it is asked. */
+    if (!drops) {
+        looking from = { .prog = prog };
+        first_marked(&from, 1);
+    }
 
-    /* The words: the slots of the value steps, the lookup of the keys, the
-     * bytes a pattern's key can begin with. */
-    static_assert(FIRSTS_BYTES % sizeof(uint16_t) == 0);
-    uint32_t firsts = pats ? FIRSTS_BYTES / (uint32_t)sizeof(uint16_t) : 0;
-    uint32_t lookup = cond_keys_words(&fin);
-    uint32_t words  = slots + lookup + firsts;
-    if (!lookup || words > COND_NO_KEY || !words_room(w, words))
+    uint32_t at    = len + fin.count;
+    bool     plans = false;
+    for (uint32_t d = 0; d < pats; d++) {
+        plans |= !(w->pats[d].flags & EDIT_P_BEGINS);
+        prog[at++] = w->pats[d];
+    }
+
+    /* The words: the slots of the value steps, what a pass holds at hand,
+     * the lookup of the keys. */
+    static constexpr uint32_t MASKS = 2 * sizeof(uint64_t) / sizeof(uint16_t);
+    if (!words_room(w, slots + MASKS + cond_keys_words(&fin)))
         return 0;
-    uint32_t lengths = slots + cond_keys_table(&fin, w->words + slots);
-    if (pats)
-        firsts_of(w->pats, pats, (uint8_t *)(w->words + slots + lookup));
-    uint32_t bytes = words * (uint32_t)sizeof(uint16_t);
-    uint32_t tail  = (bytes + (uint32_t)sizeof(*prog) - 1) / (uint32_t)sizeof(*prog);
+    const uint64_t masks[2] = { cond_keys_lengths(&fin), firsts_of(w->pats, pats) };
+    memcpy(w->words + slots, masks, sizeof(masks));
+    uint32_t lengths = slots + MASKS;
+    uint32_t words   = lengths + cond_keys_table(&fin, w->words + lengths);
+    uint32_t bytes   = words * (uint32_t)sizeof(uint16_t);
+    uint32_t tail    = (bytes + (uint32_t)sizeof(*prog) - 1) / (uint32_t)sizeof(*prog);
     if (at + tail > STEPS_MAX || !steps_room(w, at + tail))
         return 0;
     prog = w->prog;
@@ -1157,14 +1356,15 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
     const uint32_t step = (uint32_t)sizeof(*prog), word = (uint32_t)sizeof(uint16_t);
     edit_head      h    = {
              .op         = EDIT_HEAD,
-             .flags      = drops ? EDIT_H_DROPS : 0,
+             .flags      = (uint8_t)((drops ? EDIT_H_DROPS : 0) | (pats ? EDIT_H_PATTERNS : 0) |
+                                     (plans ? EDIT_H_PLANS : 0)),
              .keys       = fin.count,
              .patterns   = (uint16_t)pats,
              .longest    = fin.longest,
              .keys_at    = len * step,
              .slots_at   = at * step,
+             .masks_at   = at * step + slots * word,
              .lengths_at = at * step + lengths * word,
-             .firsts_at  = at * step + (slots + lookup) * word,
     };
     memcpy(&prog[0], &h, sizeof(h));
     return (uint16_t)(at + tail);
@@ -1172,15 +1372,41 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
 
 /* ------------------------------------------------------------------ run -- */
 
-/* The lookup of a program's keys. */
-[[gnu::always_inline]] static inline cond_lookup lookup_of(const cond_insn *prog,
-                                                           const edit_head *h)
+/* What a pass over a record's fields has at hand: the lookup of the
+ * program's keys; the lengths they have, a bit each by the length's low six
+ * bits, which is all that is asked of most fields; and for the patterns the
+ * bytes a key they take can begin with, likewise. */
+typedef struct {
+    cond_lookup      l;
+    uint64_t         lengths, firsts;
+    const cond_insn *pats;
+    uint32_t         pat_n;
+    bool             plans; /* some pattern is not a beginning and a star */
+} passing;
+
+[[gnu::always_inline]] static inline passing passing_of(const cond_insn *prog)
 {
-    const uint8_t *base = (const uint8_t *)prog;
-    cond_lookup    l;
-    cond_lookup_at(&l, (const cond_insn *)(const void *)(base + h->keys_at), base + h->lengths_at,
-                   h->longest);
-    return l;
+    const edit_head h    = edit_head_of(prog);
+    const uint8_t  *base = (const uint8_t *)prog;
+    passing         p;
+    cond_lookup_at(&p.l, (const cond_insn *)(const void *)(base + h.keys_at), base + h.lengths_at,
+                   h.longest);
+    memcpy(&p.lengths, base + h.masks_at, sizeof(p.lengths));
+    memcpy(&p.firsts, base + h.masks_at + sizeof(p.lengths), sizeof(p.firsts));
+    p.pats  = p.l.keys + h.keys;
+    p.pat_n = h.patterns;
+    p.plans = h.flags & EDIT_H_PLANS;
+    return p;
+}
+
+/* The number of the program's key a field has, or COND_NO_KEY: a field of a
+ * length no key has is told by its length alone. */
+[[gnu::always_inline]] static inline unsigned field_key(const passing *p, const log_field *f)
+{
+    uint32_t len = f->key_len;
+    if (!(p->lengths >> (len & 63) & 1u))
+        return COND_NO_KEY;
+    return cond_key_find(&p->l, f->key, len);
 }
 
 /* No field is found yet: `at` has a byte a key, in eights. Sixteen keys is
@@ -1196,108 +1422,119 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
 }
 
 /* One pass over the record's fields: where the field under each of the
- * program's keys is. A function of its own, as the two below are, and with
- * what is done about a field that has a key's length out of the way in
- * another: a field that has not -- most of them -- is then passed in a few
+ * program's keys is. A function of its own, as those below are: a field
+ * that has no key's length -- most of them -- is passed in a few
  * instructions, with everything they need at hand. */
 [[gnu::noinline]] static void find(const cond_insn *prog, const log_field *f, uint32_t n,
                                    uint8_t *at)
 {
-    const edit_head   h = edit_head_of(prog);
-    const cond_lookup l = lookup_of(prog, &h);
-    for (const log_field *p = f, *const end = f + n; p != end; p++) {
-        unsigned which = cond_key_class(&l, p->key, p->key_len);
-        if (!which)
-            continue;
-        unsigned k = cond_key_in(l.keys, l.classes, which, p->key, p->key_len);
+    const passing p = passing_of(prog);
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned k = field_key(&p, &f[i]);
         if (k != COND_NO_KEY)
-            at[k] = (uint8_t)(p - f);
+            at[k] = (uint8_t)i;
     }
 }
 
-[[gnu::noinline]] static bool pattern_among(const cond_insn *pats, uint32_t pat_n, const char *key,
+/* Whether a key begins as one of the patterns that are a beginning and a
+ * star says. Nothing is called from here, so that being called costs
+ * little: most patterns are these. */
+[[gnu::noinline]] static bool pattern_begins(const cond_insn *pats, uint32_t pat_n,
+                                             const char *key, uint32_t key_len)
+{
+    for (uint32_t p = 0; p < pat_n; p++)
+        if ((pats[p].flags & EDIT_P_BEGINS) && key_len >= pats[p].n &&
+            mem_eq(key, pats[p].key, pats[p].n))
+            return true;
+    return false;
+}
+
+/* And whether one of the others matches it. */
+[[gnu::noinline]] static bool pattern_plans(const cond_insn *pats, uint32_t pat_n, const char *key,
                                             uint32_t key_len)
 {
     for (uint32_t p = 0; p < pat_n; p++)
-        if (glob_plan_match(pats[p].arg, key, key_len))
+        if (!(pats[p].flags & EDIT_P_BEGINS) && glob_plan_match(pats[p].arg, key, key_len))
             return true;
     return false;
 }
 
 /* Whether one of the patterns takes a field that has none of the program's
  * keys: only a key that begins as one of them can is put to them. */
-[[gnu::always_inline]] static inline bool taken(const uint8_t *firsts, const cond_insn *pats,
-                                                uint32_t pat_n, const log_field *f)
+[[gnu::always_inline]] static inline bool taken(const passing *p, const log_field *f)
 {
-    if (f->key_len) {
-        unsigned c = (unsigned char)f->key[0];
-        if (!(firsts[c >> 3] >> (c & 7) & 1u))
-            return false;
-    }
-    return pattern_among(pats, pat_n, f->key, f->key_len);
+    if (f->key_len && !(p->firsts >> ((unsigned char)f->key[0] & 63) & 1u))
+        return false;
+    if (pattern_begins(p->pats, p->pat_n, f->key, f->key_len))
+        return true;
+    return p->plans && pattern_plans(p->pats, p->pat_n, f->key, f->key_len);
 }
 
 /* The pass for a program that leaves fields out of every record: they are
  * left out here, the rest closing up behind them, and with `places` the
- * fields that stay are found as above. Returns how many are left. */
+ * fields that stay are found as above. `patterned` is whether patterns say
+ * what goes as well as keys. Returns how many fields are left. */
 [[gnu::always_inline]] static inline uint32_t dropping(const cond_insn *prog, log_field *f,
-                                                       uint32_t n, uint8_t *at, const bool places)
+                                                       uint32_t n, uint8_t *at, const bool places,
+                                                       const bool patterned)
 {
-    const edit_head        h      = edit_head_of(prog);
-    const cond_lookup      l      = lookup_of(prog, &h);
-    const cond_insn *const pats   = l.keys + h.keys;
-    const uint32_t         pat_n  = h.patterns;
-    const uint8_t *const   firsts = (const uint8_t *)prog + h.firsts_at;
-    uint32_t               i      = 0;
+    const passing p = passing_of(prog);
+    uint32_t      i = 0;
 
     /* Up to the first that goes, a field stays where it is. */
     for (; i < n; i++) {
-        unsigned which = cond_key_class(&l, f[i].key, f[i].key_len);
-        if (which) {
-            unsigned k = cond_key_in(l.keys, l.classes, which, f[i].key, f[i].key_len);
-            if (k != COND_NO_KEY) {
-                if (l.keys[k].flags & EDIT_K_DROP)
-                    break;
-                if (places)
-                    at[k] = (uint8_t)i;
-                continue;
-            }
-        }
-        if (pat_n && taken(firsts, pats, pat_n, &f[i]))
+        unsigned k = field_key(&p, &f[i]);
+        if (k != COND_NO_KEY) {
+            if (p.l.keys[k].flags & EDIT_K_DROP)
+                break;
+            if (places)
+                at[k] = (uint8_t)i;
+        } else if (patterned && taken(&p, &f[i])) {
             break;
+        }
     }
     uint32_t w = i;
     for (i++; i < n; i++) {
-        unsigned which = cond_key_class(&l, f[i].key, f[i].key_len);
-        if (which) {
-            unsigned k = cond_key_in(l.keys, l.classes, which, f[i].key, f[i].key_len);
-            if (k != COND_NO_KEY) {
-                if (l.keys[k].flags & EDIT_K_DROP)
-                    continue;
-                if (places)
-                    at[k] = (uint8_t)w;
-                f[w++] = f[i];
+        unsigned k = field_key(&p, &f[i]);
+        if (k != COND_NO_KEY) {
+            if (p.l.keys[k].flags & EDIT_K_DROP)
                 continue;
-            }
-        }
-        if (pat_n && taken(firsts, pats, pat_n, &f[i]))
+            if (places)
+                at[k] = (uint8_t)w;
+        } else if (patterned && taken(&p, &f[i])) {
             continue;
+        }
         f[w++] = f[i];
     }
     return w;
 }
 
-[[gnu::noinline]] static uint32_t find_dropping(const cond_insn *prog, log_field *f, uint32_t n,
-                                                uint8_t *at)
+[[gnu::noinline]] static uint32_t find_dropping_keys(const cond_insn *prog, log_field *f,
+                                                     uint32_t n, uint8_t *at)
 {
-    return dropping(prog, f, n, at, true);
+    return dropping(prog, f, n, at, true, false);
+}
+
+[[gnu::noinline]] static uint32_t find_dropping_patterns(const cond_insn *prog, log_field *f,
+                                                         uint32_t n, uint8_t *at)
+{
+    return dropping(prog, f, n, at, true, true);
 }
 
 /* All a program does that has no step. */
-[[gnu::noinline]] static uint32_t drop(const cond_insn *prog, route_input *in, log_field *f)
+[[gnu::noinline]] static uint32_t drop_keys(const cond_insn *prog, route_input *in, log_field *f)
 {
     uint32_t n      = in->field_count;
-    uint32_t left   = dropping(prog, f, n, nullptr, false);
+    uint32_t left   = dropping(prog, f, n, nullptr, false, false);
+    in->field_count = left;
+    return n - left;
+}
+
+[[gnu::noinline]] static uint32_t drop_patterns(const cond_insn *prog, route_input *in,
+                                                log_field *f)
+{
+    uint32_t n      = in->field_count;
+    uint32_t left   = dropping(prog, f, n, nullptr, false, true);
     in->field_count = left;
     return n - left;
 }
@@ -1329,14 +1566,13 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
 [[gnu::noinline]] static uint64_t remove_matching(const cond_insn *prog, const glob_plan *g,
                                                   log_field *f, uint32_t count, uint8_t *at)
 {
-    const edit_head   h     = edit_head_of(prog);
-    const cond_lookup l     = lookup_of(prog, &h);
-    uint32_t          n     = 0;
-    uint32_t          first = 0;
+    const passing p     = passing_of(prog);
+    uint32_t      n     = 0;
+    uint32_t      first = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (f[i].key_len == GONE || !glob_plan_match(g, f[i].key, f[i].key_len))
             continue;
-        unsigned k = cond_key_find(&l, f[i].key, f[i].key_len);
+        unsigned k = field_key(&p, &f[i]);
         if (k != COND_NO_KEY)
             at[k] = COND_NO_FIELD;
         f[i].key_len = GONE;
@@ -1346,12 +1582,62 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
     return (uint64_t)first << 32 | n;
 }
 
-/* The steps from `s` on, the first of them one that asks about a field or
- * changes one. */
-[[gnu::noinline]] static uint32_t run(const cond_insn *prog, const cond_insn *s, route_input *in,
-                                      log_field *fields, uint32_t cap, bool *keys_plain)
+/* Looking for the first field alone pays for a record it settles, and for
+ * one it does not the field was looked for twice. What a file's records
+ * have shown is kept with the file, in sixteen bits: below, how it has gone
+ * -- up one for a record the look did not settle, down two for one it did
+ * -- and above, how many records the look has been left out of since it
+ * went to TRIAL_LOST. After TRIAL_REST of those it is tried again, once
+ * more if that one is lost too. A file whose records it settles less than
+ * one time in three is so read as if there were no such look, but for one
+ * record in TRIAL_REST. */
+static constexpr unsigned TRIAL_LOST = 8;
+static constexpr unsigned TRIAL_REST = 64;
+
+/* Whether the first field is looked for alone in this record. */
+[[gnu::always_inline]] static inline bool tries(uint16_t *trial)
 {
-    /* Where a step of each kind is run. */
+    unsigned t = *trial;
+    if ((t & 0xFFu) < TRIAL_LOST)
+        return true;
+    if ((t >> 8) + 1 < TRIAL_REST) {
+        *trial = (uint16_t)(t + 0x100u);
+        return false;
+    }
+    *trial = (uint16_t)(TRIAL_LOST - 1);
+    return true;
+}
+
+/* It was, and that settled the record or did not. */
+[[gnu::always_inline]] static inline void tried(uint16_t *trial, bool settled)
+{
+    unsigned lost = *trial & 0xFFu;
+    *trial        = (uint16_t)(settled ? (lost > 2 ? lost - 2 : 0) : lost + 1);
+}
+
+/* The record's field under one of the program's keys, looked for alone:
+ * its place, or COND_NO_FIELD. */
+[[gnu::always_inline]] static inline unsigned field_under(const cond_insn *prog, unsigned key,
+                                                          const log_field *f, uint32_t n)
+{
+    const cond_insn *k = (const cond_insn *)(const void *)((const uint8_t *)prog +
+                                                           edit_head_of(prog).keys_at) +
+                         key;
+    const uint64_t head = cond_key_head(k);
+    const uint32_t len  = k->n;
+    for (uint32_t i = 0; i < n; i++)
+        if (f[i].key_len == len && cond_head(f[i].key, len) == head &&
+            (len <= COND_HEAD_BYTES || cond_key_rest(k->key, f[i].key, len)))
+            return i;
+    return COND_NO_FIELD;
+}
+
+/* The steps from `s` on. */
+[[gnu::noinline]] static uint32_t run(const cond_insn *prog, const cond_insn *s, route_input *in,
+                                      log_field *fields, uint32_t cap, bool *keys_plain,
+                                      uint16_t *trial)
+{
+    /* Where a step of each kind is run, once the record's fields are found. */
     static const void *const OPS[] = {
         [COND_BITS] = &&bits,           [COND_MSG_GLOB] = &&msg_glob,
         [COND_MSG_ORDER] = &&msg_order, [COND_MSG_IS] = &&msg_is,
@@ -1360,16 +1646,23 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
         [COND_FIELD_IS] = &&is,         [COND_FIELD_BEGINS] = &&begins,
         [COND_FIELD_AMONG] = &&among,   [EDIT_REMOVE] = &&remove,
         [EDIT_REMOVE_GLOB] = &&remove_glob, [EDIT_RENAME] = &&rename,
-        [EDIT_SET] = &&set,             [EDIT_END] = &&end,
-        [EDIT_HEAD] = &&end,
+        [EDIT_SET] = &&set,             [EDIT_REMOVE_KEYS] = &&remove_keys,
+        [EDIT_END] = &&end,             [EDIT_HEAD] = &&end,
     };
 
     const unsigned bit     = cond_bit(in->stream, in->severity);
+    const unsigned head    = prog[0].flags;
     uint32_t       count   = in->field_count;
     uint32_t       changes = 0;
     uint32_t       gone = 0, first_gone = 0; /* fields taken out, not closed up yet */
     unsigned       plain = EDIT_F_PLAIN;
-    uint8_t        at[COND_KEYS_MAX];
+    /* The field whose value was last read for the number it spells, whether
+     * it spells one, and the number: an ordering after an ordering of one
+     * field reads it once. */
+    unsigned num_at = COND_NO_FIELD;
+    bool     num_is = false;
+    double   num    = 0;
+    uint8_t  at[COND_KEYS_MAX];
 
 /* On to the step `to`; and to the one a test names for its answer. */
 #define GO(to)            \
@@ -1386,14 +1679,103 @@ static uint16_t program(const edit_table *t, const pod_identity *id, const pod_m
             first_gone = (i);            \
     } while (0)
 
-    nowhere(at, edit_head_of(prog).keys);
-    if (prog[0].flags & EDIT_H_DROPS) {
-        uint32_t left = find_dropping(prog, fields, count, at);
+    if (head & EDIT_H_DROPS) {
+        nowhere(at, edit_head_of(prog).keys);
+        uint32_t left = (head & EDIT_H_PATTERNS) ? find_dropping_patterns(prog, fields, count, at)
+                                                 : find_dropping_keys(prog, fields, count, at);
         changes       = count - left;
         count         = left;
-    } else if (count) {
-        find(prog, fields, count, at);
+        goto *OPS[s->op];
     }
+
+    /* Before the record's fields are found: the tests its stream, its
+     * severity and its message answer, and those of the first field asked
+     * about where that one is looked for alone (EDIT_F_FIRST). A record
+     * they send to the end is read no further. */
+    {
+        unsigned alone = COND_NO_KEY; /* the key of the field looked for alone, */
+        unsigned i     = COND_NO_FIELD; /* and where the field is */
+        for (;;) {
+            bool yes;
+            switch (s->op) {
+            case COND_BITS:
+                yes = (s->n >> bit) & 1u;
+                break;
+            case COND_MSG_IS:
+                yes = in->msg_len == s->len && mem_eq(in->msg, s->arg, s->len);
+                break;
+            case COND_MSG_BEGINS:
+                yes = in->msg_len >= s->len && mem_eq(in->msg, s->arg, s->len);
+                break;
+            case COND_MSG_GLOB:
+                yes = glob_plan_match_pieces(s->arg, in->msg, in->msg_len);
+                break;
+            case COND_MSG_ORDER:
+                yes = cond_order_holds(s->arg, in->msg, in->msg_len);
+                break;
+            case COND_FIELD_HAS:
+            case COND_FIELD_GLOB:
+            case COND_FIELD_ORDER:
+            case COND_FIELD_IS:
+            case COND_FIELD_BEGINS:
+            case COND_FIELD_AMONG:
+                if (alone == COND_NO_KEY) {
+                    if (!(s->flags & EDIT_F_FIRST) || !tries(trial))
+                        goto pass;
+                    alone = s->n;
+                    i     = field_under(prog, alone, fields, count);
+                } else if (s->n != alone) {
+                    goto lost;
+                }
+                if (s->op == COND_FIELD_HAS) {
+                    yes = i != COND_NO_FIELD;
+                    break;
+                }
+                if (i == COND_NO_FIELD) {
+                    s = &prog[s->gone];
+                    continue;
+                }
+                if (s->op == COND_FIELD_IS) {
+                    yes = fields[i].val_len == s->len && mem_eq(fields[i].val, s->arg, s->len);
+                } else if (s->op == COND_FIELD_BEGINS) {
+                    yes = fields[i].val_len >= s->len && mem_eq(fields[i].val, s->arg, s->len);
+                } else if (s->op == COND_FIELD_GLOB) {
+                    yes = glob_plan_match_pieces(s->arg, fields[i].val, fields[i].val_len);
+                } else if (s->op == COND_FIELD_ORDER) {
+                    const cond_order *o = s->arg;
+                    if (o->num_ok && i != num_at) {
+                        num_at = i;
+                        num_is = cond_number(fields[i].val, fields[i].val_len, &num);
+                    }
+                    yes = o->num_ok && num_is
+                              ? cond_order_of_number(o, num)
+                              : cond_order_of_bytes(o, fields[i].val, fields[i].val_len);
+                } else {
+                    const uint8_t *slots = (const uint8_t *)prog + edit_head_of(prog).slots_at +
+                                           2 * (size_t)s->yes;
+                    s = &prog[cond_among(prog, s, slots, fields[i].val, fields[i].val_len)];
+                    continue;
+                }
+                break;
+            case EDIT_END:
+            case EDIT_HEAD:
+                if (alone != COND_NO_KEY)
+                    tried(trial, true);
+                return 0;
+            default:
+                if (alone == COND_NO_KEY)
+                    goto pass;
+                goto lost;
+            }
+            s = &prog[yes ? s->yes : s->no];
+        }
+    lost:
+        tried(trial, false);
+    }
+pass:
+    nowhere(at, edit_head_of(prog).keys);
+    if (count)
+        find(prog, fields, count, at);
     goto *OPS[s->op];
 
 bits:
@@ -1431,7 +1813,16 @@ order : {
     unsigned i = at[s->n];
     if (i == COND_NO_FIELD)
         GO(s->gone);
-    WAY(cond_order_holds(s->arg, fields[i].val, fields[i].val_len));
+    const cond_order *o = s->arg;
+    if (o->num_ok) {
+        if (i != num_at) {
+            num_at = i;
+            num_is = cond_number(fields[i].val, fields[i].val_len, &num);
+        }
+        if (num_is)
+            WAY(cond_order_of_number(o, num));
+    }
+    WAY(cond_order_of_bytes(o, fields[i].val, fields[i].val_len));
 }
 among : {
     unsigned i = at[s->n];
@@ -1461,6 +1852,35 @@ remove_glob : {
     }
     GO(s->no);
 }
+remove_keys : {
+    /* Eight keys at a time, which a record mostly has no field under. */
+    static constexpr uint32_t EIGHT = sizeof(uint64_t);
+    uint8_t                  *a     = &at[s->n];
+    uint32_t                  left  = s->len;
+    for (; left >= EIGHT; a += EIGHT, left -= EIGHT) {
+        uint64_t none;
+        memcpy(&none, a, sizeof(none));
+        if (none == UINT64_MAX)
+            continue;
+        for (unsigned k = 0; k < EIGHT; k++) {
+            unsigned i = a[k];
+            if (i == COND_NO_FIELD)
+                continue;
+            TAKE_OUT(i);
+            a[k] = COND_NO_FIELD;
+            changes++;
+        }
+    }
+    for (; left; a++, left--) {
+        unsigned i = *a;
+        if (i == COND_NO_FIELD)
+            continue;
+        TAKE_OUT(i);
+        *a = COND_NO_FIELD;
+        changes++;
+    }
+    GO(s->no);
+}
 rename : {
     unsigned i = at[s->n];
     if (i != COND_NO_FIELD) {
@@ -1482,8 +1902,9 @@ set : {
     unsigned         i = at[s->n];
     if (i == COND_NO_FIELD) {
         if (count == cap && gone) {
-            count = make_room(prog, fields, count, first_gone, at);
-            gone  = 0;
+            count  = make_room(prog, fields, count, first_gone, at);
+            gone   = 0;
+            num_at = COND_NO_FIELD; /* and the fields are where they were not */
         }
         /* The configuration leaves room for every field its rules can add
          * (config.c); a record that has none is left as it is. */
@@ -1497,6 +1918,8 @@ set : {
         fields[i].key_len    = key->n;
         at[s->n]             = (uint8_t)i;
         plain &= s->flags;
+    } else if (i == num_at) {
+        num_at = COND_NO_FIELD; /* its value is another from here on */
     }
     fields[i].val     = v->s;
     fields[i].val_len = v->len;
@@ -1517,53 +1940,27 @@ end:
 #undef TAKE_OUT
 }
 
-/* The tests from `s` on that need no field: the first step that is not one
- * of them. */
-[[gnu::noinline]] static const cond_insn *before(const cond_insn *prog, const cond_insn *s,
-                                                 const route_input *in)
-{
-    const unsigned bit = cond_bit(in->stream, in->severity);
-    for (;;) {
-        bool yes;
-        switch (s->op) {
-        case COND_BITS:
-            yes = (s->n >> bit) & 1u;
-            break;
-        case COND_MSG_IS:
-            yes = in->msg_len == s->len && mem_eq(in->msg, s->arg, s->len);
-            break;
-        case COND_MSG_BEGINS:
-            yes = in->msg_len >= s->len && mem_eq(in->msg, s->arg, s->len);
-            break;
-        case COND_MSG_GLOB:
-            yes = glob_plan_match_pieces(s->arg, in->msg, in->msg_len);
-            break;
-        case COND_MSG_ORDER:
-            yes = cond_order_holds(s->arg, in->msg, in->msg_len);
-            break;
-        default:
-            return s;
-        }
-        s = &prog[yes ? s->yes : s->no];
-    }
-}
-
 uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uint32_t cap,
-                  bool *keys_plain)
+                  bool *keys_plain, uint16_t *trial)
 {
-    const cond_insn *s = &prog[1];
+    const cond_insn *s    = &prog[1];
+    const unsigned   head = prog[0].flags;
 
-    if (prog[0].flags & EDIT_H_DROPS) {
+    if (head & EDIT_H_DROPS) {
         if (s->op == EDIT_END)
-            return drop(prog, in, fields);
-    } else if (s->op < COND_FIELD_HAS) {
-        /* A record its stream, its severity or its message sends to the
-         * end is not read. */
-        s = before(prog, s, in);
-        if (s->op == EDIT_END)
+            return (head & EDIT_H_PATTERNS) ? drop_patterns(prog, in, fields)
+                                            : drop_keys(prog, in, fields);
+    } else if (s->op == COND_BITS) {
+        /* A record its stream and its severity send to the end is not read,
+         * and nothing is called for it. */
+        const unsigned bit = cond_bit(in->stream, in->severity);
+        do
+            s = &prog[(s->n >> bit) & 1u ? s->yes : s->no];
+        while (s->op == COND_BITS);
+        if (s->op >= EDIT_END)
             return 0;
     }
-    return run(prog, s, in, fields, cap, keys_plain);
+    return run(prog, s, in, fields, cap, keys_plain, trial);
 }
 
 /* ------------------------------------------------------- as it is written --

@@ -2692,13 +2692,22 @@ made into a small program, and a record is run through that.
 Inside a program, a record pays for what it can still decide:
 
 - The record's fields are gone through once, for every name any rule asks about; what is
-  removed from every record is removed in that same pass.
+  removed from every record is removed in that same pass. A field no rule names is passed by
+  the length of its name alone, most of the time; one of a length some rule's name has is
+  compared with that name eight bytes at a time.
+- Where the rules begin by asking about one field -- `level=error`, a `logger` -- that field
+  alone is looked for first, and a record it sends away has its other fields left unread. That
+  pays for a file whose records are mostly sent away and costs a second look for the others, so
+  each file keeps count: where it does not pay, the file's records are read the ordinary way,
+  and one in sixty-four tries again.
 - A field compared with one value after another -- a hundred rules, each for one `logger` --
-  is looked up among them once.
+  is looked up among them once. A number compared with one bound after another is read once.
+- The names one rule removes are taken out by one step, however many they are.
 - What an earlier test settled is not asked again. After `code >= 500` held, `code >= 400` is
   not tested and `code < 300` is known to fail; after `path=/api/*` failed, `path=/api/v1/*`
   is passed over. The same goes for a field a rule before removed or set.
-- Rules for another stream or severity cost one comparison together.
+- Rules for another stream or severity cost one comparison together, and a record they all
+  pass over is not looked at beyond that.
 
 Measured as instructions a record, under callgrind with the builder's compiler, on records
 of twelve fields:
@@ -2706,14 +2715,16 @@ of twelve fields:
 | rules | by the program | applied as written |
 |---|---|---|
 | 6, all of other pods | 0 | 1448 |
-| 1: two names removed | 293 | 412 |
-| 1: a removal, a rename and a set | 653 | 1009 |
-| 1: a severity, a number and a message pattern | 274 | 1016 |
-| 8 with conditions on fields | 1289 | 3936 |
-| 300, six of them this pod's | 1159 | 53671 |
-| 40 under one condition | 436 | 10838 |
-| 100, each for one value of a field | 698 | 48761 |
-| 5 removing 200 names | 449 | 21487 |
+| 1: two names removed | 234 | 412 |
+| 1: a removal, a rename and a set | 615 | 1009 |
+| 1: a pattern over one field | 319 | 405 |
+| 1: a severity, a number and a message pattern | 268 | 1016 |
+| 8 with conditions on fields | 1045 | 3936 |
+| 300, six of them this pod's | 973 | 53671 |
+| 40 under one condition | 241 | 10838 |
+| 100, each for one value of a field | 531 | 48761 |
+| 5 removing 200 names | 364 | 21487 |
+| 30 for paths under paths | 1302 | 10844 |
 
 Making a program costs from two thousand instructions to a few hundred thousand, the long
 tables of rules about one field the most, and it is paid when the rules or the pod change, not

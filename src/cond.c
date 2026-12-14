@@ -29,24 +29,26 @@ bool cond_number(const char *s, size_t len, double *out)
     return expr_value_number(s, len, out);
 }
 
-bool cond_order_holds(const cond_order *o, const char *val, size_t len)
+bool cond_order_of_bytes(const cond_order *o, const char *val, size_t len)
 {
-    int    cmp;
-    double v;
-    if (o->num_ok && cond_number(val, len, &v)) {
-        cmp = v < o->num ? -1 : v > o->num ? 1 : 0;
-    } else {
-        size_t n = len < o->lit_len ? len : o->lit_len;
-        cmp      = n ? memcmp(val, o->lit, n) : 0;
-        if (cmp == 0 && len != o->lit_len)
-            cmp = len < o->lit_len ? -1 : 1;
-    }
+    size_t n   = len < o->lit_len ? len : o->lit_len;
+    int    cmp = n ? memcmp(val, o->lit, n) : 0;
+    if (cmp == 0 && len != o->lit_len)
+        cmp = len < o->lit_len ? -1 : 1;
     switch (o->op) {
     case COND_LT: return cmp < 0;
     case COND_LE: return cmp <= 0;
     case COND_GT: return cmp > 0;
     default:      return cmp >= 0;
     }
+}
+
+bool cond_order_holds(const cond_order *o, const char *val, size_t len)
+{
+    double v;
+    if (o->num_ok && cond_number(val, len, &v))
+        return cond_order_of_number(o, v);
+    return cond_order_of_bytes(o, val, len);
 }
 
 /* ----------------------------------------------------------- match block -- */
@@ -617,21 +619,13 @@ uint16_t cond_key(cond_keys *ck, const char *key, size_t key_len, bool *unfit)
     ck->keys[k] = (cond_insn){
         .op = COND_ACTS, .n = (uint16_t)key_len, .key = key, .yes = ck->first[key_len],
         .no = COND_NO_KEY,
+        /* Its head with it, for the lookup (cond_key_head). */
+        .arg = (const void *)(uintptr_t)(key_len ? cond_head(key, (uint32_t)key_len) : 0),
     };
     ck->first[key_len] = k;
     if (key_len > ck->longest)
         ck->longest = (uint16_t)key_len;
     return k;
-}
-
-/* The slots the keys of one length are spread over: a power of two, twice
- * as many as the keys at least. */
-static uint32_t class_slots(uint32_t keys)
-{
-    uint32_t n = 4;
-    while (n < 2 * keys)
-        n *= 2;
-    return n;
 }
 
 static uint32_t keys_of_length(const cond_keys *ck, unsigned len)
@@ -642,89 +636,184 @@ static uint32_t keys_of_length(const cond_keys *ck, unsigned len)
     return n;
 }
 
-/* The words the lengths take, one each from none to the longest. */
+/* A class in words, and the words the classes take: one each from no
+ * length to the longest. */
+static constexpr uint32_t CLASS_WORDS = sizeof(cond_class) / sizeof(uint16_t);
+
 static uint32_t length_words(const cond_keys *ck)
 {
-    return (uint32_t)ck->longest + 1;
+    return CLASS_WORDS * ((uint32_t)ck->longest + 1);
 }
 
-/* The classes there are, and the slots of those of several keys. */
-static uint32_t classes_of(const cond_keys *ck, uint32_t *slots)
+/* How many keys of one length have their slots looked for by one byte or
+ * two: past that the search is long, and all the bytes pick the slot. And
+ * how many times the fewest slots a length is given are tried, each twice
+ * the last. */
+static constexpr uint32_t CLASS_TRIED_MAX = 256;
+static constexpr unsigned CLASS_SIZES     = 3;
+
+/* The slots a length's keys are given at the least: twice as many as keys,
+ * so that a field of the length that is none of them mostly picks an empty
+ * one. */
+static uint32_t class_slots(uint32_t keys)
 {
-    uint32_t classes = 0;
-    *slots           = 0;
+    uint32_t n = COND_CLASS_STEP;
+    while (n < 2 * keys)
+        n *= 2;
+    return n;
+}
+
+/* A class names its slots in sixteen bits, counted in COND_CLASS_STEP: with
+ * every length of several keys at the most slots it is tried with -- fewer
+ * than thirty-two a key -- that is within it. */
+static_assert(COND_CLASS_STEP + 32 * COND_KEYS_MAX <= COND_CLASS_STEP * COND_NO_KEY);
+
+/* The most slots the lengths take, behind the first, which no key is in. */
+static uint32_t slots_most(const cond_keys *ck)
+{
+    uint32_t slots = COND_CLASS_STEP;
     for (unsigned len = 1; len <= ck->longest; len++) {
         uint32_t n = keys_of_length(ck, len);
-        classes += n > 0;
         if (n > 1)
-            *slots += class_slots(n);
+            slots += class_slots(n) << (n <= CLASS_TRIED_MAX ? CLASS_SIZES - 1 : 0);
     }
-    return classes;
+    return slots;
 }
 
 uint32_t cond_keys_words(const cond_keys *ck)
 {
-    uint32_t slots, classes = classes_of(ck, &slots);
-    uint32_t firsts = slots ? COND_FIRSTS_BYTES / (uint32_t)sizeof(uint16_t) : 0;
-    /* A class names its slots in sixteen bits, counted from the classes. */
-    return 2 * classes + slots > COND_NO_KEY ? 0
-                                             : firsts + length_words(ck) + 2 * classes + slots;
+    return length_words(ck) + slots_most(ck);
 }
 
-uint32_t cond_keys_table(cond_keys *ck, uint16_t *words)
+uint64_t cond_keys_lengths(const cond_keys *ck)
 {
-    uint32_t  slots, count = classes_of(ck, &slots);
-    uint32_t  before  = slots ? COND_FIRSTS_BYTES / (uint32_t)sizeof(uint16_t) : 0;
-    uint8_t  *firsts  = (uint8_t *)words;
-    uint16_t *lengths = words + before;
-    uint16_t *classes = lengths + length_words(ck);
-    uint32_t  used    = 2 * count; /* the slots follow the classes */
+    uint64_t lengths = 0;
+    for (unsigned len = 1; len <= ck->longest; len++)
+        if (ck->first[len] != COND_NO_KEY)
+            lengths |= (uint64_t)1 << (len & 63);
+    return lengths;
+}
 
-    memset(words, 0, ((size_t)before + length_words(ck)) * sizeof(*words));
-    count = 0;
+/* The keys of one length put in `slots`, all of them free, by the byte at
+ * `p` and `m` times the one at `q`: whether each has a slot to itself. Where
+ * two come to one, the slots are free again. */
+static bool placed(const cond_keys *ck, unsigned len, uint16_t *slots, uint32_t mask, unsigned p,
+                   unsigned q, unsigned m)
+{
+    for (uint16_t k = ck->first[len]; k != COND_NO_KEY; k = ck->keys[k].yes) {
+        const unsigned char *u    = (const unsigned char *)ck->keys[k].key;
+        uint16_t            *slot = &slots[(u[p] + u[q] * m) & mask];
+        if (*slot == COND_NO_KEY) {
+            *slot = k;
+            continue;
+        }
+        for (uint16_t d = ck->first[len]; d != k; d = ck->keys[d].yes) {
+            const unsigned char *v          = (const unsigned char *)ck->keys[d].key;
+            slots[(v[p] + v[q] * m) & mask] = COND_NO_KEY;
+        }
+        return false;
+    }
+    return true;
+}
+
+/* The bytes of a key of `len` that are tried: its first eight and its last
+ * eight, which is all of a key of sixteen or fewer. */
+static unsigned tried(unsigned len, uint8_t *at)
+{
+    unsigned n = len < 16 ? len : 16;
+    for (unsigned i = 0; i < n; i++)
+        at[i] = (uint8_t)(i < 8 ? i : len - n + i);
+    return n;
+}
+
+/* The keys of one length in slots of their own, by one byte if one tells
+ * them apart, else by two; in as few slots as that takes of the sizes
+ * tried. How many slots, or 0 when nothing tried does it. */
+static uint32_t place(const cond_keys *ck, unsigned len, uint32_t n, uint16_t *slots,
+                      cond_class *c)
+{
+    uint8_t  at[16];
+    unsigned bytes = tried(len, at);
+    uint32_t size  = class_slots(n);
+    for (unsigned grown = 0; grown < CLASS_SIZES; grown++, size *= 2) {
+        for (uint32_t i = 0; i < size; i++)
+            slots[i] = COND_NO_KEY;
+        for (unsigned i = 0; i < bytes; i++)
+            if (placed(ck, len, slots, size - 1, at[i], at[i], 0)) {
+                c->p    = at[i];
+                c->kind = COND_CLASS_BYTE;
+                return size;
+            }
+        for (unsigned i = 0; i < bytes; i++)
+            for (unsigned j = 0; j < bytes; j++)
+                if (i != j && placed(ck, len, slots, size - 1, at[i], at[j], COND_CLASS_TIMES)) {
+                    c->p    = at[i];
+                    c->q    = at[j];
+                    c->kind = COND_CLASS_BYTES;
+                    return size;
+                }
+    }
+    return 0;
+}
+
+uint32_t cond_keys_table(const cond_keys *ck, uint16_t *words)
+{
+    uint16_t *slots = words + length_words(ck);
+    uint32_t  used  = COND_CLASS_STEP; /* the first slots are those of no key */
+
+    memset(words, 0, length_words(ck) * sizeof(*words));
+    for (uint32_t i = 0; i < used; i++)
+        slots[i] = COND_NO_KEY;
     for (unsigned len = 1; len <= ck->longest; len++) {
         uint32_t n = keys_of_length(ck, len);
         if (!n)
             continue;
-        uint16_t *cls = &classes[2 * count];
-        lengths[len]  = (uint16_t)++count;
-        cls[0]        = ck->first[len];
-        cls[1]        = 0;
         if (n == 1) {
-            unsigned first = (unsigned char)ck->keys[ck->first[len]].key[0];
-            lengths[len]   = (uint16_t)(lengths[len] | first << 8);
+            uint16_t    k    = ck->first[len];
+            const char *key  = ck->keys[k].key;
+            cond_class  c    = { .head = cond_head(key, len), .at = k, .kind = COND_CLASS_ONE };
+            if (len > COND_HEAD_BYTES)
+                c.tail = cond_tail(key, len);
+            memcpy(&words[CLASS_WORDS * len], &c, sizeof(c));
             continue;
         }
-        uint32_t size = class_slots(n);
-        cls[0]        = (uint16_t)used;
-        cls[1]        = (uint16_t)(size - 1);
-        for (uint32_t i = 0; i < size; i++)
-            classes[used + i] = COND_NO_KEY;
-        for (uint16_t k = ck->first[len]; k != COND_NO_KEY; k = ck->keys[k].yes) {
-            const char *key  = ck->keys[k].key;
-            unsigned    c    = (unsigned char)key[0];
-            uint16_t   *slot = &classes[used + (cond_mix(key, len) & (size - 1))];
-            ck->keys[k].no   = *slot;
-            *slot            = k;
-            firsts[c >> 3]   = (uint8_t)(firsts[c >> 3] | 1u << (c & 7));
+        uint16_t  *own  = &slots[used];
+        cond_class c    = { .at = (uint16_t)(used / COND_CLASS_STEP) };
+        uint32_t   size = n <= CLASS_TRIED_MAX ? place(ck, len, n, own, &c) : 0;
+        if (!size) {
+            size   = class_slots(n);
+            c.kind = COND_CLASS_HASHED;
+            for (uint32_t i = 0; i < size; i++)
+                own[i] = COND_NO_KEY;
+            for (uint16_t k = ck->first[len]; k != COND_NO_KEY; k = ck->keys[k].yes) {
+                uint32_t h = cond_hash(ck->keys[k].key, len);
+                while (own[h & (size - 1)] != COND_NO_KEY)
+                    h++;
+                own[h & (size - 1)] = k;
+            }
         }
+        c.mask = (uint16_t)(size - 1);
+        memcpy(&words[CLASS_WORDS * len], &c, sizeof(c));
         used += size;
     }
-    return before;
+    return length_words(ck) + used;
 }
 
-[[gnu::noinline]] unsigned cond_key_in(const cond_insn *keys, const uint8_t *classes,
-                                       unsigned which, const char *key, uint32_t len)
+[[gnu::noinline]] bool cond_key_rest(const char *have, const char *key, uint32_t len)
 {
-    cond_class c;
-    memcpy(&c, classes + sizeof(c) * (which - 1), sizeof(c));
-    unsigned k = c.first;
-    if (c.mask)
-        k = cond_word(classes, k + (cond_mix(key, len) & c.mask));
-    for (; k != COND_NO_KEY; k = keys[k].no)
+    return mem_eq(have + COND_HEAD_BYTES, key + COND_HEAD_BYTES, len - COND_HEAD_BYTES);
+}
+
+[[gnu::noinline]] unsigned cond_key_hashed(const cond_insn *keys, const uint8_t *slots,
+                                           unsigned mask, const char *key, uint32_t len)
+{
+    for (uint32_t h = cond_hash(key, len);; h++) {
+        unsigned k = cond_word(slots, h & mask);
+        if (k == COND_NO_KEY)
+            return COND_NO_KEY;
         if (mem_eq(keys[k].key, key, len))
             return k;
-    return COND_NO_KEY;
+    }
 }
 
 /* ----------------------------------------------------------------- among -- */
@@ -744,7 +833,7 @@ void cond_among_fill(const cond_insn *prog, const uint16_t *tests, uint32_t coun
         slots[i] = 0;
     for (uint32_t i = 0; i < count; i++) {
         const cond_insn *m = &prog[tests[i]];
-        unsigned         h = m->len ? cond_mix(m->arg, m->len) : 0;
+        unsigned         h = m->len ? cond_hash(m->arg, m->len) : 0;
         while (slots[h & (slot_count - 1)])
             h++;
         slots[h & (slot_count - 1)] = tests[i];

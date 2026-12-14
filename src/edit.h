@@ -53,6 +53,7 @@ enum : uint8_t {
     EDIT_REMOVE_GLOB,        /* every field whose key matches `arg`, a glob_plan */
     EDIT_RENAME,             /* the field under the key to `arg`, an edit_text: key `yes` */
     EDIT_SET,                /* the key to `arg`, an edit_text */
+    EDIT_REMOVE_KEYS,        /* in a program: the fields under `len` keys, numbered from `n` */
     EDIT_END,
     EDIT_HEAD,
 };
@@ -99,16 +100,20 @@ void edit_table_ready(edit_table *t);
  *     [keys]      the keys the steps ask about (cond_keys): a step names a
  *                 field by its key's place here
  *     [patterns]  EDIT_REMOVE_GLOB steps, for what follows
- *     [words]     the slots of the COND_FIELD_AMONG steps; the lookup of
- *                 the keys; where there are patterns, the bytes a key they
- *                 take can begin with, a bit each
+ *     [words]     the slots of the COND_FIELD_AMONG steps; what a pass
+ *                 over a record's fields holds at hand, two words of
+ *                 sixty-four bits: the lengths the keys have, and the
+ *                 bytes a key the patterns take can begin with, a bit each
+ *                 by the low six bits; the lookup of the keys
  *
  * A record's fields are looked for once, all the program's keys in one pass
  * over them, when a step first asks about a field -- a record its stream,
- * its severity or its message settles is not read at all. What the rules
- * remove from every record of the file is not a step, where no step before
- * the removal asks about the field: those keys are marked, those patterns
- * are the ones above, and the pass leaves the fields out as it goes. */
+ * its severity or its message settles is not read at all, and where the
+ * tests of the first field asked about can settle it too, that field is
+ * looked for alone first. What the rules remove from every record of the
+ * file is not a step, where no step before the removal asks about the
+ * field: those keys are marked, those patterns are the ones above, and the
+ * pass leaves the fields out as it goes. */
 typedef struct {
     uint8_t  op;       /* EDIT_HEAD */
     uint8_t  flags;
@@ -118,8 +123,8 @@ typedef struct {
     /* Where the rest is, in bytes from the head. */
     uint32_t keys_at;    /* the keys, and behind them the patterns */
     uint32_t slots_at;   /* the words */
+    uint32_t masks_at;   /* what a pass holds at hand */
     uint32_t lengths_at; /* the lookup of the keys, at its lengths (cond_lookup) */
-    uint32_t firsts_at;  /* the bytes a key the patterns take can begin with */
 } edit_head;
 
 static_assert(sizeof(edit_head) == sizeof(cond_insn), "the head is a step");
@@ -166,9 +171,14 @@ uint16_t edit_program(const edit_table *t, const pod_identity *id, const pod_met
  * key. *keys_plain is cleared when a field is given a name that is not
  * plain. Returns how many fields were removed, renamed or set. What a step
  * points at -- a name, a value -- is the configuration's, and the record's
- * fields point at it from here on. */
+ * fields point at it from here on.
+ *
+ * *trial is the file's, zero before its first record and kept from one
+ * record of it to the next: what its records have shown of a way of reading
+ * them that pays for some files and not for others, and is taken while it
+ * pays. It changes what a record costs and nothing of what is done to it. */
 uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uint32_t cap,
-                  bool *keys_plain);
+                  bool *keys_plain, uint16_t *trial);
 
 /* The same, from the rules as they are written. */
 uint32_t edit_apply(const edit_table *t, const pod_meta *meta, route_input *in, log_field *fields,

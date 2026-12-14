@@ -246,7 +246,8 @@ struct source {
      * (edit_tables; 0 is none made) and, where making it asked the pod
      * cache anything (edit_asked), for what the cache said of this pod
      * then: edit_meta_gen is the cache's generation when that was last
-     * looked into, edit_pod the pod's own stamp. See source_edit_stale(). */
+     * looked into, edit_pod the pod's own stamp. See source_edit_stale().
+     * edit_trial is what edit_run() keeps of this file's records. */
     struct cond_insn *edit;
     uint64_t          edit_pod;
     uint32_t          edit_tables;
@@ -254,6 +255,7 @@ struct source {
     bool              edit_asked;
     uint16_t          edit_steps;
     uint16_t          edit_room;
+    uint16_t          edit_trial;
 
     /* The file of the same container written before this one that still owes
      * something -- an earlier instance's log, or this one's rotation -- or

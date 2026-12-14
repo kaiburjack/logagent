@@ -95,6 +95,7 @@ static char      g_err[512];
 static edit_work        g_work;
 static const cond_insn *g_prog;
 static uint16_t         g_steps;
+static uint16_t         g_trial; /* what edit_run keeps of a file's records */
 static const cond_insn  NOTHING = { .op = EDIT_END };
 
 /* The i-th step of the program made last, and how many there are before
@@ -194,7 +195,8 @@ static route_input input_of(rec *r)
 static void run(rec *r)
 {
     route_input in = input_of(r);
-    r->changes     = g_steps > 1 ? edit_run(g_prog, &in, r->f, PARSE_MAX_FIELDS, &r->plain) : 0;
+    r->changes =
+        g_steps > 1 ? edit_run(g_prog, &in, r->f, PARSE_MAX_FIELDS, &r->plain, &g_trial) : 0;
     r->n           = in.field_count;
 }
 
@@ -437,7 +439,7 @@ static void test_a_full_record(void)
     }
     route_input in      = input_of(&r);
     bool        plain   = true;
-    uint32_t    changes = edit_run(g_prog, &in, r.f, 8, &plain);
+    uint32_t    changes = edit_run(g_prog, &in, r.f, 8, &plain, &g_trial);
     r.n                 = in.field_count;
     CHECK_U64(changes, 2);
     CHECK_STR(shown(&r), "k0=v k1=v k2=v k4=v k5=v k6=v k7=v extra=e");
@@ -448,7 +450,7 @@ static void test_a_full_record(void)
     for (unsigned i = 0; i < 8; i++)
         put(&full, keys[i], "v");
     in      = input_of(&full);
-    changes = edit_run(g_prog, &in, full.f, 8, &plain);
+    changes = edit_run(g_prog, &in, full.f, 8, &plain, &g_trial);
     CHECK_U64(changes, 0);
     CHECK_U64(in.field_count, 8);
 }
@@ -899,7 +901,7 @@ static void listed(void)
         [COND_FIELD_GLOB] = "glob",  [COND_FIELD_ORDER] = "order",   [COND_FIELD_IS] = "is",
         [COND_FIELD_BEGINS] = "begins", [COND_FIELD_AMONG] = "among", [EDIT_REMOVE] = "remove",
         [EDIT_REMOVE_GLOB] = "remove-glob", [EDIT_RENAME] = "rename", [EDIT_SET] = "set",
-        [EDIT_END] = "end",          [EDIT_HEAD] = "head",
+        [EDIT_REMOVE_KEYS] = "remove-keys", [EDIT_END] = "end",      [EDIT_HEAD] = "head",
     };
     if (g_steps <= 1)
         return;
@@ -914,6 +916,8 @@ static void listed(void)
         }
         if (cond_asks_fields(s->op) || (s->op >= COND_ACTS && s->op != EDIT_REMOVE_GLOB))
             fprintf(stderr, " %.*s", (int)keys[s->n].n, keys[s->n].key);
+        if (s->op == EDIT_REMOVE_KEYS)
+            fprintf(stderr, " .. %.*s", (int)keys[s->n + s->len - 1].n, keys[s->n + s->len - 1].key);
         if (s->op == COND_FIELD_IS || s->op == COND_FIELD_BEGINS || s->op == COND_MSG_IS ||
             s->op == COND_MSG_BEGINS)
             fprintf(stderr, " \"%.*s\"", (int)s->len, (const char *)s->arg);
@@ -1454,6 +1458,8 @@ static void test_a_program_is_its_rules(void)
             ID.namespace_  = (char *)(rnd(3) ? "payments" : "web");
             ID.container   = (char *)(rnd(3) ? "api" : "proxy");
             program(&pods);
+            /* The file's records have shown anything of it, or nothing. */
+            g_trial = rnd(2) ? 0 : (uint16_t)rnd(UINT16_MAX + 1u);
             /* Every step a step goes on to is a later step of the program. */
             for (uint16_t i = 0, n = steps_run(); i < n; i++) {
                 const cond_insn *s = &STEP(i);
@@ -1497,6 +1503,7 @@ static void test_a_program_is_its_rules(void)
     }
     ID.namespace_ = (char *)"payments";
     ID.container  = (char *)"api";
+    g_trial       = 0;
     CHECK_U64(failed, 0);
     /* And the cases were not all of one kind. */
     CHECK(programs == 9000);
@@ -1507,6 +1514,557 @@ static void test_a_program_is_its_rules(void)
     if (getenv("EDIT_TEST_SAYS"))
         fprintf(stderr, "programs %u, records changed %u, tests %u, among %u, longest %u\n",
                 programs, applied, tested, among, longest);
+}
+
+/* ------------------------------------------------ a field's key is found -- */
+
+/* The record through the program made last and through the rules as they
+ * are written, which leave the same of it: what it is left with, and how
+ * many changes that was. */
+static const char *both(rec r, uint32_t *changes)
+{
+    rec a = r, b = r;
+    run(&a);
+    apply(&b, &KNOWN);
+    if (!same(&a, &b)) {
+        char got[4096];
+        snprintf(got, sizeof(got), "%s", shown(&a));
+        test_failf(__FILE__, __LINE__, "the program left [%s] (%u changes), the rules [%s] (%u)",
+                   got, a.changes, shown(&b), b.changes);
+    }
+    if (changes)
+        *changes = a.changes;
+    return shown(&a);
+}
+
+/* The kinds of lookup the program made last has for the lengths of its
+ * keys, a bit a kind. */
+static unsigned lookups(void)
+{
+    const edit_head h     = edit_head_of(g_prog);
+    unsigned        kinds = 0;
+    for (unsigned len = 1; len <= h.longest; len++) {
+        cond_class c;
+        memcpy(&c, (const char *)g_prog + h.lengths_at + sizeof(c) * len, sizeof(c));
+        if (c.kind != COND_CLASS_BYTE || c.at) /* a length some key has */
+            kinds |= 1u << c.kind;
+    }
+    return kinds;
+}
+
+/* The kind it has for one length. */
+static unsigned lookup_of(unsigned len)
+{
+    cond_class c;
+    memcpy(&c, (const char *)g_prog + edit_head_of(g_prog).lengths_at + sizeof(c) * len,
+           sizeof(c));
+    return c.kind;
+}
+
+enum { NAME_ROOM = 132, NAMES_MAX = 2048 };
+
+typedef struct {
+    char     s[NAMES_MAX][NAME_ROOM];
+    unsigned n;
+} names;
+
+static bool among_names(const names *l, const char *s)
+{
+    for (unsigned i = 0; i < l->n; i++)
+        if (strcmp(l->s[i], s) == 0)
+            return true;
+    return false;
+}
+
+static void name_add(names *l, const char *s)
+{
+    if (l->n < NAMES_MAX && !among_names(l, s))
+        snprintf(l->s[l->n++], NAME_ROOM, "%s", s);
+}
+
+/* For every name the names it is one byte from, at its first byte, its
+ * middle and its last: none of them a name. */
+static void near_names(const names *l, names *near)
+{
+    near->n = 0;
+    for (unsigned i = 0; i < l->n; i++) {
+        size_t len     = strlen(l->s[i]);
+        size_t where[] = { 0, len / 2, len - 1 };
+        for (size_t w = 0; w < _Countof(where); w++) {
+            char other[NAME_ROOM];
+            snprintf(other, sizeof(other), "%s", l->s[i]);
+            other[where[w]] = 'Q';
+            if (!among_names(l, other))
+                name_add(near, other);
+        }
+    }
+}
+
+/* Rules that remove the names, sixty-four a rule: from every record, which
+ * the pass that finds a record's fields then does; or from a warning up,
+ * which steps do. */
+static void removing(const names *l, unsigned count, bool always)
+{
+    static char text[1 << 16];
+    size_t      at = (size_t)snprintf(text, sizeof(text), "edit:\n");
+    for (unsigned i = 0; i < count; i++) {
+        if (i % 64 == 0)
+            at += (size_t)snprintf(text + at, sizeof(text) - at, "%s  - %sremove: [",
+                                   i ? "]\n" : "",
+                                   always ? "" : "match: { min_severity: warn }\n    ");
+        at += (size_t)snprintf(text + at, sizeof(text) - at, "%s\"%s\"", i % 64 ? ", " : "",
+                               l->s[i]);
+    }
+    snprintf(text + at, sizeof(text) - at, "]\n");
+    must_load(text);
+    program(&KNOWN);
+}
+
+/* Every name is taken out of a record and nothing near one is, a hundred
+ * fields a record, a name and another in turn. How many records that was. */
+static unsigned names_go(const names *l, const names *near, log_severity sev, bool taken)
+{
+    unsigned i = 0, o = 0, records = 0;
+    while (i < l->n || o < near->n) {
+        rec      r    = saying("m");
+        unsigned mine = 0;
+        r.sev         = sev;
+        while (r.n < 100 && (i < l->n || o < near->n)) {
+            if (i < l->n && (r.n % 2 == 0 || o == near->n)) {
+                put(&r, l->s[i++], "v");
+                mine++;
+            } else {
+                put(&r, near->s[o++], "v");
+            }
+        }
+        uint32_t changes;
+        both(r, &changes);
+        CHECK_U64(changes, taken ? mine : 0);
+        records++;
+    }
+    return records;
+}
+
+/* The names through rules for every record and through rules for warnings:
+ * the lookup made for them is of the kinds `kinds`, and no other. */
+static void names_are_found(const names *l, unsigned kinds)
+{
+    static names near;
+    near_names(l, &near);
+    CHECK(near.n > l->n / 2);
+
+    removing(l, l->n, true);
+    CHECK_U64(lookups(), kinds);
+    CHECK(names_go(l, &near, LOG_SEV_INFO, true) > 0);
+
+    removing(l, l->n, false);
+    CHECK_U64(lookups(), kinds);
+    names_go(l, &near, LOG_SEV_WARN, true);
+    names_go(l, &near, LOG_SEV_INFO, false);
+}
+
+/* A field's key is looked up by its length first, and then as the keys of
+ * that length are told apart: one key by its bytes, several by a byte that
+ * is another in each, or by two, or by all of them. */
+static void test_a_key_is_found_by_its_length(void)
+{
+    static names l;
+    char         s[NAME_ROOM];
+
+    /* A key of every length a name has, alone in it. */
+    l.n = 0;
+    for (unsigned len = 1; len <= 128; len++) {
+        for (unsigned i = 0; i < len; i++)
+            s[i] = (char)('a' + (i * 7 + len) % 26);
+        s[len] = '\0';
+        name_add(&l, s);
+    }
+    CHECK_U64(l.n, 128);
+    names_are_found(&l, 1u << COND_CLASS_ONE);
+
+    /* Keys of two bytes that the second tells apart, and of twenty-four
+     * that the last does; of three that no one byte does; three hundred of
+     * four, which is more than slots are looked for; and of twenty that are
+     * one in their first eight bytes and in their last. */
+    l.n = 0;
+    for (char c = 'a'; c <= 'z'; c++) {
+        snprintf(s, sizeof(s), "k%c", c);
+        name_add(&l, s);
+        snprintf(s, sizeof(s), "a_key_of_24_bytes_long_%c", c);
+        name_add(&l, s);
+    }
+    for (char x = 'a'; x <= 'f'; x++)
+        for (char y = 'a'; y <= 'f'; y++) {
+            snprintf(s, sizeof(s), "c%c%c", x, y);
+            name_add(&l, s);
+        }
+    for (unsigned i = 0; i < 300; i++) {
+        snprintf(s, sizeof(s), "h%03u", i);
+        name_add(&l, s);
+    }
+    for (unsigned i = 0; i < 10; i++) {
+        snprintf(s, sizeof(s), "samehead_m%u_sametail", i);
+        name_add(&l, s);
+    }
+    CHECK_U64(l.n, 2 * 26 + 36 + 300 + 10);
+    CHECK_U64(strlen(l.s[1]), 24);
+    CHECK_U64(strlen(l.s[l.n - 1]), 20);
+    names_are_found(&l, 1u << COND_CLASS_BYTE | 1u << COND_CLASS_BYTES | 1u << COND_CLASS_HASHED);
+    CHECK_U64(lookup_of(2), COND_CLASS_BYTE);
+    CHECK_U64(lookup_of(24), COND_CLASS_BYTE);
+    CHECK_U64(lookup_of(3), COND_CLASS_BYTES);
+    CHECK_U64(lookup_of(4), COND_CLASS_HASHED);
+    CHECK_U64(lookup_of(20), COND_CLASS_HASHED);
+
+    /* A length is told from the others of the first sixty-four alone: a
+     * field whose key is sixty-four bytes longer than a key, or shorter,
+     * is none of them. */
+    l.n = 0;
+    name_add(&l, "abc");
+    memset(s, 'x', 100);
+    s[100] = '\0';
+    name_add(&l, s);
+    removing(&l, l.n, true);
+    rec r = saying("m");
+    static char longer[68], shorter[37];
+    memset(longer, 'a', 67);
+    memset(shorter, 'x', 36);
+    put(&r, longer, "1");
+    put(&r, "abc", "2");
+    put(&r, shorter, "3");
+    put(&r, s, "4");
+    put(&r, "abd", "5");
+    uint32_t changes;
+    both(r, &changes);
+    CHECK_U64(changes, 2);
+}
+
+/* ------------------------------------------- names removed by one step -- */
+
+/* The names a rule removes one after another are taken out by one step,
+ * eight of them looked at at a time. */
+static void test_names_are_removed_together(void)
+{
+    static const unsigned COUNTS[] = { 2, 7, 8, 9, 15, 16, 17, 63, 64 };
+    static names          l;
+    static char           kept[16][8];
+    char                  s[NAME_ROOM];
+    l.n = 0;
+    for (unsigned i = 0; i < 64; i++) {
+        snprintf(s, sizeof(s), "n%02u", i);
+        name_add(&l, s);
+    }
+    for (unsigned i = 0; i < 16; i++)
+        snprintf(kept[i], sizeof(kept[i]), "kept%u", i);
+
+    for (size_t c = 0; c < _Countof(COUNTS); c++) {
+        unsigned n = COUNTS[c];
+        removing(&l, n, false);
+        CHECK_U64(steps_run(), 2);
+        CHECK(STEP(1).op == EDIT_REMOVE_KEYS);
+        CHECK_U64(STEP(1).len, n);
+
+        /* Each of them alone, */
+        for (unsigned i = 0; i < n; i++) {
+            rec r = saying("m");
+            r.sev = LOG_SEV_WARN;
+            put(&r, "a", "1");
+            put(&r, l.s[i], "v");
+            put(&r, "z", "9");
+            uint32_t changes;
+            CHECK_STR(both(r, &changes), "a=1 z=9");
+            CHECK_U64(changes, 1);
+        }
+        /* all of them from among fields that stay, */
+        rec      all  = saying("m");
+        unsigned keep = 0;
+        all.sev       = LOG_SEV_ERROR;
+        for (unsigned i = 0; i < n; i++) {
+            if (i % 5 == 0)
+                put(&all, kept[keep++], "k");
+            put(&all, l.s[n - 1 - i], "v");
+        }
+        uint32_t changes;
+        both(all, &changes);
+        CHECK_U64(changes, n);
+        /* and none of them from a record that is no warning. */
+        all.sev = LOG_SEV_INFO;
+        both(all, &changes);
+        CHECK_U64(changes, 0);
+    }
+
+    /* A name among them that a later rule sets, asks about and removes
+     * again is all of that. */
+    must_load("edit:\n"
+              "  - match: { min_severity: warn }\n"
+              "    remove: [a, b, c, d, e, f, g, h, i, j]\n"
+              "  - match: { min_severity: warn, where: \"!c\" }\n"
+              "    set: { c: again }\n"
+              "  - match: { min_severity: error }\n"
+              "    remove: [b, c, x, j, y]\n"
+              "  - match: { where: \"d || y\" }\n"
+              "    set: { seen: \"1\" }\n");
+    program(&KNOWN);
+    static const char *const HAS[] = { "a", "b", "c", "d", "e", "f", "g",
+                                       "h", "i", "j", "x", "y", "keep" };
+    rec                      r     = saying("m");
+    for (size_t i = 0; i < _Countof(HAS); i++)
+        put(&r, HAS[i], "1");
+    CHECK_STR(both(r, nullptr), "a=1 b=1 c=1 d=1 e=1 f=1 g=1 h=1 i=1 j=1 x=1 y=1 keep=1 seen=1");
+    r.sev = LOG_SEV_WARN;
+    CHECK_STR(both(r, nullptr), "x=1 y=1 keep=1 c=again seen=1");
+    r.sev = LOG_SEV_ERROR;
+    CHECK_STR(both(r, nullptr), "keep=1");
+}
+
+/* -------------------------------------------- the first field, alone -- */
+
+/* A program that asks about one field before any other looks for that
+ * field alone, and a record this sends to the end is read no further. A
+ * record is left the same whether that is done or not; and a file whose
+ * records it does not settle is read without it, but for one record in
+ * sixty-four. */
+static void test_the_first_field_is_looked_for_alone(void)
+{
+    must_load("edit:\n  - match: { field: \"level=error\" }\n    set: { x: \"1\" }\n");
+    program(&KNOWN);
+
+    rec settled = saying("m"), unsettled = saying("m"), without = saying("m");
+    put(&settled, "a", "1");
+    put(&settled, "level", "info");
+    put(&unsettled, "a", "1");
+    put(&unsettled, "level", "error");
+    put(&without, "a", "1");
+
+    /* A record the look does not settle counts against it, up to eight; */
+    g_trial = 0;
+    for (unsigned i = 1; i <= 8; i++) {
+        CHECK_STR(both(unsettled, nullptr), "a=1 level=error x=1");
+        CHECK_U64(g_trial, i);
+    }
+    /* from there the file's records are read without it -- the next is
+     * the first of them -- but for one in sixty-four, */
+    CHECK_STR(both(unsettled, nullptr), "a=1 level=error x=1");
+    CHECK_U64(g_trial, 1u << 8 | 8);
+    unsigned looked = 0;
+    for (unsigned i = 0; i < 640; i++) {
+        CHECK_STR(both(unsettled, nullptr), "a=1 level=error x=1");
+        looked += g_trial >> 8 == 0;
+    }
+    CHECK_U64(looked, 10);
+    /* while one whose records it settles half the time is read with it. */
+    g_trial = 0;
+    looked  = 0;
+    for (unsigned i = 0; i < 640; i++) {
+        CHECK_STR(both(i % 2 ? unsettled : settled, nullptr),
+                  i % 2 ? "a=1 level=error x=1" : "a=1 level=info");
+        looked += g_trial < 8;
+    }
+    CHECK_U64(looked, 640);
+    /* and a record it settles counts for it, twice over: one with another
+     * value, and one with no such field. */
+    g_trial = 7;
+    CHECK_STR(both(settled, nullptr), "a=1 level=info");
+    CHECK_U64(g_trial, 5);
+    CHECK_STR(both(without, nullptr), "a=1");
+    CHECK_U64(g_trial, 3);
+    both(settled, nullptr);
+    both(settled, nullptr);
+    CHECK_U64(g_trial, 0);
+    both(settled, nullptr);
+    CHECK_U64(g_trial, 0);
+
+    /* A field whose key is the first field's but for a byte past its
+     * eighth is not that field. */
+    must_load("edit:\n  - match: { field: \"request_path=/x\" }\n    set: { x: \"1\" }\n");
+    program(&KNOWN);
+    rec near = saying("m");
+    put(&near, "request_pass", "/x");
+    put(&near, "request_path", "/y");
+    g_trial = 0;
+    CHECK_STR(both(near, nullptr), "request_pass=/x request_path=/y");
+    CHECK_U64(g_trial, 0);
+    must_load("edit:\n  - match: { field: \"level=error\" }\n    set: { x: \"1\" }\n");
+    program(&KNOWN);
+
+    /* Whatever the file's word is, a record is left the same. */
+    unsigned wrong = 0;
+    for (unsigned t = 0; t <= UINT16_MAX; t++) {
+        static const char *const LEFT[] = { "a=1 level=info", "a=1 level=error x=1", "a=1" };
+        const rec *const         of[]   = { &settled, &unsettled, &without };
+        for (size_t i = 0; i < _Countof(of); i++) {
+            rec r   = *of[i];
+            g_trial = (uint16_t)t;
+            run(&r);
+            wrong += strcmp(shown(&r), LEFT[i]) != 0 || r.changes != (i == 1);
+        }
+    }
+    CHECK_U64(wrong, 0);
+
+    /* Every kind of test of the one field, and what comes after them. */
+    must_load("edit:\n"
+              "  - match: { where: \"code >= 500 && code < 600\" }\n    set: { band: high }\n"
+              "  - match: { field: \"code=404\" }\n    set: { missing: \"1\" }\n"
+              "  - match: { field: \"code=403\" }\n    set: { refused: \"1\" }\n"
+              "  - match: { field: \"code=4*\" }\n    set: { four: \"1\" }\n"
+              "  - match: { where: \"code = *0*3\" }\n    set: { three: \"1\" }\n"
+              "  - match: { where: \"code = 6* && user = a*\" }\n    set: { both: \"1\" }\n");
+    program(&KNOWN);
+    static const char *const CODES[] = { "503", "404", "403", "200", "abc", "", "4",
+                                         "600", "5e2", "499.9", "0503", "x03" };
+    unsigned                 won = 0, lost = 0;
+    for (size_t i = 0; i <= _Countof(CODES); i++) {
+        for (unsigned user = 0; user < 3; user++) {
+            rec r = saying("m");
+            put(&r, "z", "9");
+            if (user)
+                put(&r, "user", user == 1 ? "abc" : "zed");
+            if (i < _Countof(CODES))
+                put(&r, "code", CODES[i]);
+            g_trial = 2;
+            both(r, nullptr);
+            won += g_trial == 0;
+            lost += g_trial == 3;
+        }
+    }
+    CHECK(won > 3);
+    CHECK(lost > 20);
+    g_trial = 0;
+}
+
+/* ------------------------------------------------- a number, read once -- */
+
+/* The number a field's value spells is read once for the orderings of it
+ * that follow one another: not past the field's value being set, and not
+ * past the fields moving up into the room of those taken out. */
+static void test_a_number_is_read_for_the_value_there(void)
+{
+    /* The rename is what keeps the second ordering from being asked
+     * before the first rule's changes: `size` is what they leave. */
+    must_load("edit:\n"
+              "  - match: { where: \"code >= 500\" }\n"
+              "    remove: [pad, more]\n"
+              "    rename: { raw: size }\n"
+              "    set: { added: \"1\" }\n"
+              "  - match: { where: \"size >= 500\" }\n"
+              "    set: { big: \"1\" }\n");
+    program(&KNOWN);
+    for (unsigned big = 0; big < 2; big++) {
+        rec r = saying("m");
+        put(&r, "pad", "p");
+        put(&r, "code", "503");
+        put(&r, "raw", big ? "900" : "100");
+        put(&r, "more", "m");
+        put(&r, "other", "o");
+        /* A record that is full: the set makes room, and the field that was
+         * third is where the second was. */
+        rec         b       = r;
+        route_input in      = input_of(&r);
+        bool        plain   = true;
+        g_trial             = 0;
+        uint32_t    changes = edit_run(g_prog, &in, r.f, 5, &plain, &g_trial);
+        r.n                 = in.field_count;
+        CHECK_STR(shown(&r), big ? "code=503 size=900 other=o added=1 big=1"
+                                 : "code=503 size=100 other=o added=1");
+        CHECK_U64(changes, big ? 5 : 4);
+        apply(&b, &KNOWN);
+        CHECK_STR(shown(&b), big ? "code=503 size=900 other=o added=1 big=1"
+                                 : "code=503 size=100 other=o added=1");
+    }
+
+    /* A value set between two orderings of one field. */
+    must_load("edit:\n"
+              "  - match: { where: \"code >= 500\" }\n    set: { a: \"1\" }\n"
+              "  - match: { field: \"user=zed\" }\n    set: { code: \"200\" }\n"
+              "  - match: { where: \"code >= 300\" }\n    set: { late: \"1\" }\n"
+              "  - match: { field: \"user=abc\" }\n    rename: { other: code }\n"
+              "  - match: { where: \"code < 100\" }\n    set: { low: \"1\" }\n");
+    program(&KNOWN);
+    static const char *const USERS[] = { nullptr, "zed", "abc", "x" };
+    static const char *const CODES[] = { nullptr, "503", "350", "50", "abc" };
+    for (size_t u = 0; u < _Countof(USERS); u++)
+        for (size_t c = 0; c < _Countof(CODES); c++)
+            for (size_t o = 0; o < _Countof(CODES); o++) {
+                rec r = saying("m");
+                if (CODES[c])
+                    put(&r, "code", CODES[c]);
+                if (USERS[u])
+                    put(&r, "user", USERS[u]);
+                if (CODES[o])
+                    put(&r, "other", CODES[o]);
+                g_trial = (uint16_t)(o % 2 ? 0 : 8);
+                both(r, nullptr);
+            }
+    rec r = saying("m");
+    put(&r, "code", "503");
+    put(&r, "user", "zed");
+    g_trial = 0;
+    CHECK_STR(both(r, nullptr), "code=200 user=zed a=1");
+    g_trial = 0;
+}
+
+/* ------------------------------------------ names removed by a pattern -- */
+
+/* A pattern over names that is a beginning and a star is put to a field
+ * whose name begins with its first byte, and any other pattern to every
+ * field. */
+static void test_patterns_take_the_names_they_match(void)
+{
+    static const char *const FIELDS[] = { "debug_a", "debug_", "debug", "$ebug_x", "Debug_x",
+                                          "dx",      "d",      "a_bak", "_bak",    "bak",
+                                          "x_1",     "x_12",   "kind",  "mind",    "nind",
+                                          "tmpx",    "tm",     "\344ebug_x", "zz_bak" };
+    static const struct {
+        const char *remove, *left_out;
+    } CASES[] = {
+        { "\"debug_*\"", "debug_a debug_" },
+        { "\"debug_*\", \"tm*\"", "debug_a debug_ tmpx tm" },
+        { "\"debug_*\", \"*_bak\", \"x_?\"", "debug_a debug_ a_bak _bak x_1 zz_bak" },
+        { "\"[k-m]*\", \"tmp*\"", "kind mind tmpx" },
+        { "\"?ebug_*\", dx", "debug_a debug_ $ebug_x Debug_x dx \344ebug_x" },
+        { "\"d*\", debug, kind", "debug_a debug_ debug dx d kind" },
+    };
+    for (size_t c = 0; c < _Countof(CASES); c++) {
+        /* From every record, in the pass that finds its fields; from a
+         * warning, by a step; and in that pass with steps behind it. */
+        for (unsigned how = 0; how < 3; how++) {
+            char text[512];
+            snprintf(text, sizeof(text), "edit:\n  - %sremove: [%s]\n%s",
+                     how == 1 ? "match: { min_severity: warn }\n    " : "", CASES[c].remove,
+                     how == 2 ? "  - match: { field: \"dx=1\" }\n    set: { seen: \"1\" }\n" : "");
+            must_load(text);
+            program(&KNOWN);
+            rec r = saying("m");
+            r.sev = LOG_SEV_WARN;
+            for (size_t i = 0; i < _Countof(FIELDS); i++)
+                put(&r, FIELDS[i], "1");
+            /* What is left out is every field the case names, and no other. */
+            char   left[512] = "";
+            size_t at        = 0;
+            for (size_t i = 0; i < _Countof(FIELDS); i++) {
+                char one[40];
+                snprintf(one, sizeof(one), " %s ", FIELDS[i]);
+                char all[160];
+                snprintf(all, sizeof(all), " %s ", CASES[c].left_out);
+                if (!strstr(all, one))
+                    at += (size_t)snprintf(left + at, sizeof(left) - at, "%s%s=1", at ? " " : "",
+                                           FIELDS[i]);
+            }
+            if (how == 2 && strstr(left, "dx=1"))
+                snprintf(left + at, sizeof(left) - at, " seen=1");
+            CHECK_STR(both(r, nullptr), left);
+        }
+    }
+
+    /* A name a pattern takes that a rule then sets is there again. */
+    must_load("edit:\n  - remove: [\"t*\"]\n  - set: { team: a }\n"
+              "  - match: { field: \"trace\" }\n    set: { traced: \"1\" }\n");
+    program(&KNOWN);
+    rec r = saying("m");
+    put(&r, "team", "old");
+    put(&r, "trace", "1");
+    put(&r, "a", "1");
+    CHECK_STR(both(r, nullptr), "a=1 team=a");
 }
 
 void suite_edit(void)
@@ -1535,6 +2093,12 @@ void suite_edit(void)
     test_run("edit/what-follows-is-so", test_what_follows_is_so);
     test_run("edit/what-follows-is-not-asked", test_what_follows_is_not_asked);
     test_run("edit/a-program-is-its-rules", test_a_program_is_its_rules);
+    test_run("edit/a-key-is-found-by-its-length", test_a_key_is_found_by_its_length);
+    test_run("edit/names-are-removed-together", test_names_are_removed_together);
+    test_run("edit/the-first-field-is-looked-for-alone", test_the_first_field_is_looked_for_alone);
+    test_run("edit/a-number-is-read-for-the-value-there",
+             test_a_number_is_read_for_the_value_there);
+    test_run("edit/patterns-take-the-names-they-match", test_patterns_take_the_names_they_match);
     if (g_cfg)
         config_free(g_cfg);
     g_cfg = nullptr;

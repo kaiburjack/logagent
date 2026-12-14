@@ -397,7 +397,8 @@ int main(int argc, char **argv)
     if (!glob_plan_make(&g_timeout, &a, "*timeout*"))
         return 1;
 
-    uint64_t  sum = 0;
+    uint64_t  sum   = 0;
+    uint16_t  trial = 0;
     log_field fields[PARSE_MAX_FIELDS];
     for (long i = 0; i < records; i++) {
         const shape *s = &SHAPES[(size_t)i % _Countof(SHAPES)];
@@ -414,7 +415,7 @@ int main(int argc, char **argv)
         bool     keys_plain = true;
         uint32_t changes    = 0;
         if (run && steps > 1)
-            changes = edit_run(prog, &in, fields, PARSE_MAX_FIELDS, &keys_plain);
+            changes = edit_run(prog, &in, fields, PARSE_MAX_FIELDS, &keys_plain, &trial);
         else if (plain)
             changes = edit_apply(&cfg->edit, &meta, &in, fields, PARSE_MAX_FIELDS, &keys_plain);
         else if (hand)

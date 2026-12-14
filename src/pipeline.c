@@ -1483,7 +1483,8 @@ bool pipeline_emit(void *ud, const entry *e)
         uint16_t         steps;
         const cond_insn *prog = edits_for(p, e->src, &steps);
         if (steps > 1)
-            edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain);
+            edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain,
+                              &e->src->edit_trial);
         else if (steps == 0)
             edited = edit_apply(&p->cfg->edit, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
                                 &pl.keys_plain);
