@@ -912,6 +912,25 @@ static double glob_seconds(const char *pattern, const char *s, size_t n, size_t 
     return count == 3 ? best : -1;
 }
 
+/* Whether `pattern` costs under `times` what the cheapest match there is,
+ * "*b", does on the same subjects. Asked again when it does not look so:
+ * the two are measured one after the other, and the least of three tries
+ * is still long when the machine was busy for all three -- a process is
+ * charged for the time its processor was away from it, where a virtual
+ * machine is not told of that. A matcher that backtracks is hundreds of
+ * times over, every time it is asked. */
+static bool glob_costs_under(const char *pattern, double times, const char *s, size_t n,
+                             size_t lines)
+{
+    for (int attempt = 0; attempt < 5; attempt++) {
+        double base = glob_seconds("*b", s, n, lines);
+        double took = glob_seconds(pattern, s, n, lines);
+        if (base > 0 && took > 0 && took < times * base)
+            return true;
+    }
+    return false;
+}
+
 /* A LogConfig's globs are written by whoever owns a namespace and run on
  * every line its pods write -- a startPattern on each line, a message glob
  * on each record. Matched by backtracking alone, one of the 256 bytes a
@@ -924,7 +943,7 @@ static double glob_seconds(const char *pattern, const char *s, size_t n, size_t 
  * again -- where the run that costs most is half the line. */
 static void test_glob_hostile_patterns(void)
 {
-    enum { LONG = 256 * 1024, SHORT = 256, MAX = 256 };
+    enum { LONG = 256 * 1024, SHORT = 256, MAX = 256, WITHIN = 32 };
     char *s = malloc(LONG);
     CHECK(s != nullptr);
     if (!s)
@@ -951,15 +970,10 @@ static void test_glob_hostile_patterns(void)
     sets[k]   = '\0';
 
     const char *hostile[] = { runs, anys, sets, half };
-    double      base_long  = glob_seconds("*b", s, LONG, 1);
-    double      base_short = glob_seconds("*b", s, SHORT, LONG / SHORT);
-    CHECK(base_long > 0 && base_short > 0);
     for (size_t p = 0; p < _Countof(hostile); p++) {
         CHECK(strlen(hostile[p]) <= MAX);
-        double on_long  = glob_seconds(hostile[p], s, LONG, 1);
-        double on_short = glob_seconds(hostile[p], s, SHORT, LONG / SHORT);
-        CHECK(on_long > 0 && on_long < 32 * base_long);
-        CHECK(on_short > 0 && on_short < 32 * base_short);
+        CHECK(glob_costs_under(hostile[p], WITHIN, s, LONG, 1));
+        CHECK(glob_costs_under(hostile[p], WITHIN, s, SHORT, LONG / SHORT));
     }
 
     /* And the answers are the ones backtracking gives. */
