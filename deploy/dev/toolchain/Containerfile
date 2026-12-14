@@ -1,8 +1,8 @@
 # The development toolchain, built from source at the commits named below.
 #
 #   podman build -f deploy/dev/toolchain/Containerfile \
-#       -t localhost/logagent-toolchain:2026-12-07 deploy/dev/toolchain
-#   podman save --format docker-archive localhost/logagent-toolchain:2026-12-07 \
+#       -t localhost/logagent-toolchain:2026-12-14 deploy/dev/toolchain
+#   podman save --format docker-archive localhost/logagent-toolchain:2026-12-14 \
 #       | podman exec -i <kind node> ctr -n k8s.io images import -
 #
 # Why from source: the tree is built as C2y, and what C2y is on any given day
@@ -16,12 +16,12 @@
 # forward, put the new hashes here and rebuild, and the date in the tag says
 # when. The base images are pinned by digest for the same reason and one more:
 # a moved tag misses every cached stage built on it, and the stage it misses
-# is LLVM's. LLVM's and cppcheck's hashes below are the branch heads of 2026-12-07.
+# is LLVM's. LLVM's and cppcheck's hashes below are the branch heads of 2026-12-14.
 #
 # GCC's is at the last commit before r17-6214, of 2026-11-13. GCC is here for
 # its analyzer and nothing else, so its pin is the newest commit whose
 # analyzer is right about the tree, and master's is not, its head of
-# 2026-12-07 (446837d) included: analyzer-probe.c, beside this file, holds the two
+# 2026-12-14 (5fccf32) included: analyzer-probe.c, beside this file, holds the two
 # idioms it misreads and says how to tell when the pin can move. The last step
 # below compiles it.
 #
@@ -34,8 +34,8 @@
 # kind node.
 
 ARG GCC_COMMIT=104f7f7d145d1d6e8a773c31442fdc782b44f681
-ARG LLVM_COMMIT=742858279df62f3134fee493457292e7bb18cfdc
-ARG CPPCHECK_COMMIT=0a679cf007e86930d31894d08b5655b76d171bbf
+ARG LLVM_COMMIT=433832e3fc12c0cb832639ec3bae4984634de919
+ARG CPPCHECK_COMMIT=ea435c19220e75521c213938784b6e260b716825
 
 FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS base
 ENV DEBIAN_FRONTEND=noninteractive

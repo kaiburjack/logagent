@@ -2716,15 +2716,15 @@ of twelve fields:
 |---|---|---|
 | 6, all of other pods | 0 | 1448 |
 | 1: two names removed | 234 | 412 |
-| 1: a removal, a rename and a set | 615 | 1009 |
+| 1: a removal, a rename and a set | 613 | 1008 |
 | 1: a pattern over one field | 319 | 405 |
-| 1: a severity, a number and a message pattern | 268 | 1016 |
-| 8 with conditions on fields | 1045 | 3936 |
-| 300, six of them this pod's | 973 | 53671 |
+| 1: a severity, a number and a message pattern | 267 | 1015 |
+| 8 with conditions on fields | 1044 | 3935 |
+| 300, six of them this pod's | 972 | 53670 |
 | 40 under one condition | 241 | 10838 |
-| 100, each for one value of a field | 531 | 48761 |
+| 100, each for one value of a field | 530 | 48760 |
 | 5 removing 200 names | 364 | 21487 |
-| 30 for paths under paths | 1302 | 10844 |
+| 30 for paths under paths | 1301 | 10844 |
 
 Making a program costs from two thousand instructions to a few hundred thousand, the long
 tables of rules about one field the most, and it is paid when the rules or the pod change, not
