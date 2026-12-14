@@ -165,6 +165,10 @@ typedef struct {
     /* The node as an id names it: $NODE_NAME, or without one the host's own
      * name. */
     char     id_node[256];
+    /* What every document of this sink says besides: the cluster's name and
+     * the static labels, as the members they are written as, comma first.
+     * Written once. */
+    buf      fixed;
 
     /* What a request may grow to before the next document waits for the
      * next request: ES_SOFT_CEILING, or less while something on the way
@@ -538,6 +542,12 @@ static bool identity_memo(es_sink *es, const record *r)
         PUT_LIT(b, "kubernetes.node.name", es->node) != 0 ||
         PUT_LIT(b, "host.name", es->node) != 0 ||
         PUT_LIT(b, "log.file.path", src->path) != 0)
+        return false;
+    /* orchestrator.cluster.name is where ECS has the cluster, and fields.*
+     * where Filebeat puts what an operator typed in for every document. Both
+     * have a dot, which no name out of a log line has (see below), so
+     * neither can meet a lifted field. */
+    if (buf_append(b, es->fixed.p, es->fixed.len) != 0)
         return false;
 
     /* The three workload dimensions, twice over for the first of them.
@@ -1519,6 +1529,7 @@ static void es_destroy(sink *s)
     buf_free(&es->body);
     buf_free(&es->packed);
     buf_free(&es->id_memo);
+    buf_free(&es->fixed);
     free(es);
 }
 
@@ -1660,6 +1671,16 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
     }
     str_copy(es->node, sizeof(es->node), node ? node : "");
+    if (PUT_LIT(&es->fixed, "orchestrator.cluster.name", sc->cluster) != 0)
+        goto fail;
+    for (uint32_t i = 0; i < sc->static_label_count; i++) {
+        const sink_kv *kv = &sc->static_labels[i];
+        if (buf_puts_lit(&es->fixed, ",\"fields.") != 0 || buf_puts(&es->fixed, kv->name) != 0 ||
+            buf_puts_lit(&es->fixed, "\":\"") != 0 ||
+            buf_append_json_escaped(&es->fixed, kv->value, strlen(kv->value)) != 0 ||
+            buf_putc(&es->fixed, '"') != 0)
+            goto fail;
+    }
     es->doc_ids = sc->document_ids;
     sink_ceiling_init(&es->ceiling, ES_SOFT_CEILING);
     /* An id has to tell nodes apart whether or not the agent was told its
@@ -1786,6 +1807,7 @@ fail:
     free(es->api_key_file);
     for (uint32_t i = 0; i < es->label_field_count; i++)
         free(es->label_fields[i]);
+    buf_free(&es->fixed);
     free(es);
     return nullptr;
 }

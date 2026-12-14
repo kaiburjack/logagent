@@ -299,6 +299,44 @@ static const char *header_value_fault(const char *value)
     return nullptr;
 }
 
+/* Why a value will not do for a label every record of a sink carries, or
+ * nullptr if it will.
+ *
+ * Loki reads a stream's labels a rune at a time and refuses the whole push
+ * over one it cannot decode -- U+FFFD among them, well-formed as it is (see
+ * build_labels in sink_loki.c) -- and an empty value is a label it does not
+ * keep. A value typed into the file is the same on every record, so one that
+ * cannot be sent is a sink that delivers nothing: the file does not load. */
+static const char *static_value_fault(const char *value)
+{
+    size_t len = value ? strlen(value) : 0;
+    if (len == 0)
+        return "needs a value";
+    if (len > SINK_STATIC_VALUE_MAX)
+        return "is longer than 63 bytes";
+    for (size_t i = 0; i < len;) {
+        const unsigned char *p  = (const unsigned char *)value + i;
+        size_t               sl = utf8_seq_len(p, len - i);
+        if (sl == 0)
+            return "is not UTF-8";
+        if (*p < 0x20 || *p == 0x7f)
+            return "carries a control character";
+        if (sl == 3 && memcmp(p, "\xEF\xBF\xBD", 3) == 0)
+            return "carries U+FFFD, which Loki takes for a byte it could not decode";
+        i += sl;
+    }
+    return nullptr;
+}
+
+/* What `name="value",` comes to in a Loki label set, escapes counted. */
+static size_t static_label_text(const char *name, const char *value)
+{
+    size_t n = strlen(name) + strlen(value) + 4;
+    for (const char *p = value; *p; p++)
+        n += *p == '"' || *p == '\\';
+    return n;
+}
+
 /* Stream labels, by name. Rejecting an unknown name matters more here than
  * elsewhere: "containers" instead of "container" would otherwise silently
  * merge every container in a pod into one stream. */
@@ -1621,6 +1659,10 @@ static bool bind_sinks(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.location", path);
         if (!bind_string(b, item, "location", sub, &s->location))
             return false;
+        snprintf(sub, sizeof(sub), "%s.static_labels", path);
+        if (!bind_kv_map(b, item, "static_labels", sub, s->static_labels,
+                         &s->static_label_count, SINK_MAX_STATIC_LABELS))
+            return false;
         snprintf(sub, sizeof(sub), "%s.metadata_endpoint", path);
         if (!bind_string(b, item, "metadata_endpoint", sub, &s->metadata_endpoint))
             return false;
@@ -1943,6 +1985,74 @@ static bool bind_sinks(binder *b, yaml_node *root)
             berr(b, item->line,
                  "%s.labels is empty; Loki needs at least one stream label", path);
             return false;
+        }
+        if (s->static_label_count && !is_loki && !is_es) {
+            berr(b, item->line,
+                 "%s.static_labels is for a loki or an elasticsearch sink%s", path,
+                 is_otlp ? "; an otlp sink takes resource_attributes" : "");
+            return false;
+        }
+        if (is_loki || is_es) {
+            /* The cluster's name and the static labels are on every record
+             * this sink sends, so each is held to what the destination takes
+             * before any record is: a name Loki refuses, or one the sink
+             * writes already, is every push refused. */
+            static const char *const TAKEN[] = {
+                "cluster", "severity", RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED,
+                RECORD_MARK_JOINED,
+            };
+            const char *bad  = s->cluster ? static_value_fault(s->cluster) : nullptr;
+            size_t      text = s->cluster ? static_label_text("cluster", s->cluster) : 0;
+            if (bad) {
+                berr(b, item->line, "%s.cluster %s", path, bad);
+                return false;
+            }
+            for (uint32_t k = 0; k < s->static_label_count; k++) {
+                const char *name = s->static_labels[k].name;
+                if (!record_name_is_plain(name, strlen(name))) {
+                    berr(b, item->line,
+                         "%s.static_labels: \"%s\" is not a usable label name; use lowercase "
+                         "letters, digits and underscores, starting with a letter",
+                         path, name);
+                    return false;
+                }
+                if ((bad = static_value_fault(s->static_labels[k].value))) {
+                    berr(b, item->line, "%s.static_labels.%s %s", path, name, bad);
+                    return false;
+                }
+                text += static_label_text(name, s->static_labels[k].value);
+                if (!is_loki)
+                    continue;
+                bool taken = sink_label_bit_named(name) != 0;
+                for (size_t j = 0; j < _Countof(TAKEN) && !taken; j++)
+                    taken = strcmp(name, TAKEN[j]) == 0;
+                if (taken) {
+                    berr(b, item->line,
+                         "%s.static_labels: \"%s\" is a name this sink already writes; a "
+                         "label cannot be named twice",
+                         path, name);
+                    return false;
+                }
+            }
+            for (uint32_t k = 0; is_loki && k < s->label_field_count; k++) {
+                bool twice = s->cluster && strcmp(s->label_fields[k], "cluster") == 0;
+                for (uint32_t j = 0; j < s->static_label_count && !twice; j++)
+                    twice = strcmp(s->label_fields[k], s->static_labels[j].name) == 0;
+                if (twice) {
+                    berr(b, item->line,
+                         "%s.label_fields: \"%s\" is already a label every record of this "
+                         "sink carries; a label cannot be named twice",
+                         path, s->label_fields[k]);
+                    return false;
+                }
+            }
+            if (is_loki && text > SINK_STATIC_LABELS_TEXT) {
+                berr(b, item->line,
+                     "%s: cluster and static_labels come to %zu bytes of every stream's "
+                     "label set; %zu is what they may take of it",
+                     path, text, SINK_STATIC_LABELS_TEXT);
+                return false;
+            }
         }
         for (uint32_t k = 0; k < i; k++) {
             if (strcmp(b->c->sinks[k].name, s->name) == 0) {
@@ -3510,7 +3620,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
  * is why this has to see every setting: one it missed would be a change
  * accepted and quietly not applied, the failure that costs an afternoon. */
 #if UINTPTR_MAX == UINT64_MAX
-static_assert(sizeof(sink_config) == 680,
+static_assert(sizeof(sink_config) == 816,
               "a sink_config field was added or resized: compare it in config_sink_same, "
               "then update this size");
 #endif
@@ -3548,6 +3658,9 @@ bool config_sink_same(const sink_config *a, const sink_config *b, const char **w
         { kv_map_differs(a->resource_attributes, a->resource_attr_count,
                          b->resource_attributes, b->resource_attr_count),
           "resource_attributes" },
+        { kv_map_differs(a->static_labels, a->static_label_count, b->static_labels,
+                         b->static_label_count),
+          "static_labels" },
         { a->body_mode != b->body_mode, "body" },
         { a->compression != b->compression, "compression" },
         { a->insecure != b->insecure, "insecure" },

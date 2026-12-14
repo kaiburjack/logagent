@@ -1228,6 +1228,102 @@ static void test_loki_label_fields(void)
            "at most 4");
 }
 
+/* The cluster's name and the static labels are on every record a sink sends:
+ * a name or a value the destination refuses is every push refused, so each is
+ * held to what it takes when the file is read. */
+static void test_static_labels(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: loki\n"
+                     "    type: loki\n"
+                     "    url: \"http://loki:3100/loki/api/v1/push\"\n"
+                     "    cluster: prod-eu\n"
+                     "    static_labels: { env: live, region: \"eu west\" }\n"
+                     "  - name: es\n"
+                     "    type: elasticsearch\n"
+                     "    url: \"http://es:9200\"\n"
+                     "    index: logs\n"
+                     "    cluster: prod-eu\n"
+                     "    static_labels: { env: live, pod: \"not a label here\" }\n"
+                     "routes:\n  - { match: {}, sinks: [loki, es] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_STR(c->sinks[0].cluster, "prod-eu");
+        CHECK_U64(c->sinks[0].static_label_count, 2);
+        CHECK_STR(c->sinks[0].static_labels[0].name, "env");
+        CHECK_STR(c->sinks[0].static_labels[0].value, "live");
+        CHECK_STR(c->sinks[0].static_labels[1].name, "region");
+        CHECK_STR(c->sinks[0].static_labels[1].value, "eu west");
+        CHECK_U64(c->sinks[1].static_label_count, 2);
+        config_free(c);
+    } else {
+        test_failf(__FILE__, __LINE__, "static labels refused: %s", g_err);
+    }
+
+#define LOKI "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\", "
+    /* A name Loki would refuse, and one the sink writes itself. */
+    reject(LOKI "static_labels: { \"has-dash\": v } }\n", "not a usable label name");
+    reject(LOKI "static_labels: { Env: v } }\n", "not a usable label name");
+    reject(LOKI "static_labels: { namespace: v } }\n", "already writes");
+    reject(LOKI "static_labels: { app: v } }\n", "already writes");
+    reject(LOKI "static_labels: { cluster: v } }\n", "already writes");
+    reject(LOKI "static_labels: { severity: v } }\n", "already writes");
+    reject(LOKI "static_labels: { truncated: v } }\n", "already writes");
+    /* A field promoted to a label of the same name would name it twice. */
+    reject(LOKI "label_fields: [env], static_labels: { env: v } }\n", "named twice");
+    reject(LOKI "label_fields: [cluster], cluster: c }\n", "named twice");
+    /* A field called cluster stays one a sink told no cluster may index. */
+    c = load(LOKI "label_fields: [cluster] }\n");
+    CHECK(c != nullptr);
+    if (c)
+        config_free(c);
+
+    /* Values: an empty one is a label Loki does not keep, and one it cannot
+     * decode is a push it refuses. */
+    reject(LOKI "static_labels: { env: \"\" } }\n", nullptr);
+    reject(LOKI "static_labels: { env: \"a\\tb\" } }\n", "control character");
+    reject(LOKI "static_labels: { env: \"\xff\" } }\n", "not UTF-8");
+    reject(LOKI "static_labels: { env: \"\xEF\xBF\xBD\" } }\n", "U+FFFD");
+    reject(LOKI "cluster: \"\xff\" }\n", "cluster is not UTF-8");
+    reject(LOKI "static_labels: { env: "
+                "\"0123456789012345678901234567890123456789012345678901234567890123\" } }\n",
+           "longer than 63");
+    reject(LOKI "static_labels: { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v, i: v } }\n",
+           "at most 8");
+    /* Together they are part of every stream's label set, which is 512
+     * bytes with the pod's own labels in it. */
+#define V40 "0123456789012345678901234567890123456789"
+    reject(LOKI "static_labels: { aaaaaaaaaa: " V40 ", bbbbbbbbbb: " V40 ", cccccccccc: " V40
+                ", dddddddddd: " V40 " } }\n",
+           "bytes of every stream's label set");
+    /* An Elasticsearch document has no such budget, and writes them under a
+     * name of its own, where none meets a name the sink writes. */
+    c = load("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
+             "static_labels: { aaaaaaaaaa: " V40 ", bbbbbbbbbb: " V40 ", cccccccccc: " V40
+             ", dddddddddd: " V40 ", namespace: n } }\n");
+    CHECK(c != nullptr);
+    if (c)
+        config_free(c);
+#undef V40
+#undef LOKI
+
+    /* Elsewhere it would be a setting read and not applied. */
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318\", "
+           "static_labels: { env: v } }\n",
+           "resource_attributes");
+    reject("sinks:\n  - { name: s, type: stdout, static_labels: { env: v } }\n",
+           "for a loki or an elasticsearch sink");
+    reject("sinks:\n  - { name: g, type: cloud_logging, static_labels: { env: v } }\n",
+           "for a loki or an elasticsearch sink");
+    /* A promoted field would be a parent of the sink's own members. */
+    reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
+           "label_fields: [fields] }\n",
+           "already writes");
+    reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
+           "label_fields: [orchestrator] }\n",
+           "already writes");
+}
+
 /* Filters decide about a whole file, so they cannot test things that vary per
  * record; multiline rules are consulted per line, so they cannot wait for pod
  * metadata either. Both are worth saying out loud at load time. */
@@ -1501,6 +1597,7 @@ static void test_sink_same_sees_every_setting(void)
         .username = "u", .password_file = "/pw", .api_key_file = "/ak",
         .headers = { one_kv[0] }, .header_count = 1, .header_file = "/h",
         .resource_attributes = { one_kv[0] }, .resource_attr_count = 1,
+        .static_labels = { one_kv[0] }, .static_label_count = 1,
         .body_mode = SINK_BODY_LINE, .compression = SINK_COMPRESS_NONE,
     };
     const char *what = "";
@@ -1548,6 +1645,8 @@ static void test_sink_same_sees_every_setting(void)
         case 36: s.timeout_ms = 2; want = "timeout"; break;
         case 37: s.idle_timeout_ms = 2; want = "idle_timeout"; break;
         case 38: s.lift_nulls = true; want = "parse.json.lift_nulls"; break;
+        case 39: s.static_labels[0] = other_kv[0]; want = "static_labels"; break;
+        case 40: s.static_label_count = 0; want = "static_labels"; break;
         }
         if (!want)
             break;
@@ -2498,6 +2597,7 @@ void suite_config(void)
     test_run("config/auto-yields-to-rules", test_auto_yields_to_configured_rules);
     test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
     test_run("config/loki-label-fields", test_loki_label_fields);
+    test_run("config/static-labels", test_static_labels);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);

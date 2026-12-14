@@ -122,6 +122,11 @@ typedef struct {
     char  path[512]; /* the URL path, e.g. /loki/api/v1/push */
     char *tenant;
     char  node[256];
+    /* The labels every stream of this sink carries, as they stand in a label
+     * set -- `cluster="prod",env="live"` -- written once: the cluster's name
+     * and the static labels. Empty when there are none. */
+    char   fixed[SINK_STATIC_LABELS_TEXT + 1];
+    size_t fixed_len;
 
     uint32_t label_mask;
     char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_loki_new */
@@ -324,9 +329,14 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
     bool   first = true;
     int    v;
 
-    if (cap < 3)
+    if (cap < 3 + ls->fixed_len)
         return false;
     out[at++] = '{';
+    if (ls->fixed_len) {
+        memcpy(out + at, ls->fixed, ls->fixed_len);
+        at += ls->fixed_len;
+        first = false;
+    }
 
     if (ls->label_mask & SINK_LABEL_NAMESPACE) {
         if ((v = append_label(out, cap, at, &first, "namespace", r->src->pod.namespace_)) < 0)
@@ -1843,6 +1853,26 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                  sc->name, ls->max_push_bytes);
     str_copy(ls->path, sizeof(ls->path), path);
     str_copy(ls->node, sizeof(ls->node), node ? node : "");
+
+    /* The configuration held these to SINK_STATIC_LABELS_TEXT bytes when it
+     * was read; one that does not fit here came from somewhere that did not,
+     * and a sink missing a label it was told to carry is not started. */
+    {
+        bool first = true;
+        int  at    = sc->cluster ? append_label(ls->fixed, sizeof(ls->fixed), 0, &first,
+                                                "cluster", sc->cluster)
+                                 : 0;
+        for (uint32_t i = 0; at >= 0 && i < sc->static_label_count; i++)
+            at = append_label(ls->fixed, sizeof(ls->fixed), (size_t)at, &first,
+                              sc->static_labels[i].name, sc->static_labels[i].value);
+        if (at < 0) {
+            log_error("sink %s: cluster and static_labels do not fit in the %zu bytes they may "
+                      "take of a stream's label set",
+                      sc->name, SINK_STATIC_LABELS_TEXT);
+            goto fail;
+        }
+        ls->fixed_len = (size_t)at;
+    }
 
     if (sc->tenant && !(ls->tenant = strdup(sc->tenant)))
         goto fail;

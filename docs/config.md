@@ -97,6 +97,8 @@ sinks:
     type: loki
     url: http://loki.monitoring:3100/loki/api/v1/push
   # tenant: team-a           # X-Scope-OrgID; omit it for a single-tenant Loki
+  # cluster: prod-eu         # the stream label `cluster`, on every record
+  # static_labels: { env: live }   # more labels of your own, on every record
     labels: [namespace, pod, container, node, stream]
     structured_metadata: true
     batch_bytes: 1MB
@@ -741,6 +743,8 @@ of into memory -- see [Backpressure](#backpressure).
 | `labels` | loki | which facts become stream labels |
 | `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
 | `structured_metadata` | loki | attach lifted fields and severity |
+| `cluster` | loki, elasticsearch, otlp | the cluster's name, on every record: what tells two clusters apart in a destination they share |
+| `static_labels` | loki, elasticsearch | labels of your own on every record, each with one value: which environment, which region |
 | `project`, `cluster`, `location` | cloud_logging | override what the metadata server says |
 | `sink_annotation` | (enrich) | the pod annotation that overrides sink selection |
 | `metadata_endpoint` | cloud_logging | where the metadata server is, for testing |
@@ -865,6 +869,30 @@ window. The default stays as it is, because the shared stream is what makes
 | `app` | the pod's `app` label, via the apiserver |
 | `node` | `$NODE_NAME`, via the Downward API |
 | `stream` | `stdout` or `stderr` |
+
+**Which cluster, and whatever else is true of all of it.** No agent can ask a
+cluster what it is called, and a Loki that several clusters write to holds
+`{app="checkout"}` from all of them as one stream unless a label says which
+is which:
+
+```yaml
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.monitoring:3100/loki/api/v1/push
+    cluster: prod-eu
+    static_labels: { env: live, region: eu-west }
+```
+
+`cluster` becomes the stream label `cluster`, and each entry of `static_labels`
+a stream label of that name, on every stream the sink writes. They have one
+value for the whole agent, so they add no streams: every stream is the one it
+was, with a longer name. Up to eight static labels, named in lowercase letters,
+digits and underscores and starting with a letter, each with a value of at
+most 63 bytes. A name the sink writes already -- one of `labels`' own, `cluster`,
+`severity`, a `label_fields` entry -- is refused when the file is read, and so
+is a value Loki would not take: on every record, either would be every push
+refused. Together they may take 192 bytes of a stream's label set.
 
 ### Indexing a field
 
@@ -1218,14 +1246,16 @@ which Elasticsearch expands at index time.
 | `container.name`, `host.name` | the same two facts, in ECS's own spellings |
 | `service.name` | the pod's `app` label -- the ECS field for "which software is this", and what Kibana groups by |
 | `kubernetes.workload.app`, `.instance`, `.component` | the three workload dimensions, under the names the rest of the agent uses |
+| `orchestrator.cluster.name` | the `cluster` setting, when given: the ECS field for which cluster |
+| `fields.<name>` | each entry of `static_labels`, where Filebeat's own `fields:` setting writes |
 | `log.truncated`, `log.reassembled`, `log.joined_lines` | what the agent had to do to produce the entry, and only when it did any of it |
 | `labels.<key>` | every field lifted out of the log line |
 | `<key>` | a field named in `label_fields`, promoted to the top level |
 
 **A promoted field cannot be given a name this sink already writes.** `message`,
 `stream`, and the ECS parents (`log`, `http`, `url`, `client`, `kubernetes`,
-`container`, `host`, `service`, `event`, `user_agent`, `labels`) are refused in
-the configuration, because a document with the same field twice is one
+`container`, `host`, `service`, `event`, `user_agent`, `labels`, `orchestrator`,
+`fields`) are refused in the configuration, because a document with the same field twice is one
 Elasticsearch refuses whole -- and refuses the same way every time, which by
 this sink's own rules is a drop rather than a retry. `label_fields: [message]`
 would have lost every record the sink ever handled. Names that merely resemble
@@ -1240,8 +1270,8 @@ all three are written together as well. Same trade as `container.name` beside
 memcpy'd rather than built.
 
 **Nothing the agent writes shares a name with anything a log line can produce.**
-That is why those two rows are `kubernetes.workload.*` and `log.*` rather than
-`labels.*`: `labels.` is where every lifted field goes, and an application that
+That is why those rows are `kubernetes.workload.*`, `log.*` and `fields.*` rather
+than `labels.*`: `labels.` is where every lifted field goes, and an application that
 logs its own `app` would land on top of ours. A lifted key can never contain a
 dot -- one is folded to an underscore -- so a name of the agent's that has one
 is out of reach by construction rather than by a list somebody has to keep.

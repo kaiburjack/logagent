@@ -73,6 +73,14 @@ static constexpr int SINK_MAX_LABEL_FIELDS = 4;
 static constexpr int SINK_MAX_HEADERS        = 8;
 static constexpr int SINK_MAX_RESOURCE_ATTRS = 16;
 
+/* Labels a sink puts on every record with the same value: which environment
+ * this is, which region. A Loki stream's label set is 512 bytes with the
+ * pod's own in it, so what these and the cluster's name may take of it
+ * together is bounded where the file is read. */
+static constexpr int    SINK_MAX_STATIC_LABELS  = 8;
+static constexpr size_t SINK_STATIC_VALUE_MAX   = 63;
+static constexpr size_t SINK_STATIC_LABELS_TEXT = 192;
+
 typedef struct {
     const char *name;
     const char *value;
@@ -155,6 +163,10 @@ typedef struct {
      * and these override it -- for a cluster that is not GKE, or for a test
      * that has no metadata server at all. */
     const char *project;
+    /* The cluster's name, which no agent can ask the cluster for. Loki takes
+     * it as the stream label `cluster`, Elasticsearch as
+     * orchestrator.cluster.name and OpenTelemetry as k8s.cluster.name: what
+     * tells two clusters' records apart in a destination they share. */
     const char *cluster;
     const char *location;
     /* host:port of the metadata server. Exists so the sink can be pointed at a
@@ -166,6 +178,12 @@ typedef struct {
      * is the one with a year of evidence behind it. The entries themselves are
      * identical either way. */
     bool grpc;
+
+    /* Loki and Elasticsearch: labels every record carries, the same for
+     * all. Stream labels in Loki, and fields.<name> in an Elasticsearch
+     * document -- the place Filebeat's own `fields:` setting writes to. */
+    sink_kv  static_labels[SINK_MAX_STATIC_LABELS];
+    uint32_t static_label_count;
 
     /* Elasticsearch. `index` is a name template -- see eswire.h -- and is
      * the one required setting; the rest are optional.

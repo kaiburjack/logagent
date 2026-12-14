@@ -4277,6 +4277,53 @@ static void scenario_es_delivers(void)
     env_done(&e);
 }
 
+/* Every document says which cluster it is from, where ECS has that, and
+ * carries the static labels under fields.*, where Filebeat writes what an
+ * operator typed in for every document -- a line's own field of the same
+ * name beside it, under labels.* as every lifted field is. */
+static void scenario_es_carries_the_cluster_and_static_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port,
+              ES_DEFAULTS "    cluster: prod-eu\n"
+                          "    static_labels: { env: live, site: \"a \\\"b\\\"\" }\n");
+    /* There when the agent starts, and so read at once and sent as one. */
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"one\",\"env\":\"the line's own\"}");
+    it_append_cri(log, TS, "stdout", "F", "two");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 5000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    unsigned clusters = 0, envs = 0, sites = 0;
+    for (const char *p = body; (p = strstr(p, "\"orchestrator.cluster.name\":\"prod-eu\"")); p++)
+        clusters++;
+    for (const char *p = body; (p = strstr(p, "\"fields.env\":\"live\"")); p++)
+        envs++;
+    for (const char *p = body; (p = strstr(p, "\"fields.site\":\"a \\\"b\\\"\"")); p++)
+        sites++;
+    CHECK_U64(clusters, 2);
+    CHECK_U64(envs, 2);
+    CHECK_U64(sites, 2);
+    CHECK(strstr(body, "\"labels.env\":\"the line's own\"") != nullptr);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The field names are ECS, because that is the whole reason to send to
  * Elasticsearch rather than anywhere else: Kibana's index templates and its
  * dashboards are written against these spellings and no others. */
@@ -27870,6 +27917,62 @@ static void scenario_loki_label_value_with_a_replacement_character(void)
     env_done(&e);
 }
 
+/* The cluster's name and the static labels are part of every stream a Loki
+ * sink sends, whichever container the record is from: what tells two
+ * clusters' records apart in a Loki they share. A value goes as a label's
+ * value does, its quotes escaped. They are labels and nothing else: none is
+ * said again in an entry's metadata. */
+static void scenario_loki_carries_the_cluster_and_static_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *app  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *side = it_make_container_dir(e.root, "prod", "api-0", UID_A, "side", "0.log");
+    loki_config(&e, port,
+                "    cluster: prod-eu\n"
+                "    static_labels: { env: live, site: \"a \\\"b\\\"\" }\n");
+    env_start_config(&e);
+
+    /* One container and then the other, each in a push of its own. */
+#define FIXED "{cluster=\"prod-eu\",env=\"live\",site=\"a \\\"b\\\"\","
+    char   body[65536];
+    size_t blen   = 0;
+    buf    labels = BUF_INIT;
+    it_append_cri(app, TS, "stdout", "F", "from the application");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 5000));
+    blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0 && loki_stream_labels(body, blen, &labels));
+    CHECK(labels.p && strcmp(labels.p, FIXED "container=\"app\"}\n") == 0);
+    buf_reset(&labels);
+
+    it_append_cri(side, TS, "stdout", "F", "from the sidecar");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+    blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0 && loki_stream_labels(body, blen, &labels));
+    CHECK(labels.p && strcmp(labels.p, FIXED "container=\"side\"}\n") == 0);
+#undef FIXED
+    buf_free(&labels);
+
+    buf keys = BUF_INIT;
+    CHECK(loki_metadata_keys(body, blen, &keys));
+    CHECK(has_key(&keys, "namespace"));
+    CHECK(!has_key(&keys, "cluster"));
+    CHECK(!has_key(&keys, "env"));
+    CHECK(!has_key(&keys, "site"));
+    buf_free(&keys);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(app);
+    free(side);
+    env_done(&e);
+}
+
 /* Loki is sent no name without a letter or a digit in it. Such a name is in
  * the label alphabet -- "_" is -- and Loki refuses the whole push that
  * carries one, with a 500, for as long as it is sent: every file on the
@@ -33721,6 +33824,8 @@ int main(int argc, char **argv)
              scenario_loki_a_failed_attempt_says_what_the_server_said);
     test_run("loki label value with a replacement character",
              scenario_loki_label_value_with_a_replacement_character);
+    test_run("loki carries the cluster and static labels",
+             scenario_loki_carries_the_cluster_and_static_labels);
     test_run("loki sink: a label field among lines that have none",
              scenario_loki_a_label_field_among_lines_that_have_none);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
@@ -33866,6 +33971,8 @@ int main(int argc, char **argv)
     test_run("es sink delivers", scenario_es_delivers);
     test_run("es sink gzips", scenario_es_gzip);
     test_run("es sink names ecs fields", scenario_es_ecs_fields);
+    test_run("es sink carries the cluster and static labels",
+             scenario_es_carries_the_cluster_and_static_labels);
     test_run("es sink resolves an index template", scenario_es_index_template);
     test_run("es sink promotes label_fields", scenario_es_label_fields);
     test_run("es sink retries only the rejected items",
