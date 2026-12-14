@@ -163,6 +163,12 @@ CASES = [
     ('a control plane that refuses agents',
      {s('logagent_cp_connects_denied_total', 'c'): RISING},
      ['ControlPlaneRefusing'], ['Metadata trouble']),
+    # An agent that asks before the control plane has seen its pod is refused
+    # once and asks again: every agent that starts does, and a roll of them
+    # all is no trouble.
+    ('agents refused once as they start',
+     {s('logagent_cp_connects_denied_total', 'c'): '0+0x87 2+0x32'},
+     [], []),
     ('log files that cannot be opened',
      {s('logagent_file_open_errors_total', 'a'): RISING},
      ['LogFilesUnreadable'], ['File trouble']),

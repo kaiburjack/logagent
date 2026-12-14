@@ -662,7 +662,7 @@
       "id": 9,
       "type": "stat",
       "title": "Metadata trouble",
-      "description": "Processes whose view of the cluster is old or incomplete: a pod watch, a LogConfig watch, a namespace watch or an agent's subscription to the control plane not confirmed for more than five minutes, namespaces that cannot be listed at all, a pod cache with no room for a pod, or a control plane refusing agents that ask to subscribe. Records keep shipping and no error is counted, **and their labels and routing are quietly those of some time ago, or missing** -- `LogagentEnrichmentStale`, `LogagentLogConfigStale`, `LogagentControlPlaneStale`, `LogagentNamespacesNotRead`, `LogagentPodCacheFull`, `LogagentControlPlaneRefusing`.",
+      "description": "Processes whose view of the cluster is old or incomplete: a pod watch, a LogConfig watch, a namespace watch or an agent's subscription to the control plane not confirmed for more than five minutes, namespaces that cannot be listed at all, a pod cache with no room for a pod, or a control plane that refuses agents that ask to subscribe and did ten minutes ago too -- an agent that starts is refused once, before the control plane has seen its pod, and asks again. Records keep shipping and no error is counted, **and their labels and routing are quietly those of some time ago, or missing** -- `LogagentEnrichmentStale`, `LogagentLogConfigStale`, `LogagentControlPlaneStale`, `LogagentNamespacesNotRead`, `LogagentPodCacheFull`, `LogagentControlPlaneRefusing`.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -680,7 +680,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (sum by (pod) (increase(logagent_k8s_pods_refused_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)) or vector(0)"
+          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (sum by (pod) (increase(logagent_k8s_pods_refused_total{node=~\"$node\"}[15m])) > 0)\n    or ((sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)\n      and (sum by (pod) (increase(logagent_cp_connects_denied_total[5m] offset 10m)) > 0))) or vector(0)"
         }
       ],
       "fieldConfig": {
