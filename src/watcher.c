@@ -320,7 +320,11 @@ static watch_entry *watch_insert(watcher *w, int wd)
         w->watches   = e;
         w->watch_cap = cap;
     }
-    memmove(&w->watches[at + 1], &w->watches[at], (w->watch_count - at) * sizeof(*w->watches));
+    /* A new descriptor is nearly always the highest there is, and then the
+     * entry goes at the end and nothing moves. */
+    if (at < w->watch_count)
+        memmove(&w->watches[at + 1], &w->watches[at],
+                (w->watch_count - at) * sizeof(*w->watches));
     w->watches[at] = (watch_entry){ .wd = wd };
     w->watch_count++;
     return &w->watches[at];
