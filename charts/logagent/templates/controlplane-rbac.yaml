@@ -32,6 +32,11 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
+  {{- if include "logagent.namespacesWatched" . }}
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list, watch]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

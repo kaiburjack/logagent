@@ -19,6 +19,31 @@ static constexpr int PODCACHE_MAX_META_BYTES = 4096;
  * for every mounted ConfigMap. */
 static constexpr size_t PODCACHE_SHORT_VALUE = 256;
 
+/* The labels of a namespace, held once however many pods are of it. */
+struct pod_ns_labels {
+    uint32_t refs;
+    uint32_t count;
+    char     pairs[]; /* "key\0value\0", as a pod's labels */
+};
+
+/* A namespace: its labels, which every pod of it points at. */
+typedef struct ns_entry {
+    struct ns_entry      *next;
+    char                  uid[PODCACHE_UID_MAX];
+    char                 *name;
+    struct pod_ns_labels *labels; /* never nullptr */
+    uint64_t              rv;
+    bool                  seen;
+} ns_entry;
+
+static void nsl_unref(struct pod_ns_labels *l);
+
+/* A cluster has tens of namespaces, or hundreds; one that makes them by the
+ * build has thousands. The table is a fixed number of chains, and the count
+ * has a ceiling, past which a namespace's labels are not known. */
+static constexpr uint32_t NS_BUCKETS            = 256;
+static constexpr uint32_t PODCACHE_MAX_NAMESPACES = 16384;
+
 struct podcache {
     uint32_t max_labels;
     uint32_t max_pods;
@@ -33,9 +58,16 @@ struct podcache {
     metric  *m_refused;
     metric  *m_let_go_ended;
     metric  *m_let_go_deleted;
-    char    *keep_annotation;
+    char    *keep_first;
     bool     track_node;
     bool     full_warned; /* the ceiling is announced once */
+
+    /* The cluster's namespaces, by name, when this cache is told them. */
+    bool       namespaces;
+    bool       ns_synced;
+    bool       ns_full_warned;
+    uint32_t   ns_count;
+    ns_entry **ns_buckets; /* NS_BUCKETS of them */
 
     uint32_t    mask; /* buckets - 1; buckets is a power of two */
     pod_entry **buckets;
@@ -313,6 +345,7 @@ static void entry_free(pod_entry *e)
     free(e->annotations);
     free(e->containers);
     free(e->done);
+    nsl_unref(e->ns_labels);
     free(e);
 }
 
@@ -465,6 +498,48 @@ static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
     return true;
 }
 
+/* A namespace's labels out of a flattened blob, which is given up; nullptr
+ * out of memory. */
+static struct pod_ns_labels *nsl_new(char *blob, uint32_t count)
+{
+    const char *end = blob;
+    for (uint32_t i = 0; blob && i < count * 2; i++)
+        end += strlen(end) + 1;
+    size_t                len = blob ? (size_t)(end - blob) : 0;
+    struct pod_ns_labels *l   = malloc(sizeof(*l) + len + 1);
+    if (l) {
+        l->refs  = 1;
+        l->count = blob ? count : 0;
+        if (len)
+            memcpy(l->pairs, blob, len);
+        l->pairs[len] = '\0';
+    }
+    free(blob);
+    return l;
+}
+
+static struct pod_ns_labels *nsl_ref(struct pod_ns_labels *l)
+{
+    if (l)
+        l->refs++;
+    return l;
+}
+
+static void nsl_unref(struct pod_ns_labels *l)
+{
+    if (l && --l->refs == 0)
+        free(l);
+}
+
+/* Whether two are the same labels: nullptr, not known, is only itself. */
+static bool nsl_same(const struct pod_ns_labels *a, const struct pod_ns_labels *b)
+{
+    if (a == b)
+        return true;
+    return a && b && a->count == b->count &&
+           (a->count == 0 || blob_same(a->pairs, a->count, b->pairs, b->count));
+}
+
 /* One pair onto the blob: 1 stored, 0 no room for it, -1 out of memory. */
 static int store_pair(buf *b, const json_member *m)
 {
@@ -504,40 +579,61 @@ static bool is_a_line_of(const char *list, const char *key, size_t klen)
     return false;
 }
 
+/* The order pairs are stored in, when not all of them fit: see flatten. */
+enum { THE_FIRST, THE_SHORT, THE_REST, PASSES };
+/* And what is in none of the passes: a member that is not a string. */
+static constexpr uint8_t NOT_A_PAIR = PASSES;
+
+/* As many pairs as an object nearly always has: for these, which of the
+ * three a pair is stored with is worked out once. */
+static constexpr uint32_t FLATTEN_CLASSED = 64;
+
+static uint8_t pass_of(const json_member *m, const char *first, size_t first_len)
+{
+    if (!m->value || m->value->kind != JSON_STRING)
+        return NOT_A_PAIR;
+    if (first_len && is_a_line_of(first, m->key, m->key_len))
+        return THE_FIRST;
+    return m->value->u.str.len <= PODCACHE_SHORT_VALUE ? THE_SHORT : THE_REST;
+}
+
 /* Flattens a JSON object of strings into "key\0value\0...", within the
  * configured count and the byte ceiling. Returns nullptr when there is
- * nothing to store, which is the common case for annotations.
+ * nothing to store, which is the common case for annotations -- and when
+ * there is no memory to store it in, which sets `oom`: a caller that took
+ * the one for the other would hold a pod that says nothing.
  *
  * What does not fit is left out, and what is left out is chosen: the keys
  * `first` lists, one a line, are stored before anything else, those of them
- * the object has; then the pairs with
- * short values, in the order the apiserver gives them; then the rest. Taken
- * in key order alone, a pod with enough annotations sorting ahead of the one
- * that names its sinks -- a mesh's, a monitoring agent's -- has that one cut,
- * and a pod that said "none" has its logs shipped. `cut` is how many pairs
- * were left out. */
+ * the object has; then the pairs with short values, in the order the
+ * apiserver gives them; then the rest. Taken in key order alone, a pod with
+ * enough annotations sorting ahead of the one that names its sinks -- a
+ * mesh's, a monitoring agent's -- has that one cut, and a pod that said
+ * "none" has its logs shipped. `cut` is how many pairs were left out. */
 static char *flatten(const json_value *obj, uint32_t max_count, const char *first,
-                     uint32_t *out_count, uint32_t *cut)
+                     uint32_t *out_count, uint32_t *cut, bool *oom)
 {
     *out_count = 0;
     if (!obj || obj->kind != JSON_OBJECT || obj->u.obj.count == 0)
         return nullptr;
 
-    size_t first_len = first ? strlen(first) : 0;
-    buf    b         = BUF_INIT;
-    enum { THE_FIRST, THE_SHORT, THE_REST, PASSES };
+    size_t   first_len = first ? strlen(first) : 0;
+    uint8_t  passes[FLATTEN_CLASSED];
+    uint32_t classed = 0;
+    for (const json_member *m = obj->u.obj.first; m && classed < FLATTEN_CLASSED; m = m->next)
+        passes[classed++] = pass_of(m, first, first_len);
+
+    buf b = BUF_INIT;
     for (int pass = first_len ? THE_FIRST : THE_SHORT; pass < PASSES; pass++) {
-        for (const json_member *m = obj->u.obj.first; m; m = m->next) {
-            if (!m->value || m->value->kind != JSON_STRING)
-                continue;
-            bool is_first = first_len && is_a_line_of(first, m->key, m->key_len);
-            bool is_short = m->value->u.str.len <= PODCACHE_SHORT_VALUE;
-            if (pass != (is_first ? THE_FIRST : is_short ? THE_SHORT : THE_REST))
+        uint32_t i = 0;
+        for (const json_member *m = obj->u.obj.first; m; m = m->next, i++) {
+            if (pass != (i < classed ? passes[i] : pass_of(m, first, first_len)))
                 continue;
             int stored = *out_count < max_count ? store_pair(&b, m) : 0;
             if (stored < 0) {
                 buf_free(&b);
                 *out_count = 0;
+                *oom       = true;
                 return nullptr;
             }
             if (stored)
@@ -559,7 +655,8 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
  * `terminated`, of the entries whose state says so, and their restartCount as
  * the value: the instance that terminated (pod_meta.finished). */
 static char *flatten_list_names(const json_value *parent, const char *const *lists, size_t nlists,
-                                bool terminated, uint32_t max_count, uint32_t *out_count)
+                                bool terminated, uint32_t max_count, uint32_t *out_count,
+                                bool *oom)
 {
     *out_count = 0;
     if (!parent)
@@ -591,6 +688,7 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
                 buf_append(&b, count, clen + 1) != 0) {
                 buf_free(&b);
                 *out_count = 0;
+                *oom       = true;
                 return nullptr;
             }
             (*out_count)++;
@@ -606,22 +704,24 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
 
 /* The container names on a pod. Init containers are included because the
  * kubelet writes a log directory for them too. */
-static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *out_count)
+static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *out_count,
+                           bool *oom)
 {
     static const char *const LISTS[] = { "containers", "initContainers" };
     return flatten_list_names(json_object_get(pod, "spec"), LISTS, _Countof(LISTS), false,
-                              max_count, out_count);
+                              max_count, out_count, oom);
 }
 
 /* The containers whose instance has terminated: an init container that has
  * run, or any container between an exit and its next start. Its file is
  * written to no more -- a next instance writes one of its own. */
-static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint32_t *out_count)
+static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint32_t *out_count,
+                                bool *oom)
 {
     static const char *const LISTS[] = { "initContainerStatuses", "containerStatuses",
                                          "ephemeralContainerStatuses" };
     return flatten_list_names(json_object_get(pod, "status"), LISTS, _Countof(LISTS), true,
-                              max_count, out_count);
+                              max_count, out_count, oom);
 }
 
 /* --------------------------------------------------------------- mutation -- */
@@ -685,7 +785,7 @@ static size_t cut_hash(jstr name, jstr hash)
  * stands. Every other controller -- a StatefulSet, a DaemonSet, a Job, a
  * Node for a static pod's mirror, an operator's own kind -- is the owner as
  * its reference names it. */
-static char *owner_of(const json_value *meta)
+static char *owner_of(const json_value *meta, bool *oom)
 {
     const json_value *refs = json_object_get(meta, "ownerReferences");
     if (!refs || refs->kind != JSON_ARRAY)
@@ -718,8 +818,10 @@ static char *owner_of(const json_value *meta)
     }
 
     char *out = malloc(kind.len + name.len + 2);
-    if (!out)
+    if (!out) {
+        *oom = true;
         return nullptr;
+    }
     memcpy(out, kind.s, kind.len);
     out[kind.len] = '/';
     memcpy(out + kind.len + 1, name.s, name.len);
@@ -730,6 +832,220 @@ static char *owner_of(const json_value *meta)
 static bool str_same(const char *a, const char *b)
 {
     return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+/* ------------------------------------------------------------ namespaces -- */
+
+static uint32_t fnv_n(const char *s, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static ns_entry *ns_find(const podcache *pc, const char *name, size_t len)
+{
+    if (!pc->ns_buckets || !name)
+        return nullptr;
+    for (ns_entry *n = pc->ns_buckets[fnv_n(name, len) & (NS_BUCKETS - 1)]; n; n = n->next)
+        if (strlen(n->name) == len && memcmp(n->name, name, len) == 0)
+            return n;
+    return nullptr;
+}
+
+static void ns_free(ns_entry *n)
+{
+    free(n->name);
+    nsl_unref(n->labels);
+    free(n);
+}
+
+/* A pod pointed at its namespace's labels, a deleted one whose files are
+ * still read included. One that had the same pairs of its own -- written
+ * down by the last run -- gives its copy up and nothing is said; for any
+ * other the generation moves, and an observer is told of one that is a pod
+ * still. */
+static void ns_stamp_pod(podcache *pc, pod_entry *e, const ns_entry *n)
+{
+    if (e->ns_labels == n->labels)
+        return;
+    bool same = nsl_same(e->ns_labels, n->labels);
+    nsl_unref(e->ns_labels);
+    e->ns_labels = nsl_ref(n->labels);
+    if (same)
+        return;
+    pc->generation++;
+    if (pc->observer && !e->deleted)
+        pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
+}
+
+/* A namespace's labels onto every pod of it that is held. A walk of the
+ * whole cache, for what a cluster does to a namespace now and then. */
+static void ns_stamp(podcache *pc, const ns_entry *n)
+{
+    for (uint32_t i = 0; i <= pc->mask; i++)
+        for (pod_entry *e = pc->buckets[i]; e; e = e->next)
+            if (e->namespace_ && strcmp(e->namespace_, n->name) == 0)
+                ns_stamp_pod(pc, e, n);
+}
+
+/* Every pod its namespace's, in one walk: what the first complete list of
+ * namespaces is followed by, however many of each there are. */
+static void ns_stamp_all(podcache *pc)
+{
+    for (uint32_t i = 0; i <= pc->mask; i++) {
+        for (pod_entry *e = pc->buckets[i]; e; e = e->next) {
+            const ns_entry *n =
+                e->namespace_ ? ns_find(pc, e->namespace_, strlen(e->namespace_)) : nullptr;
+            if (n)
+                ns_stamp_pod(pc, e, n);
+        }
+    }
+}
+
+void podcache_namespace_mark_unseen(podcache *pc)
+{
+    for (uint32_t i = 0; pc->ns_buckets && i < NS_BUCKETS; i++)
+        for (ns_entry *n = pc->ns_buckets[i]; n; n = n->next)
+            n->seen = false;
+}
+
+bool podcache_namespace_put(podcache *pc, const json_value *ns)
+{
+    const json_value *meta = json_object_get(ns, "metadata");
+    jstr              name = jstr_of(json_object_get(meta, "name"));
+    char              uid[PODCACHE_UID_MAX];
+    if (!pc->ns_buckets || !name.s || !name.len ||
+        !jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))))
+        return false;
+
+    uint32_t  count = 0, cut = 0;
+    bool      oom   = false;
+    char     *blob  = flatten(json_object_get(meta, "labels"), pc->max_labels, pc->keep_first,
+                              &count, &cut, &oom);
+    uint64_t  rv    = rv_of(meta);
+    ns_entry *n     = ns_find(pc, name.s, name.len);
+    /* With no memory for its labels it is not a namespace with none: it is
+     * what it was, or not heard of yet -- and there, which a list's end
+     * must not take for gone. */
+    if (oom) {
+        if (n)
+            n->seen = true;
+        return false;
+    }
+    if (n && n->labels->count == count &&
+        (count == 0 || blob_same(blob, count, n->labels->pairs, count))) {
+        /* Nothing of it that is kept changed -- a status, an annotation -- or
+         * it is a list saying what was known. Recreated under its name with
+         * the labels it had, it is a namespace by another UID. */
+        free(blob);
+        str_copy(n->uid, sizeof(n->uid), uid);
+        if (rv)
+            n->rv = rv;
+        n->seen = true;
+        return true;
+    }
+    if (!n && pc->ns_count >= PODCACHE_MAX_NAMESPACES) {
+        if (!pc->ns_full_warned) {
+            pc->ns_full_warned = true;
+            log_warn("pod cache: %u namespaces, which is all that are kept; the labels of "
+                     "the namespaces past them are unknown",
+                     PODCACHE_MAX_NAMESPACES);
+        }
+        free(blob);
+        return false;
+    }
+    struct pod_ns_labels *labels = nsl_new(blob, count);
+    if (!labels) {
+        if (n)
+            n->seen = true;
+        return false;
+    }
+    if (!n) {
+        n = calloc(1, sizeof(*n));
+        if (n)
+            n->name = jstr_dup(name);
+        if (!n || !n->name) {
+            free(n);
+            nsl_unref(labels);
+            return false;
+        }
+        ns_entry **head = &pc->ns_buckets[fnv_n(name.s, name.len) & (NS_BUCKETS - 1)];
+        n->next         = *head;
+        *head           = n;
+        pc->ns_count++;
+    } else {
+        nsl_unref(n->labels);
+    }
+    if (cut)
+        log_warn("namespace %s: %u label(s) do not fit in what is kept of a namespace (%u "
+                 "entries, %d bytes) and were left out; a rule that names one of them will "
+                 "not match",
+                 n->name, cut, pc->max_labels, PODCACHE_MAX_META_BYTES);
+    str_copy(n->uid, sizeof(n->uid), uid);
+    n->labels = labels;
+    n->rv     = rv;
+    n->seen   = true;
+    /* Before the first complete list every pod is given its namespace's in
+     * one walk, when the list is: see podcache_namespace_set_synced. */
+    if (pc->ns_synced)
+        ns_stamp(pc, n);
+    return true;
+}
+
+static void ns_unlink(podcache *pc, ns_entry **pp, ns_entry *n)
+{
+    *pp = n->next;
+    ns_free(n);
+    pc->ns_count--;
+}
+
+void podcache_namespace_remove(podcache *pc, const char *uid)
+{
+    for (uint32_t i = 0; pc->ns_buckets && i < NS_BUCKETS; i++)
+        for (ns_entry **pp = &pc->ns_buckets[i]; *pp; pp = &(*pp)->next)
+            if (strcmp((*pp)->uid, uid) == 0) {
+                ns_unlink(pc, pp, *pp);
+                return;
+            }
+}
+
+void podcache_namespace_sweep(podcache *pc, uint64_t below)
+{
+    for (uint32_t i = 0; pc->ns_buckets && i < NS_BUCKETS; i++) {
+        for (ns_entry **pp = &pc->ns_buckets[i]; *pp;) {
+            ns_entry *n = *pp;
+            /* As for a pod: one newer than the list is one its author had
+             * not caught up to. */
+            if (!n->seen && n->rv && n->rv >= below)
+                n->seen = true;
+            if (!n->seen)
+                ns_unlink(pc, pp, n);
+            else
+                pp = &n->next;
+        }
+    }
+}
+
+bool podcache_namespace_synced(const podcache *pc)
+{
+    return !pc->namespaces || pc->ns_synced;
+}
+
+void podcache_namespace_set_synced(podcache *pc)
+{
+    if (pc->ns_synced || !pc->namespaces)
+        return;
+    pc->ns_synced = true;
+    ns_stamp_all(pc);
+}
+
+uint32_t podcache_namespace_count(const podcache *pc)
+{
+    return pc->ns_count;
 }
 
 bool podcache_put(podcache *pc, const json_value *pod)
@@ -818,19 +1134,53 @@ bool podcache_put(podcache *pc, const json_value *pod)
     }
 
     uint32_t label_count = 0, ann_count = 0, ctr_count = 0, done_count = 0, cut = 0;
-    char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, nullptr,
-                              &label_count, &cut);
+    bool     oom    = false;
+    char    *new_ns = nullptr, *new_name = nullptr, *new_node = nullptr, *new_ip = nullptr;
+    char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, pc->keep_first,
+                              &label_count, &cut, &oom);
     char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels,
-                              pc->keep_annotation, &ann_count, &cut);
-    char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
-    char    *done   = flatten_terminated(pod, pc->max_labels, &done_count);
-    char    *owner  = owner_of(meta);
+                              pc->keep_first, &ann_count, &cut, &oom);
+    char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count, &oom)
+                                     : nullptr;
+    char    *done   = flatten_terminated(pod, pc->max_labels, &done_count, &oom);
+    char    *owner  = owner_of(meta, &oom);
+
+    /* The labels of its namespace. From the namespaces this cache is told
+     * of, when the pod's is among them; else from the object, which says
+     * them when a control plane made it for an agent or a start wrote it
+     * down for the next. An object that does not say leaves a cache that is
+     * told its namespaces with what the entry had -- the namespace's own
+     * word is on its way -- and any other with none. */
+    struct pod_ns_labels *nsl      = nullptr;
+    bool                  nsl_keep = false;
+    const json_value     *nsl_obj  = json_object_get(pod, "namespaceLabels");
+    const ns_entry       *nse      = pc->namespaces ? ns_find(pc, ns.s, ns.len) : nullptr;
+    if (nse) {
+        nsl = nsl_ref(nse->labels);
+    } else if (nsl_obj && nsl_obj->kind == JSON_OBJECT) {
+        uint32_t said = 0, ns_cut = 0;
+        char    *blob = flatten(nsl_obj, pc->max_labels, pc->keep_first, &said, &ns_cut, &oom);
+        nsl           = nsl_new(blob, said);
+        oom |= !nsl;
+    } else if (pc->namespaces && e && jstr_same(ns, e->namespace_)) {
+        nsl_keep = true;
+    }
+
     /* Taken from the object, not from what is kept of its annotations: it is
      * how the pod's files are found, however many others it has. */
     char mirror[PODCACHE_UID_MAX];
     if (!jstr_copy(mirror, sizeof(mirror),
                    jstr_of(json_object_get(json_object_get(meta, "annotations"), MIRROR_KEY))))
         mirror[0] = '\0';
+
+    /* A pod is stored whole or not at all. With no memory for something it
+     * says, it is not a pod that does not say it -- one a label rule stops
+     * matching, one whose "ship nowhere" was never said: it is what it was,
+     * or not heard of yet, which everything that asks waits for. It is in
+     * the list all the same, and the end of the list must not take it for
+     * gone. */
+    if (oom)
+        goto no_memory;
 
     if (e && !e->deleted && e->ended == ended && jstr_same(ns, e->namespace_) &&
         jstr_same(nm, e->name) &&
@@ -839,7 +1189,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
         blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
         blob_same(done, done_count, e->done, e->done_count) && str_same(owner, e->owner) &&
-        strcmp(mirror, e->mirror_of) == 0) {
+        (nsl_keep || nsl_same(nsl, e->ns_labels)) && strcmp(mirror, e->mirror_of) == 0) {
         /* Nothing we store actually changed.
          *
          * The apiserver sends MODIFIED for every change to a pod, and almost
@@ -859,11 +1209,28 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(ctrs);
         free(done);
         free(owner);
+        /* The same pairs, and the namespace's own copy of them where that
+         * is what was found: the pod points at it from here on. */
+        if (!nsl_keep && nsl != e->ns_labels) {
+            nsl_unref(e->ns_labels);
+            e->ns_labels = nsl;
+        } else {
+            nsl_unref(nsl);
+        }
         if (rv)
             e->rv = rv;
         e->seen = true;
         return true;
     }
+
+    /* What it is called and where it runs, before anything of the entry is
+     * let go of. */
+    new_ns   = jstr_dup(ns);
+    new_name = jstr_dup(nm);
+    new_node = jstr_dup(node);
+    new_ip   = jstr_dup(ip);
+    if ((ns.s && !new_ns) || (nm.s && !new_name) || (node.s && !new_node) || (ip.s && !new_ip))
+        goto no_memory;
 
     /* Said when the entry is made or changes, which is when what was left
      * out was decided: a rule that names something cut does not match, and
@@ -887,14 +1254,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
 
     if (!e) {
         e = calloc(1, sizeof(*e));
-        if (!e) {
-            free(labels);
-            free(anns);
-            free(ctrs);
-            free(done);
-            free(owner);
-            return false;
-        }
+        if (!e)
+            goto no_memory;
         str_copy(e->uid, sizeof(e->uid), uid);
         uint32_t b      = fnv(uid) & pc->mask;
         e->next         = pc->buckets[b];
@@ -925,10 +1286,10 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(e->owner);
     }
 
-    e->namespace_      = jstr_dup(ns);
-    e->name            = jstr_dup(nm);
-    e->node            = jstr_dup(node);
-    e->pod_ip          = jstr_dup(ip);
+    e->namespace_      = new_ns;
+    e->name            = new_name;
+    e->node            = new_node;
+    e->pod_ip          = new_ip;
     e->labels          = labels;
     e->label_count     = label_count;
     e->annotations     = anns;
@@ -938,6 +1299,10 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->done            = done;
     e->done_count      = done_count;
     e->owner           = owner;
+    if (!nsl_keep) {
+        nsl_unref(e->ns_labels);
+        e->ns_labels = nsl;
+    }
     e->rv          = rv;
     e->seen        = true;
     e->ended       = ended;
@@ -959,6 +1324,21 @@ bool podcache_put(podcache *pc, const json_value *pod)
     if (pc->deleted_count > pc->max_pods)
         reap_deleted(pc);
     return true;
+
+no_memory:
+    free(new_ns);
+    free(new_name);
+    free(new_node);
+    free(new_ip);
+    free(labels);
+    free(anns);
+    free(ctrs);
+    free(done);
+    free(owner);
+    nsl_unref(nsl);
+    if (e)
+        e->seen = true;
+    return false;
 }
 
 void podcache_remove(podcache *pc, const char *uid)
@@ -1075,8 +1455,22 @@ static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
     return true;
 }
 
+static bool meta_namespace_known(void *ud, const pod_identity *id)
+{
+    const pod_entry *e = pod_lookup(ud, id);
+    return e && e->ns_labels;
+}
+
+static const char *meta_namespace_label(void *ud, const pod_identity *id, const char *key)
+{
+    const pod_entry *e = pod_lookup(ud, id);
+    return e && e->ns_labels ? blob_get(e->ns_labels->pairs, e->ns_labels->count, key) : nullptr;
+}
+
 void podcache_pod_meta(podcache *pc, pod_meta *out)
 {
+    out->namespace_known = meta_namespace_known;
+    out->namespace_label = meta_namespace_label;
     out->known      = meta_known;
     out->label      = meta_label;
     out->annotation = meta_annotation;
@@ -1086,23 +1480,22 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->ud         = pc;
 }
 
-bool podcache_keep_annotation(podcache *pc, const char *key)
+int podcache_keep_first(podcache *pc, const char *key)
 {
     if (!key || !*key)
         key = nullptr;
-    if (key ? pc->keep_annotation && strcmp(key, pc->keep_annotation) == 0
-            : !pc->keep_annotation)
-        return false;
+    if (key ? pc->keep_first && strcmp(key, pc->keep_first) == 0
+            : !pc->keep_first)
+        return 0;
     char *copy = nullptr;
     if (key && !(copy = strdup(key))) {
-        log_warn("pod metadata: no memory to keep the annotation %s; a pod with more than fit "
-                 "keeps %s",
-                 key, pc->keep_annotation ? pc->keep_annotation : "none in particular");
-        return false;
+        log_warn("pod metadata: no memory for the names a pod keeps before its others; a pod "
+                 "with more than fit keeps the ones it kept, until there is");
+        return -1;
     }
-    free(pc->keep_annotation);
-    pc->keep_annotation = copy;
-    return true;
+    free(pc->keep_first);
+    pc->keep_first = copy;
+    return 1;
 }
 
 void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud)
@@ -1208,6 +1601,15 @@ int podcache_write_status(buf *b, const pod_entry *e, bool counted_only)
     return buf_puts_lit(b, "}");
 }
 
+int podcache_write_namespace_labels(buf *b, const pod_entry *e)
+{
+    if (!e->ns_labels)
+        return 0;
+    if (buf_puts_lit(b, ",\"namespaceLabels\":") != 0)
+        return -1;
+    return blob_save(b, e->ns_labels->pairs, e->ns_labels->count, nullptr, nullptr);
+}
+
 int podcache_save(const podcache *pc, buf *out)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
@@ -1223,7 +1625,8 @@ int podcache_save(const podcache *pc, buf *out)
                 buf_puts_lit(out, ",\"annotations\":") != 0 ||
                 blob_save(out, e->annotations, e->ann_count, MIRROR_KEY, e->mirror_of) != 0 ||
                 podcache_write_owner(out, e->owner) != 0 || buf_puts_lit(out, "}") != 0 ||
-                podcache_write_status(out, e, true) != 0 || buf_puts_lit(out, "}\n") != 0)
+                podcache_write_status(out, e, true) != 0 ||
+                podcache_write_namespace_labels(out, e) != 0 || buf_puts_lit(out, "}\n") != 0)
                 return -1;
         }
     }
@@ -1382,8 +1785,8 @@ podcache *podcache_new(const podcache_config *cfg)
         "reason");
     pc->m_let_go_ended   = metrics_series(let_go, "ended");
     pc->m_let_go_deleted = metrics_series(let_go, "deleted");
-    if (cfg->keep_annotation && *cfg->keep_annotation &&
-        !(pc->keep_annotation = strdup(cfg->keep_annotation)))
+    if (cfg->keep_first && *cfg->keep_first &&
+        !(pc->keep_first = strdup(cfg->keep_first)))
         goto fail;
 
     uint32_t want = cfg->buckets ? cfg->buckets : 256;
@@ -1403,6 +1806,9 @@ podcache *podcache_new(const podcache_config *cfg)
         if (!pc->node_buckets || !pc->ip_buckets)
             goto fail;
     }
+    pc->namespaces = cfg->namespaces;
+    if (pc->namespaces && !(pc->ns_buckets = calloc(NS_BUCKETS, sizeof(*pc->ns_buckets))))
+        goto fail;
 
     /* Not zero: "never resolved" and "resolved against an empty cache" are
      * different answers, and callers memoize on this. */
@@ -1428,11 +1834,20 @@ void podcache_free(podcache *pc)
             }
         }
     }
+    for (uint32_t i = 0; pc->ns_buckets && i < NS_BUCKETS; i++) {
+        ns_entry *n = pc->ns_buckets[i];
+        while (n) {
+            ns_entry *next = n->next;
+            ns_free(n);
+            n = next;
+        }
+    }
+    free(pc->ns_buckets);
     free(pc->buckets);
     free(pc->name_buckets);
     free(pc->mirror_buckets);
     free(pc->node_buckets);
     free(pc->ip_buckets);
-    free(pc->keep_annotation);
+    free(pc->keep_first);
     free(pc);
 }

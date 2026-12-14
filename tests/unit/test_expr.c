@@ -233,6 +233,63 @@ static const char *fake_owner(void *ud, const pod_identity *id)
     return g_owner;
 }
 
+/* `namespace_label` names a label of the pod's namespace. Known apart from
+ * the pod: a namespace nobody has listed is "not yet", for a pod that is
+ * known too. */
+static bool        g_ns_known;
+static const char *g_ns_team = "payments";
+
+static bool fake_ns_known(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_ns_known;
+}
+
+static const char *fake_ns_label(void *ud, const pod_identity *id, const char *key)
+{
+    (void)ud;
+    (void)id;
+    return strcmp(key, "team") == 0 ? g_ns_team : nullptr;
+}
+
+static void test_namespace_label(void)
+{
+    fake_cache  cache = { .label_key = "team", .label_value = "the-pods-own", .known = true };
+    pod_meta    meta  = meta_for(&cache);
+    route_input in    = input_at(LOG_SEV_ERROR);
+
+    CHECK(expr_needs_meta(ex("namespace_label.team = payments")));
+    CHECK(expr_needs_namespaces(ex("namespace_label.team = payments")));
+    CHECK(expr_needs_namespaces(ex("severity >= warn && !(namespace_label.team = a)")));
+    CHECK(!expr_needs_namespaces(ex("label.team = payments || namespace = prod")));
+    CHECK(expr_is_file_scoped(ex("namespace_label.team = payments")));
+
+    /* Nothing here watches namespaces: undecidable, whatever the pod. */
+    CHECK(expr_eval(ex("namespace_label.team = payments"), &in, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("namespace_label.team"), &in, &meta) == MATCH_UNKNOWN);
+
+    meta.namespace_known = fake_ns_known;
+    meta.namespace_label = fake_ns_label;
+    g_ns_known           = false;
+    CHECK(expr_eval(ex("namespace_label.team = payments"), &in, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("namespace_label.team != payments"), &in, &meta) == MATCH_UNKNOWN);
+
+    g_ns_known = true;
+    CHECK(expr_eval(ex("namespace_label.team = payments"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("namespace_label.team = pay*"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("namespace_label[team] = payments"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("namespace_label.team"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("namespace_label.team = the-pods-own"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("label.team = the-pods-own"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("namespace_label.absent"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("namespace_label.absent != x"), &in, &meta) == MATCH_YES);
+
+    /* A pod the cache does not know has no namespace it can answer for. */
+    cache.known = false;
+    CHECK(expr_eval(ex("namespace_label.team = payments"), &in, &meta) == MATCH_UNKNOWN);
+}
+
 static void test_owner(void)
 {
     fake_cache  cache = { .known = false };
@@ -547,6 +604,7 @@ void suite_expr(void)
     test_run("expr/unknown-propagates", test_unknown_propagates);
     test_run("expr/scope", test_scope);
     test_run("expr/owner", test_owner);
+    test_run("expr/namespace-label", test_namespace_label);
     test_run("expr/rejects", test_rejects);
     test_run("expr/text-is-kept", test_text_is_kept);
     test_run("expr/operator-edges", test_operator_edges);

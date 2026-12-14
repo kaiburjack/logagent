@@ -372,6 +372,15 @@ unsigned it_stub_watches(const it_stub *s);
  * this is what a claim about connection reuse has to be made against. */
 unsigned it_stub_connections(const it_stub *s);
 
+/* The namespaces at /api/v1/namespaces: a NamespaceList JSON for the LIST,
+ * which is empty until one is given, and how many LISTs were answered with
+ * one. A watch ends as soon as it starts, so a list given later is seen at
+ * the client's next resync. Refused, list and watch alike answer `status`
+ * -- a role without the resource -- and zero serves them again. */
+void     it_stub_set_namespaces(const it_stub *s, const char *json);
+void     it_stub_refuse_namespaces(const it_stub *s, int status);
+unsigned it_stub_namespace_lists(const it_stub *s);
+
 /* The LogConfig API at /apis/logagent.dev/. An unseeded LIST answers 404 --
  * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
  * patches are captured verbatim (one per line) and counted. */
@@ -523,6 +532,9 @@ char *it_stub_kept(const it_stub *s, size_t *len);
 /* The nth body it kept (from 0), alone, in the order they were taken; for
  * the caller to free. nullptr past the last. */
 char *it_stub_kept_body(const it_stub *s, unsigned n, size_t *len);
+/* One header of the request that body came in, as it_stub_last_header
+ * reads the last one's. The plain stub only. */
+bool it_stub_kept_header(const it_stub *s, unsigned n, const char *name, char *out, size_t cap);
 
 /* Requests fully received so far, and the total body bytes in them. */
 unsigned it_stub_requests(const it_stub *s);

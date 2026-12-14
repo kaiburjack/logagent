@@ -138,6 +138,10 @@ typedef struct {
 
     /* Loki. */
     const char *tenant;  /* X-Scope-OrgID, for a multi-tenant Loki */
+    /* Where a record's own tenant is read from: "namespace", or the name
+     * of an enrich.fields entry. `tenant` is then for the record without
+     * one. nullptr: every record is under `tenant`. */
+    const char *tenant_from;
     /* The largest encoded push the sink will send: Loki's
      * server.grpc_server_max_recv_msg_size, with room for the estimate the
      * sink admits records on to be generous. */
@@ -389,6 +393,11 @@ typedef struct {
     /* Watch the apiserver for the pods on this node, so that labels and
      * annotations are available to filters, routing and the sinks. */
     bool     kubernetes;
+    /* And the cluster's namespaces, so that a rule can ask about a label of
+     * a pod's namespace and a field can be read from one. An agent that is
+     * told its pods by a control plane is told these by it, when the
+     * control plane's own file says the same. */
+    bool     namespaces;
     pod_source source;
     uint64_t resync_ms;
     uint32_t max_labels_per_pod;
@@ -426,10 +435,12 @@ typedef struct {
     pod_field fields[POD_FIELDS_MAX];
     uint32_t  field_count;
 
-    /* The annotations a pod with more than fit keeps before its others, one
-     * a line: the one it names its sinks with, and those `fields` reads.
-     * Nullptr for none. Made when the file is read. */
-    const char *keep_annotations;
+    /* The labels and annotations a pod with more than fit keeps before its
+     * others, one name a line: the annotation it names its sinks with, the
+     * labels `workload` reads, and what `fields` reads of the pod and of its
+     * namespace. Each once, in byte order. Nullptr for none. Made when the
+     * file is read. */
+    const char *keep_first;
 
     /* Label every counter that belongs to one container's log with the
      * application and the container it came from, so "which workload is
@@ -619,6 +630,10 @@ uint32_t config_max_pods(const config *c, bool control_plane);
  * made from the new ones. When they differ, *what names the first setting
  * that does, as the file spells it. */
 bool config_sink_same(const sink_config *a, const sink_config *b, const char **what);
+
+/* Whether Loki takes `id` as a tenant: 1 to 150 bytes of letters, digits
+ * and !-_.*'(), and not "." or "..". */
+bool config_loki_tenant_ok(const char *id);
 
 /* What one batch of this sink is, which is not always what the file said: a
  * destination with a limit of its own lowers it. Everything that is sized

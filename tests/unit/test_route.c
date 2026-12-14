@@ -219,6 +219,71 @@ static void test_annotations(void)
     CHECK(match_rule_check(&other, &ID, &m) == MATCH_NO);
 }
 
+/* A label of the pod's namespace: "not yet" until the namespace is known,
+ * which is not when the pod is, and never where nothing watches them. */
+static bool        g_ns_known;
+static const char *g_ns_env = "prod";
+
+static bool fake_ns_known(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_ns_known;
+}
+
+static const char *fake_ns_label(void *ud, const pod_identity *id, const char *key)
+{
+    (void)ud;
+    (void)id;
+    return strcmp(key, "env") == 0 ? g_ns_env : nullptr;
+}
+
+static void test_namespace_label(void)
+{
+    fake_cache c = { .known = true, .label_key = "env", .label_value = "the-pods-own" };
+    pod_meta   m = meta_for(&c);
+
+    match_rule is_prod = { .namespace_label = { .key = "env", .value = "prod" } };
+    match_rule has_env = { .namespace_label = { .key = "env" } };
+    match_rule not_dev = { .namespace_label = { .key = "env", .value = "dev", .negated = true } };
+    match_rule other   = { .namespace_label = { .key = "team" } };
+    match_rule both    = { .label           = { .key = "env", .value = "the-pods-own" },
+                           .namespace_label = { .key = "env", .value = "pr*" } };
+    CHECK(match_rule_needs_meta(&is_prod));
+    CHECK(match_rule_is_specific(&is_prod));
+
+    /* No way to ask: the rule cannot be decided. */
+    CHECK(match_rule_check(&is_prod, &ID, &m) == MATCH_UNKNOWN);
+    m.namespace_known = fake_ns_known;
+    m.namespace_label = fake_ns_label;
+    g_ns_known        = false;
+    CHECK(match_rule_check(&is_prod, &ID, &m) == MATCH_UNKNOWN);
+    CHECK(match_rule_check(&not_dev, &ID, &m) == MATCH_UNKNOWN);
+    /* ... unless something the pod itself says already settles it. */
+    match_rule never = { .label           = { .key = "env", .value = "something-else" },
+                         .namespace_label = { .key = "env", .value = "prod" } };
+    CHECK(match_rule_check(&never, &ID, &m) == MATCH_NO);
+    /* Routing never waits: not known is not matched. */
+    route_input in = { .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO };
+    CHECK(!match_rule_matches(&is_prod, &in, &m));
+
+    g_ns_known = true;
+    CHECK(match_rule_check(&is_prod, &ID, &m) == MATCH_YES);
+    CHECK(match_rule_check(&has_env, &ID, &m) == MATCH_YES);
+    CHECK(match_rule_check(&not_dev, &ID, &m) == MATCH_YES);
+    CHECK(match_rule_check(&other, &ID, &m) == MATCH_NO);
+    CHECK(match_rule_check(&both, &ID, &m) == MATCH_YES);
+    CHECK(match_rule_matches(&is_prod, &in, &m));
+    g_ns_env = "dev";
+    CHECK(match_rule_check(&is_prod, &ID, &m) == MATCH_NO);
+    CHECK(match_rule_check(&not_dev, &ID, &m) == MATCH_NO);
+    g_ns_env = "prod";
+
+    /* The pod not known: nothing about it is, its namespace included. */
+    c.known = false;
+    CHECK(match_rule_check(&is_prod, &ID, &m) == MATCH_UNKNOWN);
+}
+
 /* The workload, as a glob over Kind/name: a question for the pod cache, so
  * "not yet" until it knows the pod, and a pod nothing owns matches no
  * pattern. */
@@ -745,6 +810,7 @@ void suite_route(void)
     test_run("route/metadata-three-valued", test_metadata_three_valued);
     test_run("route/routing-never-waits", test_routing_never_waits);
     test_run("route/annotations", test_annotations);
+    test_run("route/namespace-label", test_namespace_label);
     test_run("route/owner", test_owner);
     test_run("filter/paths", test_filter_paths);
     test_run("filter/exclude-wins", test_filter_exclude_wins);

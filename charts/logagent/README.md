@@ -117,6 +117,12 @@ the agents' Kubernetes ServiceAccount through Workload Identity
   `max_subscribers` × `subscriber_buffer` (docs/config.md, "The subscription the agents
   connect to").
 
+Whichever of the two asks the apiserver for pods asks it for namespaces as well once
+`config.enrich.kubernetes.namespaces: true` has a namespace's labels read (by a
+`namespace_label` rule, a `where` expression, a field of `enrich.fields` or a Loki sink's
+`tenant_from`): its ClusterRole then also lists and watches namespaces, and with
+`controlPlane.enabled` the control plane's configuration is given the setting too.
+
 ## Upgrades and rollouts
 
 A pod rolls only when something it runs changes: the image, the configuration
@@ -233,7 +239,7 @@ Kubernetes: `>=1.30.0-0`
 | priorityClassName | string | `"system-node-critical"` | The agents' priority class. A log agent should be the last pod a node under pressure evicts: the one that records why. |
 | prometheusRule.enabled | bool | `false` | Create a Prometheus Operator PrometheusRule with the agent's alerts (files/prometheus-rules.yaml): stale pod metadata, records dropped or late, a failing sink, a growing backlog, positions not written |
 | prometheusRule.labels | object | `{}` | Extra labels, e.g. the one your Prometheus selects rules by |
-| rbac.create | bool | `true` | Create the ClusterRole (pods: get, list, watch) and binding the agents need to ask the apiserver for pod metadata. Not created, and no token mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`. |
+| rbac.create | bool | `true` | Create the ClusterRole (pods: get, list, watch) and binding the agents need to ask the apiserver for pod metadata. Not created, and no token mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`. `config.enrich.kubernetes.namespaces: true` adds namespaces (list, watch) to it, or to the control plane's role with `controlPlane.enabled`. |
 | readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"},"timeoutSeconds":5}` | Readiness probe |
 | resources | object | `{"limits":{"cpu":"1"},"requests":{"cpu":"25m","memory":"48Mi"}}` | The agent's resources. No memory limit on purpose: the agent holds itself to fixed ceilings, and a limit would end the node's log collection mid-batch instead of showing a regression on the memory graphs. |
 | revisionHistoryLimit | int | `10` | Old DaemonSet revisions kept for `kubectl rollout undo` |

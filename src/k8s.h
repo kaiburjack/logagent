@@ -90,10 +90,13 @@ typedef struct {
 
     uint64_t resync_ms;          /* re-LIST this often even while healthy */
     uint32_t max_labels_per_pod; /* beyond this the rest are dropped */
-    /* The annotations kept whatever else of a pod's metadata has to go, one
-     * a line: podcache_config.keep_annotation. */
-    const char *keep_annotation;
+    /* The labels and annotations kept whatever else of a pod's metadata has
+     * to go, one name a line: podcache_config.keep_first. */
+    const char *keep_first;
     uint32_t max_pods;
+    /* The pod cache is told the cluster's namespaces as well, by a second
+     * instance watching them: podcache_config.namespaces. */
+    bool namespaces;
 
     /* The resource being watched. nullptr means pods: path "/api/v1/pods",
      * described as "pods" in every log line, remembered in an internal
@@ -159,10 +162,15 @@ void k8s_pod_meta(k8s *k, pod_meta *out);
  * across a restart. nullptr when the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 
-/* The annotations the cache keeps, changed (podcache_keep_annotation): the
- * pods are listed again at once, so that those already held are stored by
- * them too. True when they changed. */
-bool k8s_keep_annotation(k8s *k, const char *key);
+/* The names the cache keeps, changed (podcache_keep_first): the pods are
+ * listed again at once, so that those already held are stored by them too
+ * -- or, before the first list, listed by them from the start. What
+ * podcache_keep_first returns. */
+int k8s_keep_first(k8s *k, const char *key);
+
+/* Lists again at the next tick while watching: what is stored of each
+ * object is decided anew. A list that begins after this is that list. */
+void k8s_list_again(k8s *k);
 
 /* The resourceVersion this client's cache is whole up to: the watermark a
  * snapshot built from it is good to. Empty until the first list completes,

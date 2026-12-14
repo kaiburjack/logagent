@@ -63,6 +63,7 @@ enrich:
     startup_grace: 2s
     max_labels_per_pod: 32
     max_pods: 512                       # the agent's default; a control plane's is 32768
+  # namespaces: true                    # the namespaces' labels as well as the pods'
 
 parse:
   json:
@@ -100,6 +101,7 @@ sinks:
     type: loki
     url: http://loki.monitoring:3100/loki/api/v1/push
   # tenant: team-a           # X-Scope-OrgID; omit it for a single-tenant Loki
+  # tenant_from: namespace   # a tenant per namespace instead, `tenant` for what has none
   # cluster: prod-eu         # the stream label `cluster`, on every record
   # static_labels: { env: live }   # more labels of your own, on every record
     labels: [namespace, pod, container, node, stream]
@@ -234,13 +236,14 @@ One match language does three jobs, so there is only one to learn.
 |---|---|
 | `namespace`, `pod`, `container` | the log file's path |
 | `label`, `annotation` | pod metadata from the apiserver, as `key` (presence) or `key=value` |
+| `namespace_label` | a label of the pod's namespace, in the same forms -- see [A namespace's labels](#a-namespaces-labels) |
 | `owner` | the workload the pod belongs to, as a glob over `Kind/name`: `Deployment/checkout`, `StatefulSet/db-*`, `Rollout/*` -- see [Matching a workload](#matching-a-workload) |
 | `field` | a field lifted out of the log line, same three forms |
 | `message` | the record's message, as a glob -- `"*pattern*"` is how "contains" is spelled. For a joined multiline record the message is the whole block, newlines and all, so `"*Caused by*"` finds a line deep in a stack trace |
 | `stream` | `stdout` or `stderr` |
 | `min_severity` | the entry's severity, after parsing |
 
-Each of `label`, `annotation` and `field` takes three forms:
+Each of `label`, `annotation`, `namespace_label` and `field` takes three forms:
 
 | form | true when |
 |---|---|
@@ -311,7 +314,7 @@ stays the way to say `namespace: payments`.
 
 **What it can name.** `namespace`, `pod`, `container`, `stream`, `severity` (spelled `level` if
 you prefer), `msg` (also `message`, the record's message text), `owner` (the pod's workload,
-`Kind/name`), `label.<key>`, `annotation.<key>`, `field.<key>` — and a bare name that is none of
+`Kind/name`), `label.<key>`, `annotation.<key>`, `namespace_label.<key>`, `field.<key>` — and a bare name that is none of
 those is a lifted field, which is what makes `response_code = 2*` read the way it looks. Use the
 bracket form (`label["app.kubernetes.io/name"]`) for a key the bare form cannot hold.
 
@@ -391,20 +394,24 @@ while the agent was down -- is routed as one with no labels.
 **What is kept of a pod is bounded, and what is left out is chosen.** A pod's
 labels and annotations are held up to `max_labels_per_pod` of each (32) and
 four kilobytes of each -- annotations are whatever a controller writes, and
-some write a great deal. When a pod has more than fits, the annotation named
-by `enrich.sink_annotation` and those `enrich.fields` reads are kept before
-anything else, then the pairs with
-short values in the order the apiserver gives them, then the long ones: what
-a rule asks about is a team or a tier, and what fills the space is a
-sidecar's status. Anything left out is counted in
-`logagent_k8s_metadata_cut_total` and said once per pod, because a rule that
-names a key that was cut simply does not match. Under a control plane an agent
-knows of a pod what the control plane kept of it: the control plane's own
-`max_labels_per_pod` bounds every agent's, and the annotations it keeps first
-are the agents' -- their `enrich.sink_annotation` and what their
-`enrich.fields` reads -- taken from their ConfigMap (see
-[Seeing what is being overridden](#seeing-what-is-being-overridden)); its
-own only until that is read.
+some write a great deal. When a pod has more than fits, what the
+configuration reads by name is kept before anything else -- the annotation
+named by `enrich.sink_annotation`, the labels of `enrich.workload`, and the
+labels and annotations `enrich.fields` reads -- then the pairs with short
+values in the order the apiserver gives them, then the long ones: what a rule
+asks about is a team or a tier, and what fills the space is a sidecar's
+status. A key that only a rule names -- a `label:`, an `annotation:`, a term
+of a `where:` -- is not among those kept first. A pair that is longer than
+the four kilobytes by itself is left out whole, whoever reads it: a field
+read from such an annotation is absent, not cut short. Anything left out is
+counted in `logagent_k8s_metadata_cut_total` and said once per pod, because a
+rule that names a key that was cut simply does not match. Under a control
+plane an agent knows of a pod what the control plane kept of it: the control
+plane's own `max_labels_per_pod` bounds every agent's, and the names it keeps
+first are the agents' -- what their configuration reads by name -- taken from
+their ConfigMap (see
+[Seeing what is being overridden](#seeing-what-is-being-overridden)), which
+it reads before it lists the pods; its own where that cannot be read.
 
 **A deleted pod is remembered for as long as its files are read.** The
 apiserver lets go of a pod before the agent has necessarily read the last of
@@ -617,9 +624,13 @@ enrich:
 
 Each entry is a name for the records and where on the pod its value is. A
 list, or a single name, is pod labels, tried in order as a workload
-dimension's are. The map form says which: `labels`, `annotations`, or both,
-the labels tried first. A pod that carries none of them, or carries one
-empty, has no such field, and nothing is sent in its place.
+dimension's are. The map form says which: `labels`, `annotations`,
+`namespace_labels`, or any of them together -- the pod's labels tried first,
+then its annotations, then the labels of its namespace (see
+[A namespace's labels](#a-namespaces-labels)), so that a pod can say for
+itself what its namespace says for all of them. A pod that carries none of
+them, or carries one empty, has no such field, and nothing is sent in its
+place.
 
 | sink | where it appears |
 |---|---|
@@ -648,8 +659,76 @@ neither, an annotation's is whatever was written.
 
 The value follows the pod. A pod that is relabelled says the new value from
 the next line on; the lines of a pod that has been deleted keep what it said
-last. The annotations named here are among those a pod with too many keeps
-(see [Pod metadata](#pod-metadata)), and the setting is taken on a reload.
+last. The labels and annotations named here are among those a pod with too
+many keeps (see [Pod metadata](#pod-metadata)), and the setting is taken on a
+reload: a record read before it and sent after says the fields its file has
+then, and never one the new configuration no longer has.
+
+### A namespace's labels
+
+What a cluster says of a team is usually said once, on the namespace: who
+owns it, which environment it is, whether its logs are wanted at all. With
+`enrich.kubernetes.namespaces: true` the labels of a pod's namespace can be
+asked about wherever the pod's own can:
+
+```yaml
+input:
+  include:
+    - { namespace_label: "logging=enabled" }
+enrich:
+  fields:
+    team: { namespace_labels: [team] }
+  kubernetes:
+    namespaces: true
+routes:
+  - { match: { namespace_label: "environment=prod" }, sinks: [loki, archive] }
+  - { match: { where: "namespace_label.team = payments && severity >= warn" }, sinks: [pager] }
+  - { match: {}, sinks: [loki] }
+```
+
+A `namespace_label` condition takes the three forms a `label` does, a `where`
+expression names `namespace_label.<key>`, and an entry of `enrich.fields`
+lists `namespace_labels` -- which is also how a namespace's label becomes a
+Loki sink's tenant (see [A tenant per namespace](#a-tenant-per-namespace)).
+The `kubernetes.io/metadata.name` label every namespace carries is among
+them.
+
+The setting is off unless it is set, and a configuration that asks about a
+namespace's label without it is refused when it is read, naming the line: the
+answer would be "not known" for ever. On, the agent holds one more watch, on
+the cluster's namespaces, and its service account needs `list` and `watch` on
+namespaces beside the pods' three verbs. Under a control plane it is the
+control plane that watches them and needs the permission, set in its own
+configuration as well as the agents'; each pod is sent to its agent with its
+namespace's labels, and a control plane serves no agent before it has listed
+the namespaces, so no pod goes out as one of a namespace without labels. The
+Helm chart does both from the one setting in `config`. A control plane whose
+agents ask and which watches none itself says so in its log, when it reads
+their ConfigMap: their rules about a namespace's label would wait for ever.
+A rule of an override or of a `LogConfig` that asks about a namespace's
+label matches nothing where no namespace is known, as any rule about
+metadata that is not known does.
+
+A namespace's labels are held as a pod's are, up to `max_labels_per_pod` of
+them and four kilobytes -- those `enrich.fields` reads before the others --
+once per namespace however many pods it has, for up to 16384 namespaces.
+
+**A namespace that is not known yet is "not yet", as a pod is.** A filter
+that asks about its label holds the file unread, its position kept, until the
+namespace is listed; a route that asks does not match, and the record goes to
+the next rule; a field has no value. That is the state of every namespace
+until the first list of a run arrives, and of all of them for as long as the
+permission is missing -- `logagent_k8s_namespace_errors_total` counts the
+refusals, `logagent_k8s_namespace_lists_total` stays at zero and the files a
+filter holds show in `logagent_files_deferred`. A restart begins from what the
+last run knew of each pod, its namespace's labels included, as it does for the
+pod's own.
+
+**A namespace that is relabelled changes its pods.** The pods that are there
+follow from the next line each of them writes: a filter lets their files in or
+stops reading them where they are, a route takes their records elsewhere, a
+field says the new value. A namespace that is deleted takes its pods with it,
+and what is still read of their files keeps the labels it had.
 
 ### Per-workload metrics
 
@@ -794,6 +873,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `path` | stdout | `-` for standard output, or a file |
 | `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint: `http://` or `https://`, a host, an optional port and path. Credentials before the host (`user:password@`) are refused when the configuration is read: no sink sends them from a url, and the url is written into the agent's log; Elasticsearch takes them as `username` and `password_file`, OTLP as a header |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
+| `tenant_from` | loki | `namespace`, or a name of `enrich.fields`: each record goes under its own tenant, and under `tenant` when it has none -- see [A tenant per namespace](#a-tenant-per-namespace) |
 | `max_push_bytes` | loki | where the push ceiling starts; Loki's message limit, with room to spare |
 | `labels` | loki | which facts become stream labels |
 | `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
@@ -948,6 +1028,58 @@ most 63 bytes. A name the sink writes already -- one of `labels`' own, `cluster`
 `severity`, a `label_fields` entry -- is refused when the file is read, and so
 is a value Loki would not take: on every record, either would be every push
 refused. Together they may take 192 bytes of a stream's label set.
+
+### A tenant per namespace
+
+A Loki that several teams share keeps them apart by tenant, the
+`X-Scope-OrgID` of a push. `tenant` is one for everything the sink sends;
+`tenant_from` takes it from the record:
+
+```yaml
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.monitoring:3100/loki/api/v1/push
+    tenant_from: namespace
+    tenant: unsorted
+```
+
+`namespace` is the pod's namespace, read from the log file's path: it needs
+no pod metadata and is never unknown. Any other value is the name of an entry
+of `enrich.fields`, so that the tenant is whatever the cluster already writes
+on its pods or its namespaces:
+
+```yaml
+enrich:
+  fields:
+    org: { labels: [org], namespace_labels: [example.com/tenant] }
+  kubernetes:
+    namespaces: true
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.monitoring:3100/loki/api/v1/push
+    tenant_from: org
+    tenant: unsorted
+```
+
+`tenant` is required beside it, and is where a record goes that has no tenant
+of its own: a pod without the label, a pod the agent does not know yet, or a
+value Loki would not take as a tenant -- up to 150 letters, digits and
+`!-_.*'()`, and neither `.` nor `..`. The first such value is said once, with
+the container it came from. Enrichment does not hold a record back, so the
+lines of a pod that are read before the agent has been told of the pod go
+under `tenant` too; `tenant_from: namespace` is the one that cannot.
+
+A push is of one tenant. Records of several that arrive together are batched
+together and sent a tenant at a time, the tenant of the oldest record first,
+each file's lines in their order; a batch holds up to 32 tenants and goes
+when a thirty-third arrives. Tenants share the sink's connection, its queue
+and its retries, and so a push Loki keeps refusing for one tenant -- its rate
+limit reached, a gateway that does not know it -- is retried ahead of the
+other tenants' records as any refused push is. Tenants that must not wait for
+one another are a sink each, and a route by `namespace` or `namespace_label`
+to each.
 
 ### Indexing a field
 
@@ -4060,8 +4192,8 @@ unknown to every filter and route — which is why a node-sized number on a cont
 worth not defaulting to.
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
-`max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`
-and the whole `control_plane` block — together with every `control_plane.*` setting, including
+`max_labels_per_pod`, `max_pods`, `namespaces`, `endpoint`, `ca_file`, `token_file`, `insecure`,
+`plaintext` and the whole `control_plane` block — together with every `control_plane.*` setting, including
 `control_plane.ui.listen`, all of `control_plane.overrides`, all of
 `control_plane.agent_config` and all of `control_plane.logconfigs`. Whichever
 pod-metadata client exists is built once, at startup, and copies what it needs; there is no
@@ -4303,6 +4435,7 @@ description what it means and what to look at:
 | `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise |
 | `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes |
 | `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes |
+| `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five |
 | `LogagentPodCacheFull` | a pod found no room in a pod cache (`max_pods`) |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take |
 | `LogagentRecordsLostToMemory` | records were discarded for want of memory |

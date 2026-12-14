@@ -1027,14 +1027,23 @@ static void stub_write_file(const it_stub *s, const char *what, const char *text
 
 static void stub_write_u64(const it_stub *s, const char *what, unsigned long v);
 static unsigned long stub_read_count(const it_stub *s, const char *what);
+static bool stub_header_of(const it_stub *s, const char *what, const char *name, char *out,
+                           size_t cap);
 
 /* A body taken while it_stub_keep() is on: appended to stub.kept, which a
  * case searches whole, and written alone to stub.kept.<n>, numbered in the
  * order the bodies were taken, for a case that has to take each apart --
  * a compressed one, say. */
-static void stub_keep(const it_stub *s, const char *body, size_t len)
+static void stub_keep(const it_stub *s, const char *body, size_t len, const char *headers)
 {
     char path[600];
+    if (headers) {
+        /* And the headers it came under, by the same number. */
+        char hwhat[32];
+        snprintf(hwhat, sizeof(hwhat), "kepthdr.%lu", stub_read_count(s, "keptn"));
+        stub_file(s, hwhat, path, sizeof(path));
+        (void)replace_file(path, headers, strlen(headers));
+    }
     stub_file(s, "kept", path, sizeof(path));
     FILE *f = fopen(path, "a");
     if (f) {
@@ -2002,7 +2011,7 @@ static void par_answer(const it_stub *s, par_conn *c)
     stub_note(s, (unsigned long long)blen, status);
     stub_save_body(s, body, blen);
     if (taken && stub_read_count(s, "keep"))
-        stub_keep(s, body, blen);
+        stub_keep(s, body, blen, nullptr);
     if (taken) {
         char needle[128];
         if (stub_read_file(s, "needle", needle, sizeof(needle)))
@@ -2345,7 +2354,8 @@ static void stub_serve(it_stub *s, int lfd)
             /* The same record of what was taken that the parallel stub
              * keeps, for a scenario about the order things arrive in. */
             if (status >= 200 && status < 300 && stub_read_count(s, "keep"))
-                stub_keep(s, body, req.body_have < sizeof(body) ? req.body_have : sizeof(body));
+                stub_keep(s, body, req.body_have < sizeof(body) ? req.body_have : sizeof(body),
+                          req.headers);
 
             if (status == IT_STUB_INTERIM) {
                 /* RFC 9110: an interim response is not the answer. */
@@ -2597,6 +2607,53 @@ static void stub_serve(it_stub *s, int lfd)
                 n = snprintf(resp, sizeof(resp),
                              "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                              "Content-Length: %zu\r\n\r\n",
+                             plen);
+                if (write(fd, resp, (size_t)n) != n)
+                    break;
+                if (write(fd, payload, plen) != (ssize_t)plen)
+                    break;
+                continue;
+            }
+
+            /* The namespaces. Before the generic branch, which would answer
+             * with the pods; a ConfigMap's path has this one in it and is
+             * taken above. A LIST is what the case gave, or no namespace
+             * at all; a watch is a stream that ends at once, so a change
+             * to the list is seen at the client's next resync. */
+            if (s->mode == IT_STUB_APISERVER &&
+                (strcmp(req.path, "/api/v1/namespaces") == 0 ||
+                 strncmp(req.path, "/api/v1/namespaces?", 19) == 0)) {
+                static char   payload[64 * 1024];
+                bool          is_watch = strstr(req.path, "watch=1") != nullptr;
+                unsigned long refuse   = stub_read_count(s, "nsstatus");
+                if (refuse) {
+                    int rlen = snprintf(payload, sizeof(payload), "stub says %lu", refuse);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
+                                 "Content-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+                                 refuse, stub_reason((int)refuse), rlen, payload);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
+                if (is_watch) {
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                                 "Content-Type: application/json\r\n\r\n");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    break;
+                }
+                size_t plen = stub_read_file(s, "namespaces", payload, sizeof(payload));
+                if (plen == 0)
+                    plen = (size_t)snprintf(
+                        payload, sizeof(payload),
+                        "{\"kind\":\"NamespaceList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                        "\"items\":[]}");
+                stub_write_u64(s, "nslists", stub_read_count(s, "nslists") + 1);
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                             "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
                              plen);
                 if (write(fd, resp, (size_t)n) != n)
                     break;
@@ -2974,6 +3031,8 @@ static const struct {
     { "fatpods", APISERVER },
     { "watchbyrv", APISERVER },
     { "logconfigs", APISERVER },
+    { "namespaces", APISERVER },
+    { "nsstatus", APISERVER },
     { "lcliststatus", APISERVER },
     { "lclistfirst", APISERVER },
     { "lclisthold", APISERVER },
@@ -3333,12 +3392,26 @@ bool it_stub_last_never_indexed(const it_stub *s, const char *name)
 
 bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap)
 {
+    return stub_header_of(s, "headers", name, out, cap);
+}
+
+bool it_stub_kept_header(const it_stub *s, unsigned n, const char *name, char *out, size_t cap)
+{
+    char what[32];
+    snprintf(what, sizeof(what), "kepthdr.%u", n);
+    return stub_header_of(s, what, name, out, cap);
+}
+
+/* One header out of a header block the stub wrote down as `what`. */
+static bool stub_header_of(const it_stub *s, const char *what, const char *name, char *out,
+                           size_t cap)
+{
     if (cap == 0)
         return false; /* nowhere to put an answer, not even a terminator */
     out[0] = '\0';
 
     char head[4096];
-    if (stub_read_file(s, "headers", head, sizeof(head)) == 0)
+    if (stub_read_file(s, what, head, sizeof(head)) == 0)
         return false;
 
     size_t nlen = strlen(name);
@@ -3580,6 +3653,23 @@ void it_stub_refuse_logconfigs(const it_stub *s, int status)
 unsigned it_stub_logconfig_lists(const it_stub *s)
 {
     return (unsigned)stub_read_count(s, "lclists");
+}
+
+void it_stub_set_namespaces(const it_stub *s, const char *json)
+{
+    stub_reads(s, "namespaces");
+    stub_write_file(s, "namespaces", json);
+}
+
+void it_stub_refuse_namespaces(const it_stub *s, int status)
+{
+    stub_reads(s, "nsstatus");
+    stub_write_u64(s, "nsstatus", (unsigned long)status);
+}
+
+unsigned it_stub_namespace_lists(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "nslists");
 }
 
 void it_stub_set_logconfigs(const it_stub *s, const char *json)

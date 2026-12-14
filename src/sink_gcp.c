@@ -639,6 +639,13 @@ static field_mask label_field_mask(const gcp_sink *gs, const record *r)
             size_t n = gs->label_field_lens[k];
             if (f.key_len != n || memcmp(f.key, gs->label_fields[k], n) != 0)
                 continue;
+            /* Not one the file says already. The configuration has no name
+             * as both a field of the pod's and a label field, but a record
+             * read under one configuration is sent under the next, and its
+             * file says what it said until it writes again: the pod's is
+             * the label then, and the line's stays in the payload. */
+            if (r->src->field_count && source_field(r->src, f.key, f.key_len))
+                break;
             /* Only the first of a repeated key, which is the one Loki and
              * Elasticsearch keep. Marking every one writes the name twice
              * into a map: last wins where that is accepted at all, and the
@@ -1805,9 +1812,8 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
          * record's own label_fields go inside the same one. */
         /* And the pod's own fields (enrich.fields), which are the same kind
          * of fact: labels.version beside labels.app. */
-        const char *fp    = r->src->fields;
-        uint32_t    fleft = r->src->field_count;
         const char *fname, *fval;
+        size_t      nlen, vlen;
         gs->lbl_memo.len = 0;
         if (is_grpc(gs)) {
             /* Complete map entries, which concatenate: protobuf has no object
@@ -1820,8 +1826,8 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
                                      r->src->workload[d]) != 0)
                     return false;
             }
-            while (source_field_next(&fp, &fleft, &fname, &fval))
-                if (pb_map_entry_str(&gs->lbl_memo, PB_ENTRY_LABELS, fname, fval) != 0)
+            for (uint32_t n = 0; source_field_at(r->src, n, &fname, &nlen, &fval, &vlen); n++)
+                if (pb_map_entry(&gs->lbl_memo, PB_ENTRY_LABELS, fname, nlen, fval, vlen) != 0)
                     return false;
         } else {
             bool any = false;
@@ -1833,9 +1839,13 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
                     return false;
                 any = true;
             }
-            while (source_field_next(&fp, &fleft, &fname, &fval)) {
+            for (uint32_t n = 0; source_field_at(r->src, n, &fname, &nlen, &fval, &vlen); n++) {
+                /* A field's name is plain: it goes between its quotes as it is. */
                 if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
-                    put_kv(&gs->lbl_memo, fname, fval) != 0)
+                    buf_putc(&gs->lbl_memo, '"') != 0 ||
+                    buf_append(&gs->lbl_memo, fname, nlen) != 0 ||
+                    buf_puts_lit(&gs->lbl_memo, "\":") != 0 ||
+                    put_json_str(&gs->lbl_memo, fval, vlen) != 0)
                     return false;
                 any = true;
             }

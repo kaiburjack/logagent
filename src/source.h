@@ -182,12 +182,20 @@ struct source {
      * allocation -- `field_count` of them, `fields_len` bytes -- or nullptr
      * for none. A value is as it travels: cut to POD_FIELD_VALUE_MAX, and
      * UTF-8 with no control character in it. Resolved as the workload is,
-     * and here rather than on each record for the same reason. */
+     * and here rather than on each record for the same reason.
+     *
+     * Where each pair begins and how long its name and its value are is kept
+     * beside them, so that finding one by name and walking them measure no
+     * string: a sink does one or the other for every file its records
+     * change to, and some for every record. */
     char    *fields;
     uint32_t field_count;
     uint32_t fields_len;
     uint32_t fields_gen;
     uint32_t fields_cfg_gen;
+    uint16_t field_at[POD_FIELDS_MAX];
+    uint16_t field_vlen[POD_FIELDS_MAX];
+    uint8_t  field_nlen[POD_FIELDS_MAX];
 
     /* The metric series this file's lines are counted in, by number: see
      * source_metric(). They follow from the labels above, so the table is
@@ -461,30 +469,38 @@ bool source_set_workload(source *src, workload_dim dim, const char *value);
  * wrong application is a byte counted wrongly. */
 /* Resolves `fields` -- the configuration's enrich.fields, `count` of them --
  * from the pod cache, at most once per metadata generation: for each, the
- * first of its labels the pod carries, and failing those the first of its
- * annotations. A field the pod has nothing for, or an empty value for, is
- * not among the file's. */
+ * first of its labels the pod carries, failing those the first of its
+ * annotations, and failing those the first of its namespace's labels. A
+ * field the pod has nothing for, or an empty value for, is not among the
+ * file's. A file whose pod the cache cannot answer for keeps what it was
+ * told, of the fields the configuration still has. */
 struct pod_field;
 void source_resolve_fields(source *src, const struct pod_meta *meta,
                            const struct pod_field *fields, uint32_t count, uint32_t cfg_gen);
 
-/* Walks a file's fields: begin with *p = src->fields and *left =
- * src->field_count; false when there are no more. */
-static inline bool source_field_next(const char **p, uint32_t *left, const char **name,
-                                     const char **value)
+/* The file's field number `i`, its name and its value with the length of
+ * each; false past the last. */
+static inline bool source_field_at(const source *src, uint32_t i, const char **name,
+                                   size_t *name_len, const char **value, size_t *value_len)
 {
-    if (!*p || *left == 0)
+    if (i >= src->field_count)
         return false;
-    *name = *p;
-    *p += strlen(*p) + 1;
-    *value = *p;
-    *p += strlen(*p) + 1;
-    (*left)--;
+    *name      = src->fields + src->field_at[i];
+    *name_len  = src->field_nlen[i];
+    *value     = *name + *name_len + 1;
+    *value_len = src->field_vlen[i];
     return true;
 }
 
 /* The file's field of that name, or nullptr. */
-const char *source_field(const source *src, const char *name, size_t name_len);
+static inline const char *source_field(const source *src, const char *name, size_t name_len)
+{
+    for (uint32_t i = 0; i < src->field_count; i++)
+        if (src->field_nlen[i] == name_len &&
+            memcmp(src->fields + src->field_at[i], name, name_len) == 0)
+            return src->fields + src->field_at[i] + name_len + 1;
+    return nullptr;
+}
 
 /* Resolves every dimension from the pod cache, at most once per metadata
  * generation. `fallbacks` is indexed by workload_dim; it is the config's

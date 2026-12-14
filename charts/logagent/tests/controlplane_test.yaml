@@ -139,6 +139,45 @@ tests:
             - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent-overrides], verbs: [get, patch]}
             - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent], verbs: [get]}
         documentIndex: 5
+  - it: reads pods only, until a namespace's labels are asked about
+    template: controlplane-rbac.yaml
+    asserts:
+      - equal:
+          path: rules
+          value: [{apiGroups: [""], resources: [pods], verbs: [get, list, watch]}]
+        documentIndex: 1
+  - it: watches the namespaces for agents set to read their labels
+    set:
+      config.enrich.kubernetes.namespaces: true
+    asserts:
+      - hasDocuments: {count: 0}
+        template: rbac.yaml
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+            - {apiGroups: [""], resources: [namespaces], verbs: [list, watch]}
+        template: controlplane-rbac.yaml
+        documentIndex: 1
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^enrich:\n  kubernetes:\n    enabled: true\n    namespaces: true$"
+        template: controlplane-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^    namespaces: true$"
+        template: configmap.yaml
+  - it: watches them on its own account as well
+    set:
+      controlPlane.config.enrich.kubernetes.namespaces: true
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+            - {apiGroups: [""], resources: [namespaces], verbs: [list, watch]}
+        template: controlplane-rbac.yaml
+        documentIndex: 1
   - it: generates the token Secret
     template: controlplane-secret.yaml
     asserts:

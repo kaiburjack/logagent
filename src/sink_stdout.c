@@ -58,11 +58,12 @@ static int format_record(buf *b, const record *r)
         return -1;
 
     /* The pod's own fields (enrich.fields), beside what else is the pod's. */
-    const char *fp    = r->src->fields;
-    uint32_t    fleft = r->src->field_count;
     const char *fname, *fval;
-    while (source_field_next(&fp, &fleft, &fname, &fval))
-        if (append_field(b, fname, fval) != 0)
+    size_t      nlen, vlen;
+    for (uint32_t n = 0; source_field_at(r->src, n, &fname, &nlen, &fval, &vlen); n++)
+        if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, fname, nlen) != 0 ||
+            buf_puts_lit(b, "\":\"") != 0 || buf_append_json_escaped(b, fval, vlen) != 0 ||
+            buf_putc(b, '"') != 0)
             return -1;
 
     if (r->severity != LOG_SEV_UNKNOWN &&

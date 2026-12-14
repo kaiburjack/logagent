@@ -615,14 +615,16 @@ static bool build_resource(otlp_sink *os, const record *r)
 
     /* The pod's own fields (enrich.fields), where the conventions have a
      * pod's labels: true of the file, as everything here is. */
-    const char *fp    = src->fields;
-    uint32_t    fleft = src->field_count;
     const char *fname, *fval;
-    while (source_field_next(&fp, &fleft, &fname, &fval)) {
-        char key[sizeof(POD_FIELD_OTLP_PREFIX) + 64];
-        int  klen = snprintf(key, sizeof(key), POD_FIELD_OTLP_PREFIX "%s", fname);
-        if (klen < 0 || (size_t)klen >= sizeof(key) ||
-            put_attr(os, b, F, key, (size_t)klen, fval, strlen(fval)) != 0)
+    size_t      nlen, vlen;
+    for (uint32_t n = 0; source_field_at(src, n, &fname, &nlen, &fval, &vlen); n++) {
+        char         key[sizeof(POD_FIELD_OTLP_PREFIX) + RECORD_PLAIN_MAX];
+        const size_t plen = sizeof(POD_FIELD_OTLP_PREFIX) - 1;
+        if (nlen > RECORD_PLAIN_MAX)
+            return false;
+        memcpy(key, POD_FIELD_OTLP_PREFIX, plen);
+        memcpy(key + plen, fname, nlen);
+        if (put_attr(os, b, F, key, plen + nlen, fval, vlen) != 0)
             return false;
     }
 

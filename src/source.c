@@ -427,29 +427,18 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
     }
 }
 
-const char *source_field(const source *src, const char *name, size_t name_len)
+/* A value as it travels, written at `out` with its terminator: no more than
+ * POD_FIELD_VALUE_MAX bytes of it, cut between characters, and every byte
+ * that is not UTF-8, every control character and every U+FFFD an
+ * underscore. A label's value has none of those; an annotation's is
+ * whatever somebody wrote, and a sink that sends one of them as a Loki
+ * label has the whole push refused. Returns its length, which is never
+ * more than the bytes read. */
+static size_t clean_value(char *out, const char *v)
 {
-    const char *p    = src->fields;
-    uint32_t    left = src->field_count;
-    const char *k, *v;
-    while (source_field_next(&p, &left, &k, &v))
-        if (strlen(k) == name_len && memcmp(k, name, name_len) == 0)
-            return v;
-    return nullptr;
-}
-
-/* A value as it travels, terminator and all: no more than POD_FIELD_VALUE_MAX
- * bytes of it, cut between characters, and every byte that is not UTF-8,
- * every control character and every U+FFFD an underscore. A label's value
- * has none of those; an annotation's is whatever somebody wrote, and a sink
- * that sends one of them as a Loki label has the whole push refused. */
-static int append_clean(buf *b, const char *v)
-{
-    size_t len = strlen(v);
-    size_t n   = utf8_cut(v, len, len < POD_FIELD_VALUE_MAX ? len : POD_FIELD_VALUE_MAX);
-    if (buf_reserve(b, n + 1) != 0)
-        return -1;
-    char *out = b->p + b->len;
+    size_t len      = strlen(v);
+    size_t n        = utf8_cut(v, len, len < POD_FIELD_VALUE_MAX ? len : POD_FIELD_VALUE_MAX);
+    char  *const to = out;
     for (size_t i = 0; i < n;) {
         const unsigned char *p  = (const unsigned char *)v + i;
         size_t               sl = utf8_seq_len(p, n - i);
@@ -465,9 +454,71 @@ static int append_clean(buf *b, const char *v)
             i += sl;
         }
     }
-    *out++ = '\0';
-    b->len = (size_t)(out - b->p);
-    return 0;
+    *out = '\0';
+    return (size_t)(out - to);
+}
+
+/* A file's fields as they are being put together: the pairs, and where each
+ * is. As large as they can be, and on the stack -- nearly every time they
+ * come out as what the file has already, and then nothing is allocated. */
+typedef struct {
+    char     pairs[POD_FIELDS_MAX * (RECORD_PLAIN_MAX + 1 + POD_FIELD_VALUE_MAX + 1)];
+    size_t   len;
+    uint32_t count;
+    uint16_t at[POD_FIELDS_MAX];
+    uint16_t vlen[POD_FIELDS_MAX];
+    uint8_t  nlen[POD_FIELDS_MAX];
+} field_set;
+
+/* One more pair, its value cleaned on the way in when it is not one a file
+ * already carries. A name longer than a field's may be is no field: the
+ * configuration takes none, so there is none to leave out. */
+static void field_set_add(field_set *fs, const char *name, const char *value, bool clean)
+{
+    size_t nl = strlen(name);
+    if (fs->count >= POD_FIELDS_MAX || nl > RECORD_PLAIN_MAX)
+        return;
+    fs->at[fs->count]   = (uint16_t)fs->len;
+    fs->nlen[fs->count] = (uint8_t)nl;
+    memcpy(fs->pairs + fs->len, name, nl + 1);
+    fs->len += nl + 1;
+    size_t vl;
+    if (clean) {
+        vl = clean_value(fs->pairs + fs->len, value);
+    } else {
+        vl = strlen(value);
+        memcpy(fs->pairs + fs->len, value, vl + 1);
+    }
+    fs->vlen[fs->count] = (uint16_t)vl;
+    fs->len += vl + 1;
+    fs->count++;
+}
+
+/* Makes them the file's. False when they differ from what it has and there
+ * is no memory for them: the file then says what it said. */
+static bool field_set_install(source *src, const field_set *fs)
+{
+    if (fs->count == src->field_count && fs->len == src->fields_len &&
+        (fs->len == 0 || memcmp(fs->pairs, src->fields, fs->len) == 0))
+        return true;
+    char *fresh = nullptr;
+    if (fs->count) {
+        fresh = malloc(fs->len);
+        if (!fresh)
+            return false;
+        memcpy(fresh, fs->pairs, fs->len);
+    }
+    free(src->fields);
+    src->fields      = fresh;
+    src->field_count = fs->count;
+    src->fields_len  = fs->count ? (uint32_t)fs->len : 0;
+    for (uint32_t i = 0; i < fs->count; i++) {
+        src->field_at[i]   = fs->at[i];
+        src->field_vlen[i] = fs->vlen[i];
+        src->field_nlen[i] = fs->nlen[i];
+    }
+    src->serial = next_serial(); /* what this file encodes to has changed */
+    return true;
 }
 
 void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_field *fields,
@@ -483,13 +534,34 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
     uint32_t gen = count && meta->generation ? meta->generation(meta->ud) : 1;
     if (src->fields_gen == gen && src->fields_cfg_gen == cfg_gen)
         return;
-    /* As for the workload: a pod the cache cannot answer for is not a pod
-     * with no such label, and the file keeps what it was last told. */
-    if (count && meta->known && !meta->known(meta->ud, &src->pod))
-        return;
 
-    buf      b = BUF_INIT;
-    uint32_t n = 0;
+    field_set fs;
+    fs.len   = 0;
+    fs.count = 0;
+
+    /* As for the workload: a pod the cache cannot answer for is not a pod
+     * with no such label, and the file keeps what it was last told -- of
+     * the fields there still are. One a reload took out of the
+     * configuration is not the file's any more, whoever can be asked: a
+     * name given to something else since would be on its records twice. */
+    if (count && meta->known && !meta->known(meta->ud, &src->pod)) {
+        if (!src->fields || src->fields_cfg_gen == cfg_gen)
+            return;
+        const char *name, *value;
+        size_t      nlen, vlen;
+        for (uint32_t i = 0; source_field_at(src, i, &name, &nlen, &value, &vlen); i++)
+            for (uint32_t k = 0; k < count; k++)
+                if (strlen(fields[k].name) == nlen && memcmp(fields[k].name, name, nlen) == 0) {
+                    field_set_add(&fs, name, value, false);
+                    break;
+                }
+        /* The pod is asked again at the next record; the configuration has
+         * been heard. */
+        if (field_set_install(src, &fs))
+            src->fields_cfg_gen = cfg_gen;
+        return;
+    }
+
     for (uint32_t i = 0; i < count; i++) {
         const pod_field *f = &fields[i];
         const char      *v = nullptr;
@@ -497,31 +569,19 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
             v = meta->label(meta->ud, &src->pod, f->labels.labels[k]);
         for (uint32_t k = 0; meta->annotation && k < f->annotations.count && !v; k++)
             v = meta->annotation(meta->ud, &src->pod, f->annotations.labels[k]);
-        if (!v || !*v)
-            continue;
-        if (buf_append(&b, f->name, strlen(f->name) + 1) != 0 || append_clean(&b, v) != 0) {
-            /* Not stamped: the next record asks again, and until one is
-             * answered the file says what it said. */
-            buf_free(&b);
-            return;
-        }
-        n++;
+        if (!v && f->namespace_labels.count && meta->namespace_label && meta->namespace_known &&
+            meta->namespace_known(meta->ud, &src->pod))
+            for (uint32_t k = 0; k < f->namespace_labels.count && !v; k++)
+                v = meta->namespace_label(meta->ud, &src->pod, f->namespace_labels.labels[k]);
+        if (v && *v)
+            field_set_add(&fs, f->name, v, true);
     }
+    /* Not stamped when there was no memory for them: the next record asks
+     * again, and until one is answered the file says what it said. */
+    if (!field_set_install(src, &fs))
+        return;
     src->fields_gen     = gen;
     src->fields_cfg_gen = cfg_gen;
-
-    if (n == src->field_count && b.len == src->fields_len &&
-        (b.len == 0 || memcmp(b.p, src->fields, b.len) == 0)) {
-        buf_free(&b);
-        return;
-    }
-    free(src->fields);
-    src->fields      = n ? b.p : nullptr; /* ownership moves */
-    src->field_count = n;
-    src->fields_len  = n ? (uint32_t)b.len : 0;
-    if (!n)
-        buf_free(&b);
-    src->serial = next_serial(); /* what this file encodes to has changed */
 }
 
 /* The ring grows to what a sink outage needs and would otherwise keep that

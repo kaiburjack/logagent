@@ -139,6 +139,10 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
     /* What an agent goes by in its status: whether it has ended, and which of
      * its containers have terminated, at which instance -- see podcache_put. */
     TRY(podcache_write_status(b, e, false));
+    /* Its namespace's labels, where this control plane watches namespaces:
+     * a member no apiserver writes, which is how an agent tells a control
+     * plane that knows them from one that does not. */
+    TRY(podcache_write_namespace_labels(b, e));
 
     TRY(buf_puts(b, "}}\n"));
     return true;
@@ -636,6 +640,15 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         metric_inc(cp->m_connects_denied);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
                            "the pod cache is not populated yet\n", 35, false);
+        return HTTP_ROUTE_DONE;
+    }
+    /* And the namespaces, where they are watched: a pod sent before its
+     * namespace is listed is a pod whose namespace has no labels that are
+     * known, which an agent that knew them a moment ago would take as said. */
+    if (!podcache_namespace_synced(cp->cache)) {
+        metric_inc(cp->m_connects_denied);
+        (void)http_respond(c, 503, "Service Unavailable", "text/plain",
+                           "the namespaces are not listed yet\n", 34, false);
         return HTTP_ROUTE_DONE;
     }
 

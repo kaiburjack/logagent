@@ -117,6 +117,12 @@ the agents' Kubernetes ServiceAccount through Workload Identity
   `max_subscribers` × `subscriber_buffer` (docs/config.md, "The subscription the agents
   connect to").
 
+Whichever of the two asks the apiserver for pods asks it for namespaces as well once
+`config.enrich.kubernetes.namespaces: true` has a namespace's labels read (by a
+`namespace_label` rule, a `where` expression, a field of `enrich.fields` or a Loki sink's
+`tenant_from`): its ClusterRole then also lists and watches namespaces, and with
+`controlPlane.enabled` the control plane's configuration is given the setting too.
+
 ## Upgrades and rollouts
 
 A pod rolls only when something it runs changes: the image, the configuration

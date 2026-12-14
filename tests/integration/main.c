@@ -17724,6 +17724,10 @@ static void scenario_k8s_app_label_first_wins(void)
  * Returns the port its fan-out listens on. */
 /* A control plane whose agents subscribe on `fan`: two of them started in
  * turn on the same port are two replicas behind one Service. */
+/* Lines for the control plane's file under enrich.kubernetes, for one that
+ * is to watch more than pods; a case sets it around its cp_start(). */
+static const char *g_cp_k8s_extra = "";
+
 static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
                        const char *cp_extra, int fan)
 {
@@ -17749,6 +17753,7 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
             "    endpoint: \"127.0.0.1:%d\"\n"
             "    token_file: \"%s\"\n"
             "    resync: 1s\n"
+            "%s"
             "control_plane:\n"
             "  listen: \"127.0.0.1:%d\"\n"
             "%s"
@@ -17758,7 +17763,7 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
             "routes:\n"
             "  - { match: {}, sinks: [out] }\n"
             "shutdown: { drain_timeout: 200ms }\n",
-            api_port, token, fan,
+            api_port, token, g_cp_k8s_extra, fan,
             /* A second of keepalive unless the scenario says how long. */
             strstr(cp_extra, "  keepalive:") ? "" : "  keepalive: 1s\n", cp_extra, e->root);
     fclose(f);
@@ -34253,6 +34258,719 @@ static void scenario_cp_keeps_the_annotations_fields_read(void)
     env_done(&e);
 }
 
+/* A control plane that starts knows what the agents read of a pod before
+ * it lists one. Listed by its own configuration first and again when the
+ * agents' ConfigMap is in, every pod in the cluster is read twice at every
+ * start -- and between the two an agent is sent pods that kept the wrong
+ * thirty-two annotations: one that names its sinks by an annotation the
+ * agents chose is sent as one that names none. The pod is stored once, by
+ * the agents' names: what was left out of it is counted once, through the
+ * lists that follow. */
+static void scenario_cp_lists_by_what_the_agents_read(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    /* Both there from the start: thirty-six short annotations ahead of the
+     * commit, and the ConfigMap that reads it. */
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 2, "1.4.2", 36);
+    it_stub_set_pods(&api, pods);
+    it_stub_set_configmap(&api, "enrich:\n" FIELDS_VERSION_COMMIT
+                                "sinks:\n"
+                                "  - { name: out, type: stdout, path: \"-\" }\n"
+                                "routes:\n"
+                                "  - { match: {}, sinks: [out] }\n");
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  agent_config:\n"
+                           "    configmap: logagent\n"
+                           "    key: overrides.yaml\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
+    /* The first list and several after it: the control plane lists again
+     * every second. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 4, 15000));
+    unsigned long long cut = 0;
+    CHECK(it_metric(tel, "logagent_k8s_metadata_cut_total", &cut));
+    CHECK_U64(cut, 6);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* An agent told of its pods by a control plane knows a namespace's labels
+ * from it alone. Agents whose configuration asks about them, under a
+ * control plane that watches no namespaces, hold every file such a rule
+ * decides about unread for ever -- and nothing either of them says would
+ * tell an operator why. The control plane reads the agents' ConfigMap, and
+ * says it. */
+static void scenario_cp_says_the_agents_ask_about_namespaces(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}");
+    it_stub_set_configmap(&api, "input:\n"
+                                "  include:\n"
+                                "    - { namespace_label: \"logging=enabled\" }\n"
+                                "enrich:\n"
+                                "  kubernetes:\n"
+                                "    source: control_plane\n"
+                                "    namespaces: true\n"
+                                "    control_plane:\n"
+                                "      endpoint: \"logagent-control-plane:8443\"\n"
+                                "sinks:\n"
+                                "  - { name: out, type: stdout, path: \"-\" }\n"
+                                "routes:\n"
+                                "  - { match: {}, sinks: [out] }\n");
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  agent_config:\n"
+                           "    configmap: logagent\n"
+                           "    key: overrides.yaml\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
+    CHECK(agent_logged(&e, "this control plane watches no namespaces", 5000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* A label is in an entry's map once. A reload that takes a name out of
+ * enrich.fields and gives it to a Cloud Logging sink's label_fields leaves
+ * records read before it in the sink's queue, and their file -- which has
+ * written nothing since -- still saying the field: the pod's and the
+ * line's would both be the entry's `version`, and Cloud Logging refuses a
+ * request that says a key twice, all of it. The label is said once, and the
+ * request is one the API takes. */
+static void scenario_gcp_label_once_across_a_reload(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     k8s_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/k8sstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, k8s_port, dir, 200, IT_STUB_APISERVER));
+    char pods[4096];
+    fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 0);
+    it_stub_set_pods(&api, pods);
+
+    /* Cloud Logging is away: what is read stays with the sink. */
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 503);
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+#define LABEL_ONCE_CONFIG(fields, label_fields)                                                    \
+    "input:\n"                                                                                     \
+    "  start_position: beginning\n"                                                                \
+    "enrich:\n" fields "  kubernetes:\n"                                                           \
+    "    enabled: true\n"                                                                          \
+    "    plaintext: true\n"                                                                        \
+    "    startup_grace: 2s\n"                                                                      \
+    "    endpoint: \"127.0.0.1:%d\"\n"                                                             \
+    "    token_file: \"%s\"\n"                                                                     \
+    "    resync: 1s\n"                                                                             \
+    "sinks:\n"                                                                                     \
+    "  - name: gcp\n"                                                                              \
+    "    type: cloud_logging\n"                                                                    \
+    "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"                                          \
+    "    metadata_endpoint: \"127.0.0.1:%d\"\n"                                                    \
+    "    batch_timeout: 100ms\n" label_fields "routes:\n"                                          \
+    "  - { match: {}, sinks: [gcp] }\n"
+    env_config(&e, LABEL_ONCE_CONFIG("  fields:\n    version: [version]\n", ""), k8s_port, token,
+               g.api_port, g.meta_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"message\":\"a line with a version of its own\",\"version\":\"the line's\"}");
+    /* Read, and refused once at the least: it is the sink's to send again. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"gcp\",kind=\"server\"}", 1,
+                         10000));
+
+    env_config(&e, LABEL_ONCE_CONFIG("", "    label_fields: [version]\n"), k8s_port, token,
+               g.api_port, g.meta_port);
+#undef LABEL_ONCE_CONFIG
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 20000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    /* Every map of labels in the request says `version` at most once, and
+     * one of them says it. */
+    unsigned maps = 0, said = 0;
+    for (const char *p = body; (p = strstr(p, "\"labels\":{")) != nullptr; p++) {
+        const char *end = strchr(p, '}');
+        unsigned    in  = 0;
+        for (const char *v = p; end && (v = strstr(v, "\"version\":")) != nullptr && v < end; v++)
+            in++;
+        CHECK(in <= 1);
+        said += in;
+        maps++;
+    }
+    CHECK(maps >= 1);
+    CHECK_U64(said, 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    gcp_stubs_stop(&g);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* ---------------------------------------------------- namespace labels -- */
+
+/* prod/api-0 and dev/api-1, on this node. */
+#define NS_TWO_PODS                                                                                \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":["                   \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","              \
+    "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"checkout\"}},"                                \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"                 \
+    "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"dev\",\"name\":\"api-1\","               \
+    "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"checkout\"}},"                                \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}"
+
+/* The namespaces as the apiserver lists them: prod with these labels, and
+ * dev with those unless they are null, which is a list without it. */
+static void ns_list(char *out, size_t cap, unsigned rv, const char *prod, const char *dev)
+{
+    int n = snprintf(out, cap,
+                     "{\"kind\":\"NamespaceList\",\"metadata\":{\"resourceVersion\":\"%u\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"ns-prod\",\"name\":\"prod\","
+                     "\"resourceVersion\":\"%u\",\"labels\":%s}}",
+                     rv, rv, prod);
+    if (dev && n > 0 && (size_t)n < cap)
+        n += snprintf(out + n, cap - (size_t)n,
+                      ",{\"metadata\":{\"uid\":\"ns-dev\",\"name\":\"dev\","
+                      "\"resourceVersion\":\"%u\",\"labels\":%s}}",
+                      rv, dev);
+    if (n > 0 && (size_t)n < cap)
+        snprintf(out + n, cap - (size_t)n, "]}");
+}
+
+/* A namespace list that began after this was called has been stored. */
+static bool namespaces_listed_again(int port)
+{
+    unsigned long long lists = 0;
+    return it_metric(port, "logagent_k8s_namespace_lists_total", &lists) &&
+           it_wait_metric(port, "logagent_k8s_namespace_lists_total", lists + 2, 10000);
+}
+
+/* A member of line `n` of an ndjson file, or "(none)". */
+static void file_member(const char *path, size_t n, const char *key, char *out, size_t cap)
+{
+    it_lines l = it_read_lines(path);
+    char    *v = n < l.count ? it_json_str(l.line[n], key) : nullptr;
+    snprintf(out, cap, "%s", v ? v : "(none)");
+    free(v);
+    it_free_lines(&l);
+}
+
+/* What is said of a namespace is said of everything in it. A filter that
+ * asks for a label of the namespace collects the pods of a namespace that
+ * has it, leaves alone those of one that has another, and holds the file of
+ * a pod whose namespace it has not been told of -- unread, from its start --
+ * until it is. A route asks the same way, a field of the records is read
+ * from it, and a namespace that is relabelled changes all three for the
+ * pods that are already there. */
+static void scenario_namespace_labels_reach_rules_and_records(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, NS_TWO_PODS);
+    char nss[2048];
+    ns_list(nss, sizeof(nss), 1, "{\"logging\":\"on\",\"team\":\"payments\"}", nullptr);
+    it_stub_set_namespaces(&api, nss);
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "api-1", UID_B, "app", "0.log");
+    it_append_cri(prod, TS, "stdout", "F", "prod, the first");
+    it_append_cri(dev, TS, "stdout", "F", "dev, written before its namespace was known");
+
+    char token[PATH_MAX], other[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  include:\n"
+               "    - { namespace_label: \"logging=on\" }\n"
+               "enrich:\n"
+               "  fields:\n"
+               "    team: { namespace_labels: [team] }\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    namespaces: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 2s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: other, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { where: \"namespace_label.team = payments\" }, sinks: [out] }\n"
+               "  - { match: {}, sinks: [other] }\n",
+               port, token, e.out, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_namespace_lists_total", 1, 8000));
+
+    /* prod is collected, routed by its namespace's team, and says so. dev
+     * waits: its pod is known and its namespace is not. */
+    char got[128];
+    if (expect_lines(&e, 1, 8000)) {
+        out_member(&e, 0, "message", got, sizeof(got));
+        CHECK_STR(got, "prod, the first");
+        out_member(&e, 0, "team", got, sizeof(got));
+        CHECK_STR(got, "payments");
+    }
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    CHECK_U64(it_count_lines(other), 0);
+
+    /* dev's namespace is listed, with the label and another team: its file
+     * is read from the start, and goes where the other teams' go. */
+    ns_list(nss, sizeof(nss), 2, "{\"logging\":\"on\",\"team\":\"payments\"}",
+            "{\"logging\":\"on\",\"team\":\"search\"}");
+    it_stub_set_namespaces(&api, nss);
+    if (it_wait_lines(other, 1, 10000)) {
+        file_member(other, 0, "message", got, sizeof(got));
+        CHECK_STR(got, "dev, written before its namespace was known");
+        file_member(other, 0, "team", got, sizeof(got));
+        CHECK_STR(got, "search");
+    } else {
+        test_failf(__FILE__, __LINE__, "dev's line did not arrive once its namespace was listed");
+    }
+    CHECK(it_wait_metric_below(e.port, "logagent_files_deferred", 1, 8000));
+
+    /* prod's team changes: the pods that are there change with it. */
+    ns_list(nss, sizeof(nss), 3, "{\"logging\":\"on\",\"team\":\"checkout\"}",
+            "{\"logging\":\"on\",\"team\":\"search\"}");
+    it_stub_set_namespaces(&api, nss);
+    CHECK(namespaces_listed_again(e.port));
+    it_append_cri(prod, TS, "stdout", "F", "prod, under another team");
+    if (it_wait_lines(other, 2, 10000)) {
+        file_member(other, 1, "message", got, sizeof(got));
+        CHECK_STR(got, "prod, under another team");
+        file_member(other, 1, "team", got, sizeof(got));
+        CHECK_STR(got, "checkout");
+    } else {
+        test_failf(__FILE__, __LINE__, "prod's line did not follow its namespace's new team");
+    }
+    CHECK_U64(it_count_lines(e.out), 1);
+
+    /* dev stops asking to be collected: its file is left where it is, and
+     * prod's goes on. */
+    ns_list(nss, sizeof(nss), 4, "{\"logging\":\"on\",\"team\":\"checkout\"}",
+            "{\"logging\":\"off\",\"team\":\"search\"}");
+    it_stub_set_namespaces(&api, nss);
+    CHECK(it_wait_metric(e.port, "logagent_files_filtered", 1, 10000));
+    it_append_cri(dev, TS, "stdout", "F", "dev, not asked for");
+    it_append_cri(prod, TS, "stdout", "F", "prod, still asked for");
+    if (it_wait_lines(other, 3, 10000)) {
+        file_member(other, 2, "message", got, sizeof(got));
+        CHECK_STR(got, "prod, still asked for");
+    } else {
+        test_failf(__FILE__, __LINE__, "prod's line did not arrive beside a filtered dev");
+    }
+    CHECK_U64(it_count_lines(other), 3);
+    CHECK_U64(it_count_lines(e.out), 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
+/* An agent behind a control plane has its pods' namespace labels from it:
+ * the control plane watches the namespaces, serves no agent before it has
+ * listed them, sends each pod with its namespace's labels, and sends the
+ * pods of a namespace again when the namespace is relabelled. */
+static void scenario_cp_sends_namespace_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, NS_TWO_PODS);
+    char nss[2048];
+    ns_list(nss, sizeof(nss), 1, "{\"team\":\"payments\"}", "{\"team\":\"search\"}");
+    it_stub_set_namespaces(&api, nss);
+    /* The role has no namespaces yet. */
+    it_stub_refuse_namespaces(&api, 403);
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    g_cp_k8s_extra = "    namespaces: true\n";
+    int fan        = cp_start(&e, &cp, api_port, &tel, "");
+    g_cp_k8s_extra = "";
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    /* The pods are listed and the namespaces are not: it is not ready, and
+     * an agent that asks is told to come back. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_k8s_namespace_errors_total", 1, 8000));
+    char *ready = it_http_get(tel, "/readyz");
+    CHECK(ready != nullptr && strstr(ready, "200") == nullptr);
+    free(ready);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  include:\n"
+               "    - { namespace_label: \"team\" }\n"
+               "enrich:\n"
+               "  fields:\n"
+               "    team: { namespace_labels: [team] }\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    namespaces: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    it_append_cri(log, TS, "stdout", "F", "whose namespace is this");
+    env_start_config(&e);
+    CHECK(it_wait_metric(tel, "logagent_cp_connects_denied_total", 1, 8000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    /* The role is given: the control plane lists them, becomes ready, and
+     * the agent is served -- every pod with its namespace's labels. */
+    it_stub_refuse_namespaces(&api, 0);
+    CHECK(it_wait_metric(tel, "logagent_k8s_namespace_lists_total", 1, 15000));
+    /* Asked of the apiserver, and answered by it. */
+    CHECK(it_stub_namespace_lists(&api) >= 1);
+    CHECK(it_wait_ready(tel, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 15000));
+    char got[128];
+    if (expect_lines(&e, 1, 8000)) {
+        out_member(&e, 0, "team", got, sizeof(got));
+        CHECK_STR(got, "payments");
+    }
+
+    /* Relabelled: the pod is sent again, and its records follow -- from
+     * whichever line is the first the agent reads after it has been. */
+    ns_list(nss, sizeof(nss), 2, "{\"team\":\"checkout\"}", "{\"team\":\"search\"}");
+    it_stub_set_namespaces(&api, nss);
+    CHECK(namespaces_listed_again(tel));
+    bool followed = false;
+    for (size_t i = 0; i < 40 && !followed; i++) {
+        it_append_cri(log, TS, "stdout", "F", "and now");
+        if (!expect_lines(&e, 2 + i, 8000))
+            break;
+        out_member(&e, 1 + i, "team", got, sizeof(got));
+        followed = strcmp(got, "checkout") == 0;
+        if (!followed)
+            it_sleep_ms(200);
+    }
+    CHECK(followed);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* ----------------------------------------------------- loki tenants -- */
+
+/* Every entry of every push the stub kept, as
+ * "tenant<TAB>labels<TAB>line<NEWLINE>", NUL-terminated: the tenant is the
+ * X-Scope-OrgID its push came under, "(none)" for a push without one. */
+static void tenant_entries(const it_stub *s, buf *out)
+{
+    for (unsigned n = 0;; n++) {
+        size_t len  = 0;
+        char  *body = it_stub_kept_body(s, n, &len);
+        if (!body)
+            break;
+        char tenant[200];
+        if (!it_stub_kept_header(s, n, "X-Scope-OrgID", tenant, sizeof(tenant)))
+            snprintf(tenant, sizeof(tenant), "(none)");
+        buf lines = BUF_INIT;
+        CHECK(loki_lines_by_stream(body, len, &lines));
+        for (const char *p = lines.p; p && *p;) {
+            const char *nl = strchr(p, '\n');
+            size_t      ll = nl ? (size_t)(nl - p) : strlen(p);
+            MUST_OK(buf_printf(out, "%s\t%.*s\n", tenant, (int)ll, p));
+            p = nl ? nl + 1 : nullptr;
+        }
+        buf_free(&lines);
+        free(body);
+    }
+    MUST_OK(buf_putc(out, '\0'));
+}
+
+static unsigned occurrences(const char *hay, const char *needle)
+{
+    unsigned n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != nullptr; p += strlen(needle))
+        n++;
+    return n;
+}
+
+/* Waits until the pushes the stub kept hold `want` entries between them. */
+static bool wait_tenant_entries(const it_stub *s, unsigned want, int timeout_ms, buf *out)
+{
+    for (int waited = 0;; waited += 50) {
+        buf_reset(out);
+        tenant_entries(s, out);
+        if (occurrences(out->p, "\n") >= want)
+            return true;
+        if (waited >= timeout_ms)
+            return false;
+        it_sleep_ms(50);
+    }
+}
+
+/* A Loki that is several tenants' gets each namespace's lines under that
+ * namespace: tenant_from: namespace. Lines of two namespaces that came in
+ * together, under one label set, go as a push each, every line once and in
+ * its file's order. */
+static void loki_tenant_per_namespace(const char *lanes)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/lokistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 204));
+    it_stub_keep(&stub);
+
+    char *a = it_make_container_dir(e.root, "team-a", "web-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "team-b", "web-0", UID_B, "app", "0.log");
+    for (int i = 1; i <= 3; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "from team-a: %d", i);
+        it_append_cri(a, TS, "stdout", "F", msg);
+        snprintf(msg, sizeof(msg), "from team-b: %d", i);
+        it_append_cri(b, TS, "stdout", "F", msg);
+    }
+    char sink[256];
+    snprintf(sink, sizeof(sink),
+             "    labels: [container]\n"
+             "    tenant_from: namespace\n"
+             "    tenant: unsorted\n%s",
+             lanes);
+    loki_config(&e, port, sink);
+    env_start_config(&e);
+
+    buf got = BUF_INIT;
+    CHECK(wait_tenant_entries(&stub, 6, 10000, &got));
+    for (int i = 1; i <= 3; i++) {
+        char want[128];
+        snprintf(want, sizeof(want), "team-a\t{container=\"app\"}\tfrom team-a: %d\n", i);
+        CHECK_U64(occurrences(got.p, want), 1);
+        snprintf(want, sizeof(want), "team-b\t{container=\"app\"}\tfrom team-b: %d\n", i);
+        CHECK_U64(occurrences(got.p, want), 1);
+    }
+    CHECK_U64(occurrences(got.p, "\n"), 6);
+    CHECK_U64(occurrences(got.p, "unsorted\t"), 0);
+    /* In each file's order. */
+    const char *a1 = strstr(got.p, "from team-a: 1"), *a3 = strstr(got.p, "from team-a: 3");
+    const char *b1 = strstr(got.p, "from team-b: 1"), *b3 = strstr(got.p, "from team-b: 3");
+    CHECK(a1 && a3 && a1 < a3);
+    CHECK(b1 && b3 && b1 < b3);
+
+    /* A line of one later is a push of one, under its own tenant still. */
+    it_append_cri(b, TS, "stdout", "F", "from team-b: 4");
+    CHECK(wait_tenant_entries(&stub, 7, 10000, &got));
+    CHECK_U64(occurrences(got.p, "team-b\t{container=\"app\"}\tfrom team-b: 4\n"), 1);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 7, 8000));
+
+    buf_free(&got);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
+static void scenario_loki_tenant_per_namespace(void)
+{
+    loki_tenant_per_namespace("");
+}
+
+/* And with several batches in flight: each of them is one tenant's push at
+ * a time, and a file's lines stay in their order. */
+static void scenario_loki_tenant_per_namespace_in_flight(void)
+{
+    loki_tenant_per_namespace("    batches_in_flight: 4\n");
+}
+
+/* The tenant can be what the pod says it is: tenant_from names a field
+ * enrich.fields reads. A pod that says nothing, or something Loki would not
+ * take as a tenant, has its lines under the sink's own; a pod that changes
+ * what it says changes where its lines go from there on. */
+static void scenario_loki_tenant_from_a_pod_field(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api, stub;
+    int     api_port = next_port(), port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    snprintf(dir, sizeof(dir), "%s/lokistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 204));
+    it_stub_keep(&stub);
+
+#define ORG_PODS(rv, org)                                                                          \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"" rv "\"},\"items\":["              \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","              \
+    "\"resourceVersion\":\"" rv "\",\"labels\":{\"app\":\"api\",\"org\":\"" org "\"}},"            \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"                 \
+    "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":\"api-1\","              \
+    "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"api\"},"                                      \
+    "\"annotations\":{\"example.com/org\":\"Acme Corp / EU\"}},"                                   \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}},"                 \
+    "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\",\"name\":\"api-2\","              \
+    "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"api\"}},"                                     \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.3\"}}]}"
+    it_stub_set_pods(&api, ORG_PODS("1", "acme"));
+
+    char *p0 = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *p1 = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    char *p2 = it_make_container_dir(e.root, "prod", "api-2", UID_C, "app", "0.log");
+    it_append_cri(p0, TS, "stdout", "F", "api-0 says acme");
+    it_append_cri(p1, TS, "stdout", "F", "api-1 says what is no tenant");
+    it_append_cri(p2, TS, "stdout", "F", "api-2 says nothing");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  fields:\n"
+               "    org: { labels: [org], annotations: [example.com/org] }\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 2s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    labels: [pod]\n"
+               "    tenant_from: org\n"
+               "    tenant: unsorted\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               api_port, token, port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    buf got = BUF_INIT;
+    CHECK(wait_tenant_entries(&stub, 3, 10000, &got));
+    CHECK_U64(occurrences(got.p, "acme\t{pod=\"api-0\"}\tapi-0 says acme\n"), 1);
+    CHECK_U64(occurrences(got.p, "unsorted\t{pod=\"api-1\"}\tapi-1 says what is no tenant\n"), 1);
+    CHECK_U64(occurrences(got.p, "unsorted\t{pod=\"api-2\"}\tapi-2 says nothing\n"), 1);
+    CHECK_U64(occurrences(got.p, "\n"), 3);
+    /* Said, once, with whose it is. */
+    CHECK(agent_said(&e, "is not a tenant id Loki takes", "Acme Corp / EU"));
+
+    /* api-0 is another organisation's now. */
+    it_stub_set_pods(&api, ORG_PODS("2", "globex"));
+    CHECK(listed_again(&e));
+    it_append_cri(p0, TS, "stdout", "F", "api-0 says globex");
+    CHECK(wait_tenant_entries(&stub, 4, 10000, &got));
+    CHECK_U64(occurrences(got.p, "globex\t{pod=\"api-0\"}\tapi-0 says globex\n"), 1);
+    CHECK_U64(occurrences(got.p, "acme\t"), 1);
+#undef ORG_PODS
+
+    buf_free(&got);
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&stub);
+    it_stub_stop(&api);
+    free(p0);
+    free(p1);
+    free(p2);
+    env_done(&e);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -34869,6 +35587,16 @@ int main(int argc, char **argv)
     test_run("pod fields over cloud logging grpc", scenario_pod_fields_gcp_grpc);
 #endif
     test_run("cp: keeps the annotations fields read", scenario_cp_keeps_the_annotations_fields_read);
+    test_run("cp: lists by what the agents read", scenario_cp_lists_by_what_the_agents_read);
+    test_run("cp: says the agents ask about namespaces", scenario_cp_says_the_agents_ask_about_namespaces);
+    test_run("gcp says a label once across a reload", scenario_gcp_label_once_across_a_reload);
+    test_run("namespace labels reach rules and records",
+             scenario_namespace_labels_reach_rules_and_records);
+    test_run("cp: sends namespace labels", scenario_cp_sends_namespace_labels);
+    test_run("loki tenant per namespace", scenario_loki_tenant_per_namespace);
+    test_run("loki tenant per namespace, four batches in flight",
+             scenario_loki_tenant_per_namespace_in_flight);
+    test_run("loki tenant from a pod field", scenario_loki_tenant_from_a_pod_field);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",
              scenario_route_istio_text_access_log);

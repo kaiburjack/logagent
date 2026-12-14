@@ -64,6 +64,9 @@ typedef struct pod_field {
     const char     *name;        /* what the records call it */
     label_fallbacks labels;      /* the pod labels to try, in order */
     label_fallbacks annotations; /* and after them, its annotations */
+    /* And after those, the labels of its namespace: what is said once for
+     * everything in it. Known where namespaces are watched. */
+    label_fallbacks namespace_labels;
 } pod_field;
 
 #endif /* LOGAGENT_WORKLOAD_H */

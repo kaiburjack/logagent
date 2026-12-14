@@ -153,6 +153,29 @@ data:
                 or control_plane.max_subscribers reached -- a cluster with more nodes
                 than slots.
 
+          # The namespaces, where enrich.kubernetes.namespaces has them watched.
+          # A watch that has stopped is the staleness above over again. A first
+          # list that never came has no staleness to show -- there is nothing
+          # held to be stale -- and is a role without list and watch on
+          # namespaces: every namespace's labels stay unknown.
+          - alert: LogagentNamespacesNotRead
+            expr: >-
+              max by (pod) (logagent_k8s_namespace_stale_seconds) > 300
+              or
+              (sum by (pod) (increase(logagent_k8s_namespace_errors_total[10m])) > 0
+              and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total) == 0)
+            for: 5m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} cannot read the cluster's namespaces"
+              description: >-
+                Rules, fields and tenants that read a namespace's label go by what was
+                last known, or by nothing: a filter that asks about one holds its files
+                unread (LogagentFilesWaiting), a route that asks does not match, a field
+                is absent and a Loki tenant taken from one is the sink's own. Its log
+                says what the apiserver answered; a 403 is a ClusterRole without list
+                and watch on namespaces.
+
           # A cache with no room for a pod: its lines are delivered, without its
           # labels, and a rule that asks about one does not match them.
           - alert: LogagentPodCacheFull

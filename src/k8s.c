@@ -690,6 +690,10 @@ static void start_list(k8s *k, uint64_t now_ms)
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
+    /* A list from its first page is every object stored anew: whoever asked
+     * for one has it in this. */
+    if (!k->continue_token[0])
+        k->relist_now = false;
     k->state = K8S_LISTING;
     if (!http_request(k->http, "GET", path, hdrs, nh, nullptr, 0, list_done, k))
         fail(k, now_ms, "could not start listing %s", k->what);
@@ -931,15 +935,21 @@ void k8s_pod_meta(k8s *k, pod_meta *out)
         *out = (pod_meta){ 0 };
 }
 
-bool k8s_keep_annotation(k8s *k, const char *key)
+int k8s_keep_first(k8s *k, const char *key)
 {
-    if (!k->cache || !podcache_keep_annotation(k->cache, key))
-        return false;
+    int changed = k->cache ? podcache_keep_first(k->cache, key) : 0;
+    if (changed > 0)
+        k8s_list_again(k);
+    return changed;
+}
+
+void k8s_list_again(k8s *k)
+{
     /* Taken up by the next tick while watching. A list under way may have
-     * stored some pages by the annotation before; it ends in a watch, which
-     * lists again. */
+     * stored some pages as they were stored before; it ends in a watch,
+     * which lists again. One that has not begun is the list asked for:
+     * start_list says so. */
     k->relist_now = true;
-    return true;
 }
 
 podcache *k8s_podcache(k8s *k)
@@ -1164,7 +1174,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
             .max_labels_per_pod = cfg->max_labels_per_pod,
             .max_pods           = cfg->max_pods,
             .pods               = k->m_pods,
-            .keep_annotation    = cfg->keep_annotation,
+            .keep_first    = cfg->keep_first,
             /* Cluster-wide means a control plane, which needs each pod's node
              * to fan out by and each pod's address to tell one subscriber
              * from another -- and needs more buckets, because a cluster's
@@ -1172,6 +1182,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
              * chain per lookup. */
             .track_node = cfg->all_nodes,
             .buckets    = cfg->all_nodes ? 4096 : 256,
+            .namespaces = cfg->namespaces,
         };
         if (!(k->cache = podcache_new(&pcfg)))
             goto fail;

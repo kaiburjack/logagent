@@ -1,8 +1,9 @@
 {{- if and .Values.rbac.create (include "logagent.agentsReadPods" .) }}
 {{- $name := include "logagent.clusterName" (dict "root" . "name" (printf "%s-pods" (include "logagent.fullname" .))) }}
 # Pod metadata: the namespace, pod and container come from the log file's
-# path, the labels routes and filters ask about from the pod itself.
-# Read-only, pods only.
+# path, the labels routes and filters ask about from the pod itself, and a
+# namespace's labels, where config.enrich.kubernetes.namespaces has them
+# read, from the namespace. Read-only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -14,6 +15,11 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
+  {{- if include "logagent.namespacesWatched" . }}
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list, watch]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -173,6 +173,16 @@ thirty seconds here, and a start the probe gives up on is killed and waits as lo
 {{- if and (ne (toString $on) "false") (not .Values.controlPlane.enabled) }}true{{ end }}
 {{- end }}
 
+{{/* "true" when a rule, an expression or a field of the configuration reads a
+namespace's labels: config.enrich.kubernetes.namespaces, or the control
+plane's own. Whoever asks the apiserver for pods then asks it for namespaces
+as well */}}
+{{- define "logagent.namespacesWatched" -}}
+{{- $agents := dig "enrich" "kubernetes" "namespaces" false (.Values.config | default dict) }}
+{{- $cp := dig "enrich" "kubernetes" "namespaces" false (.Values.controlPlane.config | default dict) }}
+{{- if or (eq (toString $agents) "true") (and .Values.controlPlane.enabled (eq (toString $cp) "true")) }}true{{ end }}
+{{- end }}
+
 {{/* The DaemonSet's update strategy, without a surge: the new agent on a
 node waits for the old one to let go of the position file, and a surge
 deletes the old one only once the new one is ready */}}
@@ -425,6 +435,14 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- include "logagent.ensureMap" (dict "m" $c "k" "enrich") }}
 {{- include "logagent.ensureMap" (dict "m" $c.enrich "k" "kubernetes") }}
 {{- $_ := set $c.enrich.kubernetes "enabled" true }}
+{{- /* the agents have a namespace's labels from here: what they are set to
+     read, this watches */}}
+{{- if eq (toString (dig "enrich" "kubernetes" "namespaces" false (.Values.config | default dict))) "true" }}
+{{- if eq (toString (get $k8s "namespaces")) "false" }}
+{{- fail "config.enrich.kubernetes.namespaces: true with controlPlane.config.enrich.kubernetes.namespaces: false: the agents have a namespace's labels from the control plane; remove the second" }}
+{{- end }}
+{{- $_ := set $c.enrich.kubernetes "namespaces" true }}
+{{- end }}
 {{- include "logagent.ensureMap" (dict "m" $c "k" "telemetry") }}
 {{- $_ := set $c.telemetry "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.telemetry)) }}
 {{- include "logagent.yaml" $c }}

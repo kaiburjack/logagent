@@ -141,10 +141,14 @@ struct agent {
     bool         settled_seen; /* documents_settled() when last looked */
     uint64_t     meta_poke_ms;
     k8s         *k8s;
+    k8s         *ns_watch; /* the cluster's namespaces, into the same cache */
     cpclient    *cpc; /* the other way to fill the same cache */
     cpserver    *cps; /* control-plane mode only */
     cpstore     *store; /* control-plane mode only: the override document */
     cpstore     *agent_cfg; /* control-plane mode only: the DaemonSet's ConfigMap, read-only */
+    /* The names a pod keeps before its others could not be told to whoever
+     * holds the pods, for want of memory: told again at the next tick. */
+    bool         keep_untold;
     lcstore     *lc;       /* control-plane mode only: the LogConfig resources */
     k8s         *lc_watch; /* control-plane mode only: the watch feeding them */
     metric      *m_lc_available;
@@ -457,6 +461,22 @@ static void reload_refused(agent *a)
     metric_set(a->m.reload_ok, 0);
 }
 
+/* The names a pod keeps before its others (the configuration's
+ * enrich.keep_first), told to whoever holds the pods; the namespaces are
+ * listed again with them, a namespace's labels being kept by the same
+ * names. With no memory for the names the old ones stay, and the next tick
+ * tells them again. Whether they changed. */
+static bool tell_keep_first(agent *a, const char *keys)
+{
+    int changed = a->k8s   ? k8s_keep_first(a->k8s, keys)
+                  : a->cpc ? cpclient_keep_first(a->cpc, keys)
+                           : 0;
+    a->keep_untold = changed < 0;
+    if (changed > 0 && a->ns_watch)
+        k8s_list_again(a->ns_watch);
+    return changed > 0;
+}
+
 static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -586,15 +606,12 @@ static void reload_config(agent *a)
         sink_names(next, names, sizeof(names));
         cpclient_set_sinks(a->cpc, names);
     }
-    /* A pod with more annotations than fit keeps the one that names its sinks
-     * and those enrich.fields reads before any other, and those are now
+    /* A pod with more labels or annotations than fit keeps the ones the
+     * configuration reads by name before any other, and those are now
      * these: the pods held are read again to be stored keeping them, or a
      * pod that names its sinks by one but had it cut is routed as if it
      * named none. */
-    if (a->k8s)
-        (void)k8s_keep_annotation(a->k8s, next->enrich.keep_annotations);
-    else if (a->cpc)
-        (void)cpclient_keep_annotation(a->cpc, next->enrich.keep_annotations);
+    (void)tell_keep_first(a, next->enrich.keep_first);
 
     plan_free(&plan);
     config_free(old);
@@ -1886,19 +1903,108 @@ static void pods_recall(agent *a)
     buf_free(&text);
 }
 
+/* ------------------------------------------------------------ namespaces -- */
+
+static void nsw_mark_unseen(void *ud)
+{
+    podcache_namespace_mark_unseen(ud);
+}
+
+static bool nsw_put(void *ud, const json_value *obj)
+{
+    return podcache_namespace_put(ud, obj);
+}
+
+static void nsw_remove(void *ud, const char *uid)
+{
+    podcache_namespace_remove(ud, uid);
+}
+
+static void nsw_sweep(void *ud, uint64_t below)
+{
+    podcache_namespace_sweep(ud, below);
+}
+
+static bool nsw_synced(void *ud)
+{
+    return podcache_namespace_synced(ud);
+}
+
+static void nsw_set_synced(void *ud)
+{
+    podcache_namespace_set_synced(ud);
+}
+
+/* The watch of the cluster's namespaces, into the cache `pods` fills: what
+ * enrich.kubernetes.namespaces asks of the one process that talks to the
+ * apiserver -- an agent on its own, or the control plane for all of them. */
+static k8s *namespaces_watch_new(agent *a)
+{
+    const k8s_object_sink into = {
+        .mark_unseen = nsw_mark_unseen,
+        .put         = nsw_put,
+        .remove      = nsw_remove,
+        .sweep       = nsw_sweep,
+        .synced      = nsw_synced,
+        .set_synced  = nsw_set_synced,
+        .ud          = k8s_podcache(a->k8s),
+    };
+    k8s_config ncfg = {
+        .all_nodes  = true,
+        .endpoint   = a->cfg->enrich.endpoint,
+        .ca_file    = a->cfg->enrich.ca_file,
+        .token_file = a->cfg->enrich.token_file,
+        .insecure   = a->cfg->enrich.insecure,
+        .plaintext  = a->cfg->enrich.plaintext,
+        .resync_ms  = a->cfg->enrich.resync_ms,
+        .path       = "/api/v1/namespaces",
+        .what       = "namespaces",
+        .sink       = &into,
+        .m_lists    = metrics_series(
+            metrics_define("logagent_k8s_namespace_lists_total", METRIC_COUNTER,
+                           "Namespace LIST requests that succeeded.", nullptr), nullptr),
+        .m_watches = metrics_series(
+            metrics_define("logagent_k8s_namespace_watches_total", METRIC_COUNTER,
+                           "Namespace WATCH requests started.", nullptr), nullptr),
+        .m_events = metrics_series(
+            metrics_define("logagent_k8s_namespace_events_total", METRIC_COUNTER,
+                           "Namespace watch events received.", nullptr), nullptr),
+        .m_errors = metrics_series(
+            metrics_define("logagent_k8s_namespace_errors_total", METRIC_COUNTER,
+                           "Failed namespace apiserver requests.", nullptr), nullptr),
+        .m_stale = metrics_series(
+            metrics_define("logagent_k8s_namespace_stale_seconds", METRIC_GAUGE,
+                           "Seconds since the apiserver last confirmed the namespaces.",
+                           nullptr), nullptr),
+    };
+    return k8s_new(a->loop, &ncfg);
+}
+
 static uint64_t podsrc_tick(agent *a, uint64_t now)
 {
-    if (a->k8s)
-        return k8s_tick(a->k8s, now);
-    if (a->cpc)
-        return cpclient_tick(a->cpc, now);
-    return 60000;
+    uint64_t next = 60000;
+    if (a->keep_untold) {
+        (void)tell_keep_first(a, a->cfg->enrich.keep_first);
+        if (a->keep_untold)
+            next = 1000;
+    }
+    uint64_t w;
+    if (a->k8s) {
+        if ((w = k8s_tick(a->k8s, now)) < next)
+            next = w;
+        if (a->ns_watch && (w = k8s_tick(a->ns_watch, now)) < next)
+            next = w;
+    } else if (a->cpc) {
+        if ((w = cpclient_tick(a->cpc, now)) < next)
+            next = w;
+    }
+    return next;
 }
 
 static bool podsrc_ready(const agent *a)
 {
     if (a->k8s)
-        return k8s_ready(a->k8s);
+        return k8s_ready(a->k8s) && (!a->ns_watch || k8s_ready(a->ns_watch));
     if (a->cpc)
         return cpclient_ready(a->cpc);
     return false;
@@ -1935,18 +2041,33 @@ static bool read_secret(const char *path, char *out, size_t cap)
     return true;
 }
 
+static void on_agents_config(void *ud);
+
 /* Control-plane mode: no files, no sinks, no queue. One apiserver watch and a
  * fan-out, both driven from here for the same reason the agent's is. */
 static bool cp_work(void *ud)
 {
-    agent   *a    = ud;
-    uint64_t now  = loop_now_ms(a->loop);
-    uint64_t next = k8s_tick(a->k8s, now);
+    agent   *a   = ud;
+    uint64_t now = loop_now_ms(a->loop);
     uint64_t w;
+    /* The pods and the namespaces are listed once the agents' ConfigMap has
+     * been read, or has refused to be: what is kept of a pod with more than
+     * fit is what the agents read of it, and a list begun before that is
+     * known stores every pod by this file's names, is served to the agents
+     * as it is, and is thrown away for a second one. */
+    bool     held = a->agent_cfg && !cpstore_answered(a->agent_cfg);
+    uint64_t next = held ? 100 : k8s_tick(a->k8s, now);
+    if (!held && a->ns_watch && (w = k8s_tick(a->ns_watch, now)) < next)
+        next = w;
     if (a->store && (w = cpstore_tick(a->store, now)) < next)
         next = w;
     if (a->agent_cfg && (w = cpstore_tick(a->agent_cfg, now)) < next)
         next = w;
+    if (a->keep_untold) {
+        on_agents_config(a);
+        if (a->keep_untold && next > 1000)
+            next = 1000;
+    }
     if (a->lc_watch) {
         if ((w = k8s_tick(a->lc_watch, now)) < next)
             next = w;
@@ -2056,14 +2177,16 @@ static bool control_plane_config_ok(const config *c, char *err, size_t cap)
 /* The agents name their sinks by the annotation their own configuration
  * names, and a pod with more annotations than fit keeps that one before any
  * other only if it is the one kept here: what an agent knows of a pod is what
- * this control plane sent it. So the annotation kept first is the agents',
- * read from their ConfigMap, and this file's own only until that is read.
+ * this control plane sent it. So the names kept first are the agents' --
+ * every label and annotation their configuration reads by name -- taken
+ * from their ConfigMap, and this file's own only where that cannot be read.
  * Told of every change to the document, in the turn that reads it. */
 static void on_agents_config(void *ud)
 {
     agent      *a    = ud;
     size_t      len  = 0;
     const char *text = cpstore_text(a->agent_cfg, &len);
+    a->keep_untold   = false;
     if (!len)
         return; /* gone or empty: the agents go on with what they read, and so does this */
 
@@ -2071,25 +2194,37 @@ static void on_agents_config(void *ud)
     config *ac                    = config_parse(text, len, err, sizeof(err));
     if (!ac) {
         log_warn("control plane: the agents' configuration does not load (%s); the pods keep "
-                 "the annotation they keep now before their others",
+                 "the labels and annotations they keep now before their others",
                  err);
         return;
     }
-    const char *keys = ac->enrich.keep_annotations;
-    if (k8s_keep_annotation(a->k8s, keys)) {
+    /* An agent told of its pods by this control plane knows a namespace's
+     * labels from it alone, and one whose rules ask about them holds what
+     * they decide about unread until it is told: for ever, when nothing
+     * here watches the namespaces. Neither side's log would say why. */
+    if (ac->enrich.namespaces && ac->enrich.source == POD_SOURCE_CONTROL_PLANE &&
+        !a->cfg->enrich.namespaces)
+        log_warn("control plane: the agents' configuration asks about the labels of "
+                 "namespaces (enrich.kubernetes.namespaces: true) and this control plane "
+                 "watches no namespaces: the agents are told none, and the files their rules "
+                 "about a namespace's label decide about wait unread. Set "
+                 "enrich.kubernetes.namespaces: true in the control plane's configuration as "
+                 "well");
+    const char *keys = ac->enrich.keep_first;
+    if (tell_keep_first(a, keys)) {
         if (keys && *keys) {
             /* One a line, and said on one. */
-            char said[512];
+            char said[1024];
             str_copy(said, sizeof(said), keys);
             for (char *p = said; *p; p++)
                 if (*p == '\n')
                     *p = ' ';
-            log_info("control plane: the agents read the pod annotation(s) %s; the pods are "
-                     "listed again to keep them before their others",
+            log_info("control plane: the agents read these labels and annotations of a pod by "
+                     "name: %s; a pod with more than are kept keeps them before its others",
                      said);
         } else {
-            log_info("control plane: the agents read no pod annotation by name; the pods are "
-                     "listed again to keep none before their others");
+            log_info("control plane: the agents read no label or annotation of a pod by name; "
+                     "a pod with more than are kept keeps none before its others");
         }
     }
     config_free(ac);
@@ -2117,10 +2252,13 @@ static int run_control_plane(agent *a)
         .plaintext          = a->cfg->enrich.plaintext,
         .resync_ms          = a->cfg->enrich.resync_ms,
         .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
-        .keep_annotation    = a->cfg->enrich.keep_annotations,
+        .keep_first    = a->cfg->enrich.keep_first,
         .max_pods           = config_max_pods(a->cfg, true),
+        .namespaces         = a->cfg->enrich.namespaces,
     };
     if (!(a->k8s = k8s_new(a->loop, &kcfg)))
+        return 1;
+    if (a->cfg->enrich.namespaces && !(a->ns_watch = namespaces_watch_new(a)))
         return 1;
 
     char token[512] = { 0 };
@@ -2697,6 +2835,10 @@ static bool is_ready(void *ud)
         /* The LogConfig document too, absent CRD included: "the cluster has
          * no such API" is an answer, "I have not looked yet" is not. */
         if (a->lc && !lcstore_ready(a->lc))
+            return false;
+        /* And the namespaces, where they are watched: their labels are part
+         * of every pod an agent is sent. */
+        if (a->ns_watch && !k8s_ready(a->ns_watch))
             return false;
         return a->k8s && k8s_ready(a->k8s);
     }
@@ -3395,8 +3537,9 @@ int main(int argc, char **argv)
             .plaintext          = a.cfg->enrich.plaintext,
             .resync_ms          = a.cfg->enrich.resync_ms,
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-            .keep_annotation    = a.cfg->enrich.keep_annotations,
+            .keep_first    = a.cfg->enrich.keep_first,
             .max_pods           = config_max_pods(a.cfg, false),
+            .namespaces         = a.cfg->enrich.namespaces,
         };
         if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
             char token[512] = { 0 };
@@ -3418,7 +3561,7 @@ int main(int argc, char **argv)
                 .token_file         = a.cfg->enrich.control_plane.token_file,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-            .keep_annotation    = a.cfg->enrich.keep_annotations,
+            .keep_first    = a.cfg->enrich.keep_first,
                 .max_pods           = config_max_pods(a.cfg, false),
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
@@ -3444,6 +3587,10 @@ int main(int argc, char **argv)
             a.k8s = k8s_new(a.loop, &kcfg);
             if (a.k8s)
                 k8s_pod_meta(a.k8s, &a.meta);
+            /* Without it the agent runs as one that could not reach the
+             * apiserver for them: what asks about a namespace's label waits. */
+            if (a.k8s && a.cfg->enrich.namespaces)
+                a.ns_watch = namespaces_watch_new(&a);
         }
 
         if (a.k8s || a.cpc) {
@@ -3537,6 +3684,7 @@ out:
     cpui_free(a.ui);
     cpserver_free(a.cps);
     k8s_free(a.lc_watch);
+    k8s_free(a.ns_watch);
     lcstore_free(a.lc);
     cpstore_free(a.store);
     cpstore_free(a.agent_cfg);

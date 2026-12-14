@@ -64,8 +64,14 @@ static constexpr int LOKI_COMPLAIN_EVERY    = 10;
  * marks, the timestamp and the framing of all of it. A bound rather than a
  * measurement, so a batch of ordinary records closes a little early rather
  * than one of long-named ones closing late. The record's footprint already
- * covers the line and the lifted fields with room to spare. */
+ * covers the line and the lifted fields with room to spare. The pod's own
+ * fields (enrich.fields) are bounded by no name's length and are counted
+ * as what they are: see entry_estimate(). */
 static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1280;
+
+/* What one pair of structured metadata costs beyond its name and its value:
+ * the pair's tag and length, and each string's. */
+static constexpr unsigned LOKI_PAIR_FRAMING = 8;
 
 /* The floor under a ceiling Loki's answers drive down. A push under this that
  * is still refused as too large is not too large, it is refused -- a proxy
@@ -101,6 +107,12 @@ static_assert(PB_PUSH_STREAMS == 1 && PB_STREAM_LABELS == 1 && PB_STREAM_ENTRIES
               "these are Loki's field numbers, not ours: changing one silently files every "
               "entry under a field the server reads as something else");
 
+/* The most bytes of a tenant id (config_loki_tenant_ok). And how many
+ * tenants one batch holds records of: one more closes it, as one stream too
+ * many does. */
+static constexpr size_t   LOKI_TENANT_MAX  = 150;
+static constexpr uint32_t LOKI_MAX_TENANTS = 32;
+
 typedef enum {
     LOKI_IDLE = 0, /* accumulating */
     LOKI_INFLIGHT, /* a push is waiting for its verdict */
@@ -112,6 +124,7 @@ typedef struct {
     size_t   labels_len;
     int      head, tail; /* indices into recs[], singly linked through next[] */
     uint64_t est;        /* what its entries were admitted at, together */
+    uint8_t  tenant;     /* which of tenants[] it is of, with tenant_from */
 } loki_stream;
 
 typedef struct {
@@ -121,6 +134,34 @@ typedef struct {
 
     char  path[512]; /* the URL path, e.g. /loki/api/v1/push */
     char *tenant;
+    /* tenant_from: the tenant is the record's own -- its namespace, or what
+     * its pod has under the enrich.fields entry named -- and `tenant` is for
+     * the record that has none Loki would take. A push is of one tenant, so
+     * a batch of several goes as several pushes, one after another:
+     *
+     *   - tenants[] is the batch's, and each stream is of one of them: two
+     *     tenants' lines under one label set are two streams;
+     *   - due_count is how many leading records are to go now -- the batch
+     *     as it was when it was found full or old enough. cut_push() brings
+     *     those of the first record's tenant to the front of that stretch
+     *     and sends them; the next push takes the next tenant's, and what
+     *     came in meanwhile waits behind, from due_ms, as a batch of its own
+     *     would;
+     *   - push_tenant is the one the push in hand is under, which a retry
+     *     sends again.
+     *
+     * tenants is nullptr without tenant_from, and none of this runs. */
+    bool     tenant_ns;
+    char    *tenant_field;
+    size_t   tenant_field_len;
+    char   (*tenants)[LOKI_TENANT_MAX + 1];
+    uint32_t tenant_count;
+    char     push_tenant[LOKI_TENANT_MAX + 1];
+    uint32_t due_count;
+    uint64_t due_ms;
+    bool     tenant_warned; /* the "not a tenant id" warning is once */
+    void    *part_scratch;  /* a batch's worth of the widest array, to reorder in */
+    uint8_t *part_mark;
     char  node[256];
     /* The labels every stream of this sink carries, as they stand in a label
      * set -- `cluster="prod",env="live"` -- written once: the cluster's name
@@ -233,6 +274,7 @@ typedef struct {
     snappy_stream  sn;
     buf            packed;
     size_t         raw_len;    /* the push's length uncompressed */
+    uint64_t       push_est;   /* and what its records and labels were admitted at */
     /* What the last push came to against what its records were admitted at,
      * in 1024ths: how much to make of an estimate when guessing how long a
      * piece will be (see piece_open). */
@@ -524,6 +566,39 @@ static bool names_a_label_field(const loki_sink *ls, const record *r)
     return false;
 }
 
+/* The tenant a record goes under: its own, or the sink's when it has none
+ * that is one. */
+static const char *tenant_for(loki_sink *ls, const record *r)
+{
+    const char *own = ls->tenant_ns ? r->src->pod.namespace_
+                                    : source_field(r->src, ls->tenant_field, ls->tenant_field_len);
+    if (own && config_loki_tenant_ok(own))
+        return own;
+    if (own && *own && !ls->tenant_warned) {
+        ls->tenant_warned = true;
+        char who[SOURCE_DESCRIBE_MAX];
+        log_warn("sink %s: \"%.64s\", which %s has for a tenant, is not a tenant id Loki "
+                 "takes (up to %zu letters, digits and !-_.*'()); its records go under \"%s\"",
+                 ls->base.name, own, source_describe(r->src, who, sizeof who), LOKI_TENANT_MAX,
+                 ls->tenant);
+    }
+    return ls->tenant;
+}
+
+/* Which of the batch's tenants the record is of, the table taking a new one
+ * when it has to; -1 when it has no room for one more. */
+static int tenant_index_for(loki_sink *ls, const record *r)
+{
+    const char *t = tenant_for(ls, r);
+    for (uint32_t i = 0; i < ls->tenant_count; i++)
+        if (strcmp(ls->tenants[i], t) == 0)
+            return (int)i;
+    if (ls->tenant_count >= LOKI_MAX_TENANTS)
+        return -1;
+    str_copy(ls->tenants[ls->tenant_count], sizeof(ls->tenants[0]), t);
+    return (int)ls->tenant_count++;
+}
+
 static int stream_index_for(loki_sink *ls, const record *r)
 {
     ls->labels_cut = 0;
@@ -547,8 +622,17 @@ static int stream_index_for(loki_sink *ls, const record *r)
     if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields, &ls->labels_cut))
         return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
+    /* The memo above holds for the tenant too: a file has one namespace,
+     * and a pod's field that changes moves the source's serial. */
+    int tenant = ls->tenants ? tenant_index_for(ls, r) : 0;
+    if (tenant < 0) {
+        ls->streams_full = true;
+        return STREAM_BATCH_FULL;
+    }
+
     for (uint32_t i = 0; i < ls->stream_count; i++) {
-        if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
+        if (ls->streams[i].labels_len == len && ls->streams[i].tenant == tenant &&
+            memcmp(ls->streams[i].labels, labels, len) == 0) {
             ls->memo_src           = r->src;
             ls->memo_stream        = r->stream;
             ls->memo_serial        = r->src->serial;
@@ -568,6 +652,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     st->labels_len = len;
     st->head = st->tail = -1;
     st->est             = 0;
+    st->tenant          = (uint8_t)tenant;
     /* A stream's label set is written once per push, and counts once. */
     ls->est_bytes += len + 8;
     ls->label_bytes += len + 8;
@@ -612,6 +697,8 @@ static void batch_release(loki_sink *ls)
     ls->est_bytes    = 0;
     ls->label_bytes  = 0;
     ls->stream_count = 0;
+    ls->tenant_count = 0;
+    ls->due_count    = 0;
     ls->streams_full = false;
     ls->est_full     = false;
     ls->memo_src     = nullptr;
@@ -669,6 +756,30 @@ static void batch_settle(loki_sink *ls, uint32_t n)
     ls->stream_count = kept;
     ls->streams_full = kept >= LOKI_MAX_STREAMS;
 
+    if (ls->tenants) {
+        /* The tenants as the streams: those with nothing left are gone. */
+        bool    has[LOKI_MAX_TENANTS]  = { false };
+        uint8_t tmap[LOKI_MAX_TENANTS] = { 0 };
+        for (uint32_t s = 0; s < kept; s++)
+            has[ls->streams[s].tenant] = true;
+        uint32_t tkept = 0;
+        for (uint32_t t = 0; t < ls->tenant_count; t++) {
+            if (!has[t])
+                continue;
+            if (tkept != t)
+                memcpy(ls->tenants[tkept], ls->tenants[t], sizeof(ls->tenants[0]));
+            tmap[t] = (uint8_t)tkept++;
+        }
+        for (uint32_t s = 0; s < kept; s++)
+            ls->streams[s].tenant = tmap[ls->streams[s].tenant];
+        ls->tenant_count = tkept;
+        /* What went was of the stretch that was due. With all of that gone,
+         * what is left came in after it was found so, and waits from then. */
+        ls->due_count = ls->due_count > n ? ls->due_count - n : 0;
+        if (!ls->due_count && rest)
+            ls->first_added_ms = ls->due_ms;
+    }
+
     /* Appended again in order, which rewrites recs[], est[], sidx[] and
      * lcut[] with what they already hold and re-threads next[] behind them. */
     ls->rec_count = 0;
@@ -692,6 +803,21 @@ static void batch_settle(loki_sink *ls, uint32_t n)
  * the head record goes alone whatever the estimate says, because it is the
  * server's refusal of a push of it alone that settles whether it can be
  * carried, not an estimate against a ceiling a proxy may have lowered. */
+/* What a record is admitted at: its footprint, the bound on what an entry
+ * costs beyond it, and its pod's fields, which go on every entry of the
+ * file as structured metadata -- up to two and a half kilobytes of them,
+ * where the rest of an entry's metadata is a few hundred bytes. Left out,
+ * a push of short lines from such a pod comes to twice what it was
+ * admitted at. A field that is a stream label instead is counted here too:
+ * the estimate errs high. */
+static uint64_t entry_estimate(const loki_sink *ls, const record *r)
+{
+    uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
+    if (ls->structured_metadata)
+        est += r->src->fields_len + (uint64_t)r->src->field_count * LOKI_PAIR_FRAMING;
+    return est;
+}
+
 static uint32_t fitting_prefix(const loki_sink *ls)
 {
     uint64_t budget = ls->max_push_bytes > ls->label_bytes ? ls->max_push_bytes - ls->label_bytes
@@ -921,16 +1047,14 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
         /* The pod's own fields, on the same terms: one that label_fields
          * made a stream label is said there. Their names are plain and their
          * values clean (source_resolve_fields), so they go as they are. */
-        const char *fp    = r->src->fields;
-        uint32_t    fleft = r->src->field_count;
         const char *fname, *fval;
-        while (source_field_next(&fp, &fleft, &fname, &fval)) {
-            size_t nlen     = strlen(fname);
-            bool   promoted = false;
+        size_t      nlen, vlen;
+        for (uint32_t n = 0; source_field_at(r->src, n, &fname, &nlen, &fval, &vlen); n++) {
+            bool promoted = false;
             for (uint32_t f = 0; f < ls->label_field_count && !promoted; f++)
                 promoted = ls->label_field_lens[f] == nlen &&
                            memcmp(ls->label_fields[f], fname, nlen) == 0;
-            if (!promoted && !put_metadata_raw_to(&ls->id_memo, fname, nlen, fval, strlen(fval)))
+            if (!promoted && !put_metadata_raw_to(&ls->id_memo, fname, nlen, fval, vlen))
                 return false;
         }
         ls->id_src    = r->src;
@@ -1118,6 +1242,7 @@ static bool encode_push(loki_sink *ls)
     uint64_t total = ls->label_bytes;
     for (uint32_t i = 0; i < ls->send_count; i++)
         total += ls->est[i];
+    ls->push_est = total;
     /* The process's window, which no other stream has while this one is
      * written: see stream_window(). */
     buf *const w = stream_window();
@@ -1170,11 +1295,75 @@ static bool encode_push(loki_sink *ls)
  * ceiling has moved under it, and the head record alone at the least. False
  * when nothing is left to send, or the encoder failed and the batch went
  * with it. */
+/* One of the batch's arrays, its first `n` elements reordered: those marked
+ * first, then the rest, each in the order they had. */
+static void part_array(loki_sink *ls, void *arr, size_t elem, uint32_t n)
+{
+    char *in = arr, *out = ls->part_scratch;
+    char *a = out;
+    for (uint32_t i = 0; i < n; i++)
+        if (ls->part_mark[i]) {
+            memcpy(a, in + i * elem, elem);
+            a += elem;
+        }
+    for (uint32_t i = 0; i < n; i++)
+        if (!ls->part_mark[i]) {
+            memcpy(a, in + i * elem, elem);
+            a += elem;
+        }
+    memcpy(in, out, (size_t)n * elem);
+}
+
+/* With tenant_from: of the records that are due, those of the first one's
+ * tenant are brought to the front, in the order they had, and their number
+ * is the answer -- what one push can be of. The streams are threaded again
+ * behind the move. Without tenant_from the whole batch is one tenant's. */
+static uint32_t lead_of_one_tenant(loki_sink *ls)
+{
+    if (!ls->tenants)
+        return ls->rec_count;
+    if (ls->due_count == 0 || ls->due_count > ls->rec_count)
+        ls->due_count = ls->rec_count;
+
+    uint8_t  t     = ls->streams[ls->sidx[0]].tenant;
+    uint32_t lead  = 0;
+    bool     moved = false;
+    for (uint32_t i = 0; i < ls->due_count; i++) {
+        ls->part_mark[i] = ls->streams[ls->sidx[i]].tenant == t;
+        if (ls->part_mark[i])
+            moved |= i != lead++;
+    }
+    memcpy(ls->push_tenant, ls->tenants[t], sizeof(ls->push_tenant));
+    if (!moved)
+        return lead;
+
+    part_array(ls, ls->recs, sizeof(*ls->recs), ls->due_count);
+    part_array(ls, ls->est, sizeof(*ls->est), ls->due_count);
+    part_array(ls, ls->sidx, sizeof(*ls->sidx), ls->due_count);
+    part_array(ls, ls->lcut, sizeof(*ls->lcut), ls->due_count);
+
+    for (uint32_t s = 0; s < ls->stream_count; s++)
+        ls->streams[s].head = ls->streams[s].tail = -1;
+    for (uint32_t i = 0; i < ls->rec_count; i++) {
+        loki_stream *st = &ls->streams[ls->sidx[i]];
+        ls->next[i]     = -1;
+        if (st->tail < 0)
+            st->head = (int)i;
+        else
+            ls->next[st->tail] = (int)i;
+        st->tail = (int)i;
+    }
+    return lead;
+}
+
 static bool cut_push(loki_sink *ls)
 {
     if (ls->rec_count == 0)
         return false;
+    uint32_t lead  = lead_of_one_tenant(ls);
     ls->send_count = fitting_prefix(ls);
+    if (ls->send_count > lead)
+        ls->send_count = lead;
 
     if (!encode_push(ls)) {
         log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
@@ -1206,7 +1395,9 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
 
     hdrs[nh++] = (http_header){ "Content-Type", "application/x-protobuf" };
     hdrs[nh++] = (http_header){ "Content-Encoding", "snappy" };
-    if (ls->tenant)
+    if (ls->tenants)
+        hdrs[nh++] = (http_header){ "X-Scope-OrgID", ls->push_tenant };
+    else if (ls->tenant)
         hdrs[nh++] = (http_header){ "X-Scope-OrgID", ls->tenant };
 
     ls->state    = LOKI_INFLIGHT;
@@ -1469,6 +1660,15 @@ static void loki_done(void *ud, const http_response *r)
         uint64_t next  = limit ? limit - limit / 4 : push / 2;
         if (next >= push)
             next = push - push / 4; /* below the push that was refused, whatever the body said */
+        /* The ceiling is held against what records are admitted at, and
+         * this push came to more than it was admitted at: its records were
+         * taken into the batch before their pod's fields grew. By its
+         * estimate it is under any ceiling the refusal could name, and no
+         * prefix of it would be shorter. So the ceiling comes down in the
+         * estimate's own measure, as far below what the push was admitted
+         * at as `next` is below what it came to. */
+        if (ls->push_est && ls->push_est < push)
+            next = next * ls->push_est / push;
 
         uint32_t sent  = ls->send_count;
         bool     recut = false;
@@ -1566,7 +1766,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         if (!r)
             break;
 
-        uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
+        uint64_t est = entry_estimate(ls, r);
         if (ls->max_push_said && est > ls->max_push_said) {
             /* No push can carry it: Loki has said what it takes, and this is
              * more. Neither max_push_bytes nor a ceiling lowered by a refusal
@@ -1660,7 +1860,16 @@ static bool loki_tick(sink *s, uint64_t now_ms)
     bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
                 ls->est_bytes >= ls->max_push_bytes || ls->est_full || ls->streams_full ||
                 ls->flush_now;
-    if (!full && now_ms - ls->first_added_ms < ls->batch_timeout_ms) {
+    /* While part of a batch is still going, a tenant a push, the clock is
+     * that part's: what has come in behind it is not old for its being. */
+    bool due = full ||
+               (!ls->due_count && now_ms - ls->first_added_ms >= ls->batch_timeout_ms);
+    if (ls->tenants && due) {
+        /* All of it goes now, a tenant a push. */
+        ls->due_count = ls->rec_count;
+        ls->due_ms    = now_ms;
+    }
+    if (!due && !ls->due_count) {
         /* Wait for the rest of the batch, but not indefinitely. */
         arm_timer(ls, ls->batch_timeout_ms - (now_ms - ls->first_added_ms));
         return false;
@@ -1704,6 +1913,10 @@ static void loki_destroy(sink *s)
     free(ls->lcut);
     free(ls->fcut);
     free(ls->tenant);
+    free(ls->tenant_field);
+    free(ls->tenants);
+    free(ls->part_scratch);
+    free(ls->part_mark);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
     buf_free(&ls->packed);
@@ -1764,6 +1977,19 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
              ls->batch_entries);
     if (ls->stream_count > LOKI_MAX_STREAMS)
         FAIL("%u streams", ls->stream_count);
+    if (ls->tenant_count > LOKI_MAX_TENANTS || (!ls->tenants && ls->tenant_count))
+        FAIL("%u tenants", ls->tenant_count);
+    if (ls->due_count > ls->rec_count || (!ls->tenants && ls->due_count))
+        FAIL("%u record(s) due of %u", ls->due_count, ls->rec_count);
+    for (uint32_t si = 0; ls->tenants && si < ls->stream_count; si++)
+        if (ls->streams[si].tenant >= ls->tenant_count)
+            FAIL("stream %u is of tenant %u of %u", si, ls->streams[si].tenant,
+                 ls->tenant_count);
+    /* The push in hand is of one tenant, the one it is sent under. */
+    for (uint32_t i = 0; ls->tenants && i < ls->send_count; i++)
+        if (strcmp(ls->tenants[ls->streams[ls->sidx[i]].tenant], ls->push_tenant) != 0)
+            FAIL("record %u of a push under \"%s\" is of tenant \"%s\"", i, ls->push_tenant,
+                 ls->tenants[ls->streams[ls->sidx[i]].tenant]);
 
     uint64_t labels = 0, est_sum = 0, footprint = 0;
     uint32_t threaded = 0;
@@ -1914,6 +2140,24 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
 
     if (sc->tenant && !(ls->tenant = strdup(sc->tenant)))
         goto fail;
+    if (sc->tenant_from) {
+        if (!ls->tenant) {
+            log_error("sink %s: tenant_from needs tenant, for the records that have none",
+                      sc->name);
+            goto fail;
+        }
+        ls->tenant_ns = strcmp(sc->tenant_from, "namespace") == 0;
+        if (!ls->tenant_ns) {
+            if (!(ls->tenant_field = strdup(sc->tenant_from)))
+                goto fail;
+            ls->tenant_field_len = strlen(ls->tenant_field);
+        }
+        ls->tenants      = calloc(LOKI_MAX_TENANTS, sizeof(*ls->tenants));
+        ls->part_scratch = calloc(sc->batch_entries, sizeof(*ls->recs));
+        ls->part_mark    = calloc(sc->batch_entries, sizeof(*ls->part_mark));
+        if (!ls->tenants || !ls->part_scratch || !ls->part_mark)
+            goto fail;
+    }
 
     ls->recs = calloc(sc->batch_entries, sizeof(*ls->recs));
     ls->next = calloc(sc->batch_entries, sizeof(*ls->next));
@@ -1991,6 +2235,10 @@ fail:
     free(ls->lcut);
     free(ls->fcut);
     free(ls->tenant);
+    free(ls->tenant_field);
+    free(ls->tenants);
+    free(ls->part_scratch);
+    free(ls->part_mark);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
     free(ls);

@@ -539,6 +539,28 @@ static uint32_t fake_generation(void *ud)
     return ((fake_cache *)ud)->generation;
 }
 
+/* The labels of the pod's namespace are the keys that start "ns:", and are
+ * known when the cache says so. */
+static bool g_ns_known;
+
+static bool fake_ns_known(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_ns_known;
+}
+
+static const char *fake_ns_label(void *ud, const pod_identity *id, const char *key)
+{
+    fake_cache *f = ud;
+    (void)id;
+    for (unsigned i = 0; i < f->count; i++) {
+        if (strncmp(f->keys[i], "ns:", 3) == 0 && strcmp(f->keys[i] + 3, key) == 0)
+            return f->vals[i];
+    }
+    return nullptr;
+}
+
 /* Two enrich.workload settings that disagree about which label names the
  * application, so that a configuration change is visible in the result. */
 static const label_fallbacks FB_APP[WL_COUNT] = {
@@ -649,6 +671,113 @@ static const char *field_of(const source *s, const char *name)
     return v ? v : "(none)";
 }
 
+/* A field read from the namespace's labels: after the pod's own labels and
+ * annotations, when the namespace is known, and never from a pod label of
+ * the same key. */
+static void test_pod_fields_from_the_namespace(void)
+{
+    static const pod_field NS_FIELDS[] = {
+        { .name = "tenant", .namespace_labels = { { "example.com/tenant", "tenant" }, 2 } },
+        { .name             = "team",
+          .labels           = { { "team" }, 1 },
+          .namespace_labels = { { "team" }, 1 } },
+    };
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 1,
+                     .known      = true,
+                     .keys       = { "tenant", "ns:tenant", "ns:team" },
+                     .vals       = { "the-pods-own", "acme", "platform" },
+                     .count      = 3 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .annotation = fake_annotation,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    /* Nothing to ask the namespace with: neither field has a value. */
+    source_resolve_fields(s, &m, NS_FIELDS, _Countof(NS_FIELDS), 1);
+    CHECK_U64(s->field_count, 0);
+
+    /* Asked, and not known yet. */
+    m.namespace_known = fake_ns_known;
+    m.namespace_label = fake_ns_label;
+    g_ns_known        = false;
+    f.generation      = 2;
+    source_resolve_fields(s, &m, NS_FIELDS, _Countof(NS_FIELDS), 1);
+    CHECK_U64(s->field_count, 0);
+
+    g_ns_known   = true;
+    f.generation = 3;
+    uint64_t serial = s->serial;
+    source_resolve_fields(s, &m, NS_FIELDS, _Countof(NS_FIELDS), 1);
+    CHECK_U64(s->field_count, 2);
+    CHECK_STR(field_of(s, "tenant"), "acme");
+    CHECK_STR(field_of(s, "team"), "platform");
+    CHECK(s->serial != serial);
+
+    /* The pod's own label comes first where the field names one. */
+    f.keys[0]    = "team";
+    f.vals[0]    = "checkout";
+    f.generation = 4;
+    source_resolve_fields(s, &m, NS_FIELDS, _Countof(NS_FIELDS), 1);
+    CHECK_STR(field_of(s, "team"), "checkout");
+    CHECK_STR(field_of(s, "tenant"), "acme");
+
+    source_release(s);
+}
+
+/* A file whose pod the cache can no longer answer for keeps what it was
+ * told -- of the fields there still are. One a reload took out of the
+ * configuration is no field of any file's from then on, whether or not its
+ * pod can be asked. */
+static void test_pod_fields_follow_the_configuration_without_the_pod(void)
+{
+    static const pod_field BOTH[] = {
+        { .name = "version", .labels = { { "version" }, 1 } },
+        { .name = "team", .labels = { { "team" }, 1 } },
+    };
+    static const pod_field TEAM_ONLY[] = {
+        { .name = "team", .labels = { { "team" }, 1 } },
+    };
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 1,
+                     .known      = true,
+                     .keys       = { "version", "team" },
+                     .vals       = { "1.4.2", "payments" },
+                     .count      = 2 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .annotation = fake_annotation,
+                     .generation = fake_generation,
+                     .ud         = &f };
+    source_resolve_fields(s, &m, BOTH, _Countof(BOTH), 1);
+    CHECK_U64(s->field_count, 2);
+
+    /* The pod is let go of, and nothing else changes: the file says what it
+     * said. */
+    f.known      = false;
+    f.generation = 2;
+    uint64_t serial = s->serial;
+    source_resolve_fields(s, &m, BOTH, _Countof(BOTH), 1);
+    CHECK_U64(s->field_count, 2);
+    CHECK(s->serial == serial);
+
+    /* A reload has no `version` any more. */
+    source_resolve_fields(s, &m, TEAM_ONLY, _Countof(TEAM_ONLY), 2);
+    CHECK_U64(s->field_count, 1);
+    CHECK_STR(field_of(s, "version"), "(none)");
+    CHECK_STR(field_of(s, "team"), "payments");
+    CHECK(s->serial != serial);
+
+    /* And once more changes nothing. */
+    serial = s->serial;
+    source_resolve_fields(s, &m, TEAM_ONLY, _Countof(TEAM_ONLY), 2);
+    CHECK_U64(s->field_count, 1);
+    CHECK(s->serial == serial);
+
+    source_release(s);
+}
+
 /* A file carries the fields its pod has something for, from the first place
  * named that has it, and its records are encoded again when one changes --
  * and only then. */
@@ -685,16 +814,20 @@ static void test_pod_fields_resolve(void)
     serial = s->serial;
 
     /* In the order they were configured, for whoever walks them. */
-    const char *p = s->fields, *k, *v;
-    uint32_t    left = s->field_count;
-    CHECK(source_field_next(&p, &left, &k, &v));
+    const char *k, *v;
+    size_t      kl, vl;
+    CHECK(source_field_at(s, 0, &k, &kl, &v, &vl));
     CHECK_STR(k, "version");
-    CHECK(source_field_next(&p, &left, &k, &v));
+    CHECK_U64(kl, 7);
+    CHECK_U64(vl, strlen(v));
+    CHECK(source_field_at(s, 1, &k, &kl, &v, &vl));
     CHECK_STR(k, "commit");
-    CHECK(source_field_next(&p, &left, &k, &v));
+    CHECK(source_field_at(s, 2, &k, &kl, &v, &vl));
     CHECK_STR(k, "team");
+    CHECK_U64(kl, 4);
     CHECK_STR(v, "payments");
-    CHECK(!source_field_next(&p, &left, &k, &v));
+    CHECK_U64(vl, 8);
+    CHECK(!source_field_at(s, 3, &k, &kl, &v, &vl));
 
     /* Nothing has moved, so nothing is asked. */
     f.vals[0] = "changed-underneath";
@@ -1292,6 +1425,9 @@ void suite_source(void)
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
     test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
     test_run("source/pod-fields-resolve", test_pod_fields_resolve);
+    test_run("source/pod-fields-from-the-namespace", test_pod_fields_from_the_namespace);
+    test_run("source/pod-fields-follow-the-configuration-without-the-pod",
+             test_pod_fields_follow_the_configuration_without_the_pod);
     test_run("source/pod-fields-reresolve-on-reload", test_pod_fields_reresolve_on_reload);
     test_run("source/pod-field-values-are-made-safe", test_pod_field_values_are_made_safe);
     test_run("source/label-values-never-empty", test_label_values_never_empty);

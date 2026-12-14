@@ -1622,7 +1622,7 @@ static void test_what_is_cut_is_chosen(void)
 {
     metrics_reset();
     podcache_config cfg = { .max_labels_per_pod = 32, .max_pods = 16, .track_node = true,
-                            .keep_annotation = "logagent.dev/sinks" };
+                            .keep_first = "logagent.dev/sinks" };
     podcache       *pc  = podcache_new(&cfg);
     CHECK(pc != nullptr);
     if (!pc)
@@ -1718,7 +1718,7 @@ static void test_what_is_cut_is_chosen(void)
 static void test_the_kept_annotation_can_change(void)
 {
     podcache_config cfg = { .max_labels_per_pod = 4, .max_pods = 16,
-                            .keep_annotation = "logagent.dev/sinks" };
+                            .keep_first = "logagent.dev/sinks" };
     podcache       *pc  = podcache_new(&cfg);
     CHECK(pc != nullptr);
     if (!pc)
@@ -1743,19 +1743,20 @@ static void test_the_kept_annotation_can_change(void)
     uint32_t g1 = m.generation(m.ud);
 
     /* The same name, or none twice, is no change. */
-    CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks"));
+    CHECK(podcache_keep_first(pc, "logagent.dev/sinks") == 0);
 
+    /* No memory is not "no change": whoever asked is told, and asks again. */
     if (memstat_can_fail()) {
         uint64_t failed = memstat_failed();
         memstat_fail_size(sizeof("route"));
-        CHECK(!podcache_keep_annotation(pc, "route"));
+        CHECK(podcache_keep_first(pc, "route") < 0);
         memstat_fail_size(0);
         CHECK_U64(memstat_failed(), failed + 1);
-        CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks")); /* still the old one */
+        CHECK(podcache_keep_first(pc, "logagent.dev/sinks") == 0); /* still the old one */
     }
 
-    CHECK(podcache_keep_annotation(pc, "route"));
-    CHECK(!podcache_keep_annotation(pc, "route"));
+    CHECK(podcache_keep_first(pc, "route") == 1);
+    CHECK(podcache_keep_first(pc, "route") == 0);
     /* Nothing held changes until the pod is stored again. */
     CHECK_U64(m.generation(m.ud), g1);
     CHECK(podcache_put(pc, v));
@@ -1764,8 +1765,8 @@ static void test_the_kept_annotation_can_change(void)
     CHECK_STR(route ? route : "", "cheap");
 
     /* Several, one a line: each is kept, where the pod has it. */
-    CHECK(podcache_keep_annotation(pc, "logagent.dev/sinks\nabsent\nroute"));
-    CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks\nabsent\nroute"));
+    CHECK(podcache_keep_first(pc, "logagent.dev/sinks\nabsent\nroute") == 1);
+    CHECK(podcache_keep_first(pc, "logagent.dev/sinks\nabsent\nroute") == 0);
     CHECK(podcache_put(pc, v));
     route = m.annotation(m.ud, &id, "route");
     CHECK_STR(route ? route : "", "cheap");
@@ -1773,21 +1774,504 @@ static void test_the_kept_annotation_can_change(void)
     CHECK(m.annotation(m.ud, &id, "a/3") != nullptr); /* one kept, and three of the four */
     CHECK(m.annotation(m.ud, &id, "a/4") == nullptr);
     /* A line is a whole name: "rout" is not one of them. */
-    CHECK(podcache_keep_annotation(pc, "rout\nroute2"));
+    CHECK(podcache_keep_first(pc, "rout\nroute2") == 1);
     CHECK(podcache_put(pc, v));
     CHECK(m.annotation(m.ud, &id, "route") == nullptr);
 
-    CHECK(podcache_keep_annotation(pc, ""));
-    CHECK(!podcache_keep_annotation(pc, nullptr));
+    CHECK(podcache_keep_first(pc, "") == 1);
+    CHECK(podcache_keep_first(pc, nullptr) == 0);
 
     arena_free(&a);
     podcache_free(pc);
 }
 
+/* ------------------------------------------------------------ namespaces -- */
+
+static json_value *ns_obj(arena *a, const char *uid, const char *name, const char *rv,
+                          const char *labels)
+{
+    char text[512];
+    snprintf(text, sizeof(text),
+             "{\"metadata\":{\"uid\":\"%s\",\"name\":\"%s\",\"resourceVersion\":\"%s\","
+             "\"labels\":%s}}",
+             uid, name, rv, labels);
+    return pod_text(a, text);
+}
+
+/* What the configuration reads by name is kept of a pod's labels as it is of
+ * its annotations, and of its namespace's labels: a pod with more labels
+ * than are kept -- a platform's, an operator's, each of them unremarkable --
+ * still says the version its records carry, wherever that sorts. Four are
+ * kept here; five stand ahead of each name. */
+static void test_a_label_that_is_read_is_kept(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+#define FIVE_AHEAD "\"a1\":\"x\",\"a2\":\"x\",\"a3\":\"x\",\"a4\":\"x\",\"a5\":\"x\""
+    static const char POD[] =
+        "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+        "\"resourceVersion\":\"1\",\"labels\":{" FIVE_AHEAD ",\"version\":\"1.4.2\"}},"
+        "\"namespaceLabels\":{" FIVE_AHEAD ",\"team\":\"payments\"}}";
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+
+    /* An agent's cache under a control plane: the pod says its namespace's
+     * labels itself. */
+    podcache_config cfg = { .max_labels_per_pod = 4, .max_pods = 16,
+                            .keep_first = "team\nversion" };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (pc) {
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+        CHECK(podcache_put(pc, pod_text(&a, POD)));
+        const char *v = m.label(m.ud, &id, "version");
+        CHECK_STR(v ? v : "(cut)", "1.4.2");
+        CHECK(m.label(m.ud, &id, "a3") != nullptr); /* and three of the others */
+        CHECK(m.label(m.ud, &id, "a4") == nullptr);
+        v = m.namespace_label ? m.namespace_label(m.ud, &id, "team") : nullptr;
+        CHECK_STR(v ? v : "(cut)", "payments");
+        podcache_free(pc);
+    }
+
+    /* One that is told its namespaces: the namespace's own labels. */
+    cfg.namespaces = true;
+    pc             = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (pc) {
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+        CHECK(podcache_namespace_put(
+            pc, ns_obj(&a, UUID_B, "prod", "1", "{" FIVE_AHEAD ",\"team\":\"payments\"}")));
+        podcache_namespace_set_synced(pc);
+        CHECK(podcache_put(pc, pod_text(&a, POD)));
+        const char *v = m.namespace_label(m.ud, &id, "team");
+        CHECK_STR(v ? v : "(cut)", "payments");
+        podcache_free(pc);
+    }
+#undef FIVE_AHEAD
+    arena_free(&a);
+}
+
+/* No memory for what a pod says is not a pod that says nothing. A pod stored
+ * with its labels lost to a failed allocation is one a label rule no longer
+ * matches and one whose "ship nowhere" was never said: its lines are dropped
+ * or shipped on the strength of nothing. So a pod is stored whole or not at
+ * all -- not heard of yet, which everything that asks knows how to wait for,
+ * or what it was before. Every allocation of a store is made to fail in
+ * turn; a namespace's the same. */
+static void test_a_pod_is_stored_whole_or_not_at_all(void)
+{
+    if (!memstat_can_fail())
+        return;
+    arena a;
+    arena_init(&a, 1 << 16);
+#define POD_SAYING(rv, version)                                                                   \
+    "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","            \
+    "\"resourceVersion\":\"" rv "\",\"labels\":{\"app\":\"checkout\",\"version\":\"" version      \
+    "\"},\"annotations\":{\"logagent.dev/sinks\":\"none\"},"                                      \
+    "\"ownerReferences\":[{\"kind\":\"StatefulSet\",\"name\":\"api\",\"controller\":true}]},"     \
+    "\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\"}]},"                     \
+    "\"status\":{\"podIP\":\"10.0.0.1\",\"containerStatuses\":[{\"name\":\"app\","                \
+    "\"restartCount\":2,\"state\":{\"terminated\":{}}}]},"                                        \
+    "\"namespaceLabels\":{\"team\":\"payments\"}}"
+    const json_value *one = pod_text(&a, POD_SAYING("1", "1.4.2"));
+    const json_value *two = pod_text(&a, POD_SAYING("2", "1.5.0"));
+#undef POD_SAYING
+    CHECK(one != nullptr && two != nullptr);
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+    id.container    = (char *)"app";
+
+    bool new_done = false, known_done = false;
+    for (uint64_t k = 1; k < 200 && !(new_done && known_done) && one && two; k++) {
+        podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 16, .track_node = true,
+                                .keep_first = "logagent.dev/sinks" };
+        podcache       *pc  = podcache_new(&cfg);
+        CHECK(pc != nullptr);
+        if (!pc)
+            break;
+        podcache_set_synced(pc, true);
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+
+        /* A pod not heard of before. */
+        uint64_t failed = memstat_failed();
+        memstat_fail_nth(k);
+        bool stored = podcache_put(pc, one);
+        memstat_fail_nth(0);
+        new_done = memstat_failed() == failed;
+        const char *said[5];
+        if (m.known(m.ud, &id)) {
+            said[0] = m.label(m.ud, &id, "app");
+            said[1] = m.label(m.ud, &id, "version");
+            said[2] = m.annotation(m.ud, &id, "logagent.dev/sinks");
+            said[3] = m.owner(m.ud, &id);
+            said[4] = m.namespace_label(m.ud, &id, "team");
+            CHECK_STR(said[0] ? said[0] : "(none)", "checkout");
+            CHECK_STR(said[1] ? said[1] : "(none)", "1.4.2");
+            CHECK_STR(said[2] ? said[2] : "(none)", "none");
+            CHECK_STR(said[3] ? said[3] : "(none)", "StatefulSet/api");
+            CHECK_STR(said[4] ? said[4] : "(none)", "payments");
+            CHECK(m.finished(m.ud, &id, 2));
+            const pod_entry *e = podcache_node_first(pc, "node-a");
+            CHECK(e != nullptr && e->container_count == 1);
+        } else {
+            CHECK(!stored);
+        }
+        if (new_done)
+            CHECK(stored);
+
+        /* One that is known, saying something new: what it said or what it
+         * says, all of it. */
+        CHECK(podcache_put(pc, one));
+        failed = memstat_failed();
+        memstat_fail_nth(k);
+        stored = podcache_put(pc, two);
+        memstat_fail_nth(0);
+        known_done = memstat_failed() == failed;
+        CHECK(m.known(m.ud, &id));
+        said[0] = m.label(m.ud, &id, "app");
+        said[1] = m.label(m.ud, &id, "version");
+        said[2] = m.annotation(m.ud, &id, "logagent.dev/sinks");
+        said[3] = m.owner(m.ud, &id);
+        said[4] = m.namespace_label(m.ud, &id, "team");
+        CHECK_STR(said[0] ? said[0] : "(none)", "checkout");
+        CHECK_STR(said[1] ? said[1] : "(none)", stored ? "1.5.0" : "1.4.2");
+        CHECK_STR(said[2] ? said[2] : "(none)", "none");
+        CHECK_STR(said[3] ? said[3] : "(none)", "StatefulSet/api");
+        CHECK_STR(said[4] ? said[4] : "(none)", "payments");
+        CHECK(m.finished(m.ud, &id, 2));
+        const pod_entry *e = podcache_node_first(pc, "node-a");
+        CHECK(e != nullptr && e->container_count == 1 && e->name != nullptr);
+        if (known_done)
+            CHECK(stored);
+        podcache_free(pc);
+    }
+    CHECK(new_done && known_done);
+
+    /* A namespace: its labels, or not known. */
+    const json_value *ns1 = ns_obj(&a, UUID_B, "prod", "1", "{\"team\":\"payments\"}");
+    const json_value *ns2 = ns_obj(&a, UUID_B, "prod", "2", "{\"team\":\"platform\"}");
+    const json_value *bare = pod_text(
+        &a, "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+            "\"resourceVersion\":\"1\"}}");
+    new_done = known_done = false;
+    for (uint64_t k = 1; k < 200 && !(new_done && known_done) && ns1 && ns2 && bare; k++) {
+        podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 16, .namespaces = true };
+        podcache       *pc  = podcache_new(&cfg);
+        CHECK(pc != nullptr);
+        if (!pc)
+            break;
+        podcache_set_synced(pc, true);
+        pod_meta m;
+        podcache_pod_meta(pc, &m);
+        CHECK(podcache_put(pc, bare));
+        podcache_namespace_set_synced(pc);
+
+        uint64_t failed = memstat_failed();
+        memstat_fail_nth(k);
+        bool stored = podcache_namespace_put(pc, ns1);
+        memstat_fail_nth(0);
+        new_done = memstat_failed() == failed;
+        const char *team = m.namespace_label(m.ud, &id, "team");
+        if (m.namespace_known(m.ud, &id))
+            CHECK_STR(team ? team : "(none)", "payments");
+        else
+            CHECK(!stored);
+        if (new_done)
+            CHECK(stored);
+
+        CHECK(podcache_namespace_put(pc, ns1));
+        failed = memstat_failed();
+        memstat_fail_nth(k);
+        stored = podcache_namespace_put(pc, ns2);
+        memstat_fail_nth(0);
+        known_done = memstat_failed() == failed;
+        CHECK(m.namespace_known(m.ud, &id));
+        team = m.namespace_label(m.ud, &id, "team");
+        CHECK_STR(team ? team : "(none)", stored ? "platform" : "payments");
+        if (known_done)
+            CHECK(stored);
+        podcache_free(pc);
+    }
+    CHECK(new_done && known_done);
+    arena_free(&a);
+}
+
+static podcache *fresh_with_namespaces(void)
+{
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 16, .namespaces = true };
+    return podcache_new(&cfg);
+}
+
+static uint32_t g_upserts;
+static char     g_upsert_uid[64];
+
+static void count_upserts(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+{
+    (void)ud;
+    (void)prev_node;
+    if (op == PODCACHE_UPSERT) {
+        g_upserts++;
+        snprintf(g_upsert_uid, sizeof(g_upsert_uid), "%s", e->uid);
+    }
+}
+
+/* A pod has its namespace's labels: whichever of the two is heard of first,
+ * and again when the namespace's change. A pod whose namespace has not been
+ * heard of has none that are known, which is not the same as having none. */
+static void test_a_pod_has_its_namespaces_labels(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh_with_namespaces();
+    CHECK(pc != nullptr);
+    if (!pc) {
+        arena_free(&a);
+        return;
+    }
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK(m.namespace_known != nullptr && m.namespace_label != nullptr);
+    pod_identity web  = id_of("shop", "web-0", UUID_A);
+    pod_identity db   = id_of("data", "db-0", UUID_B);
+    pod_identity late = id_of("shop", "web-1", UUID_C);
+
+    /* The pod first: its namespace is not known yet. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "5", "{\"app\":\"web\"}", nullptr,
+                               nullptr)));
+    CHECK(m.known(m.ud, &web));
+    CHECK(!m.namespace_known(m.ud, &web));
+    CHECK(m.namespace_label(m.ud, &web, "team") == nullptr);
+
+    /* Then the namespace, in a list that is not complete yet: the pods wait
+     * for the whole of it, and are given theirs in one pass when it is. */
+    g_upserts = 0;
+    podcache_set_observer(pc, count_upserts, nullptr);
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "3",
+                                            "{\"team\":\"store\",\"env\":\"prod\"}")));
+    CHECK(!podcache_namespace_synced(pc));
+    CHECK(!m.namespace_known(m.ud, &web));
+    CHECK_U64(g_upserts, 0);
+    podcache_namespace_set_synced(pc);
+    CHECK(podcache_namespace_synced(pc));
+    /* The pod has its labels, and that is a change. */
+    CHECK(m.namespace_known(m.ud, &web));
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "store");
+    CHECK_STR(m.namespace_label(m.ud, &web, "env"), "prod");
+    CHECK(m.namespace_label(m.ud, &web, "app") == nullptr);
+    CHECK(m.generation(m.ud) != gen);
+    CHECK_U64(g_upserts, 1);
+    CHECK_STR(g_upsert_uid, UUID_A);
+    CHECK_U64(podcache_namespace_count(pc), 1);
+
+    /* The namespace first: a pod put after it has them from the start. */
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "4", "{}")));
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "6", nullptr, nullptr, nullptr)));
+    CHECK(m.namespace_known(m.ud, &db));
+    CHECK(m.namespace_label(m.ud, &db, "team") == nullptr);
+    CHECK(podcache_put(pc, pod(&a, UUID_C, "shop", "web-1", "7", nullptr, nullptr, nullptr)));
+    CHECK_STR(m.namespace_label(m.ud, &late, "team"), "store");
+
+    /* Said again as it was -- a relist, a status -- nothing moves and nobody
+     * is told. */
+    gen       = m.generation(m.ud);
+    g_upserts = 0;
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "8",
+                                            "{\"team\":\"store\",\"env\":\"prod\"}")));
+    CHECK_U64(m.generation(m.ud), gen);
+    CHECK_U64(g_upserts, 0);
+    /* And a pod put again without a word of its namespace keeps them. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "9", "{\"app\":\"web2\"}", nullptr,
+                               nullptr)));
+    CHECK_STR(m.label(m.ud, &web, "app"), "web2");
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "store");
+
+    /* Relabelled: both of its pods, and only they, change. */
+    gen       = m.generation(m.ud);
+    g_upserts = 0;
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "10", "{\"team\":\"retail\"}")));
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
+    CHECK_STR(m.namespace_label(m.ud, &late, "team"), "retail");
+    CHECK(m.namespace_label(m.ud, &web, "env") == nullptr);
+    CHECK(m.namespace_label(m.ud, &db, "team") == nullptr);
+    CHECK(m.generation(m.ud) != gen);
+    CHECK_U64(g_upserts, 2);
+
+    /* A list without it: the namespace is gone from the table, and one
+     * newer than the list is not. Its pods keep what they had. */
+    podcache_namespace_mark_unseen(pc);
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "4", "{}")));
+    podcache_namespace_sweep(pc, 9);
+    CHECK_U64(podcache_namespace_count(pc), 2); /* shop is at 10, the list at 9 */
+    podcache_namespace_mark_unseen(pc);
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "4", "{}")));
+    podcache_namespace_sweep(pc, UINT64_MAX);
+    CHECK_U64(podcache_namespace_count(pc), 1);
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
+    /* Deleted by its UID, and made again under its name. */
+    podcache_namespace_remove(pc, "ns-2");
+    CHECK_U64(podcache_namespace_count(pc), 0);
+    CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-3", "data", "12", "{\"team\":\"dba\"}")));
+    CHECK_STR(m.namespace_label(m.ud, &db, "team"), "dba");
+
+    /* Said complete again, as after every list: nothing to do. */
+    gen       = m.generation(m.ud);
+    g_upserts = 0;
+    podcache_namespace_set_synced(pc);
+    CHECK_U64(m.generation(m.ud), gen);
+    CHECK_U64(g_upserts, 0);
+
+    podcache_set_observer(pc, nullptr, nullptr);
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+static bool g_ns_written;
+
+static void write_ns_labels(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+{
+    (void)op;
+    (void)prev_node;
+    buf_reset(ud);
+    g_ns_written = podcache_write_namespace_labels(ud, e) == 0;
+}
+
+/* A cache that is not told the namespaces -- an agent's, behind a control
+ * plane -- has a namespace's labels from the pod it is sent, and from what
+ * it wrote down when it last ran. A pod that says nothing of them is one
+ * whose are unknown: the control plane does not watch namespaces. */
+static void test_namespace_labels_travel_with_the_pod(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *cp    = fresh_with_namespaces();
+    podcache *agent = fresh(false);
+    podcache *back  = fresh(false);
+    CHECK(cp != nullptr && agent != nullptr && back != nullptr);
+    if (!cp || !agent || !back) {
+        podcache_free(cp);
+        podcache_free(agent);
+        podcache_free(back);
+        arena_free(&a);
+        return;
+    }
+    /* A cache that is told none has nothing to wait for. */
+    CHECK(podcache_namespace_synced(agent));
+    CHECK(!podcache_namespace_put(agent, ns_obj(&a, "ns-1", "shop", "3", "{}")));
+
+    CHECK(podcache_namespace_put(cp, ns_obj(&a, "ns-1", "shop", "3",
+                                            "{\"team\":\"st\\\"ore\"}")));
+    buf b = BUF_INIT, none = BUF_INIT;
+    podcache_set_observer(cp, write_ns_labels, &b);
+    CHECK(podcache_put(cp, pod(&a, UUID_A, "shop", "web-0", "5", "{\"app\":\"web\"}", nullptr,
+                               nullptr)));
+    podcache_set_observer(cp, write_ns_labels, &none);
+    CHECK(podcache_put(cp, pod(&a, UUID_B, "other", "x-0", "6", nullptr, nullptr, nullptr)));
+    podcache_set_observer(cp, nullptr, nullptr);
+
+    /* What the control plane writes of each, as an agent reads it. */
+    podcache_set_synced(agent, true);
+    pod_meta m;
+    podcache_pod_meta(agent, &m);
+    pod_identity web = id_of("shop", "web-0", UUID_A);
+    pod_identity x   = id_of("other", "x-0", UUID_B);
+    CHECK(g_ns_written);
+    CHECK(b.len > 20 && memcmp(b.p, ",\"namespaceLabels\":{", 20) == 0);
+    char frame[512];
+    snprintf(frame, sizeof(frame),
+             "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"shop\",\"name\":\"web-0\","
+             "\"resourceVersion\":\"5\"}%.*s}",
+             (int)b.len, b.p);
+    CHECK(podcache_put(agent, pod_text(&a, frame)));
+    CHECK(m.namespace_known(m.ud, &web));
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "st\"ore");
+    CHECK_U64(none.len, 0); /* its namespace is not known: nothing is said */
+    CHECK(podcache_put(agent, pod(&a, UUID_B, "other", "x-0", "6", nullptr, nullptr, nullptr)));
+    CHECK(m.known(m.ud, &x));
+    CHECK(!m.namespace_known(m.ud, &x));
+
+    /* The same pod again with other labels of its namespace, at the version
+     * it had: the pod did not change, what it is sent with did. */
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_put(agent,
+                       pod_text(&a, "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"shop\","
+                                    "\"name\":\"web-0\",\"resourceVersion\":\"5\"},"
+                                    "\"namespaceLabels\":{\"team\":\"retail\"}}")));
+    CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
+    CHECK(m.generation(m.ud) != gen);
+    /* And without them: they are not known any more. */
+    CHECK(podcache_put(agent, pod(&a, UUID_A, "shop", "web-0", "5", nullptr, nullptr, nullptr)));
+    CHECK(!m.namespace_known(m.ud, &web));
+    CHECK(podcache_put(agent,
+                       pod_text(&a, "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"shop\","
+                                    "\"name\":\"web-0\",\"resourceVersion\":\"5\"},"
+                                    "\"namespaceLabels\":{\"team\":\"retail\"}}")));
+
+    /* Written down and taken back, by an agent and by one that is told the
+     * namespaces itself and has not been yet. */
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(agent, &saved) == 0);
+    podcache_set_in_use(back, files_read, nullptr);
+    g_read = true;
+    CHECK_U64(podcache_recall(back, saved.p, saved.len), 2);
+    podcache_know_recalled(back);
+    pod_meta mb;
+    podcache_pod_meta(back, &mb);
+    CHECK(mb.namespace_known(mb.ud, &web));
+    CHECK_STR(mb.namespace_label(mb.ud, &web, "team"), "retail");
+    CHECK(!mb.namespace_known(mb.ud, &x));
+
+    podcache *direct = fresh_with_namespaces();
+    CHECK(direct != nullptr);
+    if (direct) {
+        podcache_set_in_use(direct, files_read, nullptr);
+        CHECK_U64(podcache_recall(direct, saved.p, saved.len), 2);
+        podcache_set_synced(direct, true);
+        pod_meta md;
+        podcache_pod_meta(direct, &md);
+        /* Listed by the apiserver, which says nothing of namespaces: what
+         * was written down stands until the namespace itself is heard. */
+        CHECK(podcache_put(direct, pod(&a, UUID_A, "shop", "web-0", "9", nullptr, nullptr,
+                                       nullptr)));
+        CHECK(md.namespace_known(md.ud, &web));
+        CHECK_STR(md.namespace_label(md.ud, &web, "team"), "retail");
+        /* The namespace as it was written down: the pod gives up its own
+         * copy for the namespace's, and nothing has changed. */
+        uint32_t dgen = md.generation(md.ud);
+        CHECK(podcache_namespace_put(direct, ns_obj(&a, "ns-1", "shop", "11",
+                                                    "{\"team\":\"retail\"}")));
+        podcache_namespace_set_synced(direct);
+        CHECK_U64(md.generation(md.ud), dgen);
+        CHECK_STR(md.namespace_label(md.ud, &web, "team"), "retail");
+        CHECK(podcache_namespace_put(direct, ns_obj(&a, "ns-1", "shop", "12",
+                                                    "{\"team\":\"now\"}")));
+        CHECK_STR(md.namespace_label(md.ud, &web, "team"), "now");
+        CHECK(md.generation(md.ud) != dgen);
+        podcache_free(direct);
+    }
+    g_read = false;
+
+    buf_free(&saved);
+    buf_free(&b);
+    buf_free(&none);
+    podcache_free(cp);
+    podcache_free(agent);
+    podcache_free(back);
+    arena_free(&a);
+}
+
 void suite_podcache(void)
 {
+    test_run("podcache/a-pod-has-its-namespaces-labels", test_a_pod_has_its_namespaces_labels);
+    test_run("podcache/namespace-labels-travel-with-the-pod",
+             test_namespace_labels_travel_with_the_pod);
     test_run("podcache/what-is-cut-is-chosen", test_what_is_cut_is_chosen);
     test_run("podcache/the-kept-annotation-can-change", test_the_kept_annotation_can_change);
+    test_run("podcache/a-label-that-is-read-is-kept", test_a_label_that_is_read_is_kept);
+    test_run("podcache/a-pod-is-stored-whole-or-not-at-all",
+             test_a_pod_is_stored_whole_or_not_at_all);
     test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
     test_run("podcache/embedded-nul-cannot-shift-the-blob",
              test_embedded_nul_cannot_shift_the_blob);

@@ -80,6 +80,7 @@ typedef enum {
     ACC_SEVERITY,
     ACC_LABEL,
     ACC_ANNOTATION,
+    ACC_NS_LABEL,
     ACC_OWNER,
     ACC_FIELD,
     ACC_MSG,
@@ -356,6 +357,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
     } PREFIXED[] = {
         { "label", 5, ACC_LABEL },
         { "annotation", 10, ACC_ANNOTATION },
+        { "namespace_label", 15, ACC_NS_LABEL },
         { "field", 5, ACC_FIELD },
     };
 
@@ -600,7 +602,23 @@ bool expr_needs_meta(const expr *e)
         return expr_needs_meta(e->u.un);
     case EX_TEST:
         return e->u.test.acc == ACC_LABEL || e->u.test.acc == ACC_ANNOTATION ||
-               e->u.test.acc == ACC_OWNER;
+               e->u.test.acc == ACC_NS_LABEL || e->u.test.acc == ACC_OWNER;
+    }
+    return false;
+}
+
+bool expr_needs_namespaces(const expr *e)
+{
+    if (!e)
+        return false;
+    switch (e->kind) {
+    case EX_OR:
+    case EX_AND:
+        return expr_needs_namespaces(e->u.bin.l) || expr_needs_namespaces(e->u.bin.r);
+    case EX_NOT:
+        return expr_needs_namespaces(e->u.un);
+    case EX_TEST:
+        return e->u.test.acc == ACC_NS_LABEL;
     }
     return false;
 }
@@ -749,6 +767,14 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
         v = get(meta->ud, in->id, e->u.test.key);
         break;
     }
+
+    case ACC_NS_LABEL:
+        if (!meta || !meta->known || !in->id || !meta->known(meta->ud, in->id) ||
+            !meta->namespace_known || !meta->namespace_label ||
+            !meta->namespace_known(meta->ud, in->id))
+            return MATCH_UNKNOWN;
+        v = meta->namespace_label(meta->ud, in->id, e->u.test.key);
+        break;
 
     case ACC_OWNER:
         if (!meta || !meta->known || !in->id || !meta->known(meta->ud, in->id) || !meta->owner)

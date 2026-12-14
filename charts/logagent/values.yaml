@@ -94,7 +94,8 @@ rbac:
   # -- Create the ClusterRole (pods: get, list, watch) and binding the agents
   # need to ask the apiserver for pod metadata. Not created, and no token
   # mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled:
-  # false`.
+  # false`. `config.enrich.kubernetes.namespaces: true` adds namespaces (list,
+  # watch) to it, or to the control plane's role with `controlPlane.enabled`.
   create: true
 
 # -- The agents' priority class. A log agent should be the last pod a node

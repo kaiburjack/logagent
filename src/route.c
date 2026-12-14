@@ -18,7 +18,7 @@ static bool field_matches(const char *pattern, const char *value)
 bool match_rule_needs_meta(const match_rule *m)
 {
     return m->label.key != nullptr || m->annotation.key != nullptr || m->owner != nullptr ||
-           expr_needs_meta(m->where);
+           m->namespace_label.key != nullptr || expr_needs_meta(m->where);
 }
 
 bool match_rule_is_file_scoped(const match_rule *m)
@@ -58,7 +58,8 @@ match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
 bool match_rule_is_specific(const match_rule *m)
 {
     return m->namespace_ || m->pod || m->container || m->has_stream || m->label.key ||
-           m->annotation.key || m->owner || m->field.key || m->message ||
+           m->annotation.key || m->owner || m->namespace_label.key || m->field.key ||
+           m->message ||
            m->min_severity != LOG_SEV_UNKNOWN || m->where;
 }
 
@@ -129,7 +130,7 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
 {
     if (!match_rule_matches_path(m, id))
         return MATCH_NO;
-    if (!m->label.key && !m->annotation.key && !m->owner)
+    if (!m->label.key && !m->annotation.key && !m->owner && !m->namespace_label.key)
         return MATCH_YES;
 
     /* The pod cache decides, and it has to say it knows this pod first --
@@ -142,6 +143,15 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
     if (r != MATCH_YES)
         return r;
     r = meta_condition(meta->annotation, meta->ud, id, &m->annotation);
+    if (r != MATCH_YES)
+        return r;
+    if (m->namespace_label.key) {
+        /* Known apart from the pod: its namespace may not have been seen,
+         * or nothing here watches namespaces at all. */
+        if (!meta->namespace_known || !meta->namespace_known(meta->ud, id))
+            return MATCH_UNKNOWN;
+        r = meta_condition(meta->namespace_label, meta->ud, id, &m->namespace_label);
+    }
     if (r != MATCH_YES || !m->owner)
         return r;
     /* A pod no controller owns has no owner to match, which no pattern is

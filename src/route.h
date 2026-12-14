@@ -78,6 +78,13 @@ typedef struct pod_meta {
      * says the last one ended is read. False when that is not known.
      * Optional. */
     bool (*finished)(void *ud, const pod_identity *id, uint64_t instance);
+    /* The labels of the pod's namespace: whether they are known for this
+     * pod, and one of them by key. They are known where the namespaces are
+     * watched (enrich.kubernetes.namespaces) and the pod's has been seen;
+     * anywhere else a condition on one is as undecidable as one on a pod
+     * that is not in the cache. Optional. */
+    bool (*namespace_known)(void *ud, const pod_identity *id);
+    const char *(*namespace_label)(void *ud, const pod_identity *id, const char *key);
     void *ud;
 } pod_meta;
 
@@ -103,6 +110,9 @@ typedef struct {
     kv_condition label;
     kv_condition annotation;
     const char  *owner; /* a glob over "Kind/name", "Deployment/web" */
+    /* A label of the pod's namespace, which is how a team, an environment
+     * or "collect this" is said once for everything in it. */
+    kv_condition namespace_label;
 
     /* A field lifted out of the record's JSON payload, and a glob over the
      * record's message. These are the conditions that depend on the *content*
@@ -171,6 +181,8 @@ match_result expr_eval(const expr *e, const route_input *in, const pod_meta *met
  * asked for the same reasons. */
 bool expr_is_file_scoped(const expr *e);
 bool expr_needs_meta(const expr *e);
+/* Whether it asks about a label of the pod's namespace. */
+bool expr_needs_namespaces(const expr *e);
 
 /* Exactly what was written, for a diagnostic or the web interface. */
 const char *expr_text(const expr *e);

@@ -233,6 +233,48 @@ tests:
           - labels: 'ALERTS{alertname="LogagentPodCacheFull", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
+  # Namespaces: a watch that never listed and is refused, one that listed
+  # and went quiet, one that had a bad minute once, and one that is well.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_namespace_errors_total{pod="norole"}'
+        values: '0+1x40'
+      - series: 'logagent_k8s_namespace_lists_total{pod="norole"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="norole"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="quiet"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_lists_total{pod="quiet"}'
+        values: '1+0x40'
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="quiet"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="once"}'
+        values: '0+0x5 2+0x35'
+      - series: 'logagent_k8s_namespace_lists_total{pod="once"}'
+        values: '0+0x6 1+0x34'
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="once"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="well"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_lists_total{pod="well"}'
+        values: '1+0x40'
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="well"}'
+        values: '0+0x40'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", severity="warning"}'
+            value: 1
+
   # A sandbox layer that was asked for and is not there, and one turned off.
   - interval: 1m
     input_series:

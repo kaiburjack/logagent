@@ -469,6 +469,8 @@ static void describe_match(const match_rule *m, char *out, size_t cap)
     if (at + 1 < cap)
         at = (size_t)put_cond(out, cap, at, "annotation", &m->annotation);
     if (at + 1 < cap)
+        at = (size_t)put_cond(out, cap, at, "namespace_label", &m->namespace_label);
+    if (at + 1 < cap)
         at = (size_t)put_cond(out, cap, at, "field", &m->field);
     if (m->message && at + 1 < cap)
         at += (size_t)snprintf(out + at, cap - at, "%smessage: %s", at ? " " : "", m->message);

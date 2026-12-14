@@ -21,7 +21,7 @@ int main(int argc, char **argv)
                             .max_pods           = pods + 16,
                             .buckets            = 65536,
                             .track_node         = true,
-                            .keep_annotation    = "logagent.io/sinks" };
+                            .keep_first         = "logagent.io/sinks" };
     podcache       *pc  = podcache_new(&cfg);
     if (!pc)
         return 1;

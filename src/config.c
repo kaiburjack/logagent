@@ -36,6 +36,10 @@ typedef struct {
      * resolved, and the resulting bitmasks mean nothing, which is safe
      * precisely because that caller never routes with them. */
     bool    sinks_unknown;
+    /* Something in the file asks about a label of a namespace: said back
+     * when nothing watches the namespaces. */
+    bool    asks_namespaces;
+    int     asks_namespaces_line;
 } binder;
 
 LA_PRINTF(3, 4) static void berr(binder *b, int line, const char *fmt, ...);
@@ -549,6 +553,13 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
     snprintf(sub, sizeof(sub), "%s.annotation", path);
     if (!bind_condition(b, n, "annotation", sub, &out->annotation))
         return false;
+    snprintf(sub, sizeof(sub), "%s.namespace_label", path);
+    if (!bind_condition(b, n, "namespace_label", sub, &out->namespace_label))
+        return false;
+    if (out->namespace_label.key && !b->asks_namespaces) {
+        b->asks_namespaces      = true;
+        b->asks_namespaces_line = n->line;
+    }
     snprintf(sub, sizeof(sub), "%s.owner", path);
     if (!bind_string(b, n, "owner", sub, &out->owner))
         return false;
@@ -586,6 +597,10 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
         }
         char experr[192] = { 0 };
         out->where = expr_parse(&b->c->arena, s, strlen(s), experr, sizeof(experr));
+        if (out->where && expr_needs_namespaces(out->where) && !b->asks_namespaces) {
+            b->asks_namespaces      = true;
+            b->asks_namespaces_line = w->line;
+        }
         if (!out->where) {
             berr(b, w->line, "%s.where: %s", path, experr);
             return false;
@@ -874,7 +889,7 @@ static bool enrich_name_taken(const char *name)
 {
     static const char *const TAKEN[] = {
         "cluster", "severity", RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED,
-        RECORD_MARK_JOINED, "ts", "message", "fields", "lines",
+        RECORD_MARK_JOINED, "ts", "message", "fields", "joined", "lines",
     };
     if (sink_label_bit_named(name))
         return true;
@@ -936,17 +951,74 @@ static bool bind_enrich_fields(binder *b, yaml_node *map, enrich_config *en)
             snprintf(sub, sizeof(sub), "%s.annotations", path);
             if (!bind_fallbacks(b, v, "annotations", sub, &f->annotations))
                 return false;
+            snprintf(sub, sizeof(sub), "%s.namespace_labels", path);
+            if (!bind_fallbacks(b, v, "namespace_labels", sub, &f->namespace_labels))
+                return false;
+            if (f->namespace_labels.count && !b->asks_namespaces) {
+                b->asks_namespaces      = true;
+                b->asks_namespaces_line = e->line;
+            }
         } else if (!bind_fallbacks(b, n, e->key, path, &f->labels)) {
             return false;
         }
-        if (f->labels.count + f->annotations.count == 0) {
+        if (f->labels.count + f->annotations.count + f->namespace_labels.count == 0) {
             berr(b, e->line,
                  "%s names no label and no annotation to read it from: it takes a list of pod "
-                 "labels, or { labels: [...], annotations: [...] }",
+                 "labels, or { labels: [...], annotations: [...], namespace_labels: [...] }",
                  path);
             return false;
         }
         en->field_count++;
+    }
+    return true;
+}
+
+bool config_loki_tenant_ok(const char *id)
+{
+    size_t n = 0;
+    for (; id[n]; n++) {
+        unsigned char c  = (unsigned char)id[n];
+        bool          ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || strchr("!-_.*'()", c);
+        if (!ok || n >= 150)
+            return false;
+    }
+    return n > 0 && strcmp(id, ".") != 0 && strcmp(id, "..") != 0;
+}
+
+/* tenant_from: a Loki sink's, naming the namespace or a field enrich.fields
+ * reads, with a tenant beside it for the record that has neither. */
+static bool loki_tenant_from_ok(binder *b, int line, const char *path, const sink_config *s,
+                                bool is_loki)
+{
+    const config *c = b->c;
+    if (!is_loki) {
+        berr(b, line, "%s.tenant_from is for a loki sink", path);
+        return false;
+    }
+    bool named = strcmp(s->tenant_from, "namespace") == 0;
+    for (uint32_t i = 0; i < c->enrich.field_count && !named; i++)
+        named = strcmp(c->enrich.fields[i].name, s->tenant_from) == 0;
+    if (!named) {
+        berr(b, line,
+             "%s.tenant_from \"%s\" is neither \"namespace\" nor the name of an entry of "
+             "enrich.fields",
+             path, s->tenant_from);
+        return false;
+    }
+    if (!s->tenant) {
+        berr(b, line,
+             "%s.tenant_from needs %s.tenant beside it: the tenant of a record that has no "
+             "namespace, or no value Loki takes as a tenant",
+             path, path);
+        return false;
+    }
+    if (!config_loki_tenant_ok(s->tenant)) {
+        berr(b, line,
+             "%s.tenant \"%s\" is not a tenant id Loki takes: up to 150 letters, digits and "
+             "!-_.*'()",
+             path, s->tenant);
+        return false;
     }
     return true;
 }
@@ -995,23 +1067,50 @@ static bool enrich_fields_fit_sinks(binder *b)
     return true;
 }
 
-/* enrich.keep_annotations, from the settings that read an annotation. */
-static bool settle_keep_annotations(config *c)
+static int by_name(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* enrich.keep_first, from the settings that read a pod's label or annotation
+ * by name: the annotation a pod names its sinks with, the labels that say
+ * what it is, and what enrich.fields reads of the pod and of its namespace.
+ * Each name once and in one order, however the file has them: whoever holds
+ * the list compares it with the one before, and has every pod read again
+ * when they differ. */
+static bool settle_keep_first(config *c)
 {
     enrich_config *en = &c->enrich;
-    buf            b  = BUF_INIT;
-    bool           ok = true;
+    const char    *names[1 + (WL_COUNT + 3 * POD_FIELDS_MAX) * WORKLOAD_MAX_LABELS];
+    size_t         n = 0;
     if (en->sink_annotation && *en->sink_annotation)
-        ok = buf_puts(&b, en->sink_annotation) == 0;
-    for (uint32_t i = 0; ok && i < en->field_count; i++)
-        for (uint32_t k = 0; ok && k < en->fields[i].annotations.count; k++)
-            ok = (b.len == 0 || buf_putc(&b, '\n') == 0) &&
-                 buf_puts(&b, en->fields[i].annotations.labels[k]) == 0;
-    en->keep_annotations = nullptr;
+        names[n++] = en->sink_annotation;
+    for (unsigned d = 0; d < WL_COUNT; d++)
+        for (uint32_t k = 0; k < en->workload[d].count; k++)
+            names[n++] = en->workload[d].labels[k];
+    for (uint32_t i = 0; i < en->field_count; i++) {
+        const label_fallbacks *const read[] = { &en->fields[i].labels, &en->fields[i].annotations,
+                                                &en->fields[i].namespace_labels };
+        for (size_t r = 0; r < _Countof(read); r++)
+            for (uint32_t k = 0; k < read[r]->count; k++)
+                names[n++] = read[r]->labels[k];
+    }
+    en->keep_first = nullptr;
+    if (n == 0)
+        return true;
+    qsort(names, n, sizeof(names[0]), by_name);
+
+    buf  b  = BUF_INIT;
+    bool ok = true;
+    for (size_t i = 0; ok && i < n; i++) {
+        if (!*names[i] || (i && strcmp(names[i], names[i - 1]) == 0))
+            continue;
+        ok = (b.len == 0 || buf_putc(&b, '\n') == 0) && buf_puts(&b, names[i]) == 0;
+    }
     if (ok && b.len) {
         if (buf_putc(&b, '\0') == 0)
-            en->keep_annotations = arena_strdup(&c->arena, b.p);
-        ok = en->keep_annotations != nullptr;
+            en->keep_first = arena_strdup(&c->arena, b.p);
+        ok = en->keep_first != nullptr;
     }
     buf_free(&b);
     return ok;
@@ -1135,6 +1234,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
         return false;
 
     return bind_bool(b, k, "enabled", "enrich.kubernetes.enabled", &en->kubernetes) &&
+           bind_bool(b, k, "namespaces", "enrich.kubernetes.namespaces", &en->namespaces) &&
            bind_duration(b, k, "resync", "enrich.kubernetes.resync", 1000, 24 * 3600 * 1000,
                          &en->resync_ms) &&
            bind_u32(b, k, "max_labels_per_pod", "enrich.kubernetes.max_labels_per_pod", 1, 256,
@@ -1781,6 +1881,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 return false;
             }
         }
+        snprintf(sub, sizeof(sub), "%s.tenant_from", path);
+        if (!bind_string(b, item, "tenant_from", sub, &s->tenant_from))
+            return false;
         snprintf(sub, sizeof(sub), "%s.ca_file", path);
         if (!bind_string(b, item, "ca_file", sub, &s->ca_file))
             return false;
@@ -1959,6 +2062,8 @@ static bool bind_sinks(binder *b, yaml_node *root)
             berr(b, item->line, "%s is a loki sink and needs a url", path);
             return false;
         }
+        if (s->tenant_from && !loki_tenant_from_ok(b, item->line, path, s, is_loki))
+            return false;
         if (is_stdout && s->batches_in_flight > 1) {
             /* It writes each record as it gets it: there is no round trip
              * to have several of. */
@@ -2585,6 +2690,12 @@ config *config_defaults(void)
     r->priority      = ROUTE_PRIORITY_STEP;
     c->routes.rules  = r;
     c->routes.count  = 1;
+    /* What the defaults read of a pod by name is kept of it as what a file
+     * reads is: a process with no file runs on these as they are. */
+    if (!settle_keep_first(c)) {
+        config_free(c);
+        return nullptr;
+    }
     return c;
 }
 
@@ -2649,7 +2760,17 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
               bind_control_plane(&b, root) &&
               bind_parse(&b, root) && bind_redact(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root) && enrich_fields_fit_sinks(&b);
-    if (ok && !settle_keep_annotations(c)) {
+    /* A rule about a namespace's label never holds where no namespace is
+     * known, and a filter made of one waits for ever: said here, where it
+     * is a line of the file, and not found out from logs that never come. */
+    if (ok && b.asks_namespaces && !(c->enrich.kubernetes && c->enrich.namespaces)) {
+        berr(&b, b.asks_namespaces_line,
+             "a label of a namespace is asked about, and nothing watches the namespaces: set "
+             "enrich.kubernetes.namespaces: true (the agent, or its control plane, needs to "
+             "list and watch namespaces)");
+        ok = false;
+    }
+    if (ok && !settle_keep_first(c)) {
         berr(&b, 0, "out of memory reading enrich");
         ok = false;
     }
@@ -3686,6 +3807,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
          * enrich.fields and enrich.workload_metrics are deliberately absent:
          * those do apply. */
         { cur->enrich.kubernetes != next->enrich.kubernetes, "enrich.kubernetes.enabled" },
+        { cur->enrich.namespaces != next->enrich.namespaces, "enrich.kubernetes.namespaces" },
         { differs(cur->enrich.endpoint, next->enrich.endpoint), "enrich.kubernetes.endpoint" },
         { differs(cur->enrich.ca_file, next->enrich.ca_file), "enrich.kubernetes.ca_file" },
         { differs(cur->enrich.token_file, next->enrich.token_file),
@@ -3777,7 +3899,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
  * is why this has to see every setting: one it missed would be a change
  * accepted and quietly not applied, the failure that costs an afternoon. */
 #if UINTPTR_MAX == UINT64_MAX
-static_assert(sizeof(sink_config) == 816,
+static_assert(sizeof(sink_config) == 824,
               "a sink_config field was added or resized: compare it in config_sink_same, "
               "then update this size");
 #endif
@@ -3793,6 +3915,7 @@ bool config_sink_same(const sink_config *a, const sink_config *b, const char **w
         { differs(a->url, b->url), "url" },
         { differs(a->path, b->path), "path" },
         { differs(a->tenant, b->tenant), "tenant" },
+        { differs(a->tenant_from, b->tenant_from), "tenant_from" },
         { differs(a->ca_file, b->ca_file), "ca_file" },
         { differs(a->project, b->project), "project" },
         { differs(a->cluster, b->cluster), "cluster" },

@@ -78,7 +78,7 @@ typedef struct {
     const char *sinks;
 
     uint32_t max_labels_per_pod;
-    const char *keep_annotation; /* as k8s_config's */
+    const char *keep_first; /* as k8s_config's */
     uint32_t max_pods;
 
     uint64_t reconnect_min_ms;
@@ -146,10 +146,10 @@ bool cpclient_documents_in_force(const cpclient *cc);
  * the ones it has. */
 void cpclient_set_sinks(cpclient *cc, const char *sinks);
 
-/* The annotations the cache keeps, changed (podcache_keep_annotation): a new
+/* The names the cache keeps, changed (podcache_keep_first): a new
  * subscription, made at once, has the control plane send every pod again,
- * stored by them this time. True when they changed. */
-bool cpclient_keep_annotation(cpclient *cc, const char *key);
+ * stored by them this time. What podcache_keep_first returns. */
+int cpclient_keep_first(cpclient *cc, const char *key);
 /* The cache it fills, for main.c to write down and recall across a restart,
  * as k8s_podcache. */
 podcache *cpclient_podcache(cpclient *cc);

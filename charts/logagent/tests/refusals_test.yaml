@@ -31,6 +31,14 @@ tests:
       config.enrich.kubernetes.source: control_plane
     asserts:
       - failedTemplate: {errorPattern: "use controlPlane.enabled"}
+  - it: refuses agents that read namespace labels behind a control plane told not to watch them
+    template: controlplane-configmap.yaml
+    set:
+      controlPlane.enabled: true
+      config.enrich.kubernetes.namespaces: true
+      controlPlane.config.enrich.kubernetes.namespaces: false
+    asserts:
+      - failedTemplate: {errorPattern: "the agents have a namespace's labels from the control plane"}
   - it: refuses a log tree the agent could not see
     template: configmap.yaml
     set:

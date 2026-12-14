@@ -597,12 +597,12 @@ void cpclient_set_sinks(cpclient *cc, const char *sinks)
     subscribe_again(cc);
 }
 
-bool cpclient_keep_annotation(cpclient *cc, const char *key)
+int cpclient_keep_first(cpclient *cc, const char *key)
 {
-    if (!podcache_keep_annotation(cc->cache, key))
-        return false;
-    subscribe_again(cc);
-    return true;
+    int changed = podcache_keep_first(cc->cache, key);
+    if (changed > 0)
+        subscribe_again(cc);
+    return changed;
 }
 
 bool cpclient_ready(const cpclient *cc)
@@ -719,7 +719,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         .max_labels_per_pod = cfg->max_labels_per_pod,
         .max_pods           = cfg->max_pods,
         .pods               = cc->m_pods,
-        .keep_annotation    = cfg->keep_annotation,
+        .keep_first    = cfg->keep_first,
     };
     if (!(cc->cache = podcache_new(&pcfg)))
         goto fail;

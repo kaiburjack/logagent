@@ -75,6 +75,8 @@ static constexpr int PODCACHE_UID_MAX = 40;
  * phases a pod does not leave. */
 typedef enum : uint8_t { POD_NOT_ENDED = 0, POD_SUCCEEDED, POD_FAILED } pod_end;
 
+struct pod_ns_labels; /* a namespace's labels, held once for all its pods */
+
 typedef struct pod_entry {
     struct pod_entry *next;         /* chain in the by-uid table */
     struct pod_entry *next_by_name; /* chain in the by-namespace/name table */
@@ -117,6 +119,14 @@ typedef struct pod_entry {
      * which tells its agents. See pod_meta.finished. */
     char    *done;
     uint32_t done_count;
+
+    /* The labels of the pod's namespace, or nullptr while they are not
+     * known: from the namespaces this cache is told of
+     * (podcache_config.namespaces), where every pod of a namespace points
+     * at the one copy, or from the object the pod was put as, which says
+     * them when a control plane or a restart wrote it. Known and empty is a
+     * namespace without labels. See pod_meta.namespace_label. */
+    struct pod_ns_labels *ns_labels;
 
     /* The workload the pod belongs to, as "Kind/name" -- "Deployment/web",
      * "StatefulSet/db" -- or nullptr for a pod no controller owns. See
@@ -161,15 +171,46 @@ typedef struct {
     bool track_node;
     /* Optional gauge, set to the entry count whenever it changes. */
     metric *pods;
-    /* The annotations that are kept whatever else has to go, one a line: the
-     * one a pod names its sinks with, and those enrich.fields reads (the
-     * configuration's enrich.keep_annotations). Copied. Nullptr or "" for
-     * none. */
-    const char *keep_annotation;
+    /* The labels and annotations that are kept whatever else has to go, of
+     * a pod and of a namespace's labels, one name a line: what the
+     * configuration reads by name (its enrich.keep_first). Copied. Nullptr
+     * or "" for none. */
+    const char *keep_first;
+    /* This cache is told the cluster's namespaces (podcache_namespace_put
+     * and the rest), and a pod's namespace labels are those. Without it
+     * they are what the pod's own object says of them, if it says. */
+    bool namespaces;
 } podcache_config;
 
 podcache *podcache_new(const podcache_config *cfg);
 void      podcache_free(podcache *pc);
+
+/* The namespaces, for a cache made with `namespaces`: what a list-and-watch
+ * of /api/v1/namespaces feeds, with the meaning the pods' own calls have --
+ * mark_unseen and sweep around a complete list, put for one added or
+ * changed, remove by UID for one deleted. A namespace's labels are held up
+ * to max_labels_per_pod and the bytes a pod's are, once, and are every
+ * pod's of it: a put that changes them changes those pods, the generation,
+ * and what an observer is told. Until the first complete list the pods
+ * that were put before their namespace wait, and set_synced gives every
+ * pod its namespace's in one pass. The pods of a namespace that is removed
+ * keep what they had; they are on their way out themselves. */
+void podcache_namespace_mark_unseen(podcache *pc);
+bool podcache_namespace_put(podcache *pc, const json_value *ns);
+void podcache_namespace_remove(podcache *pc, const char *uid);
+void podcache_namespace_sweep(podcache *pc, uint64_t below);
+/* Whether a complete list of them has been seen -- and so, with the pods',
+ * whether everything this cache is to know has been: true of a cache that
+ * is not told namespaces at all. */
+bool podcache_namespace_synced(const podcache *pc);
+void podcache_namespace_set_synced(podcache *pc);
+uint32_t podcache_namespace_count(const podcache *pc);
+
+/* `,"namespaceLabels":{...}` for a pod whose namespace's labels are known,
+ * and nothing for one whose are not: how a pod written for an agent or for
+ * the next start says them, as a member of the pod beside its metadata.
+ * Zero, or -1 out of memory. */
+int podcache_write_namespace_labels(buf *b, const pod_entry *e);
 
 /* Adds or replaces one pod, from a parsed Pod object -- the apiserver's shape,
  * which is also what the control plane forwards, so both transports hand this
@@ -271,13 +312,13 @@ typedef void (*podcache_observer_fn)(void *ud, podcache_op op, const pod_entry *
 
 void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud);
 
-/* The annotations a pod with more than fit keeps before any other
- * (podcache_config.keep_annotation), changed: one a line, nullptr or "" for
+/* The names a pod with more than fit keeps before any other
+ * (podcache_config.keep_first), changed: one a line, nullptr or "" for
  * none. A pod already held keeps what it was stored with until it is read
- * again, which whoever changes this asks for. True when they changed; false
- * when they are the ones there were, or there is no memory for the new ones,
- * which leaves the old in place. */
-bool podcache_keep_annotation(podcache *pc, const char *key);
+ * again, which whoever changes this asks for. 1 when they changed, 0 when
+ * they are the ones there were, and -1 when there is no memory for the new
+ * ones, which leaves the old in place: whoever asked asks again. */
+int podcache_keep_first(podcache *pc, const char *key);
 
 
 /* The pods scheduled to one node, as a chain walked through next_by_node.

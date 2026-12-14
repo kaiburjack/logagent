@@ -139,6 +139,18 @@ tests:
         documentIndex: 0
       - equal: {path: subjects, value: [{kind: ServiceAccount, name: rel-logagent, namespace: ns}]}
         documentIndex: 1
+  - it: lets the agents read namespaces too once their labels are asked about
+    template: rbac.yaml
+    set:
+      config.enrich.kubernetes.namespaces: true
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+            - {apiGroups: [""], resources: [namespaces], verbs: [list, watch]}
+        documentIndex: 0
   - it: creates no RBAC with rbac.create false
     template: rbac.yaml
     set:

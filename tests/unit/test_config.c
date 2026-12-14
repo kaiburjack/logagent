@@ -1235,12 +1235,45 @@ static void test_loki_label_fields(void)
  * from. The names are on every record of every sink, so each is held to what
  * all of them take; the annotations named are the ones a pod with too many
  * keeps. */
+/* Whether `key` is one of the names the configuration has a pod keep before
+ * its others, and how many there are. */
+static bool keeps(const config *c, const char *key)
+{
+    size_t klen = strlen(key);
+    for (const char *p = c->enrich.keep_first; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t      n  = nl ? (size_t)(nl - p) : strlen(p);
+        if (n == klen && memcmp(p, key, n) == 0)
+            return true;
+        p += n + (nl ? 1 : 0);
+    }
+    return false;
+}
+
+static unsigned kept_names(const config *c)
+{
+    unsigned n = 0;
+    for (const char *p = c->enrich.keep_first; p && *p; p++)
+        n += p[1] == '\0' || *p == '\n';
+    return n;
+}
+
 static void test_enrich_fields(void)
 {
     config *c = config_defaults();
     CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->enrich.field_count, 0);
+        /* An agent with no file to read has the defaults for its
+         * configuration, as they are: the annotation a pod names its sinks
+         * by is one a pod with too many keeps, and so are the labels that
+         * say what it is. Each name once, and in an order that is the same
+         * however the file is written: a file whose lists were only put in
+         * another order has every pod read again for nothing. */
+        CHECK_STR(c->enrich.sink_annotation, "logagent.dev/sinks");
+        CHECK_STR(c->enrich.keep_first ? c->enrich.keep_first : "(none)",
+                  "app\napp.kubernetes.io/component\napp.kubernetes.io/instance\n"
+                  "app.kubernetes.io/name\ncomponent\nk8s-app\nlogagent.dev/sinks\nrelease");
         config_free(c);
     }
 
@@ -1269,38 +1302,60 @@ static void test_enrich_fields(void)
         CHECK_STR(en->fields[3].name, "team");
         CHECK_U64(en->fields[3].labels.count, 1);
         CHECK_U64(en->fields[3].annotations.count, 2);
-        /* The annotation a pod names its sinks with, and the three read
-         * here, one a line. */
-        CHECK_STR(en->keep_annotations ? en->keep_annotations : "",
-                  "logagent.dev/sinks\nexample.com/git-commit\nexample.com/team\n"
-                  "example.com/owner");
+        /* The annotation a pod names its sinks with, the labels that say
+         * what it is, and every label and annotation read here. */
+        CHECK(keeps(c, "logagent.dev/sinks"));
+        CHECK(keeps(c, "app.kubernetes.io/name"));
+        CHECK(keeps(c, "example.com/git-commit"));
+        CHECK(keeps(c, "example.com/team"));
+        CHECK(keeps(c, "example.com/owner"));
+        CHECK(keeps(c, "app.kubernetes.io/version"));
+        CHECK(keeps(c, "version"));
+        CHECK(keeps(c, "tier"));
+        CHECK(keeps(c, "team"));
+        CHECK(!keeps(c, "commit")); /* a field's name is not what is read */
+        CHECK_U64(kept_names(c), 15);
         config_free(c);
     } else {
         test_failf(__FILE__, __LINE__, "enrich.fields refused: %s", g_err);
     }
 
-    /* With no sink annotation and no field of an annotation, none is kept;
-     * with one of the two, that one. */
+    /* With no sink annotation, none is kept for that; what a field reads
+     * is, a label as an annotation. */
     c = load("enrich:\n  sink_annotation: \"\"\n  fields: { version: version }\n");
     CHECK(c != nullptr);
     if (c) {
-        CHECK(c->enrich.keep_annotations == nullptr);
+        CHECK(!keeps(c, "logagent.dev/sinks"));
+        CHECK(keeps(c, "version"));
+        CHECK_U64(kept_names(c), 8);
         config_free(c);
     }
     c = load("enrich:\n  sink_annotation: \"\"\n"
              "  fields: { commit: { annotations: example.com/commit } }\n");
     CHECK(c != nullptr);
     if (c) {
-        CHECK_STR(c->enrich.keep_annotations ? c->enrich.keep_annotations : "",
-                  "example.com/commit");
+        CHECK(keeps(c, "example.com/commit"));
+        CHECK_U64(kept_names(c), 8);
         config_free(c);
     }
     c = load("enrich:\n  workload_metrics: false\n");
     CHECK(c != nullptr);
     if (c) {
-        CHECK_STR(c->enrich.keep_annotations ? c->enrich.keep_annotations : "",
-                  "logagent.dev/sinks");
+        CHECK(keeps(c, "logagent.dev/sinks"));
+        CHECK_U64(kept_names(c), 8);
         config_free(c);
+    }
+    /* The same names in another order are the same names. */
+    {
+        config *one = load("enrich:\n  fields:\n    version: [version, rev]\n    team: team\n");
+        config *two = load("enrich:\n  fields:\n    team: team\n    version: [rev, version]\n");
+        CHECK(one != nullptr && two != nullptr);
+        if (one && two)
+            CHECK_STR(one->enrich.keep_first, two->enrich.keep_first);
+        if (one)
+            config_free(one);
+        if (two)
+            config_free(two);
     }
 
     /* A name no sink could write, and one every record already has. */
@@ -1314,6 +1369,16 @@ static void test_enrich_fields(void)
     reject("enrich:\n  fields: { pod_uid: team }\n", "already has");
     reject("enrich:\n  fields: { message: team }\n", "already has");
     reject("enrich:\n  fields: { fields: team }\n", "already has");
+    /* Every member a stdout sink's line is made of. */
+    static const char *const MEMBERS[] = { "ts",       "stream",   "namespace",   "pod",
+                                           "container", "pod_uid", "app",         "instance",
+                                           "component", "severity", "truncated",  "reassembled",
+                                           "joined",   "lines",    "fields",      "message" };
+    for (size_t i = 0; i < _Countof(MEMBERS); i++) {
+        char text[96];
+        snprintf(text, sizeof(text), "enrich:\n  fields: { %s: team }\n", MEMBERS[i]);
+        reject(text, "already has");
+    }
     /* Nowhere to read it from, and a setting that is not one. */
     reject("enrich:\n  fields: { version: {} }\n", "names no label and no annotation");
     reject("enrich:\n  fields: { version: [] }\n", "names no label and no annotation");
@@ -1720,6 +1785,7 @@ static void test_sink_same_sees_every_setting(void)
         .name = "s", .type = "loki", .path = "/p", .url = "http://u",
         .queue_records = 1, .queue_bytes = 1, .batch_bytes = 1, .batch_entries = 1,
         .batch_timeout_ms = 1, .batches_in_flight = 1, .tenant = "t", .max_push_bytes = 1,
+        .tenant_from = "namespace",
         .ca_file = "/ca", .timeout_ms = 1, .idle_timeout_ms = 1, .labels = 1,
         .label_fields = { "f" }, .label_field_count = 1, .project = "p", .cluster = "c",
         .location = "l", .metadata_endpoint = "m:1", .index = "i", .pipeline = "pl",
@@ -1776,6 +1842,8 @@ static void test_sink_same_sees_every_setting(void)
         case 38: s.lift_nulls = true; want = "parse.json.lift_nulls"; break;
         case 39: s.static_labels[0] = other_kv[0]; want = "static_labels"; break;
         case 40: s.static_label_count = 0; want = "static_labels"; break;
+        case 41: s.tenant_from = "team"; want = "tenant_from"; break;
+        case 42: s.tenant_from = nullptr; want = "tenant_from"; break;
         }
         if (!want)
             break;
@@ -1784,6 +1852,159 @@ static void test_sink_same_sees_every_setting(void)
             test_failf(__FILE__, __LINE__, "a changed %s is seen as %s", want,
                        what ? what : "no change");
     }
+}
+
+/* The labels of a pod's namespace: asked about in a rule or read into a
+ * field only where the namespaces are watched, which is said, not assumed --
+ * it is a permission the agent has to have been given. */
+static void test_namespace_labels(void)
+{
+    config *c = config_defaults();
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(!c->enrich.namespaces);
+        config_free(c);
+    }
+
+#define NS_ON "enrich:\n  kubernetes: { namespaces: true }\n"
+    c = load(NS_ON
+             "  fields:\n"
+             "    tenant: { namespace_labels: [example.com/tenant, tenant] }\n"
+             "    team: { labels: team, annotations: example.com/team, namespace_labels: team }\n"
+             "input:\n"
+             "  include:\n"
+             "    - { namespace_label: \"logging=enabled\" }\n"
+             "    - { where: \"namespace_label.env = prod\" }\n"
+             "  exclude:\n"
+             "    - { namespace_label: \"logging!=enabled\" }\n"
+             "sinks:\n  - { name: out, type: stdout }\n"
+             "routes:\n"
+             "  - { match: { namespace_label: \"team\" }, sinks: [out] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        const enrich_config *en = &c->enrich;
+        CHECK(en->namespaces);
+        CHECK_U64(en->field_count, 2);
+        CHECK_U64(en->fields[0].labels.count, 0);
+        CHECK_U64(en->fields[0].namespace_labels.count, 2);
+        CHECK_STR(en->fields[0].namespace_labels.labels[0], "example.com/tenant");
+        CHECK_STR(en->fields[0].namespace_labels.labels[1], "tenant");
+        CHECK_U64(en->fields[1].namespace_labels.count, 1);
+        CHECK_U64(en->fields[1].labels.count, 1);
+        /* What is read of a namespace's labels is kept of them as well. */
+        CHECK(keeps(c, "example.com/team"));
+        CHECK(keeps(c, "example.com/tenant"));
+        CHECK(keeps(c, "tenant"));
+        CHECK(keeps(c, "team"));
+        CHECK_U64(kept_names(c), 12);
+        CHECK_U64(c->input.filter.include_count, 2);
+        CHECK_STR(c->input.filter.include[0].namespace_label.key, "logging");
+        CHECK_STR(c->input.filter.include[0].namespace_label.value, "enabled");
+        CHECK(!c->input.filter.include[0].namespace_label.negated);
+        CHECK(c->input.filter.exclude[0].namespace_label.negated);
+        CHECK(expr_needs_namespaces(c->input.filter.include[1].where));
+        CHECK_STR(c->routes.rules[0].match.namespace_label.key, "team");
+        CHECK(c->routes.rules[0].match.namespace_label.value == nullptr);
+        config_free(c);
+    } else {
+        test_failf(__FILE__, __LINE__, "namespace labels refused: %s", g_err);
+    }
+
+    /* Asked about and not watched, each way there is to ask. */
+    reject("input:\n  include:\n    - { namespace_label: \"logging=enabled\" }\n",
+           "enrich.kubernetes.namespaces: true");
+    reject("input:\n  exclude:\n    - { where: \"!namespace_label.logging\" }\n",
+           "nothing watches the namespaces");
+    reject("sinks:\n  - { name: out, type: stdout }\n"
+           "routes:\n  - { match: { namespace_label: team }, sinks: [out] }\n",
+           "nothing watches the namespaces");
+    reject("enrich:\n  fields: { tenant: { namespace_labels: tenant } }\n",
+           "nothing watches the namespaces");
+    reject("enrich:\n  kubernetes: { namespaces: false }\n"
+           "  fields: { tenant: { namespace_labels: tenant } }\n",
+           "nothing watches the namespaces");
+    /* And watched by nobody when nothing is: enrichment off. */
+    reject("enrich:\n  kubernetes: { enabled: false, namespaces: true }\n"
+           "input:\n  include:\n    - { namespace_label: a }\n",
+           "nothing watches the namespaces");
+    reject(NS_ON "input:\n  include:\n    - { namespace_label: \"\" }\n", "namespace_label");
+    reject("enrich:\n  kubernetes: { namespaces: sometimes }\n", "enrich.kubernetes.namespaces");
+
+    /* It is a second watch, started with the process. */
+    config *a = load(NS_ON);
+    config *b = load("enrich:\n  kubernetes: { namespaces: false }\n");
+    CHECK(a != nullptr && b != nullptr);
+    if (a && b) {
+        char why[CONFIG_ERROR_MAX] = "";
+        CHECK(!config_reload_ok(a, b, why, sizeof(why)));
+        CHECK(strstr(why, "enrich.kubernetes.namespaces") != nullptr);
+    }
+    config_free(a);
+    config_free(b);
+#undef NS_ON
+}
+
+/* A Loki sink's tenant taken from each record: its namespace, or a field
+ * the pod has. A tenant beside it is for the record without one. */
+static void test_loki_tenant_from(void)
+{
+#define LOKI "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/loki/api/v1/push\""
+    config *c = load(LOKI ", tenant_from: namespace, tenant: unsorted }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_STR(c->sinks[0].tenant_from, "namespace");
+        CHECK_STR(c->sinks[0].tenant, "unsorted");
+        config_free(c);
+    } else {
+        test_failf(__FILE__, __LINE__, "tenant_from refused: %s", g_err);
+    }
+    c = load("enrich:\n  fields: { org: { labels: example.com/org } }\n" LOKI
+             ", tenant_from: org, tenant: \"fall-back_(1)\" }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_STR(c->sinks[0].tenant_from, "org");
+        config_free(c);
+    } else {
+        test_failf(__FILE__, __LINE__, "tenant_from a field refused: %s", g_err);
+    }
+    c = load(LOKI ", tenant: team-a }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(c->sinks[0].tenant_from == nullptr);
+        config_free(c);
+    }
+
+    reject(LOKI ", tenant_from: org, tenant: t }\n", "nor the name of an entry of enrich.fields");
+    reject(LOKI ", tenant_from: namespace }\n", "needs sinks[0].tenant beside it");
+    reject(LOKI ", tenant_from: namespace, tenant: \"a b\" }\n", "not a tenant id Loki takes");
+    reject(LOKI ", tenant_from: namespace, tenant: \"..\" }\n", "not a tenant id Loki takes");
+    reject(LOKI ", tenant_from: namespace, tenant: \"a|b\" }\n", "not a tenant id Loki takes");
+    reject(LOKI ", tenant_from: \"\", tenant: t }\n", "tenant_from");
+    reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", "
+           "tenant_from: namespace, tenant: t }\n",
+           "is for a loki sink");
+    /* A tenant on its own is whatever the operator wrote, as it always was. */
+    c = load(LOKI ", tenant: \"a|b\" }\n");
+    CHECK(c != nullptr);
+    config_free(c);
+
+    CHECK(config_loki_tenant_ok("a"));
+    CHECK(config_loki_tenant_ok("Team-1_x.y*'(z)!"));
+    CHECK(!config_loki_tenant_ok(""));
+    CHECK(!config_loki_tenant_ok("."));
+    CHECK(!config_loki_tenant_ok(".."));
+    CHECK(config_loki_tenant_ok("..."));
+    CHECK(!config_loki_tenant_ok("a/b"));
+    CHECK(!config_loki_tenant_ok("a b"));
+    CHECK(!config_loki_tenant_ok("t\xc3\xa9"));
+    char longest[152];
+    memset(longest, 'a', sizeof(longest));
+    longest[150] = '\0';
+    CHECK(config_loki_tenant_ok(longest));
+    longest[150] = 'a';
+    longest[151] = '\0';
+    CHECK(!config_loki_tenant_ok(longest));
+#undef LOKI
 }
 
 /* The example from the documentation has to parse; it is the first thing
@@ -2728,6 +2949,8 @@ void suite_config(void)
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/static-labels", test_static_labels);
     test_run("config/enrich-fields", test_enrich_fields);
+    test_run("config/namespace-labels", test_namespace_labels);
+    test_run("config/loki-tenant-from", test_loki_tenant_from);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);

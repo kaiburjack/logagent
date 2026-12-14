@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,11 +17,13 @@
 #include "memstat.h"
 #include "metrics.h"
 #include "record.h"
+#include "route.h"
 #include "sink.h"
 #include "source.h"
 #include "suites.h"
 #include "test.h"
 #include "util.h"
+#include "workload.h"
 
 #if defined(__SANITIZE_ADDRESS__)
 #  define TEST_LSAN 1
@@ -754,6 +757,666 @@ static void test_loki_streams_hold_what_a_prefix_left(void)
         sink_destroy(s);
     if (other)
         source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* ------------------------------------------------- loki and pod fields -- */
+
+/* A pod every label of which has g_field_value, as the cache of generation
+ * g_field_gen says it. */
+static char     g_field_value[320];
+static uint32_t g_field_gen = 1;
+
+static bool fields_known(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return true;
+}
+
+static const char *fields_label(void *ud, const pod_identity *id, const char *key)
+{
+    (void)ud;
+    (void)id;
+    (void)key;
+    return g_field_value;
+}
+
+static const char *fields_annotation(void *ud, const pod_identity *id, const char *key)
+{
+    (void)ud;
+    (void)id;
+    (void)key;
+    return nullptr;
+}
+
+static uint32_t fields_generation(void *ud)
+{
+    (void)ud;
+    return g_field_gen;
+}
+
+/* Eight fields on the file, as many as there can be, each with a value of
+ * `value_len` bytes. */
+static void give_fields(source *src, size_t value_len)
+{
+    static const pod_field FIELDS[] = {
+        { .name = "f0", .labels = { { "l" }, 1 } }, { .name = "f1", .labels = { { "l" }, 1 } },
+        { .name = "f2", .labels = { { "l" }, 1 } }, { .name = "f3", .labels = { { "l" }, 1 } },
+        { .name = "f4", .labels = { { "l" }, 1 } }, { .name = "f5", .labels = { { "l" }, 1 } },
+        { .name = "f6", .labels = { { "l" }, 1 } }, { .name = "f7", .labels = { { "l" }, 1 } },
+    };
+    memset(g_field_value, 'v', value_len);
+    g_field_value[value_len] = '\0';
+    g_field_gen++;
+    pod_meta m = { .known      = fields_known,
+                   .label      = fields_label,
+                   .annotation = fields_annotation,
+                   .generation = fields_generation };
+    source_resolve_fields(src, &m, FIELDS, _Countof(FIELDS), 1);
+}
+
+/* The next request, answered as a Loki whose message limit is `limit` bytes
+ * answers it: taken when the push decodes to no more than that, refused
+ * otherwise in Loki's words, which name both numbers. What it decodes to is
+ * what a snappy block begins with. 1 taken, 0 refused, -1 when none came. */
+static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t *raw)
+{
+    int fd = -1;
+    for (int i = 0; i < 200 && fd < 0; i++) {
+        (void)sink_tick(s, now_mono_ms());
+        (void)loop_run_once(l, 5);
+        fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    }
+    if (fd < 0)
+        return -1;
+    static char req[16384];
+    size_t      have = 0;
+    const char *body = nullptr;
+    for (int i = 0; i < 400; i++) {
+        (void)loop_run_once(l, 5);
+        ssize_t n = read(fd, req + have, sizeof(req) - 1 - have);
+        if (n > 0)
+            have += (size_t)n;
+        req[have] = '\0';
+        const char *end = strstr(req, "\r\n\r\n");
+        if (end && have >= (size_t)(end + 4 - req) + 5) {
+            body = end + 4;
+            break;
+        }
+    }
+    size_t decoded = 0;
+    for (unsigned shift = 0, i = 0; body && i < 5; i++, shift += 7) {
+        unsigned char c = (unsigned char)body[i];
+        decoded |= (size_t)(c & 0x7f) << shift;
+        if (!(c & 0x80))
+            break;
+    }
+    *raw = decoded;
+    bool taken = body && decoded <= limit;
+    char said[160] = "", resp[512];
+    if (!taken)
+        snprintf(said, sizeof(said),
+                 "grpc: received message larger than max (%zu vs. %zu)",
+                 decoded, limit);
+    int len = snprintf(resp, sizeof(resp),
+                       "HTTP/1.1 %d Stub\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                       taken ? 204 : 500, strlen(said), said);
+    bool sent = write(fd, resp, (size_t)len) == len;
+    for (int i = 0; i < 20; i++) {
+        (void)loop_run_once(l, 5);
+        (void)sink_tick(s, now_mono_ms());
+    }
+    close(fd);
+    return !sent || !body ? -1 : taken ? 1 : 0;
+}
+
+/* A Loki sink that writes pod fields as structured metadata, set to three
+ * quarters of a 64 KiB limit as the documentation has it set. */
+enum { FIELDS_LOKI_LIMIT = 64 * 1024 };
+
+static sink *loki_for_fields(evloop *l, int listener)
+{
+    struct sockaddr_in at   = { 0 };
+    socklen_t          alen = sizeof(at);
+    if (getsockname(listener, (struct sockaddr *)&at, &alen) != 0)
+        return nullptr;
+    static char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/loki/api/v1/push", (int)ntohs(at.sin_port));
+    g_loki_sc = (sink_config){
+        .name                = "loki",
+        .type                = "loki",
+        .url                 = url,
+        .labels              = SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER,
+        .structured_metadata = true,
+        .queue_records       = 512,
+        .queue_bytes         = 4u << 20,
+        .batch_entries       = 256,
+        .batch_bytes         = 4u << 20,
+        .batch_timeout_ms    = 60000,
+        .batches_in_flight   = 1,
+        .max_push_bytes      = FIELDS_LOKI_LIMIT - FIELDS_LOKI_LIMIT / 4,
+        .timeout_ms          = 5000,
+    };
+    g_loki_loop = l;
+    return sink_loki_new(&g_loki_sc, l, "node");
+}
+
+/* Answers by size until the file's records up to `end` are acknowledged.
+ * No push the sink is left with is one Loki refuses: none is dropped. */
+static void deliver_by_size(int listener, evloop *l, sink *s, source *src, uint64_t end,
+                            unsigned *taken, unsigned *refused)
+{
+    *taken = *refused = 0;
+    for (int i = 0; i < 64 && src->safe_offset < end; i++) {
+        size_t raw = 0;
+        /* Whatever is left is to go now, not when its batch is due. */
+        sink_request_flush(s);
+        int got = answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw);
+        if (got < 0)
+            break;
+        if (got)
+            (*taken)++;
+        else
+            (*refused)++;
+    }
+    CHECK_U64(src->safe_offset, end);
+    const char *text = render();
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"too_large\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"} 0\n"));
+}
+
+/* What a pod's fields add to every entry is part of what a push is admitted
+ * at. Eight fields of 256 bytes are two kilobytes an entry, on lines of ten
+ * bytes: admitted without them, a push under the sink's ceiling comes to
+ * more than Loki takes, and one that is refused while its estimate is under
+ * the ceiling cannot be made shorter by it. Every push goes at the first
+ * try, and every record arrives. */
+static void test_loki_counts_pod_fields_in_a_push(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener) : nullptr;
+    source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
+    CHECK(s != nullptr && src != nullptr);
+    if (s && src) {
+        give_fields(src, 256);
+        CHECK_U64(src->field_count, 8);
+        for (uint64_t i = 1; i <= 120; i++) {
+            record *r = sized_record(src, i * 10, 10);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        unsigned taken = 0, refused = 0;
+        deliver_by_size(listener, l, s, src, 1200, &taken, &refused);
+        CHECK(taken >= 2);
+        CHECK_U64(refused, 0);
+        CHECK(contains(render(), "logagent_sink_sent_total{sink=\"loki\"} 120\n"));
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (src)
+        source_release(src);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* A push can still come to more than it was admitted at: its records were
+ * taken into the batch while their pod said little, and are encoded after
+ * it was relabelled to say a great deal. Refused, such a push is cut by what
+ * it came to and not by what it was admitted at -- by which it fits already
+ * -- and goes in pieces. Nothing is dropped for having been measured short. */
+static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener) : nullptr;
+    source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
+    CHECK(s != nullptr && src != nullptr);
+    if (s && src) {
+        give_fields(src, 2);
+        for (uint64_t i = 1; i <= 31; i++) {
+            record *r = sized_record(src, i * 10, 10);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        /* Taken into the batch, which is not due. */
+        for (int i = 0; i < 3; i++) {
+            (void)sink_tick(s, now_mono_ms());
+            (void)loop_run_once(l, 5);
+        }
+        give_fields(src, 256);
+        sink_request_flush(s);
+        unsigned taken = 0, refused = 0;
+        deliver_by_size(listener, l, s, src, 310, &taken, &refused);
+        CHECK(refused >= 1);
+        CHECK(taken >= 2);
+        CHECK(contains(render(), "logagent_sink_sent_total{sink=\"loki\"} 31\n"));
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (src)
+        source_release(src);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* ------------------------------------------------------- loki tenants -- */
+
+/* The tenant the request take_request() last read came under, or "". */
+static char g_request_tenant[160];
+
+/* The next request, read and not answered: its descriptor, or -1 when none
+ * comes. The sink is ticked at `now`, or at the clock's own time for zero:
+ * what a sink makes of a batch it decides by the time it is ticked at, so a
+ * case about waiting says what time it is and does not wait. */
+static int take_request(int listener, evloop *l, sink *s, uint64_t now)
+{
+    int fd = -1;
+    for (int i = 0; i < 400 && fd < 0; i++) {
+        (void)sink_tick(s, now ? now : now_mono_ms());
+        (void)loop_run_once(l, 5);
+        fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    }
+    g_request_tenant[0] = '\0';
+    if (fd < 0)
+        return -1;
+    char   req[8192];
+    size_t have = 0;
+    req[0]      = '\0';
+    for (int i = 0; i < 200; i++) {
+        (void)loop_run_once(l, 5);
+        ssize_t n = read(fd, req + have, sizeof(req) - 1 - have);
+        if (n > 0)
+            have += (size_t)n;
+        req[have] = '\0';
+        if (strstr(req, "\r\n\r\n"))
+            break;
+    }
+    const char *t = strstr(req, "X-Scope-OrgID: ");
+    if (t) {
+        t += 15;
+        size_t n = strcspn(t, "\r\n");
+        snprintf(g_request_tenant, sizeof(g_request_tenant), "%.*s", (int)n, t);
+    }
+    return fd;
+}
+
+/* Answers a request taken, and gives the sink the time to take the answer:
+ * until it has asked for something else, or a while. */
+static bool answer_taken(int fd, int listener, evloop *l, sink *s, uint64_t now, int status)
+{
+    if (fd < 0)
+        return false;
+    char resp[128];
+    int  len  = snprintf(resp, sizeof(resp),
+                         "HTTP/1.1 %d Stub\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
+    bool sent = write(fd, resp, (size_t)len) == len;
+    for (int i = 0; i < 20; i++) {
+        (void)loop_run_once(l, 5);
+        (void)sink_tick(s, now ? now : now_mono_ms());
+        struct pollfd p = { .fd = listener, .events = POLLIN };
+        if (i >= 2 && poll(&p, 1, 0) == 1)
+            break;
+    }
+    close(fd);
+    return sent;
+}
+
+/* Whether no request comes, the sink ticked at `now` the while. */
+static bool no_request(int listener, evloop *l, sink *s, uint64_t now)
+{
+    for (int i = 0; i < 30; i++) {
+        (void)sink_tick(s, now);
+        (void)loop_run_once(l, 5);
+        int fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+        if (fd >= 0) {
+            close(fd);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* loki_at()'s sink with each record under its namespace as the tenant, and
+ * "fallback" for one whose namespace is not a tenant Loki would take. */
+static sink *loki_tenants_labelled(evloop *l, int listener, uint32_t batch_entries,
+                                   uint64_t timeout_ms, uint32_t labels)
+{
+    struct sockaddr_in at   = { 0 };
+    socklen_t          alen = sizeof(at);
+    if (getsockname(listener, (struct sockaddr *)&at, &alen) != 0)
+        return nullptr;
+    static char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/loki/api/v1/push", (int)ntohs(at.sin_port));
+    g_loki_sc = (sink_config){
+        .name              = "loki",
+        .type              = "loki",
+        .url               = url,
+        .labels            = labels,
+        .tenant            = "fallback",
+        .tenant_from       = "namespace",
+        .queue_records     = 128,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = batch_entries,
+        .batch_bytes       = 1u << 20,
+        .batch_timeout_ms  = timeout_ms,
+        .batches_in_flight = 1,
+        .max_push_bytes    = 1u << 20,
+        .timeout_ms        = 5000,
+    };
+    g_loki_loop = l;
+    return sink_loki_new(&g_loki_sc, l, "node");
+}
+
+static sink *loki_tenants_at(evloop *l, int listener, uint32_t batch_entries, uint64_t timeout_ms)
+{
+    return loki_tenants_labelled(l, listener, batch_entries, timeout_ms,
+                                 SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER);
+}
+
+/* Two tenants' lines under one label set are two streams, and two pushes:
+ * the labels do not have to tell tenants apart for the tenants to be. */
+static void test_loki_tenants_share_no_stream(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0
+                           ? loki_tenants_labelled(l, listener, 16, 60000, SINK_LABEL_CONTAINER)
+                           : nullptr;
+    /* The suite's own source is ns/app-0/app: the same container name. */
+    source *web = source_new("/var/log/pods/web_web-0_uid2/app/0.log", 1, 2, 64);
+    CHECK(s != nullptr && web != nullptr);
+    if (s && web) {
+        for (uint64_t i = 1; i <= 4; i++) {
+            record *r = sized_record(i % 2 ? g_src : web, (i + 1) / 2 * 10, 100);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        int fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "ns");
+        check_sink(s, __LINE__);
+        CHECK(answer_taken(fd, listener, l, s, 0, 204));
+        CHECK_U64(g_src->safe_offset, 20);
+        CHECK_U64(web->safe_offset, 0);
+        fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "web");
+        check_sink(s, __LINE__);
+        CHECK(answer_taken(fd, listener, l, s, 0, 204));
+        CHECK_U64(web->safe_offset, 20);
+        CHECK(sink_quiet(s));
+    }
+    if (s)
+        sink_destroy(s);
+    if (web)
+        source_release(web);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* A push is of one tenant. A batch of three tenants' records goes as three
+ * pushes, the first record's tenant first, each with all of its records in
+ * the order they came -- and each file's place moves when its own push is
+ * taken, not before. A namespace Loki would not have as a tenant goes under
+ * the sink's own. */
+static void test_loki_pushes_a_tenant_at_a_time(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_tenants_at(l, listener, 16, 60000) : nullptr;
+    source *web      = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+    source *odd      = source_new("/var/log/pods/not%a%tenant_x-0_uid3/x/0.log", 1, 3, 64);
+    CHECK(s != nullptr && web != nullptr && odd != nullptr);
+    if (s && web && odd) {
+        static const struct {
+            int      who; /* 0 the suite's own source, in namespace "ns" */
+            uint64_t end;
+        } LINES[] = { { 0, 10 }, { 1, 10 }, { 0, 20 }, { 2, 10 }, { 1, 20 }, { 0, 30 } };
+        source *const from[] = { g_src, web, odd };
+        for (size_t i = 0; i < _Countof(LINES); i++) {
+            record *r = sized_record(from[LINES[i].who], LINES[i].end, 100);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+
+        int fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "ns");
+        check_sink(s, __LINE__);
+        CHECK_U64(g_src->safe_offset, 0);
+        CHECK(answer_taken(fd, listener, l, s, 0, 204));
+        CHECK_U64(g_src->safe_offset, 30);
+        CHECK_U64(web->safe_offset, 0);
+        check_sink(s, __LINE__);
+
+        fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "web");
+        check_sink(s, __LINE__);
+        CHECK(answer_taken(fd, listener, l, s, 0, 204));
+        CHECK_U64(web->safe_offset, 20);
+        CHECK_U64(odd->safe_offset, 0);
+
+        fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "fallback");
+        CHECK(answer_taken(fd, listener, l, s, 0, 204));
+        CHECK_U64(odd->safe_offset, 10);
+        CHECK(sink_quiet(s));
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (web)
+        source_release(web);
+    if (odd)
+        source_release(odd);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* What comes in while a batch is going out, a tenant a push, is a batch of
+ * its own: it waits batch_timeout from when the one ahead of it was found
+ * old enough, and is not sent the moment its turn comes for the age of
+ * records that have left. Left to that, two tenants that keep logging are a
+ * push for every line. */
+static void test_loki_tenants_what_comes_behind_waits(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_tenants_at(l, listener, 16, 1000) : nullptr;
+    source *web      = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+    CHECK(s != nullptr && web != nullptr);
+    if (s && web) {
+        const uint64_t t0 = now_mono_ms();
+        record        *r  = sized_record(g_src, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        r = sized_record(web, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        /* Taken at t0, and not old enough yet. */
+        CHECK(no_request(listener, l, s, t0));
+        CHECK(no_request(listener, l, s, t0 + 999));
+
+        /* Old enough: the first tenant's goes. Another line of it comes in
+         * while that is out. */
+        int fd = take_request(listener, l, s, t0 + 1000);
+        CHECK_STR(g_request_tenant, "ns");
+        r = sized_record(g_src, 20, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        CHECK(answer_taken(fd, listener, l, s, t0 + 1001, 204));
+        CHECK_U64(g_src->safe_offset, 10);
+
+        /* The other tenant's, which was as old, goes at once. */
+        fd = take_request(listener, l, s, t0 + 1002);
+        CHECK_STR(g_request_tenant, "web");
+        check_sink(s, __LINE__);
+        CHECK(answer_taken(fd, listener, l, s, t0 + 1003, 204));
+        CHECK_U64(web->safe_offset, 10);
+
+        /* The line that came in behind them waits its own time out... */
+        CHECK(no_request(listener, l, s, t0 + 1500));
+        CHECK(!sink_quiet(s));
+        CHECK_U64(g_src->safe_offset, 10);
+        /* ... which runs from when the batch ahead of it was due. */
+        fd = take_request(listener, l, s, t0 + 2000);
+        CHECK_STR(g_request_tenant, "ns");
+        CHECK(answer_taken(fd, listener, l, s, t0 + 2001, 204));
+        CHECK_U64(g_src->safe_offset, 20);
+        CHECK(sink_quiet(s));
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (web)
+        source_release(web);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* A tenant's push refused as too large is cut as any push is: a part of that
+ * tenant's records goes, then the rest of them, and only then the next
+ * tenant's -- nothing of one tenant under another's name at any cut. */
+static void test_loki_tenants_survive_a_cut(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_tenants_at(l, listener, 8, 60000) : nullptr;
+    source *web      = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+    CHECK(s != nullptr && web != nullptr);
+    if (s && web) {
+        /* ns web ns web ns ns: four of the one, two of the other. */
+        static const int WHO[] = { 0, 1, 0, 1, 0, 0 };
+        uint64_t         end[] = { 0, 0 };
+        for (size_t i = 0; i < _Countof(WHO); i++) {
+            end[WHO[i]] += 10;
+            /* Long enough that half of a push of four is over the floor a
+             * ceiling is lowered to, and so a push to cut. */
+            record *r = sized_record(WHO[i] ? web : g_src, end[WHO[i]], 3000);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+
+        int fd = take_request(listener, l, s, 0);
+        CHECK_STR(g_request_tenant, "ns");
+        CHECK(answer_taken(fd, listener, l, s, 0, 413)); /* all four: too large */
+        check_sink(s, __LINE__);
+        CHECK_U64(g_src->safe_offset, 0);
+
+        unsigned ns_pushes = 0;
+        while (g_src->safe_offset < 40 && ns_pushes < 8) {
+            fd = take_request(listener, l, s, 0);
+            CHECK_STR(g_request_tenant, "ns");
+            CHECK(answer_taken(fd, listener, l, s, 0, 204));
+            check_sink(s, __LINE__);
+            CHECK_U64(web->safe_offset, 0);
+            ns_pushes++;
+            if (fd < 0)
+                break;
+        }
+        CHECK(ns_pushes >= 2); /* cut, and so more than one */
+        CHECK_U64(g_src->safe_offset, 40);
+
+        /* The other tenant's, under the ceiling the first one's lowered. */
+        for (unsigned n = 0; web->safe_offset < 20 && n < 4; n++) {
+            fd = take_request(listener, l, s, 0);
+            CHECK_STR(g_request_tenant, "web");
+            CHECK(answer_taken(fd, listener, l, s, 0, 204));
+            check_sink(s, __LINE__);
+            if (fd < 0)
+                break;
+        }
+        CHECK_U64(web->safe_offset, 20);
+        CHECK(sink_quiet(s));
+    }
+    if (s)
+        sink_destroy(s);
+    if (web)
+        source_release(web);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* More tenants than one batch holds records of: the batch closes at the
+ * last it has room for, and the rest follow in the next. Every record goes,
+ * each under its own tenant, once. */
+static void test_loki_more_tenants_than_a_batch_holds(void)
+{
+    enum { TENANTS = 40 };
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_tenants_at(l, listener, 64, 60000) : nullptr;
+    source *of[TENANTS] = { nullptr };
+    bool    made        = s != nullptr;
+    for (int i = 0; i < TENANTS; i++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/var/log/pods/team-%02d_p-0_uid%d/app/0.log", i, i);
+        of[i] = source_new(path, 1, (ino_t)(100 + i), 64);
+        made  = made && of[i] != nullptr;
+    }
+    CHECK(made);
+    if (made) {
+        for (int i = 0; i < TENANTS; i++) {
+            record *r = sized_record(of[i], 10, 100);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        bool seen[TENANTS] = { false };
+        int  pushes        = 0;
+        for (; pushes < TENANTS + 2; pushes++) {
+            if (sink_quiet(s) && rqueue_empty(&s->q))
+                break;
+            sink_request_flush(s);
+            int fd = take_request(listener, l, s, 0);
+            if (fd < 0)
+                break;
+            int t = -1;
+            if (sscanf(g_request_tenant, "team-%d", &t) == 1 && t >= 0 && t < TENANTS) {
+                CHECK(!seen[t]);
+                seen[t] = true;
+            } else {
+                test_failf(__FILE__, __LINE__, "a push under \"%s\"", g_request_tenant);
+            }
+            CHECK(answer_taken(fd, listener, l, s, 0, 204));
+            check_sink(s, __LINE__);
+        }
+        CHECK_U64((uint64_t)pushes, TENANTS);
+        for (int i = 0; i < TENANTS; i++) {
+            CHECK(seen[i]);
+            CHECK_U64(of[i]->safe_offset, 10);
+        }
+    }
+    if (s)
+        sink_destroy(s);
+    for (int i = 0; i < TENANTS; i++)
+        if (of[i])
+            source_release(of[i]);
     if (listener >= 0)
         close(listener);
     if (l)
@@ -1501,7 +2164,17 @@ void suite_sink(void)
              test_the_largest_configuration_fits_one_loop);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
+    test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
+    test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",
+             test_loki_cuts_a_push_that_outgrew_its_estimate);
     test_run("sink/loki-lane-adopts-the-named-limit", test_loki_lane_adopts_the_named_limit);
+    test_run("sink/loki-pushes-a-tenant-at-a-time", test_loki_pushes_a_tenant_at_a_time);
+    test_run("sink/loki-tenants-what-comes-behind-waits",
+             test_loki_tenants_what_comes_behind_waits);
+    test_run("sink/loki-tenants-survive-a-cut", test_loki_tenants_survive_a_cut);
+    test_run("sink/loki-tenants-share-no-stream", test_loki_tenants_share_no_stream);
+    test_run("sink/loki-more-tenants-than-a-batch-holds",
+             test_loki_more_tenants_than_a_batch_holds);
     test_run("sink/es-ceiling-only-comes-down", test_es_ceiling_only_comes_down);
     test_run("sink/ceiling-climbs-back", test_ceiling_climbs_back);
     test_run("sink/otlp-batch-not-halved-for-want-of-memory",
