@@ -405,9 +405,14 @@ $(BIN): $(OBJ) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 # and none of the agent's. Built with the agent because it is run the way the
 # development agents are, out of this tree, so that a node's build/loggen is
 # as current as its build/logagent; and under the agent's warnings.
+#
+# Linked by the linker and for the target the agent is, and with none of what
+# the agent's own link wraps: a cross build's compiler driver reaches for the
+# distribution's ld, which knows one architecture.
+LOGGEN_LDFLAGS = $(filter-out $(WRAP_LDFLAGS) $(AEAD_WRAP) -fsanitize=%,$(LDFLAGS))
 $(BUILD)/loggen: deploy/dev/loggen/loggen.c
 	@mkdir -p $(@D)
-	$(CC) -D_GNU_SOURCE -std=c2y -O2 -g $(WARNINGS) -o $@ $<
+	$(CC) -D_GNU_SOURCE -std=c2y -O2 -g $(WARNINGS) $(LOGGEN_LDFLAGS) -o $@ $<
 
 $(BUILD)/%.o: src/%.c
 	@mkdir -p $(@D)

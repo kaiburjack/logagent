@@ -2867,7 +2867,10 @@ static void register_metrics(agent *a)
         "a destination's, a scrape's, the kubelet's probe. One past 1s is counted under "
         "100ms as well.",
         "over");
-    static_assert(_Countof(LOOP_SLOW_MS) == 2 && LOOP_SLOW_MS[0] == 100 && LOOP_SLOW_MS[1] == 1000,
+    /* Asked of the bounds by name: an element of an array is not a constant
+     * to every compiler this is built by. */
+    static_assert(_Countof(LOOP_SLOW_MS) == 2 && LOOP_SLOW_FIRST_MS == 100 &&
+                      LOOP_SLOW_SECOND_MS == 1000,
                   "the label values below name the loop's bounds");
     a->m.loop_slow[0] = metrics_series(slow, "100ms");
     a->m.loop_slow[1] = metrics_series(slow, "1s");

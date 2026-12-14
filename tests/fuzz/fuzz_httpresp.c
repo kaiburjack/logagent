@@ -150,7 +150,7 @@ static void feed_eof(http_client *hc)
     if (hc->head_end)
         try_complete(hc, true);
     else
-        finish_error(hc, "connection closed before any response arrived");
+        finish_error(hc, NET_FAIL_CONNECTION, "connection closed before any response arrived");
 }
 
 static void read_whole(http_client *hc, outcome *o, bool streaming, const char *p, size_t n)

@@ -92,7 +92,9 @@ uint64_t loop_stalled_ms(const evloop *l);
  * counts: work that did not yield, a call that blocked, a process stopped
  * in the middle of it. Time not running while it waited is not a stretch;
  * that is loop_stalled_ms()'s alone. */
-static constexpr uint64_t LOOP_SLOW_MS[] = { 100, 1000 };
+static constexpr uint64_t LOOP_SLOW_FIRST_MS  = 100;
+static constexpr uint64_t LOOP_SLOW_SECOND_MS = 1000;
+static constexpr uint64_t LOOP_SLOW_MS[]      = { LOOP_SLOW_FIRST_MS, LOOP_SLOW_SECOND_MS };
 uint64_t loop_slow_turns(const evloop *l, size_t bound);
 
 /* The timers held, armed or not, and the descriptors watched: what every

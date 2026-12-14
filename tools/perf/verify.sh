@@ -24,6 +24,9 @@ pass() {
 
 jobs=$(sh scripts/cpus.sh)
 pass build    make -j"$jobs" build/logagent build/unit_tests build/itest static-arm64
+# The release image is built for each architecture on a machine of the other.
+pass cross    make -j"$jobs" static-amd64
+pass fuzz-build make -j"$jobs" fuzz-build
 pass unit     make test
 pass smoke    sh tests/smoke.sh ./build/logagent
 pass valgrind make valgrind
