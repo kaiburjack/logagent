@@ -129,6 +129,13 @@ data:
         # cap the batch long before the entry count did, which would quietly
         # make batch_entries a number that does not apply.
         batch_bytes: 8MB
+        # Where a push closes. The sink admits an entry at an estimate that
+        # allows for the longest names Kubernetes permits: about 1.5 KB for a
+        # line of this cluster's, against the 270 bytes it encodes to. The
+        # 3MB default therefore closes a push at two thousand such entries,
+        # and batch_entries never applies. Sixteen megabytes lets the ten
+        # thousand through, which encode to under 3 MB; this Loki takes 32.
+        max_push_bytes: 16MB
         # Half a second, so a node that goes quiet still ships promptly.
         batch_timeout: 500ms
         # Indexed. The default is the two facts worth indexing; the status code

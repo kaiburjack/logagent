@@ -66,40 +66,35 @@ data:
 
     limits_config:
       allow_structured_metadata: true
-      # Loki keeps everything for ever unless told otherwise. That cost nothing
-      # while the data died with the pod; on a real volume it is how a
-      # development cluster runs a node out of disk in a fortnight.
+      # Loki keeps everything for ever unless told otherwise, and on a real
+      # volume that is how a development cluster runs its disk full: at
+      # 90,000 lines a second the chunks alone are 4 GB an hour, a hundred
+      # gigabytes a day, on a disk with some 130 GB free.
       #
-      # Measured on this cluster: chunks grow about 1.5 MB per minute per 500
-      # lines a second, so
-      #
-      #     500 lines/s   ->  ~2 GB/day
-      #   50,000 lines/s   -> ~220 GB/day
-      #
-      # against a node with 52 GB free. A week of retention was already more
-      # than a 10Gi volume could hold at the rate this cluster actually runs
-      # at, and at fifty thousand a second nothing this node can offer is a
-      # week.
-      #
-      # An hour is what makes the volume the right size rather than a hope:
-      # ~90 MB at the load this cluster really runs, ~9 GB at the fifty
-      # thousand it is now tuned for, against 50Gi. There is no size-based
-      # retention in OSS Loki, so time is the only lever there is, and it has
-      # to be set against the rate rather than against what feels generous.
+      # An hour is what makes the volume the right size rather than a hope.
+      # There is no size-based retention in OSS Loki, so time is the only
+      # lever there is, and it has to be set against the rate rather than
+      # against what feels generous. Measured at 90,000 lines a second
+      # (24 MB/s as Loki counts it): 15 GB of chunks, which the compactor
+      # deletes a couple of hours after they expire, and 15 GB of
+      # write-ahead log, which is kept from one checkpoint to the next. Both
+      # go with the rate: about 65 GB together at 200,000 lines a second.
       retention_period: 1h
       volume_enabled: true
       reject_old_samples: false
-      # Generous for a test rig: we deliberately push bursts at this thing.
-      ingestion_rate_mb: 32
-      ingestion_burst_size_mb: 64
-      per_stream_rate_limit: 32MB
-      per_stream_rate_limit_burst: 64MB
+      # Sized for 200,000 lines a second with room over it: that is 54 MB/s
+      # as Loki counts it, the line plus its structured metadata, about 270
+      # bytes an entry. The load generator's lines are one stream, so the
+      # limit on a stream has to be the limit on the tenant.
+      ingestion_rate_mb: 128
+      ingestion_burst_size_mb: 256
+      per_stream_rate_limit: 128MB
+      per_stream_rate_limit_burst: 256MB
 
-    # Fifty thousand lines a second is around 12 MB/s arriving on a handful of
-    # streams, so chunks fill in seconds rather than hours. Cutting them at a
-    # size rather than waiting out the idle timer keeps the in-memory set small
-    # and the WAL replay short; the WAL is what the ingester rebuilds from, and
-    # at this rate it grows by about 45 MB a minute between checkpoints.
+    # Tens of megabytes a second arrive on a handful of streams, so chunks
+    # fill in seconds rather than hours. Cutting them at a size rather than
+    # waiting out the idle timer keeps the in-memory set small and the WAL
+    # replay short; the WAL is what the ingester rebuilds from.
     ingester:
       chunk_target_size: 8388608
       chunk_encoding: snappy
@@ -192,7 +187,15 @@ spec:
             # machine has headroom, the request is what the scheduler
             # needs, and a process that grows unexpectedly is better
             # observed than executed.
-            limits: {cpu: "2"}
+            #
+            # The CPU limit is also how many threads Loki runs Go code on: it
+            # sets GOMAXPROCS from it. With two, at 90,000 lines a second,
+            # it used 1.2 cores on average and still answered one push in
+            # two hundred in 0.7 s instead of 0.01 s -- whenever writing out
+            # a full chunk and the garbage collector had both threads -- and
+            # every agent stopped reading for that long. 200,000 lines a
+            # second need about three cores on average.
+            limits: {cpu: "8"}
           volumeMounts:
             - {name: config, mountPath: /etc/loki}
             - {name: data, mountPath: /loki}
@@ -208,9 +211,11 @@ spec:
 # reboot, an image pull, an edit to this file -- starts again from nothing, and
 # every dashboard goes blank back to that moment.
 #
-# local-path puts this under /opt/local-path-provisioner on the node, which in
+# local-path puts this under /var/local-path-provisioner on the node, which in
 # kind is the node container's own filesystem. That outlives a restart of the
 # cluster but not `devpod.sh down`, which deletes the node and is meant to.
+# It holds no volume to its size: the 50Gi is what is asked for, and what Loki
+# uses is what the note on retention above says.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
