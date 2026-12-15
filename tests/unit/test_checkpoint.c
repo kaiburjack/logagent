@@ -454,6 +454,94 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
     scratch_done(path);
 }
 
+static uint64_t unlabelled(const char *name, metric_kind kind);
+
+/* The guard taken after a cut goes to disk once the positions that go with
+ * it are there. Where it cannot -- the guards file neither written nor
+ * removed -- that is a write that failed, and it is made again. Until it
+ * is, the positions on disk are the new content's and the guard beside
+ * them the old content's, which disowns the file at a start and has all
+ * that was read of it read and sent again; the gauge of positions waiting
+ * says for how long. */
+static void test_a_guard_that_could_not_follow_its_positions_is_written_again(void)
+{
+    char path[512], tmp[540], guards[540];
+    scratch_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    snprintf(guards, sizeof(guards), "%s.guards", path);
+    char a[] = "/tmp/logagent-test-cp-a-XXXXXX";
+    int  fa  = mkstemp(a);
+    CHECK(fa >= 0);
+    if (fa >= 0)
+        close(fa);
+    char old_text[1201], new_text[1301];
+    memset(old_text, 'o', sizeof(old_text) - 1);
+    old_text[sizeof(old_text) - 1] = '\0';
+    memset(new_text, 'n', sizeof(new_text) - 1);
+    new_text[sizeof(new_text) - 1] = '\0';
+    write_file(a, old_text);
+    struct stat st;
+    CHECK(stat(a, &st) == 0);
+
+    metrics_reset();
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_read(cp, a, st.st_dev, st.st_ino, old_text);
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    /* Cut and written again, and the first write of the positions after it
+     * fails: the old content's guard is on disk, and stays. */
+    write_file(a, new_text);
+    source *s = src_at(a, st.st_dev, st.st_ino, 40);
+    if (s) {
+        s->cuts        = 1;
+        s->read_offset = 40;
+        memcpy(s->guard, new_text + 40 - SOURCE_GUARD, SOURCE_GUARD);
+        s->guard_len = SOURCE_GUARD;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    CHECK(mkdir(tmp, 0o700) == 0);
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK(rmdir(tmp) == 0);
+
+    /* Now the positions can be written and the guards cannot: a directory
+     * is where their file was, which no rename replaces and no unlink
+     * removes. */
+    CHECK(unlink(guards) == 0);
+    CHECK(mkdir(guards, 0o700) == 0);
+    CHECK(checkpoint_flush(cp) != 0);
+    checkpoint_sample_gauges(cp);
+    mono_advance(60 * 1000);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 60);
+    CHECK(checkpoint_flush(cp) != 0); /* and again, for as long as it is so */
+
+    /* The first write that can be made puts the new content's guard there. */
+    CHECK(rmdir(guards) == 0);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+    struct stat gs;
+    CHECK(stat(guards, &gs) == 0 && S_ISREG(gs.st_mode));
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, a, &off));
+        CHECK_U64(off, 40);
+        CHECK(!disowns_as(cp, a, st.st_dev, st.st_ino));
+        checkpoint_close(cp);
+    }
+    metrics_reset();
+    unlink(a);
+    scratch_done(path);
+}
+
 /* Without birth times an entry outlives its file by up to a minute, and the
  * filesystem hands its number to the next file it makes, at another name.
  * Found by the number, the entry follows that file -- and its guard has to
@@ -2793,6 +2881,8 @@ void suite_checkpoint(void)
              test_a_file_short_of_its_guard_is_not_vouched_for);
     test_run("checkpoint/a-guard-taken-after-a-cut-waits-for-its-position",
              test_a_guard_taken_after_a_cut_waits_for_its_position);
+    test_run("checkpoint/a-guard-that-could-not-follow-its-positions-is-written-again",
+             test_a_guard_that_could_not_follow_its_positions_is_written_again);
     test_run("checkpoint/a-failed-voices-write-holds-the-positions-back",
              test_a_failed_voices_write_holds_the_positions_back);
     test_run("checkpoint/voices-are-written-before-the-positions",

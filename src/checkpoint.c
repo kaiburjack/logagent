@@ -1653,6 +1653,10 @@ static bool settle_priors(checkpoint *cp)
         cp->guards_dirty = false;
         return true;
     }
+    /* Neither: the guards on disk are the ones from before the cut, beside
+     * positions from after it. Nothing is marked prior any more, so the
+     * write that is owed is of the guards as they stand, and it is. */
+    cp->guards_dirty = true;
     return false;
 }
 
