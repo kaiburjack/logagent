@@ -200,6 +200,18 @@ static void ack_held(env *v)
     v->nheld = 0;
 }
 
+/* The sink confirms the first `n` records it holds, and keeps the rest: a
+ * request that carried less than the sink had. */
+static void ack_first(env *v, int n)
+{
+    if (n > v->nheld)
+        n = v->nheld;
+    for (int i = 0; i < n; i++)
+        source_ack(v->held[i].src, v->held[i].seq);
+    memmove(v->held, v->held + n, (size_t)(v->nheld - n) * sizeof(v->held[0]));
+    v->nheld -= n;
+}
+
 /* ------------------------------------------------------------- fixture -- */
 
 static void rmtree(const char *path)
@@ -4354,6 +4366,54 @@ static void test_a_late_line_is_asked_for_too(void)
     env_done(&v);
 }
 
+/* A sink takes being told as meant for the one request it then sends, and
+ * what it holds of the file waited for can be more than a request carries.
+ * When part of that is confirmed and part is not, the rest is in the sink's
+ * hand, in a batch nothing more will come to fill: the sinks are told again,
+ * at each such step and not while nothing has moved. Told once, the rest
+ * sits out batch_timeout and the file behind it is not read for as long. */
+static void test_what_a_request_left_behind_is_asked_for_too(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 6);
+    env_open(&v, false);
+    g_stalls = 0;
+    watcher_set_stall(v.w, count_stall, nullptr);
+    pump(&v);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 1);
+
+    /* A request went and was confirmed: two of the six. */
+    ack_first(&v, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 2);
+    CHECK(!has_message(&v, "b-1"));
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 2);
+
+    ack_first(&v, 3);
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 3);
+    CHECK(!has_message(&v, "b-1"));
+
+    /* The last of it: nothing waits, and nothing is asked. */
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    CHECK_U64((uint64_t)g_stalls, 3);
+    env_done(&v);
+}
+
 /* The sinks are told in the pass that spends the file waited for, whichever
  * of the two the pass came to first: `idle` passes that read nothing start
  * the next one file further on. */
@@ -5452,6 +5512,8 @@ void suite_watcher(void)
     test_run("watcher/shrink-is-counted", test_a_shrink_is_counted);
     test_run("watcher/a-full-event-queue-is-counted-and-all-is-looked-at-again",
              test_a_full_event_queue_is_counted_and_all_is_looked_at_again);
+    test_run("watcher/what-a-request-left-behind-is-asked-for-too",
+             test_what_a_request_left_behind_is_asked_for_too);
     test_run("watcher/agreement-is-not-counted", test_an_agreeing_position_is_not_counted);
     test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
     test_run("watcher/a-short-file-written-past-its-old-end-is-read-once",

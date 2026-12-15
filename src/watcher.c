@@ -2100,8 +2100,9 @@ static void set_ahead(source *src, source *ahead)
         return;
     source_ref(ahead);
     source_release(src->ahead);
-    src->ahead   = ahead;
-    src->told_at = 0;
+    src->ahead     = ahead;
+    src->told_at   = 0;
+    src->told_left = 0;
 }
 
 /* What will be written to no more. A file found finished is read once more
@@ -3242,9 +3243,15 @@ bool watcher_work(void *ud)
      * closed by reap() -- has nothing else coming to bring the pass that
      * reads it. And once that file is spent, its last records may be sitting
      * in a batch that waits to fill, and nothing more from this container
-     * will come to fill it: the sinks are told, once, and again if a write
-     * after the rename gave that file more. The release of those records is
-     * what brings the next pass, as it does for a full ring. */
+     * will come to fill it: the sinks are told. Once for what they then
+     * hold of it -- and again if a write after the rename gave that file
+     * more, and again when part of what it gave has been confirmed and part
+     * has not: a sink takes being told as meant for the one request it then
+     * sends, and what it holds of the file can be more than a request
+     * carries. Told once, the rest would sit out batch_timeout in a batch
+     * of its own with this file standing still behind it. The release of
+     * those records is what brings the next pass, as it does for a full
+     * ring. */
     bool tell = false;
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
@@ -3255,9 +3262,11 @@ bool watcher_work(void *ud)
             continue;
         }
         const source *ahead = src->ahead;
-        if (spent(ahead) && src->told_at != ahead->read_offset + 1) {
-            src->told_at = ahead->read_offset + 1;
-            tell         = true;
+        uint32_t      left  = source_inflight(ahead);
+        if (spent(ahead) && (src->told_at != ahead->read_offset + 1 || src->told_left != left)) {
+            src->told_at   = ahead->read_offset + 1;
+            src->told_left = left;
+            tell           = true;
             log_debug("watcher: %s waits for %s, which its container wrote before it", src->path,
                       ahead->path);
         }

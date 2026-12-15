@@ -262,9 +262,11 @@ struct source {
      * nullptr. While there is one, this file is not read. A reference, given
      * back with this source; see order_containers() in watcher.c. `told_at`
      * is that file's read offset, plus one, when the sinks were last asked to
-     * send what they hold for it, and zero before they have been. */
+     * send what they hold for it, and zero before they have been;
+     * `told_left` is how many of its records were not confirmed then. */
     struct source *ahead;
     uint64_t       told_at;
+    uint32_t       told_left;
     /* Its place among its container's files, where a birth time cannot give
      * one: the watcher's count of the files it has adopted, when it adopted
      * this one; and for a file rotated while it was being read, and so known

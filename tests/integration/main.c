@@ -29376,6 +29376,62 @@ static void scenario_loki_an_answer_with_headers_too_long(void)
     env_done(&e);
 }
 
+/* A file is not read while the one its container wrote before it has lines
+ * a sink has not confirmed, and the sinks are told to send what they hold of
+ * that one. A sink sends one request for being told, and here it holds more
+ * than a request carries: ninety-seven lines against a push of sixty-four
+ * kilobytes. What the first pushes leave is asked for as well, and does not
+ * sit out batch_timeout -- a minute here -- with the new file standing still
+ * behind it. */
+static void scenario_loki_what_a_push_left_of_a_rotated_file_does_not_wait(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", log);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 60s\n"
+               "    max_push_bytes: 64KB\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    /* Ninety-seven lines at once and a rotation behind them: read in one
+     * pass through the descriptor the agent holds, with the new file
+     * waiting for them. */
+    write_lines_at_once(log, 97, "before the rotation");
+    CHECK(rename(log, rotated) == 0);
+    write_lines_at_once(log, 5, "after it");
+
+    /* All of the rotated file long before the minute is over, and the new
+     * file read behind it. Its five lines are a batch of their own that
+     * nothing waits for: they go when the agent stops. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 97, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 102, 20000));
+    unsigned long long requests = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
+    CHECK(requests >= 2); /* or the sixty-four kilobytes held it all, and nothing was left */
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A record larger than max_push_bytes goes in a push of its own. The setting
  * is where the ceiling starts, and set low it costs smaller pushes and
  * nothing more: a record over it is Loki's to refuse, and this Loki takes a
@@ -35953,6 +36009,8 @@ int main(int argc, char **argv)
     test_run("loki push ceiling is configurable", scenario_loki_push_ceiling_is_configurable);
     test_run("loki re-cuts a push loki calls too large",
              scenario_loki_recuts_a_push_loki_calls_too_large);
+    test_run("loki what a push left of a rotated file does not wait",
+             scenario_loki_what_a_push_left_of_a_rotated_file_does_not_wait);
     test_run("loki sends a record past the setting alone",
              scenario_loki_sends_a_record_past_the_setting_alone);
     test_run("loki halves a push a 413 does not size",
