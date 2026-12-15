@@ -3076,7 +3076,9 @@ deliberate act and legible as one in the stored document.
 
 **A document that does not apply changes nothing.** An agent that cannot parse what it was sent,
 that is sent a sink it does not have, or that has no memory to put the rules in force keeps the
-rules it is already running and counts `logagent_overlay_errors_total`. A save on the page is
+rules it is already running, counts `logagent_overlay_errors_total` once, and shows
+`logagent_pushed_document_refused{document="overrides"}` at 1 until it is sent a document it
+can apply. A save on the page is
 checked against the sinks the control plane knows of, when it knows of any — the agents'
 ConfigMap and what the connected agents report — but a node can run an older configuration, and
 a ConfigMap edited by hand is checked by nobody. Dropping the rules in force instead would start
@@ -3219,7 +3221,8 @@ hidden under one elsewhere, are clicks that save.
 
 Watch `logagent_overlay_rules` (what each agent is running), `logagent_overlay_matched_total`
 (whether those rules are matching anything, as opposed to merely being present) and
-`logagent_overlay_errors_total` (nodes that refused what they were sent). An override that every
+`logagent_pushed_document_refused` (nodes that run other rules than they were sent, for as long
+as they do; `logagent_overlay_errors_total` counts each refusal). An override that every
 agent holds and none of them matches is the failure that is otherwise invisible.
 
 ### Metadata that is not known yet
@@ -3357,8 +3360,10 @@ left out with `Overflow` on its status, and every one that does fit stays in for
 order they are in.
 
 **What the agents do with it.** The compiled document is pushed whole beside the override
-document, with the same rules: an agent that cannot apply it keeps the previous one and counts
-`logagent_logconfig_errors_total`; one older than the document in force is held back as an
+document, with the same rules: an agent that cannot apply it keeps the previous one, counts
+`logagent_logconfig_errors_total` and shows
+`logagent_pushed_document_refused{document="logconfig"}` at 1 until one applies; one older than
+the document in force is held back as an
 older override document is; the document in force is remembered beside the checkpoint
 and replayed at startup, so a node that reboots while the control plane is down comes back
 doing what the fleet was told; deleting the last resource pushes the empty document, which is
@@ -3440,8 +3445,8 @@ control plane: the agents' role stays pods-only.
 
 Watch `logagent_logconfig_rules` (what each agent holds, by section),
 `logagent_logconfig_matched_total` (whether the routing rules are deciding records, as opposed
-to merely being present) and `logagent_logconfig_errors_total` (nodes that refused a
-document) — the same trio the overrides have, for the same reasons — and
+to merely being present) and `logagent_pushed_document_refused` (nodes that run without the
+document they were sent) — the same trio the overrides have, for the same reasons — and
 `logagent_logconfig_resources_left_out`, which is above zero while a resource names a sink the
 agent does not have.
 
@@ -4862,24 +4867,27 @@ what else is true of the pod:
 | `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes; the description says where the sink's time went |
 | `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
 | `LogagentBacklogAbandoned` | deleted files were let go unread; `cause` is why: `budget`, `read_failed`, `undecided` or `shutdown` |
-| `LogagentPositionsNotWritten` | the positions file could not be written; `cause` is the error: `no_space`, `read_only`, `permission`, ... |
+| `LogagentPositionsNotWritten` | the positions file could not be written, or a document kept beside it could not be read at the start; `cause` is the error: `no_space`, `read_only`, `permission`, ... |
 | `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |
 | `LogagentPositionsNotRead` | a start found no positions to go by and is sending files again; for the hour after it |
-| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes; the description says whether the files are the node's or held for a sink |
+| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes, with `input.scan_interval` under five; the description says whether the files are the node's or held for a sink |
 | `LogagentLogFilesUnreadable` | log files could not be opened or read, or a directory of them could not be listed; `cause` is the error of the open, or `read` |
-| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes; `cause` is `limit`, `memory`, `permission` or `other` |
+| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes, with `input.scan_interval` under five; `cause` is `limit`, `memory`, `permission` or `other` |
 | `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules; the description says which of them is behind |
 | `LogagentRestarting` | a process has started three times in half an hour; the description gives the kubelet's reason for the last ending, where kube-state-metrics is scraped |
-| `LogagentStalled` | a process was not running for more than ten seconds of ten minutes; the description says whether its CPU limit stopped it or the node |
+| `LogagentStalled` | a process was not running for more than ten seconds of ten minutes, or has come back from a stop longer than that; the description says whether its CPU limit stopped it or the node |
 | `LogagentMetricsIncomplete` | a process had no room for metric series it was asked for |
 | `LogagentConfigNotApplied` | a reload was refused five minutes ago and none has been applied since; `cause` is `invalid`, `restart_needed`, `conflict` or `unreadable` |
 | `LogagentLogConfigRejected` | the control plane has held a LogConfig resource to be invalid for ten minutes |
-| `LogagentPushedRulesRefused` | agents refused an override or LogConfig document the control plane pushed |
+| `LogagentPushedRulesRefused` | agents run without the override or LogConfig document the control plane sends, having refused it, for as long as they do; `document` is `overrides` or `logconfig` |
 | `LogagentLogConfigLeftOut` | agents have left LogConfig resources out of what they hold, for ten minutes |
 | `LogagentSandboxUnavailable` | a sandbox layer that was asked for is not there, for five minutes |
 
-None of them fires for a node whose agent is not running at all: a scrape that finds nothing is
-the scraper's to report, as `up == 0` or as a DaemonSet with fewer pods ready than nodes.
+None of them fires for a node whose agent is not running at all, or for one that ends each
+time before it has answered a scrape -- a configuration it cannot start from: a scrape that
+finds nothing is the scraper's to report, as `up == 0` or as a DaemonSet with fewer pods ready
+than nodes. "The hour after a start" is counted by the process, in `logagent_uptime_seconds`,
+and not between two clocks.
 
 ### From an alert to its cause
 
@@ -5004,7 +5012,7 @@ apiserver no longer has them.
 
 | Alert | cause | what to do |
 |---|---|---|
-| `LogagentRestarting` | `OOMKilled`: past its memory limit | `resources.limits.memory`; `logagent_heap_bytes` and `logagent_sink_queue_bytes` for what holds it |
+| `LogagentRestarting` | `OOMKilled`: past its memory limit | `resources.limits.memory`; `logagent_resident_memory_bytes` and `logagent_sink_queue_bytes` for what holds it |
 | | `Error`: it stopped itself, or failed its liveness probe | `kubectl logs --previous`; `LogagentStalled` |
 | `LogagentStalled` | its CPU limit stopped it (`logagent_cgroup_cpu_throttled_ms_total`) | raise `resources.limits.cpu`, or keep only the request |
 | | the node stopped it | an overloaded or swapping node, a frozen cgroup, a disk that blocks writes |
@@ -5012,6 +5020,8 @@ apiserver no longer has them.
 | | `restart_needed`: it changes what only a start can set | restart the pods |
 | | `conflict`: sinks an earlier reload removed are still delivering, or pushed rules name a sink the file no longer has | wait for that, then touch the file |
 | | `unreadable`: the file is where the process may not read | restart the pod |
+| `LogagentPushedRulesRefused` | `overrides`: the document names a sink those agents do not have, or they are older than the control plane | put the sink in the agents' configuration or take it out of the overrides; finish the rollout |
+| | `logconfig`: the agents are older than the control plane | finish the rollout |
 | `LogagentMetricsIncomplete` | the metrics registry is full | turn `enrich.workload_metrics` off on nodes of very many containers |
 
 *logagent operations* is the dashboard to keep open. It is one screen of twelve numbers, three

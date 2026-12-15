@@ -44,6 +44,9 @@ ALL_OF_IT = '0+60000x120'
 BORN_RISING, BORN_ONCE = '_x30 4+2x90', '_x85 7+0x35'
 # A process that started again an hour in; and the value it had from then.
 AGAIN = '0+0x59 3600+0x60'
+# How long a process has run: from the first sample, and one that started
+# again an hour in.
+UP, UP_AGAIN = '0+60x120', '0+60x58 0+60x61'
 
 
 def then(value):
@@ -54,8 +57,11 @@ def well():
     w = {}
     for p in PODS:
         w[s('logagent_start_time_seconds', p)] = FLAT0
+        w[s('logagent_uptime_seconds', p)] = UP
         w[s('logagent_config_last_reload_successful', p)] = '1+0x120'
         w[s('logagent_config_reload_refused', p, 'cause="invalid"')] = FLAT0
+        for document in ('overrides', 'logconfig'):
+            w[s('logagent_pushed_document_refused', p, 'document="%s"' % document)] = FLAT0
         w[s('logagent_loop_stalled_ms_total', p)] = FLAT0
         w[s('logagent_metrics_series_refused_total', p)] = FLAT0
         w[s('logagent_sandbox_info', p, 'layer="landlock", state="in_force"')] = '1+0x120'
@@ -125,6 +131,7 @@ CASES = [
      ['BacklogAbandoned'], ['Lost unread']),
     ('a start finds files gone',
      {s('logagent_start_time_seconds', 'a'): AGAIN,
+      s('logagent_uptime_seconds', 'a'): UP_AGAIN,
       s('logagent_bytes_gone_undelivered_total', 'a'): then(4096)},
      ['LogsGoneUndelivered'], ['Lost unread']),
     # What a start found stays on its counters for as long as it runs: it is
@@ -165,6 +172,11 @@ CASES = [
     ('a process that keeps starting',
      {s('logagent_start_time_seconds', 'a'): '0+0x59 3600+0x4 3900+0x4 4200+0x4 4500+0x4 4800+0x40'},
      ['Restarting'], ['Processes/unwell']),
+    # Stopped for a quarter of an hour, and back five minutes before the
+    # numbers are read: no sample of the ten minutes is from before the stop.
+    ('a process back from a stop longer than the window',
+     {s('logagent_loop_stalled_ms_total', 'a'): '0+0x70 stale _x14 900000+0x34'},
+     ['Stalled'], ['Processes/unwell']),
     ('a process that is not running',
      {s('logagent_loop_stalled_ms_total', 'a'): '0+3000x120'},
      ['Stalled'], ['Processes/unwell']),
@@ -238,8 +250,14 @@ CASES = [
     ('a positions file that cannot be written',
      {s('logagent_checkpoint_write_failures_total', 'a', 'cause="no_space"'): RISING},
      ['PositionsNotWritten'], ['File trouble']),
+    # Counted as the agent started, before anything scraped it: the series
+    # is there with its count, five minutes before the numbers are read.
+    ('a remembered document that could not be read at the start',
+     {s('logagent_checkpoint_write_failures_total', 'c', 'cause="permission"'): '_x85 1+0x35'},
+     ['PositionsNotWritten'], ['File trouble']),
     ('a start without its positions',
      {s('logagent_start_time_seconds', 'a'): AGAIN,
+      s('logagent_uptime_seconds', 'a'): UP_AGAIN,
       s('logagent_reread_bytes_total', 'a', 'why="no_positions"'): then(1000000)},
      ['PositionsNotRead'], ['File trouble']),
     ('a reload that was refused',
@@ -249,11 +267,15 @@ CASES = [
     ('a LogConfig held to be invalid',
      {s('logagent_cp_logconfigs_rejected', 'c'): '2+0x120'},
      ['LogConfigRejected'], ['Config not applied']),
+    # Refused once, an hour and a half before the numbers are read, and not
+    # put right since.
     ('a pushed override refused',
-     {s('logagent_overlay_errors_total', 'a'): RISING},
+     {s('logagent_overlay_errors_total', 'a'): '1+0x120',
+      s('logagent_pushed_document_refused', 'a', 'document="overrides"'): '1+0x120'},
      ['PushedRulesRefused'], ['Config not applied']),
     ('a pushed LogConfig document refused',
-     {s('logagent_logconfig_errors_total', 'a'): RISING},
+     {s('logagent_logconfig_errors_total', 'a'): '1+0x120',
+      s('logagent_pushed_document_refused', 'a', 'document="logconfig"'): '1+0x120'},
      ['PushedRulesRefused'], ['Config not applied']),
     ('a LogConfig left out',
      {s('logagent_logconfig_resources_left_out', 'a'): '1+0x120'},

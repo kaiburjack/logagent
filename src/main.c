@@ -254,6 +254,9 @@ struct agent {
         metric *live_records;
         metric *overlay_rules;
         metric *overlay_errors;
+        /* Whether the document last given is out of force: the overrides,
+         * and the LogConfig document. See document_given(). */
+        metric *document_refused[2];
         metric *logconfig_rules[4]; /* routes, collect, multiline, text */
         metric *logconfig_errors;
         metric *logconfig_left_out;
@@ -287,6 +290,20 @@ static uint64_t config_identity(const config *c)
     if (!c->text_len)
         return 0;
     return c->text_hash >> 16 ? c->text_hash >> 16 : 1;
+}
+
+/* The two documents a control plane sends, as the metrics name them. */
+enum { DOC_OVERRIDES, DOC_LOGCONFIG };
+
+/* Whether the document the agent was just given -- sent by the control
+ * plane, or kept from the run before -- is in force, said until the next one
+ * is given. A refusal is counted where it happens, once; the agent goes on
+ * running the rules it had for as long as the document stands, and whoever
+ * looks later than the count rose sees it here. */
+static bool document_given(agent *a, int document, bool in_force)
+{
+    metric_set(a->m.document_refused[document], !in_force);
+    return in_force;
 }
 
 /* The same of the two documents a control plane sends, as they are in force
@@ -1587,7 +1604,8 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
  * this build cannot parse: an agent that responded by dropping its overrides
  * would start shipping what an operator had told it not to, and would do it on
  * the strength of a message it could not read. */
-static bool overlay_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
+static bool overlay_put_in_force(agent *a, const char *text, size_t len, bool remember,
+                                 uint64_t rv)
 {
     /* The whole document arrives on every subscription, so a flapping
      * connection would otherwise re-parse and re-log on every retry. A later
@@ -1648,6 +1666,11 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
                          document_remember(a, a->overlay_path, "overrides", text, len, rv));
     a->overlay_rv = rv;
     return true;
+}
+
+static bool overlay_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
+{
+    return document_given(a, DOC_OVERRIDES, overlay_put_in_force(a, text, len, remember, rv));
 }
 
 /* What this agent was running when it last stopped.
@@ -1783,6 +1806,7 @@ static void install_documents_bound(agent *a, sink_plan *p)
                 config_overlay_free(a->overlay);
                 a->overlay = nullptr;
                 metric_set(a->m.overlay_rules, 0);
+                metric_set(a->m.document_refused[DOC_OVERRIDES], 1);
             }
         }
     } else if (a->overlay) {
@@ -1811,6 +1835,7 @@ static void install_documents_bound(agent *a, sink_plan *p)
             config_logconfig_free(a->logconfig);
             a->logconfig = nullptr;
             logconfig_said(a, nullptr);
+            metric_set(a->m.document_refused[DOC_LOGCONFIG], 1);
         }
     } else if (a->logconfig) {
         log_error("the LogConfig document no longer applies under the reloaded configuration: "
@@ -1820,7 +1845,8 @@ static void install_documents_bound(agent *a, sink_plan *p)
     }
 }
 
-static bool logconfig_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
+static bool logconfig_put_in_force(agent *a, const char *text, size_t len, bool remember,
+                                   uint64_t rv)
 {
     if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
         memcmp(config_logconfig_document(a->logconfig), text, len) == 0) {
@@ -1867,6 +1893,11 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
                          document_remember(a, a->logconfig_path, "app config", text, len, rv));
     a->logconfig_rv = rv;
     return true;
+}
+
+static bool logconfig_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
+{
+    return document_given(a, DOC_LOGCONFIG, logconfig_put_in_force(a, text, len, remember, rv));
 }
 
 /* As overlay_recall. */
@@ -3328,6 +3359,15 @@ static void register_metrics(agent *a)
             metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
                            "Override documents this agent could not apply.", nullptr),
             nullptr);
+        metric_family *out_of_force = metrics_define(
+            "logagent_pushed_document_refused", METRIC_GAUGE,
+            "Whether the document this agent was last given -- sent by the control plane, or "
+            "kept from its last run -- is one it could not apply: `overrides`, and `logconfig`. "
+            "1 from the refusal until a document is in force that it was given, and for all "
+            "that time the agent runs the rules it had before.",
+            "document");
+        a->m.document_refused[DOC_OVERRIDES] = metrics_series(out_of_force, "overrides");
+        a->m.document_refused[DOC_LOGCONFIG] = metrics_series(out_of_force, "logconfig");
 
         /* The LogConfig document's twin set. Per section, because "the
          * routing rules are in force but the collect rules are not" is a

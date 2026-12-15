@@ -1541,9 +1541,10 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is no_space: the volume
-                the positions live on, or its quota, is full. Free space on the node's disk under
-                checkpoint.path.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is no_space: the volume the positions live on, or its quota, is
+                full. Free space on the node's disk under checkpoint.path.
 
   # positions that cannot be written: read_only
   - interval: 1m
@@ -1561,9 +1562,10 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is read_only: that volume
-                is mounted read-only -- the hostPath in the pod spec, or a file system the kernel
-                remounted after errors.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is read_only: that volume is mounted read-only -- the hostPath in
+                the pod spec, or a file system the kernel remounted after errors.
 
   # positions that cannot be written: permission
   - interval: 1m
@@ -1581,9 +1583,10 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is permission: the
-                directory or a file in it may not be written by the user the agent runs as. Check its
-                owner and mode against the pod's securityContext.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is permission: the directory or a file in it may not be written by
+                the user the agent runs as. Check its owner and mode against the pod's securityContext.
 
   # positions that cannot be written: missing
   - interval: 1m
@@ -1601,9 +1604,10 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is missing: the directory
-                of checkpoint.path is gone. Something removed it under the running agent; a restart
-                makes it again.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is missing: the directory of checkpoint.path is gone. Something
+                removed it under the running agent; a restart makes it again.
 
   # positions that cannot be written: io
   - interval: 1m
@@ -1621,8 +1625,10 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is io: the disk answers
-                with errors. Look at the node's kernel log.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is io: the disk answers with errors. Look at the node's kernel
+                log.
 
   # positions that cannot be written: unread
   - interval: 1m
@@ -1640,10 +1646,11 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is unread: the positions
-                file could not be read in full when the agent started, and it is not written over. The
-                agent's log says at startup what was wrong with it; move it away once what it holds is
-                not needed.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is unread: the positions file could not be read in full when the
+                agent started, and it is not written over. The agent's log says at startup what was
+                wrong with it; move it away once what it holds is not needed.
 
   # positions that cannot be written: memory
   - interval: 1m
@@ -1661,9 +1668,11 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is memory: the process
-                had none left for the write. See the container's memory limit, and input.max_open_files
-                against the descriptors the container may have.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is memory: the process had none left for the write. See the
+                container's memory limit, and input.max_open_files against the descriptors the container
+                may have.
 
   # positions that cannot be written: descriptors
   - interval: 1m
@@ -1681,9 +1690,11 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The cause is descriptors: the
-                process had none left for the write. See the container's memory limit, and
-                input.max_open_files against the descriptors the container may have.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The cause is descriptors: the process had none left for the write. See the
+                container's memory limit, and input.max_open_files against the descriptors the container
+                may have.
 
   # positions that cannot be written: other
   - interval: 1m
@@ -1701,8 +1712,9 @@ tests:
               description: >-
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
-                configuration kept beside it may be out of date too. The agent's log names the file and
-                the error.
+                configuration kept beside it may be out of date too. One of those that could not be read
+                as the agent started is said here as well, for the ten minutes after: the agent began
+                without it. The agent's log names the file and the error.
 
   # log files that cannot be opened: permission
   - interval: 1m
@@ -2160,7 +2172,7 @@ tests:
                 The container keeps starting over, and each start reads again what the one before had
                 not had acknowledged. The kubelet says the last one ended as OOMKilled: it passed its
                 memory limit. Raise resources.limits.memory, or look at what holds the memory
-                (logagent_heap_bytes, logagent_sink_queue_bytes).
+                (logagent_resident_memory_bytes, logagent_sink_queue_bytes).
 
   # a process that keeps starting: Error
   - interval: 1m
@@ -2182,9 +2194,8 @@ tests:
               description: >-
                 The container keeps starting over, and each start reads again what the one before had
                 not had acknowledged. The kubelet says the last one ended as Error: the process exited
-                by itself with an error -- a configuration it cannot start from, a positions directory
-                it cannot write -- or was killed for a failed liveness probe (LogagentStalled). Its last
-                words are in kubectl logs --previous.
+                by itself with an error, or was killed for a failed liveness probe (LogagentStalled).
+                Its last words are in kubectl logs --previous.
 
   # a process that keeps starting: Completed
   - interval: 1m
@@ -2247,8 +2258,7 @@ tests:
                 The container keeps starting over, and each start reads again what the one before had
                 not had acknowledged. Its last words are in kubectl logs --previous, and the reason the
                 kubelet gives in kubectl describe pod: OOMKilled is the memory limit, a failed liveness
-                probe is a process that stopped answering, an exit code is the agent stopping itself --
-                a configuration it cannot start from, or a positions directory it cannot write.
+                probe is a process that stopped answering, an exit code is the agent stopping itself.
 
   # a process its CPU limit stops
   - interval: 1m
@@ -2264,9 +2274,10 @@ tests:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a was not running for 30s of the last 10 minutes
+                a was not running for 30s in the last 10 minutes
               description: >-
-                The process was stopped, or given no CPU, for seconds at a time. While it does not run
+                The process was stopped, or given no CPU, for seconds at a time -- or for all of a stop
+                longer than the ten minutes, which it has now come back from. While it does not run
                 nothing is read or sent, connections time out, and its probes go unanswered. Its CPU
                 limit stopped it for 3m 20s of the same ten minutes: the limit is far below what this
                 node's logs need. Raise resources.limits.cpu, or take the limit away and keep the
@@ -2286,9 +2297,10 @@ tests:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a was not running for 30s of the last 10 minutes
+                a was not running for 30s in the last 10 minutes
               description: >-
-                The process was stopped, or given no CPU, for seconds at a time. While it does not run
+                The process was stopped, or given no CPU, for seconds at a time -- or for all of a stop
+                longer than the ten minutes, which it has now come back from. While it does not run
                 nothing is read or sent, connections time out, and its probes go unanswered. Its CPU
                 limit is not what stopped it, so it is the node: overloaded or swapping, a frozen
                 cgroup, a paused VM, a disk that blocks the process in a write. Look at the node before
@@ -2406,6 +2418,55 @@ tests:
                 what it had, and its log says at error what was wrong. It does not parse, or it changes
                 something only a restart can. A file that does not parse is also one the next restart
                 cannot start from. logagent -t -c on the file says the same without touching the pod.
+
+  # agents that run without a pushed document: overrides
+  - interval: 1m
+    input_series:
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="a", document="overrides"}'
+        values: '1+0x40'
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="b", document="overrides"}'
+        values: '1+0x40'
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="c", document="overrides"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentPushedRulesRefused
+        exp_alerts:
+          - exp_labels: {document: "overrides", namespace: "logs", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                2 agents run without the overrides the control plane sends
+              description: >-
+                The control plane sent an override document these agents could not apply, and they route
+                by the overrides they had before, for as long as that document stands. Either it names a
+                sink these agents do not have -- a ConfigMap edited by hand is checked by nobody -- or
+                they are older than their control plane and refuse what they do not know: check that a
+                rollout finished. logagent_pushed_document_refused names the agents, and their logs
+                quote what was wrong with the document.
+
+  # agents that run without a pushed document: logconfig
+  - interval: 1m
+    input_series:
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="a", document="logconfig"}'
+        values: '1+0x40'
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="b", document="logconfig"}'
+        values: '1+0x40'
+      - series: 'logagent_pushed_document_refused{namespace="logs", pod="c", document="logconfig"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentPushedRulesRefused
+        exp_alerts:
+          - exp_labels: {document: "logconfig", namespace: "logs", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                2 agents run without the LogConfig rules the control plane sends
+              description: >-
+                The control plane sent a LogConfig document these agents could not apply, and they
+                collect and route by the one they had before, for as long as that document stands. An
+                agent older than its control plane refuses what it does not know: check that a rollout
+                finished. logagent_pushed_document_refused names the agents, and their logs quote what
+                was wrong with the document.
 
   # a metrics registry with no room
   - interval: 1m

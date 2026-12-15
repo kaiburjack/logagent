@@ -8627,7 +8627,7 @@
     {
       "type": "timeseries",
       "title": "Agents that refused a document",
-      "description": "Override documents an agent could not apply, per hour -- unparseable, or naming a sink that node does not have. The control plane cannot check sink names: it does not read the DaemonSet's ConfigMap.\n\nA refusing agent keeps the rules it was already running, so this is the only place a fleet split between two sets of rules is visible.\n\n_Per node, hourly._",
+      "description": "A line at 1 is an agent that runs without the document it was last given, the overrides or the LogConfig document: it could not apply it -- unparseable, or naming a sink that node does not have -- and keeps the rules it was already running, for as long as the line is there. The control plane cannot check sink names in a ConfigMap edited by hand.\n\nThe other lines are override documents refused, per hour: one as a document arrives, and one each time the agent is sent it again.\n\nNothing is drawn while every agent runs what it was given. `LogagentPushedRulesRefused` is the alert.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -8641,8 +8641,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pod) (rate(logagent_overlay_errors_total{node=~\"$node\"}[$__rate_interval])) * 3600",
-          "legendFormat": "{{pod}}"
+          "expr": "max by (pod, document) (logagent_pushed_document_refused{node=~\"$node\"}) > 0",
+          "legendFormat": "{{pod}} \u00b7 {{document}} out of force"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (pod) (rate(logagent_overlay_errors_total{node=~\"$node\"}[$__rate_interval])) * 3600 > 0",
+          "legendFormat": "{{pod}} \u00b7 overrides refused an hour"
         }
       ],
       "fieldConfig": {

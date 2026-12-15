@@ -96,10 +96,15 @@ FOUND_AT_START = {
 # record is counted: the series begins at that count, and increase() and
 # rate() see only what comes after. Whoever sums the loss adds what a series
 # new in the window began at -- its least value there, where it was not there
-# a window ago.
-BORN_WITH_A_COUNT = 'logagent_records_dropped_total{reason="out_of_memory"'
-BORN_TERM = re.compile(r'min_over_time\(\s*logagent_records_dropped_total\{[^}]*\}\s*\[[^\]]+\]\s*\)'
-                       r'\s*unless\s+logagent_records_dropped_total\{[^}]*\}\s*offset\s+\S+')
+# a window ago. And a failure that is counted as the agent starts, in a series
+# that goes on counting while it runs: its rate is drawn as it is, and whoever
+# asks how many there were adds what the series began at.
+BORN_WITH_A_COUNT = {
+    'logagent_records_dropped_total{reason="out_of_memory"': ('rate', 'increase'),
+    'logagent_checkpoint_write_failures_total': ('increase',),
+}
+BORN_TERM = re.compile(r'min_over_time\(\s*(logagent_\w+)(?:\{[^}]*\})?\s*\[[^\]]+\]\s*\)'
+                       r'\s*unless\s+\1(?:\{[^}]*\})?\s*offset\s+\S+')
 # Words a panel's text stresses that name nothing on a dashboard.
 PLAIN_EMPHASIS = {'how many', 'leak', 'churn'}
 RANGE_TOTAL = re.compile(r'\[\$__range\]')
@@ -107,6 +112,7 @@ DRAWN_OVER_TIME = {'timeseries', 'barchart', 'heatmap', 'state-timeline', 'statu
 # And, by panel: a counter asked only whether it is there, or still zero.
 AS_IT_STANDS = {
     ('Metadata trouble', 'logagent_k8s_namespace_lists_total'): 'no list has succeeded yet',
+    ('Processes', 'logagent_loop_stalled_ms_total'): 'against the count from before a stop',
     ('Elasticsearch backpressure', 'logagent_es_bulks_total'): 'the sinks that are Elasticsearch',
     ('OTLP records refused', 'logagent_otlp_exports_total'): 'the sinks that are OTLP',
     ('Time to open a connection', 'logagent_connect_ms_total'): 'a mean since the process started',
@@ -409,10 +415,15 @@ def selectors(expr):
 
 
 def loss_unseen(text):
-    """Whether a query or a rule sums a loss that begins with a count and
-    leaves that count out."""
-    return bool(re.search(r'\b(?:rate|increase)\(\s*' + re.escape(BORN_WITH_A_COUNT), text)
-                and not BORN_TERM.search(text))
+    """The counts that begin with one which a query or a rule sums and leaves
+    that beginning out of."""
+    out = []
+    for selector, asked in BORN_WITH_A_COUNT.items():
+        name = selector.split('{')[0]
+        if re.search(r'\b(?:%s)\(\s*%s' % ('|'.join(asked), re.escape(selector)), text) and (
+                not any(m.group(1) == name for m in BORN_TERM.finditer(text))):
+            out.append(selector + ('...}' if '{' in selector else ''))
+    return out
 
 
 def dashboard_panels():
@@ -549,9 +560,9 @@ def check_dashboards(by_name, workload):
         variable = expr.lstrip().startswith(('label_values', 'query_result'))
         read = set(TARGET_LABELS)
         born = [m.span() for m in BORN_TERM.finditer(expr)]
-        if loss_unseen(expr):
-            problems.append('%s: sums %s...} without what a series new in the window began at'
-                            % (where, BORN_WITH_A_COUNT))
+        for unseen in loss_unseen(expr):
+            problems.append('%s: sums %s without what a series new in the window began at'
+                            % (where, unseen))
         for name, matchers, func, ranged, at in selectors(expr):
             f = by_name.get(name)
             if f is None:
@@ -659,10 +670,10 @@ def main():
     problems += more + check_panels()
     rules = open(os.path.join(ROOT, RULES)).read()
     for rule in re.split(r'\n(?=\s*- (?:alert|record):)', rules):
-        if loss_unseen(rule):
-            problems.append('%s: %s sums %s...} without what a series new in the window began at'
+        for unseen in loss_unseen(rule):
+            problems.append('%s: %s sums %s without what a series new in the window began at'
                             % (RULES, (re.search(r'- (?:alert|record): *(\S+)', rule) or [0, '?'])[1],
-                               BORN_WITH_A_COUNT))
+                               unseen))
     for name in sorted(set(by_name) - asked):
         problems.append('%s is on no dashboard' % name)
     for path in [RULES] + sorted(os.path.relpath(p, ROOT) for p in

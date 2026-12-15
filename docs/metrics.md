@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 187 families. [config.md](config.md) says how to read them,
+scrape shows for it: 188 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -227,6 +227,7 @@ counter restarts at zero with the process.
 | `logagent_overlay_rules` | gauge |  | Routing rules pushed from the control plane and currently applied. |
 | `logagent_page_faults_total` | counter | `kind` | Page faults the process has taken, by kind: `minor`, answered from memory -- the heap growing, a page touched for the first time -- and `major`, read from disk, which for this process is its own code evicted under memory pressure. |
 | `logagent_phase_ms_total` | counter | `phase` | Milliseconds the event loop spent in each part of itself. The parts are sequential -- one thread doing one thing at a time -- so these sum to the wall clock, and `idle` is the share of it spent waiting in epoll rather than working. Divided by the records that went through, each one is where the cost of a log line actually went. |
+| `logagent_pushed_document_refused` | gauge | `document` | Whether the document this agent was last given -- sent by the control plane, or kept from its last run -- is one it could not apply: `overrides`, and `logconfig`. 1 from the refusal until a document is in force that it was given, and for all that time the agent runs the rules it had before. |
 | `logagent_records_live` | gauge |  | Records that have not been released. |
 | `logagent_records_live_bytes` | gauge |  | Bytes held by records that have not been released. |
 | `logagent_resident_memory_bytes` | gauge |  | Resident set size in bytes. |

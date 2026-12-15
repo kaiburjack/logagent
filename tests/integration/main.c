@@ -20371,9 +20371,15 @@ static void scenario_agent_recalls_overrides_remembered_without_a_version(void)
     env_done(&e);
 }
 
+/* Whether the document an agent was last given is out of force, by document. */
+#define REFUSED_NOW(document) "logagent_pushed_document_refused{document=\"" document "\"}"
+
 /* A document this agent cannot apply must leave the rules it is running alone.
  * Dropping them would start shipping what an operator said not to, on the
- * strength of a message the agent could not read. */
+ * strength of a message the agent could not read. And that it runs other
+ * rules than it was given is so for as long as the document stands, which
+ * the count of the refusal says once: the agent says it until a document
+ * applies. */
 static void scenario_agent_keeps_rules_it_can_still_run(void)
 {
     env e;
@@ -20418,10 +20424,14 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
 
     CHECK(it_wait_metric(e.port, "logagent_overlay_errors_total", 1, 8000));
 
-    /* The previous rule is still the one in force. */
+    /* The previous rule is still the one in force, and the agent says that
+     * the document it was given is not: of the overrides, and not of the
+     * LogConfig document, which nothing is wrong with. */
     unsigned long long rules = 0;
     CHECK(it_metric(e.port, "logagent_overlay_rules", &rules));
     CHECK_U64(rules, 1);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 1);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("logconfig")), 0);
 
     write_lines(keep, 2, "kept as before");
     write_lines(drop, 2, "dropped as before");
@@ -20432,6 +20442,36 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
         CHECK(!has_message(&l, "dropped as before"));
         it_free_lines(&l);
     }
+    /* It was counted once and is still so. */
+    CHECK_U64(metric_now(e.port, "logagent_overlay_errors_total"), 1);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 1);
+
+    /* The ConfigMap is put back as it was: the agent is sent the rules it
+     * runs, and nothing it was given is out of force any more. */
+    it_stub_set_configmap(&ce.api,
+                          "overrides:\n"
+                          "  - match: {pod: noisy-0}\n"
+                          "    action: drop\n");
+    CHECK(it_wait_metric_below(e.port, REFUSED_NOW("overrides"), 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
+
+    /* Refused again, and then given rules it can run that are not the ones
+     * it has. */
+    it_stub_set_configmap(&ce.api,
+                          "overrides:\n"
+                          "  - match: {pod: api-0}\n"
+                          "    sinks: [nowhere]\n");
+    CHECK(it_wait_metric(e.port, REFUSED_NOW("overrides"), 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_overlay_errors_total"), 2);
+    it_stub_set_configmap(&ce.api,
+                          "overrides:\n"
+                          "  - match: {pod: noisy-0}\n"
+                          "    action: drop\n"
+                          "  - match: {pod: noisy-1}\n"
+                          "    action: drop\n");
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 0);
+    CHECK_U64(metric_now(e.port, "logagent_overlay_errors_total"), 2);
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -25216,6 +25256,59 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
                    "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\",\"name\":\"default\"," \
                    "\"resourceVersion\":\"62\",\"generation\":1},"                                 \
                    "\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}")
+
+/* A LogConfig document an agent could not apply is out of force for as long
+ * as nothing else is applied, and the agent says so for as long. The one
+ * kept from the run before is not a document this agent can read, and no
+ * control plane answers: it is refused as the agent starts -- counted before
+ * anything has scraped it -- and still said to be a while later. When the
+ * control plane comes with its document, that one applies, and nothing is
+ * refused any more. */
+static void scenario_agent_says_a_logconfig_document_is_refused_until_one_applies(void)
+{
+    env e, ce;
+    env_init(&e);
+    env_init(&ce);
+    it_stub api;
+    int     api_port = next_port();
+    replica_api(&ce, &api, api_port, "api", "", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    char    other[PATH_MAX], remembered[PATH_MAX + 16];
+
+    snprintf(remembered, sizeof(remembered), "%s.logconfig", e.positions);
+    CHECK(it_write_file(remembered, "routes: [not a document this agent reads\n") == 0);
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, REFUSED_NOW("logconfig"), 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_errors_total"), 1);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 0);
+    it_sleep_ms(1500);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("logconfig")), 1);
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 0);
+
+    if (cp_start_at(&ce, &cp, api_port, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 15000));
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("logconfig")), 0);
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_errors_total"), 1);
+    CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 0);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+    env_done(&ce);
+}
 
 /* A LogConfig naming a sink this agent lacks -- a typo, with a control plane
  * that has no agent_config to check the name against -- is left out on the
@@ -37013,6 +37106,8 @@ int main(int argc, char **argv)
     test_run("agent recalls overrides remembered without a version",
              scenario_agent_recalls_overrides_remembered_without_a_version);
     test_run("agent keeps rules it can still run", scenario_agent_keeps_rules_it_can_still_run);
+    test_run("agent says a LogConfig document is refused until one applies",
+             scenario_agent_says_a_logconfig_document_is_refused_until_one_applies);
     test_run("override can be cleared", scenario_override_can_be_cleared);
     test_run("override refuses a bad content-length", scenario_override_refuses_a_bad_length);
     test_run("override priority places the rule", scenario_override_priority_places_the_rule);

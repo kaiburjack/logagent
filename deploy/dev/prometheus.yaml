@@ -453,8 +453,10 @@ data:
             annotations:
               summary: "{{ $labels.pod }} could not allocate {{ $value | humanize }} records in 10 minutes"
               description: >-
-                Lines were read and could not be made into records. The pod is at its
-                memory limit; see logagent_heap_* and the container's memory limit.
+                Lines were read and could not be made into records, and are lost. The
+                pod is at its memory limit: see the container's limit against
+                logagent_resident_memory_bytes, and logagent_sink_queue_bytes for what
+                the sinks hold of it.
 
           # Where a sink's time goes. Every millisecond a sink holds records it
           # counts under what it is waiting for: a batch to fill, the
@@ -669,9 +671,21 @@ data:
 
           # Positions that cannot be written: delivery goes on, but a restart
           # starts every file from the last position that was written. The
-          # documents kept beside them count here too.
+          # documents kept beside them count here too, and one of those that
+          # cannot be read as the agent starts is counted before anything has
+          # scraped it: the series begins at that count, which increase() does
+          # not see. What a series new in the ten minutes began at is added,
+          # under a label of its own so that `or` keeps both.
           - alert: LogagentPositionsNotWritten
-            expr: sum by (pod, cause) (increase(logagent_checkpoint_write_failures_total[10m])) > 0
+            expr: >-
+              sum by (pod, cause) (
+                  increase(logagent_checkpoint_write_failures_total[10m])
+                or
+                  label_replace(
+                      min_over_time(logagent_checkpoint_write_failures_total[10m])
+                    unless logagent_checkpoint_write_failures_total offset 10m,
+                    "born", "1", "", "")
+              ) > 0
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} cannot write its positions file{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
@@ -679,6 +693,8 @@ data:
                 Records are still delivered, but a restart now reads every file from the
                 last position written, and sends again what was delivered since; the pod
                 metadata and pushed configuration kept beside it may be out of date too.
+                One of those that could not be read as the agent started is said here
+                as well, for the ten minutes after: the agent began without it.
                 {{ if eq $labels.cause "no_space" -}}
                 The cause is no_space: the volume the positions live on, or its quota, is
                 full. Free space on the node's disk under checkpoint.path.
@@ -711,12 +727,13 @@ data:
           # What a start found, which is counted once, by the start. A rate sees
           # nothing of it on a pod that is new -- its first sample already holds
           # the count -- so these two read the count itself, for the hour after
-          # the start.
+          # the start. The hour is the process's own count of how long it has
+          # run, which no clock that was wrong at the start is part of.
           #
           # Files the run before had not finished delivering, gone: the least
           # that was lost while no agent ran on the node, or with one killed.
           - alert: LogagentLogsGoneUndelivered
-            expr: logagent_bytes_gone_undelivered_total > 0 and (time() - logagent_start_time_seconds) < 3600
+            expr: logagent_bytes_gone_undelivered_total > 0 and logagent_uptime_seconds < 3600
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} came back to {{ $value | humanize1024 }}B of logs deleted before they were delivered"
@@ -733,7 +750,7 @@ data:
           # A start that could not read its positions reads every file on the
           # node from its first byte.
           - alert: LogagentPositionsNotRead
-            expr: logagent_reread_bytes_total{why="no_positions"} > 0 and ignoring (why) (time() - logagent_start_time_seconds) < 3600
+            expr: logagent_reread_bytes_total{why="no_positions"} > 0 and ignoring (why) logagent_uptime_seconds < 3600
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} started without its positions and is sending {{ $value | humanize1024 }}B again"
@@ -752,7 +769,9 @@ data:
           # More log files than the agent may have open. The ones past the limit
           # wait for others to close, and the kubelet does not wait for them.
           # The description says whether it is the node's files or files held
-          # open for a sink.
+          # open for a sink. A file past the limit is counted at each scan, and
+          # so is a watch that cannot be set, below: with input.scan_interval
+          # above five minutes neither rule's ten minutes are ever whole.
           - alert: LogagentFileLimitReached
             expr: increase(logagent_file_limit_hits_total[5m]) > 0
             for: 10m
@@ -890,6 +909,10 @@ data:
           # Three starts of one container in half an hour. A rollout makes new
           # pods and does not count. Why a container ended is the kubelet's to
           # know: the description asks kube-state-metrics, where there is one.
+          # A start is seen when it is scraped: a process that ends before it
+          # has answered one -- a configuration it cannot start from -- is no
+          # series here, and is the scraper's to report, as a node whose agent
+          # is not running is.
           - alert: LogagentRestarting
             expr: changes(logagent_start_time_seconds[30m]) >= 3
             labels: {severity: warning}
@@ -903,11 +926,10 @@ data:
                 The kubelet says the last one ended as {{ $why }}:
                 {{- if eq $why "OOMKilled" }} it passed its memory limit. Raise
                 resources.limits.memory, or look at what holds the memory
-                (logagent_heap_bytes, logagent_sink_queue_bytes).
-                {{- else if eq $why "Error" }} the process exited by itself with an error
-                -- a configuration it cannot start from, a positions directory it cannot
-                write -- or was killed for a failed liveness probe (LogagentStalled). Its
-                last words are in kubectl logs --previous.
+                (logagent_resident_memory_bytes, logagent_sink_queue_bytes).
+                {{- else if eq $why "Error" }} the process exited by itself with an error,
+                or was killed for a failed liveness probe (LogagentStalled). Its last
+                words are in kubectl logs --previous.
                 {{- else if eq $why "Completed" }} the process stopped as if asked to.
                 Something sends it SIGTERM: look at the pod's events.
                 {{- else }} see kubectl describe pod and kubectl logs --previous.
@@ -916,22 +938,32 @@ data:
                 Its last words are in kubectl logs --previous, and the reason the kubelet
                 gives in kubectl describe pod: OOMKilled is the memory limit, a failed
                 liveness probe is a process that stopped answering, an exit code is the
-                agent stopping itself -- a configuration it cannot start from, or a
-                positions directory it cannot write.
+                agent stopping itself.
                 {{- end }}
 
           # Time the process was not running when it expected to be, in gaps of
           # more than a second: zero on a healthy node. The description says
           # whether the container's CPU limit stopped it as well.
+          #
+          # A process that is stopped answers no scrape, and counts the stop
+          # when it runs again. One stopped for as long as the ten minutes has
+          # no sample in them from before the stop, and an increase over them
+          # is nothing: the count is also held against the last one that is at
+          # least ten minutes old, however long before that it was taken, up to
+          # an hour.
           - alert: LogagentStalled
-            expr: increase(logagent_loop_stalled_ms_total[10m]) / 1000 > 10
+            expr: >-
+              increase(logagent_loop_stalled_ms_total[10m]) / 1000 > 10
+              or
+              (logagent_loop_stalled_ms_total - last_over_time(logagent_loop_stalled_ms_total[1h] offset 10m)) / 1000 > 10
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} was not running for {{ $value | humanizeDuration }} of the last 10 minutes"
+              summary: "{{ $labels.pod }} was not running for {{ $value | humanizeDuration }} in the last 10 minutes"
               description: >-
-                The process was stopped, or given no CPU, for seconds at a time. While it
-                does not run nothing is read or sent, connections time out, and its probes
-                go unanswered.
+                The process was stopped, or given no CPU, for seconds at a time -- or
+                for all of a stop longer than the ten minutes, which it has now come
+                back from. While it does not run nothing is read or sent, connections
+                time out, and its probes go unanswered.
                 {{ with printf "sum(increase(logagent_cgroup_cpu_throttled_ms_total{pod=%q}[10m])) / 1000 > 10" $labels.pod | query -}}
                 Its CPU limit stopped it for {{ . | first | value | humanizeDuration }} of
                 the same ten minutes: the limit is far below what this node's logs need.
@@ -1014,17 +1046,32 @@ data:
                 -A shows which, and each one's status says why.
 
           # A pushed document an agent could not put in force: it keeps the rules
-          # it has. Counted per agent, and said once for the fleet.
+          # it has, for as long as that document is the one it is sent. The
+          # refusal is counted once, when the document arrives; the agent says in
+          # a gauge of the document that it runs other rules than it was given,
+          # until it is given some it can run, and this is that gauge. Counted
+          # per agent, and said once for the fleet and the document.
           - alert: LogagentPushedRulesRefused
-            expr: count by (namespace) ((increase(logagent_overlay_errors_total[15m]) > 0) or (increase(logagent_logconfig_errors_total[15m]) > 0)) > 0
+            expr: count by (namespace, document) (logagent_pushed_document_refused > 0) > 0
             labels: {severity: warning}
             annotations:
-              summary: "{{ $value | humanize }} agents refused rules pushed by the control plane"
+              summary: "{{ $value | humanize }} agents run without the {{ if eq $labels.document \"logconfig\" }}LogConfig rules{{ else }}overrides{{ end }} the control plane sends"
               description: >-
-                The control plane sent an override or LogConfig document these agents
-                could not apply, and they route by the rules they had before. Their logs
-                quote what was wrong with it. An agent older than its control plane
-                refuses what it does not know: check that a rollout finished.
+                {{ if eq $labels.document "logconfig" -}}
+                The control plane sent a LogConfig document these agents could not apply,
+                and they collect and route by the one they had before, for as long as
+                that document stands. An agent older than its control plane refuses what
+                it does not know: check that a rollout finished.
+                {{- else -}}
+                The control plane sent an override document these agents could not apply,
+                and they route by the overrides they had before, for as long as that
+                document stands. Either it names a sink these agents do not have -- a
+                ConfigMap edited by hand is checked by nobody -- or they are older than
+                their control plane and refuse what they do not know: check that a
+                rollout finished.
+                {{- end }}
+                logagent_pushed_document_refused names the agents, and their logs quote
+                what was wrong with the document.
 
           - alert: LogagentLogConfigLeftOut
             expr: count by (namespace) (logagent_logconfig_resources_left_out > 0) > 0

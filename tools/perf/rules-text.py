@@ -245,6 +245,13 @@ for cause in ('invalid', 'restart_needed', 'conflict', 'unreadable'):
 case('a reload refused by a process that does not say why',
      {'logagent_config_last_reload_successful{pod="a"}': '0+0x40'}, '12m',
      {'LogagentConfigNotApplied': [{'pod': 'a'}]})
+for document in ('overrides', 'logconfig'):
+    case('agents that run without a pushed document: %s' % document,
+         {'logagent_pushed_document_refused{namespace="logs", pod="a", document="%s"}' % document: '1+0x40',
+          'logagent_pushed_document_refused{namespace="logs", pod="b", document="%s"}' % document: '1+0x40',
+          'logagent_pushed_document_refused{namespace="logs", pod="c", document="%s"}' % document: '0+0x40'},
+         '30m',
+         {'LogagentPushedRulesRefused': [{'namespace': 'logs', 'document': document}]})
 case('a metrics registry with no room',
      {'logagent_metrics_series_refused_total{pod="a"}': '0+3x40'}, '20m',
      {'LogagentMetricsIncomplete': [{'pod': 'a'}]})
