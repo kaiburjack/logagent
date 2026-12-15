@@ -35,6 +35,8 @@ def s(name, pod, more=''):
 
 
 FLAT0, RISING = '0+0x120', '0+60x120'
+# A counter of milliseconds that counts every one of them.
+ALL_OF_IT = '0+60000x120'
 # A series the agent makes as it counts its first: of a file and a level, as
 # those of logagent_records_dropped_total are. It is not there, and then it
 # is there with a count; half an hour in and counting on, or five minutes
@@ -67,8 +69,13 @@ def well():
         w[s('logagent_bytes_gone_undelivered_total', p)] = FLAT0
         w[s('logagent_sink_delay_seconds', p, 'sink="loki"')] = '2+0x120'
         w[s('logagent_unread_bytes', p)] = '4096+0x120'
-        w[s('logagent_sink_errors_total', p, 'sink="loki", kind="server"')] = FLAT0
-        w[s('logagent_sink_errors_total', p, 'sink="loki", kind="auth"')] = FLAT0
+        # A sink that keeps up: a batch filling most of the time, a request
+        # out for the rest, a queue that is never full.
+        w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="batch"')] = '0+45000x120'
+        w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="request"')] = '0+15000x120'
+        w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="server"')] = FLAT0
+        w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="auth"')] = FLAT0
+        w[s('logagent_sink_full_ms_total', p, 'sink="loki"')] = FLAT0
         w[s('logagent_cp_client_stale_seconds', p)] = '5+0x120'
         w[s('logagent_file_open_errors_total', p)] = FLAT0
         w[s('logagent_read_errors_total', p)] = FLAT0
@@ -136,11 +143,20 @@ CASES = [
      {s('logagent_unread_bytes', 'a'): '%d+%dx120' % (70 * MIB, MIB)},
      ['BacklogGrowing'], ['Unread backlog']),
     ('a destination that is down',
-     {s('logagent_sink_errors_total', 'a', 'sink="loki", kind="server"'): RISING},
-     ['SinkFailing'], ['Sinks failing']),
-    ('a destination that refuses the credentials',
-     {s('logagent_sink_errors_total', 'a', 'sink="loki", kind="auth"'): RISING},
-     ['SinkFailing', 'SinkMisconfigured'], ['Sinks failing']),
+     {s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="server"'): ALL_OF_IT,
+      s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="batch"'): FLAT0,
+      s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="request"'): FLAT0,
+      s('logagent_sink_full_ms_total', 'a', 'sink="loki"'): ALL_OF_IT},
+     ['SinkFailing'], ['Sinks held up']),
+    # A failed attempt now and then is made again: a hundredth of the time.
+    ('a destination that fails a request now and then',
+     {s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="server"'): '0+600x120'},
+     [], []),
+    ('a destination slower than the node writes',
+     {s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="batch"'): '0+3000x120',
+      s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="request"'): '0+57000x120',
+      s('logagent_sink_full_ms_total', 'a', 'sink="loki"'): '0+48000x120'},
+     ['SinkSlow'], ['Sinks held up']),
     ('a process that keeps starting',
      {s('logagent_start_time_seconds', 'a'): '0+0x59 3600+0x4 3900+0x4 4200+0x4 4500+0x4 4800+0x40'},
      ['Restarting'], ['Processes/unwell']),
@@ -226,12 +242,13 @@ CASES = [
      {s('logagent_resident_memory_bytes', 'a'): '30000000+0x120'},
      [], ['Memory, top agent']),
 ]
-# The table of firing alerts, in the case that fires two for one sink: a row
-# an alert, a pod and a sink, whose value is when it began, in milliseconds.
-TABLE_CASE = 'a destination that refuses the credentials'
-TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki"}',
-              '{alertname="LogagentSinkMisconfigured", pod="a", sink="loki"}']
-TABLE_SINCE = 60000
+# The table of firing alerts, in a case whose alert names a cause: a row an
+# alert, a pod, a sink and the cause, whose value is when it began, in
+# milliseconds.
+TABLE_CASE = 'a destination that is down'
+TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki", cause="server"}']
+# Half of ten minutes is under the cause five minutes in.
+TABLE_SINCE = 300000
 # The line that says when records were lost, in the case that loses them in
 # one moment, eighty-five minutes in: off the floor a minute later, for the
 # two minutes a rate is taken over, and on it again after.

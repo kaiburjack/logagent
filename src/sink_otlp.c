@@ -1693,6 +1693,16 @@ static bool otlp_retrying(const sink *s)
     return os->rec_count > 0 && os->attempt > 0;
 }
 
+static unsigned otlp_waits(const sink *s)
+{
+    const otlp_sink *os = (const otlp_sink *)s;
+    if (otlp_quiet(s))
+        return SINK_WAIT_NOTHING;
+    if (os->rec_count > 0 && os->attempt > 0)
+        return sink_wait_failed(s);
+    return os->state == OTLP_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
 /* The batch in hand, in the order its records left the queue, and what a
  * request cut in two set aside for the next: the oldest of either. */
 static bool otlp_oldest(const sink *s, uint32_t *read_ms)
@@ -1781,6 +1791,7 @@ static const sink_vtable OTLP_VTABLE = {
     .quiet    = otlp_quiet,
     .flush    = otlp_flush,
     .retrying = otlp_retrying,
+    .waits    = otlp_waits,
     .oldest   = otlp_oldest,
     .check    = otlp_check,
 };

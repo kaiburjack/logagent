@@ -52,6 +52,18 @@ static const char *kind_of(sink_error_kind kind)
     return "unknown";
 }
 
+/* The wait counter's cause spellings: its own three, then the kinds. */
+static const char *cause_of(unsigned waits)
+{
+    switch (waits) {
+    case SINK_WAIT_BATCH:   return "batch";
+    case SINK_WAIT_REQUEST: return "request";
+    case SINK_WAIT_TOKEN:   return "token";
+    default:                break;
+    }
+    return kind_of((sink_error_kind)(waits - SINK_WAIT_FAILED));
+}
+
 sink_error_kind sink_error_of_net(net_failure where)
 {
     switch (where) {
@@ -208,6 +220,29 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                             "Requests refused as too large, by the destination or by something "
                             "on the way to it, whose records went again in smaller requests.",
                             s->name);
+    /* Every cause from the start, at zero, as the kinds above are. */
+    metric_family *wait = metrics_definev(
+        "logagent_sink_wait_ms_total", METRIC_COUNTER,
+        "Milliseconds a sink held records it had not delivered, by what it was waiting for. "
+        "batch: for a batch to fill or batch_timeout to pass, nothing of it sent yet. request: "
+        "for the destination's answer to a request sent for the first time. token: for "
+        "credentials the sink fetches itself. The kinds of logagent_sink_errors_total: for a "
+        "batch that failed that way to be taken -- the wait before it is sent again and the "
+        "request that sends it, until the destination takes it or it fails another way. Over "
+        "an interval, where a sink's time went: a second of it under one cause is a second "
+        "its oldest records were late for that reason.",
+        (const char *[]){ "sink", "cause" }, 2);
+    for (unsigned i = SINK_WAIT_BATCH; i < SINK_WAITS; i++) {
+        const char *values[2] = { s->name, cause_of(i) };
+        s->m.wait[i]          = metrics_seriesv(wait, values, 2);
+    }
+    s->m.full_ms =
+        series("logagent_sink_full_ms_total", METRIC_COUNTER,
+               "Milliseconds a sink's queue was full and took no more records: reading of every "
+               "file routed to the sink stood still for as long. Over an interval, the share of "
+               "it this sink held the reading back: near all of it is a destination that takes "
+               "records slower than the node writes them.",
+               s->name);
     s->m.queue_bytes = series("logagent_sink_queue_bytes", METRIC_GAUGE,
                               "Bytes of records waiting in a sink queue.", s->name);
     s->m.queue_len   = series("logagent_sink_queue_records", METRIC_GAUGE,
@@ -258,13 +293,61 @@ void sink_refused(sink *s, uint64_t now_ms, uint64_t records, const char *fmt, .
     s->refused.said_ms = now_ms;
 }
 
+unsigned sink_waits(const sink *s)
+{
+    unsigned on = s->vt->waits ? s->vt->waits(s) : (unsigned)SINK_WAIT_NOTHING;
+    if (on >= SINK_WAITS)
+        on = (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_LOCAL;
+    /* What is queued and not in hand yet is waiting for its batch. */
+    if (on == SINK_WAIT_NOTHING && !rqueue_empty(&s->q))
+        on = SINK_WAIT_BATCH;
+    return on;
+}
+
+/* Counts the time since the sink was last looked at: under what it was
+ * waiting for then, and as time its queue was full if it was full then or is
+ * now. A queue found full was filled since the last look, by a reading that
+ * stopped there; under load the two are a loop's turn apart, and at rest a
+ * second, which is how far off this can be. */
+static void wait_count(sink *s, uint64_t now_ms)
+{
+    if (s->wait.lane)
+        return;
+    if (!s->wait.looked) {
+        s->wait.looked = true;
+        s->wait.at_ms  = now_ms;
+        return;
+    }
+    /* The loop's time is a turn old where the sampler's is the clock's. */
+    if (now_ms <= s->wait.at_ms)
+        return;
+    uint64_t took = now_ms - s->wait.at_ms;
+    if (s->wait.on != SINK_WAIT_NOTHING)
+        metric_add(s->m.wait[s->wait.on], took);
+    if (s->wait.full || rqueue_full(&s->q))
+        metric_add(s->m.full_ms, took);
+    s->wait.at_ms = now_ms;
+}
+
+/* What is found now, for the next count. */
+static void wait_look(sink *s)
+{
+    if (s->wait.lane)
+        return;
+    s->wait.on   = sink_waits(s);
+    s->wait.full = rqueue_full(&s->q);
+}
+
 bool sink_tick(sink *s, uint64_t now_ms)
 {
     /* The count of a spell that has ended, which no full line is coming to
      * carry. */
     if (s->refused.pushes && now_ms - s->refused.said_ms >= SINK_REFUSALS_EVERY_MS)
         refusals_told(s);
-    return s->vt->tick ? s->vt->tick(s, now_ms) : false;
+    wait_count(s, now_ms);
+    bool more = s->vt->tick ? s->vt->tick(s, now_ms) : false;
+    wait_look(s);
+    return more;
 }
 
 void sink_dropped(sink *s, sink_drop_reason why, uint64_t n)
@@ -274,7 +357,10 @@ void sink_dropped(sink *s, sink_drop_reason why, uint64_t n)
 
 void sink_failed(sink *s, sink_error_kind kind)
 {
-    metric_inc(s->m.errors[kind < SINK_ERR_KINDS ? kind : SINK_ERR_LOCAL]);
+    if (kind >= SINK_ERR_KINDS)
+        kind = SINK_ERR_LOCAL;
+    metric_inc(s->m.errors[kind]);
+    s->wait.failed = kind;
 }
 
 void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms)
@@ -348,6 +434,11 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
 
 void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
 {
+    /* A sink waiting out a long retry is not ticked for as long: its time
+     * is counted here, once a second, and not in one step when it ends. */
+    wait_count(s, now_ms);
+    wait_look(s);
+
     uint32_t records = rqueue_len(&s->q);
     uint64_t bytes   = rqueue_bytes(&s->q);
     if (s->vt->sample)

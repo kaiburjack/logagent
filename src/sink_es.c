@@ -1277,6 +1277,11 @@ static void es_done(void *ud, const http_response *r)
             char why[160];
             snprintf(why, sizeof(why), "Elasticsearch asked for %u document(s) again, status %d %s",
                      out.retried, out.first_status, out.first_type);
+            /* The request did not fail, and what it left waits all the same:
+             * under what the documents were refused for. */
+            sink_held_for(&es->base, es->held_for_privilege
+                                         ? SINK_ERR_AUTH
+                                         : sink_error_of_status(out.first_status));
             schedule_retry(es, now, r->retry_after_ms, why);
             return;
         }
@@ -1563,6 +1568,20 @@ static bool es_retrying(const sink *s)
     return es->rec_count > 0 && es->attempt > 0;
 }
 
+/* Documents held for a privilege, to go again beside what follows, are the
+ * oldest the sink has: they wait for a role, whatever is sent meanwhile. */
+static unsigned es_waits(const sink *s)
+{
+    const es_sink *es = (const es_sink *)s;
+    if (es->rec_count == 0)
+        return SINK_WAIT_NOTHING;
+    if (es->attempt > 0)
+        return sink_wait_failed(s);
+    if (es->held_for_privilege)
+        return (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_AUTH;
+    return es->state == ES_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
 /* Documents refused for a privilege their index lacks, with others taken
  * since: the credential works, and what is held goes again beside whatever
  * comes next (take_more), as long as a role may still be on its way. Refused
@@ -1625,6 +1644,7 @@ static const sink_vtable ES_VTABLE = {
     .quiet       = es_quiet,
     .flush       = es_flush,
     .retrying    = es_retrying,
+    .waits       = es_waits,
     .holds_aside = es_holds_aside,
     .oldest      = es_oldest,
     .check       = es_check,

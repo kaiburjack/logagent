@@ -232,41 +232,122 @@ data:
                 Lines were read and could not be made into records. The pod is at its
                 memory limit; see logagent_heap_* and the container's memory limit.
 
-          # A destination that is down or refusing what it is sent. Every failed
-          # attempt counts, so one blip does not fire: it has to keep failing
-          # for ten minutes.
+          # Where a sink's time goes. Every millisecond a sink holds records it
+          # counts under what it is waiting for: a batch to fill, the
+          # destination's answer or, from a failed attempt until the batch is
+          # taken, the kind of the failure. The share of an interval under a
+          # failure's kind is the share of it that failure held the sink's
+          # records up. More than half of ten minutes, for five: one failed
+          # attempt among thousands is no part of that, and a sink waiting out a
+          # Retry-After of a quarter of an hour is all of it. A sink that fails
+          # now for one cause and now for another, none of them half the time,
+          # is said once, as `several`.
           - alert: LogagentSinkFailing
-            expr: sum by (pod, sink) (rate(logagent_sink_errors_total[5m])) > 0
-            for: 10m
-            labels: {severity: warning}
-            annotations:
-              summary: "{{ $labels.pod }} cannot send to {{ $labels.sink }}"
-              description: >-
-                Every attempt for ten minutes has failed. Nothing is lost yet -- the
-                batch is retried and reading stops when the queue is full -- but the
-                records are as late as the outage is long. The pod's log quotes the
-                destination's answer.
-
-          # The failures that waiting does not mend. LogagentSinkFailing fires
-          # for these too, later, and says no more than that attempts fail; the
-          # kind is what there is to do.
-          - alert: LogagentSinkMisconfigured
-            expr: sum by (pod, sink, kind) (rate(logagent_sink_errors_total{kind=~"resolve|tls|auth"}[5m])) > 0
+            expr: >-
+              sum by (pod, sink, cause) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5
+              or on (pod, sink)
+              label_replace(
+                sum by (pod, sink) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5,
+                "cause", "several", "", "")
             for: 5m
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} cannot send to {{ $labels.sink }}: {{ $labels.kind }}"
+              summary: "{{ $labels.pod }} cannot deliver to {{ $labels.sink }}: {{ $labels.cause }}"
               description: >-
-                Every attempt has failed the same way for five minutes, and will until
-                something is changed. resolve: the host in the sink's url gives no
-                address -- the name, or the cluster's DNS. tls: no TLS session -- ca_file,
-                the certificate's names and dates, or a plain http port. auth: the
-                destination answered 401 or 403 -- the credential, or what its role may
-                write. The batch is retried and nothing is lost yet, but reading stops
-                once the queue is full.
+                For {{ $value | humanizePercentage }} of the last ten minutes this sink held
+                records it could not deliver.
+                {{ if eq $labels.cause "resolve" -}}
+                The cause is resolve: the host in the sink's url gives no address. Check
+                the name, and whether the cluster's DNS answers for it from this node.
+                {{- else if eq $labels.cause "connect" -}}
+                The cause is connect: no TCP connection is made. The destination is down,
+                the port in the sink's url is wrong, or a NetworkPolicy or firewall is in
+                between.
+                {{- else if eq $labels.cause "tls" -}}
+                The cause is tls: no TLS session comes about. The certificate is not
+                signed by what ca_file trusts, its names or dates do not fit the url, or
+                the port speaks plain HTTP.
+                {{- else if eq $labels.cause "timeout" -}}
+                The cause is timeout: the destination takes the connection and does not
+                answer within the sink's timeout. It is overloaded or stuck, so look at
+                its own load and logs; a timeout shorter than a healthy answer takes cuts
+                healthy requests off too.
+                {{- else if eq $labels.cause "connection" -}}
+                The cause is connection: the connection is closed before the answer is
+                whole. The destination is restarting, or a proxy before it cuts requests
+                off -- an idle timeout, a body larger than it passes on.
+                {{- else if eq $labels.cause "auth" -}}
+                The cause is auth: the destination answers 401 or 403. The credential is
+                wrong or expired, or the role behind it may not write here; Elasticsearch
+                refusing single documents for an index the role does not cover counts
+                here too.
+                {{- else if eq $labels.cause "throttled" -}}
+                The cause is throttled: the destination answers 429, because this node
+                sends more than its limits allow. Raise them there -- Loki's
+                ingestion_rate_mb and per_stream_rate_limit, Elasticsearch's write queue,
+                a Cloud Logging quota -- or send less, with a route that drops what nobody
+                reads.
+                {{- else if eq $labels.cause "server" -}}
+                The cause is server: the destination answers 5xx. The trouble is its own,
+                and its logs say what.
+                {{- else if eq $labels.cause "token" -}}
+                The cause is token: the sink has no access token, because the metadata
+                server gives none. Check the service account of the node or of the
+                workload identity, and the sink's metadata_endpoint.
+                {{- else if eq $labels.cause "answer" -}}
+                The cause is answer: what comes back is not what this kind of sink reads.
+                The url leads to something else -- a proxy's own page, another API.
+                {{- else if eq $labels.cause "local" -}}
+                The cause is local: the agent cannot build or start the request, for want
+                of memory. See the container's memory limit and
+                LogagentRecordsLostToMemory.
+                {{- else if eq $labels.cause "several" -}}
+                No one cause had half of that time:
+                {{- range $i, $e := printf `sort_desc(sum by (cause) (rate(logagent_sink_wait_ms_total{pod=%q,sink=%q,cause!~"batch|request"}[10m])) / 1000 > 0.02)` $labels.pod $labels.sink | query }}{{ if $i }},{{ end }} {{ $e.Labels.cause }} {{ $e.Value | humanizePercentage }}{{ end }}.
+                A destination that fails now one way and now another is most often one
+                that is restarting or overloaded.
+                {{- else -}}
+                The cause is {{ $labels.cause }}: the destination refuses the records, and
+                the sink holds them to send again.
+                {{- end }}
+                The agent's log quotes what the destination said. Nothing is lost while
+                this lasts: the batch is sent again, and reading stops when the queue is
+                full, so the node's logs are as late as the outage is long
+                (LogagentLogsLate) and what the kubelet rotates away meanwhile is held
+                open up to input.max_deleted_bytes.
+
+          # A destination that answers, and not as fast as the node writes. The
+          # queue is full while reading has to wait for it, so the share of an
+          # interval it was full is the share the sink held the node back; with
+          # most of the sink's time under `request` it is the answers that take
+          # the time, and nothing is failing.
+          - alert: LogagentSinkSlow
+            expr: >-
+              sum by (pod, sink) (rate(logagent_sink_full_ms_total[15m])) / 1000 > 0.5
+              and on (pod, sink)
+              sum by (pod, sink) (rate(logagent_sink_wait_ms_total{cause="request"}[15m])) / 1000 > 0.5
+            for: 10m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} writes logs faster than {{ $labels.sink }} takes them"
+              description: >-
+                This sink's queue was full for {{ $value | humanizePercentage }} of the last
+                fifteen minutes with requests out and nothing failing: the destination
+                answers, and reading on this node waits for it. The node falls behind
+                (LogagentBacklogGrowing) for as long as its containers write this much.
+                What helps, in the sink's settings: more requests at once
+                (batches_in_flight), larger ones (batch_entries, batch_bytes, Loki's
+                max_push_bytes), compression on a slow link; or a destination with more
+                capacity. rate(logagent_sink_request_ms_total) over
+                rate(logagent_sink_requests_total) is how long it takes to answer, and
+                logagent_sink_batches_in_flight how many requests are out at once.
 
           # How long the oldest record a sink holds has waited since it was read.
           # Five minutes is well past any batch timeout and any ordinary retry.
+          # What it is about is the lateness, whatever the cause, and a cause
+          # that changes does not start it over: the description asks where the
+          # sink's time went and says so, rather than the alert being one per
+          # cause.
           - alert: LogagentLogsLate
             expr: logagent_sink_delay_seconds > 300
             for: 5m
@@ -276,12 +357,24 @@ data:
               description: >-
                 The oldest record this sink holds was read that long ago and has not been
                 acknowledged. Queries over the last few minutes are missing this node's
-                lines. LogagentSinkFailing usually fires with it; on its own it is a
-                destination that is taking records slower than they arrive.
+                lines.
+                {{ with printf "sort_desc(sum by (cause) (rate(logagent_sink_wait_ms_total{pod=%q,sink=%q}[10m])) / 1000 > 0.05)" $labels.pod $labels.sink | query -}}
+                Where the sink's time went in the last ten minutes:
+                {{- range $i, $e := . }}{{ if $i }},{{ end }} {{ $e.Labels.cause }} {{ $e.Value | humanizePercentage }}{{ end }}.
+                batch is waiting for a batch to fill; request is waiting for the
+                destination's answer, which LogagentSinkSlow is about; any other is a
+                batch the destination does not take, and LogagentSinkFailing says what it
+                means and what to do.
+                {{- else -}}
+                rate(logagent_sink_wait_ms_total) by cause says where the sink's time goes.
+                {{- end }}
 
           # Lines written and not read. A backlog that keeps growing ends with the
           # kubelet rotating the oldest of it away unread -- five files of 10 MB a
-          # container by default.
+          # container by default. The description says what holds the reading
+          # back: a sink whose queue was full most of the last fifteen minutes;
+          # else the container's CPU limit, where it stopped the process in a
+          # quarter of its periods; else the one core a process has.
           - alert: LogagentBacklogGrowing
             expr: logagent_unread_bytes > 64 * 1024 * 1024 and deriv(logagent_unread_bytes[15m]) > 0
             for: 15m
@@ -289,10 +382,34 @@ data:
             annotations:
               summary: "{{ $labels.pod }} is {{ $value | humanize1024 }}B behind and falling further"
               description: >-
-                The containers on this node write faster than the agent delivers. Look at
-                LogagentSinkFailing and logagent_backpressure_total first: a sink that
-                cannot keep up stops the reading. Past the kubelet's rotation, lines are
-                lost unread.
+                The containers on this node write faster than the agent delivers, and past
+                the kubelet's rotation lines are lost unread.
+                {{ $full := printf "sum by (sink) (rate(logagent_sink_full_ms_total{pod=%q}[15m])) / 1000 > 0.5" $labels.pod | query -}}
+                {{ $limit := printf "sum(rate(logagent_cgroup_cpu_throttled_periods_total{pod=%q}[15m])) / sum(rate(logagent_cgroup_cpu_periods_total{pod=%q}[15m])) > 0.25" $labels.pod $labels.pod | query -}}
+                {{ $core := printf "sum(rate(logagent_cpu_ms_total{pod=%q}[15m])) / 1000 > 0.9" $labels.pod | query -}}
+                {{ if $full -}}
+                What holds the reading back is delivery:{{ range $full }} the queue of
+                {{ .Labels.sink }} was full for {{ .Value | humanizePercentage }} of the
+                last fifteen minutes,{{ end }} and reading waits while it is.
+                LogagentSinkFailing or LogagentSinkSlow for that sink says why and what to
+                do.
+                {{- else if $limit -}}
+                What holds the reading back is the container's CPU limit: the process was
+                stopped at it in {{ $limit | first | value | humanizePercentage }} of the
+                limit's periods. Raise resources.limits.cpu, or take the limit away and
+                keep the request.
+                {{- else if $core -}}
+                What holds the reading back is the agent itself: it uses a whole core,
+                which is all one process has, and no sink is full.
+                rate(logagent_phase_ms_total) by phase says where the time goes; parsing,
+                redaction and edit rules run on every line, and a route that drops what
+                nobody reads is the cheapest line there is.
+                {{- else -}}
+                No sink's queue is full and the agent is not short of CPU. Look at
+                rate(logagent_backpressure_total) by reason, at
+                logagent_files_held_after_rotation, and at whether one container writes
+                most of it.
+                {{- end }}
 
           # Logs given up on: the files the kubelet deleted, held open for a
           # sink that takes nothing, came to more than input.max_deleted_bytes,
@@ -308,7 +425,8 @@ data:
                 kubelet deleted, still held open for it, passed input.max_deleted_bytes,
                 or reads of a deleted file failed. The files were closed with what was
                 not read of them; those lines are gone from the node. LogagentSinkFailing
-                says which sink, and the agent's log names a file it could not read.
+                or LogagentSinkSlow says which sink and why, and the agent's log names a
+                file it could not read.
 
           # Positions that cannot be written: delivery goes on, but a restart
           # starts every file from the last position that was written. The
@@ -331,20 +449,21 @@ data:
           # the start.
           #
           # Files the run before had not finished delivering, gone: the least
-          # that was lost while no agent ran on the node.
+          # that was lost while no agent ran on the node, or with one killed.
           - alert: LogagentLogsGoneUndelivered
             expr: logagent_bytes_gone_undelivered_total > 0 and (time() - logagent_start_time_seconds) < 3600
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} came back to {{ $value | humanize1024 }}B of logs deleted before they were delivered"
               description: >-
-                Log files this node's agent had read part of were deleted while no agent
-                ran here -- rotated out by the kubelet, or their pods deleted -- holding
-                lines that had not been delivered, and no rotated or compressed copy has
-                them. Those lines are lost, and what the containers wrote after the
-                agent's last look is not in the count. The agent's log names each file at
-                startup. Look at how long the agent was away (LogagentRestarting, the
-                DaemonSet's rollout) and whether a sink was failing before it stopped.
+                Log files this node's agent had not finished delivering were deleted --
+                rotated out by the kubelet, or their pods deleted -- while no agent ran
+                here, or under one that was killed with them, and no rotated or
+                compressed copy has those lines. They are lost, and what the containers
+                wrote after the agent's last look is not in the count. The agent's log
+                names each file at startup. Look at how long the agent was away
+                (LogagentRestarting, the DaemonSet's rollout) and whether a sink was
+                failing before it stopped.
 
           # A start that could not read its positions reads every file on the
           # node from its first byte.

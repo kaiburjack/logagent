@@ -30723,6 +30723,223 @@ static void refusal_case(refusal_sink which)
     env_done(&e);
 }
 
+/* What a sink waits for is counted under its cause, by each kind of sink:
+ * every one says for itself what it has in hand, and the dashboards and the
+ * alerts that name a cause read what it says. A destination that keeps
+ * answering one way has the sink's time under that answer, and under no
+ * other failure. */
+typedef enum {
+    WAITS_LOKI,
+    WAITS_ES,
+    /* Elasticsearch takes the request and answers for each document: this
+     * status for every one of them. */
+    WAITS_ES_EACH_DOCUMENT,
+    WAITS_OTLP,
+    WAITS_GCP_NO_TOKEN,
+    WAITS_NOBODY_LISTENING,
+} waits_sink;
+
+typedef struct {
+    waits_sink  which;
+    int         status;
+    const char *cause;
+    const char *other; /* a failure it is not */
+} waits_case;
+
+static void wait_is_counted_under(const waits_case *c)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    it_stub     stub;
+    gcp_stubs   g         = { 0 };
+    bool        listening = c->which != WAITS_NOBODY_LISTENING;
+    const char *name      = "loki";
+    char        dir[320];
+    snprintf(dir, sizeof(dir), "%s/stub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    int port = next_port();
+    switch (c->which) {
+    case WAITS_LOKI:
+        CHECK(it_stub_start(&stub, port, dir, c->status));
+        loki_config(&e, port, "");
+        break;
+    case WAITS_NOBODY_LISTENING:
+        loki_config(&e, port, "");
+        break;
+    case WAITS_ES:
+        es_stub_start(&stub, port, &e, c->status);
+        es_config(&e, port, ES_DEFAULTS);
+        name = "es";
+        break;
+    case WAITS_ES_EACH_DOCUMENT:
+        es_stub_start(&stub, port, &e, 200);
+        it_stub_bulk_rule(&stub, c->status, "es_rejected_execution_exception", "held");
+        es_config(&e, port, ES_DEFAULTS);
+        name = "es";
+        break;
+    case WAITS_OTLP:
+        CHECK(it_stub_start(&stub, port, dir, c->status));
+        otlp_config(&e, port, "    batch_timeout: 100ms\n");
+        name = "otlp";
+        break;
+    case WAITS_GCP_NO_TOKEN:
+        /* The API is there and the metadata server is not: no token. */
+        g.api_port  = port;
+        g.meta_port = next_port();
+        CHECK(it_stub_start(&stub, port, dir, c->status));
+        gcp_config(&e, &g, "    project: p\n");
+        name = "gcp";
+        break;
+    }
+    env_start_config(&e);
+    write_lines(log, 20, "held");
+
+    char series[128];
+    snprintf(series, sizeof(series), "logagent_sink_wait_ms_total{sink=\"%s\",cause=\"%s\"}", name,
+             c->cause);
+    bool counted = it_wait_metric(e.port, series, 1500, 20000);
+    CHECK(counted);
+    unsigned long long other = 1;
+    snprintf(series, sizeof(series), "logagent_sink_wait_ms_total{sink=\"%s\",cause=\"%s\"}", name,
+             c->other);
+    CHECK(it_metric(e.port, series, &other));
+    CHECK_U64(other, 0);
+    if (!counted || other != 0)
+        show_agent_log(&e);
+
+    env_stop(&e);
+    if (listening)
+        it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+#define WAITS_CASE(fn, which_, status_, cause_, other_)                                          \
+    static void fn(void)                                                                         \
+    {                                                                                            \
+        static const waits_case c = {                                                            \
+            .which = (which_), .status = (status_), .cause = (cause_), .other = (other_)         \
+        };                                                                                       \
+        wait_is_counted_under(&c);                                                               \
+    }
+WAITS_CASE(scenario_wait_loki_throttled, WAITS_LOKI, 429, "throttled", "server")
+WAITS_CASE(scenario_wait_loki_nobody_listening, WAITS_NOBODY_LISTENING, 0, "connect", "server")
+WAITS_CASE(scenario_wait_es_server, WAITS_ES, 503, "server", "throttled")
+/* No request failed here: the bulk request was taken, and its documents
+ * were not. */
+WAITS_CASE(scenario_wait_es_documents_asked_for_again, WAITS_ES_EACH_DOCUMENT, 429, "throttled",
+           "resolve")
+WAITS_CASE(scenario_wait_otlp_auth, WAITS_OTLP, 401, "auth", "server")
+WAITS_CASE(scenario_wait_gcp_no_token, WAITS_GCP_NO_TOKEN, 200, "token", "auth")
+#undef WAITS_CASE
+
+/* Documents Elasticsearch refuses for a privilege while it takes others are
+ * held, and go again beside whatever follows: no attempt is failing, and no
+ * backoff is waited out. What they wait for is a role, and the sink's time
+ * is counted so for as long as it holds them. */
+static void scenario_wait_es_documents_held_for_a_privilege(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 403, "security_exception", "held");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    /* Refused, with nothing taken yet: the sink holds as for an outage. */
+    write_lines(log, 20, "held");
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 20, 15000));
+    /* Others are taken beside them: the credential works, and the twenty
+     * are held aside from here. */
+    write_lines(log, 5, "taken");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 20000));
+
+    /* And go on being taken, two and a half seconds of them: every answer
+     * takes some and refuses the twenty, so no attempt fails and the sink
+     * is never waiting to try one again -- and all of that time is the
+     * twenty's, waiting for a role. */
+    static const char AUTH[] = "logagent_sink_wait_ms_total{sink=\"es\",cause=\"auth\"}";
+    unsigned long long then = 0, after = 0, resolve = 1;
+    CHECK(it_metric(e.port, AUTH, &then));
+    for (int i = 0; i < 25; i++) {
+        write_lines(log, 2, "taken");
+        it_sleep_ms(100);
+    }
+    CHECK(it_metric(e.port, AUTH, &after));
+    bool counted = after >= then + 1500;
+    CHECK(counted);
+    CHECK(it_metric(e.port, "logagent_sink_wait_ms_total{sink=\"es\",cause=\"resolve\"}", &resolve));
+    CHECK_U64(resolve, 0);
+    if (!counted)
+        show_agent_log(&e);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A destination that takes a request and does not answer, behind a sink of
+ * two lanes with a queue of sixteen: the time is the requests', counted once
+ * however many are out -- never more of it than has passed -- and the queue
+ * that filled behind them is counted full for as long. When the destination
+ * answers, the lines are delivered and the counting stops. */
+static void scenario_wait_for_an_answer_is_counted_once(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 204, IT_STUB_PARALLEL));
+    it_stub_answer_after(&stub, 60000);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port,
+                "    batches_in_flight: 2\n    batch_entries: 8\n    queue_records: 16\n"
+                "    timeout: 120s\n");
+    long long before = it_now_ms();
+    env_start_config(&e);
+    write_lines(log, 200, "waited for");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"request\"}",
+                         3000, 20000));
+    unsigned long long request = 0, full = 0, failed = 1;
+    CHECK(it_metric(e.port, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"request\"}",
+                    &request));
+    long long passed = it_now_ms() - before;
+    CHECK(request <= (unsigned long long)passed);
+    CHECK(it_wait_metric(e.port, "logagent_sink_full_ms_total{sink=\"loki\"}", 2000, 10000));
+    CHECK(it_metric(e.port, "logagent_sink_full_ms_total{sink=\"loki\"}", &full));
+    CHECK(full <= (unsigned long long)(it_now_ms() - before));
+    CHECK(it_metric(e.port, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"timeout\"}",
+                    &failed));
+    CHECK_U64(failed, 0);
+
+    /* Answered from here on: everything goes, and nothing is waited for. */
+    it_stub_answer_after(&stub, 0);
+    it_stub_stop(&stub);
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 200, 30000));
+    CHECK(it_wait_metric_below(e.port, "logagent_sink_queue_records{sink=\"loki\"}", 1, 10000));
+    unsigned long long then = 0, later = 1;
+    it_sleep_ms(1200);
+    CHECK(it_metric(e.port, "logagent_sink_full_ms_total{sink=\"loki\"}", &then));
+    it_sleep_ms(1500);
+    CHECK(it_metric(e.port, "logagent_sink_full_ms_total{sink=\"loki\"}", &later));
+    CHECK_U64(later, then);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_refusals_es(void)
 {
     refusal_case(REFUSAL_ES);
@@ -36441,6 +36658,16 @@ int main(int argc, char **argv)
     test_run("error kind: the destination failing", scenario_error_kind_server);
     test_run("error kind: a push refused", scenario_error_kind_rejected);
     test_run("request time is counted with its requests", scenario_request_time_is_counted);
+    test_run("wait: loki told to slow down", scenario_wait_loki_throttled);
+    test_run("wait: nobody listening", scenario_wait_loki_nobody_listening);
+    test_run("wait: elasticsearch failing", scenario_wait_es_server);
+    test_run("wait: elasticsearch asking for documents again",
+             scenario_wait_es_documents_asked_for_again);
+    test_run("wait: elasticsearch documents held for a privilege",
+             scenario_wait_es_documents_held_for_a_privilege);
+    test_run("wait: otlp refusing the credentials", scenario_wait_otlp_auth);
+    test_run("wait: cloud logging without a token", scenario_wait_gcp_no_token);
+    test_run("wait: for an answer, counted once", scenario_wait_for_an_answer_is_counted_once);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",

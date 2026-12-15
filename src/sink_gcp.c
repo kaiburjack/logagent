@@ -3005,6 +3005,20 @@ static bool gcp_retrying(const sink *s)
     return gs->rec_count > 0 && (gs->attempt > 0 || gs->waiting_for_token);
 }
 
+/* The token before a failure: a batch that failed and now has no token to
+ * go again with is waiting for the token. */
+static unsigned gcp_waits(const sink *s)
+{
+    const gcp_sink *gs = (const gcp_sink *)s;
+    if (gs->rec_count == 0)
+        return SINK_WAIT_NOTHING;
+    if (gs->waiting_for_token)
+        return SINK_WAIT_TOKEN;
+    if (gs->attempt > 0)
+        return sink_wait_failed(s);
+    return gs->state == GCP_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
 /* One of several: the first one's metadata client, which has the project's
  * facts and a token already. With one of its own a lane opened under load
  * would hold its first batch for six requests to the metadata server, say
@@ -3040,6 +3054,7 @@ static const sink_vtable GCP_VTABLE = {
     .quiet    = gcp_quiet,
     .flush    = gcp_flush,
     .retrying = gcp_retrying,
+    .waits    = gcp_waits,
     .oldest   = gcp_oldest,
     .adopt    = gcp_adopt,
 };

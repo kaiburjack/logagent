@@ -1723,7 +1723,7 @@
     {
       "type": "timeseries",
       "title": "How late the oldest record is",
-      "description": "How long the oldest record a sink holds -- in its queue, or in a batch it is sending and has not had acknowledged -- has waited since it was read. Zero when it holds none.\n\nA destination that is down, slow, or refusing a batch the agent keeps sending shows here first, and this is what the `LogagentLogsLate` alert reads. One line a sink, for the agent furthest behind, and a dashed one for the mean of them all: a sink's line far above the mean is one node's trouble, and the mean rising with it is the destination's.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "How long the oldest record a sink holds -- in its queue, or in a batch it is sending and has not had acknowledged -- has waited since it was read. Zero when it holds none.\n\nA destination that is down, slow, or refusing a batch the agent keeps sending shows here first, and this is what the `LogagentLogsLate` alert reads. Which of those it is, *What each sink waits for* says. One line a sink, for the agent furthest behind, and a dashed one for the mean of them all: a sink's line far above the mean is one node's trouble, and the mean rising with it is the destination's.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2124,6 +2124,248 @@
     },
     {
       "type": "timeseries",
+      "title": "What each sink waits for",
+      "description": "Where a sink's time goes while it holds records that are not delivered, as a share of the clock: the mean over the agents selected, by sink and by what the sink waited for. This is what says why records are late.\n\n`batch` -- a batch that is filling, or waiting for its turn: the ordinary state, and nearly all of a quiet sink's time. `request` -- the destination's answer: a share near the whole with a queue that is full (*Time a sink's queue was full*) is a destination slower than the node writes.\n\nAnything else is a batch the destination did not take, counted from the failed attempt until the batch is taken, under what failed: `resolve`, `connect`, `tls`, `timeout`, `connection` (no answer, by how far the attempt came); `auth`, `throttled`, `server`, `rejected` (the answer); `answer`, `local`; and `token`, a sink with no access token to send with. More than half of ten minutes under these is `LogagentSinkFailing`, whose text says for each what it means and what to do. The dashed line is their sum on the agent where it is most.\n\nA sink that holds nothing waits for nothing, so the shares of an idle sink do not add up to the whole.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (sink, cause) (rate(logagent_sink_wait_ms_total{node=~\"$node\"}[$__rate_interval]))\n  / on (sink) group_left () (1000 * count by (sink) (logagent_sink_delay_seconds{node=~\"$node\"})) > 0",
+          "legendFormat": "{{sink}} \u00b7 {{cause}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(sum by (pod, sink) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause!~\"batch|request\"}[$__rate_interval]))) / 1000",
+          "legendFormat": "not delivering, worst agent and sink"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "spanNulls": false,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMax": 1
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "not delivering, worst agent and sink"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8e8e8e"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 955
+    },
+    {
+      "type": "timeseries",
+      "title": "Time a sink's queue was full",
+      "description": "The share of the clock a sink's queue had no room. While it has none, reading of the files routed to that sink waits, and what the containers write stays in their files (*Written and not read yet*): this is the sink holding the node back.\n\nOne line a sink, for the agent where it is most, and a dashed one for the mean of them all. Full with a failure's cause under *What each sink waits for* is an outage, and the cause says which. Full with nearly all of the sink's time under `request` is a destination that answers and is slower than the node writes: `LogagentSinkSlow`, which is helped by more requests at once (`batches_in_flight`), larger ones, or a destination with more capacity.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (sink) (rate(logagent_sink_full_ms_total{node=~\"$node\"}[$__rate_interval])) / 1000",
+          "legendFormat": "{{sink}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg(rate(logagent_sink_full_ms_total{node=~\"$node\"}[$__rate_interval])) / 1000",
+          "legendFormat": "mean of all agents and sinks"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "spanNulls": false,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMax": 1
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mean of all agents and sinks"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8e8e8e"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 956
+    },
+    {
+      "type": "timeseries",
       "title": "Sink pushes",
       "description": "Pushes each sink accepted, retried and failed, per second.\n\nRetries are normal in small numbers -- a 429 or a 503 from Loki is backpressure, and the sink is meant to wait and try again. A retry line that stays level with the accepted line means nothing is getting through on the first attempt.\n\nFailed is every attempt that did not get a 2xx, per sink. A sink never gives up on a batch, so a failure is followed by a retry and nothing is lost -- except a `4xx` about the batch itself, which fails once, is dropped, and appears under *Records dropped, by sink and reason* below with its reason.\n\nA sink that is not configured draws nothing.\n\n_Per agent._",
       "datasource": {
@@ -2134,7 +2376,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 65
       },
       "targets": [
         {
@@ -2332,7 +2574,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 65
       },
       "targets": [
         {
@@ -2515,7 +2757,7 @@
     {
       "type": "timeseries",
       "title": "Send errors, by kind",
-      "description": "Failed send attempts per second, by sink and by what failed. The kind is what there is to do about it, which the rate under *Send errors* does not say.\n\nNo answer, by how far the attempt came: `resolve` -- the destination's name gave no address; `connect` -- no TCP connection; `tls` -- no TLS session; `timeout` -- connected, and no answer within the sink's timeout; `connection` -- lost before the answer was whole.\n\nAn answer: `auth` -- 401 or 403, the credential; `throttled` -- 429, the destination's limits; `server` -- 5xx, the destination's own trouble; `rejected` -- any other refusal, and records refused within a success.\n\nNeither: `answer` -- one that could not be used; `local` -- a request that could not be built or started.\n\n`resolve`, `tls` and `auth` do not mend by waiting, and have an alert of their own. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Failed send attempts per second, by sink and by what failed. The kind is what there is to do about it, which the rate under *Send errors* does not say.\n\nNo answer, by how far the attempt came: `resolve` -- the destination's name gave no address; `connect` -- no TCP connection; `tls` -- no TLS session; `timeout` -- connected, and no answer within the sink's timeout; `connection` -- lost before the answer was whole.\n\nAn answer: `auth` -- 401 or 403, the credential; `throttled` -- 429, the destination's limits; `server` -- 5xx, the destination's own trouble; `rejected` -- any other refusal, and records refused within a success.\n\nNeither: `answer` -- one that could not be used; `local` -- a request that could not be built or started.\n\nHow much of a sink's time each kind holds up is under *What each sink waits for*, and that share is what `LogagentSinkFailing` goes by: a failed attempt now and then is made again and holds nothing up. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2524,7 +2766,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 65
+        "y": 74
       },
       "targets": [
         {
@@ -2606,7 +2848,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 65
+        "y": 74
       },
       "targets": [
         {
@@ -2726,7 +2968,7 @@
         "h": 9,
         "w": 16,
         "x": 0,
-        "y": 74
+        "y": 83
       },
       "targets": [
         {
@@ -2808,7 +3050,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 74
+        "y": 83
       },
       "targets": [
         {
@@ -2880,7 +3122,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -2971,7 +3213,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -3080,7 +3322,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -3162,7 +3404,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -3290,7 +3532,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -3411,7 +3653,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -3476,7 +3718,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 99
+        "y": 108
       },
       "panels": []
     },
@@ -3492,7 +3734,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -3627,7 +3869,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -3747,7 +3989,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -3864,7 +4106,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 109
+        "y": 118
       },
       "panels": []
     },
@@ -3880,7 +4122,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 110
+        "y": 119
       },
       "targets": [
         {
@@ -3961,7 +4203,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 110
+        "y": 119
       },
       "targets": [
         {
@@ -4041,7 +4283,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 119
+        "y": 128
       },
       "targets": [
         {
@@ -4121,7 +4363,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 119
+        "y": 128
       },
       "targets": [
         {
@@ -4202,7 +4444,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 128
+        "y": 137
       },
       "targets": [
         {
@@ -4292,7 +4534,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 128
+        "y": 137
       },
       "targets": [
         {
@@ -4373,7 +4615,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 137
+        "y": 146
       },
       "targets": [
         {
@@ -4454,7 +4696,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 137
+        "y": 146
       },
       "targets": [
         {
@@ -4551,7 +4793,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 146
+        "y": 155
       },
       "targets": [
         {
@@ -4632,7 +4874,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 146
+        "y": 155
       },
       "targets": [
         {
@@ -4767,7 +5009,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 146
+        "y": 155
       },
       "targets": [
         {
@@ -4860,7 +5102,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 155
+        "y": 164
       },
       "panels": []
     },
@@ -4876,7 +5118,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 156
+        "y": 165
       },
       "targets": [
         {
@@ -5069,7 +5311,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 156
+        "y": 165
       },
       "targets": [
         {
@@ -5309,7 +5551,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 156
+        "y": 165
       },
       "targets": [
         {
@@ -5477,7 +5719,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 165
+        "y": 174
       },
       "targets": [
         {
@@ -5574,7 +5816,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 165
+        "y": 174
       },
       "targets": [
         {
@@ -5671,7 +5913,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 165
+        "y": 174
       },
       "targets": [
         {
@@ -5753,7 +5995,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 173
+        "y": 182
       },
       "targets": [
         {
@@ -5850,7 +6092,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 173
+        "y": 182
       },
       "targets": [
         {
@@ -5985,7 +6227,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 173
+        "y": 182
       },
       "targets": [
         {
@@ -6067,7 +6309,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 181
+        "y": 190
       },
       "targets": [
         {
@@ -6226,7 +6468,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 181
+        "y": 190
       },
       "targets": [
         {
@@ -6304,7 +6546,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 189
+        "y": 198
       },
       "panels": []
     },
@@ -6320,7 +6562,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 190
+        "y": 199
       },
       "targets": [
         {
@@ -6504,7 +6746,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 190
+        "y": 199
       },
       "targets": [
         {
@@ -6708,7 +6950,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 199
+        "y": 208
       },
       "panels": []
     },
@@ -6724,7 +6966,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 200
+        "y": 209
       },
       "targets": [
         {
@@ -6821,7 +7063,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 200
+        "y": 209
       },
       "targets": [
         {
@@ -6965,7 +7207,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 200
+        "y": 209
       },
       "targets": [
         {
@@ -7045,7 +7287,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 209
+        "y": 218
       },
       "targets": [
         {
@@ -7221,7 +7463,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 209
+        "y": 218
       },
       "targets": [
         {
@@ -7381,7 +7623,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 218
+        "y": 227
       },
       "targets": [
         {
@@ -7550,7 +7792,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 218
+        "y": 227
       },
       "targets": [
         {
@@ -7667,7 +7909,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 227
+        "y": 236
       },
       "panels": []
     },
@@ -7683,7 +7925,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 228
+        "y": 237
       },
       "targets": [
         {
@@ -7763,7 +8005,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 228
+        "y": 237
       },
       "targets": [
         {
@@ -7843,7 +8085,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 228
+        "y": 237
       },
       "targets": [
         {
@@ -7949,7 +8191,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 237
+        "y": 246
       },
       "targets": [
         {
@@ -8069,7 +8311,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 237
+        "y": 246
       },
       "targets": [
         {
@@ -8189,7 +8431,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 237
+        "y": 246
       },
       "targets": [
         {
@@ -8333,7 +8575,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 246
+        "y": 255
       },
       "targets": [
         {
@@ -8429,7 +8671,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 246
+        "y": 255
       },
       "targets": [
         {
@@ -8526,7 +8768,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 246
+        "y": 255
       },
       "targets": [
         {
@@ -8619,7 +8861,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 254
+        "y": 263
       },
       "panels": []
     },
@@ -8635,7 +8877,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 255
+        "y": 264
       },
       "targets": [
         {
@@ -8715,7 +8957,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 255
+        "y": 264
       },
       "targets": [
         {
@@ -8795,7 +9037,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 255
+        "y": 264
       },
       "targets": [
         {
@@ -8875,7 +9117,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 264
+        "y": 273
       },
       "targets": [
         {
@@ -8964,7 +9206,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 264
+        "y": 273
       },
       "targets": [
         {
@@ -9180,7 +9422,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 264
+        "y": 273
       },
       "targets": [
         {
@@ -9344,7 +9586,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 273
+        "y": 282
       }
     },
     {
@@ -9359,7 +9601,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 274
+        "y": 283
       },
       "targets": [
         {
@@ -9503,7 +9745,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 274
+        "y": 283
       },
       "targets": [
         {
@@ -9608,7 +9850,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 274
+        "y": 283
       },
       "targets": [
         {
@@ -9752,7 +9994,7 @@
         "h": 9,
         "w": 5,
         "x": 0,
-        "y": 283
+        "y": 292
       },
       "targets": [
         {
@@ -9920,7 +10162,7 @@
         "h": 9,
         "w": 5,
         "x": 5,
-        "y": 283
+        "y": 292
       },
       "targets": [
         {
@@ -10040,7 +10282,7 @@
         "h": 9,
         "w": 7,
         "x": 10,
-        "y": 283
+        "y": 292
       },
       "targets": [
         {
@@ -10129,7 +10371,7 @@
         "h": 9,
         "w": 7,
         "x": 17,
-        "y": 283
+        "y": 292
       },
       "targets": [
         {
@@ -10205,7 +10447,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 292
+        "y": 301
       },
       "panels": []
     },
@@ -10221,7 +10463,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 293
+        "y": 302
       },
       "fieldConfig": {
         "defaults": {
@@ -10295,7 +10537,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 293
+        "y": 302
       },
       "targets": [
         {
@@ -10393,7 +10635,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 293
+        "y": 302
       },
       "targets": [
         {
@@ -10457,7 +10699,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 299
+        "y": 308
       },
       "targets": [
         {
@@ -10562,7 +10804,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 299
+        "y": 308
       },
       "targets": [
         {
@@ -10667,7 +10909,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 308
+        "y": 317
       },
       "targets": [
         {
@@ -10840,7 +11082,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 308
+        "y": 317
       },
       "targets": [
         {
@@ -10984,7 +11226,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 308
+        "y": 317
       },
       "targets": [
         {
@@ -11073,7 +11315,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 317
+        "y": 326
       },
       "targets": [
         {
@@ -11217,7 +11459,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 317
+        "y": 326
       },
       "targets": [
         {
@@ -11338,7 +11580,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 317
+        "y": 326
       },
       "targets": [
         {
@@ -11420,7 +11662,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 325
+        "y": 334
       },
       "targets": [
         {
@@ -11562,7 +11804,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 325
+        "y": 334
       },
       "targets": [
         {
@@ -11643,7 +11885,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 325
+        "y": 334
       },
       "fieldConfig": {
         "defaults": {
@@ -11709,7 +11951,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 325
+        "y": 334
       },
       "fieldConfig": {
         "defaults": {
@@ -11771,7 +12013,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 333
+        "y": 342
       },
       "panels": [],
       "id": 900
@@ -11788,7 +12030,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 334
+        "y": 343
       },
       "targets": [
         {
@@ -11989,7 +12231,7 @@
         "h": 9,
         "w": 6,
         "x": 12,
-        "y": 334
+        "y": 343
       },
       "targets": [
         {
@@ -12086,7 +12328,7 @@
         "h": 9,
         "w": 6,
         "x": 18,
-        "y": 334
+        "y": 343
       },
       "targets": [
         {
@@ -12184,7 +12426,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 343
+        "y": 352
       },
       "targets": [
         {
@@ -12266,7 +12508,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 343
+        "y": 352
       },
       "targets": [
         {
@@ -12378,7 +12620,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 343
+        "y": 352
       },
       "targets": [
         {
@@ -12459,7 +12701,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 343
+        "y": 352
       },
       "targets": [
         {
@@ -12601,7 +12843,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 351
+        "y": 360
       },
       "targets": [
         {
@@ -12682,7 +12924,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 351
+        "y": 360
       },
       "targets": [
         {
@@ -12779,7 +13021,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 351
+        "y": 360
       },
       "targets": [
         {
@@ -12860,7 +13102,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 359
+        "y": 368
       },
       "targets": [
         {
@@ -12941,7 +13183,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 359
+        "y": 368
       },
       "targets": [
         {
@@ -13023,7 +13265,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 359
+        "y": 368
       },
       "targets": [
         {

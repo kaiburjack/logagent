@@ -140,6 +140,15 @@ static void test_every_reason_is_exposed_from_the_start(void)
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"removed\"} 0\n"));
     /* And no series without a reason: the family has two labels, always. */
     CHECK(!contains(text, "logagent_sink_dropped_total{sink=\"loki\"}"));
+    /* What it waits for, likewise: its own three causes and every kind. */
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"batch\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"request\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"token\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"resolve\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"throttled\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"local\"} 0\n"));
+    CHECK(!contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"unknown\"}"));
+    CHECK(contains(text, "logagent_sink_full_ms_total{sink=\"loki\"} 0\n"));
 
     sink_destroy(&s);
     teardown();
@@ -1109,6 +1118,163 @@ static bool no_request(int listener, evloop *l, sink *s, uint64_t now)
         }
     }
     return true;
+}
+
+/* What the wait counter of the sink "loki" says under `cause`. */
+static bool waited(const char *cause, unsigned long long ms)
+{
+    char line[160];
+    snprintf(line, sizeof(line), "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"%s\"} %llu\n",
+             cause, ms);
+    bool is = contains(render(), line);
+    if (!is) {
+        snprintf(line, sizeof(line), "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"%s\"} ",
+                 cause);
+        const char *at = g_rendered.p ? strstr(g_rendered.p, line) : nullptr;
+        fprintf(stderr, "       %s: %.*s, want %llu\n", cause,
+                at ? (int)strcspn(at + strlen(line), "\n") : 7, at ? at + strlen(line) : "nothing",
+                ms);
+    }
+    return is;
+}
+
+/* Every millisecond a sink holds records is counted under what it was
+ * waiting for: a batch to fill, the answer to a request, and -- from a
+ * refusal until the destination takes the batch -- the kind of the refusal,
+ * through the wait before it goes again and the request that carries it.
+ * The times are the ones the sink is ticked at; a scrape counts as a tick
+ * does, so a wait of minutes is not one step at its end. */
+static void test_the_wait_is_counted_under_its_cause(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 16, 1, 1000) : nullptr;
+    CHECK(s != nullptr);
+    if (s) {
+        /* From the clock's own time: what the sink is told to wait it adds
+         * to that, and the times it is ticked at here have to be past it. */
+        const uint64_t t0 = now_mono_ms() + 3000;
+        (void)sink_tick(s, t0 - 3000); /* nothing held: nothing counted */
+        record *r = sized_record(g_src, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        (void)sink_tick(s, t0);
+        CHECK(waited("batch", 0));
+
+        /* Less than a batch, for its second. */
+        CHECK(no_request(listener, l, s, t0 + 400));
+        CHECK(waited("batch", 400));
+        int fd = take_request(listener, l, s, t0 + 1000);
+        CHECK(waited("batch", 1000));
+
+        /* Out for 700 ms, and told to come back in thirty seconds. */
+        static const char SLOW_DOWN[] = "HTTP/1.1 429 Stub\r\nRetry-After: 30\r\n"
+                                        "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        CHECK(fd >= 0 && write(fd, SLOW_DOWN, sizeof(SLOW_DOWN) - 1) == sizeof(SLOW_DOWN) - 1);
+        for (int i = 0; i < 40 && !sink_retrying(s); i++) {
+            (void)loop_run_once(l, 5);
+            (void)sink_tick(s, t0 + 1700);
+        }
+        if (fd >= 0)
+            close(fd);
+        CHECK(sink_retrying(s));
+        CHECK(waited("request", 700));
+        CHECK(waited("throttled", 0));
+
+        /* The wait, seen by a scrape and by a tick while it lasts, and after
+         * it by the request that goes again -- which is the refusal's too,
+         * until it is answered. */
+        sink_sample_gauges(s, t0 + 11700);
+        CHECK(waited("throttled", 10000));
+        (void)sink_tick(s, t0 + 21700);
+        CHECK(waited("throttled", 20000));
+        fd = take_request(listener, l, s, t0 + 101700);
+        CHECK(waited("throttled", 100000));
+        CHECK(answer_taken(fd, listener, l, s, t0 + 102000, 204));
+        CHECK(sink_quiet(s));
+        CHECK(waited("throttled", 100300));
+
+        /* Delivered: nothing is held, and nothing more is counted. */
+        (void)sink_tick(s, t0 + 190000);
+        sink_sample_gauges(s, t0 + 195000);
+        CHECK(waited("batch", 1000));
+        CHECK(waited("request", 700));
+        CHECK(waited("throttled", 100300));
+        CHECK(waited("timeout", 0));
+        CHECK(waited("server", 0));
+        CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 0\n"));
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* The time a sink's queue is full is counted: a queue found full was filled
+ * since it was last looked at, and one that was full then stayed so until
+ * something was taken from it. */
+static void test_a_full_queue_is_counted(void)
+{
+    setup();
+    sink s;
+    memset(&s, 0, sizeof s);
+    CHECK(sink_init(&s, "loki", &inert, 4, 1u << 20)); /* room for three */
+    (void)sink_tick(&s, 1000);
+
+    for (uint64_t end = 10; end <= 30; end += 10) {
+        record *r = make_record(end);
+        CHECK(r != nullptr && sink_submit(&s, r));
+    }
+    CHECK(!sink_accepts(&s));
+    (void)sink_tick(&s, 1500);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 500\n"));
+    /* It held nothing when it was last looked at: the half second is not a
+     * wait for anything. */
+    CHECK(waited("batch", 0));
+    (void)sink_tick(&s, 2000);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1000\n"));
+    CHECK(waited("batch", 500));
+
+    /* Room again: full until now, and not from here. */
+    record *taken = rqueue_pop(&s.q);
+    CHECK(taken != nullptr);
+    if (taken)
+        record_release(taken);
+    CHECK(sink_accepts(&s));
+    (void)sink_tick(&s, 2600);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1600\n"));
+    sink_sample_gauges(&s, 3000);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1600\n"));
+    CHECK(waited("batch", 1500));
+
+    /* A clock that reads earlier than the last look counts nothing, and
+     * does not put the look back. */
+    (void)sink_tick(&s, 2900);
+    CHECK(waited("batch", 1500));
+    (void)sink_tick(&s, 3100);
+    CHECK(waited("batch", 1600));
+
+    /* A sink is counted from its first look, whatever the clock reads then
+     * and whatever it holds by then. */
+    sink late;
+    memset(&late, 0, sizeof late);
+    CHECK(sink_init(&late, "es", &inert, 4, 1u << 20));
+    for (uint64_t end = 40; end <= 60; end += 10) {
+        record *r = make_record(end);
+        CHECK(r != nullptr && sink_submit(&late, r));
+    }
+    (void)sink_tick(&late, 9000);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"es\"} 0\n"));
+    (void)sink_tick(&late, 9250);
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"es\"} 250\n"));
+    CHECK(contains(render(), "logagent_sink_wait_ms_total{sink=\"es\",cause=\"batch\"} 250\n"));
+    sink_destroy(&late);
+
+    sink_destroy(&s);
+    teardown();
 }
 
 /* loki_at()'s sink with each record under its namespace as the tenant, and
@@ -2183,6 +2349,8 @@ void suite_sink(void)
     test_run("sink/the-largest-configuration-fits-one-loop",
              test_the_largest_configuration_fits_one_loop);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
+    test_run("sink/the-wait-is-counted-under-its-cause", test_the_wait_is_counted_under_its_cause);
+    test_run("sink/a-full-queue-is-counted", test_a_full_queue_is_counted);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",

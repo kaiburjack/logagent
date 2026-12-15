@@ -422,8 +422,8 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "Sinks failing",
-      "description": "How many sinks, counted once for each agent, had a failed request in the last five minutes. A failed request is made again and loses nothing, so a blip is a destination restarting; staying above zero is `LogagentSinkFailing`, and the chart below says what is failing.",
+      "title": "Sinks held up",
+      "description": "How many sinks, counted once for each agent, are not delivering as fast as their node writes: for more than half of the last ten minutes the sink held a batch its destination did not take (`LogagentSinkFailing`, which names the cause), or for more than half of the last fifteen its queue was full behind a destination that answers too slowly (`LogagentSinkSlow`). Nothing is lost by either: a batch is sent again, and reading waits. A request that fails now and then does not count, and the chart below says what each sink waits on.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -441,7 +441,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count(sum by (pod, sink) (rate(logagent_sink_errors_total{node=~\"$node\"}[5m])) > 0) or vector(0)"
+          "expr": "count(\n    sum by (pod, sink) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause!~\"batch|request\"}[10m])) / 1000 > 0.5\n  or\n    (sum by (pod, sink) (rate(logagent_sink_full_ms_total{node=~\"$node\"}[15m])) / 1000 > 0.5\n    and sum by (pod, sink) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause=\"request\"}[15m])) / 1000 > 0.5)\n) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -1153,8 +1153,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Send errors, by sink and kind",
-      "description": "Failed requests per second, by sink and by what failed. `resolve`, `connect`, `tls`, `timeout` and `connection` got no answer, and say how far the attempt came; `auth`, `throttled`, `server` and `rejected` are the destination's answer; `answer` is one that could not be used, and `local` a request that was never sent. `resolve`, `tls` and `auth` do not mend by waiting: `LogagentSinkMisconfigured`.",
+      "title": "What holds delivery up, by sink and cause",
+      "description": "The share of its time a sink could not deliver, on the agent where that is most, by sink and by what it waited on. Empty is the good state: a sink that keeps up waits for its batches to fill and for answers, and neither is drawn.\n\nFrom a failed attempt until its batch is taken, the time counts under what failed. No answer, by how far the attempt came: `resolve`, `connect`, `tls`, `timeout`, `connection`. An answer: `auth` (401, 403), `throttled` (429), `server` (5xx), `rejected`. Neither: `answer`, one that could not be used; `local`, a request that could not be built; `token`, no access token to send with. `LogagentSinkFailing` says for each what it means and what to do.\n\n`queue full` is the share of time a sink's queue had no room and reading of the files routed to it waited: with a cause beside it, that cause is why; alone, the destination answers and is slower than the node writes (`LogagentSinkSlow`).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1172,13 +1172,22 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (sink, kind) (rate(logagent_sink_errors_total{node=~\"$node\"}[$__rate_interval])) > 0",
-          "legendFormat": "{{sink}} \u00b7 {{kind}}"
+          "expr": "max by (sink, cause) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause!~\"batch|request\"}[$__rate_interval])) / 1000 > 0",
+          "legendFormat": "{{sink}} \u00b7 {{cause}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (sink) (rate(logagent_sink_full_ms_total{node=~\"$node\"}[$__rate_interval])) / 1000 > 0",
+          "legendFormat": "{{sink}} \u00b7 queue full"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
+          "unit": "percentunit",
           "min": 0,
           "custom": {
             "drawStyle": "line",
@@ -1221,7 +1230,8 @@
               "url": "/d/logagent/logagent?${__url_time_range}&${node:queryparam}"
             }
           ],
-          "noValue": "No errors"
+          "noValue": "Nothing held up",
+          "max": 1
         },
         "overrides": []
       },
@@ -1243,7 +1253,7 @@
       "id": 16,
       "type": "table",
       "title": "Alerts firing",
-      "description": "The agent's alerts that are firing, the longest-standing last. Each alert's own text, in Prometheus or wherever it is routed to, says what it means and what to do.\n\nRead from the `ALERTS` series of the Prometheus that evaluates `charts/logagent/files/prometheus-rules.yaml`: where those rules are not loaded, this is empty whatever is wrong.",
+      "description": "The agent's alerts that are firing, the longest-standing last. The cause is what the alert found behind the problem, where one alert can have several: what a sink waits on, why a file cannot be read. Each alert's own text, in Prometheus or wherever it is routed to, says what that cause means and what to do; `docs/config.md` has them all in one table.\n\nRead from the `ALERTS` series of the Prometheus that evaluates `charts/logagent/files/prometheus-rules.yaml`: where those rules are not loaded, this is empty whatever is wrong.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1261,7 +1271,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min by (alertname, namespace, pod, sink) (\n    ALERTS_FOR_STATE{alertname=~\"Logagent.+\"}\n  and ignoring (alertstate) ALERTS{alertname=~\"Logagent.+\",alertstate=\"firing\"}) * 1000",
+          "expr": "min by (alertname, namespace, pod, sink, cause) (\n    ALERTS_FOR_STATE{alertname=~\"Logagent.+\"}\n  and ignoring (alertstate) ALERTS{alertname=~\"Logagent.+\",alertstate=\"firing\"}) * 1000",
           "instant": true,
           "format": "table"
         }
@@ -1275,17 +1285,19 @@
             },
             "indexByName": {
               "alertname": 0,
-              "pod": 1,
-              "sink": 2,
-              "namespace": 3,
-              "Value": 4
+              "cause": 1,
+              "pod": 2,
+              "sink": 3,
+              "namespace": 4,
+              "Value": 5
             },
             "renameByName": {
               "alertname": "Alert",
               "pod": "Pod",
               "sink": "Sink",
               "namespace": "Namespace",
-              "Value": "Since"
+              "Value": "Since",
+              "cause": "Cause"
             }
           }
         }

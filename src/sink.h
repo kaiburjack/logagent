@@ -93,6 +93,32 @@ typedef enum {
     SINK_ERR_KINDS
 } sink_error_kind;
 
+/* What a sink that holds records is waiting for. Every millisecond it holds
+ * any is counted under one of these in logagent_sink_wait_ms_total, whose
+ * second label is the cause -- the first is the sink -- so that "why are
+ * this destination's records late" is one query, whatever the destination:
+ * where its time went.
+ *
+ * The causes from SINK_WAIT_FAILED on are the kinds of sink_error_kind, in
+ * its order: a batch that failed that way is waiting to be sent again, or
+ * for the answer to having been, and stays under the kind of its last
+ * failure until the destination takes it. */
+typedef enum {
+    /* Holds nothing. Not counted. */
+    SINK_WAIT_NOTHING,
+    /* Records queued, or gathered into a batch that has not been sent: for
+     * the batch to fill, for batch_timeout, or for the loop's next turn. */
+    SINK_WAIT_BATCH,
+    /* A request sent for the first time and not answered yet. */
+    SINK_WAIT_REQUEST,
+    /* Credentials the sink fetches for itself and does not have: Cloud
+     * Logging's access token. */
+    SINK_WAIT_TOKEN,
+    SINK_WAIT_FAILED
+} sink_wait;
+/* How many causes there are: these, and a kind of failure for each. */
+static constexpr unsigned SINK_WAITS = (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_KINDS;
+
 /* The kind of an attempt that got no answer, of an HTTP answer by its
  * status, and of a gRPC one by its code. */
 sink_error_kind sink_error_of_net(net_failure where);
@@ -128,6 +154,11 @@ typedef struct {
     /* Whether the batch in hand has failed or been refused and is being
      * tried again. Optional. See sink_retrying(). */
     bool (*retrying)(const sink *s);
+    /* What the records the sink has in hand -- outside its queue -- are
+     * waiting for: a sink_wait, with sink_wait_failed() for a batch that is
+     * to go again. Optional: a sink without it has nothing in hand between
+     * two ticks. See sink_waits(). */
+    unsigned (*waits)(const sink *s);
     /* Whether what the sink has in hand is held for its own records' sake
      * rather than the destination's: refused for something about them alone
      * while others beside them were taken, and sent again with whatever the
@@ -197,6 +228,12 @@ struct sink {
         /* Requests refused as too large whose records went again in
          * smaller ones: see sink_ceiling. */
         metric *split;
+        /* The time it held records, by what it was waiting for -- one
+         * series per cause, all resolved at init, none for
+         * SINK_WAIT_NOTHING -- and the time its queue was full. See
+         * sink_wait. */
+        metric *wait[SINK_WAITS];
+        metric *full_ms;
         metric *queue_bytes;
         metric *queue_len;
         metric *delay;
@@ -219,6 +256,20 @@ struct sink {
      * logagent_sink_sent_total, which a sink that took its place under its
      * name counts into too. See sink_taken(). */
     uint64_t taken;
+
+    /* What it was waiting for when it was last looked at, whether its queue
+     * was full then, and when that was: the time from then to the next look
+     * is counted under what was found. `failed` is the kind of its last
+     * failed attempt. `lane` is set on one of several behind a sink that
+     * counts for all of them (sink_lanes.c): it counts nothing itself. */
+    struct {
+        unsigned        on;
+        bool            full;
+        bool            looked;
+        bool            lane;
+        uint64_t        at_ms;
+        sink_error_kind failed;
+    } wait;
 
     /* What becomes of the records it still holds when it is torn down: see
      * sink_put_down(). Set by whoever tears it down; zero is abandoning
@@ -378,6 +429,25 @@ bool sink_quiet(const sink *s);
  * tried again now. A sink that holds several batches asks this before it
  * commits another one to a destination that is refusing them. */
 bool sink_retrying(const sink *s);
+/* What the sink is waiting for: SINK_WAIT_NOTHING when it holds no record,
+ * else what the records it has in hand wait for, and SINK_WAIT_BATCH for
+ * what is only queued. */
+unsigned sink_waits(const sink *s);
+
+/* For a sink's `waits`: its batch failed and is to go again. */
+static inline unsigned sink_wait_failed(const sink *s)
+{
+    return (unsigned)SINK_WAIT_FAILED + (unsigned)s->wait.failed;
+}
+
+/* For records that are to go again without an attempt having failed as a
+ * whole -- an answer that took some and asked for the rest again: the kind
+ * they wait under, as sink_failed() leaves it for a failed attempt. */
+static inline void sink_held_for(sink *s, sink_error_kind kind)
+{
+    s->wait.failed = kind;
+}
+
 /* What a sink holds aside (vtable) does not say the destination is refusing
  * batches, whatever sink_retrying() says, and records handed to the sink go
  * out beside it: sink_lanes.c hands a lane that holds aside batches as it

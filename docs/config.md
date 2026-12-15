@@ -1443,6 +1443,48 @@ A peer's series are there while a connection is for it, open or not, and go abou
 after the last one is: a sink that a reload points at another host does not keep the old
 host's.
 
+### What a sink is waiting for
+
+A count of failures does not say how much they cost: one failed attempt among thousands is
+made again and holds nothing up, and a sink waiting out a quarter of an hour the destination
+asked for fails nothing in all that time. What a sink's time went to is counted by itself.
+Every millisecond a sink holds records that are not delivered is added to
+`logagent_sink_wait_ms_total{sink, cause}`, under what the sink is waiting for:
+
+| `cause` | the sink is waiting |
+|---|---|
+| `batch` | for a batch to fill, for `batch_timeout`, or for its turn: nothing of it has been sent |
+| `request` | for the destination's answer to a request sent for the first time |
+| `token` | for an access token to send with (Cloud Logging) |
+| a `kind` of the table above | for a batch the destination did not take: from the failed attempt, through the wait before the next and that attempt itself, until the batch is taken |
+
+A sink that holds nothing counts nothing, so the rates over an interval add up to the share of
+it the sink held records at all, and each rate is the share that cause had:
+
+```
+sum by (sink, cause) (rate(logagent_sink_wait_ms_total[10m])) / 1000
+```
+
+A sink that keeps up is nearly all `batch` with some `request`. A share under a failure's
+kind is an outage of that kind, and how long it lasted. A sink with several
+`batches_in_flight` counts once, under what the request furthest from delivering waits for.
+Documents Elasticsearch refuses one by one while it takes the request count too: `throttled`
+for those it asks for again, `auth` for those held for a privilege.
+
+`logagent_sink_full_ms_total{sink}` is the milliseconds the sink's queue was full. Reading of
+the files routed to a sink waits while its queue has no room, so its rate is the share of the
+time this sink held the node back:
+
+```
+sum by (pod, sink) (rate(logagent_sink_full_ms_total[15m])) / 1000
+```
+
+Full with a failure's kind beside it is that outage. Full with nearly all of the sink's time
+under `request` is a destination that answers, and slower than the node writes: more requests
+at once (`batches_in_flight`), larger ones, or more capacity at the destination. These two are
+what the alerts `LogagentSinkFailing` and `LogagentSinkSlow` go by, and what `LogagentLogsLate`
+and `LogagentBacklogGrowing` read to say in their text what holds things up.
+
 ### TLS
 
 An `https://` url brings in the vendored mbedTLS. There is no system trust
@@ -4788,7 +4830,10 @@ the dashboards, as ConfigMaps for Grafana's sidecar. Without the chart they are
 `charts/logagent/files/dashboards/`.
 
 Every alert is a `warning`, carries the `pod` it is about where there is one, and says in its
-description what it means and what to look at:
+description what it means and what to look at. An alert whose problem can have more than one
+cause says which: in a `cause` label where the cause is what the alert is about, so that it is
+there to route and to group by, and in the description where the cause is found by asking
+what else is true of the pod:
 
 | Alert | Fires when |
 |---|---|
@@ -4800,10 +4845,10 @@ description what it means and what to look at:
 | `LogagentPodCacheFull` | a pod found no room in a pod cache (`max_pods`) |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take |
 | `LogagentRecordsLostToMemory` | records were discarded for want of memory |
-| `LogagentSinkFailing` | requests to a sink have failed for ten minutes |
-| `LogagentSinkMisconfigured` | they fail as `resolve`, `tls` or `auth`, which waiting does not mend, for five minutes |
-| `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes |
-| `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes |
+| `LogagentSinkFailing` | a sink has held a batch its destination does not take for more than half of ten minutes, for five; `cause` is what it waits on, as in [What a sink is waiting for](#what-a-sink-is-waiting-for), or `several` |
+| `LogagentSinkSlow` | a sink's queue has been full behind a destination that answers, for more than half of fifteen minutes, for ten |
+| `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes; the description says where the sink's time went |
+| `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
 | `LogagentBacklogAbandoned` | deleted files were let go unread (`input.max_deleted_bytes`) |
 | `LogagentPositionsNotWritten` | the positions file could not be written |
 | `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |

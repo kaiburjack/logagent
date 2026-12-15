@@ -1,7 +1,7 @@
 # What the alert rules do with series made up for the purpose: promtool's
 # rule tests, run by tools/perf/rules-test.sh. Each case asks for the ALERTS
-# series a rule makes, which says whether it fires, for what, and when --
-# without the annotations, which are prose.
+# series a rule makes, which says whether it fires, for what, and when.
+# What a firing alert then says is tools/perf/rules-text.yaml's.
 rule_files:
   - ../../charts/logagent/files/prometheus-rules.yaml
 evaluation_interval: 1m
@@ -44,32 +44,87 @@ tests:
       - expr: ALERTS{alertname="LogagentPositionsNotRead"}
         eval_time: 2h
 
-  # A sink failing in a way waiting does not mend is said by its kind, after
-  # five minutes; one whose destination is down is LogagentSinkFailing's.
+  # A sink that cannot deliver is said by what it waits on, for the share of
+  # its time that went there: the credentials for a; a Retry-After waited
+  # out, with no request failing meanwhile, for d; and for c two causes in
+  # turn, neither of them half the time. One failed attempt among thousands,
+  # b's, is no part of it.
   - interval: 1m
     input_series:
-      - series: 'logagent_sink_errors_total{pod="a", sink="loki", kind="auth"}'
-        values: '0+2x30'
-      - series: 'logagent_sink_errors_total{pod="a", sink="loki", kind="server"}'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="auth"}'
+        values: '0+60000x30'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
         values: '0+0x30'
-      - series: 'logagent_sink_errors_total{pod="b", sink="es", kind="server"}'
-        values: '0+2x30'
-      - series: 'logagent_sink_errors_total{pod="b", sink="es", kind="auth"}'
-        values: '0+0x30'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="es", cause="server"}'
+        values: '0+600x30'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="es", cause="request"}'
+        values: '0+30000x30'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="es", cause="batch"}'
+        values: '0+29400x30'
+      - series: 'logagent_sink_wait_ms_total{pod="c", sink="loki", cause="connect"}'
+        values: '0+27000x30'
+      - series: 'logagent_sink_wait_ms_total{pod="c", sink="loki", cause="timeout"}'
+        values: '0+24000x30'
+      - series: 'logagent_sink_wait_ms_total{pod="c", sink="loki", cause="batch"}'
+        values: '0+9000x30'
+      - series: 'logagent_sink_wait_ms_total{pod="d", sink="loki", cause="throttled"}'
+        values: '0+60000x30'
+      - series: 'logagent_sink_errors_total{pod="d", sink="loki", kind="throttled"}'
+        values: '1+0x30'
     promql_expr_test:
-      - expr: ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing"}
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
         eval_time: 4m
-      - expr: ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing"}
-        eval_time: 8m
-        exp_samples:
-          - labels: 'ALERTS{alertname="LogagentSinkMisconfigured", alertstate="firing", pod="a", sink="loki", kind="auth", severity="warning"}'
-            value: 1
       - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
         eval_time: 12m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", cause="auth", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="es", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="c", sink="loki", cause="several", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="d", sink="loki", cause="throttled", severity="warning"}'
+            value: 1
+
+  # A destination that answers, and slower than the node writes: a's queue
+  # is full and its requests are out most of the time. b's queue is full
+  # because its destination refuses, which is LogagentSinkFailing's; c has
+  # requests out all the time and keeps up; d's queue is full behind a batch
+  # that is not sent, and no answer is what it waits for.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+45000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+54000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+6000x40'
+      - series: 'logagent_sink_full_ms_total{pod="b", sink="loki"}'
+        values: '0+60000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="loki", cause="request"}'
+        values: '0+3000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="loki", cause="server"}'
+        values: '0+57000x40'
+      - series: 'logagent_sink_full_ms_total{pod="c", sink="loki"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="c", sink="loki", cause="request"}'
+        values: '0+60000x40'
+      - series: 'logagent_sink_full_ms_total{pod="d", sink="loki"}'
+        values: '0+60000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="d", sink="loki", cause="batch"}'
+        values: '0+60000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="d", sink="loki", cause="request"}'
+        values: '0+0x40'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentSinkSlow", alertstate="firing"}
+        eval_time: 9m
+      - expr: ALERTS{alertname="LogagentSinkSlow", alertstate="firing"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkSlow", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", cause="server", severity="warning"}'
             value: 1
 
   # Three starts of one container in half an hour; one is a restart.

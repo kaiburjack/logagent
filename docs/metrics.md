@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 183 families. [config.md](config.md) says how to read them,
+scrape shows for it: 185 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -109,6 +109,7 @@ counter restarts at zero with the process.
 | `logagent_sink_dropped_total` | counter | `sink`, `reason` | Records discarded without delivery. |
 | `logagent_sink_errors_total` | counter | `sink`, `kind` | Send attempts that failed, by kind. No answer: resolve, connect, tls, timeout, connection, by how far the attempt came. An answer: auth (401, 403, 407), throttled (429), server (5xx), rejected (any other, and records refused within a success), or their gRPC codes. Neither: answer, one that could not be used, and local, a request that could not be built or started or a write to a local file that failed. |
 | `logagent_sink_fields_cut_total` | counter | `sink` | Labels, attributes and fields of records cut short or left out to fit the destination's limits, counted when the request that carried them was answered. |
+| `logagent_sink_full_ms_total` | counter | `sink` | Milliseconds a sink's queue was full and took no more records: reading of every file routed to the sink stood still for as long. Over an interval, the share of it this sink held the reading back: near all of it is a destination that takes records slower than the node writes them. |
 | `logagent_sink_queue_bytes` | gauge | `sink` | Bytes of records waiting in a sink queue. |
 | `logagent_sink_queue_records` | gauge | `sink` | Records waiting in a sink queue. |
 | `logagent_sink_request_ms_total` | counter | `sink` | Milliseconds from each request's start to its end, summed: divided by logagent_sink_requests_total over the same interval, how long the destination takes to answer, a connect and a TLS handshake included when the request needed them. |
@@ -118,6 +119,7 @@ counter restarts at zero with the process.
 | `logagent_sink_sent_unverified_total` | counter | `sink` | Records counted as sent on an answer that was not read in full, or could not be read: the destination took the request, and which of them it refused, if any, is not known. |
 | `logagent_sink_slow_requests_total` | counter | `sink`, `over` | Requests a sink sent that took longer than `over` -- `100ms`, `1s`, `10s` -- from their start to their end; one past a longer bound is counted under each shorter one too. Against logagent_sink_requests_total, the share of requests that were slow. |
 | `logagent_sink_submitted_total` | counter | `sink`, `level` | Records accepted into a sink queue. |
+| `logagent_sink_wait_ms_total` | counter | `sink`, `cause` | Milliseconds a sink held records it had not delivered, by what it was waiting for. batch: for a batch to fill or batch_timeout to pass, nothing of it sent yet. request: for the destination's answer to a request sent for the first time. token: for credentials the sink fetches itself. The kinds of logagent_sink_errors_total: for a batch that failed that way to be taken -- the wait before it is sent again and the request that sends it, until the destination takes it or it fails another way. Over an interval, where a sink's time went: a second of it under one cause is a second its oldest records were late for that reason. |
 
 ## Connections
 

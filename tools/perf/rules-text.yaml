@@ -1,0 +1,568 @@
+# Written by tools/perf/rules-text.py: what each alert says, for each cause it can
+# name. The series of a case are its cause; the text is what the rules made of them.
+rule_files:
+  - ../../charts/logagent/files/prometheus-rules.yaml
+evaluation_interval: 1m
+
+tests:
+  # a sink that cannot deliver: resolve
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="resolve"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "resolve", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: resolve
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is resolve: the host in the sink's url gives no address. Check the name, and whether the
+                cluster's DNS answers for it from this node. The agent's log quotes what the destination
+                said. Nothing is lost while this lasts: the batch is sent again, and reading stops when
+                the queue is full, so the node's logs are as late as the outage is long
+                (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: connect
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="connect"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "connect", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: connect
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is connect: no TCP connection is made. The destination is down, the port in the sink's
+                url is wrong, or a NetworkPolicy or firewall is in between. The agent's log quotes what
+                the destination said. Nothing is lost while this lasts: the batch is sent again, and
+                reading stops when the queue is full, so the node's logs are as late as the outage is
+                long (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: tls
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="tls"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "tls", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: tls
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is tls: no TLS session comes about. The certificate is not signed by what ca_file
+                trusts, its names or dates do not fit the url, or the port speaks plain HTTP. The
+                agent's log quotes what the destination said. Nothing is lost while this lasts: the
+                batch is sent again, and reading stops when the queue is full, so the node's logs are as
+                late as the outage is long (LogagentLogsLate) and what the kubelet rotates away
+                meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that cannot deliver: timeout
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="timeout"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "timeout", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: timeout
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is timeout: the destination takes the connection and does not answer within the sink's
+                timeout. It is overloaded or stuck, so look at its own load and logs; a timeout shorter
+                than a healthy answer takes cuts healthy requests off too. The agent's log quotes what
+                the destination said. Nothing is lost while this lasts: the batch is sent again, and
+                reading stops when the queue is full, so the node's logs are as late as the outage is
+                long (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: connection
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="connection"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "connection", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: connection
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is connection: the connection is closed before the answer is whole. The destination is
+                restarting, or a proxy before it cuts requests off -- an idle timeout, a body larger
+                than it passes on. The agent's log quotes what the destination said. Nothing is lost
+                while this lasts: the batch is sent again, and reading stops when the queue is full, so
+                the node's logs are as late as the outage is long (LogagentLogsLate) and what the
+                kubelet rotates away meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that cannot deliver: auth
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="auth"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "auth", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: auth
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is auth: the destination answers 401 or 403. The credential is wrong or expired, or the
+                role behind it may not write here; Elasticsearch refusing single documents for an index
+                the role does not cover counts here too. The agent's log quotes what the destination
+                said. Nothing is lost while this lasts: the batch is sent again, and reading stops when
+                the queue is full, so the node's logs are as late as the outage is long
+                (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: throttled
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="throttled"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "throttled", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: throttled
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is throttled: the destination answers 429, because this node sends more than its limits
+                allow. Raise them there -- Loki's ingestion_rate_mb and per_stream_rate_limit,
+                Elasticsearch's write queue, a Cloud Logging quota -- or send less, with a route that
+                drops what nobody reads. The agent's log quotes what the destination said. Nothing is
+                lost while this lasts: the batch is sent again, and reading stops when the queue is
+                full, so the node's logs are as late as the outage is long (LogagentLogsLate) and what
+                the kubelet rotates away meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that cannot deliver: server
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="server"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "server", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: server
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is server: the destination answers 5xx. The trouble is its own, and its logs say what.
+                The agent's log quotes what the destination said. Nothing is lost while this lasts: the
+                batch is sent again, and reading stops when the queue is full, so the node's logs are as
+                late as the outage is long (LogagentLogsLate) and what the kubelet rotates away
+                meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that cannot deliver: token
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="token"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "token", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: token
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is token: the sink has no access token, because the metadata server gives none. Check
+                the service account of the node or of the workload identity, and the sink's
+                metadata_endpoint. The agent's log quotes what the destination said. Nothing is lost
+                while this lasts: the batch is sent again, and reading stops when the queue is full, so
+                the node's logs are as late as the outage is long (LogagentLogsLate) and what the
+                kubelet rotates away meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that cannot deliver: answer
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="answer"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "answer", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: answer
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is answer: what comes back is not what this kind of sink reads. The url leads to
+                something else -- a proxy's own page, another API. The agent's log quotes what the
+                destination said. Nothing is lost while this lasts: the batch is sent again, and reading
+                stops when the queue is full, so the node's logs are as late as the outage is long
+                (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: local
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="local"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "local", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: local
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is local: the agent cannot build or start the request, for want of memory. See the
+                container's memory limit and LogagentRecordsLostToMemory. The agent's log quotes what
+                the destination said. Nothing is lost while this lasts: the batch is sent again, and
+                reading stops when the queue is full, so the node's logs are as late as the outage is
+                long (LogagentLogsLate) and what the kubelet rotates away meanwhile is held open up to
+                input.max_deleted_bytes.
+
+  # a sink that cannot deliver: rejected
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="rejected"}'
+        values: '0+60000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "rejected", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: rejected
+              description: >-
+                For 100% of the last ten minutes this sink held records it could not deliver. The cause
+                is rejected: the destination refuses the records, and the sink holds them to send again.
+                The agent's log quotes what the destination said. Nothing is lost while this lasts: the
+                batch is sent again, and reading stops when the queue is full, so the node's logs are as
+                late as the outage is long (LogagentLogsLate) and what the kubelet rotates away
+                meanwhile is held open up to input.max_deleted_bytes.
+
+  # a sink that fails now one way and now another
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+9000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+0x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="connect"}'
+        values: '0+27000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="timeout"}'
+        values: '0+24000x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "several", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: several
+              description: >-
+                For 85% of the last ten minutes this sink held records it could not deliver. No one
+                cause had half of that time: connect 45%, timeout 40%. A destination that fails now one
+                way and now another is most often one that is restarting or overloaded. The agent's log
+                quotes what the destination said. Nothing is lost while this lasts: the batch is sent
+                again, and reading stops when the queue is full, so the node's logs are as late as the
+                outage is long (LogagentLogsLate) and what the kubelet rotates away meanwhile is held
+                open up to input.max_deleted_bytes.
+
+  # a destination slower than the node writes
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+6000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+54000x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+45000x40'
+      - series: 'logagent_sink_delay_seconds{pod="a", sink="loki"}'
+        values: '400+0x40'
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '83886080+1048576x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklogGrowing
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 110MiB behind and falling further
+              description: >-
+                The containers on this node write faster than the agent delivers, and past the kubelet's
+                rotation lines are lost unread. What holds the reading back is delivery: the queue of
+                loki was full for 75% of the last fifteen minutes, and reading waits while it is.
+                LogagentSinkFailing or LogagentSinkSlow for that sink says why and what to do.
+      - eval_time: 30m
+        alertname: LogagentLogsLate
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a's records for loki are 6m 40s late
+              description: >-
+                The oldest record this sink holds was read that long ago and has not been acknowledged.
+                Queries over the last few minutes are missing this node's lines. Where the sink's time
+                went in the last ten minutes: request 90%, batch 10%. batch is waiting for a batch to
+                fill; request is waiting for the destination's answer, which LogagentSinkSlow is about;
+                any other is a batch the destination does not take, and LogagentSinkFailing says what it
+                means and what to do.
+      - eval_time: 30m
+        alertname: LogagentSinkSlow
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a writes logs faster than loki takes them
+              description: >-
+                This sink's queue was full for 75% of the last fifteen minutes with requests out and
+                nothing failing: the destination answers, and reading on this node waits for it. The
+                node falls behind (LogagentBacklogGrowing) for as long as its containers write this
+                much. What helps, in the sink's settings: more requests at once (batches_in_flight),
+                larger ones (batch_entries, batch_bytes, Loki's max_push_bytes), compression on a slow
+                link; or a destination with more capacity. rate(logagent_sink_request_ms_total) over
+                rate(logagent_sink_requests_total) is how long it takes to answer, and
+                logagent_sink_batches_in_flight how many requests are out at once.
+
+  # records late behind a destination that asks for less
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="batch"}'
+        values: '0+1200x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="request"}'
+        values: '0+12000x40'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="throttled"}'
+        values: '0+42000x40'
+      - series: 'logagent_sink_delay_seconds{pod="a", sink="loki"}'
+        values: '400+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentLogsLate
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a's records for loki are 6m 40s late
+              description: >-
+                The oldest record this sink holds was read that long ago and has not been acknowledged.
+                Queries over the last few minutes are missing this node's lines. Where the sink's time
+                went in the last ten minutes: throttled 70%, request 20%. batch is waiting for a batch
+                to fill; request is waiting for the destination's answer, which LogagentSinkSlow is
+                about; any other is a batch the destination does not take, and LogagentSinkFailing says
+                what it means and what to do.
+      - eval_time: 30m
+        alertname: LogagentSinkFailing
+        exp_alerts:
+          - exp_labels: {cause: "throttled", pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a cannot deliver to loki: throttled
+              description: >-
+                For 70% of the last ten minutes this sink held records it could not deliver. The cause
+                is throttled: the destination answers 429, because this node sends more than its limits
+                allow. Raise them there -- Loki's ingestion_rate_mb and per_stream_rate_limit,
+                Elasticsearch's write queue, a Cloud Logging quota -- or send less, with a route that
+                drops what nobody reads. The agent's log quotes what the destination said. Nothing is
+                lost while this lasts: the batch is sent again, and reading stops when the queue is
+                full, so the node's logs are as late as the outage is long (LogagentLogsLate) and what
+                the kubelet rotates away meanwhile is held open up to input.max_deleted_bytes.
+
+  # records late on an agent that does not say what its sinks wait for
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_delay_seconds{pod="a", sink="loki"}'
+        values: '400+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentLogsLate
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a's records for loki are 6m 40s late
+              description: >-
+                The oldest record this sink holds was read that long ago and has not been acknowledged.
+                Queries over the last few minutes are missing this node's lines.
+                rate(logagent_sink_wait_ms_total) by cause says where the sink's time goes.
+
+  # a backlog behind two sinks that are full
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '83886080+1048576x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+45000x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="es"}'
+        values: '0+36000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklogGrowing
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 110MiB behind and falling further
+              description: >-
+                The containers on this node write faster than the agent delivers, and past the kubelet's
+                rotation lines are lost unread. What holds the reading back is delivery: the queue of
+                loki was full for 75% of the last fifteen minutes, the queue of es was full for 60% of
+                the last fifteen minutes, and reading waits while it is. LogagentSinkFailing or
+                LogagentSinkSlow for that sink says why and what to do.
+
+  # a backlog behind the CPU limit
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '83886080+1048576x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+0x40'
+      - series: 'logagent_cgroup_cpu_periods_total{pod="a"}'
+        values: '0+600x40'
+      - series: 'logagent_cgroup_cpu_throttled_periods_total{pod="a"}'
+        values: '0+300x40'
+      - series: 'logagent_cpu_ms_total{pod="a"}'
+        values: '0+30000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklogGrowing
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 110MiB behind and falling further
+              description: >-
+                The containers on this node write faster than the agent delivers, and past the kubelet's
+                rotation lines are lost unread. What holds the reading back is the container's CPU
+                limit: the process was stopped at it in 50% of the limit's periods. Raise
+                resources.limits.cpu, or take the limit away and keep the request.
+
+  # a backlog behind an agent that uses its whole core
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '83886080+1048576x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+0x40'
+      - series: 'logagent_cgroup_cpu_periods_total{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_cgroup_cpu_throttled_periods_total{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_cpu_ms_total{pod="a"}'
+        values: '0+58200x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklogGrowing
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 110MiB behind and falling further
+              description: >-
+                The containers on this node write faster than the agent delivers, and past the kubelet's
+                rotation lines are lost unread. What holds the reading back is the agent itself: it uses
+                a whole core, which is all one process has, and no sink is full.
+                rate(logagent_phase_ms_total) by phase says where the time goes; parsing, redaction and
+                edit rules run on every line, and a route that drops what nobody reads is the cheapest
+                line there is.
+
+  # a backlog nothing here accounts for
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '83886080+1048576x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+0x40'
+      - series: 'logagent_cpu_ms_total{pod="a"}'
+        values: '0+3000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklogGrowing
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 110MiB behind and falling further
+              description: >-
+                The containers on this node write faster than the agent delivers, and past the kubelet's
+                rotation lines are lost unread. No sink's queue is full and the agent is not short of
+                CPU. Look at rate(logagent_backpressure_total) by reason, at
+                logagent_files_held_after_rotation, and at whether one container writes most of it.

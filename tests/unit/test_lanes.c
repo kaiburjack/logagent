@@ -98,6 +98,16 @@ static bool fake_retrying(const sink *s)
     return ((const fake *)s)->attempt > 0;
 }
 
+static unsigned fake_waits(const sink *s)
+{
+    const fake *f = (const fake *)s;
+    if (!f->held)
+        return SINK_WAIT_NOTHING;
+    if (f->attempt)
+        return sink_wait_failed(s);
+    return f->out ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
 static bool fake_holds_aside(const sink *s)
 {
     const fake *f = (const fake *)s;
@@ -138,6 +148,7 @@ static const sink_vtable FAKE_VT = {
     .quiet       = fake_quiet,
     .flush       = fake_flush,
     .retrying    = fake_retrying,
+    .waits       = fake_waits,
     .holds_aside = fake_holds_aside,
     .adopt       = fake_adopt,
     .oldest      = fake_oldest,
@@ -262,6 +273,80 @@ static uint64_t in_flight_gauge(sink *s, uint64_t now)
     sink_sample_gauges(s, now);
     return metric_get(metrics_series(
         metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"), "x"));
+}
+
+/* What the wait counter of the sink says under `cause`. */
+static uint64_t waited(const char *cause)
+{
+    const char *values[2] = { "x", cause };
+    return metric_get(metrics_seriesv(
+        metrics_definev("logagent_sink_wait_ms_total", METRIC_COUNTER, "",
+                        (const char *[]){ "sink", "cause" }, 2),
+        values, 2));
+}
+
+/* The time a sink of several lanes holds records is counted once, by the
+ * sink the lanes are behind and not by each lane under the name they share,
+ * and under what the lane furthest from delivering waits for: a refused
+ * batch before a request that is out, and that before what is only queued. */
+static void test_the_wait_is_counted_once_for_all_lanes(void)
+{
+    sink *s = lanes_timed(2, 4, 1u << 20, 16, 1000);
+    CHECK(s != nullptr);
+    if (!s) {
+        done(s);
+        return;
+    }
+    uint64_t t = 1000;
+
+    /* Less than a batch: it waits to fill. */
+    CHECK(submit(s, 2));
+    (void)sink_tick(s, t);
+    (void)sink_tick(s, t += 300);
+    CHECK_U64(waited("batch"), 300);
+
+    /* A whole one goes down the first lane, and is waited for. */
+    CHECK(submit(s, 2));
+    (void)sink_tick(s, t);
+    CHECK(g_lane[0] != nullptr && g_lane[0]->out);
+    (void)sink_tick(s, t += 500);
+    CHECK_U64(waited("request"), 500);
+
+    /* One more behind it, in the queue: what is out is still what the sink
+     * waits for. */
+    CHECK(submit(s, 1));
+    (void)sink_tick(s, t += 200);
+    CHECK_U64(waited("request"), 700);
+    CHECK_U64(waited("batch"), 300);
+
+    /* Refused, and told to slow down: the time is the refusal's, for what
+     * the lane holds and for what waits in the queue behind it. */
+    sink_failed(&g_lane[0]->base, SINK_ERR_THROTTLED);
+    refuse(g_lane[0]);
+    (void)sink_tick(s, t);
+    (void)sink_tick(s, t += 4000);
+    CHECK_U64(waited("throttled"), 4000);
+    sink_sample_gauges(s, t += 1000);
+    CHECK_U64(waited("throttled"), 5000);
+
+    /* Taken. What waited behind it has waited its time and goes. */
+    accept(g_lane[0]);
+    (void)sink_tick(s, t);
+    CHECK(g_lane[0]->out);
+    (void)sink_tick(s, t += 400);
+    CHECK_U64(waited("request"), 1100);
+    accept(g_lane[0]);
+    (void)sink_tick(s, t);
+    CHECK(sink_quiet(s));
+
+    /* Nothing held, nothing counted; and every second above counted once. */
+    (void)sink_tick(s, t += 60000);
+    sink_sample_gauges(s, t += 1000);
+    CHECK_U64(waited("batch"), 300);
+    CHECK_U64(waited("request"), 1100);
+    CHECK_U64(waited("throttled"), 5000);
+    CHECK_U64(waited("server"), 0);
+    done(s);
 }
 
 /* A node that is not in a hurry sends everything down one lane, as a sink on
@@ -1040,4 +1125,6 @@ void suite_lanes(void)
              test_the_delay_is_the_oldest_wherever_it_waits);
     test_run("lanes/a-lane-that-cannot-be-made", test_a_lane_that_cannot_be_made);
     test_run("lanes/the-wait-is-timed", test_the_wait_is_timed);
+    test_run("lanes/the-wait-is-counted-once-for-all-lanes",
+             test_the_wait_is_counted_once_for_all_lanes);
 }

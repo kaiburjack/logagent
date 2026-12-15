@@ -1944,6 +1944,16 @@ static bool loki_retrying(const sink *s)
     return ls->rec_count > 0 && ls->attempt > 0;
 }
 
+static unsigned loki_waits(const sink *s)
+{
+    const loki_sink *ls = (const loki_sink *)s;
+    if (ls->rec_count == 0)
+        return SINK_WAIT_NOTHING;
+    if (ls->attempt > 0)
+        return sink_wait_failed(s);
+    return ls->state == LOKI_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
 /* One of several: what the first has learned of the ceiling. A Loki that
  * takes less than max_push_bytes has said so to the first lane, with a
  * refusal; a lane that starts from the configured figure has to be refused
@@ -2059,6 +2069,7 @@ static const sink_vtable LOKI_VTABLE = {
     .quiet    = loki_quiet,
     .flush    = loki_flush,
     .retrying = loki_retrying,
+    .waits    = loki_waits,
     .oldest   = loki_oldest,
     .adopt    = loki_adopt,
     .check    = loki_check,

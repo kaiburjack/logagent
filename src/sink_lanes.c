@@ -177,6 +177,7 @@ static sink *open_lane(lanes_sink *ls, uint64_t now_ms)
      * itself, with its first batch waiting on it. */
     if (s->vt->adopt)
         s->vt->adopt(s, ls->lane[0].s);
+    s->wait.lane = true; /* this sink counts the time for all of them */
     return s;
 }
 
@@ -367,6 +368,22 @@ static bool lanes_retrying(const sink *s)
     return any_retrying((const lanes_sink *)s);
 }
 
+/* What the lane furthest from delivering waits for, in sink_wait's order: a
+ * batch one of them is trying again before a request another has out, and
+ * that before a batch not sent yet. One lane's refused batch is what holds
+ * every lane, and a request out is what the queue behind it waits for. */
+static unsigned lanes_waits(const sink *s)
+{
+    const lanes_sink *ls = (const lanes_sink *)s;
+    unsigned          on = SINK_WAIT_NOTHING;
+    for (uint32_t i = 0; i < ls->cap; i++) {
+        unsigned its = ls->lane[i].s ? sink_waits(ls->lane[i].s) : (unsigned)SINK_WAIT_NOTHING;
+        if (its > on)
+            on = its;
+    }
+    return on;
+}
+
 /* Whether some lane holds records aside, refused for something about them
  * alone. Not asked by the lanes themselves -- aside_lane() is -- but by
  * whoever has to know whether this sink can still deliver what it holds: a
@@ -478,6 +495,7 @@ static const sink_vtable LANES_VT = {
     .flush    = lanes_flush,
     .sample   = lanes_sample,
     .retrying    = lanes_retrying,
+    .waits       = lanes_waits,
     .holds_aside = lanes_holds_aside,
     .taken       = lanes_taken,
     .oldest      = lanes_oldest,
@@ -520,6 +538,7 @@ sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *
         sink_destroy(&ls->base);
         return nullptr;
     }
+    ls->lane[0].s->wait.lane = true; /* this sink counts the time for all of them */
     log_info("sink %s: up to %u batches in flight", sc->name, ls->cap);
     return &ls->base;
 }
