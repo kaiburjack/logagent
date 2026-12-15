@@ -139,9 +139,21 @@ groups:
             too_large or labels_too_long is a record no request can carry, rejected
             is the destination saying no to the batch.
 
-      # The other way a record is lost: the agent could not allocate one.
+      # The other way a record is lost: the agent could not allocate one. A
+      # series of this counter is of a file and a level, and is made as its
+      # first record is counted: it begins at that count, which increase()
+      # does not see. What a series new in the ten minutes began at is added,
+      # under a label of its own so that `or` keeps both.
       - alert: LogagentRecordsLostToMemory
-        expr: sum by (pod) (increase(logagent_records_dropped_total{reason="out_of_memory"}[10m])) > 0
+        expr: >-
+          sum by (pod) (
+              increase(logagent_records_dropped_total{reason="out_of_memory"}[10m])
+            or
+              label_replace(
+                  min_over_time(logagent_records_dropped_total{reason="out_of_memory"}[10m])
+                unless logagent_records_dropped_total{reason="out_of_memory"} offset 10m,
+                "born", "1", "", "")
+          ) > 0
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.pod }} could not allocate {{ $value | humanize }} records in 10 minutes"

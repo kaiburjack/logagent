@@ -211,7 +211,7 @@
     {
       "type": "stat",
       "title": "Lost",
-      "description": "Records lost for good over the time range shown: discarded by a sink that will never take them, or by the pipeline -- a routing rule, no matching route, or memory. Anything but zero wants explaining, and the *Delivery* row says which sink and why.\n\nNot counted here: records still queued when a sink was torn down (`reason=\"shutdown\"`), which the next start reads again, and anything a sink is still retrying, which is *Delayed* beside this.\n\nCounted with increase() rather than read off the counters, so a restart in the middle of the window -- or a counter reaching its fold -- is a reset it steps over rather than a number it gets wrong.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Records lost for good over the time range shown: discarded by a sink whose destination will never take them, or by the pipeline for want of memory. Anything but zero wants explaining, and the *Delivery* row says which sink and why. `LogagentRecordsDropped` and `LogagentRecordsLostToMemory` are its alerts, and *Lost* on the operations dashboard is the same number.\n\nNot counted here: records a routing rule drops, or that no route matches, which the configuration asked for and *Records dropped* under Loss and backpressure shows by container; records still queued when a sink was torn down (`reason=\"shutdown\"`), which the next start reads again; and anything a sink is still retrying, which is *Delayed* beside this.\n\nCounted with increase() rather than read off the counters, so a restart in the middle of the window -- or a counter reaching its fold -- is a reset it steps over rather than a number it gets wrong. A series of `logagent_records_dropped_total` is made as its first record is counted and begins at that count, which increase() does not see: what a series new in the range began at is added.  \n\n_Per agent: no workload dimension, so none of the App, Container and Level filters applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -225,11 +225,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) + sum(increase(logagent_records_dropped_total{level=~\"$level\",node=~\"$node\"}[$__range]) or vector(0))",
+          "expr": "(sum(increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(increase(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n      or label_replace(min_over_time(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n        unless logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"} offset $__range, \"born\", \"1\", \"\", \"\"))\n    or vector(0))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "instant": true
         }
       ],
       "fieldConfig": {

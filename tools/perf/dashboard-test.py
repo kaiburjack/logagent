@@ -12,7 +12,9 @@ A case is three processes -- agents a and b, control plane c -- that are well,
 with one thing made wrong for a. It names the alerts that must be firing an
 hour and a half in, and the numbers that must have left green by then; every
 other alert must be silent, every other number green, and the table of firing
-alerts must list those alerts and no other. Each alert has a case of its own,
+alerts must list those alerts and no other. The series are what an agent
+exposes: one it makes as it counts its first is not there before, and begins
+at that count. Each alert has a case of its own,
 which is how "every alert's condition is behind one of the numbers" is held
 to.
 """
@@ -33,6 +35,11 @@ def s(name, pod, more=''):
 
 
 FLAT0, RISING = '0+0x120', '0+60x120'
+# A series the agent makes as it counts its first: of a file and a level, as
+# those of logagent_records_dropped_total are. It is not there, and then it
+# is there with a count; half an hour in and counting on, or five minutes
+# before the numbers are read and never again.
+BORN_RISING, BORN_ONCE = '_x30 4+2x90', '_x85 7+0x35'
 # A process that started again an hour in; and the value it had from then.
 AGAIN = '0+0x59 3600+0x60'
 
@@ -55,8 +62,7 @@ def well():
         # Read again by the next start, and what the configuration asked for:
         # neither is a loss.
         w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="shutdown"')] = RISING
-        w[s('logagent_records_dropped_total', p, 'reason="routing_rule"')] = RISING
-        w[s('logagent_records_dropped_total', p, 'reason="out_of_memory"')] = FLAT0
+        w[s('logagent_records_dropped_total', p, 'reason="routing_rule", level="debug"')] = RISING
         w[s('logagent_deleted_bytes_abandoned_total', p)] = FLAT0
         w[s('logagent_bytes_gone_undelivered_total', p)] = FLAT0
         w[s('logagent_sink_delay_seconds', p, 'sink="loki"')] = '2+0x120'
@@ -95,7 +101,12 @@ CASES = [
      {s('logagent_sink_dropped_total', 'a', 'sink="loki", reason="rejected"'): RISING},
      ['RecordsDropped'], ['Lost']),
     ('no memory for records',
-     {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory"'): RISING},
+     {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory", level="info"'): BORN_RISING},
+     ['RecordsLostToMemory'], ['Lost']),
+    # Seven records in one moment and no more: all there is of it is a series
+    # that begins at seven, which no increase() sees.
+    ('no memory for a burst of records',
+     {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory", level="error"'): BORN_ONCE},
      ['RecordsLostToMemory'], ['Lost']),
     ('deleted files let go unread',
      {s('logagent_deleted_bytes_abandoned_total', 'a'): RISING},
@@ -221,10 +232,17 @@ TABLE_CASE = 'a destination that refuses the credentials'
 TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki"}',
               '{alertname="LogagentSinkMisconfigured", pod="a", sink="loki"}']
 TABLE_SINCE = 60000
+# The line that says when records were lost, in the case that loses them in
+# one moment, eighty-five minutes in: off the floor a minute later, for the
+# two minutes a rate is taken over, and on it again after.
+LINE_CASE = 'no memory for a burst of records'
+LINE = ('Delivered, by sink, and lost', 'lost')
+LINE_AT = (('86m', 1), ('90m', 0))
 
 
 def grafana(expr):
-    for var, value in (('$__rate_interval', '2m'), ('$__range_s', '3600'), ('$__range', '1h'),
+    for var, value in (('$__rate_interval_ms', '120000'), ('$__rate_interval', '2m'),
+                       ('$__range_s', '3600'), ('$__range', '1h'),
                        ('$node', '.*')):
         expr = expr.replace(var, value)
     return expr
@@ -257,6 +275,8 @@ def main():
     tiles = numbers(dashboard)
     table = grafana(next(p for p in dashboard['panels'] if p['type'] == 'table')['targets'][0]['expr'])
     names = [n for n, _, _ in tiles]
+    line = grafana(next(t['expr'] for p in dashboard['panels'] if p['title'] == LINE[0]
+                        for t in p['targets'] if t.get('legendFormat') == LINE[1]))
     rules = open('charts/logagent/files/prometheus-rules.yaml').read()
     out = ['# Written by tools/perf/dashboard-test.py from %s.\n' % DASHBOARD,
            'rule_files:\n  - %s\nevaluation_interval: 1m\n\ntests:\n' % RULES]
@@ -297,6 +317,12 @@ def main():
             out.append('        exp_samples:\n')
             for a in sorted(alerts):
                 out.append("          - labels: '{alertname=\"Logagent%s\"}'\n            value: 1\n" % a)
+        if name == LINE_CASE:
+            for at, off_the_floor in LINE_AT:
+                out.append('      # the line "%s" of "%s"\n      - expr: |\n%s'
+                           % (LINE[1], LINE[0], block('(\n%s\n) > bool 0' % line, 10)))
+                out.append("        eval_time: %s\n        exp_samples:\n          - labels: '{}'\n"
+                           "            value: %d\n" % (at, off_the_floor))
         if name == TABLE_CASE:
             out.append('      - expr: |\n%s        eval_time: %s\n        exp_samples:\n' % (block(table, 10), AT))
             for row in TABLE_ROWS:

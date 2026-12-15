@@ -4258,6 +4258,28 @@ moving. Logs keep shipping; the metrics about them do not. On a node dense
 enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
 is the default, and this is what the default is for.
 
+### A series that begins with a count
+
+A series of a workload, or of a level, is made as its first event is counted,
+so the first a scrape sees of it is that count, and `rate()` and `increase()`
+see only what comes after. For a throughput that is one line in many. For a
+loss it can be all there is: seven records dropped for want of memory in one
+moment are a series of `logagent_records_dropped_total{reason="out_of_memory"}`
+that begins at seven and never moves. A sum of that loss adds what a series
+new in the window began at, which is its least value there:
+
+    sum(
+        increase(logagent_records_dropped_total{reason="out_of_memory"}[1h])
+      or
+        label_replace(
+            min_over_time(logagent_records_dropped_total{reason="out_of_memory"}[1h])
+          unless logagent_records_dropped_total{reason="out_of_memory"} offset 1h,
+          "born", "1", "", ""))
+
+`LogagentRecordsLostToMemory` and *Lost* on both dashboards ask it so. What a
+destination dropped needs none of it: every reason of
+`logagent_sink_dropped_total` has its series from the start, at zero.
+
 ### Where the time went
 
 `logagent_phase_ms_total{phase="..."}` says which part of the loop the agent

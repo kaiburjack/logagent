@@ -151,7 +151,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(increase(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])) or vector(0))"
+          "expr": "(sum(increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(increase(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n      or label_replace(min_over_time(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n        unless logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"} offset $__range, \"born\", \"1\", \"\", \"\"))\n    or vector(0))",
+          "instant": true
         }
       ],
       "fieldConfig": {
@@ -221,7 +222,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(increase(logagent_deleted_bytes_abandoned_total{node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(max_over_time(logagent_bytes_gone_undelivered_total{node=~\"$node\"}[$__range])\n      and on (pod) (max_over_time(logagent_start_time_seconds{node=~\"$node\"}[$__range]) > time() - $__range_s))\n     or vector(0))"
+          "expr": "(sum(increase(logagent_deleted_bytes_abandoned_total{node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(max_over_time(logagent_bytes_gone_undelivered_total{node=~\"$node\"}[$__range])\n      and on (pod) (max_over_time(logagent_start_time_seconds{node=~\"$node\"}[$__range]) > time() - $__range_s))\n     or vector(0))",
+          "instant": true
         }
       ],
       "fieldConfig": {
@@ -972,7 +974,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(rate(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__rate_interval])) or vector(0))\n  + (sum(rate(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__rate_interval])) or vector(0))",
+          "expr": "(sum(rate(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__rate_interval])) or vector(0))\n  + (sum(rate(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__rate_interval])\n      or label_replace((min_over_time(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__rate_interval])\n        unless logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"} offset $__rate_interval) / ($__rate_interval_ms / 1000), \"born\", \"1\", \"\", \"\"))\n    or vector(0))",
           "legendFormat": "lost"
         }
       ],
