@@ -42,6 +42,8 @@
 #include "record.h"
 #include "source.h"
 
+struct cond_match;
+
 /* An instance of a container not known: see pod_meta.finished. */
 static constexpr uint64_t POD_INSTANCE_UNKNOWN = UINT64_MAX;
 
@@ -365,9 +367,13 @@ typedef enum {
 
 typedef struct {
     match_rule match;
-    bool       drop;
-    uint32_t   sinks; /* bitmask over the configured sinks */
-    int        line;  /* where the rule was written, for diagnostics */
+    /* What the match block says of a record, read once when the rule is
+     * (cond.h): what the program a file's records are routed by is made
+     * from. A rule without one is tried as it is written. */
+    const struct cond_match *record;
+    bool                     drop;
+    uint32_t                 sinks; /* bitmask over the configured sinks */
+    int                      line;  /* where the rule was written, for diagnostics */
 
     /* Where this rule sits in the single order the tables are merged into.
      * Lower is earlier, and first match still wins -- priority decides *which*
@@ -403,7 +409,11 @@ typedef struct {
  *
  * The table is expected to be in evaluation order already: this walks it from
  * the front and does not look at `priority`. Ordering happens once, when the
- * table is built, rather than per record. */
+ * table is built, rather than per record.
+ *
+ * This is the table as it is written, every rule put to the record whole.
+ * What a record is routed by is the program made of the table for its file
+ * (route_program, edit.h), which is held to this. */
 const route_rule *route_lookup(const route_table *t, const route_input *in,
                                const pod_meta *meta);
 
@@ -424,5 +434,10 @@ bool route_merge_n(const route_table *const *tables, uint32_t table_count, route
 /* The two-table case, kept because most callers merge a base and one overlay. */
 bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
                  uint32_t *out_count);
+
+/* A rule whose match block is in place is made ready to be part of a
+ * program: its `record`, from `a`. False when the memory could not be
+ * had. */
+[[nodiscard]] bool route_rule_ready(route_rule *r, arena *a);
 
 #endif /* LOGAGENT_ROUTE_H */

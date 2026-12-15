@@ -13112,6 +13112,111 @@ static void scenario_edit_rules_change_the_fields(void)
     env_done(&e);
 }
 
+static void routes_config(env *e, const char *routes)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "%s",
+               e->out, routes);
+}
+
+/* A routing table that names no pod is one program for every file; a
+ * reload to a table that names one gives each file its own, from the next
+ * line of files already being read, with what its pod settles settled in
+ * it; and a reload back gives that up. Each has the records for the rules
+ * the table has them for. */
+static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
+{
+    env e;
+    env_init(&e);
+    char *api = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *web = it_make_container_dir(e.root, "shop", "web-0", UID_B, "web", "0.log");
+    routes_config(&e, "  - { match: { field: \"code=5*\" }, sinks: [out] }\n"
+                      "  - { match: { message: \"*healthz*\" }, action: drop }\n"
+                      "  - { match: { min_severity: warn }, sinks: [out] }\n"
+                      "  - { match: { field: \"quiet=1\" }, action: drop }\n"
+                      "  - { match: {}, sinks: [out] }\n");
+    env_start_config(&e);
+
+    it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"one\",\"code\":\"503\",\"quiet\":\"1\"}");
+    it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"GET /healthz\",\"code\":\"200\"}");
+    it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"two\",\"quiet\":\"1\"}");
+    it_append_cri(web, TS, "stdout", "F",
+                  "{\"msg\":\"three\",\"level\":\"error\",\"quiet\":\"1\"}");
+    it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"four\"}");
+    bool ok = expect_lines(&e, 3, 8000);
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK_U64(it_count_lines(e.out), 3);
+        CHECK(edited_as(&e, "one", nullptr, nullptr));
+        CHECK(edited_as(&e, "three", nullptr, nullptr));
+        CHECK(edited_as(&e, "four", nullptr, nullptr));
+        CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
+                             2, 3000));
+        /* Two files, five records, one program. */
+        CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 1);
+
+        /* A rule of a namespace, and one of a container: each file its
+         * own, and in each only what its pod leaves to ask. */
+        routes_config(&e, "  - { match: { namespace: prod, field: \"quiet=1\" }, action: drop }\n"
+                          "  - { match: { container: web, min_severity: error }, sinks: [out] }\n"
+                          "  - { match: { container: web }, action: drop }\n"
+                          "  - { match: {}, sinks: [out] }\n");
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"five\",\"quiet\":\"1\"}");
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"six\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"seven\",\"quiet\":\"1\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"eight\",\"level\":\"error\"}");
+        ok = expect_lines(&e, 5, 8000);
+    }
+    if (ok) {
+        it_wait_settled(e.out, 400, 3000);
+        CHECK_U64(it_count_lines(e.out), 5);
+        CHECK(edited_as(&e, "six", nullptr, nullptr));
+        CHECK(edited_as(&e, "eight", nullptr, nullptr));
+        CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
+                             4, 3000));
+        /* A program made for each of the two files. */
+        CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 3);
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"nine\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"ten\",\"level\":\"fatal\"}");
+        ok = expect_lines(&e, 7, 8000);
+    }
+    if (ok) {
+        /* And made once: more records of the files are no more programs. */
+        CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 3);
+
+        /* And a table of no pod again. */
+        routes_config(&e, "  - { match: { field: \"quiet=1\" }, action: drop }\n"
+                          "  - { match: {}, sinks: [out] }\n");
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+        it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"eleven\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"twelve\",\"quiet\":\"1\"}");
+        it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"thirteen\"}");
+        if (expect_lines(&e, 9, 8000)) {
+            it_wait_settled(e.out, 400, 3000);
+            CHECK_U64(it_count_lines(e.out), 9);
+            CHECK(edited_as(&e, "eleven", nullptr, nullptr));
+            CHECK(edited_as(&e, "thirteen", nullptr, nullptr));
+            /* One program for both again. */
+            CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 4);
+        }
+    }
+
+    env_stop(&e);
+    free(api);
+    free(web);
+    env_done(&e);
+}
+
 /* The JSON lifter pulls api_key out of the object and the sinks serialise
  * the lifted field -- so the field, not only the message, must be masked. */
 static void scenario_redact_lifted_field(void)
@@ -36808,6 +36913,8 @@ int main(int argc, char **argv)
     test_run("redact masks a pair", scenario_redact_masks_a_pair);
     test_run("redact follows a reload", scenario_redact_follows_a_reload);
     test_run("edit rules change the fields", scenario_edit_rules_change_the_fields);
+    test_run("a routing table is one program, or a file's",
+             scenario_a_routing_table_is_one_program_or_a_file_s);
     test_run("edit rules follow the pod's labels", scenario_edit_rules_follow_the_pods_labels);
     test_run("redact masks a lifted field", scenario_redact_lifted_field);
     test_run("redact masks shapes in text", scenario_redact_shapes_in_text);

@@ -32,6 +32,9 @@
  * after another is looked up among them once. The same rules can be
  * applied as they are written, by edit_apply -- what a file whose program
  * could not be made is given, and what the program is held to.
+ *
+ * The routing table is made into a program the same way, by the same
+ * means: see "routes" below.
  */
 #ifndef LOGAGENT_EDIT_H
 #define LOGAGENT_EDIT_H
@@ -54,6 +57,8 @@ enum : uint8_t {
     EDIT_RENAME,             /* the field under the key to `arg`, an edit_text: key `yes` */
     EDIT_SET,                /* the key to `arg`, an edit_text */
     EDIT_REMOVE_KEYS,        /* in a program: the fields under `len` keys, numbered from `n` */
+    EDIT_PICK,               /* a routing program: on to the first rule the record can be of */
+    EDIT_TAKE,               /* a routing program: the record is the rule's numbered `len` */
     EDIT_END,
     EDIT_HEAD,
 };
@@ -96,11 +101,13 @@ void edit_table_ready(edit_table *t);
  *     [0]         the head: where the rest is
  *     [1 ...]     what is run, from 1 to an EDIT_END, each step naming the
  *                 steps that can follow it; then the values of the
- *                 COND_FIELD_AMONG steps, which are looked at and not run
+ *                 COND_FIELD_AMONG steps and the rules the EDIT_PICK steps
+ *                 go to, which are looked at and not run
  *     [keys]      the keys the steps ask about (cond_keys): a step names a
  *                 field by its key's place here
  *     [patterns]  EDIT_REMOVE_GLOB steps, for what follows
- *     [words]     the slots of the COND_FIELD_AMONG steps; what a pass
+ *     [words]     the slots of the COND_FIELD_AMONG steps, and what the
+ *                 EDIT_PICK steps find a rule by; what a pass
  *                 over a record's fields holds at hand, two words of
  *                 sixty-four bits: the lengths the keys have, and the
  *                 bytes a key the patterns take can begin with, a bit each
@@ -114,6 +121,36 @@ void edit_table_ready(edit_table *t);
  * file is not a step, where no step before the removal asks about the
  * field: those keys are marked, those patterns are the ones above, and the
  * pass leaves the fields out as it goes. */
+/* What an EDIT_PICK step finds rules by is in the words, at the word its
+ * `yes` names: `n` kinds, PICK_WORDS words each, in the order of their
+ * first rules, and behind them what each kind has. A kind is the rules
+ * found by one sort of text of one key: its whole value; how it begins, or
+ * how it ends, in texts of whatever lengths, which are listed shortest
+ * first; or a piece it holds, which is looked for by so many of its bytes.
+ * A slot is 0 or the place among the steps of a rule: a step that is not
+ * run, behind those that are, whose `arg` and `len` are the text -- of a
+ * piece held, the bytes it is looked for by -- `flags` how it is compared,
+ * `n` the key (COND_MSG_IS, for the message, has none), `yes` the step
+ * where the rule's tests begin, `no` the next rule found by the same text
+ * and `more` the next rule of the kind, both in the table's order, or 0. */
+enum : uint8_t { PICK_WHOLE, PICK_BEGINS, PICK_ENDS, PICK_HOLDS };
+
+static constexpr uint32_t PICK_LEN_MAX = 0x3FFF;
+
+enum : uint8_t {
+    PICK_W_KEY,   /* the key's number; COND_NO_KEY: the message */
+    PICK_W_HOW,   /* how compared, in the top two bits; and how many lengths the
+                   * beginnings or ends have, or the bytes a piece is looked for by */
+    PICK_W_MASK,  /* the slots, less one */
+    PICK_W_SLOTS, /* where they are */
+    PICK_W_FIRST, /* the first rule of the kind */
+    PICK_W_LOW,   /* where the tests of its first rule begin, */
+    PICK_W_HIGH,  /* and of its last */
+    PICK_W_LENS,  /* where the lengths are; of pieces held, where the bits are
+                   * that say of some bytes, by chance, that no rule is found by them */
+    PICK_WORDS,
+};
+
 typedef struct {
     uint8_t  op;       /* EDIT_HEAD */
     uint8_t  flags;
@@ -143,13 +180,14 @@ typedef struct edit_work {
     cond_insn      *next;
     cond_insn      *keys;
     cond_insn      *pats;
+    cond_insn      *picked; /* the rules the EDIT_PICK steps go to (picks) */
     struct variant *vars;
     uint16_t       *aux;
     uint16_t       *map;
     uint8_t        *mark;
     uint16_t       *words;
     uint32_t        prog_room, next_room, keys_room, pats_room, vars_room, aux_room, map_room,
-        words_room;
+        words_room, picked_room, picked_count;
     /* Whether making the program just made asked the pod cache anything:
      * one that did not is the file's whatever the cache comes to say. */
     bool asked_pod;
@@ -183,5 +221,53 @@ uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uin
 /* The same, from the rules as they are written. */
 uint32_t edit_apply(const edit_table *t, const pod_meta *meta, route_input *in, log_field *fields,
                     uint32_t cap, bool *keys_plain);
+
+/* --------------------------------------------------------------- routes --
+ *
+ * A routing table is rules in a row, and a record is the first one's whose
+ * condition it meets (route.h). For the records of one file that is a
+ * program as above: the rules its pod cannot meet are not in it, what the
+ * pod settles of the others is settled, and what is left to ask of a
+ * record -- its stream and severity, its fields, its message -- is tests in
+ * a row, each going on to the next rule's when it fails and to an EDIT_TAKE
+ * that names its rule when the condition is met. Nothing behind a rule
+ * every record of the file meets is in the program at all. What the tests
+ * of one rule settle is not asked again by the rules after it.
+ *
+ * A table of many rules is not walked by a record. The rules that are for
+ * some text of a field or of the message -- its whole value, how it begins
+ * or ends, a phrase it holds: a rule a tenant, a rule a logger, a rule a
+ * path, a rule a kind of error -- are found by that text: an EDIT_PICK step
+ * looks the record's values up among the texts the rules name, and goes to
+ * the first rule in the table's order that the record can be of, whichever
+ * fields the rules are for. What a record costs is then a lookup for each
+ * kind of text the rules it comes to are found by, and the tests of the few
+ * rules it has the text of, whether the table has ten such rules or a
+ * thousand. Rules that can be found by nothing -- a number above another,
+ * a pattern with a '?' in it, a severity alone -- are tried in their turn.
+ *
+ * Most files' records all come to one rule, the table asking nothing of a
+ * record that the file does not answer: then there is no program to run,
+ * and route_program() says which rule it is. */
+
+/* No rule takes the record. */
+static constexpr uint32_t ROUTE_NO_RULE = UINT32_MAX;
+
+/* The table, in the order its rules are tried, as the records of the file
+ * of pod `id` meet it, made at w->prog. The number of steps. 1 when every
+ * record of the file comes to the same end, and the one step, w->prog[0],
+ * is it: an EDIT_TAKE whose `len` is the rule's place in the table, or an
+ * EDIT_END when no rule takes any record of the file. 0 when the program
+ * cannot be made -- memory, more steps or keys than one holds, a rule with
+ * no `record` -- and the table is to be tried as it is written
+ * (route_lookup). */
+uint16_t route_program(const route_table *t, const pod_identity *id, const pod_meta *meta,
+                       edit_work *w);
+
+/* Runs a file's program, of more than one step, on a record: the place in
+ * the table of the rule that takes it, or ROUTE_NO_RULE. Nothing of the
+ * record is changed. *trial is the file's, as edit_run's is, and its own:
+ * not the one its edit program has. */
+uint32_t route_run(const cond_insn *prog, const route_input *in, uint16_t *trial);
 
 #endif /* LOGAGENT_EDIT_H */

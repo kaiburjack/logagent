@@ -110,7 +110,7 @@ typedef struct {
 
 /* What a match block says of a record itself -- stream, min_severity, field
  * and message -- as leaves, made once from the rule. */
-typedef struct {
+typedef struct cond_match {
     cond_leaf  bits, field, message;
     glob_plan  field_glob, message_glob;
     bool       has_bits, has_field, has_message;

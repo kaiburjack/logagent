@@ -2571,6 +2571,84 @@ where it was, and lines written while the agent was down are still collected.
 Set `input.skip_unrouted: false` to turn the whole thing off and go back to reading and
 discarding, which is what the drop counters measure.
 
+### What routing costs
+
+The table is not walked as it is written, rule after rule, for every record. It is made into a
+small program, as the [edit rules](#what-the-rules-cost) are, and a record is run through that.
+
+- **A program for each file, with its pod as a constant.** What a rule says of the namespace,
+  the pod, the container, the labels, the annotations, the owner and the namespace's labels is
+  decided when the program is made. A rule the pod cannot meet is not in the file's program, and
+  one it always meets has no test left in it. For most files that settles everything: one rule
+  takes every record, and a record is asked nothing at all.
+- **One program for every file, where no rule names a pod.** A table that routes by severity,
+  by fields and by the message alone is made once when it changes, and no file keeps a copy.
+- **Made again only for a reason.** When the table changes: a reload, pushed overrides, a
+  LogConfig. And, for a program whose making asked the pod cache anything, when that pod
+  changes, not when some other pod on the node does. `logagent_route_programs_built_total`
+  counts the makings.
+
+Inside a program a record pays for what it can still decide, and a long table is not a long
+walk:
+
+- **Stream and severity** are one comparison, whatever the rules ask of them.
+- **Rules for a text are found, not tried.** A rule for a field's value (`tenant=acme`), for how
+  a field or the message begins (`path=/api/*`) or ends (`logger=*.PaymentService`), or for a
+  phrase either holds (`message: "*connection refused*"`) is looked up by that text, and the
+  record goes straight to the first rule, in the table's order, that it can be the rule's.
+  Rules for different fields are looked up together. What such rules cost does not grow with
+  how many there are: five hundred tenants cost a record what five do.
+  - A *value* is one lookup.
+  - *Beginnings* may be of any lengths -- `/api/*`, `/api/v1/*`, `/api/v1/orders/*` -- and the
+    value is read once for all of them, with a lookup at each length some rule has; *ends* the
+    same, read from the end. A value under several of the rules' beginnings is put to those
+    rules alone, earliest first.
+  - *Phrases* are found in one reading of the text, whatever their number: by a few bytes of
+    each that the other phrases do not have, with most of the text passed over a byte at a
+    time on the word of a small filter of bits.
+- **The rest are tried in their turn**: a number against a bound (`where: "code >= 500"`), a
+  pattern with a `?`, a phrase of fewer than three bytes, and rules that test the severity
+  alone. A number is read once however many bounds it is compared with, and what an earlier
+  rule settled is not asked again: after `code >= 500` failed, `code < 500` is known. A handful
+  of phrases -- fewer than eight for one field -- are tried in turn too, which is cheaper than
+  reading the text for them, and so is a run of fewer than four rules that could be found.
+- **The first match still wins.** A rule that is found is the first the record can be the
+  rule's; where its other tests fail, the record goes on to the next, in order, and a rule
+  written between two that are found keeps its place.
+
+Measured as instructions a record, under callgrind with the builder's compiler, on records of
+twelve fields from a pod in `payments`:
+
+| table | by the program | tried as written |
+|---|---|---|
+| 1 rule for everything | 2 | 77 |
+| 5 rules by namespace and label | 2 | 932 |
+| 2: errors also to a second sink | 20 | 142 |
+| 3: health checks dropped by a field | 232 | 399 |
+| 3: fields and the message in a `where` | 745 | 2377 |
+| 300 namespaces, a rule each | 2 | 34323 |
+| 400 rules by a label | 2 | 112329 |
+| 600 rules of other pods, 2 of this one by severity | 20 | 48668 |
+| 800 rules, 8 of them this pod's | 604 | 70870 |
+| 8 rules by severity and stream | 50 | 416 |
+| 40 rules, each a status code | 374 | 8938 |
+| 5 rules, each a range of status codes | 421 | 2559 |
+| 200 rules, each a range of a number | 8956 | 116771 |
+| 500 tenants by a field | 466 | 123261 |
+| 200 beginnings of a path, of three lengths | 854 | 33222 |
+| 250 beginnings of a logger's name, of thirty lengths | 1186 | 69734 |
+| 120 paths under paths, each rule with a second test | 6765 | 22177 |
+| 300 endings of a name | 641 | 227318 |
+| 60 phrases in the message | 1245 | 74577 |
+| 300 rules across three fields, all this pod's | 777 | 55496 |
+
+Making a program costs one to three hundred instructions for each rule the pod settles and two
+to four thousand for each it does not -- the ranges of one number the most, some seventeen
+thousand each -- paid when the table or the pod changes, not for a record. A program has room
+for some 65,000 steps, three for a rule of one test; a table too long for one -- twenty thousand
+rules and more -- is tried as it is written, with the same answers.
+`tools/perf/bench/route/cg.sh` is the measurement.
+
 ## Redaction
 
 The agent is the last chokepoint on the node: past `pipeline_emit` a record is immutable, shared
@@ -2796,14 +2874,14 @@ of twelve fields:
 | 6, all of other pods | 0 | 1448 |
 | 1: two names removed | 234 | 412 |
 | 1: a removal, a rename and a set | 613 | 1008 |
-| 1: a pattern over one field | 319 | 405 |
+| 1: a pattern over one field | 318 | 405 |
 | 1: a severity, a number and a message pattern | 267 | 1015 |
-| 8 with conditions on fields | 1044 | 3935 |
-| 300, six of them this pod's | 972 | 53670 |
+| 8 with conditions on fields | 1043 | 3935 |
+| 300, six of them this pod's | 971 | 53670 |
 | 40 under one condition | 241 | 10838 |
-| 100, each for one value of a field | 530 | 48760 |
+| 100, each for one value of a field | 529 | 48757 |
 | 5 removing 200 names | 364 | 21487 |
-| 30 for paths under paths | 1301 | 10844 |
+| 30 for paths under paths | 1300 | 10843 |
 
 Making a program costs from two thousand instructions to a few hundred thousand, the long
 tables of rules about one field the most, and it is paid when the rules or the pod change, not
@@ -3135,10 +3213,11 @@ the LogConfig document, by its watch, which can fail while those reads work, and
 The control plane itself takes on what a restored etcd says at once, the override ConfigMap and
 every LogConfig, and saves from the page are made against the restored versions.
 
-The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
-configured table, so the rule count is a per-record cost paid by every container on every node at
-the full line rate — and unlike a reviewed ConfigMap, "add one more override" has no natural
-stopping point.
+The ceilings are 1024 rules and 256 KB. A record is not tested against every override: each
+file's routing program holds only the rules its pod can meet, and finds those by what they ask
+for ([what routing costs](#what-routing-costs)). But every agent makes that program for each
+file it reads, again whenever the overrides change — and unlike a reviewed ConfigMap, "add one
+more override" has no natural stopping point.
 
 ### Where a change is kept
 

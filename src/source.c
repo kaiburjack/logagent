@@ -282,7 +282,8 @@ void source_release(source *src)
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
     free(src->fields);
-    free(src->edit);
+    free(src->edit.prog);
+    free(src->route.prog);
     free(src); /* the path lives in this block */
 }
 
@@ -379,27 +380,29 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
     return true;
 }
 
-bool source_edit_stale(source *src, const struct pod_meta *meta, uint32_t tables)
+bool source_program_stale(const source *src, source_program *sp, const struct pod_meta *meta,
+                          uint32_t tables)
 {
-    if (src->edit_tables != tables) {
-        src->edit_tables = tables;
+    if (sp->tables != tables) {
+        sp->tables = tables;
         return true;
     }
-    if (!src->edit_asked)
+    if (!sp->asked)
         return false;
     uint32_t gen = meta && meta->generation ? meta->generation(meta->ud) : 0;
-    if (src->edit_meta_gen == gen)
+    if (sp->meta_gen == gen)
         return false;
     /* Something in the cache changed, and that is looked into once. */
-    src->edit_meta_gen = gen;
-    return !meta || !meta->changed || meta->changed(meta->ud, &src->pod) != src->edit_pod;
+    sp->meta_gen = gen;
+    return !meta || !meta->changed || meta->changed(meta->ud, &src->pod) != sp->pod;
 }
 
-void source_edit_made(source *src, const struct pod_meta *meta, bool asked)
+void source_program_made(const source *src, source_program *sp, const struct pod_meta *meta,
+                         bool asked)
 {
-    src->edit_asked    = asked;
-    src->edit_meta_gen = asked && meta && meta->generation ? meta->generation(meta->ud) : 0;
-    src->edit_pod      = asked && meta && meta->changed ? meta->changed(meta->ud, &src->pod) : 0;
+    sp->asked    = asked;
+    sp->meta_gen = asked && meta && meta->generation ? meta->generation(meta->ud) : 0;
+    sp->pod      = asked && meta && meta->changed ? meta->changed(meta->ud, &src->pod) : 0;
 }
 
 void source_resolve_workload(source *src, const struct pod_meta *meta,

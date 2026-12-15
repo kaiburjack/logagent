@@ -747,7 +747,7 @@ static void test_text_for_meta_honors_labels(void)
  * an annotation, a file-scoped expression, and then everything that varies by
  * record -- severity, stream, a lifted field, the message, a record-scoped
  * expression -- ahead of a catch-all. */
-static const char *MEMO_ROUTES =
+static const char *PROGRAM_ROUTES =
     "routes:\n"
     "  - { match: {namespace: \"kube-*\"}, sinks: [other] }\n"
     "  - { match: {container: app, min_severity: error}, sinks: [other] }\n"
@@ -761,21 +761,22 @@ static const char *MEMO_ROUTES =
     "  - { match: {pod: \"batch-*\"}, action: drop }\n"
     "  - { match: {}, sinks: [out, other] }\n";
 
-static source *memo_source(const char *path)
+static source *file_source(const char *path)
 {
     source *src = source_new(path, 1, 1, 64);
     CHECK(src != nullptr);
     return src;
 }
 
-/* The memo is an optimisation of route_lookup, so the table itself is the
- * oracle: for every file, every state of its pod and every record, the two
- * must name the same rule. With only configured rules the pipeline routes on
- * the configured table itself, which is what makes the pointers comparable. */
-static void test_route_memo_agrees_with_the_table(void)
+/* A file's routing program is the table as its records meet it, so the
+ * table itself is the oracle: for every file, every state of its pod and
+ * every record, the two must name the same rule. With only configured rules
+ * the pipeline routes on the configured table itself, which is what makes
+ * the pointers comparable. */
+static void test_route_program_agrees_with_the_table(void)
 {
     char yaml[4096];
-    snprintf(yaml, sizeof(yaml), "%s%s", SINKS, MEMO_ROUTES);
+    snprintf(yaml, sizeof(yaml), "%s%s", SINKS, PROGRAM_ROUTES);
     fake_cache cache = { .generation = 1 };
     rig        r;
     if (!rig_up(&r, yaml, &cache))
@@ -804,7 +805,7 @@ static void test_route_memo_agrees_with_the_table(void)
 
     unsigned compared = 0, wrong = 0;
     for (size_t pi = 0; pi < _Countof(PATHS); pi++) {
-        source *src = memo_source(PATHS[pi]);
+        source *src = file_source(PATHS[pi]);
         if (!src)
             continue;
         /* One file through every state of its pod, the cache's generation
@@ -847,8 +848,8 @@ static void test_route_memo_agrees_with_the_table(void)
 }
 
 /* A label that changes under an open file is seen by its next record: the
- * pod cache's generation is what the memo is good for. */
-static void test_route_memo_follows_the_pod(void)
+ * pod cache's generation is what the file's program is good for. */
+static void test_route_program_follows_the_pod(void)
 {
     char yaml[2048];
     snprintf(yaml, sizeof(yaml),
@@ -861,7 +862,7 @@ static void test_route_memo_follows_the_pod(void)
     rig r;
     if (!rig_up(&r, yaml, &cache))
         return;
-    source *src = memo_source(
+    source *src = file_source(
         "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
     if (src) {
         route_input       in  = { .id = &src->pod, .msg = "x", .msg_len = 1 };
@@ -883,9 +884,11 @@ static void test_route_memo_follows_the_pod(void)
 }
 
 /* An override pushed while a file is open reaches its next record, ahead of
- * the rule the file had settled on -- which is no longer where the file
- * remembers it: the override moves every rule behind it one place on. */
-static void test_route_memo_sees_an_override(void)
+ * the rule the file had settled on -- which is no longer at the place the
+ * file's program has it: the override moves every rule behind it one place
+ * on. A rule that was not made ready, as this one is not, is one the table
+ * is tried as written for. */
+static void test_route_program_sees_an_override(void)
 {
     char yaml[2048];
     snprintf(yaml, sizeof(yaml),
@@ -897,7 +900,7 @@ static void test_route_memo_sees_an_override(void)
     rig        r;
     if (!rig_up(&r, yaml, &cache))
         return;
-    source *src = memo_source(
+    source *src = file_source(
         "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
     if (src) {
         route_input       in = { .id = &src->pod, .msg = "x", .msg_len = 1 };
@@ -918,9 +921,9 @@ static void test_route_memo_sees_an_override(void)
     rig_down(&r);
 }
 
-/* More rules that might match than a file has room to remember: the rest of
- * the table is still tried, in order, and the answer is the table's. */
-static void test_route_memo_overflows_into_the_table(void)
+/* A rule a field, a dozen of them: every record is the rule's the table
+ * has it for, the last of them as the first. */
+static void test_route_program_of_a_rule_a_field(void)
 {
     char yaml[4096];
     int  n = snprintf(yaml, sizeof(yaml), "%sroutes:\n", SINKS);
@@ -932,7 +935,7 @@ static void test_route_memo_overflows_into_the_table(void)
     rig r;
     if (!rig_up(&r, yaml, nullptr))
         return;
-    source *src = memo_source(
+    source *src = file_source(
         "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
     if (src) {
         for (int i = 0; i <= 12; i++) {
@@ -946,6 +949,135 @@ static void test_route_memo_overflows_into_the_table(void)
         source_release(src);
     }
     rig_down(&r);
+}
+
+/* A table that names no pod in any rule is one program, and every file's:
+ * no file keeps one of its own. An override for a namespace makes it a
+ * program a file, with what the file's pod settles settled in it, and with
+ * the override gone the files have none of their own again. */
+static void test_route_one_program_where_no_rule_names_a_pod(void)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml),
+             "%sroutes:\n"
+             "  - { match: {field: \"code=5*\"}, sinks: [other] }\n"
+             "  - { match: {min_severity: error}, sinks: [other] }\n"
+             "  - { match: {}, sinks: [out] }\n",
+             SINKS);
+    fake_cache cache = { .known = true, .generation = 1 };
+    rig        r;
+    if (!rig_up(&r, yaml, &cache))
+        return;
+    source *prod = file_source(
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+    source *dev = file_source(
+        "/var/log/pods/dev_web-1_44444444-4444-4444-4444-444444444444/app/0.log");
+    if (prod && dev) {
+        log_field   code   = { .key = "code", .key_len = 4, .val = "503", .val_len = 3 };
+        route_input plain  = { .id = &prod->pod, .msg = "x", .msg_len = 1 };
+        route_input failed = { .id = &prod->pod, .fields = &code, .field_count = 1, .msg = "x",
+                               .msg_len = 1 };
+        route_input loud   = { .id = &dev->pod, .severity = LOG_SEV_ERROR, .msg = "x",
+                               .msg_len = 1 };
+        route_input quiet  = { .id = &dev->pod, .msg = "x", .msg_len = 1 };
+        CHECK(pipeline_route(r.pipe, prod, &plain) == &r.cfg->routes.rules[2]);
+        CHECK(pipeline_route(r.pipe, prod, &failed) == &r.cfg->routes.rules[0]);
+        CHECK(pipeline_route(r.pipe, dev, &loud) == &r.cfg->routes.rules[1]);
+        CHECK(pipeline_route(r.pipe, dev, &quiet) == &r.cfg->routes.rules[2]);
+        CHECK(prod->route.prog == nullptr && prod->route.room == 0);
+        CHECK(dev->route.prog == nullptr && dev->route.room == 0);
+
+        /* An override for one namespace: every record of that file's is
+         * its, which is no program at all, and the other file has the rest
+         * of the table as a program of its own. */
+        route_rule over[] = { { .match = { .namespace_ = "prod" }, .drop = true,
+                                .source = ROUTE_FROM_OVERRIDE } };
+        CHECK(route_rule_ready(&over[0], &g_arena));
+        route_table ot = { over, 1 };
+        CHECK(pipeline_set_overlay(r.pipe, &ot));
+        const route_rule *dropped = pipeline_route(r.pipe, prod, &failed);
+        CHECK(dropped != nullptr && dropped->drop);
+        CHECK(prod->route.room == 0);
+        const route_rule *kept = pipeline_route(r.pipe, dev, &loud);
+        CHECK(kept != nullptr && !kept->drop && kept->sinks == r.cfg->routes.rules[1].sinks);
+        CHECK(dev->route.prog != nullptr && dev->route.room > 1);
+        kept = pipeline_route(r.pipe, dev, &quiet);
+        CHECK(kept != nullptr && !kept->drop && kept->sinks == r.cfg->routes.rules[2].sinks);
+
+        /* And without it. */
+        CHECK(pipeline_set_overlay(r.pipe, nullptr));
+        CHECK(pipeline_route(r.pipe, dev, &loud) == &r.cfg->routes.rules[1]);
+        CHECK(pipeline_route(r.pipe, prod, &failed) == &r.cfg->routes.rules[0]);
+        CHECK(dev->route.prog == nullptr && dev->route.room == 0);
+        CHECK(prod->route.prog == nullptr && prod->route.room == 0);
+    }
+    if (prod)
+        source_release(prod);
+    if (dev)
+        source_release(dev);
+    rig_down(&r);
+}
+
+/* A table that asks nothing of a record either -- one rule for
+ * everything, or none that any record meets -- is no program at all, and
+ * the one rule every file's; with another table it is that table's. */
+static void test_route_a_table_that_asks_nothing(void)
+{
+    char yaml[1024];
+    snprintf(yaml, sizeof(yaml), "%sroutes:\n  - { match: {}, sinks: [other] }\n", SINKS);
+    fake_cache cache = { .known = true, .generation = 1 };
+    rig        r;
+    if (!rig_up(&r, yaml, &cache))
+        return;
+    source *src = file_source(
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+    if (src) {
+        route_input in = { .id = &src->pod, .msg = "x", .msg_len = 1 };
+        CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[0]);
+        CHECK(src->route.prog == nullptr && src->route.room == 0);
+
+        /* Overrides ahead of it that drop everything: the first of them
+         * is every record's now, and the configured rule no longer. */
+        route_rule over[] = { { .drop = true, .source = ROUTE_FROM_OVERRIDE },
+                              { .match = { .min_severity = LOG_SEV_ERROR },
+                                .drop = true, .source = ROUTE_FROM_OVERRIDE } };
+        CHECK(route_rule_ready(&over[0], &g_arena) && route_rule_ready(&over[1], &g_arena));
+        route_table ot = { over, 2 };
+        CHECK(pipeline_set_overlay(r.pipe, &ot));
+        const route_rule *t = pipeline_route(r.pipe, src, &in);
+        CHECK(t != nullptr && t->drop && t->match.min_severity == 0);
+        CHECK(pipeline_set_overlay(r.pipe, nullptr));
+        CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[0]);
+        source_release(src);
+    }
+    rig_down(&r);
+
+    /* A first rule no record can meet -- for one stream and, in its where,
+     * for the other -- leaves the second every record's; and alone, no
+     * rule any record's. */
+    for (unsigned alone = 0; alone < 2; alone++) {
+        snprintf(yaml, sizeof(yaml),
+                 "%sroutes:\n"
+                 "  - { match: { stream: stderr, where: \"stream = stdout\" }, sinks: [other] }\n"
+                 "%s",
+                 SINKS, alone ? "" : "  - { match: {}, sinks: [other] }\n");
+        if (!rig_up(&r, yaml, &cache))
+            return;
+        src = file_source(
+            "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+        if (src) {
+            for (unsigned err = 0; err < 2; err++) {
+                route_input in = { .id      = &src->pod,
+                                   .stream  = err ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
+                                   .msg     = "x",
+                                   .msg_len = 1 };
+                CHECK(pipeline_route(r.pipe, src, &in) ==
+                      (alone ? nullptr : &r.cfg->routes.rules[1]));
+            }
+            source_release(src);
+        }
+        rig_down(&r);
+    }
 }
 
 void suite_matching(void)
@@ -969,9 +1101,12 @@ void suite_matching(void)
     test_run("unrouted/delivers-now-by-what-is-known", test_delivers_now_by_what_is_known);
     test_run("unrouted/overrides-whole-or-not-at-all",
              test_overrides_are_put_in_force_whole_or_not_at_all);
-    test_run("route/memo-agrees-with-the-table", test_route_memo_agrees_with_the_table);
-    test_run("route/memo-follows-the-pod", test_route_memo_follows_the_pod);
-    test_run("route/memo-sees-an-override", test_route_memo_sees_an_override);
-    test_run("route/memo-overflows-into-the-table", test_route_memo_overflows_into_the_table);
+    test_run("route/program-agrees-with-the-table", test_route_program_agrees_with_the_table);
+    test_run("route/program-follows-the-pod", test_route_program_follows_the_pod);
+    test_run("route/program-sees-an-override", test_route_program_sees_an_override);
+    test_run("route/program-of-a-rule-a-field", test_route_program_of_a_rule_a_field);
+    test_run("route/one-program-where-no-rule-names-a-pod",
+             test_route_one_program_where_no_rule_names_a_pod);
+    test_run("route/a-table-that-asks-nothing", test_route_a_table_that_asks_nothing);
     arena_free(&g_arena);
 }

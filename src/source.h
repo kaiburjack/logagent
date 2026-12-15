@@ -99,11 +99,26 @@ static constexpr unsigned SOURCE_SERIES          = SOURCE_SERIES_TAILER + SOURCE
  * every line. */
 static constexpr uint16_t SOURCE_SERIES_NONE = UINT16_MAX;
 
-/* How many routing rules a file remembers as the ones its records can match:
- * see route_rule below. A file in a table of a few dozen rules has one or
- * two -- a catch-all, behind a severity rule for its container -- and eight
- * bits say which of them match every record. */
-static constexpr unsigned SOURCE_ROUTE_MEMO = 6;
+/* A table of rules as one file's records meet it: a program (edit.h) of
+ * `steps` steps, in a block of its own that is kept for the next one made.
+ * One step is a program with nothing to run, and none is a program that
+ * could not be made -- the rules are then tried as they are written. Good
+ * for the rules it was made from (`tables`; 0 is none made) and, where
+ * making it asked the pod cache anything (`asked`), for what the cache said
+ * of this pod then: `meta_gen` is the cache's generation when that was last
+ * looked into, `pod` the pod's own stamp. See source_program_stale().
+ * `trial` is what running the program keeps of this file's records. */
+struct cond_insn;
+typedef struct {
+    struct cond_insn *prog;
+    uint64_t          pod;
+    uint32_t          tables;
+    uint32_t          meta_gen;
+    bool              asked;
+    uint16_t          steps;
+    uint16_t          room;
+    uint16_t          trial;
+} source_program;
 
 struct metric_family;
 struct metric;
@@ -221,41 +236,16 @@ struct source {
     uint32_t sink_gen;     /* pod-cache generation */
     uint32_t sink_cfg_gen; /* ... and configuration generation */
 
-    /* Which rules of the pipeline's routing table one of this file's records
-     * can match at all, by index in the order they are tried, and which of
-     * them matches every record: what the file's path and its pod say, which
-     * is the same for every line. A record is tried against these and no
-     * others, and the first that always matches ends the list. When more
-     * candidates are possible than there is room for, the table is walked as
-     * a whole from route_resume. Good for the table generation and the
-     * pod-cache generation it was made at; route_tables 0 is none made. See
-     * route_for() in pipeline.c. */
-    uint32_t route_tables;
-    uint32_t route_meta_gen;
-    uint32_t route_resume;
-    uint16_t route_rule[SOURCE_ROUTE_MEMO];
-    uint8_t  route_count;
-    uint8_t  route_always; /* bit i: route_rule[i] matches every record */
-    bool     route_more;
+    /* The pipeline's routing table as this file's records meet it. Where
+     * its one step says every record of the file comes to the same rule,
+     * route_rule is that rule's place in the table, or ROUTE_NO_RULE. See
+     * pipeline_route(). */
+    source_program route;
+    uint32_t       route_rule;
 
-    /* The configuration's edit rules as this file's records meet them: a
-     * program of edit_steps steps (edit.h), in a block of its own that is
-     * kept for the next one made. One step is a program that does nothing,
-     * and none is a program that could not be made -- the rules are then
-     * applied as they are written. Good for the rules it was made from
-     * (edit_tables; 0 is none made) and, where making it asked the pod
-     * cache anything (edit_asked), for what the cache said of this pod
-     * then: edit_meta_gen is the cache's generation when that was last
-     * looked into, edit_pod the pod's own stamp. See source_edit_stale().
-     * edit_trial is what edit_run() keeps of this file's records. */
-    struct cond_insn *edit;
-    uint64_t          edit_pod;
-    uint32_t          edit_tables;
-    uint32_t          edit_meta_gen;
-    bool              edit_asked;
-    uint16_t          edit_steps;
-    uint16_t          edit_room;
-    uint16_t          edit_trial;
+    /* And the configuration's edit rules, where they ask anything of a pod:
+     * those that do not are one program for every file, the pipeline's. */
+    source_program edit;
 
     /* The file of the same container written before this one that still owes
      * something -- an earlier instance's log, or this one's rotation -- or
@@ -540,18 +530,20 @@ static inline const char *source_field(const source *src, const char *name, size
 void source_resolve_workload(source *src, const struct pod_meta *meta,
                              const label_fallbacks *fallbacks, uint32_t cfg_gen);
 
-/* Whether the file's edit program has to be made again: the rules are not
- * the ones it was made from (`tables`, never 0), or it was made of what the
- * pod cache said of the file's pod, and that has changed. Another pod's
+/* Whether one of the file's programs has to be made again: the rules are
+ * not the ones it was made from (`tables`, never 0), or it was made of what
+ * the pod cache said of the file's pod, and that has changed. Another pod's
  * change is not a reason, where the cache can tell the two apart
  * (pod_meta.changed); and a record that finds nothing changed asks the
  * cache for one number at most. After a true, make the program and say so
- * with source_edit_made(). */
-bool source_edit_stale(source *src, const struct pod_meta *meta, uint32_t tables);
+ * with source_program_made(). */
+bool source_program_stale(const source *src, source_program *sp, const struct pod_meta *meta,
+                          uint32_t tables);
 
-/* The program has been made, from the rules source_edit_stale() was last
+/* The program has been made, from the rules source_program_stale() was last
  * asked about; `asked` is whether making it asked the pod cache anything. */
-void source_edit_made(source *src, const struct pod_meta *meta, bool asked);
+void source_program_made(const source *src, source_program *sp, const struct pod_meta *meta,
+                         bool asked);
 
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */

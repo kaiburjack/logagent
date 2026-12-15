@@ -4643,8 +4643,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Edit programs built",
-      "description": "Times per second the edit rules were made into the program a file's records are run through: once for every file together while no rule asks about a pod, otherwise once for each file, and again when the rules change or what is known of the file's pod does.\n\nHeight at a start, at a reload, and as pods come and go. Height that stays with nothing changing is programs made over and over, which is what the rules then cost: *What a log line costs* under CPU and the event loop shows it.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "title": "Edit and routing programs built",
+      "description": "Times per second the edit rules, and the routing table, were made into the program a file's records are run through: once for every file together while no rule asks about a pod, otherwise once for each file, and again when the rules change or what is known of the file's pod does. For the routing table a change is a reload, pushed overrides or a LogConfig.\n\nHeight at a start, at a reload, and as pods come and go. Height that stays with nothing changing is programs made over and over, which is what the rules then cost: *What a log line costs* under CPU and the event loop shows it.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4659,7 +4659,12 @@
         {
           "refId": "A",
           "expr": "sum(rate(logagent_edit_programs_built_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "built"
+          "legendFormat": "edit rules"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(logagent_route_programs_built_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "routing table"
         }
       ],
       "fieldConfig": {
@@ -4706,7 +4711,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "built"
+              "options": "edit rules"
             },
             "properties": [
               {
@@ -4714,6 +4719,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "routing table"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
                 }
               }
             ]

@@ -706,17 +706,19 @@ bool config_sink_name_ok(const char *name, size_t len);
  */
 /* Two ceilings, both load-bearing rather than tidy.
  *
- * Every record walks the overlay before the configured table, so the rule
- * count is a per-record cost paid by every container on every node at the full
- * line rate. A file's route table is written and reviewed by an operator; a
- * web form's is not, and "add one more override" has no natural stopping
- * point.
+ * The overrides are ahead of the configured table in every file's routing
+ * program (edit.h). A record is not put to them one by one -- the rules of
+ * other pods are not in its file's program, and the rest are found by what
+ * they ask for -- but every agent makes a program of them for each file it
+ * reads, and again whenever they change. A file's route table is written
+ * and reviewed by an operator; a web form's is not, and "add one more
+ * override" has no natural stopping point.
  *
  * The byte ceiling is what has to reach every agent inside one subscriber's
  * stream buffer, alongside that node's pod snapshot. Both are far above any
- * plausible set of overrides -- 256 rules is more than a cluster has
- * workloads -- so hitting either means something is generating them. */
-static constexpr unsigned CONFIG_OVERLAY_MAX_RULES = 256u;
+ * plausible set of overrides -- a rule for every workload of a large
+ * cluster -- so hitting either means something is generating them. */
+static constexpr unsigned CONFIG_OVERLAY_MAX_RULES = 1024u;
 static constexpr unsigned CONFIG_OVERLAY_MAX_BYTES = 256u * 1024u;
 
 typedef struct config_overlay config_overlay;

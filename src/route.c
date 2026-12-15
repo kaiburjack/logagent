@@ -4,7 +4,17 @@
 
 #include <stddef.h>
 
+#include "cond.h"
 #include "util.h"
+
+bool route_rule_ready(route_rule *r, arena *a)
+{
+    cond_match *cm = arena_calloc(a, sizeof(*cm));
+    if (!cm || !cond_match_make(cm, a, &r->match))
+        return false;
+    r->record = cm;
+    return true;
+}
 
 /* A nullptr subject cannot match a pattern: a path we failed to parse must not
  * quietly satisfy "namespace: prod-*". */

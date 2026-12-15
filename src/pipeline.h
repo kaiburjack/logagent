@@ -78,10 +78,11 @@ bool pipeline_emit(void *ud, const entry *e);
 /* The rule a record of `src` settles on, first match wins in the merged
  * table: route_lookup()'s answer, or nullptr for none. What only the file
  * decides -- its path, its pod's labels and annotations -- is decided once
- * per file and remembered in the source, for as long as the table and the
- * pod cache's generation stay as they were; a record is tried only against
- * the rules that can match one of the file's records, and only on what
- * varies by record. */
+ * per file, in the program the table is made into for it (route_program,
+ * edit.h) and the source keeps, for as long as the table and what the pod
+ * cache says of the file's pod stay as they were; a record is asked only
+ * what varies by record, and nothing at all where the file settles which
+ * rule is its records'. */
 const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in);
 
 /* How many more records the pipeline would accept before it starts refusing.

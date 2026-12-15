@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 190 families. [config.md](config.md) says how to read them,
+scrape shows for it: 191 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -79,6 +79,7 @@ counter restarts at zero with the process.
 | `logagent_records_emitted_total` | counter | `level`, *workload* | Records handed to the sinks. |
 | `logagent_records_restamped_total` | counter |  | Records whose own time was more than a day before the container runtime's stamp or more than five minutes after it, and which carry the stamp instead. |
 | `logagent_redactions_total` | counter | *workload* | Sensitive values masked out of records before delivery. |
+| `logagent_route_programs_built_total` | counter |  | Times the routing table was made into the program a file's records are routed by: once for every file together while no rule names a pod, otherwise once for each file, and again when the table changes -- a reload, pushed overrides, a LogConfig -- or what is known of the file's pod does. Rising with nothing changing is programs made over and over, which is what routing then costs. |
 | `logagent_self_logs_skipped_total` | counter |  | Times the agent declined to collect its own container log. |
 | `logagent_text_parsed_total` | counter | *workload* | Log lines a text parser recognised (logfmt, spring, nginx and the rest) and lifted. |
 

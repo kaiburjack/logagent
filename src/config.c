@@ -2419,6 +2419,10 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
         snprintf(sub, sizeof(sub), "%s.match", path);
         if (!bind_match(b, item, "match", sub, &rules[i].match))
             return false;
+        if (!route_rule_ready(&rules[i], &b->c->arena)) {
+            berr(b, item->line, "out of memory");
+            return false;
+        }
 
         if (!allow_catchall && !match_rule_is_specific(&rules[i].match)) {
             berr(b, item->line,
@@ -2905,7 +2909,7 @@ config *config_defaults(void)
      * front of the configured band -- an override, a LogConfig tier -- sits
      * in front of the default table too. */
     route_rule *r = arena_calloc(&c->arena, sizeof(*r));
-    if (!r) {
+    if (!r || !route_rule_ready(r, &c->arena)) {
         config_free(c);
         return nullptr;
     }
@@ -3304,9 +3308,8 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
     bool       ok = true;
     if (n) {
         if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_OVERLAY_MAX_RULES) {
-            berr(&b, n->line, "%u overrides; the limit is %u, because every record is tested "
-                              "against all of them before the configured routes",
-                 n->u.seq.count, CONFIG_OVERLAY_MAX_RULES);
+            berr(&b, n->line, "%u overrides; the limit is %u", n->u.seq.count,
+                 CONFIG_OVERLAY_MAX_RULES);
             ok = false;
         } else {
             ok = bind_route_list(&b, n, "overrides", ROUTE_FROM_OVERRIDE, &o->shim->routes);
@@ -3745,9 +3748,8 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     yaml_node *n;
     if (ok && (n = yaml_map_get(root, "routes")) != nullptr) {
         if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_LOGCONFIG_MAX_ROUTES) {
-            berr(&b, n->line, "%u routes; the limit is %u, because every record is tested "
-                              "against them",
-                 n->u.seq.count, CONFIG_LOGCONFIG_MAX_ROUTES);
+            berr(&b, n->line, "%u routes; the limit is %u", n->u.seq.count,
+                 CONFIG_LOGCONFIG_MAX_ROUTES);
             ok = false;
         } else {
             ok = bind_route_list(&b, n, "routes", ROUTE_FROM_LOGCONFIG, &d->shim->routes);

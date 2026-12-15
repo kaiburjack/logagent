@@ -75,9 +75,20 @@ struct pipeline {
     uint32_t   edit_common_tables;
     uint16_t   edit_common_steps;
     uint16_t   edit_common_room;
+    /* And the one routing program of every file, where no rule of the
+     * table in force names a pod (routes_per_file says one does): made once
+     * for the table of generation route_common_tables. Steps as a file's
+     * has them; of one step, route_common_rule is the rule every record
+     * is, or ROUTE_NO_RULE. */
+    cond_insn *route_common;
+    uint32_t   route_common_tables;
+    uint32_t   route_common_rule;
+    uint16_t   route_common_steps;
+    uint16_t   route_common_room;
+    bool       routes_per_file;
     /* Moved on every rebuild of `merged`, and by a change of pod metadata
-     * source: what each file's memo of the rules its records can match is
-     * good for. Never 0, which a file with no memo yet carries. */
+     * source: what each file's programs, and those of every file, are good
+     * for. Never 0, which a file with no program yet carries. */
     uint32_t    merged_gen;
 
     /* Our own pod, from the Downward API. */
@@ -108,6 +119,7 @@ struct pipeline {
      * made into a program (edits_for). */
     metric *edit_rules;
     metric *edit_programs;
+    metric *route_programs;
 
     bool workload_labels;
 
@@ -599,6 +611,16 @@ pipeline *pipeline_new(void)
                        "programs made over and over, which is what the rules then cost.",
                        nullptr),
         nullptr);
+    p->route_programs = metrics_series(
+        metrics_define("logagent_route_programs_built_total", METRIC_COUNTER,
+                       "Times the routing table was made into the program a file's records "
+                       "are routed by: once for every file together while no rule names a "
+                       "pod, otherwise once for each file, and again when the table changes -- "
+                       "a reload, pushed overrides, a LogConfig -- or what is known of the "
+                       "file's pod does. Rising with nothing changing is programs made over "
+                       "and over, which is what routing then costs.",
+                       nullptr),
+        nullptr);
 
     /* What separates a control plane that reports what the fleet is doing
      * from one that hopes. An overlay can be accepted, held and displayed by
@@ -665,6 +687,7 @@ void pipeline_free(pipeline *p)
     free(p->merge_buf);
     edit_work_free(&p->edit_work);
     free(p->edit_common);
+    free(p->route_common);
     free(p);
 }
 
@@ -706,9 +729,22 @@ static bool merged_room(pipeline *p, uint32_t want)
  * every override change, and on nothing else: between those two events the
  * table is constant, which is what makes it safe for it to hold rules copied
  * out of two arenas. */
+static bool merged_table(pipeline *p);
+
 static bool rebuild_merged(pipeline *p)
 {
-    /* Whatever happens below, the table each file's memo was made from is
+    bool ok = merged_table(p);
+    /* A table none of whose rules names a pod is one program for every
+     * file, and one that does a program a file. */
+    p->routes_per_file = false;
+    for (uint32_t i = 0; i < p->merged.count && !p->routes_per_file; i++)
+        p->routes_per_file = match_rule_names_pod(&p->merged.rules[i].match);
+    return ok;
+}
+
+static bool merged_table(pipeline *p)
+{
+    /* Whatever happens below, the table each program was made from is
      * gone: every path out of here installs another. */
     if (++p->merged_gen == 0)
         p->merged_gen = 1;
@@ -1147,75 +1183,14 @@ static void settle_dropped(const entry *e)
         source_ack(e->src, seq);
 }
 
-/* Which rules one of this file's records can match, in table order, made
- * from what the file alone decides -- its path and its pod's metadata, which
- * are the same for every line -- with match_rule_applies. A rule that can
- * never match is left out; one that matches every record ends the list,
- * since nothing behind it can be reached. */
-static void route_memo_build(pipeline *p, source *src, uint32_t meta_gen)
-{
-    const route_table *t = &p->merged;
-
-    src->route_tables   = p->merged_gen;
-    src->route_meta_gen = meta_gen;
-    src->route_count    = 0;
-    src->route_always   = 0;
-    src->route_more     = false;
-    src->route_resume   = t->count;
-
-    for (uint32_t i = 0; i < t->count; i++) {
-        match_applies a = match_rule_applies(&t->rules[i].match, &src->pod, &p->meta);
-        if (a == APPLIES_NEVER)
-            continue;
-        if (src->route_count == SOURCE_ROUTE_MEMO || i > UINT16_MAX) {
-            /* Out of room: the rest of the table is tried as it stands. */
-            src->route_more   = true;
-            src->route_resume = i;
-            return;
-        }
-        if (a == APPLIES_ALWAYS)
-            src->route_always |= (uint8_t)(1u << src->route_count);
-        src->route_rule[src->route_count++] = (uint16_t)i;
-        if (a == APPLIES_ALWAYS)
-            return;
-    }
-}
-
-/* The memo is remade when the table is rebuilt or the pod cache changes;
- * between those, what it rules out for the file it rules out for every
- * record, and a rule it says matches always does -- so the only conditions
- * tried here are the ones about the record itself: stream, severity, lifted
- * fields and the message. */
-const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in)
-{
-    const route_table *t        = &p->merged;
-    uint32_t           meta_gen = p->meta.generation ? p->meta.generation(p->meta.ud) : 0;
-    if (src->route_tables != p->merged_gen || src->route_meta_gen != meta_gen)
-        route_memo_build(p, src, meta_gen);
-
-    for (unsigned k = 0; k < src->route_count; k++) {
-        const route_rule *r = &t->rules[src->route_rule[k]];
-        if (src->route_always & (1u << k))
-            return r;
-        if (match_rule_matches(&r->match, in, &p->meta))
-            return r;
-    }
-    if (!src->route_more)
-        return nullptr;
-    for (uint32_t i = src->route_resume; i < t->count; i++) {
-        if (match_rule_matches(&t->rules[i].match, in, &p->meta))
-            return &t->rules[i];
-    }
-    return nullptr;
-}
-
 /* The program just made, kept in `*at`, a block of `*room` steps that is
  * grown for it. The number of steps: 0, the rules as they are written,
  * when there is no memory for it. */
-static uint16_t edits_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
+static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
 {
-    /* One step is the end, and nothing before it: no rule applies, which is
-     * most files, and there is nothing to keep. */
+    /* One step is all there is to say of the file's records -- no rule
+     * applies, or one rule takes them all -- which is most files, and
+     * there is nothing to keep. */
     if (n <= 1)
         return n;
     if (n > *room) {
@@ -1227,6 +1202,81 @@ static uint16_t edits_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16
     }
     memcpy(*at, p->edit_work.prog, (size_t)n * sizeof(**at));
     return n;
+}
+
+/* What a file had of its own, under tables or rules that named pods. */
+static void program_dropped(source_program *sp)
+{
+    if (!sp->room)
+        return;
+    free(sp->prog);
+    sp->prog   = nullptr;
+    sp->room   = 0;
+    sp->steps  = 0;
+    sp->tables = 0;
+}
+
+/* The rule the one-step program just made has every record for. */
+static uint32_t rule_of_all(const pipeline *p)
+{
+    const cond_insn *s = &p->edit_work.prog[0];
+    return s->op == EDIT_TAKE ? s->len : ROUTE_NO_RULE;
+}
+
+/* The rule of the routing table that takes a record of this file, or
+ * nullptr. The table is a program for the file's records (edit.h): what
+ * the file's path and its pod decide is decided when it is made, and a
+ * record is asked only what is left -- its stream and severity, its
+ * fields, its message. For most files nothing is left, and the rule is the
+ * file's.
+ *
+ * A table that names no pod in any rule is one program, made when the
+ * table changes and every file's. One that does is a program of the file's
+ * own, with what its pod settles settled in it: made when its records
+ * first need it, and again when the table is rebuilt or what the pod cache
+ * said of the file's pod for it changes. */
+const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in)
+{
+    const route_table *t  = &p->merged;
+    source_program    *sp = &src->route;
+    const cond_insn   *prog;
+    uint32_t           steps, all;
+
+    if (!p->routes_per_file) {
+        if (p->route_common_tables != p->merged_gen) {
+            static const pod_identity NO_POD = { 0 };
+            p->route_common_tables           = p->merged_gen;
+            uint16_t n = route_program(t, &NO_POD, &p->meta, &p->edit_work);
+            if (n == 1)
+                p->route_common_rule = rule_of_all(p);
+            p->route_common_steps =
+                program_kept(p, n, &p->route_common, &p->route_common_room);
+            metric_inc(p->route_programs);
+        }
+        program_dropped(sp);
+        prog  = p->route_common;
+        steps = p->route_common_steps;
+        all   = p->route_common_rule;
+    } else {
+        if (source_program_stale(src, sp, &p->meta, p->merged_gen)) {
+            uint16_t n = route_program(t, &src->pod, &p->meta, &p->edit_work);
+            if (n == 1)
+                src->route_rule = rule_of_all(p);
+            sp->steps = program_kept(p, n, &sp->prog, &sp->room);
+            source_program_made(src, sp, &p->meta, p->edit_work.asked_pod);
+            metric_inc(p->route_programs);
+        }
+        prog  = sp->prog;
+        steps = sp->steps;
+        all   = src->route_rule;
+    }
+    /* No program: the table as it is written. */
+    if (steps == 0)
+        return route_lookup(t, in, &p->meta);
+    /* How a file's records are best read is the file's to find out,
+     * whosever the program is. */
+    uint32_t rule = steps == 1 ? all : route_run(prog, in, &sp->trial);
+    return rule == ROUTE_NO_RULE ? nullptr : &t->rules[rule];
 }
 
 /* The edit program a record of this file is run through, and into *steps
@@ -1244,29 +1294,23 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
             static const pod_identity NO_POD = { 0 };
             p->edit_common_tables            = p->merged_gen;
             p->edit_common_steps =
-                edits_kept(p, edit_program(t, &NO_POD, &p->meta, &p->edit_work), &p->edit_common,
-                           &p->edit_common_room);
+                program_kept(p, edit_program(t, &NO_POD, &p->meta, &p->edit_work),
+                             &p->edit_common, &p->edit_common_room);
             metric_inc(p->edit_programs);
         }
-        /* What the file had of its own, under rules that named pods. */
-        if (src->edit_room) {
-            free(src->edit);
-            src->edit        = nullptr;
-            src->edit_room   = 0;
-            src->edit_steps  = 0;
-            src->edit_tables = 0;
-        }
+        program_dropped(&src->edit);
         *steps = p->edit_common_steps;
         return p->edit_common;
     }
-    if (source_edit_stale(src, &p->meta, p->merged_gen)) {
-        src->edit_steps = edits_kept(p, edit_program(t, &src->pod, &p->meta, &p->edit_work),
-                                     &src->edit, &src->edit_room);
-        source_edit_made(src, &p->meta, p->edit_work.asked_pod);
+    source_program *sp = &src->edit;
+    if (source_program_stale(src, sp, &p->meta, p->merged_gen)) {
+        sp->steps = program_kept(p, edit_program(t, &src->pod, &p->meta, &p->edit_work),
+                                 &sp->prog, &sp->room);
+        source_program_made(src, sp, &p->meta, p->edit_work.asked_pod);
         metric_inc(p->edit_programs);
     }
-    *steps = src->edit_steps;
-    return src->edit;
+    *steps = sp->steps;
+    return sp->prog;
 }
 
 /* Which document a matched rule came from, counted once per record that
@@ -1505,7 +1549,7 @@ bool pipeline_emit(void *ud, const entry *e)
         const cond_insn *prog = edits_for(p, e->src, &steps);
         if (steps > 1)
             edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain,
-                              &e->src->edit_trial);
+                              &e->src->edit.trial);
         else if (steps == 0)
             edited = edit_apply(&p->cfg->edit, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
                                 &pl.keys_plain);
