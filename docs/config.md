@@ -443,7 +443,8 @@ which containers have terminated, so its agents make the same choices, and
 tells them when it gave a pod up itself.
 
 Room is counted wherever it ran out: `logagent_k8s_pods_refused_total` for the
-pods the cache had no room for, whose lines go without their labels, and
+pods the cache had no room for, whose lines go without their labels --
+`logagent_k8s_pods_refused` is how many of them there are now -- and
 `logagent_k8s_pods_let_go_total{reason}` for the pods it let go of to make
 room -- `ended` for an ended pod given up for one that has not ended, whose
 files keep their labels, and `deleted` for a deleted pod past `max_pods` of
@@ -874,8 +875,10 @@ about five minutes after its last file leaves the node -- long enough for a
 scrape to see its last counts -- so what the table holds is the containers on
 the node now and those of the last few minutes, not every one it has ever
 had. On a node running a dozen services this is nothing. On one running two
-hundred, think first. The series table holds 4096; past that the affected
-counters stop moving and the agent says so once.
+hundred, think first. The series table holds 4096, the last 256 of them kept
+for series that are no workload's; past that the affected counters stop
+moving, the agent says so once, and `LogagentMetricsIncomplete` for as long
+as it lasts.
 
 ### Routing by content: a worked example
 
@@ -1483,7 +1486,7 @@ Full with a failure's kind beside it is that outage. Full with nearly all of the
 under `request` is a destination that answers, and slower than the node writes: more requests
 at once (`batches_in_flight`), larger ones, or more capacity at the destination. These two are
 what the alerts `LogagentSinkFailing` and `LogagentSinkSlow` go by, and what `LogagentLogsLate`
-and `LogagentBacklogGrowing` read to say in their text what holds things up.
+and `LogagentBacklog` read to say in their text what holds things up.
 
 ### TLS
 
@@ -4350,21 +4353,26 @@ out there. It reads lower than glibc on the same drill, 2.8 MB at rest against 4
 ### Per-workload metrics do not scale to a busy node
 
 `enrich.workload_metrics` costs **17 metric series per container**, measured,
-against a table that holds 4096. That is a ceiling of about **240
-containers** on the node at once, counting those whose files left in the last
-five minutes, after which their series are retired and the room is the next
-container's. A rollout of every pod on a node of a hundred and twenty
-containers briefly holds both generations: that is the size of node it
-fits.
+against a table that holds 4096. An agent's own series take about 300 of
+those, more with every sink, and the last 256 places are kept for series
+that are no workload's -- a sink or a destination that a reload adds takes
+its series once, and with the table full would count nothing for as long as
+it lives. That is a ceiling of about **200 containers** on the node at once,
+counting those whose files left in the last five minutes, after which their
+series are retired and the room is the next container's. A rollout of every
+pod on a node of a hundred containers briefly holds both generations: that
+is the size of node it fits.
 
 When the table fills, the agent says so once and the affected counters stop
 moving. Logs keep shipping; the metrics about them do not. On a node dense
 enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
 is the default, and this is what the default is for.
 
-`logagent_metrics_series` is the series the table holds now, and
+`logagent_metrics_series` is the series the table holds now,
 `logagent_metrics_series_refused_total` the times one was asked for and could
-not be made: anything but zero there is counts that are missing.
+not be made, and `logagent_metrics_series_refused` those since the table last
+had room to give: above zero, counts are missing now, and
+`LogagentMetricsIncomplete` says so for as long.
 
 ### A series that begins with a count
 
@@ -4603,7 +4611,8 @@ refused whole, naming the setting:
 caches the pods of its own node, so 512; a control plane caches every pod in the cluster, so
 32768. It is a ceiling against a runaway rather than a budget. At the ceiling a pod that has not
 ended takes the place of one that has; a pod with no such place to take is refused, the first
-refusal is logged, every one is counted in `logagent_k8s_pods_refused_total`, and its labels are
+refusal is logged, every one is counted in `logagent_k8s_pods_refused_total`, the pod is one of
+`logagent_k8s_pods_refused` until it is deleted or held after all, and its labels are
 unknown to every filter and route — which is why a node-sized number on a control plane was
 worth not defaulting to.
 
@@ -4859,13 +4868,13 @@ what else is true of the pod:
 | `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; `cause` is what its attempts to subscribe fail as, or `silent` |
 | `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes; `cause` is why it refuses |
 | `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; `cause` as for the pod watch |
-| `LogagentPodCacheFull` | a pod found no room in a pod cache (`max_pods`) |
+| `LogagentPodCacheFull` | pods there are now have no room in a pod cache (`max_pods`), for as long as they are there and not held |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take; `cause` is the `reason` they are counted under |
 | `LogagentRecordsLostToMemory` | records were discarded for want of memory |
 | `LogagentSinkFailing` | a sink has held a batch its destination does not take for more than half of ten minutes, for five; `cause` is what it waits on, as in [What a sink is waiting for](#what-a-sink-is-waiting-for), or `several` |
 | `LogagentSinkSlow` | a sink's queue has been full behind a destination that answers, for more than half of fifteen minutes, for ten |
 | `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes; the description says where the sink's time went |
-| `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
+| `LogagentBacklog` | more than 64 MiB has been written and unread for fifteen minutes, growing or not, for as long as it is; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
 | `LogagentBacklogAbandoned` | deleted files were let go unread; `cause` is why: `budget`, `read_failed`, `undecided` or `shutdown` |
 | `LogagentPositionsNotWritten` | the positions file could not be written, or a document kept beside it could not be read at the start; `cause` is the error: `no_space`, `read_only`, `permission`, ... |
 | `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |
@@ -4876,7 +4885,7 @@ what else is true of the pod:
 | `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules; the description says which of them is behind |
 | `LogagentRestarting` | a process has started three times in half an hour; the description gives the kubelet's reason for the last ending, where kube-state-metrics is scraped |
 | `LogagentStalled` | a process was not running for more than ten seconds of ten minutes, or has come back from a stop longer than that; the description says whether its CPU limit stopped it or the node |
-| `LogagentMetricsIncomplete` | a process had no room for metric series it was asked for |
+| `LogagentMetricsIncomplete` | a process has no room for metric series it was asked for, for as long as it has none |
 | `LogagentConfigNotApplied` | a reload was refused five minutes ago and none has been applied since; `cause` is `invalid`, `restart_needed`, `conflict` or `unreadable` |
 | `LogagentLogConfigRejected` | the control plane has held a LogConfig resource to be invalid for ten minutes |
 | `LogagentPushedRulesRefused` | agents run without the override or LogConfig document the control plane sends, having refused it, for as long as they do; `document` is `overrides` or `logconfig` |
@@ -4898,7 +4907,7 @@ that counter by `cause` -- the *logagent* dashboard draws each -- and an alert t
 comes from a process that counts none.
 
 **Logs are late, or a sink does not deliver** -- `LogagentSinkFailing`, `LogagentSinkSlow`,
-`LogagentLogsLate`, `LogagentBacklogGrowing`. The cause is where the sink's time goes,
+`LogagentLogsLate`, `LogagentBacklog`. The cause is where the sink's time goes,
 `logagent_sink_wait_ms_total{sink, cause}`, described in
 [What a sink is waiting for](#what-a-sink-is-waiting-for):
 
@@ -4912,7 +4921,7 @@ comes from a process that counts none.
 | `server` | the destination answers `5xx` | the destination's own logs |
 | `several` | no one cause has half of the time | a destination that is restarting or overloaded |
 | none, queue full (`LogagentSinkSlow`) | the destination answers, slower than the node writes | `batches_in_flight`, larger batches, or more capacity at the destination |
-| none of these (`LogagentBacklogGrowing`) | the agent itself: its CPU limit, or the one core it has | `resources.limits.cpu`; a node that writes more than one core reads |
+| none of these (`LogagentBacklog`) | the agent itself: its CPU limit, or the one core it has | `resources.limits.cpu`; a node that writes more than one core reads |
 
 **Records were dropped** -- `LogagentRecordsDropped`, from `logagent_sink_dropped_total{reason}`:
 

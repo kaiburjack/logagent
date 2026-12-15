@@ -652,6 +652,148 @@ static void test_series_held_and_refused_are_counted(void)
     metrics_reset();
 }
 
+/* A refusal is counted when it happens, and what was refused is missing for
+ * as long as the registry has no room: it also says how many it has refused
+ * since it last gave room back. Whoever was refused asks again when that
+ * moves -- metrics_epoch() -- so the number starts again from there, and is
+ * above nothing for as long as something asked for is not there. */
+static void test_what_is_refused_is_missing_until_there_is_room(void)
+{
+    metrics_reset();
+    CHECK_U64(metrics_series_refused_now(), 0);
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+    metric_family *f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    char           pod[24];
+    unsigned       made = 0, asked = 0;
+    while (asked < 5000) {
+        snprintf(pod, sizeof(pod), "pod-%u", asked++);
+        if (!metrics_seriesv(f, (const char *[]){ "prod", pod, "server", "x" }, 4))
+            break;
+        made++;
+    }
+    CHECK(made > 3000 && made < 4200);
+    CHECK_U64(metrics_series_refused(), 1);
+    CHECK_U64(metrics_series_refused_now(), 1);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "another", "server", "x" }, 4));
+    CHECK_U64(metrics_series_refused_now(), 2);
+
+    /* A sweep that finds every workload still there retires nothing: no
+     * room, and what was refused is refused still. */
+    uint32_t epoch = metrics_epoch();
+    for (unsigned i = 0; i < made; i++) {
+        snprintf(pod, sizeof(pod), "pod-%u", i);
+        metrics_keep((const char *const[]){ "prod", pod, "server", "x" }, 4);
+    }
+    CHECK_U64(metrics_sweep(W, 4, 1), 0);
+    CHECK_U64(metrics_epoch(), epoch);
+    CHECK_U64(metrics_series_refused_now(), 2);
+
+    /* One workload goes: there is room, and nothing is said to be missing
+     * until somebody asks and is refused again. What was counted stays. */
+    for (unsigned i = 1; i < made; i++) {
+        snprintf(pod, sizeof(pod), "pod-%u", i);
+        metrics_keep((const char *const[]){ "prod", pod, "server", "x" }, 4);
+    }
+    CHECK_U64(metrics_sweep(W, 4, 1), 1);
+    CHECK(metrics_epoch() != epoch);
+    CHECK_U64(metrics_series_refused_now(), 0);
+    CHECK_U64(metrics_series_refused(), 2);
+    CHECK(metrics_seriesv(f, (const char *[]){ "prod", "another", "server", "x" }, 4) != nullptr);
+    CHECK_U64(metrics_series_refused_now(), 0);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "one-more", "server", "x" }, 4));
+    CHECK_U64(metrics_series_refused_now(), 1);
+    CHECK_U64(metrics_series_refused(), 3);
+    metrics_reset();
+    CHECK_U64(metrics_series_refused_now(), 0);
+}
+
+/* The series a node can have any number of are its workloads', and they do
+ * not take the table's last places: a sink a reload adds while workload
+ * metrics have filled the table takes its series once, as it starts, and
+ * with no place for them would count nothing for as long as it lives. The
+ * places kept are for every series that is not a workload's. */
+static void test_workload_series_leave_room_for_the_rest(void)
+{
+    metrics_reset();
+    metrics_unbounded_by("pod");
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+    metric_family *f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    metric_family *g = metrics_definev("t_sink_total", METRIC_COUNTER, "by sink and reason",
+                                       (const char *[]){ "sink", "reason" }, 2);
+    char           v[24];
+    unsigned       made = 0;
+    for (unsigned i = 0; i < 5000; i++) {
+        snprintf(v, sizeof(v), "pod-%u", i);
+        if (!metrics_seriesv(f, (const char *[]){ "prod", v, "server", "x" }, 4))
+            break;
+        made++;
+    }
+    CHECK_U64(made, metrics_series_capacity() - METRICS_SERIES_KEPT_FREE);
+    CHECK_U64(metrics_series_refused_now(), 1);
+
+    /* A sink's worth of series, and another's: made, each of them. */
+    unsigned fixed = 0;
+    for (unsigned i = 0; i < 160; i++) {
+        snprintf(v, sizeof(v), "reason-%u", i % 80);
+        fixed += metrics_seriesv(g, (const char *[]){ i < 80 ? "loki" : "es", v }, 2) != nullptr;
+    }
+    CHECK_U64(fixed, 160);
+    CHECK_U64(metrics_series_refused_now(), 1);
+    CHECK_U64(metrics_series_held(), made + 160);
+
+    /* And the kept places are no workload's however many of them are left. */
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "late", "server", "x" }, 4));
+    /* Past them the table is full for everybody. */
+    unsigned more = 0;
+    for (unsigned i = 0; i < METRICS_SERIES_KEPT_FREE; i++) {
+        snprintf(v, sizeof(v), "sink-%u", i);
+        more += metrics_seriesv(g, (const char *[]){ v, "rejected" }, 2) != nullptr;
+    }
+    CHECK_U64(more, METRICS_SERIES_KEPT_FREE - 160);
+    CHECK_U64(metrics_series_held(), metrics_series_capacity());
+
+    /* The sinks go, and their places are given back: kept places still, and
+     * no workload's. */
+    static const char *const by_sink[] = { "sink" };
+    CHECK_U64(metrics_sweep(by_sink, 1, 1), METRICS_SERIES_KEPT_FREE);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "later", "server", "x" }, 4));
+    CHECK(metrics_seriesv(g, (const char *[]){ "loki", "rejected" }, 2) != nullptr);
+    CHECK_U64(metrics_series_held(), metrics_series_capacity() - METRICS_SERIES_KEPT_FREE + 1);
+
+    /* Without the word, a registry keeps no places: a control plane's. */
+    metrics_reset();
+    f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    made = 0;
+    for (unsigned i = 0; i < 5000; i++) {
+        snprintf(v, sizeof(v), "pod-%u", i);
+        if (!metrics_seriesv(f, (const char *[]){ "prod", v, "server", "x" }, 4))
+            break;
+        made++;
+    }
+    CHECK(made > metrics_series_capacity() - METRICS_SERIES_KEPT_FREE);
+    metrics_reset();
+}
+
+/* A family past the table of families is not there, and none of its series:
+ * that is a refusal too, and counted as one. */
+static void test_a_family_with_no_place_is_a_refusal(void)
+{
+    metrics_reset();
+    static char names[400][24];
+    unsigned    defined = 0;
+    for (unsigned i = 0; i < 400; i++) {
+        snprintf(names[i], sizeof(names[i]), "t_family_%u_total", i);
+        defined += metrics_define(names[i], METRIC_COUNTER, "one of many", nullptr) != nullptr;
+    }
+    CHECK(defined >= 200 && defined < 400);
+    CHECK_U64(metrics_series_refused(), 400 - defined);
+    CHECK_U64(metrics_series_refused_now(), 400 - defined);
+    /* One that has its place is found again, and asking is no refusal. */
+    CHECK(metrics_define(names[0], METRIC_COUNTER, "one of many", nullptr) != nullptr);
+    CHECK_U64(metrics_series_refused(), 400 - defined);
+    metrics_reset();
+}
+
 /* Every family the source defines has a place: the agent's and the control
  * plane's are not registered by one process, and all of them together still
  * fit with the table's room to spare. */
@@ -682,6 +824,12 @@ void suite_metrics(void)
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
     test_run("metrics/series-held-and-refused-are-counted",
              test_series_held_and_refused_are_counted);
+    test_run("metrics/what-is-refused-is-missing-until-there-is-room",
+             test_what_is_refused_is_missing_until_there_is_room);
+    test_run("metrics/workload-series-leave-room-for-the-rest",
+             test_workload_series_leave_room_for_the_rest);
+    test_run("metrics/a-family-with-no-place-is-a-refusal",
+             test_a_family_with_no_place_is_a_refusal);
     test_run("metrics/the-family-table-has-room", test_the_family_table_has_room);
     test_run("metrics/label-values-run-out-before-series-do",
              test_label_values_run_out_before_series_do);

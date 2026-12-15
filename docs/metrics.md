@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 188 families. [config.md](config.md) says how to read them,
+scrape shows for it: 190 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -148,6 +148,7 @@ counter restarts at zero with the process.
 | `logagent_k8s_metadata_cut_total` | counter |  | Pod labels and annotations left out of the cache for want of room. |
 | `logagent_k8s_pods` | gauge |  | Pods on this node in the cache. |
 | `logagent_k8s_pods_let_go_total` | counter | `reason` | Pods the cache let go of to make room: an ended one for one that has not ended, or a deleted one whose files were still read. |
+| `logagent_k8s_pods_refused` | gauge |  | Pods there are now that the cache has no room for: their lines go without their labels for as long as they are counted here. Each pod once, from when it is refused until it is deleted or held after all. |
 | `logagent_k8s_pods_refused_total` | counter |  | Pods the cache had no room for: their lines go without their labels. |
 | `logagent_k8s_stale_seconds` | gauge |  | Seconds since the apiserver last confirmed the cache. |
 | `logagent_k8s_watches_total` | counter |  | Pod WATCH requests started. |
@@ -222,6 +223,7 @@ counter restarts at zero with the process.
 | `logagent_loop_timers` | gauge |  | Timers the event loop holds, armed or not. Steady while nothing changes: every owner that goes gives its timers back. |
 | `logagent_loop_turns_total` | counter |  | Turns of the event loop: each is one wait for events and what was done about what came. Against the lines read, how many lines a turn carries; a turn for every line is an agent being woken line by line, which costs more than the reading does. |
 | `logagent_metrics_series` | gauge |  | Series held in the metrics registry, which has a fixed room for them: see logagent_metrics_series_refused_total. |
+| `logagent_metrics_series_refused` | gauge |  | Series asked for and not made since the registry last had room to give: what they would count is not counted now, and will not be for as long as this is above zero. Whoever was refused asks again when series of workloads, sinks or peers that are gone are retired. |
 | `logagent_metrics_series_refused_total` | counter |  | Times a series was asked for and could not be made, the registry having no room for it or for its label values: what it would have counted is not counted. Workload metrics on a node of very many containers is how it fills. |
 | `logagent_overlay_errors_total` | counter |  | Override documents this agent could not apply. |
 | `logagent_overlay_rules` | gauge |  | Routing rules pushed from the control plane and currently applied. |

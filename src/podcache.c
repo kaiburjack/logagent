@@ -45,6 +45,15 @@ static void nsl_unref(struct pod_ns_labels *l);
 static constexpr uint32_t NS_BUCKETS            = 256;
 static constexpr uint32_t PODCACHE_MAX_NAMESPACES = 16384;
 
+/* A pod the cache had no room for: a number made of its UID, and the
+ * version it was last offered at, which a snapshot's watermark is held
+ * against as a held pod's is. */
+typedef struct {
+    uint64_t id;
+    uint64_t rv;
+    bool     seen;
+} refused_pod;
+
 struct podcache {
     uint32_t max_labels;
     uint32_t max_pods;
@@ -57,6 +66,17 @@ struct podcache {
      * pods let go of to make room -- an ended one for one that has not
      * ended, a deleted one whose files were still read. */
     metric  *m_refused;
+    /* The pods refused that are still there and still not held. A refusal
+     * is counted when it happens, and again each time the pod is offered;
+     * the pod is without its labels for as long as it exists and the cache
+     * is full, and this is what says so then. `refused_more`: there are
+     * some past the room to note them in, until a list says otherwise. */
+    metric      *m_refused_now;
+    refused_pod *refused;
+    uint32_t     refused_count;
+    uint32_t     refused_cap;
+    bool         refused_more;
+    bool         refused_more_seen;
     metric  *m_let_go_ended;
     metric  *m_let_go_deleted;
     char    *keep_first;
@@ -1237,6 +1257,54 @@ uint32_t podcache_namespace_count(const podcache *pc)
     return pc->ns_count;
 }
 
+static void refused_said(podcache *pc)
+{
+    metric_set(pc->m_refused_now, pc->refused_count + (pc->refused_more ? 1u : 0u));
+}
+
+/* A pod was refused: one more that is, unless it was already. */
+static void refused_note(podcache *pc, const char *uid, uint64_t rv)
+{
+    uint64_t id = fnv1a64(uid, strlen(uid));
+    for (uint32_t i = 0; i < pc->refused_count; i++) {
+        if (pc->refused[i].id == id) {
+            pc->refused[i].seen = true;
+            pc->refused[i].rv   = rv;
+            return;
+        }
+    }
+    if (pc->refused_count == pc->refused_cap) {
+        uint32_t     cap  = pc->refused_cap ? pc->refused_cap * 2 : 16;
+        refused_pod *more = cap <= PODCACHE_REFUSED_NOTED
+                                ? realloc(pc->refused, cap * sizeof(*more))
+                                : nullptr;
+        if (!more) {
+            pc->refused_more = pc->refused_more_seen = true;
+            refused_said(pc);
+            return;
+        }
+        pc->refused     = more;
+        pc->refused_cap = cap;
+    }
+    pc->refused[pc->refused_count++] = (refused_pod){ .id = id, .rv = rv, .seen = true };
+    refused_said(pc);
+}
+
+/* A pod is held, or is gone: not refused any more, if it was. */
+static void refused_forget(podcache *pc, const char *uid)
+{
+    if (!pc->refused_count)
+        return;
+    uint64_t id = fnv1a64(uid, strlen(uid));
+    for (uint32_t i = 0; i < pc->refused_count; i++) {
+        if (pc->refused[i].id == id) {
+            pc->refused[i] = pc->refused[--pc->refused_count];
+            refused_said(pc);
+            return;
+        }
+    }
+}
+
 bool podcache_put(podcache *pc, const json_value *pod)
 {
     const json_value *meta = json_object_get(pod, "metadata");
@@ -1271,6 +1339,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
             metric_set(pc->m_pods, pc->pod_count);
             if (pc->observer)
                 pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
+            refused_forget(pc, uid);
         }
         return true;
     }
@@ -1300,6 +1369,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
                      pc->max_pods);
         }
         metric_inc(pc->m_refused);
+        refused_note(pc, uid, rv);
         return false;
     }
 
@@ -1519,6 +1589,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
      * files are read, and the ceiling on those holds here too. */
     if (pc->deleted_count > pc->max_pods)
         reap_deleted(pc);
+    refused_forget(pc, uid);
     return true;
 
 no_memory:
@@ -1554,11 +1625,15 @@ void podcache_remove(podcache *pc, const char *uid)
             break;
         }
     }
+    refused_forget(pc, uid);
     reap_deleted(pc);
 }
 
 void podcache_mark_unseen(podcache *pc)
 {
+    for (uint32_t i = 0; i < pc->refused_count; i++)
+        pc->refused[i].seen = false;
+    pc->refused_more_seen = false;
     for (uint32_t i = 0; i <= pc->mask; i++)
         for (pod_entry *e = pc->buckets[i]; e; e = e->next)
             e->seen = false;
@@ -1566,6 +1641,19 @@ void podcache_mark_unseen(podcache *pc)
 
 uint32_t podcache_sweep(podcache *pc, uint64_t below)
 {
+    /* The pods refused, by the rule for the ones held: one the snapshot did
+     * not offer is gone, unless it is newer than the snapshot's author had
+     * read to. */
+    uint32_t still = 0;
+    for (uint32_t i = 0; i < pc->refused_count; i++) {
+        const refused_pod *r = &pc->refused[i];
+        if (r->seen || (r->rv && r->rv >= below))
+            pc->refused[still++] = *r;
+    }
+    pc->refused_count = still;
+    pc->refused_more  = pc->refused_more_seen;
+    refused_said(pc);
+
     uint32_t dropped = 0;
     for (uint32_t i = 0; i <= pc->mask; i++) {
         pod_entry **pp = &pc->buckets[i];
@@ -2091,6 +2179,13 @@ podcache *podcache_new(const podcache_config *cfg)
                        "Pods the cache had no room for: their lines go without their labels.",
                        nullptr),
         nullptr);
+    pc->m_refused_now = metrics_series(
+        metrics_define("logagent_k8s_pods_refused", METRIC_GAUGE,
+                       "Pods there are now that the cache has no room for: their lines go "
+                       "without their labels for as long as they are counted here. Each pod "
+                       "once, from when it is refused until it is deleted or held after all.",
+                       nullptr),
+        nullptr);
     metric_family *let_go = metrics_define(
         "logagent_k8s_pods_let_go_total", METRIC_COUNTER,
         "Pods the cache let go of to make room: an ended one for one that has not ended, or a "
@@ -2162,5 +2257,6 @@ void podcache_free(podcache *pc)
     free(pc->node_buckets);
     free(pc->ip_buckets);
     free(pc->keep_first);
+    free(pc->refused);
     free(pc);
 }

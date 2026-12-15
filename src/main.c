@@ -243,6 +243,7 @@ struct agent {
         metric *cpu_throttled_ms;
         metric *series;
         metric *series_refused;
+        metric *series_refused_now;
         /* What is in force, as a number: the file, and on an agent the
          * override document and the LogConfig one. See document_identity(). */
         metric *config_hash[3];
@@ -2814,6 +2815,7 @@ static void sample_gauges(void *ud)
         metric_set(a->m.cpu_throttled_ms, throttle.throttled_ms);
     }
     metric_set(a->m.series_refused, metrics_series_refused());
+    metric_set(a->m.series_refused_now, metrics_series_refused_now());
     metric_set(a->m.series, metrics_series_held());
     metric_set(a->m.live_bytes, record_live_bytes());
     metric_set(a->m.live_records, record_live_count());
@@ -3136,6 +3138,10 @@ static void register_instruction_metric(agent *a)
 
 static void register_metrics(agent *a)
 {
+    /* The series there can be any number of are the workloads', which carry
+     * their pod: they leave the registry's last places to the series of
+     * sinks and connections a reload may yet add. */
+    metrics_unbounded_by("pod");
     metric_family *build =
         metrics_define("logagent_build_info", METRIC_GAUGE, "Build information, always 1.",
                        "version");
@@ -3281,6 +3287,14 @@ static void register_metrics(agent *a)
                        "having no room for it or for its label values: what it would have "
                        "counted is not counted. Workload metrics on a node of very many "
                        "containers is how it fills.",
+                       nullptr),
+        nullptr);
+    a->m.series_refused_now = metrics_series(
+        metrics_define("logagent_metrics_series_refused", METRIC_GAUGE,
+                       "Series asked for and not made since the registry last had room to "
+                       "give: what they would count is not counted now, and will not be for "
+                       "as long as this is above zero. Whoever was refused asks again when "
+                       "series of workloads, sinks or peers that are gone are retired.",
                        nullptr),
         nullptr);
 

@@ -299,6 +299,11 @@ bool podcache_recalled_only(const podcache *pc, const pod_identity *id);
 
 uint32_t podcache_count(const podcache *pc);
 
+/* How many refused pods the cache notes one by one, to say how many there
+ * are now (logagent_k8s_pods_refused). Past it, it says that there are more
+ * and not how many. */
+static constexpr uint32_t PODCACHE_REFUSED_NOTED = 1024;
+
 /* Fills in the pod_meta view that route.c and the filters already speak. */
 void podcache_pod_meta(podcache *pc, pod_meta *out);
 

@@ -1711,7 +1711,7 @@
     {
       "type": "timeseries",
       "title": "Written and not read yet",
-      "description": "Bytes that are in the files being read and have not been turned into records: how far behind the agents are. Near zero on a node that keeps up, apart from the moment between a line being written and being read.\n\nA value that stays, or grows, is an agent that is behind -- a sink that takes nothing stops the reading -- and its size against the kubelet's rotation, five files of 10 MB a container by default, is how long there is before lines are rotated away unread. `LogagentBacklogGrowing` reads this.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Bytes that are in the files being read and have not been turned into records: how far behind the agents are. Near zero on a node that keeps up, apart from the moment between a line being written and being read.\n\nA value that stays, or grows, is an agent that is behind -- a sink that takes nothing stops the reading -- and its size against the kubelet's rotation, five files of 10 MB a container by default, is how long there is before lines are rotated away unread. `LogagentBacklog` reads this.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -7074,7 +7074,7 @@
     {
       "type": "timeseries",
       "title": "The pod cache out of room",
-      "description": "`pods refused` -- pods the cache had no room for, past `enrich.kubernetes.max_pods`: their lines are delivered without their labels, and a rule that asks about a label does not match them. `LogagentPodCacheFull` reads this.\n\n`let go` -- pods given up to make room: `ended`, a finished pod for one that has not ended, whose files keep their labels; `deleted`, a deleted pod past `max_pods` of them whose files were still being read, and are read on without.\n\n`labels and annotations cut` -- pairs left out of a pod's entry because it had more than fit; a rule naming a key that was cut does not match.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "`pods refused now` -- pods there are that the cache has no room for, past `enrich.kubernetes.max_pods`: their lines are delivered without their labels, and a rule that asks about a label does not match them, for as long as the line is above zero. `LogagentPodCacheFull` reads this. `pods refused` is the refusals as they happen: one when a pod is first offered, and one each time it is offered again.\n\n`let go` -- pods given up to make room: `ended`, a finished pod for one that has not ended, whose files keep their labels; `deleted`, a deleted pod past `max_pods` of them whose files were still being read, and are read on without.\n\n`labels and annotations cut` -- pairs left out of a pod's entry because it had more than fit; a rule naming a key that was cut does not match.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -7100,6 +7100,11 @@
           "refId": "C",
           "expr": "sum(rate(logagent_k8s_metadata_cut_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "labels and annotations cut"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(logagent_k8s_pods_refused{node=~\"$node\"})",
+          "legendFormat": "pods refused now"
         }
       ],
       "fieldConfig": {
@@ -11270,7 +11275,7 @@
     {
       "type": "stat",
       "title": "Metric series refused",
-      "description": "Times, over the time range shown, a series was asked for and could not be made because the registry was full. What it would have counted is not counted: the panels by container read low for the containers that came last.\n\nZero is the good state.\n\n_Per process: agents and control plane._",
+      "description": "`missing now` -- series asked for and not made since a registry last had room to give: what they would count is not counted for as long as this is above zero, and the panels by container read low for the containers that came last. `LogagentMetricsIncomplete` reads this.\n\n`refused in the range` -- the times, over the time range shown, a series was asked for and could not be made: one when it is first asked for, and one each time room was given back and there was still none for it.\n\nZero is the good state.\n\n_Per process: agents and control plane._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -11314,7 +11319,7 @@
           "values": false
         },
         "orientation": "auto",
-        "textMode": "auto",
+        "textMode": "value_and_name",
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto"
@@ -11322,8 +11327,14 @@
       "targets": [
         {
           "refId": "A",
+          "expr": "sum(logagent_metrics_series_refused{node=~\"$node\"}) or vector(0)",
+          "legendFormat": "missing now",
+          "instant": true
+        },
+        {
+          "refId": "B",
           "expr": "sum(increase(logagent_metrics_series_refused_total{node=~\"$node\"}[$__range])) or vector(0)",
-          "legendFormat": "",
+          "legendFormat": "refused in the range",
           "instant": true
         }
       ],

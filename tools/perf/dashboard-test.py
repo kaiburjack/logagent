@@ -64,6 +64,7 @@ def well():
             w[s('logagent_pushed_document_refused', p, 'document="%s"' % document)] = FLAT0
         w[s('logagent_loop_stalled_ms_total', p)] = FLAT0
         w[s('logagent_metrics_series_refused_total', p)] = FLAT0
+        w[s('logagent_metrics_series_refused', p)] = FLAT0
         w[s('logagent_sandbox_info', p, 'layer="landlock", state="in_force"')] = '1+0x120'
         w[s('logagent_sandbox_info', p, 'layer="seccomp", state="off"')] = '1+0x120'
     for p in ('a', 'b'):
@@ -103,6 +104,7 @@ def well():
     w[s('logagent_cp_logconfig_stale_seconds', 'c')] = '10+0x120'
     w[s('logagent_cp_logconfig_available', 'c')] = '1+0x120'
     w[s('logagent_k8s_pods_refused_total', 'c')] = FLAT0
+    w[s('logagent_k8s_pods_refused', 'c')] = FLAT0
     w[s('logagent_cp_connects_denied_total', 'c', 'cause="token"')] = FLAT0
     w[s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"')] = FLAT0
     w[s('logagent_cp_logconfigs_rejected', 'c')] = FLAT0
@@ -153,7 +155,10 @@ CASES = [
      [], ['Unread backlog']),
     ('a backlog that grows',
      {s('logagent_unread_bytes', 'a'): '%d+%dx120' % (70 * MIB, MIB)},
-     ['BacklogGrowing'], ['Unread backlog']),
+     ['Backlog'], ['Unread backlog']),
+    ('a backlog that has stopped growing',
+     {s('logagent_unread_bytes', 'a'): '%d+0x120' % (200 * MIB)},
+     ['Backlog'], ['Unread backlog']),
     ('a destination that is down',
      {s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="server"'): ALL_OF_IT,
       s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="batch"'): FLAT0,
@@ -181,7 +186,8 @@ CASES = [
      {s('logagent_loop_stalled_ms_total', 'a'): '0+3000x120'},
      ['Stalled'], ['Processes/unwell']),
     ('a metrics registry with no room',
-     {s('logagent_metrics_series_refused_total', 'a'): RISING},
+     {s('logagent_metrics_series_refused_total', 'a'): '34+0x120',
+      s('logagent_metrics_series_refused', 'a'): '34+0x120'},
      ['MetricsIncomplete'], ['Processes/unwell']),
     ('a sandbox layer that is not there',
      {s('logagent_sandbox_info', 'a', 'layer="seccomp", state="off"'): None,
@@ -213,7 +219,8 @@ CASES = [
       s('logagent_k8s_namespace_lists_total', 'a'): FLAT0},
      ['NamespacesNotRead'], ['Metadata trouble']),
     ('a pod cache with no room',
-     {s('logagent_k8s_pods_refused_total', 'c'): RISING},
+     {s('logagent_k8s_pods_refused_total', 'c'): '3+0x120',
+      s('logagent_k8s_pods_refused', 'c'): '3+0x120'},
      ['PodCacheFull'], ['Metadata trouble']),
     ('a control plane that refuses agents',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="token"'): RISING},

@@ -114,6 +114,24 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace);
 size_t   metrics_series_held(void);
 uint64_t metrics_series_refused(void);
 
+/* The refusals since the registry last gave room back -- since
+ * metrics_epoch() last moved, which is when whoever was refused asks again.
+ * A refusal is a moment and what was refused is missing for as long as
+ * there is no room: above nothing, something asked for is not there now. */
+uint64_t metrics_series_refused_now(void);
+
+/* The series there is room for in all. */
+size_t metrics_series_capacity(void);
+
+/* The series a process can have any number of are the ones that carry this
+ * label -- a node's workloads, by their pod -- and they leave the table's
+ * last METRICS_SERIES_KEPT_FREE places to every other series. A sink or a
+ * connection takes its series once, as it is made, and one made while the
+ * workloads had filled the table would count nothing for as long as it
+ * lives. Not said, no places are kept. Until metrics_reset(). */
+static constexpr unsigned METRICS_SERIES_KEPT_FREE = 256;
+void                      metrics_unbounded_by(const char *label_key);
+
 /* Counters are exported modulo this.
  *
  * Prometheus stores every sample as a float64, whose mantissa is 53 bits: it

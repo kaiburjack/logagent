@@ -79,7 +79,7 @@ case('a destination slower than the node writes',
              'logagent_unread_bytes{pod="a"}': BEHIND}), '30m',
      {'LogagentSinkSlow': [{'pod': 'a', 'sink': 'loki'}],
       'LogagentLogsLate': [{'pod': 'a', 'sink': 'loki'}],
-      'LogagentBacklogGrowing': [{'pod': 'a'}]})
+      'LogagentBacklog': [{'pod': 'a'}]})
 case('records late behind a destination that asks for less',
      merged(wait('a', 'loki', throttled=0.7, request=0.2, batch=0.02),
             {'logagent_sink_delay_seconds{pod="a", sink="loki"}': '400+0x40'}), '30m',
@@ -92,26 +92,30 @@ case('a backlog behind two sinks that are full',
      {'logagent_unread_bytes{pod="a"}': BEHIND,
       'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0.75),
       'logagent_sink_full_ms_total{pod="a", sink="es"}': ms(0.6)}, '30m',
-     {'LogagentBacklogGrowing': [{'pod': 'a'}]})
+     {'LogagentBacklog': [{'pod': 'a'}]})
 case('a backlog behind the CPU limit',
      {'logagent_unread_bytes{pod="a"}': BEHIND,
       'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0),
       'logagent_cgroup_cpu_periods_total{pod="a"}': '0+600x40',
       'logagent_cgroup_cpu_throttled_periods_total{pod="a"}': '0+300x40',
       'logagent_cpu_ms_total{pod="a"}': ms(0.5)}, '30m',
-     {'LogagentBacklogGrowing': [{'pod': 'a'}]})
+     {'LogagentBacklog': [{'pod': 'a'}]})
 case('a backlog behind an agent that uses its whole core',
      {'logagent_unread_bytes{pod="a"}': BEHIND,
       'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0),
       'logagent_cgroup_cpu_periods_total{pod="a"}': '0+0x40',
       'logagent_cgroup_cpu_throttled_periods_total{pod="a"}': '0+0x40',
       'logagent_cpu_ms_total{pod="a"}': ms(0.97)}, '30m',
-     {'LogagentBacklogGrowing': [{'pod': 'a'}]})
+     {'LogagentBacklog': [{'pod': 'a'}]})
+case('a backlog that has stopped growing',
+     {'logagent_unread_bytes{pod="a"}': '%d+0x40' % (200 * MIB),
+      'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0.75)}, '30m',
+     {'LogagentBacklog': [{'pod': 'a'}]})
 case('a backlog nothing here accounts for',
      {'logagent_unread_bytes{pod="a"}': BEHIND,
       'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0),
       'logagent_cpu_ms_total{pod="a"}': ms(0.05)}, '30m',
-     {'LogagentBacklogGrowing': [{'pod': 'a'}]})
+     {'LogagentBacklog': [{'pod': 'a'}]})
 
 
 # The watches: what a process that has heard nothing says its requests fail
@@ -253,7 +257,8 @@ for document in ('overrides', 'logconfig'):
          '30m',
          {'LogagentPushedRulesRefused': [{'namespace': 'logs', 'document': document}]})
 case('a metrics registry with no room',
-     {'logagent_metrics_series_refused_total{pod="a"}': '0+3x40'}, '20m',
+     {'logagent_metrics_series_refused_total{pod="a"}': '0+0x5 34+0x35',
+      'logagent_metrics_series_refused{pod="a"}': '0+0x5 34+0x35'}, '30m',
      {'LogagentMetricsIncomplete': [{'pod': 'a'}]})
 
 

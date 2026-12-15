@@ -390,17 +390,21 @@ data:
                 {{- end }}
 
           # A cache with no room for a pod: its lines are delivered, without its
-          # labels, and a rule that asks about one does not match them.
+          # labels, and a rule that asks about one does not match them -- for as
+          # long as the pod is there and not held. A refusal is counted when the
+          # pod is offered; the cache says how many pods it is refusing now, and
+          # this is that number.
           - alert: LogagentPodCacheFull
-            expr: sum by (pod) (increase(logagent_k8s_pods_refused_total[15m])) > 0
+            expr: logagent_k8s_pods_refused > 0
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} has no room for {{ $value | humanize }} pods in its cache"
               description: >-
                 More pods than enrich.kubernetes.max_pods. The ones left out are read and
                 delivered without their labels and annotations, so label-derived fields
-                are missing and rules that ask about a label do not match their lines.
-                Raise max_pods; on a control plane the default is already 32768.
+                are missing and rules that ask about a label do not match their lines,
+                for as long as those pods are there. Raise max_pods; on a control plane
+                the default is already 32768.
       # Whether what the containers write gets where it is going. The rules
       # above are about the agent's picture of the cluster; these are about
       # the records: lost, late, piling up unread, or no longer safe across a
@@ -578,7 +582,7 @@ data:
                 This sink's queue was full for {{ $value | humanizePercentage }} of the last
                 fifteen minutes with requests out and nothing failing: the destination
                 answers, and reading on this node waits for it. The node falls behind
-                (LogagentBacklogGrowing) for as long as its containers write this much.
+                (LogagentBacklog) for as long as its containers write this much.
                 What helps, in the sink's settings: more requests at once
                 (batches_in_flight), larger ones (batch_entries, batch_bytes, Loki's
                 max_push_bytes), compression on a slow link; or a destination with more
@@ -615,19 +619,28 @@ data:
 
           # Lines written and not read. A backlog that keeps growing ends with the
           # kubelet rotating the oldest of it away unread -- five files of 10 MB a
-          # container by default. The description says what holds the reading
-          # back: a sink whose queue was full most of the last fifteen minutes;
-          # else the container's CPU limit, where it stopped the process in a
-          # quarter of its periods; else the one core a process has.
-          - alert: LogagentBacklogGrowing
-            expr: logagent_unread_bytes > 64 * 1024 * 1024 and deriv(logagent_unread_bytes[15m]) > 0
+          # container by default -- and one that has stopped growing is lines that
+          # arrive late until it is read: the agent is behind for as long as the
+          # backlog is there, and that is what is said, with whether it grows. The
+          # description says what holds the reading back: a sink whose queue was
+          # full most of the last fifteen minutes; else the container's CPU limit,
+          # where it stopped the process in a quarter of its periods; else the
+          # one core a process has.
+          - alert: LogagentBacklog
+            expr: logagent_unread_bytes > 64 * 1024 * 1024
             for: 15m
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} is {{ $value | humanize1024 }}B behind and falling further"
+              summary: "{{ $labels.pod }} is {{ $value | humanize1024 }}B behind{{ if printf \"deriv(logagent_unread_bytes{pod=%q}[15m]) > 0\" $labels.pod | query }} and falling further{{ else }} and has not caught up{{ end }}"
               description: >-
+                {{ if printf "deriv(logagent_unread_bytes{pod=%q}[15m]) > 0" $labels.pod | query -}}
                 The containers on this node write faster than the agent delivers, and past
                 the kubelet's rotation lines are lost unread.
+                {{- else -}}
+                The agent fell this far behind what the containers on this node write and
+                is not falling further, but what it has not read arrives late until it
+                has, and past the kubelet's rotation lines are lost unread.
+                {{- end }}
                 {{ $full := printf "sort_desc(sum by (sink) (rate(logagent_sink_full_ms_total{pod=%q}[15m])) / 1000 > 0.5)" $labels.pod | query -}}
                 {{ $limit := printf "sum(rate(logagent_cgroup_cpu_throttled_periods_total{pod=%q}[15m])) / sum(rate(logagent_cgroup_cpu_periods_total{pod=%q}[15m])) > 0.25" $labels.pod $labels.pod | query -}}
                 {{ $core := printf "sum(rate(logagent_cpu_ms_total{pod=%q}[15m])) / 1000 > 0.9" $labels.pod | query -}}
@@ -994,19 +1007,23 @@ data:
 
           # A registry with no room: what a series that could not be made would
           # have counted is not counted, so the numbers of new workloads are
-          # missing from every dashboard and alert.
+          # missing from every dashboard and alert -- for as long as there is no
+          # room. A refusal is counted once, and whoever was refused asks again
+          # when the registry gives room back: this is what it has refused since
+          # it last did.
           - alert: LogagentMetricsIncomplete
-            expr: increase(logagent_metrics_series_refused_total[15m]) > 0
+            expr: logagent_metrics_series_refused > 0
             labels: {severity: warning}
             annotations:
               summary: "{{ $labels.pod }} has no room for {{ $value | humanize }} metric series"
               description: >-
                 The process could not make series it was asked for, and what they would
-                have counted is not counted: its metrics are incomplete, and what is
-                missing is whatever came last -- new pods' lines, records and drops with
-                enrich.workload_metrics on. Logs are delivered as before. On a node of
-                very many containers turn enrich.workload_metrics off, or see
-                logagent_metrics_series for how many are held.
+                count is not counted for as long as it has no room for them: its metrics
+                are incomplete, and what is missing is whatever came last -- new pods'
+                lines, records and drops with enrich.workload_metrics on. Logs are
+                delivered as before. On a node of very many containers turn
+                enrich.workload_metrics off, or see logagent_metrics_series for how many
+                are held.
 
       # Configuration that is written down and not what is running.
       - name: logagent-configuration

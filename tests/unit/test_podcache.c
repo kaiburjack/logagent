@@ -460,6 +460,167 @@ static bool count_visit(void *ud, const pod_entry *e)
  * and not by its name, it is not a pod any more as far as the count and the
  * walk go, and the generation does not move until it is let go -- at the
  * first deletion or sweep after nothing reads it. */
+/* The pods the cache has no room for, now. */
+static uint64_t refused_now(void)
+{
+    return metric_get(metrics_series(
+        metrics_define("logagent_k8s_pods_refused", METRIC_GAUGE, "", nullptr), nullptr));
+}
+
+/* A pod the cache has no room for goes without its labels for as long as it
+ * exists and the cache is full. The count of the refusal is a moment, and
+ * one more each time the pod is offered again; the cache also says how many
+ * pods are refused now: each of them once, however often it is offered,
+ * until it is deleted or held after all. Room alone does not end it -- the
+ * pod is unknown until it is offered again. */
+static void test_a_refused_pod_is_refused_until_it_is_held_or_gone(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    CHECK_U64(refused_now(), 0);
+
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 0);
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 1);
+
+    /* Offered again, changed: refused and counted again, and still one pod. */
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "2", nullptr, nullptr, nullptr)));
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 2);
+    CHECK_U64(refused_now(), 1);
+    CHECK(!podcache_put(pc, pod(&a, "uid-4", "prod", "d", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+
+    /* One that is held changes, and is no part of it. */
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+
+    /* One of the two is deleted, never having been held. */
+    podcache_remove(pc, "uid-4");
+    CHECK_U64(refused_now(), 1);
+
+    /* A pod that is held is deleted: there is room, and the refused one is as
+     * unknown as it was. */
+    podcache_remove(pc, "uid-1");
+    CHECK_U64(podcache_count(pc), 1);
+    CHECK_U64(refused_now(), 1);
+
+    CHECK(podcache_put(pc, pod(&a, "uid-3", "prod", "c", "3", nullptr, nullptr, nullptr)));
+    CHECK_U64(podcache_count(pc), 2);
+    CHECK_U64(refused_now(), 0);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* A list is all the pods there are: a refused one it does not offer again
+ * is gone, and one it does is refused still -- at no time less so while the
+ * list is read. A snapshot from a source that is behind says nothing of a
+ * pod newer than it had read to. */
+static void test_a_list_settles_which_pods_are_refused(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
+    CHECK(!podcache_put(pc, pod(&a, "uid-4", "prod", "d", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+
+    podcache_mark_unseen(pc);
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+    (void)podcache_sweep(pc, UINT64_MAX);
+    CHECK_U64(refused_now(), 1);
+
+    /* uid-5 is newer than the snapshot's author had read to -- at the
+     * version it was last offered at, not the first; uid-3 is not. */
+    CHECK(!podcache_put(pc, pod(&a, "uid-5", "prod", "e", "50", nullptr, nullptr, nullptr)));
+    CHECK(!podcache_put(pc, pod(&a, "uid-5", "prod", "e", "500", nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 2);
+    podcache_mark_unseen(pc);
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    (void)podcache_sweep(pc, 100);
+    CHECK_U64(refused_now(), 1);
+
+    podcache_mark_unseen(pc);
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    (void)podcache_sweep(pc, UINT64_MAX);
+    CHECK_U64(refused_now(), 0);
+    CHECK_U64(podcache_count(pc), 2);
+
+    /* One refused with no version to hold against a watermark goes with any
+     * snapshot that does not offer it, as a held pod without one does. */
+    CHECK(!podcache_put(pc, pod(&a, "uid-6", "prod", "f", nullptr, nullptr, nullptr, nullptr)));
+    CHECK_U64(refused_now(), 1);
+    podcache_mark_unseen(pc);
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    (void)podcache_sweep(pc, 0);
+    CHECK_U64(refused_now(), 0);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* More pods refused than the cache keeps a note of are still some: what it
+ * says does not fall to nothing because it lost count. */
+static void test_refused_pods_past_what_is_noted_are_still_said(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 22);
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 1 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+
+    CHECK(podcache_put(pc, pod(&a, "uid-held", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    char uid[32];
+    for (unsigned i = 0; i < PODCACHE_REFUSED_NOTED + 40; i++) {
+        snprintf(uid, sizeof(uid), "uid-r%u", i);
+        CHECK(!podcache_put(pc, pod(&a, uid, "prod", "r", "1", nullptr, nullptr, nullptr)));
+    }
+    CHECK(refused_now() >= PODCACHE_REFUSED_NOTED);
+
+    /* Every one that was noted is deleted: the ones that were not are still
+     * there, and still said. */
+    for (unsigned i = 0; i < PODCACHE_REFUSED_NOTED; i++) {
+        snprintf(uid, sizeof(uid), "uid-r%u", i);
+        podcache_remove(pc, uid);
+    }
+    CHECK(refused_now() >= 1);
+
+    /* A list without them is the end of it. */
+    podcache_mark_unseen(pc);
+    CHECK(podcache_put(pc, pod(&a, "uid-held", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    (void)podcache_sweep(pc, UINT64_MAX);
+    CHECK_U64(refused_now(), 0);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
 {
     arena a;
@@ -1213,6 +1374,57 @@ static void test_a_recalled_pod_listed_behind_is_a_pod_again(void)
     podcache_remove(pc, UUID_B);
     CHECK(podcache_put(pc, pod(&a, UUID_B, "prod", "web-1", "8", nullptr, nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 1);
+
+    podcache_free(pc);
+    arena_free(&a);
+    metrics_reset();
+}
+
+/* A pod recalled after a restart and offered while the cache is full is
+ * refused, as any pod is, and is still answered for by its UID. When there
+ * is room and a snapshot lists it -- at an older version than the one
+ * written down -- it is a pod again, and not a refused one. */
+static void test_a_recalled_pod_refused_is_not_once_it_is_a_pod_again(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache       *before = fresh(false);
+    podcache_config cfg    = { .max_labels_per_pod = 8, .max_pods = 2 };
+    podcache       *pc     = podcache_new(&cfg);
+    CHECK(before && pc);
+    if (!before || !pc) {
+        podcache_free(before);
+        podcache_free(pc);
+        arena_free(&a);
+        return;
+    }
+    CHECK(podcache_put(before, pod(&a, UUID_A, "prod", "web-0", "5", "{\"app\":\"a\"}", nullptr,
+                                   nullptr)));
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(before, &saved) == 0);
+    podcache_free(before);
+
+    podcache_set_in_use(pc, files_read, nullptr);
+    g_read = true;
+    CHECK_U64(podcache_recall(pc, saved.p, saved.len), 1);
+    buf_free(&saved);
+    CHECK_U64(podcache_count(pc), 0);
+
+    CHECK(podcache_put(pc, pod(&a, "uid-other", "prod", "other", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-more", "prod", "more", "1", nullptr, nullptr, nullptr)));
+    CHECK(!podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "7", "{\"app\":\"a\"}", nullptr,
+                                nullptr)));
+    CHECK_U64(refused_now(), 1);
+
+    /* Room: the recalled pod is still held by its UID alone, and refused. */
+    podcache_remove(pc, "uid-other");
+    CHECK_U64(podcache_count(pc), 1);
+    CHECK_U64(refused_now(), 1);
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "3", "{\"app\":\"a\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(podcache_count(pc), 2);
+    CHECK_U64(refused_now(), 0);
 
     podcache_free(pc);
     arena_free(&a);
@@ -2722,6 +2934,14 @@ void suite_podcache(void)
              test_a_shared_address_is_settled_by_the_named_node);
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
     test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
+    test_run("podcache/a-refused-pod-is-refused-until-it-is-held-or-gone",
+             test_a_refused_pod_is_refused_until_it_is_held_or_gone);
+    test_run("podcache/a-list-settles-which-pods-are-refused",
+             test_a_list_settles_which_pods_are_refused);
+    test_run("podcache/refused-pods-past-what-is-noted-are-still-said",
+             test_refused_pods_past_what_is_noted_are_still_said);
+    test_run("podcache/a-recalled-pod-refused-is-not-once-it-is-a-pod-again",
+             test_a_recalled_pod_refused_is_not_once_it_is_a_pod_again);
     test_run("podcache/metadata-bytes-are-capped", test_metadata_bytes_are_capped);
     test_run("podcache/deleted-pod-kept-while-read",
              test_a_deleted_pod_is_kept_while_its_files_are_read);

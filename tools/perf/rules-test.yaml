@@ -358,6 +358,38 @@ tests:
           - labels: 'ALERTS{alertname="LogagentLogConfigLeftOut", alertstate="firing", namespace="logs", severity="warning"}'
             value: 1
 
+  # An agent that is behind is said to be for as long as it is: a fell
+  # behind for twenty minutes and has stayed there since, d is working off
+  # what it was behind by, and both are still told an hour on. b is behind
+  # by less than is worth a word, and c was for ten minutes.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '0+10485760x20 209715200+0x70'
+      - series: 'logagent_unread_bytes{pod="b"}'
+        values: '20971520+0x90'
+      - series: 'logagent_unread_bytes{pod="c"}'
+        values: '0+0x5 104857600+0x10 0+0x70'
+      - series: 'logagent_unread_bytes{pod="d"}'
+        values: '314572800-1048576x90'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentBacklog", alertstate="firing"}
+        eval_time: 12m
+      - expr: ALERTS{alertname="LogagentBacklog", alertstate="firing"}
+        eval_time: 24m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentBacklog", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentBacklog", alertstate="firing", pod="d", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentBacklog", alertstate="firing"}
+        eval_time: 70m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentBacklog", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentBacklog", alertstate="firing", pod="d", severity="warning"}'
+            value: 1
+
   # A control plane that keeps refusing, and one that refused an agent once;
   # a pod cache with no room.
   - interval: 1m
@@ -368,8 +400,13 @@ tests:
         values: '0+0x5 1+0x25'
       - series: 'logagent_cp_connects_denied_total{pod="cp-2", cause="unknown_pod"}'
         values: '0+0x5 1+0x25'
+      # Four pods refused at the fifth minute, counted then and not since,
+      # and without their labels for as long as they are there: three of
+      # them an hour later, and none from the seventieth minute.
       - series: 'logagent_k8s_pods_refused_total{pod="a"}'
-        values: '0+0x5 4+0x25'
+        values: '0+0x5 4+0x85'
+      - series: 'logagent_k8s_pods_refused{pod="a"}'
+        values: '0+0x5 4+0x40 3+0x23 0+0x20'
     promql_expr_test:
       - expr: ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing"}
         eval_time: 20m
@@ -381,6 +418,13 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="LogagentPodCacheFull", alertstate="firing", pod="a", severity="warning"}'
             value: 1
+      - expr: ALERTS{alertname="LogagentPodCacheFull", alertstate="firing"}
+        eval_time: 65m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentPodCacheFull", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentPodCacheFull"}
+        eval_time: 75m
 
   # Namespaces: a watch that never listed and is refused -- by its role,
   # whatever failed twice besides -- one that listed and went quiet with
@@ -554,10 +598,21 @@ tests:
         values: '1+0x20'
       - series: 'logagent_config_reload_refused{pod="c", cause="invalid"}'
         values: '0+0x20'
+      # Series refused at the fifth minute and counted then: missing for as
+      # long as the registry has no room, which for a is past the hour. c
+      # was refused some too, and had room again ten minutes later.
       - series: 'logagent_metrics_series_refused_total{pod="a"}'
-        values: '0+3x20'
+        values: '0+0x5 34+0x85'
+      - series: 'logagent_metrics_series_refused{pod="a"}'
+        values: '0+0x5 34+0x85'
       - series: 'logagent_metrics_series_refused_total{pod="b"}'
-        values: '0+0x20'
+        values: '0+0x90'
+      - series: 'logagent_metrics_series_refused{pod="b"}'
+        values: '0+0x90'
+      - series: 'logagent_metrics_series_refused_total{pod="c"}'
+        values: '0+0x5 17+0x85'
+      - series: 'logagent_metrics_series_refused{pod="c"}'
+        values: '0+0x5 17+0x9 0+0x75'
     promql_expr_test:
       - expr: ALERTS{alertname="LogagentPositionsNotWritten", alertstate="firing"}
         eval_time: 12m
@@ -583,6 +638,13 @@ tests:
             value: 1
       - expr: ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing"}
         eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing", pod="c", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing"}
+        eval_time: 70m
         exp_samples:
           - labels: 'ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing", pod="a", severity="warning"}'
             value: 1

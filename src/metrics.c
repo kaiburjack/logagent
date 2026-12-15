@@ -31,6 +31,16 @@ static bool          g_intern_full_reported;
  * metrics_series_held(). */
 static size_t        g_series_held;
 static uint64_t      g_series_refused;
+/* And those refused since room was last given back, and the label whose
+ * series leave the last places free: see metrics.h. */
+static uint64_t      g_series_refused_now;
+static const char   *g_unbounded_key;
+
+static void refused_one(void)
+{
+    g_series_refused++;
+    g_series_refused_now++;
+}
 
 /* Series are found through an index on their family and label values: open
  * addressing over twice the series table, so it is never more than half
@@ -184,6 +194,7 @@ metric_family *metrics_definev(const char *name, metric_kind kind, const char *h
     }
     if (g_family_count == METRICS_MAX_FAMILIES) {
         log_error("metrics: family table full, dropping %s", name);
+        refused_one();
         return nullptr;
     }
     if (label_count > METRIC_MAX_LABELS)
@@ -238,18 +249,26 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             return m;
     }
 
-    /* Past the slots ever used, or one a sweep gave back once those ran out. */
+    /* Past the slots ever used, or one a sweep gave back once those ran out
+     * -- and for a series there can be any number of, neither of them once
+     * only the places kept for the others are left. */
+    bool kept_out = g_unbounded_key && g_series_held + METRICS_SERIES_KEPT_FREE >= METRICS_MAX_SERIES;
+    for (unsigned i = 0; kept_out && i <= family->label_count; i++)
+        if (i == family->label_count)
+            kept_out = false;
+        else if (strcmp(family->label_keys[i], g_unbounded_key) == 0)
+            break;
     metric *m     = nullptr;
-    bool    fresh = g_series_count < METRICS_MAX_SERIES;
+    bool    fresh = !kept_out && g_series_count < METRICS_MAX_SERIES;
     if (fresh)
         m = &g_series[g_series_count];
-    else
+    else if (!kept_out)
         for (size_t i = 0; i < METRICS_MAX_SERIES && !m; i++)
             if (g_series[i].family == SERIES_FREE)
                 m = &g_series[i];
 
     if (!m) {
-        g_series_refused++;
+        refused_one();
         /* Once, not per call: the caller is on a hot path and the log has a
          * rate limiter it would otherwise spend its whole budget on. */
         if (!g_series_full_reported) {
@@ -283,7 +302,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             memset(m, 0, sizeof(*m));
             if (!fresh)
                 m->family = SERIES_FREE;
-            g_series_refused++;
+            refused_one();
             return nullptr;
         }
     }
@@ -562,6 +581,21 @@ uint64_t metrics_series_refused(void)
     return g_series_refused;
 }
 
+uint64_t metrics_series_refused_now(void)
+{
+    return g_series_refused_now;
+}
+
+size_t metrics_series_capacity(void)
+{
+    return METRICS_MAX_SERIES;
+}
+
+void metrics_unbounded_by(const char *label_key)
+{
+    g_unbounded_key = label_key;
+}
+
 size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
 {
     bool lost    = g_kept_short;
@@ -613,6 +647,7 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
         index_rebuild();
         interned_reclaim();
         g_epoch++;
+        g_series_refused_now   = 0;
         g_series_full_reported = false;
         g_intern_full_reported = false;
     }
@@ -640,6 +675,8 @@ void metrics_reset(void)
     g_family_count         = 0;
     g_series_held          = 0;
     g_series_refused       = 0;
+    g_series_refused_now   = 0;
+    g_unbounded_key        = nullptr;
     g_series_full_reported = false;
     g_epoch++;
     g_intern_full_reported = false;

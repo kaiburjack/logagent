@@ -6482,6 +6482,75 @@ static bool cgroup_cpu_periods(unsigned long long *periods)
     return found;
 }
 
+/* A node whose workloads' series fill the registry: the agent says that
+ * series are missing for as long as they are -- a number that is there at a
+ * second look, with nothing more refused in between -- and the workloads
+ * have not taken the registry's last places. A sink that a reload adds then
+ * takes its series as it starts, and counts what it is given. */
+static void scenario_a_full_registry_is_said_and_leaves_room_for_a_new_sink(void)
+{
+    enum { WORKLOADS = 280 };
+    env e;
+    env_init(&e);
+    char *log[WORKLOADS];
+    for (int i = 0; i < WORKLOADS; i++) {
+        char pod[24], uid[40];
+        snprintf(pod, sizeof(pod), "w-%03d", i);
+        snprintf(uid, sizeof(uid), "5a0c1f2e-0000-4000-8000-%012d", i);
+        log[i] = it_make_container_dir(e.root, "prod", pod, uid, "app", "0.log");
+    }
+    char second[PATH_MAX];
+    snprintf(second, sizeof(second), "%s/second.ndjson", e.root);
+
+    static const char HEAD[] = "input:\n"
+                               "  start_position: beginning\n"
+                               "enrich:\n"
+                               "  workload_metrics: true\n";
+    env_config(&e,
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               HEAD, e.out);
+    env_start_config(&e);
+    for (int i = 0; i < WORKLOADS; i++)
+        write_lines(log[i], 1, "one of very many");
+    CHECK(expect_lines(&e, WORKLOADS, 20000));
+
+    unsigned long long missing = metric_now(e.port, "logagent_metrics_series_refused");
+    unsigned long long held    = metric_now(e.port, "logagent_metrics_series");
+    CHECK(missing > 0);
+    CHECK(held >= 4096 - 256 && held < 4096 - 128);
+    CHECK(metric_now(e.port, "logagent_metrics_series_refused_total") >= missing);
+
+    env_config(&e,
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: second, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out, second] }\n",
+               HEAD, e.out, second);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    write_lines(log[0], 3, "after the reload");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"second\"}", 3, 8000));
+    it_wait_settled(second, 300, 4000);
+    it_lines l = it_read_lines(second);
+    CHECK_U64(l.count, 3);
+    it_free_lines(&l);
+
+    /* Missing still: nothing has gone from the node, so nothing was given
+     * back, and nobody was refused again. */
+    CHECK_U64(metric_now(e.port, "logagent_metrics_series_refused"), missing);
+
+    env_stop(&e);
+    for (int i = 0; i < WORKLOADS; i++)
+        free(log[i]);
+    env_done(&e);
+}
+
 /* What the agent says of its own running is there from its first scrape,
  * and is what happened: the loop's turns go on as it works, a process that
  * has waited has given up the CPU of its own accord and one that has run
@@ -36892,6 +36961,8 @@ int main(int argc, char **argv)
     test_run("phase accounting adds up", scenario_phase_accounting);
     test_run("time not running is counted as stalled", scenario_loop_stall_is_counted);
     test_run("the agent says how it runs", scenario_the_agent_says_how_it_runs);
+    test_run("a full registry is said and leaves room for a new sink",
+             scenario_a_full_registry_is_said_and_leaves_room_for_a_new_sink);
     test_run("the configuration in force is a number",
              scenario_the_configuration_in_force_is_a_number);
     test_run("error kind: a name that gives no address", scenario_error_kind_resolve);

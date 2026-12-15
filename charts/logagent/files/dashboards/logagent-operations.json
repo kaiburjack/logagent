@@ -333,7 +333,7 @@
       "id": 5,
       "type": "stat",
       "title": "Unread backlog",
-      "description": "Bytes written to log files and not read yet, on the agent furthest behind. Near zero on a node that keeps up. Amber from 16 MiB; **red from 64 MiB, where `LogagentBacklogGrowing` begins**: at the kubelet's default of five files of 10 MiB a container, lines are then close to being rotated away unread.",
+      "description": "Bytes written to log files and not read yet, on the agent furthest behind. Near zero on a node that keeps up. Amber from 16 MiB; **red from 64 MiB, where `LogagentBacklog` begins**: at the kubelet's default of five files of 10 MiB a container, lines are then close to being rotated away unread.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -535,7 +535,7 @@
       "id": 8,
       "type": "stat",
       "title": "Processes",
-      "description": "Agents and control-plane replicas reporting, and how many of them are unwell. **Reporting should be one a node, plus the control plane's replicas: a node whose agent is not running shows nowhere else on this page.** Unwell is a process that started three times in half an hour (`LogagentRestarting`), was not running for more than ten seconds of the last ten minutes (`LogagentStalled`), runs without a sandbox layer it was asked to have (`LogagentSandboxUnavailable`), or had no room for metric series it was asked for in the last fifteen minutes, so that what it reports here is incomplete (`LogagentMetricsIncomplete`).",
+      "description": "Agents and control-plane replicas reporting, and how many of them are unwell. **Reporting should be one a node, plus the control plane's replicas: a node whose agent is not running shows nowhere else on this page.** Unwell is a process that started three times in half an hour (`LogagentRestarting`), was not running for more than ten seconds of the last ten minutes (`LogagentStalled`), runs without a sandbox layer it was asked to have (`LogagentSandboxUnavailable`), or has no room for metric series it was asked for, so that what it reports here is incomplete for as long (`LogagentMetricsIncomplete`).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -554,7 +554,7 @@
         },
         {
           "refId": "B",
-          "expr": "count((max by (pod) (changes(logagent_start_time_seconds{node=~\"$node\"}[30m])) >= 3)\n    or (sum by (pod) (increase(logagent_loop_stalled_ms_total{node=~\"$node\"}[10m])) / 1000 > 10)\n    or (max by (pod) (logagent_loop_stalled_ms_total{node=~\"$node\"}\n          - last_over_time(logagent_loop_stalled_ms_total{node=~\"$node\"}[1h] offset 10m)) / 1000 > 10)\n    or (max by (pod) (logagent_sandbox_info{state=\"unavailable\",node=~\"$node\"}) == 1)\n    or (sum by (pod) (increase(logagent_metrics_series_refused_total{node=~\"$node\"}[15m])) > 0)) or vector(0)",
+          "expr": "count((max by (pod) (changes(logagent_start_time_seconds{node=~\"$node\"}[30m])) >= 3)\n    or (sum by (pod) (increase(logagent_loop_stalled_ms_total{node=~\"$node\"}[10m])) / 1000 > 10)\n    or (max by (pod) (logagent_loop_stalled_ms_total{node=~\"$node\"}\n          - last_over_time(logagent_loop_stalled_ms_total{node=~\"$node\"}[1h] offset 10m)) / 1000 > 10)\n    or (max by (pod) (logagent_sandbox_info{state=\"unavailable\",node=~\"$node\"}) == 1)\n    or (max by (pod) (logagent_metrics_series_refused{node=~\"$node\"}) > 0)) or vector(0)",
           "legendFormat": "unwell"
         }
       ],
@@ -642,7 +642,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300\n      and on (pod) max by (pod) (logagent_cp_logconfig_available) == 1)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (sum by (pod) (increase(logagent_k8s_pods_refused_total{node=~\"$node\"}[15m])) > 0)\n    or ((sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)\n      and (sum by (pod) (increase(logagent_cp_connects_denied_total[5m] offset 10m)) > 0))) or vector(0)"
+          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300\n      and on (pod) max by (pod) (logagent_cp_logconfig_available) == 1)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (max by (pod) (logagent_k8s_pods_refused{node=~\"$node\"}) > 0)\n    or ((sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)\n      and (sum by (pod) (increase(logagent_cp_connects_denied_total[5m] offset 10m)) > 0))) or vector(0)"
         }
       ],
       "fieldConfig": {

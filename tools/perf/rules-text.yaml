@@ -361,7 +361,7 @@ tests:
         values: '83886080+1048576x40'
     alert_rule_test:
       - eval_time: 30m
-        alertname: LogagentBacklogGrowing
+        alertname: LogagentBacklog
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
@@ -396,10 +396,10 @@ tests:
               description: >-
                 This sink's queue was full for 75% of the last fifteen minutes with requests out and
                 nothing failing: the destination answers, and reading on this node waits for it. The
-                node falls behind (LogagentBacklogGrowing) for as long as its containers write this
-                much. What helps, in the sink's settings: more requests at once (batches_in_flight),
-                larger ones (batch_entries, batch_bytes, Loki's max_push_bytes), compression on a slow
-                link; or a destination with more capacity. rate(logagent_sink_request_ms_total) over
+                node falls behind (LogagentBacklog) for as long as its containers write this much. What
+                helps, in the sink's settings: more requests at once (batches_in_flight), larger ones
+                (batch_entries, batch_bytes, Loki's max_push_bytes), compression on a slow link; or a
+                destination with more capacity. rate(logagent_sink_request_ms_total) over
                 rate(logagent_sink_requests_total) is how long it takes to answer, and
                 logagent_sink_batches_in_flight how many requests are out at once.
 
@@ -475,7 +475,7 @@ tests:
         values: '0+36000x40'
     alert_rule_test:
       - eval_time: 30m
-        alertname: LogagentBacklogGrowing
+        alertname: LogagentBacklog
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
@@ -503,7 +503,7 @@ tests:
         values: '0+30000x40'
     alert_rule_test:
       - eval_time: 30m
-        alertname: LogagentBacklogGrowing
+        alertname: LogagentBacklog
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
@@ -530,7 +530,7 @@ tests:
         values: '0+58200x40'
     alert_rule_test:
       - eval_time: 30m
-        alertname: LogagentBacklogGrowing
+        alertname: LogagentBacklog
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
@@ -544,6 +544,28 @@ tests:
                 edit rules run on every line, and a route that drops what nobody reads is the cheapest
                 line there is.
 
+  # a backlog that has stopped growing
+  - interval: 1m
+    input_series:
+      - series: 'logagent_unread_bytes{pod="a"}'
+        values: '209715200+0x40'
+      - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
+        values: '0+45000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentBacklog
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is 200MiB behind and has not caught up
+              description: >-
+                The agent fell this far behind what the containers on this node write and is not falling
+                further, but what it has not read arrives late until it has, and past the kubelet's
+                rotation lines are lost unread. What holds the reading back is delivery: the queue of
+                loki was full for 75% of the last fifteen minutes, and reading waits while it is.
+                LogagentSinkFailing or LogagentSinkSlow for that sink says why and what to do.
+
   # a backlog nothing here accounts for
   - interval: 1m
     input_series:
@@ -555,7 +577,7 @@ tests:
         values: '0+3000x40'
     alert_rule_test:
       - eval_time: 30m
-        alertname: LogagentBacklogGrowing
+        alertname: LogagentBacklog
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
@@ -2472,18 +2494,21 @@ tests:
   - interval: 1m
     input_series:
       - series: 'logagent_metrics_series_refused_total{pod="a"}'
-        values: '0+3x40'
+        values: '0+0x5 34+0x35'
+      - series: 'logagent_metrics_series_refused{pod="a"}'
+        values: '0+0x5 34+0x35'
     alert_rule_test:
-      - eval_time: 20m
+      - eval_time: 30m
         alertname: LogagentMetricsIncomplete
         exp_alerts:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a has no room for 45 metric series
+                a has no room for 34 metric series
               description: >-
-                The process could not make series it was asked for, and what they would have counted is
-                not counted: its metrics are incomplete, and what is missing is whatever came last --
-                new pods' lines, records and drops with enrich.workload_metrics on. Logs are delivered
-                as before. On a node of very many containers turn enrich.workload_metrics off, or see
-                logagent_metrics_series for how many are held.
+                The process could not make series it was asked for, and what they would count is not
+                counted for as long as it has no room for them: its metrics are incomplete, and what is
+                missing is whatever came last -- new pods' lines, records and drops with
+                enrich.workload_metrics on. Logs are delivered as before. On a node of very many
+                containers turn enrich.workload_metrics off, or see logagent_metrics_series for how many
+                are held.
