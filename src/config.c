@@ -2867,6 +2867,8 @@ config *config_defaults(void)
     c->security.seccomp  = true;
 
     parse_config_defaults(&c->json);
+    /* As far as a line may be, as config_parse() has it. */
+    c->json.max_line_bytes = c->input.max_line_bytes;
     parse_config_index(&c->json);
 
     c->multiline.dflt = multiline_rule_defaults();

@@ -208,6 +208,18 @@ static void test_defaults(void)
     CHECK(c->json.enabled);
     CHECK(c->multiline.dflt.mode == ML_NONE);
 
+    /* JSON parsing reaches as far as a line may be, with no file as with one
+     * that sets nothing: an agent started without a configuration parses
+     * the lines one started with an empty file does. */
+    CHECK_U64(c->json.max_line_bytes, c->input.max_line_bytes);
+    config *unset = load("# nothing set\n");
+    CHECK(unset != nullptr);
+    if (unset) {
+        CHECK_U64(unset->json.max_line_bytes, c->json.max_line_bytes);
+        CHECK_U64(unset->input.max_line_bytes, c->input.max_line_bytes);
+        config_free(unset);
+    }
+
     /* One stdout sink and a catch-all route: a working agent with no file. */
     CHECK_U64(c->sink_count, 1);
     CHECK_STR(c->sinks[0].name, "stdout");
