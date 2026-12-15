@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "deflate.h"
 #include "dirread.h"
 #include "log.h"
 #include "loop.h"
@@ -405,6 +406,77 @@ static void env_crash(env *v, bool start_at_end)
     env_open(v, start_at_end);
 }
 
+/* The agent is killed and started: the positions as they were last written,
+ * collected as a start collects them before it has a watcher -- the entries
+ * of files that are gone dropped, or moved to the kubelet's compressed
+ * copies where those hold what was not delivered -- and a new watcher over
+ * the same tree. What a sink held went with the process. */
+static void env_crash_and_start(env *v)
+{
+    watcher_free(v->w);
+    checkpoint_close(v->cp);
+    v->nheld = 0;
+    v->cp    = checkpoint_open(v->positions);
+    CHECK(v->cp != nullptr);
+    checkpoint_gc(v->cp, v->pods);
+    checkpoint_owe_later_copies(v->cp);
+    watcher_config cfg = env_cfg(v, false);
+    v->w               = watcher_new(v->loop, &cfg, v->cp, collect, v);
+    CHECK(v->w != nullptr);
+}
+
+/* What the kubelet does with a rotated log at the rotation after its own:
+ * "<path>.gz" written beside it, and the file removed. */
+static void compress_away(const char *path)
+{
+    char gz[512];
+    CHECK(snprintf(gz, sizeof(gz), "%s.gz", path) < (int)sizeof(gz));
+    char   text[8192];
+    size_t len = 0;
+    FILE  *in  = fopen(path, "re");
+    CHECK(in != nullptr);
+    if (in) {
+        len = fread(text, 1, sizeof(text), in);
+        CHECK(feof(in));
+        fclose(in);
+    }
+    gzip_ctx *ctx = gzip_new();
+    buf       out = BUF_INIT;
+    CHECK(ctx != nullptr);
+    if (ctx && gzip_compress(ctx, &out, text, len) == 0) {
+        FILE *f = fopen(gz, "we");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(fwrite(out.p, 1, out.len, f) == out.len);
+            fclose(f);
+        }
+    } else {
+        CHECK(false);
+    }
+    buf_free(&out);
+    gzip_free(ctx);
+    CHECK(unlink(path) == 0);
+}
+
+/* A new, empty file at `path` that the filesystem gave the inode number
+ * `want`, which a file just deleted had: false where it hands that number to
+ * none of the next few thousand files made. */
+static bool make_with_number(const char *path, ino_t want)
+{
+    for (int tries = 0; tries < 4096; tries++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644);
+        if (fd < 0)
+            return false;
+        struct stat st;
+        bool        is = fstat(fd, &st) == 0 && st.st_ino == want;
+        close(fd);
+        if (is)
+            return true;
+        unlink(path);
+    }
+    return false;
+}
+
 /* input.max_open_files for the running watcher, as a reload sets it. */
 static void set_max_open_files(env *v, uint32_t n)
 {
@@ -480,6 +552,15 @@ static int count_message(const env *v, const char *msg)
 static bool has_message(const env *v, const char *msg)
 {
     return count_message(v, msg) > 0;
+}
+
+/* Where among what was read `msg` first is, or -1. */
+static int position_of(const env *v, const char *msg)
+{
+    for (int i = 0; i < v->n; i++)
+        if (strcmp(v->msg[i], msg) == 0)
+            return i;
+    return -1;
 }
 
 /* A counter's total, read out of the rendered exposition rather than looked
@@ -857,6 +938,62 @@ static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
     CHECK_U64(rendered_total("logagent_inotify_watches"), watches + 2);
     /* Nothing dropped since: the one overflow is still the only one. */
     CHECK_U64(rendered_total("logagent_inotify_overflows_total") - before, 1);
+    env_done(&v);
+}
+
+/* What is tailed is a file, and its number is not it: the number is freed
+ * with the file and handed to the next one made, which at a log rotated
+ * every few seconds is the next one read. The positions' collection asks the
+ * watcher whether a file gone by every name is still read, and a file that
+ * had the number of one being read is not: kept for the number, one such
+ * entry stays at every collection that finds the number being read. The file
+ * that is read is kept, its last name gone or not. */
+static void test_a_file_is_tailed_by_its_number_and_its_birth(void)
+{
+    env v;
+    env_init(&v);
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    watcher_checkpoint(v.w);
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    CHECK(watcher_tails(v.w, st.st_dev, st.st_ino, born));
+    /* A birth nobody knows says nothing against the number. */
+    CHECK(watcher_tails(v.w, st.st_dev, st.st_ino, 0));
+    CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino + 1, born));
+
+    static const uint64_t MINUTE = UINT64_C(60000000000);
+    uint64_t              off    = 0;
+    if (born) {
+        CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino, born - MINUTE));
+        CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino, born + 1));
+
+        /* Three files had the number before this one, each read and gone. */
+        for (unsigned i = 1; i <= 3; i++)
+            checkpoint_place(v.cp, st.st_dev, st.st_ino, born - i * MINUTE, 4096 * i, v.log);
+        checkpoint_gc(v.cp, nullptr);
+        for (unsigned i = 1; i <= 3; i++)
+            CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born - i * MINUTE, v.log, &off));
+    } else {
+        printf("  (the births not compared: none on this filesystem)\n");
+    }
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+
+    /* Its name goes, and nothing has been read since to notice: the entry
+     * is the reading's, not the collection's. */
+    CHECK(unlink(v.log) == 0);
+    checkpoint_gc(v.cp, nullptr);
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+
+    /* With the watcher gone nothing reads it, and nothing is asked. */
+    watcher_free(v.w);
+    v.w = nullptr;
+    checkpoint_gc(v.cp, nullptr);
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
     env_done(&v);
 }
 
@@ -3146,12 +3283,646 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
 }
 
 /* A rotated file a sink has not confirmed is held by its source after it is
- * read and closed. The kubelet compresses or deletes it meanwhile, and the
- * collector drops its position, the inode being gone. The position is not
- * written back: under the name the file was read by, with the number it
- * had, it would answer for the next file the filesystem hands that number to
- * there -- and on a filesystem that keeps no birth times, start it where the
- * gone one ended. */
+ * read and closed, and the kubelet compresses it meanwhile. Its position
+ * stays where it is for as long as the sink has those lines: moved to the
+ * copy by the collection, the copy would be read from there in this run and
+ * the lines sent twice. It goes once they are confirmed, the copy holding
+ * nothing past it. */
+static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    uint64_t end = append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* Quiet past its linger: closed, with the late lines still unconfirmed. */
+    struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&pause, nullptr);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+    CHECK_U64(off, end);
+
+    /* Compressed, and a collection: the position is the closed file's
+     * still, and the copy is not read beside it. */
+    compress_away(rotated);
+    checkpoint_gc(v.cp, v.pods);
+    off = 0;
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+    CHECK_U64(off, end);
+    CHECK(!checkpoint_names_compressed(v.cp));
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* Confirmed: nothing of the file is anybody's, and the position goes. */
+    ack_held(&v);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    checkpoint_gc(v.cp, v.pods);
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+    CHECK(!checkpoint_names_compressed(v.cp));
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 1);
+
+    env_done(&v);
+}
+
+/* A rotated file the agent is behind on is read through its descriptor
+ * after the kubelet has compressed it and removed it. Its position stays on
+ * the record while anything of it is not delivered: killed then, the next
+ * start finds the file gone, the copy beside where it was, and reads from
+ * the position on out of the copy. */
+static void test_a_deleted_files_position_stays_while_it_owes(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    uint64_t end = append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    watcher_checkpoint(v.w);
+
+    /* Rotated, three more lines behind the rename, and a sink that takes
+     * them without confirming: open, and owing. */
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* The next rotation: compressed and removed. The positions written
+     * after that still say where the file is delivered to. */
+    compress_away(rotated);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+    CHECK_U64(off, end);
+
+    /* Killed. The start reads the late lines again, out of the copy, and
+     * nothing that was confirmed. */
+    v.hold = false;
+    env_crash_and_start(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 11);
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "late-3"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "old-5"), 1);
+
+    /* Delivered, the file owes nothing, and its position has no reader. */
+    env_done(&v);
+}
+
+/* Once everything of a deleted file is confirmed its position goes at the
+ * next write, not at the next collection: nothing can read from it again,
+ * and a node whose pods come and go would carry every pod that went in the
+ * last minute through each write of its positions. */
+static void test_a_deleted_files_position_goes_once_it_is_delivered(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    CHECK(unlink(rotated) == 0);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+
+    ack_held(&v);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
+
+    env_done(&v);
+}
+
+/* A compressed copy is read through a file of the agent's own that has no
+ * name. Its position is the copy's, and stays on the record while the copy
+ * is read: a start that comes before the copy is delivered reads the rest of
+ * it, where one whose position went with the first write would never open
+ * the copy again. The nameless file is not a deleted log, and is not let go
+ * as one. */
+static void test_a_compressed_copys_position_stays_while_it_is_read(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.linger_ms         = 1;
+    v.max_deleted_bytes = 64; /* less than the copy holds */
+
+    uint64_t end = append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    watcher_checkpoint(v.w);
+
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    compress_away(rotated);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    /* The first start opens the copy, and a sink takes its lines without
+     * confirming them. */
+    env_crash_and_start(&v);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "late-3"), 2);
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
+    struct stat gst;
+    CHECK(stat(gz, &gst) == 0);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(v.cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz, &off));
+    CHECK_U64(off, end);
+    CHECK(checkpoint_names_compressed(v.cp));
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned, 0);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_held"), 0);
+
+    /* Killed again before a sink confirmed any of it: read again. */
+    v.hold = false;
+    env_crash_and_start(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 3);
+    CHECK_U64((uint64_t)count_message(&v, "late-3"), 3);
+    CHECK_U64((uint64_t)count_message(&v, "old-5"), 1);
+
+    /* Delivered, and closed once it has been quiet: a copy no position
+     * names owes nothing, and a third start reads nothing. */
+    struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&pause, nullptr);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_names_compressed(v.cp));
+    int had = v.n;
+    env_crash_and_start(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, (uint64_t)had);
+
+    env_done(&v);
+}
+
+/* The tree of the cases about a compressed copy that is longer than a sink
+ * takes at once: five lines delivered, then a hundred behind a rotation that
+ * no sink confirmed, the file compressed and removed, the agent killed and
+ * started. `late-1` is the first line the copy owes. */
+static void start_on_a_long_copy(env *v)
+{
+    append_lines(v->log, "old", 1, 5);
+    env_open(v, false);
+    pump(v);
+    CHECK_U64((uint64_t)v->n, 5);
+    watcher_checkpoint(v->w);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v->log);
+    CHECK(rename(v->log, rotated) == 0);
+    append_lines(rotated, "late", 1, 100);
+    v->hold = true;
+    watcher_scan(v->w);
+    pump(v);
+    compress_away(rotated);
+    pump(v);
+    watcher_checkpoint(v->w);
+    env_crash_and_start(v);
+    v->n = 0;
+}
+
+/* What a compressed copy decodes into is a file of the agent's own, with no
+ * name: it is not a log the kubelet deleted, is not counted as one, and is
+ * not let go as one when the deleted files held come to more than
+ * input.max_deleted_bytes -- the copy is on the node, and what was not read
+ * of it is read. */
+static void test_a_copy_is_not_a_deleted_log(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.max_deleted_bytes = 64; /* far less than the copy holds */
+    start_on_a_long_copy(&v);
+
+    /* The sink takes what a file may have out at once, and confirms none
+     * of it: the copy is open, with lines not read yet. */
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(v.n > 0 && count_message(&v, "late-100") == 0);
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned, 0);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_held"), 0);
+
+    for (int i = 0; i < 20 && count_message(&v, "late-100") == 0; i++) {
+        ack_held(&v);
+        pump(&v);
+    }
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "late-100"), 1);
+    env_done(&v);
+}
+
+/* A copy whose reading fails part of the way is closed at the position it
+ * was read to, like a rotated file that cannot be read -- and like one that
+ * is still on the node, which the copy is: its position stays, a later look
+ * opens the copy again, and the rest is read. Nothing of it is counted as a
+ * deleted file's. */
+static void test_a_copy_that_cannot_be_read_is_read_again(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+    start_on_a_long_copy(&v);
+
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(v.n > 0 && count_message(&v, "late-100") == 0);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+
+    /* From here the descriptor answers every read with an error, and has no
+     * name: a directory that was removed. */
+    char gone[400];
+    snprintf(gone, sizeof(gone), "%s/gone", v.root);
+    CHECK(mkdir(gone, 0o755) == 0);
+    int dir = open(gone, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(rmdir(gone) == 0);
+    CHECK(dir >= 0 && dup2(dir, v.last_src->fd) == v.last_src->fd);
+    close(dir);
+
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    v.hold             = false;
+    for (int i = 0; i < 40 && count_message(&v, "late-100") == 0; i++) {
+        ack_held(&v);
+        pump(&v);
+        watcher_checkpoint(v.w);
+        watcher_scan(v.w);
+    }
+    CHECK(count_message(&v, "late-100") >= 1);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned, 0);
+    env_done(&v);
+}
+
+/* A file closed with lines a sink has not confirmed keeps its place among
+ * the files until they are. Its number does not: that is free from the
+ * moment the kubelet removes the file, and at a log rotated every few
+ * seconds the next file of the container is handed it. That file is another
+ * one, born later, and is read: taken for the closed one it would wait
+ * unread for the sink, be rotated and compressed in its turn, and never be
+ * opened at all. */
+static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&pause, nullptr);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    /* Removed, and the container's next log has its number. */
+    CHECK(unlink(rotated) == 0);
+    if (!path_birth_ns(v.pods) || !make_with_number(v.log, st.st_ino)) {
+        printf("  (skipped: no birth times here, or the number was not handed out again)\n");
+        env_done(&v);
+        return;
+    }
+    v.hold = false;
+    append_lines(v.log, "new", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    /* Not before the lines of the file before it: a container's files go
+     * out in the order they were written. */
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* It rotates in its turn, a third file takes the name, and the kubelet
+     * removes the second. */
+    char rotated2[400];
+    snprintf(rotated2, sizeof(rotated2), "%s.20260821-120010", v.log);
+    CHECK(rename(v.log, rotated2) == 0);
+    append_lines(v.log, "third", 1, 1);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(unlink(rotated2) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* The sink confirms: each file's lines, once, in the files' order. */
+    ack_held(&v);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 12);
+    CHECK_U64((uint64_t)count_message(&v, "new-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-3"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "third-1"), 1);
+    CHECK(position_of(&v, "new-3") < position_of(&v, "third-1"));
+
+    env_done(&v);
+}
+
+/* A file nothing was read of yet -- it waits behind an earlier file of its
+ * container, whose lines a sink has not confirmed -- has a position with
+ * nothing in it to tell the file by: no byte read, no guard. When it rotates,
+ * the scan that finds it under its rotated name writes that name down, and
+ * the name is what a start goes by to find the kubelet's compressed copy of
+ * it among the container's others: killed after the kubelet compressed both
+ * files, the start reads each from its copy, in order, and the live file
+ * after them. */
+static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "first", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    /* The first file rotates; the second waits behind its three lines. */
+    char one[400], two[400];
+    snprintf(one, sizeof(one), "%s.20260821-120000", v.log);
+    snprintf(two, sizeof(two), "%s.20260821-120010", v.log);
+    CHECK(rename(v.log, one) == 0);
+    append_lines(v.log, "second", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    watcher_checkpoint(v.w);
+    uint64_t off = 1;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+    CHECK_U64(off, 0);
+    int fd = open(v.log, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    CHECK(checkpoint_guard_agrees(v.cp, st.st_dev, st.st_ino, born, fd, (uint64_t)st.st_size) < 0);
+    if (fd >= 0)
+        close(fd);
+
+    /* The second rotates as well, unread, and a third takes the name: its
+     * position is at its rotated name from the scan that saw it there. */
+    CHECK(rename(v.log, two) == 0);
+    append_lines(v.log, "third", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, two, &off));
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+
+    /* The kubelet compresses both, the positions are written, and the agent
+     * is killed. */
+    compress_away(one);
+    compress_away(two);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    v.hold = false;
+    env_crash_and_start(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3 + 3 + 3 + 2);
+    CHECK_U64((uint64_t)count_message(&v, "first-3"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "second-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "second-3"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "third-2"), 1);
+    CHECK(position_of(&v, "second-3") < position_of(&v, "third-1"));
+
+    env_done(&v);
+}
+
+/* A position made before anything was read of its file has no guard, and
+ * takes one at the first write after something was -- also when the file
+ * has rotated by then, and its position is only moved from there on. */
+static void test_a_rotated_files_position_takes_its_guard(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    env_open(&v, false);
+    append_lines(v.log, "old", 1, 5);
+    watcher_scan(v.w);
+    watcher_checkpoint(v.w); /* found, and nothing read of it yet */
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    uint64_t off  = 1;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+    CHECK_U64(off, 0);
+
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    int fd = open(rotated, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    CHECK_U64((uint64_t)checkpoint_guard_agrees(v.cp, st.st_dev, st.st_ino, born, fd,
+                                                (uint64_t)st.st_size),
+              1);
+    if (fd >= 0)
+        close(fd);
+
+    /* The next file's is taken while it is at the log's own name, and goes
+     * with the position to the rotated name the next look finds it under. */
+    append_lines(v.log, "new", 1, 5);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 10);
+    watcher_checkpoint(v.w);
+    struct stat st2;
+    CHECK(stat(v.log, &st2) == 0);
+    uint64_t born2 = path_birth_ns(v.log);
+    char     rotated2[400];
+    snprintf(rotated2, sizeof(rotated2), "%s.20260821-120010", v.log);
+    CHECK(rename(v.log, rotated2) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    /* Both are on disk, by the names the positions have now. */
+    env_crash(&v, false);
+    fd = open(rotated, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    CHECK_U64((uint64_t)checkpoint_guard_agrees(v.cp, st.st_dev, st.st_ino, born, fd,
+                                                (uint64_t)st.st_size),
+              1);
+    if (fd >= 0)
+        close(fd);
+    fd = open(rotated2, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    CHECK_U64((uint64_t)checkpoint_guard_agrees(v.cp, st2.st_dev, st2.st_ino, born2, fd,
+                                                (uint64_t)st2.st_size),
+              1);
+    if (fd >= 0)
+        close(fd);
+
+    env_done(&v);
+}
+
+/* A deleted file let go while a sink has lines of it: what was not read of
+ * it is counted there. Its position stays for the lines the sink has, as the
+ * position of a file no longer than what was read of it -- so a start after
+ * a kill, finding the file in no copy, counts those lines' bytes and not the
+ * rest a second time. */
+static void test_what_is_let_go_is_counted_once(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.hold              = true;
+    v.max_deleted_bytes = 64;
+
+    uint64_t size = append_lines(v.log, "old", 1, 200);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    /* Deleted with its pod: no copy anywhere. Seen gone, then let go at the
+     * positions' next write. */
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
+    abandoned = rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned;
+    CHECK(abandoned > 0 && abandoned < size);
+
+    uint64_t gone = rendered_total("logagent_bytes_gone_undelivered_total");
+    env_crash_and_start(&v);
+    CHECK_U64(rendered_total("logagent_bytes_gone_undelivered_total") - gone, size - abandoned);
+
+    env_done(&v);
+}
+
+/* A file deleted just before the stop, which no look has seen gone. The
+ * stop counts what was not sent of it and lets its position go, and the
+ * positions written after that do not make it again: the next start has
+ * nothing of it to count a second time. */
+static void test_a_stop_settles_a_file_deleted_unseen(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "old", 1, 50);
+    env_open(&v, false);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t born = path_birth_ns(v.log);
+    uint64_t off  = 0;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+
+    CHECK(unlink(v.log) == 0);
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_drain_end(v.w);
+    CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
+
+    uint64_t gone = rendered_total("logagent_bytes_gone_undelivered_total");
+    env_crash_and_start(&v);
+    CHECK_U64(rendered_total("logagent_bytes_gone_undelivered_total") - gone, 0);
+    env_done(&v);
+}
+
+/* A closed file's position that is not on the record is not made again:
+ * under the name the file was read by, with the number it had, it would
+ * answer for the next file the filesystem hands that number to there -- and
+ * on a filesystem that keeps no birth times, start it where the gone one
+ * ended. */
 static void test_a_closed_files_collected_position_stays_collected(void)
 {
     env v;
@@ -3183,9 +3954,9 @@ static void test_a_closed_files_collected_position_stays_collected(void)
     uint64_t off = 0;
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
-    /* Compressed away, and collected. */
+    /* Compressed away, and off the record. */
     CHECK(unlink(rotated) == 0);
-    checkpoint_gc(v.cp, nullptr);
+    checkpoint_forget(v.cp, st.st_dev, st.st_ino, 0);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
     /* The checkpoints that follow, while the sink holds the lines and once it
@@ -3256,7 +4027,7 @@ static void test_a_rotated_files_position_follows_the_file(void)
      * its first byte, whatever inode it got. The position stays, now at the
      * end of the rotated file: its absence is what tells a later start that a
      * rotation was never read at all, so a drained one has to be on the
-     * record. It goes when the file does, which checkpoint_gc decides. */
+     * record. It goes when the file does. */
     ack_held(&v);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 11);
@@ -3268,10 +4039,17 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(stat(rotated, &rst) == 0);
     CHECK_U64(off, (uint64_t)rst.st_size);
 
-    /* And the kubelet deletes it, as it eventually does. */
+    /* And the kubelet deletes it, as it eventually does. The file is still
+     * open here, so a collection that comes first leaves the position to
+     * the reading, which drops it once it has seen the file go. */
     unlink(rotated);
     checkpoint_gc(v.cp, nullptr);
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    CHECK_U64((uint64_t)v.n, 11);
 
     env_done(&v);
 }
@@ -5512,8 +6290,30 @@ void suite_watcher(void)
     test_run("watcher/shrink-is-counted", test_a_shrink_is_counted);
     test_run("watcher/a-full-event-queue-is-counted-and-all-is-looked-at-again",
              test_a_full_event_queue_is_counted_and_all_is_looked_at_again);
+    test_run("watcher/a-closed-files-position-stays-while-a-sink-has-its-lines",
+             test_a_closed_files_position_stays_while_a_sink_has_its_lines);
+    test_run("watcher/a-deleted-files-position-stays-while-it-owes",
+             test_a_deleted_files_position_stays_while_it_owes);
+    test_run("watcher/a-deleted-files-position-goes-once-it-is-delivered",
+             test_a_deleted_files_position_goes_once_it_is_delivered);
+    test_run("watcher/a-compressed-copys-position-stays-while-it-is-read",
+             test_a_compressed_copys_position_stays_while_it_is_read);
+    test_run("watcher/a-copy-is-not-a-deleted-log", test_a_copy_is_not_a_deleted_log);
+    test_run("watcher/a-copy-that-cannot-be-read-is-read-again",
+             test_a_copy_that_cannot_be_read_is_read_again);
+    test_run("watcher/a-stop-settles-a-file-deleted-unseen",
+             test_a_stop_settles_a_file_deleted_unseen);
+    test_run("watcher/a-closed-file-is-not-the-next-file-of-its-number",
+             test_a_closed_file_is_not_the_next_file_of_its_number);
+    test_run("watcher/a-file-not-read-yet-is-found-in-its-copy-by-its-name",
+             test_a_file_not_read_yet_is_found_in_its_copy_by_its_name);
+    test_run("watcher/a-rotated-files-position-takes-its-guard",
+             test_a_rotated_files_position_takes_its_guard);
+    test_run("watcher/what-is-let-go-is-counted-once", test_what_is_let_go_is_counted_once);
     test_run("watcher/what-a-request-left-behind-is-asked-for-too",
              test_what_a_request_left_behind_is_asked_for_too);
+    test_run("watcher/a-file-is-tailed-by-its-number-and-its-birth",
+             test_a_file_is_tailed_by_its_number_and_its_birth);
     test_run("watcher/agreement-is-not-counted", test_an_agreeing_position_is_not_counted);
     test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
     test_run("watcher/a-short-file-written-past-its-old-end-is-read-once",

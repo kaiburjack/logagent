@@ -34,7 +34,7 @@ counter restarts at zero with the process.
 | `logagent_files_deferred` | gauge |  | Files held unread until something can decide about them: the pod metadata a filter needs, or after a restart the control plane's rules. |
 | `logagent_files_discovered_total` | counter |  | Log files picked up since start. |
 | `logagent_files_filtered` | gauge |  | Files not opened because input.include/exclude ruled them out. |
-| `logagent_files_gone_undelivered_total` | counter |  | Log files a start found gone -- deleted while no agent ran, and in no rotated or compressed copy -- that held more than had been delivered of them when the positions were last written. |
+| `logagent_files_gone_undelivered_total` | counter |  | Log files a start found gone -- deleted while no agent ran, or under one that was killed before it had delivered them, and in no rotated or compressed copy -- that held more than had been delivered of them when the positions were last written. |
 | `logagent_files_held_after_rotation` | gauge |  | Rotated or deleted log files still held open because not everything in them has been delivered; each keeps its bytes on disk and counts against input.max_open_files. |
 | `logagent_files_open` | gauge |  | Log files currently tracked. |
 | `logagent_files_reread_total` | counter | `why` | Files read from their first byte on a node that had positions, by why theirs was not used: another_file, it was taken from another file than the one found, or nothing says it was not; no_positions, the positions file could not be read at this start. |

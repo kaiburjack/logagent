@@ -260,20 +260,21 @@ groups:
       # the start.
       #
       # Files the run before had not finished delivering, gone: the least
-      # that was lost while no agent ran on the node.
+      # that was lost while no agent ran on the node, or with one killed.
       - alert: LogagentLogsGoneUndelivered
         expr: logagent_bytes_gone_undelivered_total > 0 and (time() - logagent_start_time_seconds) < 3600
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.pod }} came back to {{ $value | humanize1024 }}B of logs deleted before they were delivered"
           description: >-
-            Log files this node's agent had read part of were deleted while no agent
-            ran here -- rotated out by the kubelet, or their pods deleted -- holding
-            lines that had not been delivered, and no rotated or compressed copy has
-            them. Those lines are lost, and what the containers wrote after the
-            agent's last look is not in the count. The agent's log names each file at
-            startup. Look at how long the agent was away (LogagentRestarting, the
-            DaemonSet's rollout) and whether a sink was failing before it stopped.
+            Log files this node's agent had not finished delivering were deleted --
+            rotated out by the kubelet, or their pods deleted -- while no agent ran
+            here, or under one that was killed with them, and no rotated or
+            compressed copy has those lines. They are lost, and what the containers
+            wrote after the agent's last look is not in the count. The agent's log
+            names each file at startup. Look at how long the agent was away
+            (LogagentRestarting, the DaemonSet's rollout) and whether a sink was
+            failing before it stopped.
 
       # A start that could not read its positions reads every file on the
       # node from its first byte.

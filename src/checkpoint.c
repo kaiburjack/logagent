@@ -482,9 +482,10 @@ checkpoint *checkpoint_open(const char *path)
         nullptr);
     cp->m_gone_files = metrics_series(
         metrics_define("logagent_files_gone_undelivered_total", METRIC_COUNTER,
-                       "Log files a start found gone -- deleted while no agent ran, and in no "
-                       "rotated or compressed copy -- that held more than had been delivered "
-                       "of them when the positions were last written.",
+                       "Log files a start found gone -- deleted while no agent ran, or under "
+                       "one that was killed before it had delivered them, and in no rotated or "
+                       "compressed copy -- that held more than had been delivered of them when "
+                       "the positions were last written.",
                        nullptr),
         nullptr);
     cp->m_gone_bytes = metrics_series(
@@ -605,14 +606,57 @@ static void take_end(checkpoint *cp, cp_entry *e, const source *src)
     }
 }
 
+/* The entry's guard, where it has none and the source has read something to
+ * take one from. An entry is made before its file is read -- at the start's
+ * first write, or for a file that waits behind an earlier one of its
+ * container -- and a file that has rotated by the next write is updated as
+ * a kept one from then on: without this it would never have a guard, and
+ * its compressed copy could be told only by its name. */
+static void take_guard(checkpoint *cp, cp_entry *e, const source *src)
+{
+    if (e->guard_len || !src->guard_len)
+        return;
+    e->guard_at      = src->read_offset;
+    e->guard_len     = src->guard_len;
+    e->guard_hash    = guard_hash(src->guard, src->guard_len);
+    e->guard_cuts    = src->cuts;
+    cp->guards_dirty = true;
+}
+
 bool checkpoint_update_kept(checkpoint *cp, const source *src)
 {
-    if (!checkpoint_update_position(cp, src->dev, src->ino, src->birth_ns, src->safe_offset))
-        return false;
     cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
+    if (!e || !checkpoint_update_position(cp, src->dev, src->ino, src->birth_ns, src->safe_offset))
+        return false;
+    take_guard(cp, e, src);
     take_voices(cp, e, src);
     take_end(cp, e, src);
     return true;
+}
+
+/* The entry's file is at the rotated name `path` now, which the entry takes
+ * and owns. The files beside the positions name it by the file it is about,
+ * and are written again with the name. Under a rotated name it is not its
+ * instance's last file, and owes no record of how that ended. */
+static void renamed(checkpoint *cp, cp_entry *e, char *path)
+{
+    free(e->path);
+    e->path   = path;
+    cp->dirty = true;
+    cp->guards_dirty |= e->guard_len != 0;
+    cp->voices_dirty |= has_voice(e);
+    cp->ends_dirty |= e->end_owed;
+    e->end_owed = false;
+}
+
+void checkpoint_moved(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path)
+{
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || !path || (e->path && strcmp(e->path, path) == 0))
+        return;
+    char *dup = strdup(path);
+    if (dup)
+        renamed(cp, e, dup);
 }
 
 int checkpoint_guard_agrees(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, int fd,
@@ -733,13 +777,7 @@ void checkpoint_update(checkpoint *cp, const source *src)
         drop_guard(cp, e);
         cp->urgent = true;
     }
-    if (!e->guard_len && src->guard_len) {
-        e->guard_at      = src->read_offset;
-        e->guard_len     = src->guard_len;
-        e->guard_hash    = guard_hash(src->guard, src->guard_len);
-        e->guard_cuts    = src->cuts;
-        cp->guards_dirty = true;
-    }
+    take_guard(cp, e, src);
     take_voices(cp, e, src);
     if (e->skip) {
         /* Being read again is the end of the mark's usefulness: it has already
@@ -1172,6 +1210,19 @@ static bool followed_to_its_copy(checkpoint *cp, uint32_t i)
     return found[0] && follow(cp, e, found, &st);
 }
 
+bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
+{
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e)
+        return false;
+    if (followed_to_its_copy(cp, (uint32_t)(e - cp->entries))) {
+        cp->dirty = true;
+        return true;
+    }
+    checkpoint_forget(cp, dev, ino, birth);
+    return false;
+}
+
 /* The entry made the copy's. */
 static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st)
 {
@@ -1365,15 +1416,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         uint64_t birth = 0;
         char    *moved = rotated_name_of(&cp->entries[i], &unknown, &dev, &birth);
         if (moved) {
-            free(cp->entries[i].path);
-            cp->entries[i].path = moved;
-            /* Under a rotated name it is not its instance's last file, and
-             * owes no record of how that ended. */
-            if (cp->entries[i].end_owed) {
-                cp->entries[i].end_owed = false;
-                cp->dirty               = true;
-                cp->ends_dirty          = true;
-            }
+            renamed(cp, &cp->entries[i], moved);
             if (cp->entries[i].birth != 0)
                 learn_identity(cp, &cp->entries[i], dev, birth);
             followed++;
@@ -1384,9 +1427,15 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        /* Gone by every name, and open: what is read through the descriptor
-         * is not gone, and its reading has the entry. */
-        if (cp->held && cp->held(cp->held_ud, cp->entries[i].dev, cp->entries[i].ino)) {
+        /* Gone by every name, and the watcher's still: what is read through
+         * a descriptor is not gone, nor are the lines of a closed file that
+         * a sink has not confirmed, and its reading has the entry. The file
+         * born when this one was, that is: a number is freed with its file
+         * and handed to the next one made, which at a log rotated every few
+         * seconds is the next file read, and the reading of that one holds
+         * nothing of the one before. */
+        if (cp->held && cp->held(cp->held_ud, cp->entries[i].dev, cp->entries[i].ino,
+                                 cp->entries[i].birth)) {
             i++;
             continue;
         }

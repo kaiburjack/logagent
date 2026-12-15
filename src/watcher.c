@@ -640,18 +640,40 @@ static void unread_sweep(watcher *w)
 
 /* ------------------------------------------------------------- sources -- */
 
-/* Path-preferring: a retired source can outlive its file while its records
- * drain, and the kernel is free to hand the inode number to a new file at
- * another path in the meantime. When both are tracked, the one whose path
- * matches is the file being scanned; a numbers-only match is returned only
- * when no path agrees, which is what inode reuse looks like. */
-static source *find_source(watcher *w, dev_t dev, ino_t ino, const char *path)
+/* The source that is the file a look found at `at`, by its number.
+ *
+ * Path-preferring where `path` is given: a retired source can outlive its
+ * file while its records drain, and the kernel is free to hand the inode
+ * number to a new file at another path in the meantime. When both are
+ * tracked, the one whose path matches is the file being scanned; a
+ * numbers-only match is returned only when no path agrees, which is what
+ * inode reuse looks like.
+ *
+ * A closed source -- read, and kept for the lines a sink has not confirmed
+ * -- does not hold its number at all: the kubelet removes the file, and the
+ * next one made is handed the number, which at a log rotated every few
+ * seconds is the container's next log at the same path. The file found is
+ * the closed one's only where it was born when that was. Taken for it, the
+ * new file would wait unread for the sink, be rotated and compressed in its
+ * turn, and never be opened. A birth not known, on either side, leaves the
+ * number to say it. */
+static source *find_source(watcher *w, const struct stat *st, const char *at, const char *path)
 {
-    source *numeric = nullptr;
+    source  *numeric = nullptr;
+    uint64_t birth   = 0;
+    bool     asked   = false;
     for (uint32_t i = 0; i < w->count; i++) {
         source *s = w->sources[i];
-        if (s->dev != dev || s->ino != ino)
+        if (s->dev != st->st_dev || s->ino != st->st_ino)
             continue;
+        if (s->fd < 0 && s->birth_ns) {
+            if (!asked) {
+                birth = path_birth_ns(at);
+                asked = true;
+            }
+            if (birth && birth != s->birth_ns)
+                continue;
+        }
         if (path && s->path && strcmp(s->path, path) == 0)
             return s;
         if (!numeric)
@@ -1164,7 +1186,7 @@ static bool file_finished(const watcher *w, const char *path)
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
-    source *existing = find_source(w, st->st_dev, st->st_ino, path);
+    source *existing = find_source(w, st, path, path);
 
     /* A device and inode pair identifies a file only while that file exists.
      * The kubelet deletes rotated logs, and the filesystem is free to hand the
@@ -1185,11 +1207,12 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * still in use (the same file was seen again after a transient miss).
          * One retired by the input filter is not: it was stopped, not missed.
          * Nor is one that has already been closed: its reading is over and
-         * reap() is only waiting on its acknowledgements to let it go. The
-         * file at this path is then a new one that was handed the inode
-         * number -- which is only free because the old file was closed --
-         * and reviving a source that cannot read it would leave it unread.
-         * It is left to finish, and the next scan adopts the file afresh. */
+         * reap() is only waiting on its acknowledgements to let it go. Where
+         * no birth says otherwise the file at this path may be a new one
+         * that was handed the inode number -- which is only free because
+         * the old file was closed -- and reviving a source that cannot read
+         * it would leave it unread. It is left to finish, and the scan
+         * after that adopts the file afresh. */
         if (!existing->excluded && existing->fd >= 0) {
             existing->retired = false;
             existing->stamp   = 0;
@@ -1580,13 +1603,17 @@ static filter_result rotated_verdict(watcher *w, const char *path, bool *unrouta
 static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
                           uint64_t *owed_bytes)
 {
-    source *held = find_source(w, st->st_dev, st->st_ino, nullptr);
+    source *held = find_source(w, st, path, nullptr);
     if (held) {
         /* Being drained through the descriptor already held -- which is what
          * makes the inode number this file's -- and this is the name it was
-         * rotated to: its place among its container's rotations. */
-        if (held->fd >= 0)
+         * rotated to: its place among its container's rotations, and the
+         * name its position is known by from here on. */
+        if (held->fd >= 0) {
             held->stamp = rotation_stamp(path);
+            if (w->cp && !held->compressed)
+                checkpoint_moved(w->cp, held->dev, held->ino, held->birth_ns, path);
+        }
         return false;
     }
 
@@ -1871,7 +1898,7 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
  * read from what it decodes to, as from the plain file it was. */
 static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
 {
-    if (!w->cp || find_source(w, st->st_dev, st->st_ino, nullptr))
+    if (!w->cp || find_source(w, st, path, nullptr))
         return;
     uint64_t birth = path_birth_ns(path);
     uint64_t offset;
@@ -2808,12 +2835,21 @@ static void arm_due(watcher *w, uint64_t now)
  * kept once drained, too, because its absence from the table is what tells a
  * later start that a rotation was never read at all.
  *
- * A file that was deleted rather than rotated is the other case, and the two
- * want opposite answers: nothing can adopt a deleted file, so its position
- * has no consumer and is dropped at once. Left for the collector to notice a
- * minute later, a node with pod churn carries every pod that died in that
- * minute in its position file and rewrites and fsyncs all of it on every
- * flush. The link count tells them apart while the descriptor is still open.
+ * A file that was deleted rather than rotated is the other case. While
+ * anything of it is not delivered its position stays, at the last byte a
+ * sink confirmed: the kubelet deletes a rotated log once it has compressed
+ * it, and the position is what a start that finds the file gone goes by to
+ * read the rest out of that copy (checkpoint_gc) -- or, where there is no
+ * copy, to count what went with the file. Delivered, nothing can read from
+ * it again, and its position is dropped at once. Left for the collector to
+ * notice a minute later, a node with pod churn carries every pod that died
+ * in that minute in its position file and rewrites and fsyncs all of it on
+ * every flush. The link count tells the two apart while the descriptor is
+ * still open.
+ *
+ * A compressed copy's position is the copy's, and what makes a start read
+ * it: kept while the copy is read, and dropped once all of it is delivered,
+ * a copy no position names being one that owes nothing.
  *
  * A decided stop takes its position with it, as a skip mark, once it owes
  * nothing (checkpoint_stopped()). A filter exclusion keeps it, because the
@@ -2841,7 +2877,18 @@ static void checkpoint_source(watcher *w, source *src)
     if (src->forget_position) {
         checkpoint_stopped(w, src);
     } else if ((src->retired || src->finished) && !src->excluded && src->unlinked) {
-        /* Gone: nothing for its position to be evidence about (below). */
+        if (delivered(src)) {
+            /* Gone, and nothing owed of it: nothing for its position to be
+             * evidence about (below). */
+            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+        } else {
+            (void)checkpoint_update_kept(w->cp, src);
+            if (src->fd >= 0)
+                note_size(w, src);
+        }
+    } else if (src->compressed && src->fd < 0 && !src->excluded && !src->read_failed &&
+               delivered(src)) {
+        /* A copy read to its end and delivered. */
         checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
     } else if (src->fd < 0) {
         /* Closed, and written down as it closed (reap()): from here its
@@ -2992,7 +3039,9 @@ static void reap(watcher *w)
 
         /* While the descriptor is still open, and so while the answer can
          * still be had: a file with no links left was deleted, and one with
-         * links was renamed. After the close neither is knowable. And what it
+         * links was renamed. After the close neither is knowable. A
+         * compressed copy is read through a file of the agent's own that
+         * never had a name, which says nothing about the copy. And what it
          * holds past the position -- bytes written after the last read came
          * back empty, whose event is not read yet, or the rest of a read the
          * disk cut short -- is read before the file counts as drained. */
@@ -3000,7 +3049,7 @@ static void reap(watcher *w)
         bool        stat_ok = false;
         if ((src->retired || src->finished) && src->fd >= 0 && fstat(src->fd, &st) == 0) {
             stat_ok       = true;
-            src->unlinked = st.st_nlink == 0;
+            src->unlinked = st.st_nlink == 0 && !src->compressed;
             if (!src->excluded && !src->read_failed && (uint64_t)st.st_size > src->read_offset) {
                 src->maybe_more = true;
                 src->eof        = false;
@@ -3294,6 +3343,32 @@ void watcher_order_by_name(watcher *w)
     w->order_by_name = true;
 }
 
+/* The file with this device and inode born at `birth_ns`, where it is one
+ * here: a birth of 0, on either side, is one not known, and then the number
+ * is all there is to go by. */
+static const source *source_of(const watcher *w, dev_t dev, ino_t ino, uint64_t birth_ns)
+{
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        if (src->dev == dev && src->ino == ino &&
+            (!birth_ns || !src->birth_ns || src->birth_ns == birth_ns))
+            return src;
+    }
+    return nullptr;
+}
+
+/* For checkpoint_gc(): whether a file gone by every name is this watcher's
+ * still. Open, what is read through its descriptor is not gone. Closed and
+ * kept for the lines a sink has not confirmed, its position is what a start
+ * goes by to read those lines out of the kubelet's compressed copy: moved
+ * to the copy by a collection meanwhile, the copy would be read from there
+ * in this run too, and the lines sent twice. Either way it is the file born
+ * when the entry's was: one that had the number before it is nothing here. */
+static bool holds(void *ud, dev_t dev, ino_t ino, uint64_t birth_ns)
+{
+    return source_of(ud, dev, ino, birth_ns) != nullptr;
+}
+
 watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, tailer_emit_fn emit,
                      void *emit_ud)
 {
@@ -3509,6 +3584,11 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     /* Without this one there is nothing to read the queue while the agent is
      * not listening, and on_inotify() never stops listening. */
     w->hold_timer = loop_timer_new(loop, on_hold_timer, w);
+    /* A file read here, or closed with lines of it a sink has not confirmed,
+     * is not gone whatever became of its names: the positions' collection
+     * asks before it drops an entry or moves it to a compressed copy. */
+    if (cp)
+        checkpoint_set_held(cp, holds, w);
     return w;
 }
 
@@ -3532,6 +3612,8 @@ void watcher_free(watcher *w)
 {
     if (!w)
         return;
+    if (w->cp)
+        checkpoint_set_held(w->cp, nullptr, nullptr);
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
         free(w->scan_failed_dir[i]);
 
@@ -3628,12 +3710,9 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
     }
 }
 
-bool watcher_tails(const watcher *w, dev_t dev, ino_t ino)
+bool watcher_tails(const watcher *w, dev_t dev, ino_t ino, uint64_t birth_ns)
 {
-    for (uint32_t i = 0; i < w->count; i++)
-        if (w->sources[i]->dev == dev && w->sources[i]->ino == ino)
-            return true;
-    return false;
+    return source_of(w, dev, ino, birth_ns) != nullptr;
 }
 
 static void deleted_within_budget(watcher *w);
@@ -3723,16 +3802,29 @@ void watcher_drain_end(watcher *w)
             if (fstat(src->fd, &st) != 0 || st.st_nlink != 0)
                 continue;
             end = (uint64_t)st.st_size;
+            /* Deleted, whether or not a look has said so yet: its position
+             * is settled here, and the positions written after this do not
+             * make it again (checkpoint_source()). */
+            src->retired  = true;
+            src->unlinked = true;
         } else if (src->unlinked) {
-            /* Closed when it was found deleted, its position forgotten then:
-             * what it holds is what was read of it -- what was past that is
-             * counted where it was let go of. */
+            /* Closed when it was found deleted: what it holds is what was
+             * read of it -- what was past that is counted where it was let
+             * go of. */
             end = src->read_offset;
         } else {
             continue;
         }
         uint64_t lost = owed_between(src, src->safe_offset, end);
         if (!lost)
+            continue;
+        /* The kubelet deletes a rotated log once it has compressed it, and
+         * what was not sent of such a file is in the copy: its position is
+         * left on the copy, and the next start reads from there. One with
+         * no copy takes its position with it, counted here and not again. */
+        if (w->cp && checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                                src->safe_offset) &&
+            checkpoint_leave_to_copy(w->cp, src->dev, src->ino, src->birth_ns))
             continue;
         char     who[SOURCE_DESCRIBE_MAX];
         log_warn("shutdown: %s was deleted, and %llu byte(s) of it not sent go with it",
@@ -3782,20 +3874,24 @@ uint64_t watcher_unread_bytes(const watcher *w)
 
 /* The size of a file this agent holds open after the kubelet deleted it, or
  * zero for any other: one the scans retired, or one nothing will be written
- * to again, deleted before a scan looked (reap() asks it too). */
+ * to again, deleted before a scan looked (reap() asks it too). What a
+ * compressed copy decodes into is a file of the agent's own, not a log the
+ * kubelet deleted, and the copy is on the node still. */
 static uint64_t deleted_size(const source *src)
 {
     struct stat st;
-    if (!(src->retired || src->finished) || src->fd < 0 || fstat(src->fd, &st) != 0 ||
-        st.st_nlink != 0)
+    if (!(src->retired || src->finished) || src->compressed || src->fd < 0 ||
+        fstat(src->fd, &st) != 0 || st.st_nlink != 0)
         return 0;
     return (uint64_t)st.st_size;
 }
 
 /* Closes a deleted file with what was not read of it: the bytes go back to
  * the disk now rather than when a sink comes back. What it gave already is
- * left to be delivered; its position goes, the file being gone (see
- * checkpoint_source()), and the reaper takes it once what it gave is done. */
+ * left to be delivered; its position stays until that is, written down as a
+ * file no longer than what was read of it -- the rest is counted here, and
+ * not again by a start that finds the position (see checkpoint_source()) --
+ * and the reaper takes it once what it gave is done. */
 static void let_go(watcher *w, source *src, uint64_t size)
 {
     uint64_t unread = owed_between(src, src->read_offset, size);
@@ -3805,6 +3901,8 @@ static void let_go(watcher *w, source *src, uint64_t size)
              source_describe(src, who, sizeof(who)), (unsigned long long)unread,
              (unsigned long long)w->cfg.max_deleted_bytes);
     metric_add(w->m.deleted_abandoned, unread);
+    if (w->cp)
+        checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, src->read_offset);
     src->unlinked = true;
     drop_file_watch(w, src);
     close(src->fd);

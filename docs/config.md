@@ -486,10 +486,14 @@ for that long after it goes quiet.
 At each rotation the kubelet also compresses the rotation before it, into
 `0.log.<timestamp>.gz`, and deletes the plain file. What the agent had not
 read of that file by then -- it was down, or behind because a sink was, and
-then stopped -- is only in the compressed copy. At the next start, or the next
-time it looks for files whose name is gone, the agent finds the copy whose
-bytes at the position's guard are the ones it read there, and reads the rest
-from it. The copy is decompressed into a file in the positions' directory
+then stopped or was killed -- is only in the compressed copy. At the next
+start, or the next time it looks for files whose name is gone, the agent finds
+the copy: by the rotated name the file had, which its position has from the
+first look that found it there, or, for a file it never saw under one, as the
+copy whose bytes at the position's guard are the ones it read there. It reads
+the rest from it. A file the agent still has open, or has lines of that a sink
+has not confirmed, is read through what it holds, and its copy is left alone
+until a start needs it. The copy is decompressed into a file in the positions' directory
 (`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
 file did while it is read, and none after. A copy is read only for what a
 position says is owed, with one exception at start: a container's files are
@@ -3752,17 +3756,21 @@ can be read off a dashboard instead of out of every pod's log:
 |---|---|
 | `logagent_rotated_files_read_total{from}`, `logagent_rotated_bytes_read_total{from}` | a rotated file with bytes not delivered and nobody reading it -- it rotated while the agent was down, or while it could not have it open -- and read them: `from="plain"` under the rotated name, `from="compressed"` out of the kubelet's `.gz` copy. The bytes are what the file held past its position: what a restart would lose without it |
 | `logagent_files_reread_total{why}`, `logagent_reread_bytes_total{why}` | a file read from its first byte on a node that had positions. `why="another_file"`: the position was taken from another file than the one found, or nothing says it was not. `why="no_positions"`: the positions file could not be read at this start -- unreadable, not a positions file, or written by a later version after a roll back -- and every file on the node is read again. The bytes are what those files held then; what of it was delivered before is delivered again, so this is the most a start can have sent twice for that reason |
-| `logagent_files_gone_undelivered_total`, `logagent_bytes_gone_undelivered_total` | a file that is gone -- deleted while no agent ran, and in no rotated or compressed copy -- and that held more than had been delivered of it when the positions were last written. The bytes are what it held past its position then |
+| `logagent_files_gone_undelivered_total`, `logagent_bytes_gone_undelivered_total` | a file that is gone -- deleted while no agent ran, or under one that was killed before it had delivered it, and in no rotated or compressed copy -- and that held more than had been delivered of it when the positions were last written. The bytes are what it held past its position then |
 
 The last pair is the one that says logs were lost, and it says the least that were. It goes by
 the `seen` line the run before wrote, so it knows what that run saw: lines written to the file
 after its last look, by a container that outlived the agent, are not in it, and neither is a
 file the agent never had a position for. It is as old as the positions on disk, too
 (`checkpoint.interval`): what was delivered between their last write and a kill is counted
-though it arrived. And it is about files that went while no agent ran. One deleted under a
-running agent is read to its end through the descriptor the agent holds, or counted in
-`logagent_deleted_bytes_abandoned_total` when it is let go; an agent killed while it holds
-deleted files open takes what was unread of them with it, counted by nobody.
+though it arrived. It is about files that went while no agent ran, and about those an agent was
+killed with. One deleted under a running agent is read to its end through the descriptor the
+agent holds, or counted in `logagent_deleted_bytes_abandoned_total` when it is let go; its
+position stays in the positions file for as long as anything of it is not delivered. An agent
+that stops with such a file -- its destination down -- leaves the position on the kubelet's
+compressed copy of the file where there is one, and counts what the file takes with it where
+there is none. An agent that is killed leaves the position as it was last written, and the next
+start reads the rest out of the copy, or counts it here.
 
 Each is counted once, by the start that found it. A version that does not know the `seen` line
 reads the positions around it as it always did, says `skipped … malformed line(s)` once, and

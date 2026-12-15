@@ -880,12 +880,20 @@ static void write_gz(const char *path, const char *text)
     gzip_free(ctx);
 }
 
-static bool held_always(void *ud, dev_t dev, ino_t ino)
+static bool held_always(void *ud, dev_t dev, ino_t ino, uint64_t birth)
 {
     (void)ud;
     (void)dev;
     (void)ino;
+    (void)birth;
     return true;
+}
+
+/* The entries the positions hold, as the gauge says them. */
+static uint64_t unlabelled_entries(checkpoint *cp)
+{
+    checkpoint_sample_gauges(cp);
+    return unlabelled("logagent_checkpoint_positions", METRIC_GAUGE);
 }
 
 /* A rotated log read part of the way, then compressed by the kubelet at the
@@ -1007,6 +1015,78 @@ static void test_gc_leaves_a_held_file_alone(void)
     checkpoint_set_held(cp, nullptr, nullptr);
     checkpoint_gc(cp, nullptr);
     CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    checkpoint_close(cp);
+    scratch_done(path);
+    rmdir(dir);
+}
+
+/* What the agent reads under a number: the file born then, and no other
+ * that had the number before it. */
+typedef struct {
+    dev_t    dev;
+    ino_t    ino;
+    uint64_t birth;
+} read_file;
+
+static bool held_if_born_then(void *ud, dev_t dev, ino_t ino, uint64_t birth)
+{
+    const read_file *r = ud;
+    return r->dev == dev && r->ino == ino && (!r->birth || !birth || r->birth == birth);
+}
+
+/* A freed number goes to the next file made, and at a log that is rotated
+ * every few seconds that is the next 0.log. The entry of the file that had
+ * the number before is not held by the reading of the one that has it now:
+ * held by it, one such entry is kept at every collection that finds the
+ * number being read, and the positions grow by them for as long as the
+ * agent runs. */
+static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
+{
+    char dir[] = "/tmp/logagent-test-cp-number-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char log[600], path[512];
+    snprintf(log, sizeof(log), "%s/0.log", dir);
+    write_file(log, "2026-12-15T15:00:00.000000001Z stdout F the file that has the number now\n");
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    uint64_t born = path_birth_ns(log);
+    if (!born) {
+        printf("  (skipped: no birth time on this filesystem)\n");
+        unlink(log);
+        rmdir(dir);
+        return;
+    }
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    /* Three files had the number before, a minute apart, each read to its
+     * end and gone; and the one there now is being read. */
+    static const uint64_t MINUTE = UINT64_C(60000000000);
+    for (unsigned i = 3; i >= 1; i--)
+        checkpoint_place(cp, st.st_dev, st.st_ino, born - i * MINUTE, 4096 * i, log);
+    checkpoint_place(cp, st.st_dev, st.st_ino, born, 10, log);
+    CHECK_U64(unlabelled_entries(cp), 4);
+
+    read_file reading = { st.st_dev, st.st_ino, born };
+    checkpoint_set_held(cp, held_if_born_then, &reading);
+    checkpoint_gc(cp, nullptr);
+    uint64_t off = 0;
+    for (unsigned i = 3; i >= 1; i--)
+        CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, born - i * MINUTE, log, &off));
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+    CHECK_U64(off, 10);
+    CHECK_U64(unlabelled_entries(cp), 1);
+
+    /* A file read through its descriptor after its last name went is held
+     * as before: by its number and its birth. */
+    unlink(log);
+    checkpoint_gc(cp, nullptr);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+    checkpoint_set_held(cp, nullptr, nullptr);
+    checkpoint_gc(cp, nullptr);
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
     checkpoint_close(cp);
     scratch_done(path);
     rmdir(dir);
@@ -2926,6 +3006,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc-follows-a-gone-file-into-its-compressed-copy",
              test_gc_follows_a_gone_file_into_its_compressed_copy);
     test_run("checkpoint/gc-leaves-a-held-file-alone", test_gc_leaves_a_held_file_alone);
+    test_run("checkpoint/gc-drops-the-file-whose-number-a-new-one-has",
+             test_gc_drops_the_file_whose_number_a_new_one_has);
     test_run("checkpoint/later-copies-are-owed-from-their-first-byte",
              test_later_copies_are_owed_from_their_first_byte);
     test_run("checkpoint/gc-follows-a-rotation-the-filesystem-lost",

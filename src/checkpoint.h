@@ -275,11 +275,32 @@ bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
 bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 const char *path);
 
-/* Whether the agent has the file open. Its name can be gone, and what it
- * reads through its descriptor not: checkpoint_gc() leaves such an entry to
- * the reading, which updates and drops it. Unset, nothing is. */
-typedef bool checkpoint_held_fn(void *ud, dev_t dev, ino_t ino);
+/* The file of this entry is at `path` now, a rotated name a scan found it
+ * under while it is read: what checkpoint_gc() finds out for itself at its
+ * next collection, known at once. The kubelet's compressed copy of the file
+ * is that name's with ".gz", and the name is what tells it from the copies
+ * of the container's other files -- the only thing that does, for a file
+ * nothing was read of yet. Its guard stays: the file is the one it was
+ * taken from. */
+void checkpoint_moved(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path);
+
+/* Whether the agent has the file still: the one of this number born then,
+ * `birth` being 0 where that is not known. Its name can be gone, and what it
+ * reads through its descriptor not -- nor the lines of a closed file that a
+ * sink has not confirmed: checkpoint_gc() leaves such an entry to the
+ * reading, which updates and drops it, and does not move it to a compressed
+ * copy the reading knows nothing of. A later file that was handed the
+ * number is another file, and its reading holds no entry but its own. Unset,
+ * nothing is held. A watcher sets it for as long as it lives (watcher_new). */
+typedef bool checkpoint_held_fn(void *ud, dev_t dev, ino_t ino, uint64_t birth);
 void checkpoint_set_held(checkpoint *cp, checkpoint_held_fn *fn, void *ud);
+
+/* For a stop, about a file that is gone by every name with bytes not
+ * delivered: its entry made the entry of the kubelet's compressed copy of
+ * it, where there is one with something past the position -- what the next
+ * start reads from -- and true. Dropped otherwise, and false: those bytes
+ * are nowhere, and the caller counts them. */
+bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
 
 /* Whether any entry is a compressed copy's, which only checkpoint_gc()
  * makes: until one is, a scan has no compressed file to look at. */

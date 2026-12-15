@@ -1104,6 +1104,100 @@ out:
     env_done(&e);
 }
 
+/* Behind on a rotated file -- its destination down -- when the kubelet
+ * compresses it and removes it: the agent reads on through its descriptor,
+ * and the lines it has not delivered are in the copy. Killed then, or
+ * stopped with the destination still down, the next start reads them out of
+ * the copy from where the file was delivered to, and the file after it in
+ * its turn. Nothing of it is counted as lost, at the stop or at the start. */
+static void behind_on_a_compressed_file(bool killed)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    append_numbered(p, "owed", 1, 200);
+
+    /* A queue of sixteen, and a destination that takes nothing: the file is
+     * read as far as that, and no further. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    queue_records: 16\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: 1s }\n",
+               port);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
+                         10000));
+
+    /* A rotation, and the one after it: the first rotated file compressed
+     * and removed, with the agent holding it open and nothing of it sent. */
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+    append_numbered(p, "next", 1, 3);
+    CHECK(it_wait_metric(e.port, "logagent_files_held_after_rotation", 1, 10000));
+    CHECK(compress_like_the_kubelet(rotated));
+    /* Seen deleted, and the positions written since. */
+    CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_held", 1, 10000));
+    it_sleep_ms(1000);
+
+    if (killed)
+        it_kill(&e.proc); /* SIGKILL: no drain, no final positions */
+    else
+        env_stop(&e);
+    it_stub_stop(&loki);
+    if (!killed)
+        CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+
+    env_start(&e, "end");
+    unsigned long long n = 0;
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 1,
+                         10000));
+    CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
+    CHECK_U64(n, 0);
+    if (expect_lines(&e, 203, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 203);
+        CHECK_U64(count_message(&l, "owed-1"), 1);
+        CHECK_U64(count_message(&l, "owed-200"), 1);
+        CHECK_U64(count_message(&l, "next-1"), 1);
+        CHECK_U64(count_message(&l, "next-3"), 1);
+        CHECK(index_of_message(&l, "owed-200") < index_of_message(&l, "next-1"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_a_kill_behind_on_a_compressed_file_loses_nothing(void)
+{
+    behind_on_a_compressed_file(true);
+}
+
+static void scenario_a_stop_behind_on_a_compressed_file_loses_nothing(void)
+{
+    behind_on_a_compressed_file(false);
+}
+
 static void scenario_clean_restart_resumes_exactly(void)
 {
     env e;
@@ -10309,9 +10403,10 @@ static void scenario_a_stop_sends_the_last_short_batch_too(void)
     env_done(&e);
 }
 
-/* A deleted file a stop cannot send -- its destination down -- goes with the
- * process: no next start finds it. What it held unsent is said and counted,
- * not taken for something the next start reads again. */
+/* A deleted file a stop cannot send -- its destination down -- that is in no
+ * compressed copy goes with the process: no next start finds it. What it
+ * held unsent is said and counted, once, and not taken for something the
+ * next start reads again. */
 static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
 {
     env e;
@@ -10326,6 +10421,10 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
 
     char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
     write_lines(b, 500, "deleted while the destination is down");
+    /* A pod that stays: the next start finds a tree to hold its positions
+     * against, and not an empty one it takes for a mount that is missing. */
+    char *stays = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(stays, 1, "still here");
 
     env_config(&e,
                "input:\n"
@@ -10359,8 +10458,17 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
     env_stop(&e);
     CHECK_U64(agent_count(&e, "was deleted, and"), 1);
 
+    /* Counted there, and its position gone with it: the start that follows
+     * finds nothing to count again. */
+    env_start(&e, "end");
+    unsigned long long gone = 1;
+    CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &gone));
+    CHECK_U64(gone, 0);
+    env_stop(&e);
+
     it_stub_stop(&loki);
     free(b);
+    free(stays);
     env_done(&e);
 }
 
@@ -36060,6 +36168,10 @@ int main(int argc, char **argv)
              scenario_restart_reads_a_file_rotated_twice_while_down);
     test_run("restart reads what compressed rotations owed",
              scenario_restart_reads_what_compressed_rotations_owed);
+    test_run("a kill behind on a compressed file loses nothing",
+             scenario_a_kill_behind_on_a_compressed_file_loses_nothing);
+    test_run("a stop behind on a compressed file loses nothing",
+             scenario_a_stop_behind_on_a_compressed_file_loses_nothing);
     test_run("loki a large stream goes in pieces", scenario_loki_a_large_stream_goes_in_pieces);
     test_run("loki a container's earlier instance goes first",
              scenario_loki_a_containers_earlier_instance_goes_first);

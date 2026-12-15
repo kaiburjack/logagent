@@ -192,8 +192,15 @@ bool watcher_reads_pod(const watcher *w, const char *uid);
  * and config_reload_ok() refuses a change to it by name. */
 void watcher_reconfigure(watcher *w, const watcher_config *cfg);
 
-/* Whether the file with this device and inode is one being tailed. */
-bool watcher_tails(const watcher *w, dev_t dev, ino_t ino);
+/* Whether the file with this device and inode, born at `birth_ns`, is one
+ * being tailed, open or closed for now. The number alone does not say so: it
+ * goes to the next file made once its file is gone. A birth of 0, on either
+ * side, is one not known, and then the number is all there is to go by.
+ *
+ * The positions the watcher was made with ask it this before they drop the
+ * entry of a file that is gone by every name, or move it to the kubelet's
+ * compressed copy (checkpoint_set_held). */
+bool watcher_tails(const watcher *w, dev_t dev, ino_t ino, uint64_t birth_ns);
 
 /* Whether the last watcher_work() left a source with more to read, stopped
  * only by a full in-flight ring or a full sink queue. The caller drives the
