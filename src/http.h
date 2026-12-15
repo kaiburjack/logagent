@@ -70,6 +70,13 @@ typedef struct {
     const char *location;
 } http_response;
 
+/* Why a failed request failed (see api_error): of a response with no answer,
+ * or with a status that is no success. */
+static inline api_error api_error_of(const http_response *r)
+{
+    return !r->ok && !r->unread ? api_error_of_net(r->failure) : api_error_of_status(r->status);
+}
+
 /* One line saying why a request did not succeed, for the retry line a sink
  * logs: the transport's own words when there was no verdict, the status when
  * there was one -- with why the rest is missing, of an answer not read in

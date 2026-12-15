@@ -25,85 +25,298 @@ groups:
       # `for` covers the restart: a process that has just started has a
       # staleness of zero, so there is nothing to suppress there, but a
       # scrape landing mid-relist should not page anyone.
+      #
+      # The cause is what most of the requests that failed in the last ten
+      # minutes failed as; with none failing, the watch is open and silent.
       - alert: LogagentEnrichmentStale
-        expr: logagent_k8s_stale_seconds > 300
+        expr: >-
+          (logagent_k8s_stale_seconds > 300)
+          * on (pod) group_left (cause)
+          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_k8s_errors_total[10m])) > 0) ^ 0)
+          or on (pod)
+          label_replace(logagent_k8s_stale_seconds > 300, "cause", "silent", "", "")
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}"
+          summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             Its pod cache is frozen at whatever it last knew. Records still ship --
             the paths give namespace, pod and container -- but every label-derived
             field is stale, and pods created since are enriched with nothing at all.
-            Check the pod's log for "listing pods" and whether it can reach the
-            apiserver Service.
+            {{ if eq $labels.cause "silent" -}}
+            The cause is silent: no request failed. The watch is open and nothing comes
+            over it, not even the bookmark the apiserver sends about once a minute, so
+            something on the way holds the connection and passes nothing on -- a proxy
+            or load balancer idle on a long request.
+            {{- else if eq $labels.cause "resolve" -}}
+            The cause is resolve: the apiserver's name gives no address. Check
+            enrich.kubernetes.endpoint and the cluster's DNS from this node.
+            {{- else if eq $labels.cause "connect" -}}
+            The cause is connect: no TCP connection to the apiserver. It is down, or a
+            NetworkPolicy or firewall keeps this pod from it.
+            {{- else if eq $labels.cause "tls" -}}
+            The cause is tls: no TLS session with the apiserver. What
+            enrich.kubernetes.ca_file trusts did not sign its certificate, or the
+            endpoint's name is not one the certificate carries.
+            {{- else if eq $labels.cause "timeout" -}}
+            The cause is timeout: the apiserver takes the connection and does not
+            answer in time. It is overloaded; look at its own latency.
+            {{- else if eq $labels.cause "connection" -}}
+            The cause is connection: the connection is lost before the answer is
+            whole -- an apiserver restarting, or a load balancer cutting long requests.
+            {{- else if eq $labels.cause "token" -}}
+            The cause is token: the service-account token file cannot be read. Check
+            enrich.kubernetes.token_file and that the pod mounts its token.
+            {{- else if eq $labels.cause "unauthorized" -}}
+            The cause is unauthorized: the apiserver answers 401 and does not accept
+            the token -- expired and not renewed, or another cluster's.
+            {{- else if eq $labels.cause "forbidden" -}}
+            The cause is forbidden: the apiserver answers 403. The service account's
+            ClusterRole lacks get, list or watch on pods; the chart's ClusterRole grants them.
+            {{- else if eq $labels.cause "not_found" -}}
+            The cause is not_found: the apiserver answers 404 and does not serve
+            pods at the path asked.
+            {{- else if eq $labels.cause "throttled" -}}
+            The cause is throttled: the apiserver answers 429, its priority and
+            fairness limits holding this client back.
+            {{- else if eq $labels.cause "server" -}}
+            The cause is server: the apiserver answers 5xx. The trouble is its own.
+            {{- else -}}
+            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            could not use, or a request it could not make. {{ end }}Its log quotes what
+            the apiserver said.
+            {{- end }}
 
+      # The LogConfig watch, where there are LogConfigs to watch: a cluster
+      # without the CRD is looked at every five minutes or so and is no
+      # trouble.
       - alert: LogagentLogConfigStale
-        expr: logagent_cp_logconfig_stale_seconds > 300
+        expr: >-
+          (logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1)
+          * on (pod) group_left (cause)
+          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_cp_logconfig_errors_total[10m])) > 0) ^ 0)
+          or on (pod)
+          label_replace(logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1, "cause", "silent", "", "")
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}"
+          summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             The compiled rule document the fleet routes by is frozen. A LogConfig
             edited since has not reached any agent, so what the cluster collects is
             what it collected before the change.
+            {{ if eq $labels.cause "silent" -}}
+            The cause is silent: no request failed. The watch is open and nothing comes
+            over it, not even the bookmark the apiserver sends about once a minute, so
+            something on the way holds the connection and passes nothing on -- a proxy
+            or load balancer idle on a long request.
+            {{- else if eq $labels.cause "resolve" -}}
+            The cause is resolve: the apiserver's name gives no address. Check
+            enrich.kubernetes.endpoint and the cluster's DNS from this node.
+            {{- else if eq $labels.cause "connect" -}}
+            The cause is connect: no TCP connection to the apiserver. It is down, or a
+            NetworkPolicy or firewall keeps this pod from it.
+            {{- else if eq $labels.cause "tls" -}}
+            The cause is tls: no TLS session with the apiserver. What
+            enrich.kubernetes.ca_file trusts did not sign its certificate, or the
+            endpoint's name is not one the certificate carries.
+            {{- else if eq $labels.cause "timeout" -}}
+            The cause is timeout: the apiserver takes the connection and does not
+            answer in time. It is overloaded; look at its own latency.
+            {{- else if eq $labels.cause "connection" -}}
+            The cause is connection: the connection is lost before the answer is
+            whole -- an apiserver restarting, or a load balancer cutting long requests.
+            {{- else if eq $labels.cause "token" -}}
+            The cause is token: the service-account token file cannot be read. Check
+            enrich.kubernetes.token_file and that the pod mounts its token.
+            {{- else if eq $labels.cause "unauthorized" -}}
+            The cause is unauthorized: the apiserver answers 401 and does not accept
+            the token -- expired and not renewed, or another cluster's.
+            {{- else if eq $labels.cause "forbidden" -}}
+            The cause is forbidden: the apiserver answers 403. The service account's
+            ClusterRole lacks get, list or watch on logconfigs.logagent.dev; the chart's ClusterRole grants them.
+            {{- else if eq $labels.cause "not_found" -}}
+            The cause is not_found: the apiserver answers 404 and does not serve
+            logconfigs.logagent.dev at the path asked.
+            {{- else if eq $labels.cause "throttled" -}}
+            The cause is throttled: the apiserver answers 429, its priority and
+            fairness limits holding this client back.
+            {{- else if eq $labels.cause "server" -}}
+            The cause is server: the apiserver answers 5xx. The trouble is its own.
+            {{- else -}}
+            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            could not use, or a request it could not make. {{ end }}Its log quotes what
+            the apiserver said.
+            {{- end }}
 
       # The other hop. An agent that has lost its control plane keeps the
       # slice it was last given, which goes stale the same way and for the
-      # same reasons -- and this gauge already existed, which is where the
-      # one above came from.
+      # same reasons. The cause is what most of its attempts to subscribe
+      # in the last ten minutes failed as.
       - alert: LogagentControlPlaneStale
-        expr: logagent_cp_client_stale_seconds > 300
+        expr: >-
+          (logagent_cp_client_stale_seconds > 300)
+          * on (pod) group_left (cause)
+          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_cp_client_failures_total[10m])) > 0) ^ 0)
+          or on (pod)
+          label_replace(logagent_cp_client_stale_seconds > 300, "cause", "silent", "", "")
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}"
+          summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            This agent's pod metadata is frozen. Check whether the control plane is
-            up and whether this node can reach it.
+            This agent's pod metadata and pushed rules are frozen at what it was last
+            sent.
+            {{ if eq $labels.cause "silent" -}}
+            The cause is silent: no attempt failed. The subscription is open and
+            nothing comes over it, so something on the way holds the connection and
+            passes nothing on.
+            {{- else if eq $labels.cause "resolve" -}}
+            The cause is resolve: the control plane's name gives no address. Check
+            enrich.kubernetes.control_plane.endpoint, the Service, and DNS from this
+            node.
+            {{- else if eq $labels.cause "connect" -}}
+            The cause is connect: no TCP connection. No control plane replica is
+            ready behind the Service, or a NetworkPolicy keeps this agent from it.
+            {{- else if eq $labels.cause "tls" -}}
+            The cause is tls: no TLS session with the control plane. Its certificate
+            is not signed by what the agent's ca_file trusts, or one side speaks
+            plain HTTP.
+            {{- else if eq $labels.cause "timeout" -}}
+            The cause is timeout: the control plane takes the connection and does not
+            answer in time. Look at its CPU and at LogagentStalled for its pods.
+            {{- else if eq $labels.cause "connection" -}}
+            The cause is connection: the subscription is closed before its snapshot
+            is whole -- a control plane restarting, or dropping subscribers that do
+            not keep up (logagent_cp_subscriber_drops_total).
+            {{- else if or (eq $labels.cause "unauthorized") (eq $labels.cause "forbidden") -}}
+            The cause is {{ $labels.cause }}: the control plane refuses the agent's
+            bearer token. The secret the agents mount is not the one the control
+            plane has; LogagentControlPlaneRefusing fires for the control plane.
+            {{- else if eq $labels.cause "conflict" -}}
+            The cause is conflict: the control plane cannot tell this agent's node
+            from the address it asks from. Its pod is not in the control plane's
+            cache yet, or another pod holds its address; see
+            LogagentControlPlaneRefusing and LogagentPodCacheFull.
+            {{- else if eq $labels.cause "server" -}}
+            The cause is server: the control plane answers 503. It has not listed the
+            cluster yet, or every subscriber slot is taken;
+            LogagentControlPlaneRefusing says which.
+            {{- else -}}
+            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer the agent
+            could not use, or a request it could not make. {{ end }}Its log quotes what
+            the control plane said.
+            {{- end }}
 
-      # The control plane's side of the same silence, when it is a refusal:
-      # a token that is not the one it has, an agent asking for a node its
-      # pod is not on, or every subscriber slot taken. One refusal is an
-      # agent that asked before its own pod was known; ten minutes of them
-      # is not.
+      # The control plane's side of the same silence, when it is a refusal.
+      # One refusal is an agent that asked before its own pod was known, or
+      # before this replica had listed the cluster; ten minutes of them is
+      # not.
       - alert: LogagentControlPlaneRefusing
-        expr: sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0
+        expr: sum by (pod, cause) (increase(logagent_cp_connects_denied_total[5m])) > 0
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} keeps refusing agents that ask to subscribe"
+          summary: "{{ $labels.pod }} keeps refusing agents that ask to subscribe{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             Agents are asking this control plane for their pods and being turned
             away, so they enrich from what they last knew
-            (LogagentControlPlaneStale). Its log says which agent and why: a bearer
-            token that does not match, an agent asking for a node its pod is not on,
-            or control_plane.max_subscribers reached -- a cluster with more nodes
-            than slots.
+            (LogagentControlPlaneStale).
+            {{ if eq $labels.cause "token" -}}
+            The cause is token: they present no bearer token, or not the one this
+            control plane has. Check that both mount the same secret, and that a
+            rotation reached both.
+            {{- else if eq $labels.cause "not_ready" -}}
+            The cause is not_ready: this replica has not listed the pods, the
+            namespaces or the pushed documents, and serves nothing until it has.
+            LogagentEnrichmentStale, LogagentNamespacesNotRead or
+            LogagentLogConfigStale for this pod says what it is waiting on.
+            {{- else if eq $labels.cause "unknown_pod" -}}
+            The cause is unknown_pod: no pod in this control plane's cache holds the
+            address the agent asks from. Its cache is behind
+            (LogagentEnrichmentStale) or out of room (LogagentPodCacheFull), or the
+            agents reach it through something that hides their address.
+            {{- else if eq $labels.cause "other_node" -}}
+            The cause is other_node: the pod holding the agent's address is on another
+            node than the one the agent names -- an address reused from a node that
+            went down and whose pods the apiserver still lists. It mends when that
+            pod is deleted.
+            {{- else if eq $labels.cause "slots" -}}
+            The cause is slots: control_plane.max_subscribers are all taken. The
+            cluster has more nodes than this control plane has slots; raise it.
+            {{- else -}}
+            Its log says which agent and why.
+            {{- end }}
 
       # The namespaces, where enrich.kubernetes.namespaces has them watched.
       # A watch that has stopped is the staleness above over again. A first
       # list that never came has no staleness to show -- there is nothing
-      # held to be stale -- and is a role without list and watch on
-      # namespaces: every namespace's labels stay unknown.
+      # held to be stale -- and is most often a role without list and watch
+      # on namespaces: every namespace's labels stay unknown.
       - alert: LogagentNamespacesNotRead
         expr: >-
-          max by (pod) (logagent_k8s_namespace_stale_seconds) > 300
-          or
-          (sum by (pod) (increase(logagent_k8s_namespace_errors_total[10m])) > 0
-          and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total) == 0)
+          (
+            max by (pod) (logagent_k8s_namespace_stale_seconds) > 300
+            or
+            (sum by (pod) (increase(logagent_k8s_namespace_errors_total[10m])) > 0
+            and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total) == 0)
+          )
+          * on (pod) group_left (cause)
+          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_k8s_namespace_errors_total[10m])) > 0) ^ 0)
+          or on (pod)
+          label_replace(max by (pod) (logagent_k8s_namespace_stale_seconds) > 300, "cause", "silent", "", "")
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot read the cluster's namespaces"
+          summary: "{{ $labels.pod }} cannot read the cluster's namespaces{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             Rules, fields and tenants that read a namespace's label go by what was
             last known, or by nothing: a filter that asks about one holds its files
             unread (LogagentFilesWaiting), a route that asks does not match, a field
-            is absent and a Loki tenant taken from one is the sink's own. Its log
-            says what the apiserver answered; a 403 is a ClusterRole without list
-            and watch on namespaces.
+            is absent and a Loki tenant taken from one is the sink's own.
+            {{ if eq $labels.cause "silent" -}}
+            The cause is silent: no request failed. The watch is open and nothing comes
+            over it, not even the bookmark the apiserver sends about once a minute, so
+            something on the way holds the connection and passes nothing on -- a proxy
+            or load balancer idle on a long request.
+            {{- else if eq $labels.cause "resolve" -}}
+            The cause is resolve: the apiserver's name gives no address. Check
+            enrich.kubernetes.endpoint and the cluster's DNS from this node.
+            {{- else if eq $labels.cause "connect" -}}
+            The cause is connect: no TCP connection to the apiserver. It is down, or a
+            NetworkPolicy or firewall keeps this pod from it.
+            {{- else if eq $labels.cause "tls" -}}
+            The cause is tls: no TLS session with the apiserver. What
+            enrich.kubernetes.ca_file trusts did not sign its certificate, or the
+            endpoint's name is not one the certificate carries.
+            {{- else if eq $labels.cause "timeout" -}}
+            The cause is timeout: the apiserver takes the connection and does not
+            answer in time. It is overloaded; look at its own latency.
+            {{- else if eq $labels.cause "connection" -}}
+            The cause is connection: the connection is lost before the answer is
+            whole -- an apiserver restarting, or a load balancer cutting long requests.
+            {{- else if eq $labels.cause "token" -}}
+            The cause is token: the service-account token file cannot be read. Check
+            enrich.kubernetes.token_file and that the pod mounts its token.
+            {{- else if eq $labels.cause "unauthorized" -}}
+            The cause is unauthorized: the apiserver answers 401 and does not accept
+            the token -- expired and not renewed, or another cluster's.
+            {{- else if eq $labels.cause "forbidden" -}}
+            The cause is forbidden: the apiserver answers 403. The service account's
+            ClusterRole lacks get, list or watch on namespaces; the chart grants them with enrich.kubernetes.namespaces.
+            {{- else if eq $labels.cause "not_found" -}}
+            The cause is not_found: the apiserver answers 404 and does not serve
+            namespaces at the path asked.
+            {{- else if eq $labels.cause "throttled" -}}
+            The cause is throttled: the apiserver answers 429, its priority and
+            fairness limits holding this client back.
+            {{- else if eq $labels.cause "server" -}}
+            The cause is server: the apiserver answers 5xx. The trouble is its own.
+            {{- else -}}
+            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            could not use, or a request it could not make. {{ end }}Its log quotes what
+            the apiserver said.
+            {{- end }}
 
       # A cache with no room for a pod: its lines are delivered, without its
       # labels, and a rule that asks about one does not match them.
@@ -127,17 +340,46 @@ groups:
       # taken -- a 4xx about the batch, an entry over its size limit, a
       # label Loki will not accept -- and they are counted and let go.
       # "shutdown" is left out: those records were never acknowledged, so
-      # the next start reads them again.
+      # the next start reads them again. The reason the sink counts them
+      # under is the cause.
       - alert: LogagentRecordsDropped
-        expr: sum by (pod, sink, reason) (increase(logagent_sink_dropped_total{reason!="shutdown"}[10m])) > 0
+        expr: >-
+          label_replace(
+            sum by (pod, sink, reason) (increase(logagent_sink_dropped_total{reason!="shutdown"}[10m])) > 0,
+            "cause", "$1", "reason", "(.+)")
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} dropped {{ $value | humanize }} records for {{ $labels.sink }} in 10 minutes ({{ $labels.reason }})"
+          summary: "{{ $labels.pod }} dropped {{ $value | humanize }} records for {{ $labels.sink }} in 10 minutes{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            The destination refused them for good and they will not be sent again.
-            The pod's log says what was refused and quotes the answer; a reason of
-            too_large or labels_too_long is a record no request can carry, rejected
-            is the destination saying no to the batch.
+            These records are lost: they will not be sent again.
+            {{ if eq $labels.cause "rejected" -}}
+            The cause is rejected: the destination refused them for good -- a 4xx
+            about the batch, a mapping conflict, entries older or more out of order
+            than it takes. The agent's log quotes its answer, and the remedy is at
+            the destination or in what is sent to it.
+            {{- else if eq $labels.cause "too_large" -}}
+            The cause is too_large: a single record is larger than any request the
+            destination takes. Raise its limit (Loki's max_line_size, Elasticsearch's
+            http.max_content_length) or cut the records with input.max_line_bytes.
+            {{- else if eq $labels.cause "labels_too_long" -}}
+            The cause is labels_too_long: a Loki stream's label set is past the cap,
+            or every label of it resolved to nothing. Shorten the sink's labels or
+            label_fields, or name a label the pod carries.
+            {{- else if eq $labels.cause "unencodable" -}}
+            The cause is unencodable: the agent could not build the request, for want
+            of memory. See the container's memory limit and
+            LogagentRecordsLostToMemory.
+            {{- else if eq $labels.cause "unwritable" -}}
+            The cause is unwritable: the stdout sink's file could not be written.
+            Check the path, its volume and its permissions.
+            {{- else if eq $labels.cause "removed" -}}
+            The cause is removed: a reload took the sink away or changed it, and its
+            destination then took nothing of what it still held for
+            shutdown.drain_timeout. Bring the destination back before removing a
+            sink that is behind.
+            {{- else -}}
+            The agent's log says what was refused and quotes the answer.
+            {{- end }}
 
       # The other way a record is lost: the agent could not allocate one. A
       # series of this counter is of a file and a level, and is made as its
@@ -181,7 +423,7 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot deliver to {{ $labels.sink }}: {{ $labels.cause }}"
+          summary: "{{ $labels.pod }} cannot deliver to {{ $labels.sink }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             For {{ $value | humanizePercentage }} of the last ten minutes this sink held
             records it could not deliver.
@@ -313,7 +555,7 @@ groups:
           description: >-
             The containers on this node write faster than the agent delivers, and past
             the kubelet's rotation lines are lost unread.
-            {{ $full := printf "sum by (sink) (rate(logagent_sink_full_ms_total{pod=%q}[15m])) / 1000 > 0.5" $labels.pod | query -}}
+            {{ $full := printf "sort_desc(sum by (sink) (rate(logagent_sink_full_ms_total{pod=%q}[15m])) / 1000 > 0.5)" $labels.pod | query -}}
             {{ $limit := printf "sum(rate(logagent_cgroup_cpu_throttled_periods_total{pod=%q}[15m])) / sum(rate(logagent_cgroup_cpu_periods_total{pod=%q}[15m])) > 0.25" $labels.pod $labels.pod | query -}}
             {{ $core := printf "sum(rate(logagent_cpu_ms_total{pod=%q}[15m])) / 1000 > 0.9" $labels.pod | query -}}
             {{ if $full -}}
@@ -340,37 +582,78 @@ groups:
             most of it.
             {{- end }}
 
-      # Logs given up on: the files the kubelet deleted, held open for a
-      # sink that takes nothing, came to more than input.max_deleted_bytes,
-      # and the oldest were closed unread to keep the node's disk; or a
-      # deleted file whose reads failed was closed with what was past them.
+      # Logs given up on: bytes of files the kubelet deleted that were let go
+      # unread, by why.
       - alert: LogagentBacklogAbandoned
-        expr: increase(logagent_deleted_bytes_abandoned_total[10m]) > 0
+        expr: sum by (pod, cause) (increase(logagent_deleted_bytes_abandoned_total[10m])) > 0
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} let go of {{ $value | humanize1024 }}B of deleted logs unread"
+          summary: "{{ $labels.pod }} let go of {{ $value | humanize1024 }}B of deleted logs unread{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            A sink has taken nothing for long enough that the rotated files the
-            kubelet deleted, still held open for it, passed input.max_deleted_bytes,
-            or reads of a deleted file failed. The files were closed with what was
-            not read of them; those lines are gone from the node. LogagentSinkFailing
-            or LogagentSinkSlow says which sink and why, and the agent's log names a
-            file it could not read.
+            Log files were deleted with lines in them the agent had not read, and
+            those lines are gone from the node.
+            {{ if eq $labels.cause "budget" -}}
+            The cause is budget: a sink has taken nothing for so long that the rotated
+            files the kubelet deleted, held open for it, came to more than
+            input.max_deleted_bytes, and the oldest were closed to keep the node's
+            disk. LogagentSinkFailing or LogagentSinkSlow says which sink and why;
+            a larger max_deleted_bytes buys a longer outage at the cost of disk.
+            {{- else if eq $labels.cause "read_failed" -}}
+            The cause is read_failed: reads of the file failed, and it was deleted
+            with what was past them. LogagentLogFilesUnreadable and the agent's log
+            name the file and the error -- most often a disk returning errors.
+            {{- else if eq $labels.cause "undecided" -}}
+            The cause is undecided: the file was deleted while it waited for what
+            decides whether it is read -- its pod's metadata, or after a restart the
+            control plane's rules. LogagentFilesWaiting says what was missing.
+            {{- else if eq $labels.cause "shutdown" -}}
+            The cause is shutdown: the agent stopped while a deleted file was not
+            sent in full, and no rotated copy has the rest. A sink was behind when it
+            stopped; a longer shutdown.drain_timeout gives it more time.
+            {{- else -}}
+            The agent's log names each file.
+            {{- end }}
 
       # Positions that cannot be written: delivery goes on, but a restart
       # starts every file from the last position that was written. The
       # documents kept beside them count here too.
       - alert: LogagentPositionsNotWritten
-        expr: increase(logagent_checkpoint_write_failures_total[10m]) > 0
+        expr: sum by (pod, cause) (increase(logagent_checkpoint_write_failures_total[10m])) > 0
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot write its positions file"
+          summary: "{{ $labels.pod }} cannot write its positions file{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
             Records are still delivered, but a restart now reads every file from the
             last position written, and sends again what was delivered since; the pod
             metadata and pushed configuration kept beside it may be out of date too.
-            The agent's log names the file. Check the hostPath volume the positions
-            live on: full, read-only, or gone.
+            {{ if eq $labels.cause "no_space" -}}
+            The cause is no_space: the volume the positions live on, or its quota, is
+            full. Free space on the node's disk under checkpoint.path.
+            {{- else if eq $labels.cause "read_only" -}}
+            The cause is read_only: that volume is mounted read-only -- the hostPath
+            in the pod spec, or a file system the kernel remounted after errors.
+            {{- else if eq $labels.cause "permission" -}}
+            The cause is permission: the directory or a file in it may not be written
+            by the user the agent runs as. Check its owner and mode against the pod's
+            securityContext.
+            {{- else if eq $labels.cause "missing" -}}
+            The cause is missing: the directory of checkpoint.path is gone. Something
+            removed it under the running agent; a restart makes it again.
+            {{- else if eq $labels.cause "io" -}}
+            The cause is io: the disk answers with errors. Look at the node's kernel
+            log.
+            {{- else if eq $labels.cause "unread" -}}
+            The cause is unread: the positions file could not be read in full when
+            the agent started, and it is not written over. The agent's log says at
+            startup what was wrong with it; move it away once what it holds is not
+            needed.
+            {{- else if or (eq $labels.cause "memory") (eq $labels.cause "descriptors") -}}
+            The cause is {{ $labels.cause }}: the process had none left for the write.
+            See the container's memory limit, and input.max_open_files against the
+            descriptors the container may have.
+            {{- else -}}
+            The agent's log names the file and the error.
+            {{- end }}
 
       # What a start found, which is counted once, by the start. A rate sees
       # nothing of it on a pod that is new -- its first sample already holds
@@ -415,6 +698,8 @@ groups:
     rules:
       # More log files than the agent may have open. The ones past the limit
       # wait for others to close, and the kubelet does not wait for them.
+      # The description says whether it is the node's files or files held
+      # open for a sink.
       - alert: LogagentFileLimitReached
         expr: increase(logagent_file_limit_hits_total[5m]) > 0
         for: 10m
@@ -422,41 +707,100 @@ groups:
         annotations:
           summary: "{{ $labels.pod }} is at input.max_open_files and leaves log files unread"
           description: >-
-            This node has more log files than the agent may hold open. The ones past
-            the limit are not read until others close, and one the kubelet rotates
-            away and deletes meanwhile is lost unread. Raise input.max_open_files --
-            the agent asks for the descriptors itself -- or look at
-            logagent_files_held_after_rotation: files held open for a sink that takes
-            nothing count against the limit.
+            The agent holds as many files open as it may. The ones past the limit are
+            not read until others close, and one the kubelet rotates away and deletes
+            meanwhile is lost unread.
+            {{ with printf "logagent_files_held_after_rotation{pod=%q} > 0" $labels.pod | query -}}
+            {{ . | first | value | humanize }} of the open files are rotated or deleted
+            ones held for a sink that has not taken what was read of them: the cause
+            is delivery, and LogagentSinkFailing or LogagentSinkSlow says what holds
+            it up.
+            {{- else -}}
+            None of them is held for a sink: this node has more log files than
+            input.max_open_files. Raise it -- the agent asks for the descriptors
+            itself.
+            {{- end }}
 
+      # Log files that are there and cannot be opened, and directories of
+      # them that cannot be listed, by why; or files whose reads fail. The
+      # two counters are added up a cause: one directory that may not be
+      # listed and the files of another that may not be opened are one
+      # permission.
       - alert: LogagentLogFilesUnreadable
-        expr: (sum by (pod) (increase(logagent_file_open_errors_total[15m])) > 0) or (sum by (pod) (increase(logagent_read_errors_total[15m])) > 0)
+        expr: >-
+          sum by (pod, cause) (
+              increase(logagent_file_open_errors_total[15m])
+            or
+              label_replace(increase(logagent_dir_read_errors_total[15m]), "of", "directory", "", "")
+          ) > 0
+          or
+          label_replace(sum by (pod) (increase(logagent_read_errors_total[15m])) > 0, "cause", "read", "", "")
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} failed to open or read log files {{ $value | humanize }} times in 15 minutes"
+          summary: "{{ $labels.pod }} failed to open or read log files or their directories {{ $value | humanize }} times in 15 minutes{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            Log files are on the node and the agent cannot open or read them: a
-            permission on /var/log/pods, a security profile, or a disk returning
-            errors. Nothing is collected from those files while it lasts; a file is
-            tried again at every scan. The agent's log names the file and the error.
+            Log files are on the node and the agent cannot read them. Nothing is
+            collected from those files while it lasts, and nothing from any file
+            under a directory that cannot be listed; each is tried again at every
+            scan.
+            {{ if eq $labels.cause "permission" -}}
+            The cause is permission: the files or directories may not be opened by
+            the user the agent runs as, or a security profile (SELinux, AppArmor)
+            keeps it out of /var/log/pods. Check the pod's securityContext and the
+            hostPath mount.
+            {{- else if eq $labels.cause "missing" -}}
+            The cause is missing: input.pods_dir is not there, and this agent
+            collects nothing at all. The path is wrong, or the host's /var/log/pods
+            is not mounted into the pod.
+            {{- else if eq $labels.cause "descriptors" -}}
+            The cause is descriptors: the process or the node has no file descriptor
+            left. input.max_open_files is more than the container may open, or
+            something else on the node has used up fs.file-max.
+            {{- else if eq $labels.cause "memory" -}}
+            The cause is memory: the kernel had none to open the file with. The node
+            or the container's memory limit is exhausted.
+            {{- else if eq $labels.cause "io" -}}
+            The cause is io: the disk or its file system answers with errors. Look at
+            the node's kernel log.
+            {{- else if eq $labels.cause "read" -}}
+            The cause is read: the files open and reading them fails -- a disk
+            returning errors, most often. What was not read of a file that is then
+            deleted is counted by LogagentBacklogAbandoned.
+            {{- else -}}
+            The agent's log names the file and the error.
+            {{- end }}
 
       # Files are still found and read without a watch, by the scan, so this
       # is lateness and CPU rather than loss.
       - alert: LogagentWatchesFailing
-        expr: increase(logagent_watch_errors_total[5m]) > 0
+        expr: sum by (pod, cause) (increase(logagent_watch_errors_total[5m])) > 0
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot set inotify watches"
+          summary: "{{ $labels.pod }} cannot set inotify watches{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            The kernel refuses new inotify watches, which on a busy node is
-            fs.inotify.max_user_watches or max_user_instances used up -- by
-            everything on the node, not only by this agent. Files without a watch
-            are read once every input.scan_interval instead of as they are written,
-            so their lines arrive late. Raise the sysctl on the node.
+            Files without a watch are read once every input.scan_interval instead of
+            as they are written, so their lines arrive late.
+            {{ if eq $labels.cause "limit" -}}
+            The cause is limit: fs.inotify.max_user_watches is used up -- by every
+            process of the agent's user on the node together, not by this agent
+            alone. Raise the sysctl on the node.
+            {{- else if eq $labels.cause "memory" -}}
+            The cause is memory: the kernel had none for the watch. The node is short
+            of memory.
+            {{- else if eq $labels.cause "permission" -}}
+            The cause is permission: a security policy lets the agent read the
+            directory and not watch it. Under SELinux watching is a permission of
+            its own, which reading does not include; the node's audit log names the
+            denial.
+            {{- else -}}
+            The agent's log names the path and the error.
+            {{- end }}
 
       # Files held unread until something can decide about them. Seconds at
-      # a start; a quarter of an hour is a decision that is not coming.
+      # a start; a quarter of an hour is a decision that is not coming. The
+      # description asks which of the two sources of that decision is
+      # behind.
       - alert: LogagentFilesWaiting
         expr: logagent_files_deferred > 0
         for: 15m
@@ -467,57 +811,140 @@ groups:
             These files wait for what decides whether and how they are read: their
             pod's metadata, or after a restart the control plane's rules. Nothing is
             collected from them meanwhile, and what the kubelet rotates away is lost.
-            LogagentEnrichmentStale or LogagentControlPlaneStale usually says why;
-            check that the agent can reach the apiserver or the control plane.
+            {{ $plane := printf "logagent_cp_client_stale_seconds{pod=%q} > 60 or logagent_cp_client_synced{pod=%q} == 0" $labels.pod $labels.pod | query -}}
+            {{ $api := printf "logagent_k8s_stale_seconds{pod=%q} > 60" $labels.pod | query -}}
+            {{ $names := printf "max(logagent_k8s_namespace_stale_seconds{pod=%q}) > 60" $labels.pod | query -}}
+            {{ if $plane -}}
+            What is missing is the control plane's word: this agent has no current
+            snapshot from it. LogagentControlPlaneStale says why.
+            {{- else if $api -}}
+            What is missing is the apiserver's word: this agent's pod watch has heard
+            nothing for {{ $api | first | value | humanizeDuration }}.
+            LogagentEnrichmentStale says why.
+            {{- else if $names -}}
+            What is missing is a namespace's labels, which a filter asks about:
+            LogagentNamespacesNotRead says why they are not read.
+            {{- else -}}
+            The agent hears from where its metadata comes from, and these pods are not
+            in what it is told: a pod cache with no room for them
+            (LogagentPodCacheFull), or directories under /var/log/pods of pods the
+            apiserver no longer has.
+            {{- end }}
 
   # The process itself, agent or control plane.
   - name: logagent-process
     rules:
       # Three starts of one container in half an hour. A rollout makes new
-      # pods and does not count.
+      # pods and does not count. Why a container ended is the kubelet's to
+      # know: the description asks kube-state-metrics, where there is one.
       - alert: LogagentRestarting
         expr: changes(logagent_start_time_seconds[30m]) >= 3
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.pod }} has restarted {{ $value | humanize }} times in 30 minutes"
           description: >-
-            The container keeps starting over. Its last words are in
-            kubectl logs --previous, and the reason the kubelet gives in kubectl
-            describe pod: OOMKilled is the memory limit, a failed liveness probe is a
-            process that stopped answering, an exit code is the agent stopping
-            itself -- a configuration it cannot start from, or a positions directory
-            it cannot write. Each start reads again what the one before had not had
-            acknowledged.
+            The container keeps starting over, and each start reads again what the
+            one before had not had acknowledged.
+            {{ with printf "kube_pod_container_status_last_terminated_reason{pod=%q} == 1" $labels.pod | query -}}
+            {{ $why := . | first | label "reason" -}}
+            The kubelet says the last one ended as {{ $why }}:
+            {{- if eq $why "OOMKilled" }} it passed its memory limit. Raise
+            resources.limits.memory, or look at what holds the memory
+            (logagent_heap_bytes, logagent_sink_queue_bytes).
+            {{- else if eq $why "Error" }} the process exited by itself with an error
+            -- a configuration it cannot start from, a positions directory it cannot
+            write -- or was killed for a failed liveness probe (LogagentStalled). Its
+            last words are in kubectl logs --previous.
+            {{- else if eq $why "Completed" }} the process stopped as if asked to.
+            Something sends it SIGTERM: look at the pod's events.
+            {{- else }} see kubectl describe pod and kubectl logs --previous.
+            {{- end }}
+            {{- else -}}
+            Its last words are in kubectl logs --previous, and the reason the kubelet
+            gives in kubectl describe pod: OOMKilled is the memory limit, a failed
+            liveness probe is a process that stopped answering, an exit code is the
+            agent stopping itself -- a configuration it cannot start from, or a
+            positions directory it cannot write.
+            {{- end }}
 
       # Time the process was not running when it expected to be, in gaps of
-      # more than a second: zero on a healthy node.
+      # more than a second: zero on a healthy node. The description says
+      # whether the container's CPU limit stopped it as well.
       - alert: LogagentStalled
         expr: increase(logagent_loop_stalled_ms_total[10m]) / 1000 > 10
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.pod }} was not running for {{ $value | humanizeDuration }} of the last 10 minutes"
           description: >-
-            The process was stopped, or given no CPU, for seconds at a time: a node
-            that is overloaded or swapping, a CPU limit far below what the node's
-            logs need, a frozen cgroup, a paused VM. While it does not run nothing is
-            read or sent, connections time out, and its probes go unanswered. Look at
-            the node before the agent.
+            The process was stopped, or given no CPU, for seconds at a time. While it
+            does not run nothing is read or sent, connections time out, and its probes
+            go unanswered.
+            {{ with printf "sum(increase(logagent_cgroup_cpu_throttled_ms_total{pod=%q}[10m])) / 1000 > 10" $labels.pod | query -}}
+            Its CPU limit stopped it for {{ . | first | value | humanizeDuration }} of
+            the same ten minutes: the limit is far below what this node's logs need.
+            Raise resources.limits.cpu, or take the limit away and keep the request.
+            {{- else -}}
+            Its CPU limit is not what stopped it, so it is the node: overloaded or
+            swapping, a frozen cgroup, a paused VM, a disk that blocks the process in
+            a write. Look at the node before the agent.
+            {{- end }}
+
+      # A registry with no room: what a series that could not be made would
+      # have counted is not counted, so the numbers of new workloads are
+      # missing from every dashboard and alert.
+      - alert: LogagentMetricsIncomplete
+        expr: increase(logagent_metrics_series_refused_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has no room for {{ $value | humanize }} metric series"
+          description: >-
+            The process could not make series it was asked for, and what they would
+            have counted is not counted: its metrics are incomplete, and what is
+            missing is whatever came last -- new pods' lines, records and drops with
+            enrich.workload_metrics on. Logs are delivered as before. On a node of
+            very many containers turn enrich.workload_metrics off, or see
+            logagent_metrics_series for how many are held.
 
   # Configuration that is written down and not what is running.
   - name: logagent-configuration
     rules:
+      # A reload that was refused and not put right. The cause is why it was
+      # refused, where the process says.
       - alert: LogagentConfigNotApplied
-        expr: logagent_config_last_reload_successful == 0
+        expr: >-
+          (logagent_config_reload_refused == 1 and on (pod) logagent_config_last_reload_successful == 0)
+          or on (pod)
+          logagent_config_last_reload_successful == 0
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} refused its configuration and runs on the one before"
+          summary: "{{ $labels.pod }} refused its configuration and runs on the one before{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
           description: >-
-            The configuration file changed and the reload was refused: it does not
-            parse, or it changes something only a restart can. The process keeps
-            running on what it had, and the pod's log says at error what was wrong.
-            A file that does not parse is also one the next restart cannot start
-            from. logagent -t -c on the file says the same without touching the pod.
+            The configuration file changed and the reload was refused. The process
+            keeps running on what it had, and its log says at error what was wrong.
+            {{ if eq $labels.cause "invalid" -}}
+            The cause is invalid: the file does not load -- it does not parse, or sets
+            something that may not be set. It is also a file the next restart cannot
+            start from. logagent -t -c on the file says what is wrong without
+            touching the pod.
+            {{- else if eq $labels.cause "restart_needed" -}}
+            The cause is restart_needed: the file is good and changes something only a
+            start can set -- the pods directory, the positions path, a listen
+            address. Restart the pods to apply it: kubectl rollout restart.
+            {{- else if eq $labels.cause "conflict" -}}
+            The cause is conflict: the file is good and does not fit what is running
+            now -- sinks an earlier reload removed are still delivering what they
+            held, or rules the control plane pushed name a sink the file no longer
+            has. It is taken once that is over; touch the file to have it read again.
+            {{- else if eq $labels.cause "unreadable" -}}
+            The cause is unreadable: the file is where the process's sandbox does not
+            let it read -- its directory did not exist when the process started.
+            Restart the pod.
+            {{- else -}}
+            It does not parse, or it changes something only a restart can. A file
+            that does not parse is also one the next restart cannot start from.
+            logagent -t -c on the file says the same without touching the pod.
+            {{- end }}
 
       # LogConfig resources the control plane could not compile: left out,
       # with the reason written to their status, while the rest stay in

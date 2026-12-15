@@ -1372,7 +1372,7 @@ nothing.
 acknowledged, so their offsets were never checkpointed, and the next start
 reads them again -- unless their file was deleted, which no next start finds:
 what a deleted file still held unsent at the stop is counted in
-`logagent_deleted_bytes_abandoned_total` as well, in bytes.
+`logagent_deleted_bytes_abandoned_total` under `shutdown`, in bytes.
 
 Every series exists from the first scrape, at zero, so a `rate()` over one
 begins with the loss rather than with the climb to it.
@@ -3237,7 +3237,7 @@ while we were running still begins at byte zero. A container's rotated logs wait
 `logagent_files_deferred` to see how many are waiting. The kubelet does not wait: a file it
 deletes while it waits — the oldest rotation of a busy container, or a deleted pod's — takes what
 it held unread with it, and that is said at `warn` and counted in
-`logagent_deleted_bytes_abandoned_total`.
+`logagent_deleted_bytes_abandoned_total` under `undecided`.
 
 Routing does the opposite and never waits: an undecidable route rule simply does not match, so
 a record falls through to the next rule instead of being held up by enrichment. The one wait is
@@ -3749,10 +3749,12 @@ kept until a look that can tell.
 Three things are counted, because each is otherwise only a line in a log
 nobody is reading when it matters:
 
-- `logagent_checkpoint_write_failures_total` -- the positions file could not
-  be written: a full disk, a read-only or missing directory, or a file that
-  was there at startup and could not be read, which is left as it is for a
-  later start. The documents kept beside it -- the pushed overrides and app
+- `logagent_checkpoint_write_failures_total{cause}` -- the positions file
+  could not be written, by why: `no_space`, `read_only`, `permission`,
+  `missing`, `io`, `memory`, `descriptors` or `other` for the error of the
+  step that failed, and `unread` for a file that was there at startup and
+  could not be read, which is left as it is for a later start. The documents
+  kept beside it -- the pushed overrides and app
   config, the pod metadata -- are counted here too, written or read. The agent keeps running and keeps trying; what it delivers
   meanwhile is delivered again after a restart, and with
   `start_position: end` and no file at all, a restart skips what was written
@@ -3762,8 +3764,10 @@ nobody is reading when it matters:
   against `input.max_open_files`, and a deleted one keeps its bytes on disk:
   `logagent_deleted_bytes_held` is how many, the logs the kubelet believes it
   removed.
-- `logagent_deleted_bytes_abandoned_total` -- what was let go of those files
-  unread. `input.max_deleted_bytes` (1GB by default) is the most the deleted
+- `logagent_deleted_bytes_abandoned_total{cause}` -- what was let go of those
+  files unread, by why: `budget`, below; `read_failed`, reads of the file
+  failed; `undecided`, it was deleted while it waited to be decided;
+  `shutdown`, the agent stopped before it was sent. `input.max_deleted_bytes` (1GB by default) is the most the deleted
   files held open may come to; past it, at the next checkpoint
   (`checkpoint.interval`), the oldest of them, whose lines are furthest
   behind, is closed with whatever was not read of it, and the agent says so at
@@ -4560,6 +4564,14 @@ that was applied, 0 from one that was refused until the next that is applied. At
 runs on an older configuration than its file holds, and the line that said why is as far back in
 its log as the refusal is; the `LogagentConfigNotApplied` alert reads it.
 
+`logagent_config_reload_refused{cause}` keeps the why for as long: 1 under the cause of the
+refusal until a reload is applied. `invalid` is a file that does not load, which the next
+restart cannot start from either; `restart_needed` is a good file that changes something only
+a start can set; `conflict` is a good file that cannot be taken yet, because sinks an earlier
+reload removed are still delivering what they held, or because rules the control plane pushed
+would not apply under it; `unreadable` is a file where the process's sandbox does not let it
+read.
+
 `logagent_config_hash{document}` says which text a process runs, as a number made of the text's
 bytes: `file` is the configuration file, and on an agent `overrides` and `logconfig` are the
 documents a control plane sends. The number names nothing. Two processes on the same text show
@@ -4837,29 +4849,30 @@ what else is true of the pod:
 
 | Alert | Fires when |
 |---|---|
-| `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then |
-| `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise |
-| `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes |
-| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes |
-| `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five |
+| `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then; `cause` is what its requests fail as, or `silent` |
+| `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise, in a cluster that has the CRD; `cause` as above |
+| `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; `cause` is what its attempts to subscribe fail as, or `silent` |
+| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes; `cause` is why it refuses |
+| `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; `cause` as for the pod watch |
 | `LogagentPodCacheFull` | a pod found no room in a pod cache (`max_pods`) |
-| `LogagentRecordsDropped` | a sink discarded records its destination will never take |
+| `LogagentRecordsDropped` | a sink discarded records its destination will never take; `cause` is the `reason` they are counted under |
 | `LogagentRecordsLostToMemory` | records were discarded for want of memory |
 | `LogagentSinkFailing` | a sink has held a batch its destination does not take for more than half of ten minutes, for five; `cause` is what it waits on, as in [What a sink is waiting for](#what-a-sink-is-waiting-for), or `several` |
 | `LogagentSinkSlow` | a sink's queue has been full behind a destination that answers, for more than half of fifteen minutes, for ten |
 | `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes; the description says where the sink's time went |
 | `LogagentBacklogGrowing` | more than 64 MiB is written and unread, and has grown for fifteen minutes; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
-| `LogagentBacklogAbandoned` | deleted files were let go unread (`input.max_deleted_bytes`) |
-| `LogagentPositionsNotWritten` | the positions file could not be written |
+| `LogagentBacklogAbandoned` | deleted files were let go unread; `cause` is why: `budget`, `read_failed`, `undecided` or `shutdown` |
+| `LogagentPositionsNotWritten` | the positions file could not be written; `cause` is the error: `no_space`, `read_only`, `permission`, ... |
 | `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |
 | `LogagentPositionsNotRead` | a start found no positions to go by and is sending files again; for the hour after it |
-| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes |
-| `LogagentLogFilesUnreadable` | log files could not be opened or read |
-| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes |
-| `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules |
-| `LogagentRestarting` | a process has started three times in half an hour |
-| `LogagentStalled` | a process was not running for more than ten seconds of ten minutes |
-| `LogagentConfigNotApplied` | a reload was refused five minutes ago and none has been applied since |
+| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes; the description says whether the files are the node's or held for a sink |
+| `LogagentLogFilesUnreadable` | log files could not be opened or read, or a directory of them could not be listed; `cause` is the error of the open, or `read` |
+| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes; `cause` is `limit`, `memory`, `permission` or `other` |
+| `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules; the description says which of them is behind |
+| `LogagentRestarting` | a process has started three times in half an hour; the description gives the kubelet's reason for the last ending, where kube-state-metrics is scraped |
+| `LogagentStalled` | a process was not running for more than ten seconds of ten minutes; the description says whether its CPU limit stopped it or the node |
+| `LogagentMetricsIncomplete` | a process had no room for metric series it was asked for |
+| `LogagentConfigNotApplied` | a reload was refused five minutes ago and none has been applied since; `cause` is `invalid`, `restart_needed`, `conflict` or `unreadable` |
 | `LogagentLogConfigRejected` | the control plane has held a LogConfig resource to be invalid for ten minutes |
 | `LogagentPushedRulesRefused` | agents refused an override or LogConfig document the control plane pushed |
 | `LogagentLogConfigLeftOut` | agents have left LogConfig resources out of what they hold, for ten minutes |
@@ -4867,6 +4880,139 @@ what else is true of the pod:
 
 None of them fires for a node whose agent is not running at all: a scrape that finds nothing is
 the scraper's to report, as `up == 0` or as a DaemonSet with fewer pods ready than nodes.
+
+### From an alert to its cause
+
+Each alert's description says what its cause means and what to do about it. This is the same,
+in one place: the causes an alert can name, the metric that counts them, and the remedy. A
+cause in a label comes from a counter that carries the same word, so the history of a cause is
+that counter by `cause` -- the *logagent* dashboard draws each -- and an alert that names none
+comes from a process that counts none.
+
+**Logs are late, or a sink does not deliver** -- `LogagentSinkFailing`, `LogagentSinkSlow`,
+`LogagentLogsLate`, `LogagentBacklogGrowing`. The cause is where the sink's time goes,
+`logagent_sink_wait_ms_total{sink, cause}`, described in
+[What a sink is waiting for](#what-a-sink-is-waiting-for):
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `resolve`, `connect` | the destination's name gives no address, or nothing takes the connection | the sink's `url`, DNS, the destination's Service and pods, NetworkPolicies |
+| `tls` | no TLS session | the sink's `ca_file` against the certificate the destination presents, and the name in `url` |
+| `timeout`, `connection` | the destination takes the request and does not answer in time, or drops the connection | the destination is overloaded or restarting: its own health, then the sink's `timeout` |
+| `auth`, `token` | the credentials are refused (`401`, `403`, `407`), or no access token can be had | the sink's credentials and what they may do at the destination |
+| `throttled` | the destination says to slow down (`429`, `Retry-After`) | its ingestion limits for this tenant, or its capacity |
+| `server` | the destination answers `5xx` | the destination's own logs |
+| `several` | no one cause has half of the time | a destination that is restarting or overloaded |
+| none, queue full (`LogagentSinkSlow`) | the destination answers, slower than the node writes | `batches_in_flight`, larger batches, or more capacity at the destination |
+| none of these (`LogagentBacklogGrowing`) | the agent itself: its CPU limit, or the one core it has | `resources.limits.cpu`; a node that writes more than one core reads |
+
+**Records were dropped** -- `LogagentRecordsDropped`, from `logagent_sink_dropped_total{reason}`:
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `rejected` | the destination refused them for good | the agent's log quotes its answer: a mapping conflict, entries too old or out of order |
+| `too_large` | a record is larger than any request the destination takes | the destination's size limit, or `input.max_line_bytes` |
+| `labels_too_long` | a Loki stream's labels are past the cap, or all empty | the sink's `labels` and `label_fields` |
+| `unencodable` | no memory to build the request | the container's memory limit |
+| `unwritable` | the stdout sink's file could not be written | its path, volume and permissions |
+| `removed` | a reload removed the sink while it was behind, and its destination took nothing for `shutdown.drain_timeout` | bring the destination back before removing a sink |
+
+**The view of the cluster is old** -- `LogagentEnrichmentStale`, `LogagentNamespacesNotRead`,
+`LogagentLogConfigStale`, from `logagent_k8s_errors_total{cause}`,
+`logagent_k8s_namespace_errors_total{cause}` and `logagent_cp_logconfig_errors_total{cause}`:
+what most of the watch's requests failed as in the last ten minutes.
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `silent` | no request fails: the watch is open and nothing comes over it | a proxy or load balancer on the way that holds an idle connection open |
+| `resolve`, `connect` | the apiserver's name gives no address, or nothing takes the connection | `enrich.kubernetes.endpoint`, the cluster's DNS, NetworkPolicies |
+| `tls` | no TLS session with the apiserver | `enrich.kubernetes.ca_file` |
+| `timeout`, `connection` | the apiserver does not answer in time, or the connection is lost | the apiserver's own load; a load balancer that cuts long requests |
+| `token` | the service-account token file cannot be read | `enrich.kubernetes.token_file`, the pod's token mount |
+| `unauthorized` | `401`: the token is not accepted | a token that expired and was not renewed, or another cluster's |
+| `forbidden` | `403`: the role does not allow it | get, list and watch on pods, namespaces or logconfigs in the ClusterRole; the chart grants them |
+| `not_found` | `404`: the apiserver does not serve the resource | for LogConfigs, the CRD is not installed |
+| `throttled` | `429`: priority and fairness hold the client back | the apiserver's flow-control configuration |
+| `server` | `5xx` | the apiserver's own trouble |
+| `answer`, `rejected`, `local` | an answer that could not be used, or a request that could not be made | the process's log quotes it |
+
+**An agent does not hear from the control plane** -- `LogagentControlPlaneStale`, from
+`logagent_cp_client_failures_total{cause}`, and `LogagentControlPlaneRefusing`, from
+`logagent_cp_connects_denied_total{cause}` at the other end:
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `silent` | the subscription is open and nothing comes over it | whatever sits between the agent and the control plane |
+| `resolve`, `connect` | the control plane's name gives no address, or no replica takes the connection | the agent's `control_plane.endpoint`, the Service, its ready pods, NetworkPolicies |
+| `tls` | no TLS session | the agent's `ca_file` against the control plane's certificate; one side speaking plain HTTP |
+| `timeout`, `connection` | no answer in time, or the stream closed before its snapshot was whole | the control plane's CPU, its restarts, `logagent_cp_subscriber_drops_total` |
+| `unauthorized`, `forbidden` at the agent; `token` at the control plane | the bearer token is not the one the control plane has | the secret both mount, and that a rotation reached both |
+| `conflict` at the agent; `unknown_pod` at the control plane | no pod in the control plane's cache holds the address the agent asks from | a cache that is behind (`LogagentEnrichmentStale`) or out of room (`LogagentPodCacheFull`); something between that hides the agent's address |
+| `other_node` | the pod holding the agent's address is on another node | an address reused from a node that went down: delete its pods |
+| `server` at the agent; `not_ready` at the control plane | the replica has not listed the cluster yet | what it waits on: its own stale alerts |
+| `server` at the agent; `slots` at the control plane | `control_plane.max_subscribers` are taken | raise it: more nodes than slots |
+
+**Log files are not read** -- `LogagentLogFilesUnreadable`, from
+`logagent_file_open_errors_total{cause}` for files, `logagent_dir_read_errors_total{cause}` for
+the directories they are in, and `logagent_read_errors_total`; and `LogagentWatchesFailing`,
+from `logagent_watch_errors_total{cause}`:
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `permission` | the user the agent runs as, or a security profile, keeps it from the file or directory | the pod's securityContext, the hostPath mount, SELinux or AppArmor |
+| `permission` (watches) | a security policy allows reading and not watching: under SELinux a permission of its own | the node's audit log names the denial |
+| `missing` | `input.pods_dir` is not there: this agent collects nothing | the path, and that the host's `/var/log/pods` is mounted into the pod |
+| `descriptors` | the process or the node has no file descriptor left | `input.max_open_files` against what the container may open; `fs.file-max` |
+| `memory` | the kernel had none for it | the node's memory, the container's limit |
+| `io` | the disk or its file system answers with errors | the node's kernel log |
+| `read` | the files open and reading them fails | a disk returning errors; `LogagentBacklogAbandoned` counts what is lost of it |
+| `limit` (watches) | `fs.inotify.max_user_watches` is used up, by all of the user's processes on the node | raise the sysctl |
+| `other` | an error that has no name here | the agent's log names the path and the error |
+
+`LogagentFileLimitReached` says in its description whether the open files are rotated ones
+held for a sink that is behind -- then the cause is delivery, above -- or the node simply has
+more log files than `input.max_open_files`. `LogagentFilesWaiting` says which word the files
+wait for: the control plane's (`LogagentControlPlaneStale`), the apiserver's
+(`LogagentEnrichmentStale`), a namespace's labels (`LogagentNamespacesNotRead`), or none of
+them -- pods the agent is not told about, for want of room in a pod cache or because the
+apiserver no longer has them.
+
+**Logs were lost on the node** -- `LogagentBacklogAbandoned`, from
+`logagent_deleted_bytes_abandoned_total{cause}`:
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `budget` | a sink took nothing for so long that the deleted files held for it passed `input.max_deleted_bytes` | the sink's own alert; a larger budget buys a longer outage with disk |
+| `read_failed` | reads of the file failed, and it was deleted | `LogagentLogFilesUnreadable`, the node's disk |
+| `undecided` | the file was deleted while it waited to be decided | `LogagentFilesWaiting`: what the agent did not hear |
+| `shutdown` | the agent stopped with a deleted file not sent in full | a sink that was behind when it stopped; `shutdown.drain_timeout` |
+
+**Positions are not written** -- `LogagentPositionsNotWritten`, from
+`logagent_checkpoint_write_failures_total{cause}`:
+
+| `cause` | what is wrong | what to do |
+|---|---|---|
+| `no_space` | the volume under `checkpoint.path`, or its quota, is full | free space on the node |
+| `read_only` | it is mounted read-only | the hostPath in the pod spec; a file system remounted after errors |
+| `permission` | the directory or a file in it may not be written | its owner and mode against the pod's securityContext |
+| `missing` | the directory is gone | a restart makes it again |
+| `io` | the disk answers with errors | the node's kernel log |
+| `unread` | the file could not be read in full at the start and is not written over | the log at startup says what was wrong; move the file away once what it holds is not needed |
+| `memory`, `descriptors`, `other` | the process had none left, or an error that has no name here | the container's limits; the agent's log |
+
+**A process is unwell, or runs an old configuration**:
+
+| Alert | cause | what to do |
+|---|---|---|
+| `LogagentRestarting` | `OOMKilled`: past its memory limit | `resources.limits.memory`; `logagent_heap_bytes` and `logagent_sink_queue_bytes` for what holds it |
+| | `Error`: it stopped itself, or failed its liveness probe | `kubectl logs --previous`; `LogagentStalled` |
+| `LogagentStalled` | its CPU limit stopped it (`logagent_cgroup_cpu_throttled_ms_total`) | raise `resources.limits.cpu`, or keep only the request |
+| | the node stopped it | an overloaded or swapping node, a frozen cgroup, a disk that blocks writes |
+| `LogagentConfigNotApplied` | `invalid`: the file does not load | `logagent -t -c` on it; the next restart cannot start from it either |
+| | `restart_needed`: it changes what only a start can set | restart the pods |
+| | `conflict`: sinks an earlier reload removed are still delivering, or pushed rules name a sink the file no longer has | wait for that, then touch the file |
+| | `unreadable`: the file is where the process may not read | restart the pod |
+| `LogagentMetricsIncomplete` | the metrics registry is full | turn `enrich.workload_metrics` off on nodes of very many containers |
 
 *logagent operations* is the dashboard to keep open. It is one screen of twelve numbers, three
 charts and a table: what the agents read and what each sink delivered, what was lost, how late

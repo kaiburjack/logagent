@@ -249,6 +249,7 @@ struct agent {
         metric *reloads;
         metric *reload_errors;
         metric *reload_ok;
+        metric *reload_refused[4]; /* by reload_cause */
         metric *live_bytes;
         metric *live_records;
         metric *overlay_rules;
@@ -507,12 +508,41 @@ static void want_descriptors(const config *c, bool control_plane);
 
 static config *reload_load(agent *a, char *err, size_t errcap, bool *again);
 
+/* Why a reload was refused: the `cause` of logagent_config_reload_refused,
+ * and what there is to do about it -- mend the file, restart the process,
+ * or wait for what is in force to let it in. */
+typedef enum {
+    RELOAD_INVALID,        /* the file does not load: it does not parse, or says what may not be */
+    RELOAD_RESTART_NEEDED, /* it changes what only a start can set */
+    RELOAD_CONFLICT,       /* it does not fit what is in force: sinks still delivering what an
+                            * earlier reload left them, pushed rules that would not apply under it */
+    RELOAD_UNREADABLE,     /* the sandbox does not let the process read the file */
+    RELOAD_CAUSES
+} reload_cause;
+
 /* A reload that was refused: counted, and standing -- the process runs on
  * a configuration older than the file -- until one is applied. */
-static void reload_refused(agent *a)
+static void reload_refused(agent *a, reload_cause cause)
 {
     metric_inc(a->m.reload_errors);
     metric_set(a->m.reload_ok, 0);
+    for (unsigned i = 0; i < RELOAD_CAUSES; i++)
+        metric_set(a->m.reload_refused[i], i == (unsigned)cause);
+}
+
+/* The file is one the process runs on, or could start from: what a refusal
+ * said is over. */
+static void reload_settled(agent *a)
+{
+    metric_set(a->m.reload_ok, 1);
+    for (unsigned i = 0; i < RELOAD_CAUSES; i++)
+        metric_set(a->m.reload_refused[i], 0);
+}
+
+static void reload_applied(agent *a)
+{
+    metric_inc(a->m.reloads);
+    reload_settled(a);
 }
 
 /* The names a pod keeps before its others (the configuration's
@@ -550,7 +580,7 @@ static void reload_config(agent *a)
                   "its directory did not exist then; restart it to read the file (keeping the "
                   "running configuration)",
                   a->config_path, a->control_plane ? "control plane" : "agent");
-        reload_refused(a);
+        reload_refused(a, RELOAD_UNREADABLE);
         return;
     }
 
@@ -576,7 +606,7 @@ static void reload_config(agent *a)
              * start from is broken, and the next restart -- a rollout, an
              * eviction -- is a control plane that does not come up. */
             log_error("reload: %s (keeping the running configuration)", err);
-            reload_refused(a);
+            reload_refused(a, RELOAD_INVALID);
             return;
         }
         /* The command line still wins: -l keeps overriding the file's level
@@ -590,8 +620,7 @@ static void reload_config(agent *a)
         } else {
             log_info("control plane: nothing here is reloadable; ignoring");
         }
-        /* Read, and good to start from: what a refusal said is over. */
-        metric_set(a->m.reload_ok, 1);
+        reload_settled(a);
         config_free(cp_next);
         return;
     }
@@ -602,18 +631,18 @@ static void reload_config(agent *a)
         return;
     if (!next) {
         log_error("reload: %s (keeping the running configuration)", err);
-        reload_refused(a);
+        reload_refused(a, RELOAD_INVALID);
         return;
     }
     apply_overrides(next, &a->ov);
 
     /* Everything that can refuse the reload, before anything changes: a
      * reload is applied whole or refused whole. */
-    sink_plan plan = {};
-    if (!config_reload_ok(a->cfg, next, err, sizeof(err)) ||
-        !plan_sinks(a, next, &plan, err, sizeof(err))) {
+    sink_plan plan    = {};
+    bool      startup = !config_reload_ok(a->cfg, next, err, sizeof(err));
+    if (startup || !plan_sinks(a, next, &plan, err, sizeof(err))) {
         log_error("reload refused: %s", err);
-        reload_refused(a);
+        reload_refused(a, startup ? RELOAD_RESTART_NEEDED : RELOAD_CONFLICT);
         plan_free(&plan);
         config_free(next);
         return;
@@ -670,8 +699,7 @@ static void reload_config(agent *a)
     plan_free(&plan);
     config_free(old);
 
-    metric_inc(a->m.reloads);
-    metric_set(a->m.reload_ok, 1);
+    reload_applied(a);
     metric_set(a->m.config_hash[0], config_identity(a->cfg));
     log_info("configuration reloaded from %s", a->config_path);
 }
@@ -1436,8 +1464,9 @@ static bool document_remember(agent *a, const char *path, const char *what, cons
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
-        log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
-        checkpoint_count_failure(a->cp);
+        int e = errno; /* the logging below is free to clobber it */
+        log_warn("%s: cannot write %s: %s", what, tmp, strerror(e));
+        checkpoint_count_failure(a->cp, e);
         return false;
     }
     char version[DOCUMENT_VERSION_MAX];
@@ -1450,9 +1479,10 @@ static bool document_remember(agent *a, const char *path, const char *what, cons
     if (close(fd) != 0)
         ok = false;
     if (!ok || rename(tmp, path) != 0) {
-        log_warn("%s: cannot save to %s: %s", what, path, strerror(errno));
+        int e = errno;
+        log_warn("%s: cannot save to %s: %s", what, path, strerror(e));
         (void)unlink(tmp);
-        checkpoint_count_failure(a->cp);
+        checkpoint_count_failure(a->cp, e);
         return false;
     }
     /* The rename is durable only once the directory holding it is. */
@@ -1506,7 +1536,7 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
         int e = errno; /* the logging below is free to clobber it */
         if (e != ENOENT) {
             log_warn("%s: cannot read %s: %s", what, path, strerror(e));
-            checkpoint_count_failure(a->cp);
+            checkpoint_count_failure(a->cp, e);
         }
         return e == ENOENT;
     }
@@ -1544,7 +1574,7 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
     else if (failed)
         log_warn("%s: cannot read %s: %s", what, path, strerror(failed));
     if (failed && failed != -2)
-        checkpoint_count_failure(a->cp);
+        checkpoint_count_failure(a->cp, failed > 0 ? failed : EFBIG);
     if (!failed && rv)
         *rv = document_version(out);
     return !failed;
@@ -2041,9 +2071,15 @@ static k8s *namespaces_watch_new(agent *a)
         .m_events = metrics_series(
             metrics_define("logagent_k8s_namespace_events_total", METRIC_COUNTER,
                            "Namespace watch events received.", nullptr), nullptr),
-        .m_errors = metrics_series(
-            metrics_define("logagent_k8s_namespace_errors_total", METRIC_COUNTER,
-                           "Failed namespace apiserver requests.", nullptr), nullptr),
+        .errors = metrics_define("logagent_k8s_namespace_errors_total", METRIC_COUNTER,
+                                 "Failed apiserver requests for namespaces, by cause. "
+                                 "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
+                                 "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
+                                 "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
+                                 "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
+                                 "file could not be read; answer, an answer that could not be used; local, a request "
+                                 "that could not be built or started.",
+                                 "cause"),
         .m_stale = metrics_series(
             metrics_define("logagent_k8s_namespace_stale_seconds", METRIC_GAUGE,
                            "Seconds since the apiserver last confirmed the namespaces.",
@@ -2439,9 +2475,15 @@ static int run_control_plane(agent *a)
             .m_events = metrics_series(
                 metrics_define("logagent_cp_logconfig_events_total", METRIC_COUNTER,
                                "LogConfig watch events received.", nullptr), nullptr),
-            .m_errors = metrics_series(
-                metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
-                               "Failed LogConfig apiserver requests.", nullptr), nullptr),
+            .errors = metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
+                                     "Failed apiserver requests for LogConfigs, by cause. "
+                                     "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
+                                     "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
+                                     "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
+                                     "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
+                                     "file could not be read; answer, an answer that could not be used; local, a request "
+                                     "that could not be built or started.",
+                                     "cause"),
             .m_stale = metrics_series(
                 metrics_define("logagent_cp_logconfig_stale_seconds", METRIC_GAUGE,
                                "Seconds since the apiserver last confirmed the LogConfigs.",
@@ -3240,6 +3282,23 @@ static void register_metrics(agent *a)
                        nullptr),
         nullptr);
     metric_set(a->m.reload_ok, 1);
+    static const char *const REFUSED[RELOAD_CAUSES] = {
+        [RELOAD_INVALID] = "invalid",
+        [RELOAD_RESTART_NEEDED] = "restart_needed",
+        [RELOAD_CONFLICT] = "conflict",
+        [RELOAD_UNREADABLE] = "unreadable",
+    };
+    metric_family *refused = metrics_define(
+        "logagent_config_reload_refused", METRIC_GAUGE,
+        "Why the latest reload of the configuration was refused: 1 under its cause from the "
+        "refusal until a reload is applied, 0 otherwise. invalid: the file does not load -- it "
+        "does not parse, or sets what may not be set. restart_needed: it changes something "
+        "only a start can set. conflict: it does not fit what is in force -- sinks still "
+        "delivering what an earlier reload left them, pushed rules that would not apply under "
+        "it. unreadable: the sandbox does not let the process read the file where it is now.",
+        "cause");
+    for (unsigned i = 0; i < RELOAD_CAUSES; i++)
+        a->m.reload_refused[i] = metrics_series(refused, REFUSED[i]);
 
     /* What only an agent can mean. A control plane holds no records, and it
      * distributes the pushed documents rather than applying them -- its own

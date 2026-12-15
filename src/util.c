@@ -1,6 +1,7 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1754,6 +1755,49 @@ bool parse_duration(const char *s, uint64_t *out_ms)
         return false;
     *out_ms = v * mult;
     return true;
+}
+
+file_error file_error_of(int err)
+{
+    switch (err) {
+    case EACCES:
+    case EPERM:
+        return FILE_ERR_PERMISSION;
+    case ENOENT:
+    case ENOTDIR:
+        return FILE_ERR_MISSING;
+    case EMFILE:
+    case ENFILE:
+        return FILE_ERR_DESCRIPTORS;
+    case ENOSPC:
+    case EDQUOT:
+        return FILE_ERR_NO_SPACE;
+    case EROFS:
+        return FILE_ERR_READ_ONLY;
+    case 0:
+    case ENOMEM:
+        return FILE_ERR_MEMORY;
+    case EIO:
+    case ENXIO:
+    case ENODEV:
+    case ESTALE:
+    case EUCLEAN:
+    case EREMOTEIO:
+        return FILE_ERR_IO;
+    default:
+        return FILE_ERR_OTHER;
+    }
+}
+
+const char *file_error_name(file_error cause)
+{
+    static const char *const NAME[FILE_ERR_CAUSES] = {
+        [FILE_ERR_PERMISSION] = "permission", [FILE_ERR_MISSING] = "missing",
+        [FILE_ERR_DESCRIPTORS] = "descriptors", [FILE_ERR_NO_SPACE] = "no_space",
+        [FILE_ERR_READ_ONLY] = "read_only",   [FILE_ERR_MEMORY] = "memory",
+        [FILE_ERR_IO] = "io",                 [FILE_ERR_OTHER] = "other",
+    };
+    return (unsigned)cause < FILE_ERR_CAUSES ? NAME[cause] : "other";
 }
 
 bool token_file_read(const char *path, char *out, size_t cap)

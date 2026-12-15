@@ -67,6 +67,35 @@ typedef enum {
     NET_FAIL_LOCAL,      /* none of the destination's doing: memory, in practice */
 } net_failure;
 
+/* Why a request to an API the process depends on -- the apiserver, a control
+ * plane -- failed, as the `cause` label of whatever counts such failures.
+ * The first five are no answer, by how far the attempt came. A status is
+ * told apart where what there is to do about it is: a 401 is the credential,
+ * a 403 what its role may do, a 404 a resource that is not served. */
+typedef enum {
+    API_ERR_RESOLVE,
+    API_ERR_CONNECT,
+    API_ERR_TLS,
+    API_ERR_TIMEOUT,
+    API_ERR_CONNECTION,
+    API_ERR_TOKEN,        /* the credential to send could not be read here */
+    API_ERR_UNAUTHORIZED, /* 401 */
+    API_ERR_FORBIDDEN,    /* 403 */
+    API_ERR_NOT_FOUND,    /* 404 */
+    API_ERR_CONFLICT,     /* 409 */
+    API_ERR_THROTTLED,    /* 429 */
+    API_ERR_SERVER,       /* 5xx */
+    API_ERR_REJECTED,     /* any other status that is not a success */
+    API_ERR_ANSWER,       /* an answer that could not be used */
+    API_ERR_LOCAL,        /* never sent: memory, in practice */
+    API_ERR_CAUSES
+} api_error;
+
+/* Of an attempt that got no answer, and of an answer by its status. */
+api_error   api_error_of_net(net_failure where);
+api_error   api_error_of_status(int status);
+const char *api_error_name(api_error cause);
+
 /* A kept connection that has carried nothing for this long is closed by the
  * client, unless the server said it keeps them for less (HTTP/1.1's
  * Keep-Alive header). Servers, and the proxies and load balancers in front

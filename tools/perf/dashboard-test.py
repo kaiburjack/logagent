@@ -55,7 +55,9 @@ def well():
     for p in PODS:
         w[s('logagent_start_time_seconds', p)] = FLAT0
         w[s('logagent_config_last_reload_successful', p)] = '1+0x120'
+        w[s('logagent_config_reload_refused', p, 'cause="invalid"')] = FLAT0
         w[s('logagent_loop_stalled_ms_total', p)] = FLAT0
+        w[s('logagent_metrics_series_refused_total', p)] = FLAT0
         w[s('logagent_sandbox_info', p, 'layer="landlock", state="in_force"')] = '1+0x120'
         w[s('logagent_sandbox_info', p, 'layer="seccomp", state="off"')] = '1+0x120'
     for p in ('a', 'b'):
@@ -65,7 +67,7 @@ def well():
         # neither is a loss.
         w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="shutdown"')] = RISING
         w[s('logagent_records_dropped_total', p, 'reason="routing_rule", level="debug"')] = RISING
-        w[s('logagent_deleted_bytes_abandoned_total', p)] = FLAT0
+        w[s('logagent_deleted_bytes_abandoned_total', p, 'cause="budget"')] = FLAT0
         w[s('logagent_bytes_gone_undelivered_total', p)] = FLAT0
         w[s('logagent_sink_delay_seconds', p, 'sink="loki"')] = '2+0x120'
         w[s('logagent_unread_bytes', p)] = '4096+0x120'
@@ -77,12 +79,13 @@ def well():
         w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="auth"')] = FLAT0
         w[s('logagent_sink_full_ms_total', p, 'sink="loki"')] = FLAT0
         w[s('logagent_cp_client_stale_seconds', p)] = '5+0x120'
-        w[s('logagent_file_open_errors_total', p)] = FLAT0
+        w[s('logagent_file_open_errors_total', p, 'cause="permission"')] = FLAT0
+        w[s('logagent_dir_read_errors_total', p, 'cause="permission"')] = FLAT0
         w[s('logagent_read_errors_total', p)] = FLAT0
-        w[s('logagent_watch_errors_total', p)] = FLAT0
+        w[s('logagent_watch_errors_total', p, 'cause="limit"')] = FLAT0
         w[s('logagent_file_limit_hits_total', p)] = FLAT0
         w[s('logagent_files_deferred', p)] = FLAT0
-        w[s('logagent_checkpoint_write_failures_total', p)] = FLAT0
+        w[s('logagent_checkpoint_write_failures_total', p, 'cause="no_space"')] = FLAT0
         w[s('logagent_reread_bytes_total', p, 'why="no_positions"')] = FLAT0
         # A file that was replaced under its name: sent again, and no trouble.
         w[s('logagent_reread_bytes_total', p, 'why="another_file"')] = '500+0x120'
@@ -92,8 +95,10 @@ def well():
         w[s('logagent_resident_memory_bytes', p)] = '4000000+0x120'
     w[s('logagent_k8s_stale_seconds', 'c')] = '10+0x120'
     w[s('logagent_cp_logconfig_stale_seconds', 'c')] = '10+0x120'
+    w[s('logagent_cp_logconfig_available', 'c')] = '1+0x120'
     w[s('logagent_k8s_pods_refused_total', 'c')] = FLAT0
-    w[s('logagent_cp_connects_denied_total', 'c')] = FLAT0
+    w[s('logagent_cp_connects_denied_total', 'c', 'cause="token"')] = FLAT0
+    w[s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"')] = FLAT0
     w[s('logagent_cp_logconfigs_rejected', 'c')] = FLAT0
     # A control plane holds every pod of the cluster: its memory is not an
     # agent's, and the number is the agents'.
@@ -116,7 +121,7 @@ CASES = [
      {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory", level="error"'): BORN_ONCE},
      ['RecordsLostToMemory'], ['Lost']),
     ('deleted files let go unread',
-     {s('logagent_deleted_bytes_abandoned_total', 'a'): RISING},
+     {s('logagent_deleted_bytes_abandoned_total', 'a', 'cause="budget"'): RISING},
      ['BacklogAbandoned'], ['Lost unread']),
     ('a start finds files gone',
      {s('logagent_start_time_seconds', 'a'): AGAIN,
@@ -163,6 +168,9 @@ CASES = [
     ('a process that is not running',
      {s('logagent_loop_stalled_ms_total', 'a'): '0+3000x120'},
      ['Stalled'], ['Processes/unwell']),
+    ('a metrics registry with no room',
+     {s('logagent_metrics_series_refused_total', 'a'): RISING},
+     ['MetricsIncomplete'], ['Processes/unwell']),
     ('a sandbox layer that is not there',
      {s('logagent_sandbox_info', 'a', 'layer="seccomp", state="off"'): None,
       s('logagent_sandbox_info', 'a', 'layer="seccomp", state="unavailable"'): '1+0x120'},
@@ -173,6 +181,14 @@ CASES = [
     ('the LogConfig watch gone quiet',
      {s('logagent_cp_logconfig_stale_seconds', 'c'): '400+0x120'},
      ['LogConfigStale'], ['Metadata trouble']),
+    # A cluster without the CRD is looked at about every five minutes, and
+    # each look is the apiserver's word: nothing is wrong with it.
+    ('no LogConfig CRD in the cluster',
+     {s('logagent_cp_logconfig_available', 'c'): FLAT0,
+      s('logagent_cp_logconfig_stale_seconds', 'c'): '0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 '
+                                                     '0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 '
+                                                     '0+60x6 0+60x6'},
+     [], []),
     ('an agent that hears nothing from the control plane',
      {s('logagent_cp_client_stale_seconds', 'a'): '400+0x120'},
      ['ControlPlaneStale'], ['Metadata trouble']),
@@ -181,29 +197,32 @@ CASES = [
       s('logagent_k8s_namespace_lists_total', 'c'): '1+0x120'},
      ['NamespacesNotRead'], ['Metadata trouble']),
     ('namespaces that may not be listed',
-     {s('logagent_k8s_namespace_errors_total', 'a'): RISING,
+     {s('logagent_k8s_namespace_errors_total', 'a', 'cause="forbidden"'): RISING,
       s('logagent_k8s_namespace_lists_total', 'a'): FLAT0},
      ['NamespacesNotRead'], ['Metadata trouble']),
     ('a pod cache with no room',
      {s('logagent_k8s_pods_refused_total', 'c'): RISING},
      ['PodCacheFull'], ['Metadata trouble']),
     ('a control plane that refuses agents',
-     {s('logagent_cp_connects_denied_total', 'c'): RISING},
+     {s('logagent_cp_connects_denied_total', 'c', 'cause="token"'): RISING},
      ['ControlPlaneRefusing'], ['Metadata trouble']),
     # An agent that asks before the control plane has seen its pod is refused
     # once and asks again: every agent that starts does, and a roll of them
     # all is no trouble.
     ('agents refused once as they start',
-     {s('logagent_cp_connects_denied_total', 'c'): '0+0x87 2+0x32'},
+     {s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"'): '0+0x87 2+0x32'},
      [], []),
+    ('a pods directory that cannot be listed',
+     {s('logagent_dir_read_errors_total', 'a', 'cause="permission"'): RISING},
+     ['LogFilesUnreadable'], ['File trouble']),
     ('log files that cannot be opened',
-     {s('logagent_file_open_errors_total', 'a'): RISING},
+     {s('logagent_file_open_errors_total', 'a', 'cause="permission"'): RISING},
      ['LogFilesUnreadable'], ['File trouble']),
     ('log files that cannot be read',
      {s('logagent_read_errors_total', 'a'): RISING},
      ['LogFilesUnreadable'], ['File trouble']),
     ('watches that cannot be set',
-     {s('logagent_watch_errors_total', 'a'): RISING},
+     {s('logagent_watch_errors_total', 'a', 'cause="limit"'): RISING},
      ['WatchesFailing'], ['File trouble']),
     ('as many files open as may be',
      {s('logagent_file_limit_hits_total', 'a'): RISING},
@@ -217,14 +236,15 @@ CASES = [
      {s('logagent_files_deferred', 'a'): '3+0x120'},
      ['FilesWaiting'], ['File trouble']),
     ('a positions file that cannot be written',
-     {s('logagent_checkpoint_write_failures_total', 'a'): RISING},
+     {s('logagent_checkpoint_write_failures_total', 'a', 'cause="no_space"'): RISING},
      ['PositionsNotWritten'], ['File trouble']),
     ('a start without its positions',
      {s('logagent_start_time_seconds', 'a'): AGAIN,
       s('logagent_reread_bytes_total', 'a', 'why="no_positions"'): then(1000000)},
      ['PositionsNotRead'], ['File trouble']),
     ('a reload that was refused',
-     {s('logagent_config_last_reload_successful', 'a'): '0+0x120'},
+     {s('logagent_config_last_reload_successful', 'a'): '0+0x120',
+      s('logagent_config_reload_refused', 'a', 'cause="invalid"'): '1+0x120'},
      ['ConfigNotApplied'], ['Config not applied']),
     ('a LogConfig held to be invalid',
      {s('logagent_cp_logconfigs_rejected', 'c'): '2+0x120'},

@@ -456,6 +456,12 @@ def check_panels():
             elif not t.get('instant'):
                 problems.append('%s: a total over the time range that is not asked as an '
                                 'instant' % where)
+        # A query that names no datasource is asked of its panel's. Naming it
+        # again on every query is a fifteenth of the detailed dashboard, and
+        # the chart's ConfigMap of it has to fit in an annotation.
+        if any('datasource' in t and t['datasource'] == p.get('datasource')
+               for t in p.get('targets', [])):
+            problems.append('%s: a query names its panel\'s datasource again' % where)
         several = len(p.get('targets', [])) > 1 or any(
             '{{' in (t.get('legendFormat') or '') for t in p.get('targets', []))
         if p.get('type') == 'timeseries' and several and not (

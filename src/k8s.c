@@ -209,7 +209,7 @@ struct k8s {
     metric *m_lists;
     metric *m_watches;
     metric *m_events;
-    metric *m_errors;
+    metric *m_errors[API_ERR_CAUSES]; /* failed requests, by cause */
     metric *m_stale;
 
     /* When the apiserver last told us something true: a list that completed
@@ -223,17 +223,25 @@ struct k8s {
 
 /* ------------------------------------------------------------- plumbing -- */
 
-LA_PRINTF(3, 4) static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...);
+/* A series for every cause from the start, so that a rate over one begins
+ * before its first failure. */
+static void error_series(k8s *k, metric_family *family)
+{
+    for (unsigned i = 0; i < API_ERR_CAUSES; i++)
+        k->m_errors[i] = metrics_series(family, api_error_name((api_error)i));
+}
+
+LA_PRINTF(4, 5) static void fail(k8s *k, uint64_t now_ms, api_error cause, const char *fmt, ...);
 static void start_watch(k8s *k, uint64_t now_ms);
 
-static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
+static void fail(k8s *k, uint64_t now_ms, api_error cause, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(k->err, sizeof(k->err), fmt, ap);
     va_end(ap);
 
-    metric_inc(k->m_errors);
+    metric_inc(k->m_errors[(unsigned)cause < API_ERR_CAUSES ? cause : API_ERR_LOCAL]);
 
     /* A resync that failed is a resync that did not happen, and nothing
      * more: the watch it interrupted was working, so it is taken up again
@@ -453,7 +461,7 @@ static void list_done(void *ud, const http_response *r)
             start_list(k, now);
             return;
         }
-        fail(k, now, "listing %s: %s", k->what, r->error);
+        fail(k, now, api_error_of(r), "listing %s: %s", k->what, r->error);
         return;
     }
     if (k->absent_ok && (r->status == 404 || r->status == 403)) {
@@ -469,7 +477,7 @@ static void list_done(void *ud, const http_response *r)
          * parsers and routes stay as they were -- and the staleness gauge
          * says how long it has been since the apiserver agreed. */
         if (held && r->status == 403) {
-            fail(k, now,
+            fail(k, now, API_ERR_FORBIDDEN,
                  "listing %s: HTTP 403 -- the service account lacks list on them; keeping "
                  "the %s held as they were",
                  k->what, k->what);
@@ -498,7 +506,7 @@ static void list_done(void *ud, const http_response *r)
         }
         if (held) {
             bool resync = k->resyncing;
-            fail(k, now, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
+            fail(k, now, API_ERR_NOT_FOUND, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
                  k->what, k->what);
             /* The list after the minute is due at the minute, not a grown
              * backoff later: the 404 is believed a minute after it began,
@@ -526,19 +534,19 @@ static void list_done(void *ud, const http_response *r)
      * it is read again for every request, so a good one is taken up by
      * itself. */
     if (r->status == 401) {
-        fail(k, now,
+        fail(k, now, API_ERR_UNAUTHORIZED,
              "listing %s: HTTP 401 -- the apiserver does not accept the token%s%s; it is read "
              "again for every request",
              k->what, k->token_file ? " in " : "", k->token_file ? k->token_file : "");
         return;
     }
     if (r->status == 403) {
-        fail(k, now, "listing %s: HTTP 403 -- the service account needs get/list/watch on %s",
+        fail(k, now, API_ERR_FORBIDDEN, "listing %s: HTTP 403 -- the service account needs get/list/watch on %s",
              k->what, k->what);
         return;
     }
     if (r->status != 200) {
-        fail(k, now, "listing %s: HTTP %d", k->what, r->status);
+        fail(k, now, api_error_of(r), "listing %s: HTTP %d", k->what, r->status);
         return;
     }
 
@@ -547,7 +555,7 @@ static void list_done(void *ud, const http_response *r)
     json_value *doc = json_parse_object(&a, r->body, r->body_len);
     if (!doc) {
         arena_free(&a);
-        fail(k, now, "listing %s: the response was not JSON", k->what);
+        fail(k, now, API_ERR_ANSWER, "listing %s: the response was not JSON", k->what);
         return;
     }
 
@@ -555,7 +563,7 @@ static void list_done(void *ud, const http_response *r)
     if (!jstr_copy(k->resource_version, sizeof(k->resource_version),
                    jstr_of(json_object_get(meta, "resourceVersion")))) {
         arena_free(&a);
-        fail(k, now, "listing %s: no usable resourceVersion", k->what);
+        fail(k, now, API_ERR_ANSWER, "listing %s: no usable resourceVersion", k->what);
         return;
     }
 
@@ -580,7 +588,7 @@ static void list_done(void *ud, const http_response *r)
     if (cont.s && cont.len > 0) {
         if (!jstr_copy(k->continue_token, sizeof(k->continue_token), cont)) {
             arena_free(&a);
-            fail(k, now, "listing %s: the continue token was too long", k->what);
+            fail(k, now, API_ERR_ANSWER, "listing %s: the continue token was too long", k->what);
             return;
         }
         arena_free(&a);
@@ -636,7 +644,7 @@ static void list_done(void *ud, const http_response *r)
 static void start_list(k8s *k, uint64_t now_ms)
 {
     if (!read_token(k)) {
-        fail(k, now_ms, "cannot read the service-account token from %s", k->token_file);
+        fail(k, now_ms, API_ERR_TOKEN, "cannot read the service-account token from %s", k->token_file);
         return;
     }
 
@@ -679,7 +687,7 @@ static void start_list(k8s *k, uint64_t now_ms)
     if (k->continue_token[0]) {
         char esc[sizeof(k->continue_token) * 3];
         if (!url_escape_query(esc, sizeof(esc), k->continue_token)) {
-            fail(k, now_ms, "listing %s: the continue token did not fit", k->what);
+            fail(k, now_ms, API_ERR_LOCAL, "listing %s: the continue token did not fit", k->what);
             return;
         }
         snprintf(path + n, sizeof(path) - (size_t)n, "&continue=%s", esc);
@@ -696,7 +704,7 @@ static void start_list(k8s *k, uint64_t now_ms)
         k->relist_now = false;
     k->state = K8S_LISTING;
     if (!http_request(k->http, "GET", path, hdrs, nh, nullptr, 0, list_done, k))
-        fail(k, now_ms, "could not start listing %s", k->what);
+        fail(k, now_ms, API_ERR_LOCAL, "could not start listing %s", k->what);
 }
 
 /* --------------------------------------------------------------- watch -- */
@@ -880,9 +888,9 @@ static void watch_done(void *ud, const http_response *r)
         k->watch_strikes++;
     }
     if (!r->ok)
-        fail(k, now, "watching %s: %s", k->what, r->error);
+        fail(k, now, api_error_of(r), "watching %s: %s", k->what, r->error);
     else
-        fail(k, now, "watching %s: HTTP %d", k->what, r->status);
+        fail(k, now, api_error_of(r), "watching %s: HTTP %d", k->what, r->status);
 }
 
 static void start_watch(k8s *k, uint64_t now_ms)
@@ -893,7 +901,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
         return;
     }
     if (!read_token(k)) {
-        fail(k, now_ms, "cannot read the service-account token from %s", k->token_file);
+        fail(k, now_ms, API_ERR_TOKEN, "cannot read the service-account token from %s", k->token_file);
         return;
     }
 
@@ -922,7 +930,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
     k->watch_delivered  = false;
     metric_inc(k->m_watches);
     if (!http_request_stream(k->http, "GET", path, hdrs, nh, nullptr, 0, watch_chunk, watch_done, k))
-        fail(k, now_ms, "could not start watching %s", k->what);
+        fail(k, now_ms, API_ERR_LOCAL, "could not start watching %s", k->what);
 }
 
 /* ----------------------------------------------------------------- api -- */
@@ -1045,7 +1053,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     }
     /* Half a resource description is a bug at the call site, not a default. */
     if (cfg->sink && (!cfg->path || !cfg->what || !cfg->m_lists || !cfg->m_watches ||
-                      !cfg->m_events || !cfg->m_errors || !cfg->m_stale)) {
+                      !cfg->m_events || !cfg->errors || !cfg->m_stale)) {
         log_error("kubernetes: an external sink needs path, what and its own metrics");
         return nullptr;
     }
@@ -1134,7 +1142,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         k->m_lists   = cfg->m_lists;
         k->m_watches = cfg->m_watches;
         k->m_events  = cfg->m_events;
-        k->m_errors  = cfg->m_errors;
+        error_series(k, cfg->errors);
         k->m_stale   = cfg->m_stale;
     } else {
         k->m_lists = metrics_series(
@@ -1146,9 +1154,15 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         k->m_events = metrics_series(
             metrics_define("logagent_k8s_events_total", METRIC_COUNTER,
                            "Watch events received.", nullptr), nullptr);
-        k->m_errors = metrics_series(
-            metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
-                           "Failed apiserver requests.", nullptr), nullptr);
+        error_series(k, metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
+                                       "Failed apiserver requests for pods, by cause. "
+                                       "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
+                                       "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
+                                       "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
+                                       "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
+                                       "file could not be read; answer, an answer that could not be used; local, a request "
+                                       "that could not be built or started.",
+                                       "cause"));
         /* One name for both roles, unlike the pods gauge below: how long the
          * apiserver has been unreachable is the same quantity whoever is
          * asking, and the role label already says who. */

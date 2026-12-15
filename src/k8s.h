@@ -29,7 +29,9 @@
 
 #include <stdint.h>
 
+#include "conn.h"
 #include "loop.h"
+#include "metrics.h"
 #include "podcache.h"
 #include "route.h"
 #include "source.h"
@@ -112,7 +114,9 @@ typedef struct {
     metric *m_lists;   /* LISTs that succeeded */
     metric *m_watches; /* WATCHes started */
     metric *m_events;  /* watch events received */
-    metric *m_errors;
+    /* Failed requests: a counter with the one label `cause`, of which every
+     * api_error gets a series. */
+    metric_family *errors;
     /* Seconds since this watcher last heard anything true from the apiserver.
      * Counters say a request failed; only this says the cache has been wrong
      * for twenty minutes, which is the thing worth alerting on. */

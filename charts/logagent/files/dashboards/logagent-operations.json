@@ -81,10 +81,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "sum(rate(logagent_lines_read_total{node=~\"$node\"}[$__rate_interval]))"
         }
       ],
@@ -147,10 +143,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "(sum(increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(increase(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n      or label_replace(min_over_time(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__range])\n        unless logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"} offset $__range, \"born\", \"1\", \"\", \"\"))\n    or vector(0))",
           "instant": true
         }
@@ -204,7 +196,7 @@
       "id": 3,
       "type": "stat",
       "title": "Lost unread",
-      "description": "Bytes of log files that were gone before the agents had delivered them, over the time range shown: deleted files given up unread because more was held than `input.max_deleted_bytes`, and files that vanished while no agent ran, or under one that was killed, found missing at a start within the range. **Anything but zero is a loss**; `LogagentBacklogAbandoned` and `LogagentLogsGoneUndelivered` are its alerts.\n\nThe *Files* and *Restart recovery* rows of the detailed dashboard say where.",
+      "description": "Bytes of log files that were gone before the agents had delivered them, over the time range shown: deleted files given up unread -- more was held than `input.max_deleted_bytes`, their reads failed, they were deleted before it was decided whether to read them, or the agent stopped first; `LogagentBacklogAbandoned` names which -- and files that vanished while no agent ran, or under one that was killed, found missing at a start within the range. **Anything but zero is a loss**; `LogagentBacklogAbandoned` and `LogagentLogsGoneUndelivered` are its alerts.\n\nThe *Files* and *Restart recovery* rows of the detailed dashboard say where.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -218,10 +210,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "(sum(increase(logagent_deleted_bytes_abandoned_total{node=~\"$node\"}[$__range])) or vector(0))\n  + (sum(max_over_time(logagent_bytes_gone_undelivered_total{node=~\"$node\"}[$__range])\n      and on (pod) (max_over_time(logagent_start_time_seconds{node=~\"$node\"}[$__range]) > time() - $__range_s))\n     or vector(0))",
           "instant": true
         }
@@ -289,10 +277,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max(logagent_sink_delay_seconds{node=~\"$node\"})"
         }
       ],
@@ -363,10 +347,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max(logagent_unread_bytes{node=~\"$node\"})"
         }
       ],
@@ -437,10 +417,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "count(\n    sum by (pod, sink) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause!~\"batch|request\"}[10m])) / 1000 > 0.5\n  or\n    (sum by (pod, sink) (rate(logagent_sink_full_ms_total{node=~\"$node\"}[15m])) / 1000 > 0.5\n    and sum by (pod, sink) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause=\"request\"}[15m])) / 1000 > 0.5)\n) or vector(0)"
         }
       ],
@@ -507,10 +483,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "count(ALERTS{alertname=~\"Logagent.+\",alertstate=\"firing\"}) or vector(0)"
         }
       ],
@@ -563,7 +535,7 @@
       "id": 8,
       "type": "stat",
       "title": "Processes",
-      "description": "Agents and control-plane replicas reporting, and how many of them are unwell. **Reporting should be one a node, plus the control plane's replicas: a node whose agent is not running shows nowhere else on this page.** Unwell is a process that started three times in half an hour (`LogagentRestarting`), was not running for more than ten seconds of the last ten minutes (`LogagentStalled`), or runs without a sandbox layer it was asked to have (`LogagentSandboxUnavailable`).",
+      "description": "Agents and control-plane replicas reporting, and how many of them are unwell. **Reporting should be one a node, plus the control plane's replicas: a node whose agent is not running shows nowhere else on this page.** Unwell is a process that started three times in half an hour (`LogagentRestarting`), was not running for more than ten seconds of the last ten minutes (`LogagentStalled`), runs without a sandbox layer it was asked to have (`LogagentSandboxUnavailable`), or had no room for metric series it was asked for in the last fifteen minutes, so that what it reports here is incomplete (`LogagentMetricsIncomplete`).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -577,20 +549,12 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "count(logagent_start_time_seconds{node=~\"$node\"})",
           "legendFormat": "reporting"
         },
         {
           "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "count((max by (pod) (changes(logagent_start_time_seconds{node=~\"$node\"}[30m])) >= 3)\n    or (sum by (pod) (increase(logagent_loop_stalled_ms_total{node=~\"$node\"}[10m])) / 1000 > 10)\n    or (max by (pod) (logagent_sandbox_info{state=\"unavailable\",node=~\"$node\"}) == 1)) or vector(0)",
+          "expr": "count((max by (pod) (changes(logagent_start_time_seconds{node=~\"$node\"}[30m])) >= 3)\n    or (sum by (pod) (increase(logagent_loop_stalled_ms_total{node=~\"$node\"}[10m])) / 1000 > 10)\n    or (max by (pod) (logagent_sandbox_info{state=\"unavailable\",node=~\"$node\"}) == 1)\n    or (sum by (pod) (increase(logagent_metrics_series_refused_total{node=~\"$node\"}[15m])) > 0)) or vector(0)",
           "legendFormat": "unwell"
         }
       ],
@@ -664,7 +628,7 @@
       "id": 9,
       "type": "stat",
       "title": "Metadata trouble",
-      "description": "Processes whose view of the cluster is old or incomplete: a pod watch, a LogConfig watch, a namespace watch or an agent's subscription to the control plane not confirmed for more than five minutes, namespaces that cannot be listed at all, a pod cache with no room for a pod, or a control plane that refuses agents that ask to subscribe and did ten minutes ago too -- an agent that starts is refused once, before the control plane has seen its pod, and asks again. Records keep shipping and no error is counted, **and their labels and routing are quietly those of some time ago, or missing** -- `LogagentEnrichmentStale`, `LogagentLogConfigStale`, `LogagentControlPlaneStale`, `LogagentNamespacesNotRead`, `LogagentPodCacheFull`, `LogagentControlPlaneRefusing`.",
+      "description": "Processes whose view of the cluster is old or incomplete: a pod watch, a LogConfig watch where the cluster has LogConfigs, a namespace watch or an agent's subscription to the control plane not confirmed for more than five minutes, namespaces that cannot be listed at all, a pod cache with no room for a pod, or a control plane that refuses agents that ask to subscribe and did ten minutes ago too -- an agent that starts is refused once, before the control plane has seen its pod, and asks again. Records keep shipping and no error is counted, **and their labels and routing are quietly those of some time ago, or missing** -- `LogagentEnrichmentStale`, `LogagentLogConfigStale`, `LogagentControlPlaneStale`, `LogagentNamespacesNotRead`, `LogagentPodCacheFull`, `LogagentControlPlaneRefusing`. Each of them names its cause: what the apiserver or the control plane answered, or that it answered nothing.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -678,11 +642,7 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (sum by (pod) (increase(logagent_k8s_pods_refused_total{node=~\"$node\"}[15m])) > 0)\n    or ((sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)\n      and (sum by (pod) (increase(logagent_cp_connects_denied_total[5m] offset 10m)) > 0))) or vector(0)"
+          "expr": "count((max by (pod) (logagent_k8s_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_cp_logconfig_stale_seconds) > 300\n      and on (pod) max by (pod) (logagent_cp_logconfig_available) == 1)\n    or (max by (pod) (logagent_cp_client_stale_seconds{node=~\"$node\"}) > 300)\n    or (max by (pod) (logagent_k8s_namespace_stale_seconds{node=~\"$node\"}) > 300)\n    or (sum by (pod) (increase(logagent_k8s_namespace_errors_total{node=~\"$node\"}[10m])) > 0\n      and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total{node=~\"$node\"}) == 0)\n    or (sum by (pod) (increase(logagent_k8s_pods_refused_total{node=~\"$node\"}[15m])) > 0)\n    or ((sum by (pod) (increase(logagent_cp_connects_denied_total[5m])) > 0)\n      and (sum by (pod) (increase(logagent_cp_connects_denied_total[5m] offset 10m)) > 0))) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -734,7 +694,7 @@
       "id": 10,
       "type": "stat",
       "title": "File trouble",
-      "description": "Agents that in the last fifteen minutes could not open or read a log file, could not watch a directory, were at `input.max_open_files`, or held files unread throughout for want of their pod's metadata: containers on those nodes whose lines are not being collected. And agents that could not write their positions file, or started within the hour without one to go by and are sending files again. `LogagentLogFilesUnreadable`, `LogagentWatchesFailing`, `LogagentFileLimitReached`, `LogagentFilesWaiting`, `LogagentPositionsNotWritten` and `LogagentPositionsNotRead` say which.",
+      "description": "Agents that in the last fifteen minutes could not open or read a log file or list a directory of them, could not watch a directory, were at `input.max_open_files`, or held files unread throughout for want of their pod's metadata: containers on those nodes whose lines are not being collected. And agents that could not write their positions file, or started within the hour without one to go by and are sending files again. `LogagentLogFilesUnreadable`, `LogagentWatchesFailing`, `LogagentFileLimitReached`, `LogagentFilesWaiting`, `LogagentPositionsNotWritten` and `LogagentPositionsNotRead` say which, and for what cause: a permission, a limit, a full or read-only volume.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -748,11 +708,7 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "count((sum by (pod) (increase(logagent_file_open_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_read_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_watch_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_file_limit_hits_total{node=~\"$node\"}[15m])) > 0)\n    or (max by (pod) (min_over_time(logagent_files_deferred{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_checkpoint_write_failures_total{node=~\"$node\"}[15m])) > 0)\n    or (max by (pod) (logagent_reread_bytes_total{why=\"no_positions\",node=~\"$node\"}) > 0\n        and on (pod) (time() - max by (pod) (logagent_start_time_seconds{node=~\"$node\"})) < 3600)) or vector(0)"
+          "expr": "count((sum by (pod) (increase(logagent_file_open_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_dir_read_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_read_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_watch_errors_total{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_file_limit_hits_total{node=~\"$node\"}[15m])) > 0)\n    or (max by (pod) (min_over_time(logagent_files_deferred{node=~\"$node\"}[15m])) > 0)\n    or (sum by (pod) (increase(logagent_checkpoint_write_failures_total{node=~\"$node\"}[15m])) > 0)\n    or (max by (pod) (logagent_reread_bytes_total{why=\"no_positions\",node=~\"$node\"}) > 0\n        and on (pod) (time() - max by (pod) (logagent_start_time_seconds{node=~\"$node\"})) < 3600)) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -804,7 +760,7 @@
       "id": 11,
       "type": "stat",
       "title": "Config not applied",
-      "description": "Configuration somebody wrote that is not what runs: processes whose last reload of their file was refused, LogConfig resources the control plane rejected, and agents that refused a pushed document or left a LogConfig out of it. Each runs on what it had before. `LogagentConfigNotApplied`, `LogagentLogConfigRejected`, `LogagentPushedRulesRefused` and `LogagentLogConfigLeftOut` say which, and the log of the pod says why.",
+      "description": "Configuration somebody wrote that is not what runs: processes whose last reload of their file was refused, LogConfig resources the control plane rejected, and agents that refused a pushed document or left a LogConfig out of it. Each runs on what it had before. `LogagentConfigNotApplied`, `LogagentLogConfigRejected`, `LogagentPushedRulesRefused` and `LogagentLogConfigLeftOut` say which; for a refused reload the alert names the cause -- a file that does not load, a change only a restart applies -- and the log of the pod has the words.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -818,10 +774,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "(count(logagent_config_last_reload_successful{node=~\"$node\"} == 0) or vector(0))\n  + (max(logagent_cp_logconfigs_rejected) or vector(0))\n  + (count(logagent_logconfig_resources_left_out{node=~\"$node\"} > 0) or vector(0))\n  + (count((sum by (pod) (increase(logagent_overlay_errors_total{node=~\"$node\"}[15m])) > 0)\n        or (sum by (pod) (increase(logagent_logconfig_errors_total{node=~\"$node\"}[15m])) > 0)) or vector(0))"
         }
       ],
@@ -888,10 +840,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max(logagent_resident_memory_bytes{node=~\"$node\",role=\"agent\"})"
         }
       ],
@@ -961,19 +909,11 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "sum by (sink) (rate(logagent_sink_sent_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "{{sink}}"
         },
         {
           "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "(sum(rate(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__rate_interval])) or vector(0))\n  + (sum(rate(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__rate_interval])\n      or label_replace((min_over_time(logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"}[$__rate_interval])\n        unless logagent_records_dropped_total{reason=\"out_of_memory\",node=~\"$node\"} offset $__rate_interval) / ($__rate_interval_ms / 1000), \"born\", \"1\", \"\", \"\"))\n    or vector(0))",
           "legendFormat": "lost"
         }
@@ -1073,10 +1013,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max by (sink) (logagent_sink_delay_seconds{node=~\"$node\"})",
           "legendFormat": "{{sink}}"
         }
@@ -1168,19 +1104,11 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max by (sink, cause) (rate(logagent_sink_wait_ms_total{node=~\"$node\",cause!~\"batch|request\"}[$__rate_interval])) / 1000 > 0",
           "legendFormat": "{{sink}} \u00b7 {{cause}}"
         },
         {
           "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "max by (sink) (rate(logagent_sink_full_ms_total{node=~\"$node\"}[$__rate_interval])) / 1000 > 0",
           "legendFormat": "{{sink}} \u00b7 queue full"
         }
@@ -1267,10 +1195,6 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
           "expr": "min by (alertname, namespace, pod, sink, cause) (\n    ALERTS_FOR_STATE{alertname=~\"Logagent.+\"}\n  and ignoring (alertstate) ALERTS{alertname=~\"Logagent.+\",alertstate=\"firing\"}) * 1000",
           "instant": true,
           "format": "table"

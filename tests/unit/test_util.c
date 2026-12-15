@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1692,8 +1693,40 @@ static void test_log_messages_are_counted_by_level(void)
     CHECK_U64(log_said_count((log_level)99), 0);
 }
 
+/* What a file operation failed with is counted under the few causes that
+ * each have a remedy of their own -- a full volume is not a read-only one,
+ * and neither is a mode that keeps the agent out -- and under `other` when
+ * it is none of them. A failure that left no errno is one for want of
+ * memory, which is how those that could not build a path say it. */
+static void test_a_file_error_has_its_cause(void)
+{
+    static const struct {
+        int         err;
+        const char *cause;
+    } CASE[] = {
+        { EACCES, "permission" },  { EPERM, "permission" },   { ENOENT, "missing" },
+        { ENOTDIR, "missing" },    { EMFILE, "descriptors" }, { ENFILE, "descriptors" },
+        { ENOSPC, "no_space" },    { EDQUOT, "no_space" },    { EROFS, "read_only" },
+        { ENOMEM, "memory" },      { 0, "memory" },           { EIO, "io" },
+        { ESTALE, "io" },          { EINVAL, "other" },       { ELOOP, "other" },
+        { EFBIG, "other" },        { ENAMETOOLONG, "other" },
+    };
+    for (size_t i = 0; i < sizeof(CASE) / sizeof(CASE[0]); i++)
+        CHECK_STR(file_error_name(file_error_of(CASE[i].err)), CASE[i].cause);
+
+    /* Every cause has a name of its own, which is what makes it a series. */
+    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++) {
+        const char *name = file_error_name((file_error)i);
+        CHECK(name != nullptr && *name != '\0');
+        for (unsigned j = 0; j < i; j++)
+            CHECK(strcmp(name, file_error_name((file_error)j)) != 0);
+    }
+    CHECK_STR(file_error_name(FILE_ERR_CAUSES), "other");
+}
+
 void suite_util(void)
 {
+    test_run("util/a-file-error-has-its-cause", test_a_file_error_has_its_cause);
     test_run("base64/decode", test_base64_decode);
     test_run("base64/encode", test_base64_encode);
     test_run("arena/basic", test_arena_basic);

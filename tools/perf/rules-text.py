@@ -114,6 +114,142 @@ case('a backlog nothing here accounts for',
      {'LogagentBacklogGrowing': [{'pod': 'a'}]})
 
 
+# The watches: what a process that has heard nothing says its requests fail
+# as. `silent` is none failing.
+API = ('silent', 'resolve', 'connect', 'tls', 'timeout', 'connection', 'token', 'unauthorized',
+       'forbidden', 'not_found', 'throttled', 'server', 'answer')
+
+
+def quiet(stale, errors, cause, pod='a'):
+    """A watch that has heard nothing for as long as the case runs, with requests failing as `cause`."""
+    out = {'%s{pod="%s"}' % (stale, pod): '0+60x40',
+           '%s{pod="%s", cause="server"}' % (errors, pod): '0+0x40'}
+    if cause != 'silent':
+        out['%s{pod="%s", cause="%s"}' % (errors, pod, cause)] = '0+3x40'
+    return out
+
+
+for cause in API:
+    case('a pod watch that hears nothing: %s' % cause,
+         quiet('logagent_k8s_stale_seconds', 'logagent_k8s_errors_total', cause), '12m',
+         {'LogagentEnrichmentStale': [{'pod': 'a', 'cause': cause}]})
+for cause in ('forbidden', 'not_found', 'silent'):
+    case('a LogConfig watch that hears nothing: %s' % cause,
+         merged(quiet('logagent_cp_logconfig_stale_seconds', 'logagent_cp_logconfig_errors_total', cause),
+                {'logagent_cp_logconfig_available{pod="a"}': '1+0x40'}), '12m',
+         {'LogagentLogConfigStale': [{'pod': 'a', 'cause': cause}]})
+for cause in ('forbidden', 'silent'):
+    case('a namespace watch that hears nothing: %s' % cause,
+         merged(quiet('logagent_k8s_namespace_stale_seconds', 'logagent_k8s_namespace_errors_total', cause),
+                {'logagent_k8s_namespace_lists_total{pod="a"}': '1+0x40'}), '15m',
+         {'LogagentNamespacesNotRead': [{'pod': 'a', 'cause': cause}]})
+for cause in ('silent', 'resolve', 'connect', 'tls', 'timeout', 'connection', 'unauthorized', 'forbidden',
+              'conflict', 'server', 'answer'):
+    case('an agent that hears nothing from the control plane: %s' % cause,
+         quiet('logagent_cp_client_stale_seconds', 'logagent_cp_client_failures_total', cause), '12m',
+         {'LogagentControlPlaneStale': [{'pod': 'a', 'cause': cause}]})
+for cause in ('token', 'not_ready', 'unknown_pod', 'other_node', 'slots'):
+    case('a control plane that refuses agents: %s' % cause,
+         {'logagent_cp_connects_denied_total{pod="c", cause="%s"}' % cause: '0+3x40'}, '20m',
+         {'LogagentControlPlaneRefusing': [{'pod': 'c', 'cause': cause}]})
+
+for reason in ('rejected', 'too_large', 'labels_too_long', 'unencodable', 'unwritable', 'removed'):
+    case('records dropped: %s' % reason,
+         {'logagent_sink_dropped_total{pod="a", sink="loki", reason="%s"}' % reason: '0+2x40'}, '12m',
+         {'LogagentRecordsDropped': [{'pod': 'a', 'sink': 'loki', 'cause': reason}]})
+for cause in ('budget', 'read_failed', 'undecided', 'shutdown'):
+    case('deleted logs let go unread: %s' % cause,
+         {'logagent_deleted_bytes_abandoned_total{pod="a", cause="%s"}' % cause: '0+4096x40'}, '12m',
+         {'LogagentBacklogAbandoned': [{'pod': 'a', 'cause': cause}]})
+for cause in ('no_space', 'read_only', 'permission', 'missing', 'io', 'unread', 'memory', 'descriptors',
+              'other'):
+    case('positions that cannot be written: %s' % cause,
+         {'logagent_checkpoint_write_failures_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '12m',
+         {'LogagentPositionsNotWritten': [{'pod': 'a', 'cause': cause}]})
+for cause in ('permission', 'descriptors', 'memory', 'io', 'other'):
+    case('log files that cannot be opened: %s' % cause,
+         {'logagent_file_open_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '12m',
+         {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': cause}]})
+for cause in ('permission', 'missing', 'io'):
+    case('directories of log files that cannot be listed: %s' % cause,
+         {'logagent_dir_read_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '12m',
+         {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': cause}]})
+case('a directory that cannot be listed and files that cannot be opened, for one cause',
+     {'logagent_dir_read_errors_total{pod="a", cause="permission"}': '0+1x40',
+      'logagent_file_open_errors_total{pod="a", cause="permission"}': '0+2x40'}, '12m',
+     {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': 'permission'}]})
+case('log files whose reads fail',
+     {'logagent_read_errors_total{pod="a"}': '0+1x40'}, '12m',
+     {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': 'read'}]})
+for cause in ('limit', 'memory', 'permission', 'other'):
+    case('watches that cannot be set: %s' % cause,
+         {'logagent_watch_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '20m',
+         {'LogagentWatchesFailing': [{'pod': 'a', 'cause': cause}]})
+
+WAITING = {'logagent_files_deferred{pod="a"}': '3+0x40'}
+case('files waiting for the control plane',
+     merged(WAITING, {'logagent_cp_client_stale_seconds{pod="a"}': '0+60x40'}), '30m',
+     {'LogagentFilesWaiting': [{'pod': 'a'}]})
+case('files waiting for an agent that never had a snapshot',
+     merged(WAITING, {'logagent_cp_client_stale_seconds{pod="a"}': '0+0x40',
+                      'logagent_cp_client_synced{pod="a"}': '0+0x40'}), '30m',
+     {'LogagentFilesWaiting': [{'pod': 'a'}]})
+case('files waiting for the apiserver',
+     merged(WAITING, {'logagent_k8s_stale_seconds{pod="a"}': '0+60x40'}), '30m',
+     {'LogagentFilesWaiting': [{'pod': 'a'}]})
+case('files waiting for a namespace',
+     merged(WAITING, {'logagent_k8s_stale_seconds{pod="a"}': '5+0x40',
+                      'logagent_k8s_namespace_stale_seconds{pod="a"}': '0+60x40'}), '30m',
+     {'LogagentFilesWaiting': [{'pod': 'a'}]})
+case('files waiting with everything heard from',
+     merged(WAITING, {'logagent_k8s_stale_seconds{pod="a"}': '5+0x40',
+                      'logagent_cp_client_stale_seconds{pod="a"}': '5+0x40',
+                      'logagent_cp_client_synced{pod="a"}': '1+0x40'}), '30m',
+     {'LogagentFilesWaiting': [{'pod': 'a'}]})
+
+case('the file limit reached by files held for a sink',
+     {'logagent_file_limit_hits_total{pod="a"}': '0+5x40',
+      'logagent_files_held_after_rotation{pod="a"}': '37+0x40'}, '20m',
+     {'LogagentFileLimitReached': [{'pod': 'a'}]})
+case('the file limit reached by the node\'s own files',
+     {'logagent_file_limit_hits_total{pod="a"}': '0+5x40',
+      'logagent_files_held_after_rotation{pod="a"}': '0+0x40'}, '20m',
+     {'LogagentFileLimitReached': [{'pod': 'a'}]})
+
+STARTS = {'logagent_start_time_seconds{pod="a"}': '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'}
+for why in ('OOMKilled', 'Error', 'Completed', 'ContainerCannotRun'):
+    case('a process that keeps starting: %s' % why,
+         merged(STARTS, {'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", '
+                         'reason="%s"}' % why: '1+0x60',
+                         'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", '
+                         'reason="Evicted"}': '0+0x60'}), '30m',
+         {'LogagentRestarting': [{'pod': 'a'}]})
+case('a process that keeps starting, with nothing to ask why', STARTS, '30m',
+     {'LogagentRestarting': [{'pod': 'a'}]})
+
+case('a process its CPU limit stops',
+     {'logagent_loop_stalled_ms_total{pod="a"}': '0+3000x40',
+      'logagent_cgroup_cpu_throttled_ms_total{pod="a"}': '0+20000x40'}, '20m',
+     {'LogagentStalled': [{'pod': 'a'}]})
+case('a process its node stops',
+     {'logagent_loop_stalled_ms_total{pod="a"}': '0+3000x40',
+      'logagent_cgroup_cpu_throttled_ms_total{pod="a"}': '0+0x40'}, '20m',
+     {'LogagentStalled': [{'pod': 'a'}]})
+
+for cause in ('invalid', 'restart_needed', 'conflict', 'unreadable'):
+    case('a reload that was refused: %s' % cause,
+         {'logagent_config_last_reload_successful{pod="a"}': '0+0x40',
+          'logagent_config_reload_refused{pod="a", cause="%s"}' % cause: '1+0x40',
+          'logagent_config_reload_refused{pod="a", cause="other"}': '0+0x40'}, '12m',
+         {'LogagentConfigNotApplied': [{'pod': 'a', 'cause': cause}]})
+case('a reload refused by a process that does not say why',
+     {'logagent_config_last_reload_successful{pod="a"}': '0+0x40'}, '12m',
+     {'LogagentConfigNotApplied': [{'pod': 'a'}]})
+case('a metrics registry with no room',
+     {'logagent_metrics_series_refused_total{pod="a"}': '0+3x40'}, '20m',
+     {'LogagentMetricsIncomplete': [{'pod': 'a'}]})
+
+
 def test(series, at, checks):
     """One promtool test: the series, and what each alert must be at `at`."""
     out = ['  - interval: 1m\n    input_series:\n']

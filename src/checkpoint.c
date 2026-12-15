@@ -94,6 +94,9 @@ typedef struct {
     uint8_t  prior_len;
 } cp_entry;
 
+/* The cause after the file_errors: see m_write_failures. */
+static constexpr unsigned WRITE_FAILED_UNREAD = FILE_ERR_CAUSES;
+
 struct checkpoint {
     char     *path;
     cp_entry *entries;
@@ -114,7 +117,9 @@ struct checkpoint {
     /* A collection has been done: the first is the one that looks at what
      * the run before left (checkpoint_gc). */
     bool      collected;
-    metric   *m_write_failures;
+    /* By cause: a file_error, and one more for a file that was not read in
+     * full at the start and is not written over. */
+    metric   *m_write_failures[FILE_ERR_CAUSES + 1];
     /* Flushes that left nothing unwritten, the time every flush took, and
      * what checkpoint_sample_gauges() says: the positions held, and since
      * when a flush has left something unwritten. */
@@ -447,13 +452,19 @@ checkpoint *checkpoint_open(const char *path)
         free(cp);
         return nullptr;
     }
-    cp->m_write_failures = metrics_series(
-        metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER,
-                       "Times the positions file, or a document kept beside it -- the pushed "
-                       "overrides and app config, the pod metadata -- could not be written, "
-                       "or at startup read.",
-                       nullptr),
-        nullptr);
+    metric_family *failures = metrics_define(
+        "logagent_checkpoint_write_failures_total", METRIC_COUNTER,
+        "Times the positions file, or a document kept beside it -- the pushed overrides and "
+        "app config, the pod metadata -- could not be written, or at startup read, by cause. "
+        "no_space: the volume or its quota is full. read_only: it is mounted read-only. "
+        "permission: the directory or a file in it may not be written by this user. missing: "
+        "the directory is gone. io: the disk answered with an error. memory, descriptors: the "
+        "process had none left. unread: the file could not be read in full at this start, "
+        "and is not written over. other: the log names the file and the error.",
+        "cause");
+    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
+        cp->m_write_failures[i] = metrics_series(failures, file_error_name((file_error)i));
+    cp->m_write_failures[WRITE_FAILED_UNREAD] = metrics_series(failures, "unread");
     cp->m_writes = metrics_series(
         metrics_define("logagent_checkpoint_writes_total", METRIC_COUNTER,
                        "Times the positions that had changed were written to disk, and all of "
@@ -510,10 +521,16 @@ checkpoint *checkpoint_open(const char *path)
     return cp;
 }
 
-void checkpoint_count_failure(checkpoint *cp)
+/* A write that failed with `err`: an errno, or 0 for want of memory. */
+static void write_failed(checkpoint *cp, int err)
+{
+    metric_inc(cp->m_write_failures[file_error_of(err)]);
+}
+
+void checkpoint_count_failure(checkpoint *cp, int err)
 {
     if (cp)
-        metric_inc(cp->m_write_failures);
+        write_failed(cp, err);
 }
 
 void checkpoint_close(checkpoint *cp)
@@ -1544,13 +1561,18 @@ int checkpoint_fsync_parent(const char *path)
 
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        log_warn("cannot open %s to sync it: %s", dir, strerror(errno));
+        int err = errno;
+        log_warn("cannot open %s to sync it: %s", dir, strerror(err));
+        errno = err;
         return -1;
     }
-    int rc = fsync(fd);
+    int rc  = fsync(fd);
+    int err = rc != 0 ? errno : 0;
     if (rc != 0)
-        log_warn("fsync of %s failed: %s", dir, strerror(errno));
+        log_warn("fsync of %s failed: %s", dir, strerror(err));
     close(fd);
+    if (rc != 0)
+        errno = err;
     return rc;
 }
 
@@ -1584,12 +1606,14 @@ static bool write_beside(checkpoint *cp, const char *suffix, const char *magic,
         if (!ok)
             unlink(tmp.p);
     }
-    if (ok)
-        ok = checkpoint_fsync_parent(path.p) == 0;
+    if (ok && checkpoint_fsync_parent(path.p) != 0) {
+        why = errno;
+        ok  = false;
+    }
     if (!ok) {
         log_error("checkpoint: cannot write %s: %s; %s", path.p ? path.p : cp->path,
                   why ? strerror(why) : "out of memory", costs);
-        metric_inc(cp->m_write_failures);
+        write_failed(cp, why);
     }
     buf_free(&path);
     buf_free(&tmp);
@@ -1685,7 +1709,7 @@ static bool write_guards(checkpoint *cp, bool on_disk)
                         "one recorded");
 }
 
-static bool drop_guards_file(const checkpoint *cp);
+static bool drop_guards_file(checkpoint *cp);
 
 /* The guards taken after a cut, once positions that go with them are on
  * disk. */
@@ -1721,9 +1745,10 @@ static void load_guards(checkpoint *cp)
     }
     FILE *f = fopen(path.p, "re");
     if (!f) {
-        if (errno != ENOENT) {
-            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
-            metric_inc(cp->m_write_failures);
+        int err = errno;
+        if (err != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(err));
+            write_failed(cp, err);
         }
         buf_free(&path);
         return;
@@ -1777,9 +1802,10 @@ static void load_voices(checkpoint *cp)
     }
     FILE *f = fopen(path.p, "re");
     if (!f) {
-        if (errno != ENOENT) {
-            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
-            metric_inc(cp->m_write_failures);
+        int err = errno;
+        if (err != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(err));
+            write_failed(cp, err);
         }
         buf_free(&path);
         return;
@@ -1821,9 +1847,10 @@ static void load_ends(checkpoint *cp)
     }
     FILE *f = fopen(path.p, "re");
     if (!f) {
-        if (errno != ENOENT) {
-            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(errno));
-            metric_inc(cp->m_write_failures);
+        int err = errno;
+        if (err != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(err));
+            write_failed(cp, err);
         }
         buf_free(&path);
         return;
@@ -1855,15 +1882,16 @@ static void load_ends(checkpoint *cp)
  * what an entry that went said would disown the next file handed its number
  * at the next start, where without it every entry resumes as one without a
  * guard. False only when it is there still. */
-static bool drop_guards_file(const checkpoint *cp)
+static bool drop_guards_file(checkpoint *cp)
 {
     buf path = BUF_INIT;
     bool ok  = buf_printf(&path, "%s.guards", cp->path) == 0 &&
               (unlink(path.p) == 0 || errno == ENOENT);
     if (!ok) {
+        int err = path.p ? errno : 0;
         log_error("checkpoint: cannot remove %s: %s; the positions wait until it is written",
-                  path.p ? path.p : cp->path, path.p ? strerror(errno) : "out of memory");
-        metric_inc(cp->m_write_failures);
+                  path.p ? path.p : cp->path, err ? strerror(err) : "out of memory");
+        write_failed(cp, err);
     }
     buf_free(&path);
     return ok;
@@ -1920,7 +1948,7 @@ static int flush_changes(checkpoint *cp)
      * discard the difference -- and the positions taken since are not kept,
      * which is a write that failed. The load said why, once. */
     if (cp->load_incomplete) {
-        metric_inc(cp->m_write_failures);
+        metric_inc(cp->m_write_failures[WRITE_FAILED_UNREAD]);
         return -1;
     }
 
@@ -1947,22 +1975,26 @@ static int flush_changes(checkpoint *cp)
     buf tmp_path = BUF_INIT;
     if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0) {
         log_error("checkpoint: cannot write %s: out of memory", cp->path);
-        metric_inc(cp->m_write_failures);
+        write_failed(cp, 0);
         buf_free(&tmp_path);
         return -1;
     }
 
     FILE *f = fopen(tmp_path.p, "we");
     if (!f) {
-        log_error("checkpoint: cannot write %s: %s", tmp_path.p, strerror(errno));
-        metric_inc(cp->m_write_failures);
+        int err = errno;
+        log_error("checkpoint: cannot write %s: %s", tmp_path.p, strerror(err));
+        write_failed(cp, err);
         buf_free(&tmp_path);
         return -1;
     }
 
-    int rc = 0;
-    if (fprintf(f, "%s\n", CHECKPOINT_MAGIC) < 0)
-        rc = -1;
+    int rc  = 0;
+    int why = 0; /* the errno of the step that failed */
+    if (fprintf(f, "%s\n", CHECKPOINT_MAGIC) < 0) {
+        why = errno;
+        rc  = -1;
+    }
     for (uint32_t i = 0; rc == 0 && i < cp->count; i++) {
         const cp_entry *e = &cp->entries[i];
         int             n;
@@ -1982,13 +2014,14 @@ static int flush_changes(checkpoint *cp)
             n = fprintf(f, CHECKPOINT_SEEN "%llu %llu %llu %llu\n", (unsigned long long)e->dev,
                         (unsigned long long)e->ino, (unsigned long long)e->birth,
                         (unsigned long long)e->seen);
-        if (n < 0)
-            rc = -1;
+        if (n < 0) {
+            why = errno;
+            rc  = -1;
+        }
     }
 
     /* fflush before fsync: the data has to reach the kernel before it can
      * reach the disk. */
-    int why = 0;
     if (rc == 0 && (fflush(f) != 0 || fsync(fileno(f)) != 0)) {
         why = errno; /* a full disk arrives here, not at fopen */
         rc  = -1;
@@ -2002,16 +2035,17 @@ static int flush_changes(checkpoint *cp)
         log_error("checkpoint: writing %s failed: %s", tmp_path.p, strerror(why));
 
     if (rc == 0 && rename(tmp_path.p, cp->path) != 0) {
-        log_error("checkpoint: rename to %s failed: %s", cp->path, strerror(errno));
+        why = errno;
+        log_error("checkpoint: rename to %s failed: %s", cp->path, strerror(why));
         rc = -1;
     }
-    if (rc == 0)
-        rc = checkpoint_fsync_parent(cp->path);
+    if (rc == 0 && (rc = checkpoint_fsync_parent(cp->path)) != 0)
+        why = errno;
     if (rc != 0) {
         /* Counted, because the log line is all there otherwise is, and what
          * a positions file that cannot be written costs is paid at the next
          * restart, by whoever is not reading this log. */
-        metric_inc(cp->m_write_failures);
+        write_failed(cp, why);
         unlink(tmp_path.p);
     } else {
         cp->dirty = false;

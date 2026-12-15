@@ -1599,3 +1599,65 @@ ssize_t conn_read(conn *c, void *p, size_t n)
          strerror(errno));
     return CONN_ERROR;
 }
+
+api_error api_error_of_net(net_failure where)
+{
+    switch (where) {
+    case NET_FAIL_RESOLVE:
+        return API_ERR_RESOLVE;
+    case NET_FAIL_CONNECT:
+        return API_ERR_CONNECT;
+    case NET_FAIL_TLS:
+        return API_ERR_TLS;
+    case NET_FAIL_TIMEOUT:
+        return API_ERR_TIMEOUT;
+    case NET_FAIL_CONNECTION:
+        return API_ERR_CONNECTION;
+    case NET_FAIL_ANSWER:
+        return API_ERR_ANSWER;
+    case NET_FAIL_NONE:
+    case NET_FAIL_LOCAL:
+        break;
+    }
+    return API_ERR_LOCAL;
+}
+
+api_error api_error_of_status(int status)
+{
+    switch (status) {
+    case 401:
+        return API_ERR_UNAUTHORIZED;
+    case 403:
+        return API_ERR_FORBIDDEN;
+    case 404:
+        return API_ERR_NOT_FOUND;
+    case 409:
+        return API_ERR_CONFLICT;
+    case 429:
+        return API_ERR_THROTTLED;
+    default:
+        break;
+    }
+    if (status >= 500)
+        return API_ERR_SERVER;
+    /* A success that is counted as a failure is one whose body was not what
+     * was asked for. */
+    if (status >= 200 && status < 300)
+        return API_ERR_ANSWER;
+    return API_ERR_REJECTED;
+}
+
+const char *api_error_name(api_error cause)
+{
+    static const char *const NAME[API_ERR_CAUSES] = {
+        [API_ERR_RESOLVE] = "resolve",           [API_ERR_CONNECT] = "connect",
+        [API_ERR_TLS] = "tls",                   [API_ERR_TIMEOUT] = "timeout",
+        [API_ERR_CONNECTION] = "connection",     [API_ERR_TOKEN] = "token",
+        [API_ERR_UNAUTHORIZED] = "unauthorized", [API_ERR_FORBIDDEN] = "forbidden",
+        [API_ERR_NOT_FOUND] = "not_found",       [API_ERR_CONFLICT] = "conflict",
+        [API_ERR_THROTTLED] = "throttled",       [API_ERR_SERVER] = "server",
+        [API_ERR_REJECTED] = "rejected",         [API_ERR_ANSWER] = "answer",
+        [API_ERR_LOCAL] = "local",
+    };
+    return (unsigned)cause < API_ERR_CAUSES ? NAME[cause] : "local";
+}

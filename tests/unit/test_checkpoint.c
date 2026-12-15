@@ -456,6 +456,24 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
 
 static uint64_t unlabelled(const char *name, metric_kind kind);
 
+/* Writes that failed, under one cause and under any. */
+static uint64_t write_failures(const char *cause)
+{
+    return metric_get(metrics_series(
+        metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER, "", "cause"),
+        cause));
+}
+
+static uint64_t write_failures_in_all(void)
+{
+    static const char *const CAUSE[] = { "permission", "missing",   "descriptors", "no_space", "read_only",
+                                         "memory",     "io",        "other",       "unread" };
+    uint64_t n = 0;
+    for (size_t i = 0; i < sizeof(CAUSE) / sizeof(CAUSE[0]); i++)
+        n += write_failures(CAUSE[i]);
+    return n;
+}
+
 /* The guard taken after a cut goes to disk once the positions that go with
  * it are there. Where it cannot -- the guards file neither written nor
  * removed -- that is a write that failed, and it is made again. Until it
@@ -1399,7 +1417,7 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     CHECK(spent <= took && spent + 10 >= took);
     CHECK(took >= 20 && took < 60000);
     CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 2);
-    CHECK_U64(unlabelled("logagent_checkpoint_write_failures_total", METRIC_COUNTER), 1);
+    CHECK_U64(write_failures_in_all(), 1);
     unlink(tmp);
 
     /* The next one writes what that one did not. */
@@ -2450,11 +2468,8 @@ static void test_an_unreadable_file_is_not_a_first_run(void)
     update_at(cp, PATH_A, 64, 100, 4096);
     CHECK(checkpoint_flush(cp) != 0);
     CHECK(checkpoint_flush(cp) != 0);
-    CHECK_U64(metric_get(metrics_series(
-                  metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER, "",
-                                 nullptr),
-                  nullptr)),
-              2);
+    CHECK_U64(write_failures("unread"), 2);
+    CHECK_U64(write_failures_in_all(), 2);
     metrics_reset();
     struct stat st;
     CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); /* left as it was */
@@ -2618,11 +2633,8 @@ static void test_a_failed_write_is_counted(void)
         return;
     CHECK(checkpoint_flush(cp) != 0);
     CHECK(checkpoint_flush(cp) != 0);
-    CHECK_U64(metric_get(metrics_series(
-                  metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER, "",
-                                 nullptr),
-                  nullptr)),
-              2);
+    CHECK_U64(write_failures("missing"), 2);
+    CHECK_U64(write_failures_in_all(), 2);
     checkpoint_close(cp);
     metrics_reset();
 }

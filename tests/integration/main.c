@@ -1675,6 +1675,12 @@ static void scenario_unreadable_positions_are_counted(void)
         unsigned long long failed = 0;
         CHECK(it_metric(e.port, "logagent_checkpoint_write_failures_total", &failed));
         CHECK(failed >= 2);
+        /* All of them for the one cause: the file was not read, and is not
+         * written over. */
+        unsigned long long unread = 0;
+        CHECK(it_metric(e.port, "logagent_checkpoint_write_failures_total{cause=\"unread\"}",
+                        &unread));
+        CHECK(unread >= 2 && unread <= failed + 1);
         CHECK_U64(count_lines_saying(e.errlog, "its positions are not loaded"), 1);
         CHECK_U64(count_lines_saying(e.errlog, "flush failed"), 0);
     }
@@ -3145,6 +3151,7 @@ static void scenario_reload_refuses_an_empty_file(void)
     CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
     CHECK_U64(ok, 1); /* from the start: nothing was refused */
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"invalid\"}", 1, 5000));
     unsigned long long applied = 0;
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
     CHECK_U64(applied, 0);
@@ -3160,6 +3167,22 @@ static void scenario_reload_refuses_an_empty_file(void)
         it_free_lines(&l);
     }
 
+    /* Refused again, for another reason -- a file that loads now, and
+     * changes what only a start can set: the cause is that one, and the
+     * first is no longer said. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 128KB\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"restart_needed\"}", 1, 5000));
+    CHECK_U64(metric_now(e.port, "logagent_config_reload_refused"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_config_last_reload_successful"), 0);
+
     /* Put right, it is over. */
     env_config(&e,
                "input:\n"
@@ -3170,10 +3193,11 @@ static void scenario_reload_refuses_an_empty_file(void)
                "  - { match: {}, sinks: [file] }\n",
                e.out);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK_U64(metric_now(e.port, "logagent_config_reload_refused"), 0);
     CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
     CHECK_U64(ok, 1);
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &applied));
-    CHECK_U64(applied, 1);
+    CHECK_U64(applied, 2);
     env_stop(&e);
     free(log);
     env_done(&e);
@@ -4087,6 +4111,7 @@ static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
 
     CHECK(wait_said(&e, "deleted with", 5000));
     CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_abandoned_total", 64 * 1024, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_abandoned_total{cause=\"budget\"}", 64 * 1024, 10000));
     CHECK(it_wait_metric_below(e.port, "logagent_deleted_bytes_held", 1, 5000));
     CHECK_U64(lines_saying(&e, "deleted with"), 1);
 
@@ -15019,6 +15044,7 @@ static void scenario_reload_waits_for_retiring_sinks(void)
     eight_or_one_config(&e, port, second);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"conflict\"}", 1, 5000));
     CHECK(agent_said(&e, "8 sink(s) are still delivering what they held before an earlier reload",
                      "would retire 1 more"));
     /* The file's own change is seen as well, half a second on, and refused
@@ -15252,6 +15278,8 @@ static void scenario_reload_refuses_restart_only_setting(void)
                e.out);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"restart_needed\"}", 1, 5000));
+    CHECK_U64(metric_now(e.port, "logagent_config_reload_refused"), 1);
 
     write_lines(log, 1, "after");
     CHECK(it_wait_lines(e.out, 2, 6000));
@@ -15523,6 +15551,7 @@ static void scenario_defaults_watch_for_a_file(void)
     if (landlock && !ITEST_SANITIZED) {
         CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1,
                              8000));
+        CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"unreadable\"}", 1, 5000));
         CHECK(agent_said(&e, "is not where the sandbox let this agent read when it started",
                          "restart it to read the file"));
     } else {
@@ -17322,6 +17351,7 @@ static void scenario_k8s_a_pods_file_too_large_says_so(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
     CHECK_U64(agent_count(&e, "is larger than the 16777216 bytes it may be"), 1);
     CHECK_U64(metric_now(e.port, "logagent_checkpoint_write_failures_total"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_checkpoint_write_failures_total{cause=\"other\"}"), 1);
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -17960,6 +17990,7 @@ static void scenario_k8s_unavailable_degrades(void)
     it_free_lines(&l);
 
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total{cause=\"server\"}", 1, 8000));
 
     /* And they are attributed to "unknown" rather than to nothing at all --
      * the container is known from the path even when the pod is not. */
@@ -18001,6 +18032,8 @@ static void scenario_k8s_a_refused_token_is_said_to_be_one(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total{cause=\"unauthorized\"}", 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_k8s_errors_total{cause=\"server\"}"), 0);
     bool said = false;
     for (int i = 0; i < 50 && !said; i++) {
         said = agent_count(&e, "HTTP 401") >= 1;
@@ -18294,6 +18327,7 @@ static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
     /* The lists fail from here on; a resync comes within the second. */
     it_stub_refuse_lists(&api, 500);
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total{cause=\"server\"}", 1, 8000));
 
     /* A change, which only a watch can bring now. */
     it_stub_set_watch(&api, "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
@@ -18948,6 +18982,118 @@ static void scenario_cp_shared_secret_rotates_in_place(void)
     unlink(secret);
     rmdir(sdir);
     env_done(&e);
+}
+
+/* One pod, and not at the address an agent on this machine asks from; and
+ * one at that address, on a node the agent is not on. */
+#define CP_A_POD_AT_ANOTHER_ADDRESS                                                                \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"checkout\"}},"                                 \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.9\"}}]}"
+#define CP_A_POD_ON_ANOTHER_NODE                                                                   \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
+    "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\",\"name\":\"web-0\","                \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"web\"}},"                                      \
+    "\"spec\":{\"nodeName\":\"gone-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}"
+
+/* Whether every count of `family` so far is under `cause`, and one is. */
+static bool counted_only_as(int port, const char *family, const char *cause)
+{
+    char series[160];
+    snprintf(series, sizeof(series), "%s{cause=\"%s\"}", family, cause);
+    if (!it_wait_metric(port, series, 1, 10000))
+        return false;
+    /* The total first: what is counted between the two is under the cause
+     * or is found out. */
+    unsigned long long all = metric_now(port, family);
+    return metric_now(port, series) >= all;
+}
+
+/* An agent the control plane turns away, with the pods the apiserver has,
+ * the secret the agent brings and more of the control plane's settings:
+ * what the control plane counts it under, and the agent its failure. */
+static void cp_turns_an_agent_away(const char *pods, const char *agent_secret, const char *cp_extra,
+                                   const char *denied, const char *failed)
+{
+    env e;
+    env_init(&e);
+    char right[PATH_MAX], brought[PATH_MAX];
+    snprintf(right, sizeof(right), "%s/cp-secret", e.root);
+    snprintf(brought, sizeof(brought), "%s/agent-secret", e.root);
+    CHECK(it_write_file(right, "the-secret\n") == 0);
+    CHECK(it_write_file(brought, agent_secret) == 0);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, pods);
+    it_stub_set_watch(&api, "");
+
+    char extra[PATH_MAX + 128];
+    snprintf(extra, sizeof(extra), "  token_file: \"%s\"\n%s", right, cp_extra);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    bool    up  = cp_start_at(&e, &cp, api_port, &tel, extra, fan) >= 0;
+    CHECK(up);
+    if (up) {
+        CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+        setenv("NODE_NAME", "test-node", 1);
+
+        /* Where the slots are what is short, one agent has the one there is. */
+        env  first;
+        bool taken = strstr(cp_extra, "max_subscribers") != nullptr;
+        if (taken) {
+            env_init(&first);
+            shared_secret_agent_config(&first, fan, right);
+            env_start_config(&first);
+            CHECK(it_wait_metric(first.port, "logagent_cp_client_synced", 1, 10000));
+        }
+
+        shared_secret_agent_config(&e, fan, brought);
+        env_start_config(&e);
+        CHECK(counted_only_as(tel, "logagent_cp_connects_denied_total", denied));
+        CHECK(counted_only_as(e.port, "logagent_cp_client_failures_total", failed));
+        CHECK_U64(metric_now(e.port, "logagent_cp_client_synced"), 0);
+        env_stop(&e);
+        if (taken) {
+            env_stop(&first);
+            env_done(&first);
+        }
+        unsetenv("NODE_NAME");
+    }
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* A control plane that turns an agent away counts it under why it did, and
+ * the agent under what it was answered. Agents that hear nothing are a
+ * secret that differs, a pod cache without the agent's pod, an address held
+ * on a node that is gone, or slots that are all taken -- four remedies, and
+ * one count of refusals told none of them apart. */
+static void scenario_cp_refuses_another_secret(void)
+{
+    cp_turns_an_agent_away(CP_TWO_PODS, "another-secret\n", "", "token", "unauthorized");
+}
+
+static void scenario_cp_refuses_an_address_no_pod_holds(void)
+{
+    cp_turns_an_agent_away(CP_A_POD_AT_ANOTHER_ADDRESS, "the-secret\n", "", "unknown_pod", "conflict");
+}
+
+static void scenario_cp_refuses_an_address_held_on_another_node(void)
+{
+    cp_turns_an_agent_away(CP_A_POD_ON_ANOTHER_NODE, "the-secret\n", "", "other_node", "conflict");
+}
+
+static void scenario_cp_refuses_past_its_slots(void)
+{
+    cp_turns_an_agent_away(CP_TWO_PODS, "the-secret\n", "  max_subscribers: 1\n", "slots", "server");
 }
 
 /* A control plane asks for a descriptor for every agent that may subscribe,
@@ -23326,6 +23472,7 @@ static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_cp_client_failures_total", 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_failures_total{cause=\"connection\"}", 2, 8000));
     unsigned long long synced = 1;
     CHECK(it_metric(e.port, "logagent_cp_client_synced", &synced));
     CHECK_U64(synced, 0);
@@ -26202,6 +26349,9 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
     CHECK(metric_now(tel, "logagent_cp_logconfig_stale_seconds") >= 2);
     CHECK(metric_now(tel, "logagent_cp_logconfig_errors_total") >= 1);
+    CHECK(metric_now(tel, "logagent_cp_logconfig_errors_total{cause=\"forbidden\"}") >= 1);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total{cause=\"forbidden\"}"),
+              metric_now(tel, "logagent_cp_logconfig_errors_total"));
 
     /* And once the list is answered again, it is the truth again. */
     it_stub_refuse_logconfig_list(&api, 0);
@@ -36022,6 +36172,7 @@ static void scenario_cp_sends_namespace_labels(void)
      * an agent that asks is told to come back. */
     CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
     CHECK(it_wait_metric(tel, "logagent_k8s_namespace_errors_total", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_k8s_namespace_errors_total{cause=\"forbidden\"}", 1, 8000));
     char *ready = it_http_get(tel, "/readyz");
     CHECK(ready != nullptr && strstr(ready, "200") == nullptr);
     free(ready);
@@ -36053,6 +36204,8 @@ static void scenario_cp_sends_namespace_labels(void)
     it_append_cri(log, TS, "stdout", "F", "whose namespace is this");
     env_start_config(&e);
     CHECK(it_wait_metric(tel, "logagent_cp_connects_denied_total", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_cp_connects_denied_total{cause=\"not_ready\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_failures_total{cause=\"server\"}", 1, 8000));
     CHECK_U64(it_count_lines(e.out), 0);
 
     /* The role is given: the control plane lists them, becomes ready, and
@@ -36801,6 +36954,12 @@ int main(int argc, char **argv)
              scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was);
     test_run("cp: reads the first line of its token", scenario_cp_reads_the_first_line_of_its_token);
     test_run("cp: shared secret rotates in place", scenario_cp_shared_secret_rotates_in_place);
+    test_run("cp: refuses another secret, as token", scenario_cp_refuses_another_secret);
+    test_run("cp: refuses an address no pod holds, as unknown_pod",
+             scenario_cp_refuses_an_address_no_pod_holds);
+    test_run("cp: refuses an address held on another node, as other_node",
+             scenario_cp_refuses_an_address_held_on_another_node);
+    test_run("cp: refuses past its slots, as slots", scenario_cp_refuses_past_its_slots);
     test_run("cp: asks for descriptors", scenario_cp_asks_for_descriptors);
     test_run("cp: reload of a broken file is said", scenario_cp_reload_of_a_broken_file_is_said);
     test_run("k8s: lists a node of fat pods in pages", scenario_k8s_lists_a_node_of_fat_pods_in_pages);

@@ -1189,8 +1189,60 @@ static void test_attempts_are_counted_by_how_they_end(void)
         close(l);
 }
 
+/* A request to the apiserver or to a control plane that failed is counted
+ * under what there is to do about it. With no answer, that is how far the
+ * attempt came. With one, a 401 is the credential, a 403 what its role may
+ * do, a 404 a resource that is not served and a 409 a refusal to wait out --
+ * each its own cause, where a sink's `auth` has the first two as one --
+ * and a 2xx that is counted as a failure is an answer that could not be
+ * used. */
+static void test_a_failed_request_has_its_cause(void)
+{
+    static const struct {
+        net_failure where;
+        const char *cause;
+    } NET[] = {
+        { NET_FAIL_RESOLVE, "resolve" },       { NET_FAIL_CONNECT, "connect" },
+        { NET_FAIL_TLS, "tls" },               { NET_FAIL_TIMEOUT, "timeout" },
+        { NET_FAIL_CONNECTION, "connection" }, { NET_FAIL_ANSWER, "answer" },
+        { NET_FAIL_LOCAL, "local" },           { NET_FAIL_NONE, "local" },
+    };
+    for (size_t i = 0; i < sizeof(NET) / sizeof(NET[0]); i++)
+        CHECK_STR(api_error_name(api_error_of_net(NET[i].where)), NET[i].cause);
+
+    static const struct {
+        int         status;
+        const char *cause;
+    } STATUS[] = {
+        { 401, "unauthorized" }, { 403, "forbidden" }, { 404, "not_found" }, { 409, "conflict" },
+        { 429, "throttled" },    { 500, "server" },    { 503, "server" },    { 599, "server" },
+        { 400, "rejected" },     { 410, "rejected" },  { 301, "rejected" },  { 200, "answer" },
+        { 204, "answer" },
+    };
+    for (size_t i = 0; i < sizeof(STATUS) / sizeof(STATUS[0]); i++)
+        CHECK_STR(api_error_name(api_error_of_status(STATUS[i].status)), STATUS[i].cause);
+
+    /* A response is one or the other: no answer, or the status of the
+     * answer it had -- and an answer cut short is still that answer. */
+    http_response none = { .ok = false, .failure = NET_FAIL_CONNECT, .status = 403 };
+    CHECK_STR(api_error_name(api_error_of(&none)), "connect");
+    http_response refused = { .ok = true, .status = 403 };
+    CHECK_STR(api_error_name(api_error_of(&refused)), "forbidden");
+    http_response cut = { .ok = false, .unread = true, .failure = NET_FAIL_CONNECTION, .status = 401 };
+    CHECK_STR(api_error_name(api_error_of(&cut)), "unauthorized");
+
+    for (unsigned i = 0; i < API_ERR_CAUSES; i++) {
+        const char *name = api_error_name((api_error)i);
+        CHECK(name != nullptr && *name != '\0');
+        for (unsigned j = 0; j < i; j++)
+            CHECK(strcmp(name, api_error_name((api_error)j)) != 0);
+    }
+    CHECK_STR(api_error_name(API_ERR_CAUSES), "local");
+}
+
 void suite_conn(void)
 {
+    test_run("conn/a-failed-request-has-its-cause", test_a_failed_request_has_its_cause);
     test_run("conn/a-quiet-connection-is-probed", test_a_quiet_connection_is_probed);
     test_run("conn/a-name-is-asked-again-past-a-live-connection",
              test_a_name_is_asked_again_past_a_live_connection);

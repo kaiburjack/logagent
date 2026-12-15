@@ -75,7 +75,7 @@ struct cpclient {
     void *on_logconfig_ud;
 
     metric *m_connects;
-    metric *m_failures;
+    metric *m_failures[API_ERR_CAUSES]; /* by cause */
     metric *m_events;
     metric *m_connected;
     metric *m_synced;
@@ -103,7 +103,8 @@ struct cpclient {
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms);
 
-LA_PRINTF(3, 4) static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...);
+LA_PRINTF(4, 5)
+static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt, ...);
 
 /* The wait before the next attempt, growing with the ones that failed.
  * Jitter is not cosmetic here. The stampede this architecture removes from
@@ -119,14 +120,14 @@ static uint64_t backoff_ms(const cpclient *cc)
     return jitter_ms(delay);
 }
 
-static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
+static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(cc->err, sizeof(cc->err), fmt, ap);
     va_end(ap);
 
-    metric_inc(cc->m_failures);
+    metric_inc(cc->m_failures[(unsigned)cause < API_ERR_CAUSES ? cause : API_ERR_LOCAL]);
     metric_set(cc->m_connected, 0);
 
     /* A subscription that ran on past its snapshot had proved the path, so
@@ -401,26 +402,27 @@ static void on_done(void *ud, const http_response *r)
     metric_set(cc->m_connected, 0);
 
     if (!r->ok) {
-        fail(cc, now, "subscribing: %s", r->error);
+        fail(cc, now, api_error_of(r), "subscribing: %s", r->error);
         return;
     }
     if (r->status == 401 || r->status == 403) {
-        fail(cc, now, "subscribing: HTTP %d -- check the shared secret", r->status);
+        fail(cc, now, api_error_of(r), "subscribing: HTTP %d -- check the shared secret",
+             r->status);
         return;
     }
     if (r->status == 409) {
-        fail(cc, now,
+        fail(cc, now, API_ERR_CONFLICT,
              "subscribing: the control plane cannot tell this pod's node from its address "
              "yet (no pod holds it, or only one on another node)");
         return;
     }
     if (r->status != 200) {
-        fail(cc, now, "subscribing: HTTP %d", r->status);
+        fail(cc, now, api_error_of(r), "subscribing: HTTP %d", r->status);
         return;
     }
     if (!cc->synced_this_conn) {
-        fail(cc, now, "subscribing: the control plane closed the stream before completing "
-                      "the snapshot");
+        fail(cc, now, API_ERR_CONNECTION,
+             "subscribing: the control plane closed the stream before completing the snapshot");
         return;
     }
 
@@ -532,7 +534,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
      * clears the gauge, and setting it afterwards would undo that. */
     metric_set(cc->m_connected, 1);
     if (!http_request_stream(cc->http, "GET", path, hdrs, nh, nullptr, 0, on_chunk, on_done, cc))
-        fail(cc, now_ms, "could not start the subscription");
+        fail(cc, now_ms, API_ERR_LOCAL, "could not start the subscription");
 }
 
 /* -------------------------------------------------------------------- api -- */
@@ -686,9 +688,18 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->m_connects = metrics_series(
         metrics_define("logagent_cp_client_connects_total", METRIC_COUNTER,
                        "Subscriptions started.", nullptr), nullptr);
-    cc->m_failures = metrics_series(
-        metrics_define("logagent_cp_client_failures_total", METRIC_COUNTER,
-                       "Subscriptions that ended without being replaced.", nullptr), nullptr);
+    metric_family *failures = metrics_define(
+        "logagent_cp_client_failures_total", METRIC_COUNTER,
+        "Subscriptions to the control plane that failed or ended early, by cause. No answer, "
+        "by how far the attempt came: resolve, connect, tls, timeout, connection -- which is "
+        "also a stream closed before its snapshot was whole. An answer: unauthorized (401) or "
+        "forbidden (403), the shared secret; conflict (409), the control plane cannot tell "
+        "this pod's node from its address yet; server (5xx), a control plane that is not "
+        "ready or has no subscriber slot left; throttled (429), not_found (404) and rejected "
+        "(any other status). Neither: answer, local. token is never counted here.",
+        "cause");
+    for (unsigned i = 0; i < API_ERR_CAUSES; i++)
+        cc->m_failures[i] = metrics_series(failures, api_error_name((api_error)i));
     cc->m_events = metrics_series(
         metrics_define("logagent_cp_client_events_total", METRIC_COUNTER,
                        "Frames received from the control plane.", nullptr), nullptr);

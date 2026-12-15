@@ -16,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -45,6 +47,22 @@
 #if defined(TEST_LSAN)
 #  include <sanitizer/lsan_interface.h>
 #endif
+
+/* A watch the kernel refuses cannot be had for the asking: its limit is the
+ * user's, over every process on the node, and its permission is a security
+ * policy's. So the suite's own inotify_add_watch stands before the C
+ * library's, and refuses with what a test names; otherwise it is the system
+ * call and nothing else. */
+static int watches_refused_with;
+
+int inotify_add_watch(int fd, const char *name, uint32_t mask)
+{
+    if (watches_refused_with != 0) {
+        errno = watches_refused_with;
+        return -1;
+    }
+    return (int)syscall(SYS_inotify_add_watch, fd, name, mask);
+}
 
 #define TS  "2026-08-21T09:00:00.000000000Z"
 #define UID "11111111-2222-3333-4444-555555555555"
@@ -595,6 +613,38 @@ static uint64_t rendered_total(const char *name)
     }
     buf_free(&out);
     return v;
+}
+
+/* What was let go unread, by cause, as it stands; and what has been since
+ * then, when all of it went under `cause` -- and something no test expects
+ * when any of it went under another. */
+static const char *const ABANDONED_CAUSE[] = { "budget", "read_failed", "undecided", "shutdown" };
+typedef struct {
+    uint64_t by[sizeof(ABANDONED_CAUSE) / sizeof(ABANDONED_CAUSE[0])];
+} abandoned_then;
+
+static abandoned_then abandoned_now(void)
+{
+    abandoned_then t;
+    for (size_t i = 0; i < sizeof(t.by) / sizeof(t.by[0]); i++)
+        t.by[i] = metric_get(metrics_series(
+            metrics_define("logagent_deleted_bytes_abandoned_total", METRIC_COUNTER, "", "cause"),
+            ABANDONED_CAUSE[i]));
+    return t;
+}
+
+static uint64_t abandoned_since(const abandoned_then *then, const char *cause)
+{
+    abandoned_then now  = abandoned_now();
+    uint64_t       its  = 0;
+    bool           else_ = false;
+    for (size_t i = 0; i < sizeof(now.by) / sizeof(now.by[0]); i++) {
+        if (strcmp(ABANDONED_CAUSE[i], cause) == 0)
+            its = now.by[i] - then->by[i];
+        else if (now.by[i] != then->by[i])
+            else_ = true;
+    }
+    return else_ ? UINT64_MAX : its;
 }
 
 static uint64_t shrinks(void)
@@ -1698,6 +1748,7 @@ static void test_a_waiting_file_deleted_is_counted(void)
     CHECK(stat(v.log, &st) == 0);
     uint64_t second = (uint64_t)st.st_size;
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then = abandoned_now();
     watcher_scan(v.w);
     /* Renamed is not deleted. */
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
@@ -1711,6 +1762,8 @@ static void test_a_waiting_file_deleted_is_counted(void)
     CHECK(unlink(v.log) == 0);
     watcher_scan(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, first + second);
+    /* Under its cause: it waited for what decides whether it is read. */
+    CHECK_U64(abandoned_since(&then, "undecided"), first + second);
     CHECK_U64(watcher_deferred_count(v.w), 0);
     CHECK_U64((uint64_t)v.n, 0);
 
@@ -3017,12 +3070,14 @@ static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
     CHECK(unlink(rotated) == 0);
 
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then = abandoned_now();
     watcher_scan(v.w);
     for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
         pump(&v);
     CHECK(open_fds() < with_it_open);
     CHECK_U64((uint64_t)v.n, 3);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    CHECK_U64(abandoned_since(&then, "read_failed"), size - read_to);
     env_done(&v);
 }
 
@@ -3057,6 +3112,7 @@ static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
     close(wfd);
 
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then = abandoned_now();
     watcher_scan(v.w);
     for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
         pump(&v);
@@ -3069,6 +3125,7 @@ static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    CHECK_U64(abandoned_since(&then, "read_failed"), size - read_to);
     watcher_scan(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
     env_done(&v);
@@ -3906,9 +3963,13 @@ static void test_a_stop_settles_a_file_deleted_unseen(void)
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
 
     CHECK(unlink(v.log) == 0);
-    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    uint64_t       abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then      = abandoned_now();
     watcher_drain_end(v.w);
     CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
+    /* Under its cause: the agent stopped with it not sent. */
+    CHECK_U64(abandoned_since(&then, "shutdown"),
+              rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned);
     watcher_checkpoint(v.w);
     CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
 
@@ -4134,11 +4195,6 @@ static uint64_t gauge_now(const char *name)
     return metric_get(metrics_series(metrics_define(name, METRIC_GAUGE, "", nullptr), nullptr));
 }
 
-static uint64_t counter_now(const char *name)
-{
-    return metric_get(metrics_series(metrics_define(name, METRIC_COUNTER, "", nullptr), nullptr));
-}
-
 /* An earlier instance's file deleted before any scan looked -- inotify held
  * on a busy node -- is a deleted file held open all the same: its bytes are
  * held, the budget lets it go, and no position is left for it. */
@@ -4178,9 +4234,9 @@ static void test_a_finished_file_deleted_unannounced_is_a_deleted_file(void)
     watcher_sample_gauges(v.w);
     CHECK_U64(gauge_now("logagent_deleted_bytes_held"), size);
 
-    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
-    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
     CHECK(open_fds() < with_it_open);
     uint64_t off = 0;
     CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
@@ -4242,13 +4298,15 @@ static void test_a_stop_owed_counts_only_what_it_owed(void)
         (void)watcher_work(v.w);
     CHECK(src->read_failed);
 
-    uint64_t before = counter_now("logagent_deleted_bytes_abandoned_total");
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then = abandoned_now();
     CHECK(unlink(rotated) == 0);
     mono_advance(400); /* past the linger */
     for (int i = 0; i < 20; i++)
         while (watcher_work(v.w))
             ;
-    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total") - before, until - read_to);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, until - read_to);
+    CHECK_U64(abandoned_since(&then, "read_failed"), until - read_to);
     CHECK(size > until);
     g_verdict = FILTER_ACCEPT;
     env_done(&v);
@@ -4302,19 +4360,22 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     watcher_scan(v.w);
     pump(&v);
 
-    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
+    abandoned_then then = abandoned_now();
     watcher_checkpoint(v.w);
     watcher_sample_gauges(v.w);
-    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK_U64(abandoned_since(&then, "budget"),
+              rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned);
     /* The oldest went, the second is what is held. */
     CHECK(gauge_now("logagent_deleted_bytes_held") > 20 * 1024);
     CHECK(gauge_now("logagent_deleted_bytes_held") < 24 * 1024);
     CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
 
     /* Under the budget nothing more goes. */
-    abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
-    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total"), abandoned);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total"), abandoned);
 
     /* A smaller budget on a reload holds from the next look. */
     v.max_deleted_bytes  = 8 * 1024;
@@ -4364,15 +4425,15 @@ static void test_the_deleted_budget_holds_unscraped(void)
     watcher_scan(v.w);
     pump(&v);
 
-    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
-    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
     CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
 
     /* And reading the gauge lets nothing more go: it is a reading. */
-    abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_sample_gauges(v.w);
-    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total"), abandoned);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total"), abandoned);
     CHECK(gauge_now("logagent_deleted_bytes_held") > 8 * 1024);
     CHECK(gauge_now("logagent_deleted_bytes_held") < 12 * 1024);
     env_done(&v);
@@ -6275,8 +6336,241 @@ static void test_a_rotated_log_says_no_end(void)
     env_done(&v);
 }
 
+/* One series of a counter that says its cause, as it stands. */
+static uint64_t cause_now(const char *family, const char *cause)
+{
+    return metric_get(
+        metrics_series(metrics_define(family, METRIC_COUNTER, "", "cause"), cause));
+}
+
+/* A log file that may not be opened, and a directory that may not be
+ * listed, are counted under what the kernel said was wrong: a permission
+ * here, and nothing under any other cause. The operator who reads the count
+ * is told to look at the pod's security context, and not at the disk. A
+ * directory that cannot be listed hides every file under it, and with the
+ * tree's own directory that is every log on the node: it is counted, each
+ * scan that finds it so. */
+static void test_a_refusal_is_counted_under_its_cause(void)
+{
+    env v;
+    env_init(&v);
+    append_lines(v.log, "app", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    /* Two files that may not be opened: the one being written, and one
+     * rotated away unread. */
+    char locked[320], rotated[352], shut_dir[320], shut[352];
+    make_log(&v, "locked", locked, sizeof(locked));
+    append_lines(locked, "locked", 1, 3);
+    snprintf(rotated, sizeof(rotated), "%s.20260821-130000", locked);
+    append_lines(rotated, "rotated", 1, 3);
+    snprintf(shut_dir, sizeof(shut_dir), "%s/default_web-1_" UID "/shut", v.pods);
+    make_log(&v, "shut", shut, sizeof(shut));
+    append_lines(shut, "shut", 1, 3);
+
+    const uint64_t open_permission = cause_now("logagent_file_open_errors_total", "permission");
+    const uint64_t open_all        = rendered_total("logagent_file_open_errors_total");
+    const uint64_t dir_permission  = cause_now("logagent_dir_read_errors_total", "permission");
+    const uint64_t dir_all         = rendered_total("logagent_dir_read_errors_total");
+
+    /* The suite runs as root, whom no mode keeps out: the scan is made as
+     * somebody else. */
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0 && chmod(shut_dir, 0) == 0);
+    CHECK(chmod(rotated, 0) == 0);
+    CHECK(seteuid(65534) == 0);
+    watcher_scan(v.w);
+    CHECK(seteuid(0) == 0);
+    /* A process that has changed who it is may no longer be traced, and
+     * the leak check at exit is a tracer. */
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+
+    CHECK_U64(cause_now("logagent_file_open_errors_total", "permission") - open_permission, 2);
+    CHECK_U64(rendered_total("logagent_file_open_errors_total") - open_all, 2);
+    CHECK_U64(cause_now("logagent_dir_read_errors_total", "permission") - dir_permission, 1);
+    CHECK_U64(rendered_total("logagent_dir_read_errors_total") - dir_all, 1);
+
+    /* Let in again, both are read from their start, and nothing more is
+     * counted. */
+    CHECK(chmod(locked, 0o644) == 0 && chmod(shut_dir, 0o755) == 0 && chmod(rotated, 0o644) == 0);
+    v.n = 0;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 9);
+    CHECK(has_message(&v, "locked-1") && has_message(&v, "shut-3") && has_message(&v, "rotated-2"));
+    CHECK_U64(rendered_total("logagent_file_open_errors_total") - open_all, 2);
+    CHECK_U64(rendered_total("logagent_dir_read_errors_total") - dir_all, 1);
+
+    /* The tree's own directory, gone: a pod's directory that is gone is a
+     * pod deleted, and this one is every log on the node. */
+    const uint64_t dir_missing = cause_now("logagent_dir_read_errors_total", "missing");
+    char           away[160];
+    snprintf(away, sizeof(away), "%s/away", v.root);
+    CHECK(rename(v.pods, away) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(cause_now("logagent_dir_read_errors_total", "missing") - dir_missing, 1);
+    CHECK_U64(rendered_total("logagent_dir_read_errors_total") - dir_all, 2);
+    CHECK(rename(away, v.pods) == 0);
+    env_done(&v);
+}
+
+/* A compressed copy that a position names and that may not be opened is
+ * counted the same way: what it owes is not read while that lasts, and is
+ * read when it is let in. */
+static void test_a_compressed_copy_refused_is_counted_under_its_cause(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    watcher_checkpoint(v.w);
+
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    compress_away(rotated);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    /* Killed, and started as somebody the copy's mode keeps out: the suite
+     * runs as root, whom none does. The positions are collected before
+     * that, as a start collects them before it has a watcher. */
+    v.hold = false;
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+    v.nheld = 0;
+    v.cp    = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    checkpoint_gc(v.cp, v.pods);
+    checkpoint_owe_later_copies(v.cp);
+    const uint64_t permission = cause_now("logagent_file_open_errors_total", "permission");
+    const uint64_t all        = rendered_total("logagent_file_open_errors_total");
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(gz, 0) == 0);
+    CHECK(seteuid(65534) == 0);
+    watcher_config cfg = env_cfg(&v, false);
+    v.w                = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+    CHECK(seteuid(0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    CHECK(v.w != nullptr);
+    pump(&v);
+    CHECK_U64(cause_now("logagent_file_open_errors_total", "permission") - permission, 1);
+    CHECK_U64(rendered_total("logagent_file_open_errors_total") - all, 1);
+    CHECK_U64((uint64_t)count_message(&v, "late-3"), 1);
+
+    CHECK(chmod(gz, 0o644) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "late-3"), 2);
+    CHECK_U64(rendered_total("logagent_file_open_errors_total") - all, 1);
+    env_done(&v);
+}
+
+/* A watch the kernel refuses is counted under why it did: its limit, which
+ * is the user's on the whole node, is not a permission and is not memory.
+ * One it has no entry for -- the path is gone -- is nothing to count. And
+ * a file without a watch is read all the same, by the scan. */
+static void test_a_refused_watch_is_counted_under_its_cause(void)
+{
+    static const struct {
+        int         err;
+        const char *cause;
+    } REFUSAL[] = { { ENOSPC, "limit" },
+                    { ENOMEM, "memory" },
+                    { EACCES, "permission" },
+                    { EPERM, "permission" },
+                    { EINVAL, "other" },
+                    { ENOENT, nullptr } };
+    env v;
+    env_init(&v);
+    append_lines(v.log, "app", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    for (size_t i = 0; i < sizeof(REFUSAL) / sizeof(REFUSAL[0]); i++) {
+        char container[16], log[320], want[24];
+        snprintf(container, sizeof(container), "late-%zu", i);
+        make_log(&v, container, log, sizeof(log));
+        append_lines(log, container, 1, 2);
+
+        const char    *cause = REFUSAL[i].cause;
+        const uint64_t its   = cause ? cause_now("logagent_watch_errors_total", cause) : 0;
+        const uint64_t all   = rendered_total("logagent_watch_errors_total");
+        watches_refused_with = REFUSAL[i].err;
+        v.n                  = 0;
+        watcher_scan(v.w);
+        pump(&v);
+        watches_refused_with = 0;
+
+        const uint64_t counted = rendered_total("logagent_watch_errors_total") - all;
+        if (cause) {
+            CHECK(counted >= 1);
+            CHECK_U64(cause_now("logagent_watch_errors_total", cause) - its, counted);
+        } else {
+            CHECK_U64(counted, 0);
+        }
+        CHECK_U64((uint64_t)v.n, 2);
+        snprintf(want, sizeof(want), "%s-2", container);
+        CHECK(has_message(&v, want));
+    }
+    env_done(&v);
+}
+
+/* A rate over a cause begins before its first failure: every cause of a
+ * file that cannot be opened, of a directory that cannot be listed, of a
+ * watch that cannot be set and of bytes let go unread is a series from the
+ * start, at zero. */
+static void test_every_cause_is_a_series_from_the_start(void)
+{
+    metrics_reset();
+    env v;
+    env_init(&v);
+    env_open(&v, false);
+    static const char *const OPEN[] = { "permission", "missing",   "descriptors", "no_space",
+                                        "read_only",  "memory",    "io",          "other" };
+    static const char *const WATCH[]     = { "limit", "memory", "permission", "other" };
+    static const char *const ABANDONED[] = { "budget", "read_failed", "undecided", "shutdown" };
+    char series[160];
+    for (size_t i = 0; i < sizeof(OPEN) / sizeof(OPEN[0]); i++) {
+        snprintf(series, sizeof(series), "logagent_file_open_errors_total{cause=\"%s\"} 0\n", OPEN[i]);
+        CHECK(rendered_has(series));
+        snprintf(series, sizeof(series), "logagent_dir_read_errors_total{cause=\"%s\"} 0\n", OPEN[i]);
+        CHECK(rendered_has(series));
+    }
+    for (size_t i = 0; i < sizeof(WATCH) / sizeof(WATCH[0]); i++) {
+        snprintf(series, sizeof(series), "logagent_watch_errors_total{cause=\"%s\"} 0\n", WATCH[i]);
+        CHECK(rendered_has(series));
+    }
+    for (size_t i = 0; i < sizeof(ABANDONED) / sizeof(ABANDONED[0]); i++) {
+        snprintf(series, sizeof(series), "logagent_deleted_bytes_abandoned_total{cause=\"%s\"} 0\n",
+                 ABANDONED[i]);
+        CHECK(rendered_has(series));
+    }
+    CHECK(!rendered_has("logagent_file_open_errors_total 0"));
+    env_done(&v);
+    metrics_reset();
+}
+
 void suite_watcher(void)
 {
+    test_run("watcher/every-cause-is-a-series-from-the-start",
+             test_every_cause_is_a_series_from_the_start);
+    test_run("watcher/a-refusal-is-counted-under-its-cause",
+             test_a_refusal_is_counted_under_its_cause);
+    test_run("watcher/a-compressed-copy-refused-is-counted-under-its-cause",
+             test_a_compressed_copy_refused_is_counted_under_its_cause);
+    test_run("watcher/a-refused-watch-is-counted-under-its-cause",
+             test_a_refused_watch_is_counted_under_its_cause);
     test_run("watcher/dirread-lists-every-entry-once", test_dirread_lists_every_entry_once);
     test_run("watcher/dirread-failures-say-why", test_dirread_failures_say_why);
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);

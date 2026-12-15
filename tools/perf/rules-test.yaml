@@ -155,25 +155,45 @@ tests:
           - labels: 'ALERTS{alertname="LogagentStalled", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # Files that cannot be opened are said where no read has ever failed, and
-  # no series says so: the two counters are asked one by one.
+  # Files that cannot be opened are said by why, and where no read has ever
+  # failed and no series says so: the counters are asked one by one. Reads
+  # that fail are a cause of their own. A directory that cannot be listed
+  # is said as a file that cannot be opened is, and for one cause the two
+  # are one alert: d has four of the one and eight of the other.
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a"}'
+      - series: 'logagent_file_open_errors_total{pod="a", cause="permission"}'
         values: '0+1x20'
-      - series: 'logagent_file_open_errors_total{pod="b"}'
+      - series: 'logagent_file_open_errors_total{pod="a", cause="descriptors"}'
+        values: '0+0x20'
+      - series: 'logagent_file_open_errors_total{pod="b", cause="permission"}'
         values: '0+0x20'
       - series: 'logagent_read_errors_total{pod="b", exported_pod="web-1"}'
         values: '0+1x20'
-      - series: 'logagent_file_open_errors_total{pod="c"}'
+      - series: 'logagent_file_open_errors_total{pod="c", cause="permission"}'
         values: '0+0x20'
+      - series: 'logagent_dir_read_errors_total{pod="c", cause="missing"}'
+        values: '0+1x20'
+      - series: 'logagent_dir_read_errors_total{pod="c", cause="permission"}'
+        values: '0+0x20'
+      - series: 'logagent_file_open_errors_total{pod="d", cause="permission"}'
+        values: '0+0x10 4+0x10'
+      - series: 'logagent_dir_read_errors_total{pod="d", cause="permission"}'
+        values: '0+0x10 8+0x10'
     promql_expr_test:
       - expr: ALERTS{alertname="LogagentLogFilesUnreadable"}
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="a", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="a", cause="permission", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="b", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="b", cause="read", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="c", cause="missing", severity="warning"}'
+            value: 1
+      - expr: sum by (pod, cause) (ALERTS{alertname="LogagentLogFilesUnreadable", pod="d"})
+        eval_time: 15m
+        exp_samples:
+          - labels: '{pod="d", cause="permission"}'
             value: 1
 
   # At the file limit, out of watches, files waiting: each for as long as
@@ -184,8 +204,10 @@ tests:
         values: '0+5x30'
       - series: 'logagent_file_limit_hits_total{pod="b"}'
         values: '0+0x5 5+0x25'
-      - series: 'logagent_watch_errors_total{pod="a"}'
+      - series: 'logagent_watch_errors_total{pod="a", cause="limit"}'
         values: '0+1x30'
+      - series: 'logagent_watch_errors_total{pod="a", cause="other"}'
+        values: '0+0x30'
       - series: 'logagent_files_deferred{pod="a"}'
         values: '3+0x30'
       - series: 'logagent_files_deferred{pod="b"}'
@@ -199,7 +221,7 @@ tests:
       - expr: ALERTS{alertname="LogagentWatchesFailing", alertstate="firing"}
         eval_time: 20m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentWatchesFailing", alertstate="firing", pod="a", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentWatchesFailing", alertstate="firing", pod="a", cause="limit", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentFilesWaiting", alertstate="firing"}
         eval_time: 10m
@@ -270,9 +292,11 @@ tests:
   # a pod cache with no room.
   - interval: 1m
     input_series:
-      - series: 'logagent_cp_connects_denied_total{pod="cp-1"}'
+      - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="token"}'
         values: '0+3x30'
-      - series: 'logagent_cp_connects_denied_total{pod="cp-2"}'
+      - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="unknown_pod"}'
+        values: '0+0x5 1+0x25'
+      - series: 'logagent_cp_connects_denied_total{pod="cp-2", cause="unknown_pod"}'
         values: '0+0x5 1+0x25'
       - series: 'logagent_k8s_pods_refused_total{pod="a"}'
         values: '0+0x5 4+0x25'
@@ -280,7 +304,7 @@ tests:
       - expr: ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing"}
         eval_time: 20m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing", pod="cp-1", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentControlPlaneRefusing", alertstate="firing", pod="cp-1", cause="token", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentPodCacheFull", alertstate="firing"}
         eval_time: 10m
@@ -288,29 +312,33 @@ tests:
           - labels: 'ALERTS{alertname="LogagentPodCacheFull", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # Namespaces: a watch that never listed and is refused, one that listed
-  # and went quiet, one that had a bad minute once, and one that is well.
+  # Namespaces: a watch that never listed and is refused -- by its role,
+  # whatever failed twice besides -- one that listed and went quiet with
+  # no request failing, one that had a bad minute once, and one that is
+  # well.
   - interval: 1m
     input_series:
-      - series: 'logagent_k8s_namespace_errors_total{pod="norole"}'
+      - series: 'logagent_k8s_namespace_errors_total{pod="norole", cause="forbidden"}'
         values: '0+1x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="norole", cause="connect"}'
+        values: '0+0x3 2+0x37'
       - series: 'logagent_k8s_namespace_lists_total{pod="norole"}'
         values: '0+0x40'
       - series: 'logagent_k8s_namespace_stale_seconds{pod="norole"}'
         values: '0+0x40'
-      - series: 'logagent_k8s_namespace_errors_total{pod="quiet"}'
+      - series: 'logagent_k8s_namespace_errors_total{pod="quiet", cause="forbidden"}'
         values: '0+0x40'
       - series: 'logagent_k8s_namespace_lists_total{pod="quiet"}'
         values: '1+0x40'
       - series: 'logagent_k8s_namespace_stale_seconds{pod="quiet"}'
         values: '0+60x40'
-      - series: 'logagent_k8s_namespace_errors_total{pod="once"}'
+      - series: 'logagent_k8s_namespace_errors_total{pod="once", cause="forbidden"}'
         values: '0+0x5 2+0x35'
       - series: 'logagent_k8s_namespace_lists_total{pod="once"}'
         values: '0+0x6 1+0x34'
       - series: 'logagent_k8s_namespace_stale_seconds{pod="once"}'
         values: '0+0x40'
-      - series: 'logagent_k8s_namespace_errors_total{pod="well"}'
+      - series: 'logagent_k8s_namespace_errors_total{pod="well", cause="forbidden"}'
         values: '0+0x40'
       - series: 'logagent_k8s_namespace_lists_total{pod="well"}'
         values: '1+0x40'
@@ -320,14 +348,14 @@ tests:
       - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
         eval_time: 8m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", cause="forbidden", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
         eval_time: 20m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", cause="forbidden", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", cause="silent", severity="warning"}'
             value: 1
 
   # A sandbox layer that was asked for and is not there, and one turned off.
@@ -344,4 +372,147 @@ tests:
         eval_time: 10m
         exp_samples:
           - labels: 'ALERTS{alertname="LogagentSandboxUnavailable", alertstate="firing", pod="a", layer="landlock", state="unavailable", severity="warning"}'
+            value: 1
+
+  # A watch that has heard nothing is said with what most of its requests
+  # failed as in the last ten minutes: a's are refused by its role, with a
+  # timeout now and then; b's fail no request at all. c asks a control plane
+  # that is not there. d is a process that counts no causes: it is said all
+  # the same, without one.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x30'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="forbidden"}'
+        values: '0+6x30'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="timeout"}'
+        values: '0+1x30'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x30'
+      - series: 'logagent_k8s_stale_seconds{pod="b"}'
+        values: '0+60x30'
+      - series: 'logagent_k8s_errors_total{pod="b", cause="forbidden"}'
+        values: '3+0x30'
+      - series: 'logagent_cp_client_stale_seconds{pod="c"}'
+        values: '0+60x30'
+      - series: 'logagent_cp_client_failures_total{pod="c", cause="connect"}'
+        values: '0+4x30'
+      - series: 'logagent_cp_client_failures_total{pod="c", cause="server"}'
+        values: '7+0x30'
+      - series: 'logagent_k8s_stale_seconds{pod="d"}'
+        values: '0+60x30'
+      - series: 'logagent_k8s_errors_total{pod="d"}'
+        values: '0+2x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 5m
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", cause="forbidden", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="b", cause="silent", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="d", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing", pod="c", cause="connect", severity="warning"}'
+            value: 1
+
+  # LogConfigs: a control plane in a cluster without the CRD looks every
+  # five minutes or so, and nothing is wrong with it; one that had them and
+  # is refused now is said, with why.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_logconfig_stale_seconds{pod="nocrd"}'
+        values: '0+60x6 0+60x6 0+60x6 0+60x6 0+60x6'
+      - series: 'logagent_cp_logconfig_available{pod="nocrd"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_logconfig_stale_seconds{pod="held"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_logconfig_available{pod="held"}'
+        values: '1+0x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="held", cause="unauthorized"}'
+        values: '0+2x40'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentLogConfigStale", pod="nocrd"}
+        eval_time: 6m
+      - expr: ALERTS{alertname="LogagentLogConfigStale", pod="nocrd"}
+        eval_time: 13m
+      - expr: ALERTS{alertname="LogagentLogConfigStale", pod="nocrd"}
+        eval_time: 27m
+      - expr: ALERTS{alertname="LogagentLogConfigStale", alertstate="firing"}
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", cause="unauthorized", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentLogConfigStale", alertstate="firing"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", cause="unauthorized", severity="warning"}'
+            value: 1
+
+  # What a count does not say, the label does: positions that cannot be
+  # written, deleted logs let go, records dropped, a reload refused, and a
+  # registry with no room -- each for its cause, and a's reload from a
+  # process that names none.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="no_space"}'
+        values: '0+1x20'
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="permission"}'
+        values: '0+0x20'
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="budget"}'
+        values: '0+4096x20'
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="shutdown"}'
+        values: '0+0x20'
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="too_large"}'
+        values: '0+2x20'
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="shutdown"}'
+        values: '0+9x20'
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x20'
+      - series: 'logagent_config_last_reload_successful{pod="b"}'
+        values: '0+0x20'
+      - series: 'logagent_config_reload_refused{pod="b", cause="restart_needed"}'
+        values: '1+0x20'
+      - series: 'logagent_config_reload_refused{pod="b", cause="invalid"}'
+        values: '0+0x20'
+      - series: 'logagent_config_last_reload_successful{pod="c"}'
+        values: '1+0x20'
+      - series: 'logagent_config_reload_refused{pod="c", cause="invalid"}'
+        values: '0+0x20'
+      - series: 'logagent_metrics_series_refused_total{pod="a"}'
+        values: '0+3x20'
+      - series: 'logagent_metrics_series_refused_total{pod="b"}'
+        values: '0+0x20'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentPositionsNotWritten", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentPositionsNotWritten", alertstate="firing", pod="a", cause="no_space", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentBacklogAbandoned", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentBacklogAbandoned", alertstate="firing", pod="a", cause="budget", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentRecordsDropped", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentRecordsDropped", alertstate="firing", pod="a", sink="loki", reason="too_large", cause="too_large", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentConfigNotApplied", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentConfigNotApplied", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="LogagentConfigNotApplied", alertstate="firing", pod="b", cause="restart_needed", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing", pod="a", severity="warning"}'
             value: 1

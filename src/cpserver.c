@@ -27,6 +27,17 @@ typedef struct {
     bool       in_use;
 } subscriber;
 
+/* Why a subscription was refused: the `cause` of
+ * logagent_cp_connects_denied_total. */
+typedef enum {
+    DENIED_TOKEN,       /* 401: no bearer token, or not the one held here */
+    DENIED_NOT_READY,   /* 503: nothing is served before the first lists are whole */
+    DENIED_UNKNOWN_POD, /* 409: no pod holds the address asked from */
+    DENIED_OTHER_NODE,  /* 409: the pod that holds it is on another node */
+    DENIED_SLOTS,       /* 503: max_subscribers are taken */
+    DENIED_CAUSES
+} denied_cause;
+
 struct cpserver {
     evloop      *loop;
     http_server *http;
@@ -62,7 +73,7 @@ struct cpserver {
 
     metric *m_subscribers;
     metric *m_connects_ok;
-    metric *m_connects_denied;
+    metric *m_connects_denied[DENIED_CAUSES];
     metric *m_drops;
     metric *m_events;
     metric *m_bytes;
@@ -611,7 +622,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     }
 
     if (!token_ok(cp, r)) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_TOKEN]);
         log_warn("control plane: refusing a subscription from %s: bad or missing bearer token",
                  r->peer);
         (void)http_respond(c, 401, "Unauthorized", "text/plain", "unauthorized\n", 13, false);
@@ -630,14 +641,14 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
      * does not. */
     if ((cp->overrides && !cpstore_ready(cp->overrides)) ||
         (cp->logconfigs && !lcstore_ready(cp->logconfigs))) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_NOT_READY]);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
                            "the pushed documents are not read yet\n", 38, false);
         return HTTP_ROUTE_DONE;
     }
 
     if (!podcache_synced(cp->cache)) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_NOT_READY]);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
                            "the pod cache is not populated yet\n", 35, false);
         return HTTP_ROUTE_DONE;
@@ -646,7 +657,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
      * namespace is listed is a pod whose namespace has no labels that are
      * known, which an agent that knew them a moment ago would take as said. */
     if (!podcache_namespace_synced(cp->cache)) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_NOT_READY]);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
                            "the namespaces are not listed yet\n", 34, false);
         return HTTP_ROUTE_DONE;
@@ -665,7 +676,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         named[0] = '\0';
     const char *node = podcache_node_of_ip(cp->cache, r->peer, named);
     if (node && *node && named[0] && strcmp(node, named) != 0) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_OTHER_NODE]);
         log_warn("control plane: %s asked to subscribe for node %s, but the pod holding that "
                  "address is on %s; refusing until a pod on %s holds it",
                  r->peer, named, node, named);
@@ -676,7 +687,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         return HTTP_ROUTE_DONE;
     }
     if (!node || !*node) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_UNKNOWN_POD]);
         log_warn("control plane: %s asked to subscribe but no pod holds that address; "
                  "refusing rather than answering with an empty node",
                  r->peer);
@@ -695,7 +706,7 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         }
     }
     if (!s) {
-        metric_inc(cp->m_connects_denied);
+        metric_inc(cp->m_connects_denied[DENIED_SLOTS]);
         log_warn("control plane: refusing %s, all %u subscriber slots are taken", r->peer,
                  cp->sub_cap);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain", "too many subscribers\n",
@@ -921,9 +932,22 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->m_connects_ok = metrics_series(
         metrics_define("logagent_cp_connects_total", METRIC_COUNTER,
                        "Subscriptions accepted.", nullptr), nullptr);
-    cp->m_connects_denied = metrics_series(
-        metrics_define("logagent_cp_connects_denied_total", METRIC_COUNTER,
-                       "Subscriptions refused.", nullptr), nullptr);
+    static const char *const DENIED[DENIED_CAUSES] = {
+        [DENIED_TOKEN] = "token",           [DENIED_NOT_READY] = "not_ready",
+        [DENIED_OTHER_NODE] = "other_node", [DENIED_UNKNOWN_POD] = "unknown_pod",
+        [DENIED_SLOTS] = "slots",
+    };
+    metric_family *denied = metrics_define(
+        "logagent_cp_connects_denied_total", METRIC_COUNTER,
+        "Subscriptions refused, by cause. token: a bearer token that is missing or not the "
+        "one this control plane has. not_ready: this replica has not listed the pods, the "
+        "namespaces or the pushed documents yet. unknown_pod: no pod holds the address the "
+        "agent asks from, which every agent meets once as it starts. other_node: the pod "
+        "holding that address is on another node than the one asked for. slots: "
+        "control_plane.max_subscribers are all taken.",
+        "cause");
+    for (unsigned i = 0; i < DENIED_CAUSES; i++)
+        cp->m_connects_denied[i] = metrics_series(denied, DENIED[i]);
     cp->m_drops = metrics_series(
         metrics_define("logagent_cp_subscriber_drops_total", METRIC_COUNTER,
                        "Subscribers dropped after being accepted.", nullptr), nullptr);

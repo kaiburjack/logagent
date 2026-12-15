@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 185 families. [config.md](config.md) says how to read them,
+scrape shows for it: 187 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -21,13 +21,14 @@ counter restarts at zero with the process.
 | `logagent_bytes_read_total` | counter | *workload* | Bytes read from container log files. |
 | `logagent_checkpoint_positions` | gauge |  | Positions held: one for each file being read, and for each file read before that is remembered so that it is not read again. |
 | `logagent_checkpoint_stale_seconds` | gauge |  | Seconds since a write of the positions first left something unwritten, with no complete one since: for how long what is on disk has been behind, which a restart now would read again. Zero while the last write was complete. |
-| `logagent_checkpoint_write_failures_total` | counter |  | Times the positions file, or a document kept beside it -- the pushed overrides and app config, the pod metadata -- could not be written, or at startup read. |
+| `logagent_checkpoint_write_failures_total` | counter | `cause` | Times the positions file, or a document kept beside it -- the pushed overrides and app config, the pod metadata -- could not be written, or at startup read, by cause. no_space: the volume or its quota is full. read_only: it is mounted read-only. permission: the directory or a file in it may not be written by this user. missing: the directory is gone. io: the disk answered with an error. memory, descriptors: the process had none left. unread: the file could not be read in full at this start, and is not written over. other: the log names the file and the error. |
 | `logagent_checkpoint_write_ms_total` | counter |  | Milliseconds spent writing positions to disk, the sync included and the writes that failed too: time in which the agent does nothing else. |
 | `logagent_checkpoint_writes_total` | counter |  | Times the positions that had changed were written to disk, and all of them were. |
-| `logagent_deleted_bytes_abandoned_total` | counter |  | Bytes of deleted log files let go unread, because the deleted files held open came to more than input.max_deleted_bytes, because reads of a deleted file failed, or because it was deleted while it waited to be decided. |
+| `logagent_deleted_bytes_abandoned_total` | counter | `cause` | Bytes of deleted log files let go unread, by cause. budget: the deleted files held open for a sink that takes nothing came to more than input.max_deleted_bytes. read_failed: reads of the file failed, and it was deleted with what was past them. undecided: it was deleted while it waited for what decides whether it is read, its pod's metadata or the control plane's rules. shutdown: the agent stopped with a deleted file not sent in full, and no rotated copy has the rest. |
 | `logagent_deleted_bytes_held` | gauge |  | Bytes of log files the kubelet has deleted that are still held open, because not everything in them has been delivered. |
+| `logagent_dir_read_errors_total` | counter | `cause` | Directories of pod logs that could not be listed, by cause, once for each scan that found one so. No file under it is found while that lasts, and with input.pods_dir itself that is every log on the node. permission: the directory's mode or owner, or a security profile, keeps the agent out. missing: input.pods_dir is not there -- the path is wrong, or the host's directory is not mounted. descriptors: the process or the node has no file descriptor left. memory: the kernel had none for it. io: the disk or its file system answered with an error. no_space, read_only and other are the rest of what a file operation can fail with; the log names the directory and the error. |
 | `logagent_file_limit_hits_total` | counter |  | Files skipped because the open-file limit was reached. |
-| `logagent_file_open_errors_total` | counter |  | Log files that could not be opened. |
+| `logagent_file_open_errors_total` | counter | `cause` | Log files that could not be opened, by cause. permission: the file's mode or owner, or a security profile, keeps the agent out. descriptors: the process or the node has no file descriptor left. memory: the kernel had none for it. io: the disk or its file system answered with an error. missing: a directory on the way is gone. no_space, read_only and other are the rest of what a file operation can fail with; the log names the file and the error. |
 | `logagent_file_shrinks_total` | counter |  | Files that came back from a restart shorter than the position recorded from them, so the bytes now missing had already been delivered. |
 | `logagent_file_truncations_total` | counter | *workload* | Times a tracked file shrank and reading restarted. |
 | `logagent_files_collect_off` | gauge |  | Files not read because a pushed collect rule turns them off. |
@@ -59,7 +60,7 @@ counter restarts at zero with the process.
 | `logagent_termination_records_total` | counter |  | Records made at the end of a container instance's log of how the instance ended (input.termination_records). |
 | `logagent_termination_records_unknown_total` | counter |  | Logs of ended container instances that got no such record: the pod's status did not say how the instance ended, in time or at all. |
 | `logagent_unread_bytes` | gauge |  | Bytes written to the files being read that have not been read yet: how far behind the agent is. |
-| `logagent_watch_errors_total` | counter |  | inotify watches that could not be established. |
+| `logagent_watch_errors_total` | counter | `cause` | inotify watches that could not be established, by cause. limit: the user's fs.inotify.max_user_watches is used up, by every process of that user on the node together. memory: the kernel had none for it. permission: the directory or file may not be read. other: the log names the path and the error. |
 
 ## Records
 
@@ -138,10 +139,10 @@ counter restarts at zero with the process.
 | `logagent_cp_client_connects_total` | counter |  | Subscriptions started. |
 | `logagent_cp_client_documents_ignored_total` | counter |  | Pushed override and LogConfig documents older than the one in force, and so held back: a control-plane replica behind another. |
 | `logagent_cp_client_events_total` | counter |  | Frames received from the control plane. |
-| `logagent_cp_client_failures_total` | counter |  | Subscriptions that ended without being replaced. |
+| `logagent_cp_client_failures_total` | counter | `cause` | Subscriptions to the control plane that failed or ended early, by cause. No answer, by how far the attempt came: resolve, connect, tls, timeout, connection -- which is also a stream closed before its snapshot was whole. An answer: unauthorized (401) or forbidden (403), the shared secret; conflict (409), the control plane cannot tell this pod's node from its address yet; server (5xx), a control plane that is not ready or has no subscriber slot left; throttled (429), not_found (404) and rejected (any other status). Neither: answer, local. token is never counted here. |
 | `logagent_cp_client_stale_seconds` | gauge |  | Seconds since anything was last heard from the control plane. |
 | `logagent_cp_client_synced` | gauge |  | Whether a complete snapshot has ever been received. |
-| `logagent_k8s_errors_total` | counter |  | Failed apiserver requests. |
+| `logagent_k8s_errors_total` | counter | `cause` | Failed apiserver requests for pods, by cause. No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An answer: unauthorized (401, the token), forbidden (403, what the service account's role may do), not_found (404, a resource the apiserver does not serve), conflict (409), throttled (429), server (5xx), rejected (any other status). Neither: token, the token file could not be read; answer, an answer that could not be used; local, a request that could not be built or started. |
 | `logagent_k8s_events_total` | counter |  | Watch events received. |
 | `logagent_k8s_lists_total` | counter |  | Pod LIST requests that succeeded. |
 | `logagent_k8s_metadata_cut_total` | counter |  | Pod labels and annotations left out of the cache for want of room. |
@@ -158,11 +159,11 @@ counter restarts at zero with the process.
 | `logagent_cp_agent_config_errors_total` | counter |  | Failed agent ConfigMap reads. |
 | `logagent_cp_agent_config_generation` | gauge |  | Increments each time the agents' configuration document changes. |
 | `logagent_cp_agent_config_reads_total` | counter |  | Agent ConfigMap reads that succeeded. |
-| `logagent_cp_connects_denied_total` | counter |  | Subscriptions refused. |
+| `logagent_cp_connects_denied_total` | counter | `cause` | Subscriptions refused, by cause. token: a bearer token that is missing or not the one this control plane has. not_ready: this replica has not listed the pods, the namespaces or the pushed documents yet. unknown_pod: no pod holds the address the agent asks from, which every agent meets once as it starts. other_node: the pod holding that address is on another node than the one asked for. slots: control_plane.max_subscribers are all taken. |
 | `logagent_cp_connects_total` | counter |  | Subscriptions accepted. |
 | `logagent_cp_events_total` | counter |  | Pod changes seen, before fan-out. |
 | `logagent_cp_logconfig_available` | gauge |  | Whether the LogConfig CRD is installed and readable. |
-| `logagent_cp_logconfig_errors_total` | counter |  | Failed LogConfig apiserver requests. |
+| `logagent_cp_logconfig_errors_total` | counter | `cause` | Failed apiserver requests for LogConfigs, by cause. No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An answer: unauthorized (401, the token), forbidden (403, what the service account's role may do), not_found (404, a resource the apiserver does not serve), conflict (409), throttled (429), server (5xx), rejected (any other status). Neither: token, the token file could not be read; answer, an answer that could not be used; local, a request that could not be built or started. |
 | `logagent_cp_logconfig_events_total` | counter |  | LogConfig watch events received. |
 | `logagent_cp_logconfig_generation` | gauge |  | Increments each time the compiled LogConfig document changes. |
 | `logagent_cp_logconfig_lists_total` | counter |  | LogConfig LIST requests that succeeded. |
@@ -199,12 +200,13 @@ counter restarts at zero with the process.
 | `logagent_cgroup_working_set_bytes` | gauge |  | What the kubelet charges this container: cgroup memory usage minus reclaimable file pages, the number kubectl top and the OOM killer see. Zero where cgroup v2 accounting is not visible. |
 | `logagent_config_hash` | gauge | `document` | What is in force, as a number made of its bytes: `file`, the configuration file, and on an agent `overrides` and `logconfig`, the documents the control plane sends. Processes on the same text show the same number, so more than one value across the agents is agents on different texts -- a change on its way, or an agent that kept what it had. Zero where there is none: the built-in defaults, or no document yet. |
 | `logagent_config_last_reload_successful` | gauge |  | Whether the latest reload of the configuration was applied: 0 from a reload that was refused until one is applied, while the process runs on an older configuration than its file; 1 otherwise, and from the start. |
+| `logagent_config_reload_refused` | gauge | `cause` | Why the latest reload of the configuration was refused: 1 under its cause from the refusal until a reload is applied, 0 otherwise. invalid: the file does not load -- it does not parse, or sets what may not be set. restart_needed: it changes something only a start can set. conflict: it does not fit what is in force -- sinks still delivering what an earlier reload left them, pushed rules that would not apply under it. unreadable: the sandbox does not let the process read the file where it is now. |
 | `logagent_config_reloads_total` | counter | `outcome` | Configuration reloads, by outcome. |
 | `logagent_context_switches_total` | counter | `kind` | Times the process gave up the CPU, by kind: `voluntary`, to wait -- for events, nearly always -- and `involuntary`, taken from it by the scheduler while it had work to do, which is a node with no CPU to spare or a CPU limit being enforced. |
 | `logagent_cpu_ms_total` | counter |  | Milliseconds of CPU this process has used, user and system together. Divided by the records that went through it, this is what a log line costs. |
 | `logagent_heap_bytes` | gauge | `state` | The allocator's own accounting of the heap, by state. |
 | `logagent_instructions_total` | counter |  | Instructions this process has retired, from the CPU's own performance counter. Unlike CPU time this does not move when the clock speed does, which is what makes two measurements of the same work comparable -- it is the number the profiling drills compare. Absent where the machine exposes no performance counters, or the sandbox forbids reading them. |
-| `logagent_k8s_namespace_errors_total` | counter |  | Failed namespace apiserver requests. |
+| `logagent_k8s_namespace_errors_total` | counter | `cause` | Failed apiserver requests for namespaces, by cause. No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An answer: unauthorized (401, the token), forbidden (403, what the service account's role may do), not_found (404, a resource the apiserver does not serve), conflict (409), throttled (429), server (5xx), rejected (any other status). Neither: token, the token file could not be read; answer, an answer that could not be used; local, a request that could not be built or started. |
 | `logagent_k8s_namespace_events_total` | counter |  | Namespace watch events received. |
 | `logagent_k8s_namespace_lists_total` | counter |  | Namespace LIST requests that succeeded. |
 | `logagent_k8s_namespace_stale_seconds` | gauge |  | Seconds since the apiserver last confirmed the namespaces. |

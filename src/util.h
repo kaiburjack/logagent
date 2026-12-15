@@ -483,6 +483,24 @@ bool token_file_read(const char *path, char *out, size_t cap);
 
 /* ---------------------------------------------------------------- errno -- */
 
+/* Why an operation on a file failed, as the `cause` label of whatever counts
+ * such failures: the answers that each have a remedy of their own, and
+ * `other` for the rest, which the log line beside the count spells out. */
+typedef enum {
+    FILE_ERR_PERMISSION,  /* EACCES, EPERM: the mode, the owner, a security profile */
+    FILE_ERR_MISSING,     /* ENOENT, ENOTDIR: it, or a directory on the way, is gone */
+    FILE_ERR_DESCRIPTORS, /* EMFILE, ENFILE: the process, or the node, has none left */
+    FILE_ERR_NO_SPACE,    /* ENOSPC, EDQUOT: the volume is full, or its quota is */
+    FILE_ERR_READ_ONLY,   /* EROFS */
+    FILE_ERR_MEMORY,      /* ENOMEM, and the 0 of a failure that left no errno */
+    FILE_ERR_IO,          /* EIO and the device's other answers */
+    FILE_ERR_OTHER,
+    FILE_ERR_CAUSES
+} file_error;
+
+file_error  file_error_of(int err);
+const char *file_error_name(file_error cause);
+
 /* POSIX permits EAGAIN and EWOULDBLOCK to be the same value, and on Linux they
  * are. Spelled out at each call site that is `e == 11 || e == 11`, which is
  * both pointless and, to -Wlogical-op, indistinguishable from the copy-paste

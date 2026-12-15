@@ -566,3 +566,1863 @@ tests:
                 rotation lines are lost unread. No sink's queue is full and the agent is not short of
                 CPU. Look at rate(logagent_backpressure_total) by reason, at
                 logagent_files_held_after_rotation, and at whether one container writes most of it.
+
+  # a pod watch that hears nothing: silent
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: silent
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is silent: no request failed. The
+                watch is open and nothing comes over it, not even the bookmark the apiserver sends about
+                once a minute, so something on the way holds the connection and passes nothing on -- a
+                proxy or load balancer idle on a long request.
+
+  # a pod watch that hears nothing: resolve
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="resolve"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "resolve", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: resolve
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is resolve: the apiserver's name gives
+                no address. Check enrich.kubernetes.endpoint and the cluster's DNS from this node.
+
+  # a pod watch that hears nothing: connect
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="connect"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "connect", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: connect
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is connect: no TCP connection to the
+                apiserver. It is down, or a NetworkPolicy or firewall keeps this pod from it.
+
+  # a pod watch that hears nothing: tls
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="tls"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "tls", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: tls
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is tls: no TLS session with the
+                apiserver. What enrich.kubernetes.ca_file trusts did not sign its certificate, or the
+                endpoint's name is not one the certificate carries.
+
+  # a pod watch that hears nothing: timeout
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="timeout"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "timeout", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: timeout
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is timeout: the apiserver takes the
+                connection and does not answer in time. It is overloaded; look at its own latency.
+
+  # a pod watch that hears nothing: connection
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="connection"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "connection", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: connection
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is connection: the connection is lost
+                before the answer is whole -- an apiserver restarting, or a load balancer cutting long
+                requests.
+
+  # a pod watch that hears nothing: token
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="token"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "token", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: token
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is token: the service-account token
+                file cannot be read. Check enrich.kubernetes.token_file and that the pod mounts its
+                token.
+
+  # a pod watch that hears nothing: unauthorized
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="unauthorized"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "unauthorized", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: unauthorized
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is unauthorized: the apiserver answers
+                401 and does not accept the token -- expired and not renewed, or another cluster's.
+
+  # a pod watch that hears nothing: forbidden
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="forbidden"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: forbidden
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is forbidden: the apiserver answers
+                403. The service account's ClusterRole lacks get, list or watch on pods; the chart's
+                ClusterRole grants them.
+
+  # a pod watch that hears nothing: not_found
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="not_found"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "not_found", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: not_found
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is not_found: the apiserver answers
+                404 and does not serve pods at the path asked.
+
+  # a pod watch that hears nothing: throttled
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="throttled"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "throttled", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: throttled
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is throttled: the apiserver answers
+                429, its priority and fairness limits holding this client back.
+
+  # a pod watch that hears nothing: server
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "server", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: server
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is server: the apiserver answers 5xx.
+                The trouble is its own.
+
+  # a pod watch that hears nothing: answer
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="answer"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentEnrichmentStale
+        exp_alerts:
+          - exp_labels: {cause: "answer", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver in 12m 0s: answer
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship -- the paths give
+                namespace, pod and container -- but every label-derived field is stale, and pods created
+                since are enriched with nothing at all. The cause is answer: an answer this process
+                could not use, or a request it could not make. Its log quotes what the apiserver said.
+
+  # a LogConfig watch that hears nothing: forbidden
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_logconfig_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="a", cause="forbidden"}'
+        values: '0+3x40'
+      - series: 'logagent_cp_logconfig_available{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogConfigStale
+        exp_alerts:
+          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver about LogConfigs in 12m 0s: forbidden
+              description: >-
+                The compiled rule document the fleet routes by is frozen. A LogConfig edited since has
+                not reached any agent, so what the cluster collects is what it collected before the
+                change. The cause is forbidden: the apiserver answers 403. The service account's
+                ClusterRole lacks get, list or watch on logconfigs.logagent.dev; the chart's ClusterRole
+                grants them.
+
+  # a LogConfig watch that hears nothing: not_found
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_logconfig_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="a", cause="not_found"}'
+        values: '0+3x40'
+      - series: 'logagent_cp_logconfig_available{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogConfigStale
+        exp_alerts:
+          - exp_labels: {cause: "not_found", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver about LogConfigs in 12m 0s: not_found
+              description: >-
+                The compiled rule document the fleet routes by is frozen. A LogConfig edited since has
+                not reached any agent, so what the cluster collects is what it collected before the
+                change. The cause is not_found: the apiserver answers 404 and does not serve
+                logconfigs.logagent.dev at the path asked.
+
+  # a LogConfig watch that hears nothing: silent
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_logconfig_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_logconfig_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_logconfig_available{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogConfigStale
+        exp_alerts:
+          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the apiserver about LogConfigs in 12m 0s: silent
+              description: >-
+                The compiled rule document the fleet routes by is frozen. A LogConfig edited since has
+                not reached any agent, so what the cluster collects is what it collected before the
+                change. The cause is silent: no request failed. The watch is open and nothing comes over
+                it, not even the bookmark the apiserver sends about once a minute, so something on the
+                way holds the connection and passes nothing on -- a proxy or load balancer idle on a
+                long request.
+
+  # a namespace watch that hears nothing: forbidden
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="a", cause="forbidden"}'
+        values: '0+3x40'
+      - series: 'logagent_k8s_namespace_lists_total{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LogagentNamespacesNotRead
+        exp_alerts:
+          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot read the cluster's namespaces: forbidden
+              description: >-
+                Rules, fields and tenants that read a namespace's label go by what was last known, or by
+                nothing: a filter that asks about one holds its files unread (LogagentFilesWaiting), a
+                route that asks does not match, a field is absent and a Loki tenant taken from one is
+                the sink's own. The cause is forbidden: the apiserver answers 403. The service account's
+                ClusterRole lacks get, list or watch on namespaces; the chart grants them with
+                enrich.kubernetes.namespaces.
+
+  # a namespace watch that hears nothing: silent
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_k8s_namespace_errors_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_k8s_namespace_lists_total{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LogagentNamespacesNotRead
+        exp_alerts:
+          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot read the cluster's namespaces: silent
+              description: >-
+                Rules, fields and tenants that read a namespace's label go by what was last known, or by
+                nothing: a filter that asks about one holds its files unread (LogagentFilesWaiting), a
+                route that asks does not match, a field is absent and a Loki tenant taken from one is
+                the sink's own. The cause is silent: no request failed. The watch is open and nothing
+                comes over it, not even the bookmark the apiserver sends about once a minute, so
+                something on the way holds the connection and passes nothing on -- a proxy or load
+                balancer idle on a long request.
+
+  # an agent that hears nothing from the control plane: silent
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: silent
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is silent: no attempt failed. The subscription is open and nothing comes over it,
+                so something on the way holds the connection and passes nothing on.
+
+  # an agent that hears nothing from the control plane: resolve
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="resolve"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "resolve", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: resolve
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is resolve: the control plane's name gives no address. Check
+                enrich.kubernetes.control_plane.endpoint, the Service, and DNS from this node.
+
+  # an agent that hears nothing from the control plane: connect
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="connect"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "connect", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: connect
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is connect: no TCP connection. No control plane replica is ready behind the
+                Service, or a NetworkPolicy keeps this agent from it.
+
+  # an agent that hears nothing from the control plane: tls
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="tls"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "tls", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: tls
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is tls: no TLS session with the control plane. Its certificate is not signed by
+                what the agent's ca_file trusts, or one side speaks plain HTTP.
+
+  # an agent that hears nothing from the control plane: timeout
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="timeout"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "timeout", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: timeout
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is timeout: the control plane takes the connection and does not answer in time.
+                Look at its CPU and at LogagentStalled for its pods.
+
+  # an agent that hears nothing from the control plane: connection
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="connection"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "connection", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: connection
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is connection: the subscription is closed before its snapshot is whole -- a
+                control plane restarting, or dropping subscribers that do not keep up
+                (logagent_cp_subscriber_drops_total).
+
+  # an agent that hears nothing from the control plane: unauthorized
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="unauthorized"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "unauthorized", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: unauthorized
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is unauthorized: the control plane refuses the agent's bearer token. The secret
+                the agents mount is not the one the control plane has; LogagentControlPlaneRefusing
+                fires for the control plane.
+
+  # an agent that hears nothing from the control plane: forbidden
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="forbidden"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: forbidden
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is forbidden: the control plane refuses the agent's bearer token. The secret the
+                agents mount is not the one the control plane has; LogagentControlPlaneRefusing fires
+                for the control plane.
+
+  # an agent that hears nothing from the control plane: conflict
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="conflict"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "conflict", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: conflict
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is conflict: the control plane cannot tell this agent's node from the address it
+                asks from. Its pod is not in the control plane's cache yet, or another pod holds its
+                address; see LogagentControlPlaneRefusing and LogagentPodCacheFull.
+
+  # an agent that hears nothing from the control plane: server
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "server", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: server
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is server: the control plane answers 503. It has not listed the cluster yet, or
+                every subscriber slot is taken; LogagentControlPlaneRefusing says which.
+
+  # an agent that hears nothing from the control plane: answer
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="server"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_failures_total{pod="a", cause="answer"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentControlPlaneStale
+        exp_alerts:
+          - exp_labels: {cause: "answer", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has not heard from the control plane in 12m 0s: answer
+              description: >-
+                This agent's pod metadata and pushed rules are frozen at what it was last sent. The
+                cause is answer: an answer the agent could not use, or a request it could not make. Its
+                log quotes what the control plane said.
+
+  # a control plane that refuses agents: token
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="c", cause="token"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentControlPlaneRefusing
+        exp_alerts:
+          - exp_labels: {cause: "token", pod: "c", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                c keeps refusing agents that ask to subscribe: token
+              description: >-
+                Agents are asking this control plane for their pods and being turned away, so they
+                enrich from what they last knew (LogagentControlPlaneStale). The cause is token: they
+                present no bearer token, or not the one this control plane has. Check that both mount
+                the same secret, and that a rotation reached both.
+
+  # a control plane that refuses agents: not_ready
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="c", cause="not_ready"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentControlPlaneRefusing
+        exp_alerts:
+          - exp_labels: {cause: "not_ready", pod: "c", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                c keeps refusing agents that ask to subscribe: not_ready
+              description: >-
+                Agents are asking this control plane for their pods and being turned away, so they
+                enrich from what they last knew (LogagentControlPlaneStale). The cause is not_ready:
+                this replica has not listed the pods, the namespaces or the pushed documents, and serves
+                nothing until it has. LogagentEnrichmentStale, LogagentNamespacesNotRead or
+                LogagentLogConfigStale for this pod says what it is waiting on.
+
+  # a control plane that refuses agents: unknown_pod
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="c", cause="unknown_pod"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentControlPlaneRefusing
+        exp_alerts:
+          - exp_labels: {cause: "unknown_pod", pod: "c", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                c keeps refusing agents that ask to subscribe: unknown_pod
+              description: >-
+                Agents are asking this control plane for their pods and being turned away, so they
+                enrich from what they last knew (LogagentControlPlaneStale). The cause is unknown_pod:
+                no pod in this control plane's cache holds the address the agent asks from. Its cache is
+                behind (LogagentEnrichmentStale) or out of room (LogagentPodCacheFull), or the agents
+                reach it through something that hides their address.
+
+  # a control plane that refuses agents: other_node
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="c", cause="other_node"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentControlPlaneRefusing
+        exp_alerts:
+          - exp_labels: {cause: "other_node", pod: "c", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                c keeps refusing agents that ask to subscribe: other_node
+              description: >-
+                Agents are asking this control plane for their pods and being turned away, so they
+                enrich from what they last knew (LogagentControlPlaneStale). The cause is other_node:
+                the pod holding the agent's address is on another node than the one the agent names --
+                an address reused from a node that went down and whose pods the apiserver still lists.
+                It mends when that pod is deleted.
+
+  # a control plane that refuses agents: slots
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="c", cause="slots"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentControlPlaneRefusing
+        exp_alerts:
+          - exp_labels: {cause: "slots", pod: "c", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                c keeps refusing agents that ask to subscribe: slots
+              description: >-
+                Agents are asking this control plane for their pods and being turned away, so they
+                enrich from what they last knew (LogagentControlPlaneStale). The cause is slots:
+                control_plane.max_subscribers are all taken. The cluster has more nodes than this
+                control plane has slots; raise it.
+
+  # records dropped: rejected
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="rejected"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "rejected", pod: "a", reason: "rejected", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: rejected
+              description: >-
+                These records are lost: they will not be sent again. The cause is rejected: the
+                destination refused them for good -- a 4xx about the batch, a mapping conflict, entries
+                older or more out of order than it takes. The agent's log quotes its answer, and the
+                remedy is at the destination or in what is sent to it.
+
+  # records dropped: too_large
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="too_large"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "too_large", pod: "a", reason: "too_large", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: too_large
+              description: >-
+                These records are lost: they will not be sent again. The cause is too_large: a single
+                record is larger than any request the destination takes. Raise its limit (Loki's
+                max_line_size, Elasticsearch's http.max_content_length) or cut the records with
+                input.max_line_bytes.
+
+  # records dropped: labels_too_long
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="labels_too_long"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "labels_too_long", pod: "a", reason: "labels_too_long", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: labels_too_long
+              description: >-
+                These records are lost: they will not be sent again. The cause is labels_too_long: a
+                Loki stream's label set is past the cap, or every label of it resolved to nothing.
+                Shorten the sink's labels or label_fields, or name a label the pod carries.
+
+  # records dropped: unencodable
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="unencodable"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "unencodable", pod: "a", reason: "unencodable", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: unencodable
+              description: >-
+                These records are lost: they will not be sent again. The cause is unencodable: the agent
+                could not build the request, for want of memory. See the container's memory limit and
+                LogagentRecordsLostToMemory.
+
+  # records dropped: unwritable
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="unwritable"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "unwritable", pod: "a", reason: "unwritable", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: unwritable
+              description: >-
+                These records are lost: they will not be sent again. The cause is unwritable: the stdout
+                sink's file could not be written. Check the path, its volume and its permissions.
+
+  # records dropped: removed
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_dropped_total{pod="a", sink="loki", reason="removed"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentRecordsDropped
+        exp_alerts:
+          - exp_labels: {cause: "removed", pod: "a", reason: "removed", severity: "warning", sink: "loki"}
+            exp_annotations:
+              summary: >-
+                a dropped 20 records for loki in 10 minutes: removed
+              description: >-
+                These records are lost: they will not be sent again. The cause is removed: a reload took
+                the sink away or changed it, and its destination then took nothing of what it still held
+                for shutdown.drain_timeout. Bring the destination back before removing a sink that is
+                behind.
+
+  # deleted logs let go unread: budget
+  - interval: 1m
+    input_series:
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="budget"}'
+        values: '0+4096x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentBacklogAbandoned
+        exp_alerts:
+          - exp_labels: {cause: "budget", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a let go of 40kiB of deleted logs unread: budget
+              description: >-
+                Log files were deleted with lines in them the agent had not read, and those lines are
+                gone from the node. The cause is budget: a sink has taken nothing for so long that the
+                rotated files the kubelet deleted, held open for it, came to more than
+                input.max_deleted_bytes, and the oldest were closed to keep the node's disk.
+                LogagentSinkFailing or LogagentSinkSlow says which sink and why; a larger
+                max_deleted_bytes buys a longer outage at the cost of disk.
+
+  # deleted logs let go unread: read_failed
+  - interval: 1m
+    input_series:
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="read_failed"}'
+        values: '0+4096x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentBacklogAbandoned
+        exp_alerts:
+          - exp_labels: {cause: "read_failed", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a let go of 40kiB of deleted logs unread: read_failed
+              description: >-
+                Log files were deleted with lines in them the agent had not read, and those lines are
+                gone from the node. The cause is read_failed: reads of the file failed, and it was
+                deleted with what was past them. LogagentLogFilesUnreadable and the agent's log name the
+                file and the error -- most often a disk returning errors.
+
+  # deleted logs let go unread: undecided
+  - interval: 1m
+    input_series:
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="undecided"}'
+        values: '0+4096x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentBacklogAbandoned
+        exp_alerts:
+          - exp_labels: {cause: "undecided", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a let go of 40kiB of deleted logs unread: undecided
+              description: >-
+                Log files were deleted with lines in them the agent had not read, and those lines are
+                gone from the node. The cause is undecided: the file was deleted while it waited for
+                what decides whether it is read -- its pod's metadata, or after a restart the control
+                plane's rules. LogagentFilesWaiting says what was missing.
+
+  # deleted logs let go unread: shutdown
+  - interval: 1m
+    input_series:
+      - series: 'logagent_deleted_bytes_abandoned_total{pod="a", cause="shutdown"}'
+        values: '0+4096x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentBacklogAbandoned
+        exp_alerts:
+          - exp_labels: {cause: "shutdown", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a let go of 40kiB of deleted logs unread: shutdown
+              description: >-
+                Log files were deleted with lines in them the agent had not read, and those lines are
+                gone from the node. The cause is shutdown: the agent stopped while a deleted file was
+                not sent in full, and no rotated copy has the rest. A sink was behind when it stopped; a
+                longer shutdown.drain_timeout gives it more time.
+
+  # positions that cannot be written: no_space
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="no_space"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "no_space", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: no_space
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is no_space: the volume
+                the positions live on, or its quota, is full. Free space on the node's disk under
+                checkpoint.path.
+
+  # positions that cannot be written: read_only
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="read_only"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "read_only", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: read_only
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is read_only: that volume
+                is mounted read-only -- the hostPath in the pod spec, or a file system the kernel
+                remounted after errors.
+
+  # positions that cannot be written: permission
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="permission"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: permission
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is permission: the
+                directory or a file in it may not be written by the user the agent runs as. Check its
+                owner and mode against the pod's securityContext.
+
+  # positions that cannot be written: missing
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="missing"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "missing", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: missing
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is missing: the directory
+                of checkpoint.path is gone. Something removed it under the running agent; a restart
+                makes it again.
+
+  # positions that cannot be written: io
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="io"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "io", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: io
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is io: the disk answers
+                with errors. Look at the node's kernel log.
+
+  # positions that cannot be written: unread
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="unread"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "unread", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: unread
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is unread: the positions
+                file could not be read in full when the agent started, and it is not written over. The
+                agent's log says at startup what was wrong with it; move it away once what it holds is
+                not needed.
+
+  # positions that cannot be written: memory
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="memory"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "memory", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: memory
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is memory: the process
+                had none left for the write. See the container's memory limit, and input.max_open_files
+                against the descriptors the container may have.
+
+  # positions that cannot be written: descriptors
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="descriptors"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "descriptors", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: descriptors
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The cause is descriptors: the
+                process had none left for the write. See the container's memory limit, and
+                input.max_open_files against the descriptors the container may have.
+
+  # positions that cannot be written: other
+  - interval: 1m
+    input_series:
+      - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="other"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentPositionsNotWritten
+        exp_alerts:
+          - exp_labels: {cause: "other", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot write its positions file: other
+              description: >-
+                Records are still delivered, but a restart now reads every file from the last position
+                written, and sends again what was delivered since; the pod metadata and pushed
+                configuration kept beside it may be out of date too. The agent's log names the file and
+                the error.
+
+  # log files that cannot be opened: permission
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a", cause="permission"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes:
+                permission
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is permission: the files or
+                directories may not be opened by the user the agent runs as, or a security profile
+                (SELinux, AppArmor) keeps it out of /var/log/pods. Check the pod's securityContext and
+                the hostPath mount.
+
+  # log files that cannot be opened: descriptors
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a", cause="descriptors"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "descriptors", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes:
+                descriptors
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is descriptors: the process or the
+                node has no file descriptor left. input.max_open_files is more than the container may
+                open, or something else on the node has used up fs.file-max.
+
+  # log files that cannot be opened: memory
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a", cause="memory"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "memory", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: memory
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is memory: the kernel had none to
+                open the file with. The node or the container's memory limit is exhausted.
+
+  # log files that cannot be opened: io
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a", cause="io"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "io", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: io
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is io: the disk or its file system
+                answers with errors. Look at the node's kernel log.
+
+  # log files that cannot be opened: other
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_open_errors_total{pod="a", cause="other"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "other", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: other
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The agent's log names the file and the error.
+
+  # directories of log files that cannot be listed: permission
+  - interval: 1m
+    input_series:
+      - series: 'logagent_dir_read_errors_total{pod="a", cause="permission"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes:
+                permission
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is permission: the files or
+                directories may not be opened by the user the agent runs as, or a security profile
+                (SELinux, AppArmor) keeps it out of /var/log/pods. Check the pod's securityContext and
+                the hostPath mount.
+
+  # directories of log files that cannot be listed: missing
+  - interval: 1m
+    input_series:
+      - series: 'logagent_dir_read_errors_total{pod="a", cause="missing"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "missing", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: missing
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is missing: input.pods_dir is not
+                there, and this agent collects nothing at all. The path is wrong, or the host's
+                /var/log/pods is not mounted into the pod.
+
+  # directories of log files that cannot be listed: io
+  - interval: 1m
+    input_series:
+      - series: 'logagent_dir_read_errors_total{pod="a", cause="io"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "io", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: io
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is io: the disk or its file system
+                answers with errors. Look at the node's kernel log.
+
+  # a directory that cannot be listed and files that cannot be opened, for one cause
+  - interval: 1m
+    input_series:
+      - series: 'logagent_dir_read_errors_total{pod="a", cause="permission"}'
+        values: '0+1x40'
+      - series: 'logagent_file_open_errors_total{pod="a", cause="permission"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 36 times in 15 minutes:
+                permission
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is permission: the files or
+                directories may not be opened by the user the agent runs as, or a security profile
+                (SELinux, AppArmor) keeps it out of /var/log/pods. Check the pod's securityContext and
+                the hostPath mount.
+
+  # log files whose reads fail
+  - interval: 1m
+    input_series:
+      - series: 'logagent_read_errors_total{pod="a"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentLogFilesUnreadable
+        exp_alerts:
+          - exp_labels: {cause: "read", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a failed to open or read log files or their directories 12 times in 15 minutes: read
+              description: >-
+                Log files are on the node and the agent cannot read them. Nothing is collected from
+                those files while it lasts, and nothing from any file under a directory that cannot be
+                listed; each is tried again at every scan. The cause is read: the files open and reading
+                them fails -- a disk returning errors, most often. What was not read of a file that is
+                then deleted is counted by LogagentBacklogAbandoned.
+
+  # watches that cannot be set: limit
+  - interval: 1m
+    input_series:
+      - series: 'logagent_watch_errors_total{pod="a", cause="limit"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentWatchesFailing
+        exp_alerts:
+          - exp_labels: {cause: "limit", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot set inotify watches: limit
+              description: >-
+                Files without a watch are read once every input.scan_interval instead of as they are
+                written, so their lines arrive late. The cause is limit: fs.inotify.max_user_watches is
+                used up -- by every process of the agent's user on the node together, not by this agent
+                alone. Raise the sysctl on the node.
+
+  # watches that cannot be set: memory
+  - interval: 1m
+    input_series:
+      - series: 'logagent_watch_errors_total{pod="a", cause="memory"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentWatchesFailing
+        exp_alerts:
+          - exp_labels: {cause: "memory", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot set inotify watches: memory
+              description: >-
+                Files without a watch are read once every input.scan_interval instead of as they are
+                written, so their lines arrive late. The cause is memory: the kernel had none for the
+                watch. The node is short of memory.
+
+  # watches that cannot be set: permission
+  - interval: 1m
+    input_series:
+      - series: 'logagent_watch_errors_total{pod="a", cause="permission"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentWatchesFailing
+        exp_alerts:
+          - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot set inotify watches: permission
+              description: >-
+                Files without a watch are read once every input.scan_interval instead of as they are
+                written, so their lines arrive late. The cause is permission: a security policy lets the
+                agent read the directory and not watch it. Under SELinux watching is a permission of its
+                own, which reading does not include; the node's audit log names the denial.
+
+  # watches that cannot be set: other
+  - interval: 1m
+    input_series:
+      - series: 'logagent_watch_errors_total{pod="a", cause="other"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentWatchesFailing
+        exp_alerts:
+          - exp_labels: {cause: "other", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a cannot set inotify watches: other
+              description: >-
+                Files without a watch are read once every input.scan_interval instead of as they are
+                written, so their lines arrive late. The agent's log names the path and the error.
+
+  # files waiting for the control plane
+  - interval: 1m
+    input_series:
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x40'
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentFilesWaiting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has held 3 log files unread for 15 minutes
+              description: >-
+                These files wait for what decides whether and how they are read: their pod's metadata,
+                or after a restart the control plane's rules. Nothing is collected from them meanwhile,
+                and what the kubelet rotates away is lost. What is missing is the control plane's word:
+                this agent has no current snapshot from it. LogagentControlPlaneStale says why.
+
+  # files waiting for an agent that never had a snapshot
+  - interval: 1m
+    input_series:
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x40'
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_cp_client_synced{pod="a"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentFilesWaiting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has held 3 log files unread for 15 minutes
+              description: >-
+                These files wait for what decides whether and how they are read: their pod's metadata,
+                or after a restart the control plane's rules. Nothing is collected from them meanwhile,
+                and what the kubelet rotates away is lost. What is missing is the control plane's word:
+                this agent has no current snapshot from it. LogagentControlPlaneStale says why.
+
+  # files waiting for the apiserver
+  - interval: 1m
+    input_series:
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x40'
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentFilesWaiting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has held 3 log files unread for 15 minutes
+              description: >-
+                These files wait for what decides whether and how they are read: their pod's metadata,
+                or after a restart the control plane's rules. Nothing is collected from them meanwhile,
+                and what the kubelet rotates away is lost. What is missing is the apiserver's word: this
+                agent's pod watch has heard nothing for 30m 0s. LogagentEnrichmentStale says why.
+
+  # files waiting for a namespace
+  - interval: 1m
+    input_series:
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x40'
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '5+0x40'
+      - series: 'logagent_k8s_namespace_stale_seconds{pod="a"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentFilesWaiting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has held 3 log files unread for 15 minutes
+              description: >-
+                These files wait for what decides whether and how they are read: their pod's metadata,
+                or after a restart the control plane's rules. Nothing is collected from them meanwhile,
+                and what the kubelet rotates away is lost. What is missing is a namespace's labels,
+                which a filter asks about: LogagentNamespacesNotRead says why they are not read.
+
+  # files waiting with everything heard from
+  - interval: 1m
+    input_series:
+      - series: 'logagent_files_deferred{pod="a"}'
+        values: '3+0x40'
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '5+0x40'
+      - series: 'logagent_cp_client_stale_seconds{pod="a"}'
+        values: '5+0x40'
+      - series: 'logagent_cp_client_synced{pod="a"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentFilesWaiting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has held 3 log files unread for 15 minutes
+              description: >-
+                These files wait for what decides whether and how they are read: their pod's metadata,
+                or after a restart the control plane's rules. Nothing is collected from them meanwhile,
+                and what the kubelet rotates away is lost. The agent hears from where its metadata comes
+                from, and these pods are not in what it is told: a pod cache with no room for them
+                (LogagentPodCacheFull), or directories under /var/log/pods of pods the apiserver no
+                longer has.
+
+  # the file limit reached by files held for a sink
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_limit_hits_total{pod="a"}'
+        values: '0+5x40'
+      - series: 'logagent_files_held_after_rotation{pod="a"}'
+        values: '37+0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentFileLimitReached
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is at input.max_open_files and leaves log files unread
+              description: >-
+                The agent holds as many files open as it may. The ones past the limit are not read until
+                others close, and one the kubelet rotates away and deletes meanwhile is lost unread. 37
+                of the open files are rotated or deleted ones held for a sink that has not taken what
+                was read of them: the cause is delivery, and LogagentSinkFailing or LogagentSinkSlow
+                says what holds it up.
+
+  # the file limit reached by the node's own files
+  - interval: 1m
+    input_series:
+      - series: 'logagent_file_limit_hits_total{pod="a"}'
+        values: '0+5x40'
+      - series: 'logagent_files_held_after_rotation{pod="a"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentFileLimitReached
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a is at input.max_open_files and leaves log files unread
+              description: >-
+                The agent holds as many files open as it may. The ones past the limit are not read until
+                others close, and one the kubelet rotates away and deletes meanwhile is lost unread.
+                None of them is held for a sink: this node has more log files than input.max_open_files.
+                Raise it -- the agent asks for the descriptors itself.
+
+  # a process that keeps starting: OOMKilled
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="OOMKilled"}'
+        values: '1+0x60'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Evicted"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentRestarting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has restarted 4 times in 30 minutes
+              description: >-
+                The container keeps starting over, and each start reads again what the one before had
+                not had acknowledged. The kubelet says the last one ended as OOMKilled: it passed its
+                memory limit. Raise resources.limits.memory, or look at what holds the memory
+                (logagent_heap_bytes, logagent_sink_queue_bytes).
+
+  # a process that keeps starting: Error
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Error"}'
+        values: '1+0x60'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Evicted"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentRestarting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has restarted 4 times in 30 minutes
+              description: >-
+                The container keeps starting over, and each start reads again what the one before had
+                not had acknowledged. The kubelet says the last one ended as Error: the process exited
+                by itself with an error -- a configuration it cannot start from, a positions directory
+                it cannot write -- or was killed for a failed liveness probe (LogagentStalled). Its last
+                words are in kubectl logs --previous.
+
+  # a process that keeps starting: Completed
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Completed"}'
+        values: '1+0x60'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Evicted"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentRestarting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has restarted 4 times in 30 minutes
+              description: >-
+                The container keeps starting over, and each start reads again what the one before had
+                not had acknowledged. The kubelet says the last one ended as Completed: the process
+                stopped as if asked to. Something sends it SIGTERM: look at the pod's events.
+
+  # a process that keeps starting: ContainerCannotRun
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="ContainerCannotRun"}'
+        values: '1+0x60'
+      - series: 'kube_pod_container_status_last_terminated_reason{pod="a", container="logagent", reason="Evicted"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentRestarting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has restarted 4 times in 30 minutes
+              description: >-
+                The container keeps starting over, and each start reads again what the one before had
+                not had acknowledged. The kubelet says the last one ended as ContainerCannotRun: see
+                kubectl describe pod and kubectl logs --previous.
+
+  # a process that keeps starting, with nothing to ask why
+  - interval: 1m
+    input_series:
+      - series: 'logagent_start_time_seconds{pod="a"}'
+        values: '0+0x9 600+0x4 900+0x4 1200+0x4 1500+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LogagentRestarting
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has restarted 4 times in 30 minutes
+              description: >-
+                The container keeps starting over, and each start reads again what the one before had
+                not had acknowledged. Its last words are in kubectl logs --previous, and the reason the
+                kubelet gives in kubectl describe pod: OOMKilled is the memory limit, a failed liveness
+                probe is a process that stopped answering, an exit code is the agent stopping itself --
+                a configuration it cannot start from, or a positions directory it cannot write.
+
+  # a process its CPU limit stops
+  - interval: 1m
+    input_series:
+      - series: 'logagent_loop_stalled_ms_total{pod="a"}'
+        values: '0+3000x40'
+      - series: 'logagent_cgroup_cpu_throttled_ms_total{pod="a"}'
+        values: '0+20000x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentStalled
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a was not running for 30s of the last 10 minutes
+              description: >-
+                The process was stopped, or given no CPU, for seconds at a time. While it does not run
+                nothing is read or sent, connections time out, and its probes go unanswered. Its CPU
+                limit stopped it for 3m 20s of the same ten minutes: the limit is far below what this
+                node's logs need. Raise resources.limits.cpu, or take the limit away and keep the
+                request.
+
+  # a process its node stops
+  - interval: 1m
+    input_series:
+      - series: 'logagent_loop_stalled_ms_total{pod="a"}'
+        values: '0+3000x40'
+      - series: 'logagent_cgroup_cpu_throttled_ms_total{pod="a"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentStalled
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a was not running for 30s of the last 10 minutes
+              description: >-
+                The process was stopped, or given no CPU, for seconds at a time. While it does not run
+                nothing is read or sent, connections time out, and its probes go unanswered. Its CPU
+                limit is not what stopped it, so it is the node: overloaded or swapping, a frozen
+                cgroup, a paused VM, a disk that blocks the process in a write. Look at the node before
+                the agent.
+
+  # a reload that was refused: invalid
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="invalid"}'
+        values: '1+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="other"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentConfigNotApplied
+        exp_alerts:
+          - exp_labels: {cause: "invalid", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a refused its configuration and runs on the one before: invalid
+              description: >-
+                The configuration file changed and the reload was refused. The process keeps running on
+                what it had, and its log says at error what was wrong. The cause is invalid: the file
+                does not load -- it does not parse, or sets something that may not be set. It is also a
+                file the next restart cannot start from. logagent -t -c on the file says what is wrong
+                without touching the pod.
+
+  # a reload that was refused: restart_needed
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="restart_needed"}'
+        values: '1+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="other"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentConfigNotApplied
+        exp_alerts:
+          - exp_labels: {cause: "restart_needed", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a refused its configuration and runs on the one before: restart_needed
+              description: >-
+                The configuration file changed and the reload was refused. The process keeps running on
+                what it had, and its log says at error what was wrong. The cause is restart_needed: the
+                file is good and changes something only a start can set -- the pods directory, the
+                positions path, a listen address. Restart the pods to apply it: kubectl rollout restart.
+
+  # a reload that was refused: conflict
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="conflict"}'
+        values: '1+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="other"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentConfigNotApplied
+        exp_alerts:
+          - exp_labels: {cause: "conflict", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a refused its configuration and runs on the one before: conflict
+              description: >-
+                The configuration file changed and the reload was refused. The process keeps running on
+                what it had, and its log says at error what was wrong. The cause is conflict: the file
+                is good and does not fit what is running now -- sinks an earlier reload removed are
+                still delivering what they held, or rules the control plane pushed name a sink the file
+                no longer has. It is taken once that is over; touch the file to have it read again.
+
+  # a reload that was refused: unreadable
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="unreadable"}'
+        values: '1+0x40'
+      - series: 'logagent_config_reload_refused{pod="a", cause="other"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentConfigNotApplied
+        exp_alerts:
+          - exp_labels: {cause: "unreadable", pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a refused its configuration and runs on the one before: unreadable
+              description: >-
+                The configuration file changed and the reload was refused. The process keeps running on
+                what it had, and its log says at error what was wrong. The cause is unreadable: the file
+                is where the process's sandbox does not let it read -- its directory did not exist when
+                the process started. Restart the pod.
+
+  # a reload refused by a process that does not say why
+  - interval: 1m
+    input_series:
+      - series: 'logagent_config_last_reload_successful{pod="a"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogagentConfigNotApplied
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a refused its configuration and runs on the one before
+              description: >-
+                The configuration file changed and the reload was refused. The process keeps running on
+                what it had, and its log says at error what was wrong. It does not parse, or it changes
+                something only a restart can. A file that does not parse is also one the next restart
+                cannot start from. logagent -t -c on the file says the same without touching the pod.
+
+  # a metrics registry with no room
+  - interval: 1m
+    input_series:
+      - series: 'logagent_metrics_series_refused_total{pod="a"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogagentMetricsIncomplete
+        exp_alerts:
+          - exp_labels: {pod: "a", severity: "warning"}
+            exp_annotations:
+              summary: >-
+                a has no room for 45 metric series
+              description: >-
+                The process could not make series it was asked for, and what they would have counted is
+                not counted: its metrics are incomplete, and what is missing is whatever came last --
+                new pods' lines, records and drops with enrich.workload_metrics on. Logs are delivered
+                as before. On a node of very many containers turn enrich.workload_metrics off, or see
+                logagent_metrics_series for how many are held.
