@@ -473,9 +473,16 @@ $(BUILD)/tests/mono_fake.o: src/mono.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DLOGAGENT_MONO_FAKE -c -o $@ $<
 
+# And they stand before one call of the C library's: the watcher's suite
+# refuses inotify watches with the error a test names (test_watcher.c).
+# Wrapped by the linker, and not defined over the library's own: a static
+# libc has the call in one object with the rest of inotify, which the
+# watcher's other calls bring in.
+UNIT_WRAP := -Wl,--wrap=inotify_add_watch
+
 $(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(UNIT_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(LDFLAGS) $(UNIT_WRAP) -o $@ $^ $(LDLIBS)
 
 test: $(UNIT_BIN)
 	$(SAN_ENV) $(UNIT_BIN)

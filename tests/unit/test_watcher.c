@@ -19,7 +19,6 @@
 #include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,18 +49,25 @@
 
 /* A watch the kernel refuses cannot be had for the asking: its limit is the
  * user's, over every process on the node, and its permission is a security
- * policy's. So the suite's own inotify_add_watch stands before the C
- * library's, and refuses with what a test names; otherwise it is the system
- * call and nothing else. */
+ * policy's. So the suite stands before the C library's inotify_add_watch
+ * and refuses with what a test names; otherwise it is the library's and
+ * nothing else. The linker puts it there (--wrap, see the Makefile): a
+ * definition under the library's own name is a second one in a static
+ * link, where the library has the call in one object with the rest of
+ * inotify. Nothing in the sources calls it by this name, which is what
+ * maybe_unused says. */
 static int watches_refused_with;
 
-int inotify_add_watch(int fd, const char *name, uint32_t mask)
+int                  __real_inotify_add_watch(int fd, const char *name, uint32_t mask);
+[[maybe_unused]] int __wrap_inotify_add_watch(int fd, const char *name, uint32_t mask);
+
+[[maybe_unused]] int __wrap_inotify_add_watch(int fd, const char *name, uint32_t mask)
 {
     if (watches_refused_with != 0) {
         errno = watches_refused_with;
         return -1;
     }
-    return (int)syscall(SYS_inotify_add_watch, fd, name, mask);
+    return __real_inotify_add_watch(fd, name, mask);
 }
 
 #define TS  "2026-08-21T09:00:00.000000000Z"
