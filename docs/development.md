@@ -110,6 +110,24 @@ each pod, so what arrived can be held against what was written; and once a minut
 how many lines it wrote and the processor time that took. `loggen.yaml` says how to put every
 replica on one node, and `loggen.c` what else can be set.
 
+## A new metric
+
+A metric is registered where it is counted, with `metrics_define` and the text a scrape shows
+for it. Three things then have to agree with the source, and one script holds them to it:
+
+```sh
+scripts/metrics-doc.py            # writes docs/metrics.md from the registrations
+scripts/metrics-doc.py --check    # what the Lint workflow and tools/perf/lint.sh run
+```
+
+`--check` fails when `docs/metrics.md` is not what the source says, when a metric is on no
+panel of the dashboards under `charts/logagent/files/dashboards`, when a dashboard, the alert
+rules or the documentation name a metric, a label or a label's value the source does not have,
+when a counter is read without `rate()` or `increase()` or a gauge with one, and when the
+families no longer fit the registry; the script's header lists the rest of what it holds a
+dashboard to. `sh tools/perf/rules-test.sh` has promtool read every dashboard query, and
+`tools/perf/live/dashboard-live.py` asks them of the development cluster's Prometheus.
+
 ## Layout
 
 ```
@@ -133,7 +151,8 @@ third_party/  mbedtls/ with logagent's two configuration headers, nghttp2/
 tests/        unit/         one suite per module
               integration/  the real binary against real files, plus stub servers
               fuzz/         the parsers under a fuzzer, with a regression corpus
-docs/         config.md, design.md, development.md
+docs/         config.md, design.md, development.md, and metrics.md, which
+              scripts/metrics-doc.py writes from the source
 deploy/       dev/          the kind cluster, the builder and its toolchain image, the
                             agent and control plane, Loki, Elasticsearch, Prometheus,
                             Grafana, an OTel collector, and workloads to read the logs of

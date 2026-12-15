@@ -3,7 +3,8 @@
 # versions it pins: actionlint and gitleaks from tools/go.mod (scripts/tool),
 # the shellcheck and hadolint images of tools/images.Dockerfile under
 # podman, yamllint from tools/python/requirements.txt in a venv of its own,
-# and the version-sync check. zizmor is left to CI.
+# the version-sync check, and the metrics reference against the source and
+# the dashboards (scripts/metrics-doc.py). zizmor is left to CI.
 #
 #   sh tools/perf/lint.sh
 #
@@ -57,6 +58,7 @@ check shellcheck shellcheck_all
 check hadolint hadolint_all
 check yamllint "$(yamllint_bin)" --strict .
 check version-sync scripts/check-version-sync.sh
+check metrics-doc python3 scripts/metrics-doc.py --check
 check gitleaks scripts/tool gitleaks git --no-banner --redact .
 
 if [ -n "$failed" ]; then

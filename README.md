@@ -25,6 +25,7 @@ build/logagent -c /etc/logagent/config.yaml
 ```
 
 - [docs/config.md](docs/config.md): configuration
+- [docs/metrics.md](docs/metrics.md): every metric, with its type and labels
 - [docs/design.md](docs/design.md): how it works
 - [docs/development.md](docs/development.md): building, testing, the dev cluster
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)

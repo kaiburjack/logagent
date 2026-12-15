@@ -150,6 +150,12 @@ jobs:
       - name: Version pins in sync
         if: success() || failure()
         run: scripts/check-version-sync.sh
+      # docs/metrics.md is what the source registers, every family is on a
+      # dashboard, and every dashboard query asks for names, labels and
+      # values the source has.
+      - name: Metrics, their reference and the dashboards agree
+        if: success() || failure()
+        run: python3 scripts/metrics-doc.py --check
       # Secrets in any commit (.gitleaks.toml: built-in rules plus the
       # documented allowlists).
       - name: gitleaks (full history)

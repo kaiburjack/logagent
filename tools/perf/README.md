@@ -122,6 +122,10 @@ compare them only with each other.
 - `compare.sh [secs]` -- logagent against the OpenTelemetry Collector of
   `deploy/dev/otel-agent.yaml` on every node: CPU summed over threads,
   wakeups, resident and peak memory, and the lines each read in the window.
+- `dashboard-live.py [--prometheus URL] [dashboard.json ...]` -- every query
+  of the dashboards asked of the fleet's Prometheus as Grafana would: one it
+  refuses is an error, one that answers nothing is listed, to be read against
+  what the fleet is doing.
 
 ## verify.sh -- before a commit (builder)
 
@@ -129,10 +133,12 @@ Build, unit suite plain, under ASan, as static arm64 and as amd64 under the
 emulator, the analyzers, the fuzz replay, and the integration suite against the
 glibc and the static musl agent; one line a pass.
 
-## rules-test.sh -- the alert rules and the operations dashboard (workstation)
+## rules-test.sh -- the alert rules and the dashboards (workstation)
 
 `sh tools/perf/rules-test.sh` -- promtool, from the Prometheus image, checks
-`charts/logagent/files/prometheus-rules.yaml` and runs two tests against it.
+`charts/logagent/files/prometheus-rules.yaml` and every query of both
+dashboards (`scripts/metrics-doc.py --queries` writes them as rules for it to
+read), and runs two tests against the alert rules.
 `rules-test.yaml` is made-up series and the alerts that must and must not come
 of them. `dashboard-test.py` writes the other from the operations dashboard's
 own queries and thresholds: a case for every alert, in which that alert fires,

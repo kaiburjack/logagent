@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""The metrics the source defines: docs/metrics.md, and what must agree with it.
+
+    scripts/metrics-doc.py            write docs/metrics.md
+    scripts/metrics-doc.py --check    fail if it is not what would be written,
+                                      or if anything below does not hold
+    scripts/metrics-doc.py --json     the families, for another tool
+    scripts/metrics-doc.py --queries  every dashboard query as a recording
+                                      rule, for promtool to parse
+                                      (tools/perf/rules-test.sh)
+
+Every family is read out of src/*.c where it is registered -- its name, its
+type, its label keys and its help text, which is the text a scrape shows --
+so the reference cannot say anything the agent does not. A registration this
+cannot read is an error, never a family left out.
+
+What --check holds, besides the file being current:
+
+  - a counter's name ends in _total and nothing else's does
+  - a name is registered with one type, one help text and one set of labels
+  - every family is asked for by a panel of a dashboard under
+    charts/logagent/files/dashboards
+  - every logagent_* name in a dashboard's queries, in the alert rules and
+    in the documentation is a family (or, written with a * after it, the
+    start of one)
+  - in a dashboard's query each label asked of a family is one it has, each
+    value asked of that label is one the source spells, a counter is read
+    through rate(), increase() or the like and a gauge is not, what a query
+    groups by is a label of something it reads, and what a legend names is
+    a label the query leaves
+  - a dashboard's Node filter is asked of every family but the control
+    plane's own, whose processes are not a node's
+  - a sum of logagent_sink_dropped_total over its reasons leaves out
+    `shutdown`, which the next start reads again and is no loss
+  - two panels of one title, in two dashboards, ask the same
+  - what is counted as the agent starts, before anything has scraped it, is
+    read as it stands: no rate() draws it
+  - a loss counted in a series that comes into being with its first count
+    (logagent_records_dropped_total{reason="out_of_memory"}) is read with
+    what the series began at, in dashboards and alert rules alike
+  - a total over the dashboard's time range is asked once, at its end, and
+    is not drawn as a line; a panel filters all of its lines by Level, App
+    or Container, or none of them
+  - a name a panel's text gives in *emphasis* is a panel, a row, a variable
+    or a line of a dashboard
+  - a panel that draws several lines shows its legend
+  - the families fit the registry (METRICS_MAX_FAMILIES in src/metrics.c)
+
+The Lint workflow runs it, and tools/perf/lint.sh on a workstation.
+"""
+import glob
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+DOC = 'docs/metrics.md'
+DASHBOARDS = 'charts/logagent/files/dashboards/*.json'
+RULES = 'charts/logagent/files/prometheus-rules.yaml'
+
+# Where a family is listed, by the file that registers it. A file that is not
+# here and registers one is an error: the section is a decision. A family
+# named logagent_cp_* is the control plane's wherever it is registered, but
+# for logagent_cp_client_*, which is an agent's end of its subscription.
+SECTIONS = [
+    ('Reading log files', ['watcher.c', 'tailer.c', 'checkpoint.c']),
+    ('Records', ['pipeline.c']),
+    ('Delivery', ['sink.c', 'sink_lanes.c', 'sink_loki.c', 'sink_es.c', 'sink_gcp.c',
+                  'sink_otlp.c']),
+    ('Connections', ['conn.c']),
+    ('Pod metadata', ['k8s.c', 'podcache.c', 'cpclient.c']),
+    ('Control plane', ['cpserver.c', 'cpstore.c', 'lcstore.c', 'cpui.c']),
+    ('The process', ['main.c', 'server.c']),
+]
+
+# Labels a series has that its family does not declare: `role` is on every
+# series (metrics_global_label), the rest are what a scrape adds to a target
+# (deploy/dev/prometheus.yaml, the chart's ServiceMonitor). `container` and
+# `app` are not among them: they are a workload family's own.
+TARGET_LABELS = {'role', 'job', 'instance', 'namespace', 'pod', 'node', 'service', 'endpoint',
+                 'cluster'}
+
+# PromQL functions that take a counter and make a rate or a difference of it.
+OVER_TIME_OF_A_COUNTER = {'rate', 'irate', 'increase', 'resets', 'changes'}
+
+# Counters a dashboard may read as they stand. What a start found is counted
+# once, as the agent starts, and the number is the finding.
+FOUND_AT_START = {
+    'logagent_rotated_files_read_total', 'logagent_rotated_bytes_read_total',
+    'logagent_files_reread_total', 'logagent_reread_bytes_total',
+    'logagent_files_gone_undelivered_total', 'logagent_bytes_gone_undelivered_total',
+    'logagent_file_shrinks_total',
+}
+# A loss counted in series of a file and a level, which are made as the first
+# record is counted: the series begins at that count, and increase() and
+# rate() see only what comes after. Whoever sums the loss adds what a series
+# new in the window began at -- its least value there, where it was not there
+# a window ago.
+BORN_WITH_A_COUNT = 'logagent_records_dropped_total{reason="out_of_memory"'
+BORN_TERM = re.compile(r'min_over_time\(\s*logagent_records_dropped_total\{[^}]*\}\s*\[[^\]]+\]\s*\)'
+                       r'\s*unless\s+logagent_records_dropped_total\{[^}]*\}\s*offset\s+\S+')
+# Words a panel's text stresses that name nothing on a dashboard.
+PLAIN_EMPHASIS = {'how many', 'leak', 'churn'}
+RANGE_TOTAL = re.compile(r'\[\$__range\]')
+DRAWN_OVER_TIME = {'timeseries', 'barchart', 'heatmap', 'state-timeline', 'status-history'}
+# And, by panel: a counter asked only whether it is there, or still zero.
+AS_IT_STANDS = {
+    ('Metadata trouble', 'logagent_k8s_namespace_lists_total'): 'no list has succeeded yet',
+    ('Elasticsearch backpressure', 'logagent_es_bulks_total'): 'the sinks that are Elasticsearch',
+    ('OTLP records refused', 'logagent_otlp_exports_total'): 'the sinks that are OTLP',
+    ('Time to open a connection', 'logagent_connect_ms_total'): 'a mean since the process started',
+    ('Time to open a connection', 'logagent_connections_total'): 'a mean since the process started',
+}
+
+
+
+def section_of(family):
+    name = family['name']
+    if name.startswith('logagent_cp_') and not name.startswith('logagent_cp_client_'):
+        return 'Control plane'
+    for title, files in SECTIONS:
+        if family['file'] in files:
+            return title
+    raise Unreadable('no section in scripts/metrics-doc.py for %s' % family['file'])
+
+
+# What Grafana puts in a query before Prometheus reads it.
+GRAFANA_WORDS = re.compile(r'\$(?:\{[a-zA-Z_:]+\}|[a-zA-Z_]+)')
+AGGREGATIONS = ('sum', 'min', 'max', 'avg', 'count', 'group', 'stddev', 'stdvar', 'quantile',
+                'count_values')
+
+TOKEN = re.compile(r'''
+      (?P<comment>/\*.*?\*/|//[^\n]*)
+    | (?P<string>"(?:[^"\\\n]|\\.)*")
+    | (?P<char>'(?:[^'\\\n]|\\.)*')
+    | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<number>\d[\w.]*)
+    | (?P<space>\s+)
+    | (?P<punct>->|.)
+''', re.S | re.X)
+
+UNESCAPE = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', "'": "'", '0': '\0'}
+
+
+class Unreadable(Exception):
+    pass
+
+
+def unescape(literal):
+    return re.sub(r'\\(.)', lambda m: UNESCAPE.get(m.group(1), m.group(1)), literal[1:-1])
+
+
+def tokens_of(text):
+    """(kind, value, line) for each token; adjacent string literals are one."""
+    out = []
+    line = 1
+    for m in TOKEN.finditer(text):
+        kind = m.lastgroup
+        value = m.group()
+        if kind == 'string':
+            value = unescape(value)
+            if out and out[-1][0] == 'string':
+                out[-1] = ('string', out[-1][1] + value, out[-1][2])
+            else:
+                out.append((kind, value, line))
+        elif kind not in ('comment', 'space'):
+            out.append((kind, value, line))
+        line += m.group().count('\n')
+    return out
+
+
+def call_args(toks, open_at):
+    """The arguments of the call whose '(' is toks[open_at], as token lists,
+    and the position after its ')'."""
+    depth = 0
+    args = [[]]
+    i = open_at
+    while i < len(toks):
+        v = toks[i][1] if toks[i][0] == 'punct' else None
+        if v in ('(', '{', '['):
+            depth += 1
+            if depth > 1:
+                args[-1].append(toks[i])
+        elif v in (')', '}', ']'):
+            depth -= 1
+            if depth == 0:
+                return args, i + 1
+            args[-1].append(toks[i])
+        elif v == ',' and depth == 1:
+            args.append([])
+        else:
+            args[-1].append(toks[i])
+        i += 1
+    raise Unreadable('a call that does not end')
+
+
+def strings_in(arg):
+    return [t[1] for t in arg if t[0] == 'string']
+
+
+def workload_labels():
+    text = open(os.path.join(ROOT, 'src/source.c')).read()
+    m = re.search(r'SOURCE_LABEL_KEYS\[SOURCE_LABEL_COUNT\]\s*=\s*\{([^}]*)\}', text)
+    if not m:
+        raise Unreadable('src/source.c: SOURCE_LABEL_KEYS is not where it was')
+    return re.findall(r'"([a-z_]+)"', m.group(1))
+
+
+def label_array(text, name, workload):
+    """The label keys an array named `name` holds in this file: the workload
+    keys under another name, or literals at numbered places with the workload
+    keys after them."""
+    if re.search(r'\b%s\s*=\s*SOURCE_LABEL_KEYS\s*;' % re.escape(name), text):
+        return [], True
+    placed = re.findall(r'\b%s\[(\d+)\]\s*=\s*"([a-z_]+)"\s*;' % re.escape(name), text)
+    if placed and re.search(r'\b%s\[[^\]]*\]\s*=\s*SOURCE_LABEL_KEYS\[' % re.escape(name), text):
+        return [key for _, key in sorted(placed, key=lambda p: int(p[0]))], True
+    raise Unreadable('the label keys of the array %s' % name)
+
+
+def wrappers_of(toks):
+    """Functions of this file that register a family from their own first
+    three parameters: {name: label key or None}."""
+    found = {}
+    for i in range(len(toks) - 5):
+        if not (toks[i][1] == 'static' and toks[i + 1][1] == 'metric' and toks[i + 2][1] == '*'
+                and toks[i + 3][0] == 'ident' and toks[i + 4][1] == '('):
+            continue
+        params, after = call_args(toks, i + 4)
+        if after >= len(toks) or toks[after][1] != '{':
+            continue
+        names = [[t[1] for t in p if t[0] == 'ident'][-1:] for p in params]
+        body_end = after
+        depth = 0
+        while body_end < len(toks):
+            if toks[body_end][1] == '{':
+                depth += 1
+            elif toks[body_end][1] == '}':
+                depth -= 1
+                if depth == 0:
+                    break
+            body_end += 1
+        for j in range(after, body_end):
+            if toks[j][1] == 'metrics_define' and toks[j + 1][1] == '(':
+                inner, _ = call_args(toks, j + 1)
+                first = [[t[1] for t in a] for a in inner[:3]]
+                if len(inner) == 4 and first == names[:3]:
+                    label = strings_in(inner[3])
+                    found[toks[i + 3][1]] = label[0] if label else None
+    return found
+
+
+def families_of(path, workload):
+    text = open(path).read()
+    toks = tokens_of(text)
+    wrappers = wrappers_of(toks)
+    where = os.path.basename(path)
+    out = []
+    taken = set()
+
+    def read(args, labels, with_workload, line):
+        name = strings_in(args[0])
+        kinds = [t[1] for t in args[1] if t[1] in ('METRIC_COUNTER', 'METRIC_GAUGE')]
+        help_text = strings_in(args[2])
+        if len(name) != 1 or len(kinds) != 1 or len(help_text) != 1:
+            raise Unreadable('%s:%d: the name, type or help of a registration' % (where, line))
+        out.append({'name': name[0], 'kind': 'counter' if kinds[0] == 'METRIC_COUNTER' else 'gauge',
+                    'help': help_text[0], 'labels': labels, 'workload': with_workload,
+                    'file': where, 'line': line})
+
+    i = 0
+    while i < len(toks) - 2:
+        kind, value, line = toks[i]
+        registers = kind == 'ident' and toks[i + 1][1] == '(' and (
+            value in ('metrics_define', 'metrics_definev') or value in wrappers)
+        if not registers:
+            i += 1
+            continue
+        args, _ = call_args(toks, i + 1)
+        literal = len(args) >= 3 and len(args[0]) == 1 and args[0][0][0] == 'string'
+        if not literal or not args[0][0][1].startswith('logagent_'):
+            i += 1 # a declaration, the wrapper's own body, or a name from a table
+            continue
+        taken.add(id(toks[i + 2]))
+        if value in wrappers:
+            read(args, [wrappers[value]] if wrappers[value] else [], False, line)
+        elif value == 'metrics_define':
+            if len(args) != 4:
+                raise Unreadable('%s:%d: metrics_define takes four arguments' % (where, line))
+            label = strings_in(args[3])
+            if not label and [t[1] for t in args[3]] != ['nullptr']:
+                raise Unreadable('%s:%d: the label key of %s' % (where, line, args[0][0][1]))
+            read(args, label, False, line)
+        else:
+            if len(args) != 5:
+                raise Unreadable('%s:%d: metrics_definev takes five arguments' % (where, line))
+            keys = strings_in(args[3])
+            with_workload = False
+            if not keys:
+                names = [t[1] for t in args[3] if t[0] == 'ident']
+                if len(names) != 1:
+                    raise Unreadable('%s:%d: the label keys of %s' % (where, line, args[0][0][1]))
+                try:
+                    keys, with_workload = label_array(text, names[0], workload)
+                except Unreadable as e:
+                    raise Unreadable('%s:%d: %s' % (where, line, e))
+            read(args, keys, with_workload, line)
+        i += 1
+
+    # A name that no call above took is one of a table: followed by its help,
+    # with no labels, and of the type its name says.
+    for i, (kind, value, line) in enumerate(toks):
+        if kind != 'string' or not re.fullmatch(r'logagent_[a-z0-9_]+', value):
+            continue
+        if id(toks[i]) in taken:
+            continue
+        if not (toks[i + 1][1] == ',' and toks[i + 2][0] == 'string'):
+            raise Unreadable('%s:%d: %s is named and not registered in a way this reads'
+                             % (where, line, value))
+        out.append({'name': value, 'kind': 'counter' if value.endswith('_total') else 'gauge',
+                    'help': toks[i + 2][1], 'labels': [], 'workload': False, 'file': where,
+                    'line': line})
+    return out
+
+
+def families():
+    """Every family, by name, and the complaints the reading itself has."""
+    workload = workload_labels()
+    by_name = {}
+    problems = []
+    for path in sorted(glob.glob(os.path.join(ROOT, 'src/*.c'))):
+        for f in families_of(path, workload):
+            was = by_name.get(f['name'])
+            if was is None:
+                by_name[f['name']] = f
+                continue
+            for what in ('kind', 'help', 'labels', 'workload'):
+                if was[what] != f[what]:
+                    problems.append('%s is registered with another %s in %s:%d than in %s:%d'
+                                    % (f['name'], what, f['file'], f['line'], was['file'],
+                                       was['line']))
+    for f in by_name.values():
+        if (f['kind'] == 'counter') != f['name'].endswith('_total'):
+            problems.append('%s (%s:%d) is a %s: a counter ends in _total and nothing else does'
+                            % (f['name'], f['file'], f['line'], f['kind']))
+    return by_name, workload, problems
+
+
+def cell(text):
+    return text.replace('|', '\\|').replace('\n', ' ')
+
+
+def document(by_name, workload):
+    placed = {}
+    for f in by_name.values():
+        placed.setdefault(section_of(f), []).append(f)
+    out = [
+        '# Metrics',
+        '',
+        '<!-- Written by scripts/metrics-doc.py from the registrations in src/. Edit the help',
+        '     text where the family is registered and run the script. -->',
+        '',
+        'Every metric the agent and the control plane export on `/metrics`, with the text a',
+        'scrape shows for it: %d families. [config.md](config.md) says how to read them,' % len(by_name),
+        'beside the settings they belong to, and the dashboards under',
+        '`charts/logagent/files/dashboards` have a panel for every one.',
+        '',
+        'Every series carries `role`, `agent` or `control_plane`. A family marked *workload*',
+        'also carries %s when' % ', '.join('`%s`' % k for k in workload),
+        '`enrich.workload_metrics` is on, and one series for the node when it is off. A',
+        'counter restarts at zero with the process.',
+        '',
+    ]
+    for title, _ in SECTIONS:
+        rows = sorted(placed.get(title, []), key=lambda f: f['name'])
+        if not rows:
+            continue
+        out += ['## %s' % title, '', '| metric | type | labels | |', '|---|---|---|---|']
+        for f in rows:
+            labels = ['`%s`' % key for key in f['labels']]
+            if f['workload']:
+                labels.append('*workload*')
+            out.append('| `%s` | %s | %s | %s |' % (f['name'], f['kind'], ', '.join(labels),
+                                                    cell(f['help'])))
+        out.append('')
+    return '\n'.join(out)
+
+
+def selectors(expr):
+    """(name, the matchers asked of it as (key, operator, value), the
+    function around it, whether a range follows) for each logagent_*
+    selector of a PromQL expression."""
+    out = []
+    for m in re.finditer(r'\blogagent_[a-z0-9_]+', expr):
+        name = m.group()
+        rest = expr[m.end():]
+        matchers = []
+        if rest.startswith('{'):
+            close = rest.find('}')
+            matchers = re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*"([^"]*)"',
+                                  rest[:close])
+            rest = rest[close + 1:]
+        ranged = rest.lstrip().startswith('[')
+        before = expr[:m.start()].rstrip()
+        func = re.search(r'([a-z_]+)\s*\($', before)
+        out.append((name, matchers, func.group(1) if func else None, ranged, m.start()))
+    return out
+
+
+def loss_unseen(text):
+    """Whether a query or a rule sums a loss that begins with a count and
+    leaves that count out."""
+    return bool(re.search(r'\b(?:rate|increase)\(\s*' + re.escape(BORN_WITH_A_COUNT), text)
+                and not BORN_TERM.search(text))
+
+
+def dashboard_panels():
+    """(file, panel) for every panel of every dashboard, rows among them."""
+    out = []
+
+    def walk(panels, path):
+        for p in panels:
+            out.append((path, p))
+            walk(p.get('panels', []), path)
+
+    for path in sorted(glob.glob(os.path.join(ROOT, DASHBOARDS))):
+        walk(json.load(open(path)).get('panels', []), os.path.relpath(path, ROOT))
+    return out
+
+
+def check_panels():
+    """What a panel is held to as a whole: how it asks, and what its text
+    names."""
+    problems = []
+    named = set()
+    for path in sorted(glob.glob(os.path.join(ROOT, DASHBOARDS))):
+        for v in json.load(open(path)).get('templating', {}).get('list', []):
+            named |= {v.get('label') or '', v.get('name') or ''}
+    for path, p in dashboard_panels():
+        named.add(p.get('title', ''))
+        for t in p.get('targets', []):
+            legend = t.get('legendFormat') or ''
+            named |= {legend} | {part.strip() for part in re.split(r'·|/', legend)}
+    named = {n.lower() for n in named if n} | PLAIN_EMPHASIS
+
+    for path, p in dashboard_panels():
+        where = '%s, "%s"' % (path, p.get('title', ''))
+        asks = [t for t in p.get('targets', []) if 'logagent_' in t.get('expr', '')]
+        for t in asks:
+            if not RANGE_TOTAL.search(t['expr']):
+                continue
+            if p.get('type') in DRAWN_OVER_TIME:
+                problems.append('%s: a total over the time range, drawn at every step of it'
+                                % where)
+            elif not t.get('instant'):
+                problems.append('%s: a total over the time range that is not asked as an '
+                                'instant' % where)
+        several = len(p.get('targets', [])) > 1 or any(
+            '{{' in (t.get('legendFormat') or '') for t in p.get('targets', []))
+        if p.get('type') == 'timeseries' and several and not (
+                p.get('options', {}).get('legend', {}).get('showLegend', True)):
+            problems.append('%s: draws several lines and hides which is which' % where)
+        for word, variable in (('Level', '$level'), ('App', '$app'), ('Container', '$container')):
+            uses = {variable in t['expr'] for t in asks}
+            if len(uses) > 1:
+                problems.append('%s: filters some of its lines by %s and not the others'
+                                % (where, word))
+        for m in re.finditer(r'(?<![*\w])\*([^*\n]+)\*(?![*\w])', p.get('description') or ''):
+            if m.group(1).strip().lower() not in named:
+                problems.append('%s: its text names *%s*, which is no panel, row, variable '
+                                'or line' % (where, m.group(1).strip()))
+    return problems
+
+
+def source_words():
+    """Every string literal of the source: what a label's value can be."""
+    words = set()
+    for path in glob.glob(os.path.join(ROOT, 'src/*.[ch]')):
+        for kind, value, _ in tokens_of(open(path).read()):
+            if kind == 'string':
+                words.add(value)
+    return words
+
+
+def grouped_by(expr):
+    """The labels a query's aggregations and joins keep, or None when it has
+    no aggregation and every label of what it reads is left."""
+    kept = set()
+    for m in re.finditer(r'\b(?:by|group_left|group_right)\s*\(([^)]*)\)', expr):
+        kept |= {k.strip() for k in m.group(1).split(',') if k.strip()}
+    for m in re.finditer(r'\b(?:count_values|label_replace|label_join)\s*\((.*)', expr, re.S):
+        kept |= set(re.findall(r'"([a-zA-Z_][a-zA-Z0-9_]*)"', m.group(1)))
+    aggregated = re.search(r'\b(?:%s)\s*(?:by\s*\([^)]*\)\s*)?\(' % '|'.join(AGGREGATIONS), expr)
+    return kept if aggregated else None
+
+
+def dashboard_queries():
+    """(file, panel title, expr, legend) for every query of every dashboard,
+    a variable's among them."""
+    out = []
+
+    def walk(node, title, path):
+        if isinstance(node, dict):
+            title = node.get('title', title) if 'targets' in node or 'panels' in node else title
+            for key, value in node.items():
+                if key in ('expr', 'query') and isinstance(value, str):
+                    out.append((path, title, value, node.get('legendFormat', '')))
+                else:
+                    walk(value, title, path)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, title, path)
+
+    for path in sorted(glob.glob(os.path.join(ROOT, DASHBOARDS))):
+        walk(json.load(open(path)), '', os.path.relpath(path, ROOT))
+    return out
+
+
+def check_names(by_name, path):
+    """Every logagent_* word of a text is a family, or with a * after it the
+    start of one."""
+    problems = []
+    text = open(os.path.join(ROOT, path)).read()
+    for m in re.finditer(r'(?<![A-Za-z0-9_/.-])logagent_[a-z0-9_]+', text):
+        name = m.group()
+        line = text.count('\n', 0, m.start()) + 1
+        after = text[m.end():m.end() + 2]
+        if after[:1] == '*' or after == '\\*' or name.endswith('_'):
+            if not any(n.startswith(name) for n in by_name):
+                problems.append('%s:%d: no metric starts with %s' % (path, line, name))
+        elif name not in by_name:
+            problems.append('%s:%d: %s is not a metric the source defines' % (path, line, name))
+    return problems
+
+
+def check_dashboards(by_name, workload):
+    problems = []
+    asked = set()
+    words = source_words()
+    for path, title, expr, legend in dashboard_queries():
+        where = '%s, "%s"' % (path, title)
+        variable = expr.lstrip().startswith(('label_values', 'query_result'))
+        read = set(TARGET_LABELS)
+        born = [m.span() for m in BORN_TERM.finditer(expr)]
+        if loss_unseen(expr):
+            problems.append('%s: sums %s...} without what a series new in the window began at'
+                            % (where, BORN_WITH_A_COUNT))
+        for name, matchers, func, ranged, at in selectors(expr):
+            f = by_name.get(name)
+            if f is None:
+                problems.append('%s: %s is not a metric the source defines' % (where, name))
+                continue
+            asked.add(name)
+            has = set(f['labels']) | TARGET_LABELS | (set(workload) if f['workload'] else set())
+            read |= has
+            for key, operator, value in matchers:
+                if key not in has:
+                    problems.append('%s: %s has no label %s' % (where, name, key))
+                elif key in f['labels'] and not GRAFANA_WORDS.search(value):
+                    values = value.split('|') if operator in ('=~', '!~') else [value]
+                    for v in values:
+                        if re.fullmatch(r'[A-Za-z0-9_ :.-]+', v) and v not in words:
+                            problems.append('%s: %s{%s="%s"}: the source spells no such value'
+                                            % (where, name, key, v))
+            if f['kind'] == 'gauge' and ranged and func in ('rate', 'irate', 'increase'):
+                problems.append('%s: %s() of %s, which is a gauge' % (where, func, name))
+            keys = {key for key, _, _ in matchers}
+            if not variable and 'node' not in keys and section_of(f) != 'Control plane':
+                problems.append('%s: %s is read without the Node filter' % (where, name))
+            if name == 'logagent_sink_dropped_total' and 'reason' not in keys and (
+                    'reason' not in (grouped_by(expr) or {'reason'})):
+                problems.append('%s: %s summed over its reasons, `shutdown` among them'
+                                % (where, name))
+            if name in FOUND_AT_START and ranged and func in ('rate', 'irate', 'increase'):
+                problems.append('%s: %s() of %s, which is counted as the agent starts, before '
+                                'the first scrape: nothing is drawn' % (where, func, name))
+            if f['kind'] == 'counter' and not variable and not (
+                    ranged and func in OVER_TIME_OF_A_COUNTER) and (
+                    name not in FOUND_AT_START and (title, name) not in AS_IT_STANDS) and (
+                    not any(a <= at < b for a, b in born)):
+                problems.append('%s: %s is a counter and is read as it stands' % (where, name))
+        if variable or not selectors(expr):
+            continue # a variable's values; or another exporter's series alone
+        kept = grouped_by(expr)
+        for m in re.finditer(r'\b(?:by|on|ignoring|without)\s*\(([^)]*)\)', expr):
+            for key in (k.strip() for k in m.group(1).split(',')):
+                made = re.search(r'"%s"' % re.escape(key), expr)
+                if key and key not in read and not made:
+                    problems.append('%s: groups by %s, a label of nothing it reads'
+                                    % (where, key))
+        for key in re.findall(r'\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}', legend):
+            if key not in read and not re.search(r'"%s"' % re.escape(key), expr):
+                problems.append('%s: the legend names %s, a label of nothing the query reads'
+                                % (where, key))
+            elif kept is not None and key not in kept:
+                problems.append('%s: the legend names %s, which the query does not keep'
+                                % (where, key))
+    asks = {}
+    for path, title, expr, _ in dashboard_queries():
+        if title and not expr.lstrip().startswith(('label_values', 'query_result')):
+            asks.setdefault(title, {}).setdefault(path, []).append(' '.join(expr.split()))
+    for title, by_path in sorted(asks.items()):
+        if len({tuple(exprs) for exprs in by_path.values()}) > 1:
+            problems.append('"%s" asks one thing in %s' % (title, ' and another in '.join(
+                sorted(by_path))))
+    return asked, problems
+
+
+def main():
+    try:
+        by_name, workload, problems = families()
+        text = document(by_name, workload) + '\n'
+    except Unreadable as e:
+        sys.exit('metrics-doc: %s' % e)
+
+    if '--json' in sys.argv:
+        json.dump(sorted(by_name.values(), key=lambda f: f['name']), sys.stdout, indent=1)
+        return
+    if '--queries' in sys.argv:
+        # As Grafana sends them: its variables filled in with what selects
+        # everything, its intervals with ones of the right kind.
+        filled = (('$__rate_interval_ms', '60000'), ('$__rate_interval', '1m'),
+                  ('$__range_s', '3600'), ('$__range', '1h'),
+                  ('$__interval', '1m'))
+        print('groups:\n  - name: dashboards\n    rules:')
+        n = 0
+        for path, title, expr, _ in dashboard_queries():
+            if expr.lstrip().startswith(('label_values', 'query_result')):
+                continue
+            for word, value in filled:
+                expr = expr.replace(word, value)
+            expr = GRAFANA_WORDS.sub('.*', expr)
+            n += 1
+            print('      # %s, "%s"' % (os.path.basename(path), title.replace('\n', ' ')))
+            print('      - record: dashboard:query_%d\n        expr: %s' % (n, json.dumps(expr)))
+        return
+    if '--check' not in sys.argv:
+        for p in problems:
+            print('metrics-doc: %s' % p, file=sys.stderr)
+        open(os.path.join(ROOT, DOC), 'w').write(text)
+        print('metrics-doc: %s, %d families' % (DOC, len(by_name)))
+        return
+
+    try:
+        current = open(os.path.join(ROOT, DOC)).read()
+    except OSError:
+        current = ''
+    if current != text:
+        problems.append('%s is not what the source says: run scripts/metrics-doc.py' % DOC)
+
+    asked, more = check_dashboards(by_name, workload)
+    problems += more + check_panels()
+    rules = open(os.path.join(ROOT, RULES)).read()
+    for rule in re.split(r'\n(?=\s*- (?:alert|record):)', rules):
+        if loss_unseen(rule):
+            problems.append('%s: %s sums %s...} without what a series new in the window began at'
+                            % (RULES, (re.search(r'- (?:alert|record): *(\S+)', rule) or [0, '?'])[1],
+                               BORN_WITH_A_COUNT))
+    for name in sorted(set(by_name) - asked):
+        problems.append('%s is on no dashboard' % name)
+    for path in [RULES] + sorted(os.path.relpath(p, ROOT) for p in
+                                 glob.glob(os.path.join(ROOT, 'docs/*.md')) +
+                                 glob.glob(os.path.join(ROOT, '*.md')) +
+                                 glob.glob(os.path.join(ROOT, 'charts/logagent/*.md'))):
+        if path != DOC and path != 'CHANGELOG.md':
+            problems += check_names(by_name, path)
+
+    room = re.search(r'METRICS_MAX_FAMILIES\s*=\s*(\d+)',
+                     open(os.path.join(ROOT, 'src/metrics.c')).read())
+    if not room:
+        problems.append('src/metrics.c: METRICS_MAX_FAMILIES is not where it was')
+    elif len(by_name) > int(room.group(1)):
+        problems.append('%d families and room for %s (METRICS_MAX_FAMILIES)'
+                        % (len(by_name), room.group(1)))
+
+    for p in problems:
+        print('metrics-doc: %s' % p)
+    if problems:
+        sys.exit(1)
+    print('metrics-doc: %d families, each in %s and on a dashboard' % (len(by_name), DOC))
+
+
+if __name__ == '__main__':
+    main()
