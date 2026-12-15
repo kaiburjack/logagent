@@ -457,7 +457,7 @@
     {
       "type": "stat",
       "title": "Memory",
-      "description": "Resident set size against the 32 MB the agent is budgeted for -- one number per role, because the control plane runs the same binary on a bigger job and its reading once passed for an agent's.\n\n_Per process: no workload dimension applies._",
+      "description": "Resident set size, one number per role. The colours are the agent's, against the 32 MB it is budgeted for; the control plane runs the same binary on a bigger job, a cluster's pods where an agent has a node's, and its number has none.\n\n_Per process: no workload dimension applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -504,7 +504,28 @@
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "control_plane"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
@@ -843,7 +864,7 @@
     {
       "type": "timeseries",
       "title": "Records through the pipeline",
-      "description": "The same records at three stages, whole-agent. Emitted counts a record once; queued and delivered count it once per sink it was routed to, so a rule naming several sinks puts those above emitted by the fan-out. A backlog is queued pulling away from delivered on the same sink.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "The same records at three stages, whole-agent. Emitted counts a record once; queued and delivered count it once per sink it was routed to, so a rule naming several sinks puts those above emitted by the fan-out. A backlog is queued pulling away from delivered on the same sink.  \n\n_Per agent: no workload dimension, so none of the App, Container and Level filters applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -857,7 +878,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(logagent_records_emitted_total{level=~\"$level\",node=~\"$node\"}[$__rate_interval]))",
+          "expr": "sum(rate(logagent_records_emitted_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "emitted",
           "datasource": {
             "type": "prometheus",
@@ -866,7 +887,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (sink) (rate(logagent_sink_submitted_total{level=~\"$level\",node=~\"$node\"}[$__rate_interval]))",
+          "expr": "sum by (sink) (rate(logagent_sink_submitted_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "queued {{sink}}",
           "datasource": {
             "type": "prometheus",
@@ -1251,7 +1272,7 @@
     {
       "type": "timeseries",
       "title": "Records dropped, by level",
-      "description": "What was discarded on purpose, split the same way. A drop rule aimed at debug noise should show its work here as a *debug* stream and nothing else; an *error* slice in this panel is a rule eating records somebody probably wants.\n\nStacked in the same order as *Records emitted, by level*, the most severe at the bottom.",
+      "description": "What the pipeline discarded, split the same way: records a routing rule drops or no route matches, which the configuration asked for, and records dropped for want of memory, which nobody did; *Records dropped* says which. A drop rule aimed at debug noise should show its work here as a *debug* stream and nothing else; an *error* slice in this panel is a rule eating records somebody probably wants.\n\nStacked in the same order as *Records emitted, by level*, the most severe at the bottom.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2024,7 +2045,7 @@
     {
       "type": "timeseries",
       "title": "Queue bytes",
-      "description": "The same queues by memory rather than by count, which is the one that meets the 32 MB budget first.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "The same queues by memory rather than by count, which is the one that meets an agent's 32 MB budget first. Summed over the nodes selected: choose one to hold its agent against the budget.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2104,7 +2125,7 @@
     {
       "type": "timeseries",
       "title": "Sink pushes",
-      "description": "Pushes each sink accepted, retried and failed, per second.\n\nRetries are normal in small numbers -- a 429 or a 503 from Loki is backpressure, and the sink is meant to wait and try again. A retry line that stays level with the accepted line means nothing is getting through on the first attempt.\n\nFailed is every attempt that did not get a 2xx, per sink. A sink never gives up on a batch, so a failure is followed by a retry and nothing is lost -- except a `4xx` about the batch itself, which fails once, is dropped, and appears under *Records dropped* below with its reason.\n\nA sink that is not configured draws nothing.\n\n_Per agent._",
+      "description": "Pushes each sink accepted, retried and failed, per second.\n\nRetries are normal in small numbers -- a 429 or a 503 from Loki is backpressure, and the sink is meant to wait and try again. A retry line that stays level with the accepted line means nothing is getting through on the first attempt.\n\nFailed is every attempt that did not get a 2xx, per sink. A sink never gives up on a batch, so a failure is followed by a retry and nothing is lost -- except a `4xx` about the batch itself, which fails once, is dropped, and appears under *Records dropped, by sink and reason* below with its reason.\n\nA sink that is not configured draws nothing.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2696,7 +2717,7 @@
     {
       "type": "timeseries",
       "title": "Records dropped, by sink and reason",
-      "description": "Records a sink discarded, per second, and why. A sink counts a drop only when the destination will never take the record; anything it can retry it retries, which shows under *Send errors* and the per-sink retry counters instead. So every line here is a loss, and the reason says whose.\n\n`rejected` -- the destination said no, for good: a 4xx about the batch, a mapping conflict, the refusals in a partial success. The agent's log has the server's words.  \n`too_large` -- a record, or a batch, that no request can carry: past Loki's `max_push_bytes`, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling.  \n`labels_too_long` -- a Loki stream label set past the cap; shorten `labels` or `label_fields`.  \n`unencodable` -- the request body could not be built, which is memory.  \n`unwritable` -- the stdout sink's write or flush failed.  \n`shutdown` -- still queued when the sink was torn down. Never acknowledged, so never checkpointed: the next start reads those lines again. The one reason that is not a loss.\n\nEmpty is the good state: only a reason with something to say is drawn.\n\n_Per agent._",
+      "description": "Records a sink discarded, per second, and why. A sink counts a drop only when the destination will never take the record; anything it can retry it retries, which shows under *Send errors* and the per-sink retry counters instead. So every line here is a loss, and the reason says whose.\n\n`rejected` -- the destination said no, for good: a 4xx about the batch, a mapping conflict, the refusals in a partial success. The agent's log has the server's words.  \n`too_large` -- a record no request can carry: past the limit Loki named in a refusal, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling.  \n`labels_too_long` -- a Loki stream label set past the cap; shorten `labels` or `label_fields`.  \n`unencodable` -- the request body could not be built, which is memory.  \n`unwritable` -- the stdout sink's write or flush failed.  \n`removed` -- held by a sink a reload took away or changed, whose destination then took nothing for `shutdown.drain_timeout`.  \n`shutdown` -- still queued when the sink was torn down. Never acknowledged, so never checkpointed: the next start reads those lines again. The one reason that is not a loss.\n\nEmpty is the good state: only a reason with something to say is drawn.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2778,7 +2799,7 @@
     {
       "type": "bargauge",
       "title": "Dropped over the range, by reason",
-      "description": "The same drops totalled over the time range shown, so a loss from an hour ago is still on the board when the rate beside it has long gone back to zero. The *Lost* stat at the top is this plus the pipeline's own drops; this is the half the sinks own, and why.\n\nEmpty is the good state.\n\n_Per agent._",
+      "description": "The same drops totalled over the time range shown, but for `shutdown`, which is no loss, so a loss from an hour ago is still on the board when the rate beside it has long gone back to zero. The *Lost* stat at the top is this plus the records the pipeline dropped for want of memory; this is the half the sinks own, and why.\n\nEmpty is the good state.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2796,7 +2817,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (sink, reason) (increase(logagent_sink_dropped_total{node=~\"$node\"}[$__range])) > 0",
+          "expr": "sum by (sink, reason) (increase(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__range])) > 0",
           "legendFormat": "{{sink}} \u00b7 {{reason}}",
           "instant": true
         }
@@ -3144,7 +3165,7 @@
     {
       "type": "timeseries",
       "title": "Loki push ceiling",
-      "description": "The largest push the Loki sink will send, against `max_push_bytes` in the configuration. The two lines sit on top of each other until Loki refuses a push as larger than it accepts; then the ceiling steps down to what Loki said it takes -- or to half the refused push, when a 413 names nothing -- and the batch is re-cut and sent again. Nothing is lost in that step: it costs one failed attempt and one retry, which show in *Sink pushes* above, and the log names the refused size and the new ceiling.\n\nThe ceiling only moves down, and a restart puts it back to the setting. A gap that persists is Loki's `grpc_server_max_recv_msg_size` sitting below what the configuration assumes: raise it in Loki, or lower `max_push_bytes` to match, so that no push is refused in the first place. The lowest ceiling across the selected nodes is drawn.\n\nA cluster with no Loki sink draws nothing.\n\n_Per agent._",
+      "description": "The largest push the Loki sink will send, against `max_push_bytes` in the configuration. The two lines sit on top of each other until Loki refuses a push as larger than it accepts; then the ceiling steps down to three quarters of what Loki said it takes -- or to half the refused push, when a 413 names nothing -- and the batch is re-cut and sent again. Nothing is lost in that step: it costs one failed attempt and one retry, which show in *Sink pushes* above, and the log names the refused size and the new ceiling.\n\nA lowered ceiling climbs back, doubling for every five seconds of pushes accepted, towards three quarters of what Loki named or, where it named nothing, towards the setting; a restart begins at the setting. A gap that persists is Loki's `grpc_server_max_recv_msg_size` sitting below what the configuration assumes: raise it in Loki, or lower `max_push_bytes` to match, so that no push is refused in the first place. The lowest ceiling across the selected nodes is drawn.\n\nA cluster with no Loki sink draws nothing.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3306,7 +3327,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (sink) (rate(logagent_sink_dropped_total{node=~\"$node\"}[$__rate_interval]))\n  and on (sink) sum by (sink) (logagent_es_bulks_total{node=~\"$node\"})",
+          "expr": "sum by (sink) (rate(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__rate_interval]))\n  and on (sink) sum by (sink) (logagent_es_bulks_total{node=~\"$node\"})",
           "legendFormat": "dropped \u00b7 {{sink}}"
         }
       ],
@@ -3426,7 +3447,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (sink) (rate(logagent_sink_dropped_total{node=~\"$node\"}[$__rate_interval]))\n  and on (sink) sum by (sink) (logagent_otlp_exports_total{node=~\"$node\"})",
+          "expr": "sum by (sink) (rate(logagent_sink_dropped_total{reason!=\"shutdown\",node=~\"$node\"}[$__rate_interval]))\n  and on (sink) sum by (sink) (logagent_otlp_exports_total{node=~\"$node\"})",
           "legendFormat": "dropped \u00b7 {{sink}}"
         }
       ],
@@ -3613,7 +3634,7 @@
     {
       "type": "timeseries",
       "title": "Lines parsed as text",
-      "description": "Lines a text rule recognised -- logfmt, Istio's own tab-separated format, or an Envoy access log -- and lifted into fields. This is where an istio-proxy sidecar's output belongs, and where a rule that has quietly stopped matching shows up as a line falling to zero.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
+      "description": "Lines a text rule recognised -- logfmt, an Envoy or nginx access log, klog, any of the formats `parse.text` names -- and lifted into fields. This is where an istio-proxy sidecar's output belongs, and where a rule that has quietly stopped matching shows up as a line falling to zero.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4215,7 +4236,7 @@
     {
       "type": "timeseries",
       "title": "Files by state",
-      "description": "Tracked, ruled out by a filter, held back unread until something can decide about them -- the pod metadata a filter needs, or after a restart the control plane's rules -- and discarded by the routing rules.\n\nThe last two look alike from outside the agent and are not the same thing. *Ruled out by a filter* is input.include/exclude: the file is not this agent's to read and it was never opened. *Discarded by the rules* is a file the agent would read, whose every record the route table then throws away -- a `sinks: none` annotation, or an explicit drop rule that nothing later in the table can rescue. Reading it would be work whose entire output is discarded, so it is not read.\n\nBoth are deliberate, so neither is an error. But a container that stopped arriving unexpectedly is one of these two, and this is the panel that says which.\n\n*Held after rotation* are rotated or deleted files still open because a sink has not taken everything in them. Each counts against `input.max_open_files`.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Tracked, ruled out by a filter, held back unread until something can decide about them -- the pod metadata a filter needs, or after a restart the control plane's rules -- and discarded by the routing rules.\n\n*Filtered out* and *discarded by the rules* look alike from outside the agent and are not the same thing. *Filtered out* is input.include/exclude: the file is not this agent's to read and it was never opened. *Discarded by the rules* is a file the agent would read, whose every record the route table then throws away -- a `sinks: none` annotation, or an explicit drop rule that nothing later in the table can rescue. Reading it would be work whose entire output is discarded, so it is not read.\n\nBoth are deliberate, so neither is an error. But a container that stopped arriving unexpectedly is one of these two, and this is the panel that says which.\n\n*Held after rotation* are rotated or deleted files still open because a sink has not taken everything in them. Each counts against `input.max_open_files`.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4408,7 +4429,7 @@
     {
       "type": "timeseries",
       "title": "File problems",
-      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n\"Truncated under us\" and \"shorter than its position\" are the same event seen from either side of a restart: a file that lost bytes it had already given us. The second one is the node losing writes -- an unclean shutdown, most often -- and not the agent losing records, which is why it sits beside a drop rate that stays flat.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches. \"Read errors\" are reads the kernel failed, a disk or a filesystem in trouble, and the agent's log names the file.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n\"Truncated under us\" is a file that lost bytes it had already given us, while the agent was reading it. The same found by a start, a file shorter than its position, is counted as the agent starts and is in *What a start found, in files* below.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4464,15 +4485,6 @@
           },
           "expr": "sum(rate(logagent_file_truncations_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "truncated under us"
-        },
-        {
-          "refId": "F",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum(rate(logagent_file_shrinks_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "shorter than its position"
         },
         {
           "refId": "G",
@@ -4612,21 +4624,6 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "shorter than its position"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#008300"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
               "options": "stopped by a filter"
             },
             "properties": [
@@ -4672,7 +4669,7 @@
     {
       "type": "timeseries",
       "title": "File discovery",
-      "description": "How files are found and let go.\n\nThe watcher learns about a file two ways: inotify tells it, or a scan finds it. inotify is the fast path and the scan is the safety net -- events can be missed under load, and the interval scan is what makes that recoverable rather than permanent. A node where *found by a scan* is not near zero is a node where inotify is not keeping up, which is usually fs.inotify.max_user_watches.\n\n*Discovered* and *retired* should balance over time on a cluster whose pod count is steady. Discovery permanently ahead of retirement means files are being tracked and never let go.\n\n_Per agent._\n\nThe `scans` line is a heartbeat by construction: one tick per `input.scan_interval` whether or not anything is found. Its level is the configuration; its stopping is the signal.",
+      "description": "How files are found and let go.\n\nThe watcher learns about a file two ways: inotify tells it, or a scan of the tree finds it. inotify is the fast path and the scan is the safety net -- events can be missed under load, and the scan is what makes that recoverable rather than permanent.\n\n*Discovered* and *retired* should balance over time on a cluster whose pod count is steady. Discovery permanently ahead of retirement means files are being tracked and never let go.\n\n`scans` counts every look at the whole tree: one per `input.scan_interval`, which is its floor, and one more for a change inotify reports in a directory, for its queue overflowing, and for rules or pod metadata arriving. It rises with pod churn; its stopping is the signal.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5034,7 +5031,7 @@
     {
       "type": "timeseries",
       "title": "Positions that could not be written",
-      "description": "Times the positions file, or a document kept beside it -- the pushed overrides and app configuration, the pod metadata -- could not be written, or at startup read, by agent.\n\nDelivery goes on, but a restart then reads every file from the last position that was written and sends again what was delivered since. A full disk, or a read-only or missing directory; the agent's log names the file. `LogagentPositionsNotWritten` reads this. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Times the positions file, or a document kept beside it -- the pushed overrides and app configuration, the pod metadata -- could not be written, by agent. One that could not be read as the agent started is counted too, before anything has scraped it, and no rate draws that: a start without its positions is in *What a start found, in files*.\n\nDelivery goes on, but a restart then reads every file from the last position that was written and sends again what was delivered since. A full disk, or a read-only or missing directory; the agent's log names the file. `LogagentPositionsNotWritten` reads this. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5303,7 +5300,7 @@
     {
       "type": "timeseries",
       "title": "What a start found, in files",
-      "description": "The same, counted in files: how many rotated files were caught up on, how many were read again from their first byte, and how many were gone with lines not delivered.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "The same, counted in files: how many rotated files were caught up on, how many were read again from their first byte, how many were gone with lines not delivered, and how many were shorter than the position kept for them: bytes that had been delivered and are in the file no more, which is the node losing writes -- an unclean shutdown, most often -- and no record lost.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5341,6 +5338,15 @@
           },
           "expr": "sum(logagent_files_gone_undelivered_total{node=~\"$node\"})",
           "legendFormat": "gone undelivered"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(logagent_file_shrinks_total{node=~\"$node\"})",
+          "legendFormat": "shorter than its position"
         }
       ],
       "fieldConfig": {
@@ -5455,6 +5461,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "shorter than its position"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
                 }
               }
             ]
@@ -5797,7 +5818,7 @@
       },
       "options": {
         "legend": {
-          "showLegend": false,
+          "showLegend": true,
           "displayMode": "list",
           "placement": "bottom",
           "calcs": []
@@ -5811,7 +5832,7 @@
     {
       "type": "timeseries",
       "title": "Enrichment staleness",
-      "description": "How long since anything confirmed a cache the agents enrich from, for the process worst off at each of three hops. Zero is healthy; the watch asks for bookmarks and the apiserver sends about one a minute whether or not pods change, so this stays near zero on a quiet cluster too.\n\n**This is the panel a counter cannot replace.** `logagent_k8s_errors_total` says a request failed; it cannot say the pod cache has been wrong for half an hour, which is the thing worth waking up for. It happened: an apiserver that went unreachable, a control plane that retried correctly for thirty minutes, and every pod created in that window reaching the sinks with no labels at all.\n\nThe three lines are the three hops that can go stale independently -- a control plane's pod watch, its LogConfig watch, and an agent's subscription to it. Each line is the worst of its processes, and choosing a node under *Node* shows that node's own. Past five minutes is the alert; see LogagentEnrichmentStale.",
+      "description": "How long since anything confirmed a cache the agents enrich from, for the process worst off at each of four. Zero is healthy; the watch asks for bookmarks and the apiserver sends about one a minute whether or not pods change, so this stays near zero on a quiet cluster too.\n\n**This is the panel a counter cannot replace.** `logagent_k8s_errors_total` says a request failed; it cannot say the pod cache has been wrong for half an hour, which is the thing worth waking up for: an apiserver gone unreachable, a control plane that retries correctly for as long, and every pod created in that time reaching the sinks with no labels at all.\n\nThe four lines are the caches that can go stale independently -- the pod watch, the namespace watch that `enrich.kubernetes.namespaces` adds to it, a control plane's LogConfig watch, and an agent's subscription to a control plane. Each line is the worst of its processes, and choosing a node under *Node* shows that node's own, but for the LogConfig watch, which is the control plane's. Past five minutes each has its alert: `LogagentEnrichmentStale`, `LogagentNamespacesNotRead`, `LogagentLogConfigStale` and `LogagentControlPlaneStale`.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5849,6 +5870,15 @@
           },
           "expr": "max(logagent_cp_client_stale_seconds{node=~\"$node\"})",
           "legendFormat": "agents' subscription"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(logagent_k8s_namespace_stale_seconds{node=~\"$node\"})",
+          "legendFormat": "namespace watch"
         }
       ],
       "fieldConfig": {
@@ -5941,6 +5971,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "namespace watch"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
                 }
               }
             ]
@@ -6295,7 +6340,7 @@
     {
       "type": "stat",
       "title": "Subscription churn",
-      "description": "Counted over whatever time range the dashboard is showing, because an agent subscribes once and then stays -- a per-second rate of that reads zero almost always.\n\n**Accepted** climbing steadily means agents are reconnecting: a replica restarting, or subscribers being dropped and coming back. **Refused** is expected briefly while a replica does its first list, since it answers 503 rather than telling agents their node has no pods; sustained refusals mean a bad shared secret, or a peer whose address matches no pod. **Dropped** means a subscriber fell behind its buffer and was cut.",
+      "description": "Counted over whatever time range the dashboard is showing, because an agent subscribes once and then stays -- a per-second rate of that reads zero almost always.\n\n**Accepted** climbing steadily means agents are reconnecting: a replica restarting, or subscribers being dropped and coming back. **Refused** is expected in small numbers: an agent that starts asks before the control plane has seen its pod and is refused once, and a replica refuses everyone while it does its first list, since it answers 503 rather than telling agents their node has no pods. Refusals that go on are a bad shared secret, a peer whose address matches no pod, or `control_plane.max_subscribers` reached; `LogagentControlPlaneRefusing` is the alert. **Dropped** means a subscriber fell behind its buffer and was cut.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -6360,30 +6405,6 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "refused"
-            },
-            "properties": [
-              {
-                "id": "thresholds",
-                "value": {
-                  "mode": "absolute",
-                  "steps": [
-                    {
-                      "color": "#2f9e44",
-                      "value": null
-                    },
-                    {
-                      "color": "#d95926",
-                      "value": 1
-                    }
-                  ]
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
               "options": "dropped"
             },
             "properties": [
@@ -6443,7 +6464,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_cp_client_connected)",
+          "expr": "sum(logagent_cp_client_connected{node=~\"$node\"})",
           "legendFormat": "connected"
         },
         {
@@ -6452,7 +6473,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_cp_client_synced)",
+          "expr": "sum(logagent_cp_client_synced{node=~\"$node\"})",
           "legendFormat": "synced"
         }
       ],
@@ -6563,7 +6584,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(logagent_cp_client_stale_seconds)",
+          "expr": "max(logagent_cp_client_stale_seconds{node=~\"$node\"})",
           "legendFormat": "worst agent"
         },
         {
@@ -6572,7 +6593,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "avg(logagent_cp_client_stale_seconds)",
+          "expr": "avg(logagent_cp_client_stale_seconds{node=~\"$node\"})",
           "legendFormat": "average"
         }
       ],
@@ -6809,7 +6830,7 @@
     {
       "type": "timeseries",
       "title": "Fan-out",
-      "description": "Pod changes the replicas pass on to their subscribers, counted before fan-out. It does not move for the status churn the cache filters out, which is most of what an apiserver sends.",
+      "description": "Pod changes the replicas pass on to their subscribers, counted before fan-out and summed over the replicas: a change is counted once for each replica that passes it on. It does not move for the status churn the cache filters out, which is most of what an apiserver sends.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -7129,7 +7150,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_overlay_rules",
+          "expr": "logagent_overlay_rules{node=~\"$node\"}",
           "legendFormat": "{{pod}}"
         }
       ],
@@ -7209,7 +7230,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pod) (rate(logagent_overlay_matched_total[$__rate_interval]))",
+          "expr": "sum by (pod) (rate(logagent_overlay_matched_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "{{pod}}"
         }
       ],
@@ -7289,7 +7310,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pod) (rate(logagent_overlay_errors_total[$__rate_interval])) * 3600",
+          "expr": "sum by (pod) (rate(logagent_overlay_errors_total{node=~\"$node\"}[$__rate_interval])) * 3600",
           "legendFormat": "{{pod}}"
         }
       ],
@@ -7997,7 +8018,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_logconfig_rules",
+          "expr": "logagent_logconfig_rules{node=~\"$node\"}",
           "legendFormat": "{{pod}} \u00b7 {{section}}"
         },
         {
@@ -8006,7 +8027,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_logconfig_resources_left_out > 0",
+          "expr": "logagent_logconfig_resources_left_out{node=~\"$node\"} > 0",
           "legendFormat": "{{pod}} \u00b7 left out"
         }
       ],
@@ -8543,8 +8564,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(logagent_files_retired_collect_total{node=~\"$node\"}[$__range]))",
-          "legendFormat": "stopped in range"
+          "expr": "sum(increase(logagent_files_retired_collect_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "stopped"
         }
       ],
       "fieldConfig": {
@@ -8752,7 +8773,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count by (version) (logagent_build_info)",
+          "expr": "count by (version) (logagent_build_info{node=~\"$node\"})",
           "legendFormat": "{{version}}",
           "instant": true
         },
@@ -8933,7 +8954,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "description": "Resident set against what the undelivered records themselves account for; the gap between a pod's two lines is everything else that process holds.\n\n**One pair of lines per process, control plane included.** The working set beside this panel is what Kubernetes charges; resident is what the process touches, and it is the number the fragmentation work in this repo was measured by.\n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Resident set against what the undelivered records themselves account for; the gap between a pod's two lines is everything else that process holds.\n\n**One pair of lines per agent**, and the first of them for a control plane, which queues no records. The working set beside this panel is what Kubernetes charges; resident is what the process touches, and it is the number fragmentation moves.\n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -9038,7 +9059,7 @@
     {
       "type": "timeseries",
       "title": "Memory, as Kubernetes sees it",
-      "description": "The meter Kubernetes actually reads: the cgroup working set -- usage minus reclaimable file pages -- which is what `kubectl top`, k9s, `requests` and the OOM killer reason about. The agent computes it from its own cgroup files; cAdvisor's reading of the identical quantity is drawn beside it, and each pair should sit on top of each other, ten seconds of kubelet staleness apart.\n\n**One pair of lines per process, control plane included** -- the replicas run the same binary on a bigger job (a cluster's pod cache instead of a node's), so their lines sit well above the DaemonSet agents'. An aggregate here once made a control-plane reading look like an agent's.\n\nThe gap to the *resident* line in the panel beside is file-backed pages: RSS counts every mapped page, including binary text and shared libraries whose page-cache charge landed on whichever cgroup faulted them first -- in this cluster the build container, since the agent runs off the /work mount.",
+      "description": "The meter Kubernetes actually reads: the cgroup working set -- usage minus reclaimable file pages -- which is what `kubectl top`, k9s, `requests` and the OOM killer reason about. The agent computes it from its own cgroup files; cAdvisor's reading of the identical quantity is drawn beside it, and each pair should sit on top of each other, ten seconds of kubelet staleness apart.\n\n**One pair of lines per process, control plane included** -- the replicas run the same binary on a bigger job (a cluster's pod cache instead of a node's), so their lines sit well above the DaemonSet agents'.\n\nThe gap to the resident line of *Memory* beside this is file-backed pages: RSS counts every mapped page, binary text and shared libraries among them, whose page-cache charge lands on whichever cgroup faulted them first.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -9061,7 +9082,7 @@
         },
         {
           "refId": "B",
-          "expr": "max by (pod) (container_memory_working_set_bytes{container=\"logagent\"})",
+          "expr": "max by (pod) (container_memory_working_set_bytes{container=\"logagent\"} and on (pod) logagent_cgroup_working_set_bytes{node=~\"$node\"})",
           "legendFormat": "{{pod}} (cAdvisor)",
           "datasource": {
             "type": "prometheus",
@@ -9161,7 +9182,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) (logagent_heap_bytes{state=\"in_use\", node=~\"$node\"})",
+          "expr": "max by (role) (logagent_heap_bytes{state=\"in_use\",node=~\"$node\"} and on (pod) topk by (role) (1, sum by (role, pod) (logagent_heap_bytes{node=~\"$node\"})))",
           "legendFormat": "in use \u00b7 {{role}}"
         },
         {
@@ -9170,7 +9191,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) (logagent_heap_bytes{state=\"free\", node=~\"$node\"})",
+          "expr": "max by (role) (logagent_heap_bytes{state=\"free\",node=~\"$node\"} and on (pod) topk by (role) (1, sum by (role, pod) (logagent_heap_bytes{node=~\"$node\"})))",
           "legendFormat": "free in heap \u00b7 {{role}}"
         },
         {
@@ -9179,7 +9200,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) (logagent_heap_bytes{state=\"mmapped\", node=~\"$node\"})",
+          "expr": "max by (role) (logagent_heap_bytes{state=\"mmapped\",node=~\"$node\"} and on (pod) topk by (role) (1, sum by (role, pod) (logagent_heap_bytes{node=~\"$node\"})))",
           "legendFormat": "mmapped \u00b7 {{role}}"
         }
       ],
@@ -9460,7 +9481,7 @@
     {
       "type": "timeseries",
       "title": "Allocations outstanding",
-      "description": "Allocations made and not yet freed, as a count of blocks rather than bytes, for the heaviest process of each role.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nPer process, and deliberately. Summed across a fleet this is a number that steps on every rollout, dilutes one leaking process among its healthy neighbours, and reads as though a single agent held all of it: eight processes at four hundred blocks each look exactly like one process at three and a half thousand.\n\nResizes are deliberately not in this number: a realloc that grows a buffer in place is not a new block.",
+      "description": "Allocations made and not yet freed, as a count of blocks rather than bytes, for the heaviest process of each role.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nPer process, and deliberately. Summed across a fleet this is a number that steps on every rollout, dilutes one leaking process among its healthy neighbours, and reads as though a single agent held all of it: eight processes at four hundred blocks each look exactly like one process at three thousand two hundred.\n\nResizes are deliberately not in this number: a realloc that grows a buffer in place is not a new block.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -10305,7 +10326,7 @@
     {
       "type": "timeseries",
       "title": "Process not running",
-      "description": "Milliseconds per second the process was not running when it expected to be, counted in gaps of more than a second: stopped, frozen, or given no CPU.\n\nZero on a healthy node; height here is the node's trouble before it is the agent's. `LogagentStalled` reads this.\n\n_Per process: agents and control plane._",
+      "description": "Milliseconds per second a process was not running when it expected to be, counted in gaps of more than a second: stopped, frozen, or given no CPU. A line for each process that was.\n\nEmpty on a healthy node; height here is the node's trouble before it is the agent's. `LogagentStalled` reads this.\n\n_Per process: agents and control plane._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -10323,8 +10344,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_loop_stalled_ms_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "not running"
+          "expr": "sum by (pod) (rate(logagent_loop_stalled_ms_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "legendFormat": "{{pod}}"
         }
       ],
       "fieldConfig": {
@@ -10355,7 +10376,7 @@
             "axisSoftMax": 1
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -10365,36 +10386,21 @@
                 "value": null
               }
             ]
-          }
+          },
+          "noValue": "None"
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "not running"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#d95926"
-                }
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "options": {
         "legend": {
-          "showLegend": false,
+          "showLegend": true,
           "displayMode": "list",
           "placement": "bottom",
           "calcs": []
         },
         "tooltip": {
-          "mode": "single",
-          "sort": "none"
+          "mode": "multi",
+          "sort": "desc"
         }
       },
       "id": 913
@@ -10514,7 +10520,7 @@
     {
       "type": "timeseries",
       "title": "Event loop blocked in DNS",
-      "description": "Milliseconds per second the event loop spent inside getaddrinfo itself. Lookups are made on the resolver's thread, off the loop, so this is above zero only where that thread could not make one -- and then it is the agent not reading while it waits on a resolver.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Milliseconds per second a process's event loop spent inside getaddrinfo itself, a line for each process that spent any. Lookups are made on the resolver's thread, off the loop, so this is above zero only where that thread could not make one -- and then it is the agent not reading while it waits on a resolver. Empty is the good state.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -10528,8 +10534,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(logagent_dns_block_ms_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "blocked",
+          "expr": "sum by (pod) (rate(logagent_dns_block_ms_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "legendFormat": "{{pod}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -10564,7 +10570,7 @@
             "axisSoftMax": 1
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -10574,43 +10580,28 @@
                 "value": null
               }
             ]
-          }
+          },
+          "noValue": "None"
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "blocked"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#d95926"
-                }
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "options": {
         "legend": {
-          "showLegend": false,
+          "showLegend": true,
           "displayMode": "list",
           "placement": "bottom",
           "calcs": []
         },
         "tooltip": {
-          "mode": "single",
-          "sort": "none"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
     {
       "type": "timeseries",
       "title": "DNS lookups",
-      "description": "Name lookups per second, made on the resolver's thread: one for each connection that needs an address, to a destination or to the control plane, and none while connections stay open. A steady rate is connections that do not last.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Name lookups per second, one for each connection that needs an address, to a destination or to the control plane, and none while connections stay open; by how each was answered. `miss` asked the resolver, on its own thread, and `error` is the resolver failing; `hit` and `negative` are what an earlier answer said, an address or that there is none, and ask nobody. A steady rate is connections that do not last.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -10628,8 +10619,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_dns_lookups_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "lookups"
+          "expr": "sum by (result) (rate(logagent_dns_lookups_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{result}}"
         }
       ],
       "fieldConfig": {
@@ -10676,7 +10667,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "lookups"
+              "options": "miss"
             },
             "properties": [
               {
@@ -10687,19 +10678,64 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hit"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "negative"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "error"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
           }
         ]
       },
       "options": {
         "legend": {
-          "showLegend": false,
+          "showLegend": true,
           "displayMode": "list",
           "placement": "bottom",
           "calcs": []
         },
         "tooltip": {
-          "mode": "single",
-          "sort": "none"
+          "mode": "multi",
+          "sort": "desc"
         }
       },
       "id": 930
