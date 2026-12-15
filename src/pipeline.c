@@ -1511,6 +1511,12 @@ bool pipeline_emit(void *ud, const entry *e)
                                 &pl.keys_plain);
         pl.field_count = in.field_count;
     }
+    /* A line nothing was lifted from has its text and nothing else. A field
+     * a rule set beside it is not that text written out again, and a sink
+     * that leaves out a body its fields repeat (OTLP's body: message) is
+     * told so: the fields are not the whole line. */
+    if (lifted == 0 && pl.field_count > 0)
+        pl.lift_incomplete = true;
     /* The pod's own answer stands in for the table's, whatever the table
      * would have said -- a rule that drops, a rule that delivers, or no rule
      * at all. That is what pipeline_routes_nowhere() promises about a file

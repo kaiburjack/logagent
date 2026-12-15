@@ -31522,6 +31522,7 @@ static void scenario_otlp_body_message(void)
         env_stop(&e);
         it_stub_stop(&stub);
         free(log);
+        env_done(&e);
         return;
     }
 
@@ -31559,6 +31560,74 @@ static void scenario_otlp_body_message(void)
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
+    env_done(&e);
+}
+
+/* The same where a rule gives every record a field. A line nothing
+ * recognised has its text and nothing else, and the field a rule set beside
+ * it is not that text written out again: the body stays. A line lifted
+ * whole into fields is still those fields, with the rule's among them, and
+ * one a rule removed a field from is sent as what is left of it -- its text
+ * would carry what the rule took out. */
+static void scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port,
+                "    batch_timeout: 1s\n    compression: none\n    body: message\n"
+                "edit:\n"
+                "  - set: { team: payments }\n"
+                "    remove: [card_hint]\n");
+    env_start_config(&e);
+
+    static const char LINES[] =
+        "2026-01-01T00:00:00.000000000Z stdout F not json at all\n"
+        "2026-01-01T00:00:01.000000000Z stdout F {\"status\":\"200\",\"method\":\"GET\"}\n"
+        "2026-01-01T00:00:02.000000000Z stdout F {\"status\":\"200\",\"card_hint\":\"4242\"}\n";
+    it_append(log, LINES, sizeof(LINES) - 1);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+
+    pb_field resource, scope_logs, rec, f, sv;
+    if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
+        test_failf(__FILE__, __LINE__, "no request to read");
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+        return;
+    }
+    CHECK_U64(ot_record_count(&scope_logs), 3);
+
+    CHECK(ot_record(&scope_logs, 0, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "team", &f));
+    CHECK(pb_str_is(&f, "payments"));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+    CHECK(pb_str_is(&sv, "not json at all"));
+
+    CHECK(ot_record(&scope_logs, 1, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "method", &f));
+    CHECK(pb_str_is(&f, "GET"));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "team", &f));
+
+    CHECK(ot_record(&scope_logs, 2, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "status", &f));
+    CHECK(!ot_attr(rec.data, rec.len, OT_ATTRS, "card_hint", &f));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
 }
 
 /* A partial success is final: the refused records are counted as dropped and
@@ -36148,6 +36217,8 @@ int main(int argc, char **argv)
     test_run("sinks share one stream window", scenario_sinks_share_one_stream_window);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("otlp sink body message keeps a line a rule gave a field",
+             scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field);
     test_run("cloud logging lifts the structured-logging members",
              scenario_gcp_lifts_structured_logging_members);
     test_run("cloud logging application labels that sanitise alike",
