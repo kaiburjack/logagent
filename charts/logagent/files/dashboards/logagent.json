@@ -5060,7 +5060,7 @@
     {
       "type": "timeseries",
       "title": "File problems",
-      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches. \"Read errors\" are reads the kernel failed, a disk or a filesystem in trouble, and the agent's log names the file.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n\"Truncated under us\" is a file that lost bytes it had already given us, while the agent was reading it. The same found by a start, a file shorter than its position, is counted as the agent starts and is in *What a start found, in files* below.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches. \"Read errors\" are reads the kernel failed, a disk or a filesystem in trouble, and the agent's log names the file.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n\"Truncated under us\" is a file that lost bytes it had already given us, while the agent was reading it. The same found by a start, a file shorter than its position, is counted as the agent starts and is in *Restart recovery, files* below.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5662,7 +5662,7 @@
     {
       "type": "timeseries",
       "title": "Positions that could not be written",
-      "description": "Times the positions file, or a document kept beside it -- the pushed overrides and app configuration, the pod metadata -- could not be written, by agent. One that could not be read as the agent started is counted too, before anything has scraped it, and no rate draws that: a start without its positions is in *What a start found, in files*.\n\nDelivery goes on, but a restart then reads every file from the last position that was written and sends again what was delivered since. A full disk, or a read-only or missing directory; the agent's log names the file. `LogagentPositionsNotWritten` reads this. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Times the positions file, or a document kept beside it -- the pushed overrides and app configuration, the pod metadata -- could not be written, by agent. One that could not be read as the agent started is counted too, before anything has scraped it, and no rate draws that: a start without its positions is in *Restart recovery, files*.\n\nDelivery goes on, but a restart then reads every file from the last position that was written and sends again what was delivered since. A full disk, or a read-only or missing directory; the agent's log names the file. `LogagentPositionsNotWritten` reads this. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -6298,7 +6298,7 @@
     },
     {
       "type": "row",
-      "title": "What a start found",
+      "title": "Restart recovery",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -6310,8 +6310,8 @@
     },
     {
       "type": "timeseries",
-      "title": "What a start found, in bytes",
-      "description": "Since each agent's start, so a line steps when an agent starts and finds something, and falls back when that agent is replaced.\n\n`caught up` -- rotated files nobody was reading, with lines not delivered: read under the rotated name (`plain`) or out of the kubelet's compressed copy (`compressed`). This is the restart working: what it would have lost without them.\n\n`read again` -- files read from their first byte on a node that had positions. `another_file`: the position was taken from another file than the one found. `no_positions`: the positions file could not be read at that start, and every file on the node is read again -- what was delivered before is delivered twice.\n\n`gone undelivered` -- files deleted while no agent ran, in no rotated or compressed copy, that held more than had been delivered of them. Those lines are lost, and it is the least that were: what a container wrote after the agent's last look is not known.\n\nFlat at zero is a fleet whose restarts read on where they stopped.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "title": "Restart recovery, bytes",
+      "description": "Since each agent's start, so a line steps when an agent starts and finds something, and falls back when that agent is replaced.\n\n`caught up` -- rotated files nobody was reading, with lines not delivered: read under the rotated name (`rotated file`) or out of the kubelet's `.gz` copy (`compressed copy`). This is the restart working: what it would have lost without them.\n\n`read again` -- files read from their first byte on a node that had positions. `another_file`: the position was taken from another file than the one found. `no_positions`: the positions file could not be read at that start, and every file on the node is read again -- what was delivered before is delivered twice.\n\n`gone undelivered` -- files deleted while no agent ran, in no rotated or compressed copy, that held more than had been delivered of them. Those lines are lost, and it is the least that were: what a container wrote after the agent's last look is not known.\n\nFlat at zero is a fleet whose restarts read on where they stopped.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -6329,8 +6329,17 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (from) (logagent_rotated_bytes_read_total{node=~\"$node\"})",
-          "legendFormat": "caught up \u00b7 {{from}}"
+          "expr": "sum(logagent_rotated_bytes_read_total{from=\"plain\",node=~\"$node\"})",
+          "legendFormat": "caught up \u00b7 rotated file"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(logagent_rotated_bytes_read_total{from=\"compressed\",node=~\"$node\"})",
+          "legendFormat": "caught up \u00b7 compressed copy"
         },
         {
           "refId": "B",
@@ -6395,7 +6404,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "caught up \u00b7 plain"
+              "options": "caught up \u00b7 rotated file"
             },
             "properties": [
               {
@@ -6410,7 +6419,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "caught up \u00b7 compressed"
+              "options": "caught up \u00b7 compressed copy"
             },
             "properties": [
               {
@@ -6485,7 +6494,7 @@
     },
     {
       "type": "timeseries",
-      "title": "What a start found, in files",
+      "title": "Restart recovery, files",
       "description": "The same, counted in files: how many rotated files were caught up on, how many were read again from their first byte, how many were gone with lines not delivered, and how many were shorter than the position kept for them: bytes that had been delivered and are in the file no more, which is the node losing writes -- an unclean shutdown, most often -- and no record lost.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
@@ -6504,8 +6513,17 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (from) (logagent_rotated_files_read_total{node=~\"$node\"})",
-          "legendFormat": "caught up \u00b7 {{from}}"
+          "expr": "sum(logagent_rotated_files_read_total{from=\"plain\",node=~\"$node\"})",
+          "legendFormat": "caught up \u00b7 rotated file"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(logagent_rotated_files_read_total{from=\"compressed\",node=~\"$node\"})",
+          "legendFormat": "caught up \u00b7 compressed copy"
         },
         {
           "refId": "B",
@@ -6579,7 +6597,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "caught up \u00b7 plain"
+              "options": "caught up \u00b7 rotated file"
             },
             "properties": [
               {
@@ -6594,7 +6612,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "caught up \u00b7 compressed"
+              "options": "caught up \u00b7 compressed copy"
             },
             "properties": [
               {

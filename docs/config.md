@@ -3547,7 +3547,7 @@ reached in it, and the path it was last seen at. An offset is only written once 
 acknowledged the records below it, so everything a position covers has been delivered. A file
 that was longer than that when the positions were written has a second line, `seen`, with how
 long: what a later start goes by if the file is gone by then, see
-[What a start found](#what-a-start-found).
+[Restart recovery](#restart-recovery).
 
 Its directory has to be there when the agent starts, and the agent has to be able to write in
 it; the chart mounts one from the node. Otherwise the agent stops at once, before it reads
@@ -3742,7 +3742,7 @@ zero while the last write was complete, and otherwise the time since a write
 first left something unwritten -- what a restart now would read again, as a
 time.
 
-### What a start found
+### Restart recovery
 
 A restart that went as it should reads on where the run before stopped, and says nothing. What
 it found otherwise is counted, in files and in bytes, so that a rollout or a node that came back

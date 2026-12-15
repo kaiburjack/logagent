@@ -204,7 +204,7 @@
       "id": 3,
       "type": "stat",
       "title": "Lost unread",
-      "description": "Bytes of log files that were gone before the agents had delivered them, over the time range shown: deleted files given up unread because more was held than `input.max_deleted_bytes`, and files that vanished while no agent ran, found missing at a start within the range. **Anything but zero is a loss**; `LogagentBacklogAbandoned` and `LogagentLogsGoneUndelivered` are its alerts.\n\nThe *Files* and *What a start found* rows of the detailed dashboard say where.",
+      "description": "Bytes of log files that were gone before the agents had delivered them, over the time range shown: deleted files given up unread because more was held than `input.max_deleted_bytes`, and files that vanished while no agent ran, found missing at a start within the range. **Anything but zero is a loss**; `LogagentBacklogAbandoned` and `LogagentLogsGoneUndelivered` are its alerts.\n\nThe *Files* and *Restart recovery* rows of the detailed dashboard say where.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
