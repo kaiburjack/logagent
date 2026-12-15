@@ -2951,6 +2951,8 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     /* Zero is "not set", which the file cannot say: the least it can ask for
      * is INFLIGHT_PER_FILE_MIN. */
     c->input.inflight_per_file = 0;
+    c->text_hash               = fnv1a64(text, len);
+    c->text_len                = len;
 
     yaml_error yerr;
     yaml_node *root = yaml_parse(&c->arena, text, len, &yerr);

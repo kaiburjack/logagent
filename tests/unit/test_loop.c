@@ -449,6 +449,44 @@ static void test_a_wait_a_signal_ended_is_a_wait(void)
     CHECK_U64(loop_stalled_ms(l), 30000);
     CHECK_U64(loop_slow_turns(l, 0), 0);
     CHECK_U64(loop_slow_turns(l, 1), 0);
+    /* And a turn like the three around it. */
+    CHECK_U64(loop_turns(l), 4);
+    loop_free(l);
+}
+
+static void count_event(void *ud, uint32_t events)
+{
+    (void)events;
+    ++*(unsigned *)ud;
+}
+
+/* Each wait that ends is a turn of the loop, whatever ended it: its limit,
+ * a timer coming due, something to read. */
+static void test_turns_are_counted(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    CHECK_U64(loop_turns(l), 0);
+    CHECK(loop_run_once(l, 0) == 0);
+    CHECK_U64(loop_turns(l), 1);
+
+    CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)1) != nullptr);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(loop_turns(l), 2);
+
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    unsigned seen = 0;
+    CHECK(loop_add_fd(l, fds[0], EPOLLIN, count_event, &seen) == 0);
+    CHECK(write(fds[1], "x", 1) == 1);
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(seen, 1);
+    CHECK_U64(loop_turns(l), 3);
+    loop_del_fd(l, fds[0]);
+    close(fds[0]);
+    close(fds[1]);
     loop_free(l);
 }
 
@@ -465,4 +503,5 @@ void suite_loop(void)
     test_run("loop/a-long-stretch-between-waits-is-counted",
              test_a_long_stretch_between_waits_is_counted);
     test_run("loop/a-wait-a-signal-ended-is-a-wait", test_a_wait_a_signal_ended_is_a_wait);
+    test_run("loop/turns-are-counted", test_turns_are_counted);
 }

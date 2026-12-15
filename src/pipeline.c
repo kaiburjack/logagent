@@ -104,6 +104,10 @@ struct pipeline {
      * The families whose first label is "reason" carry all three. */
     metric_family *fam[PM_COUNT];
     metric        *self_skipped; /* about the agent, not about a workload */
+    /* And so are these: the edit rules in force, and the times they were
+     * made into a program (edits_for). */
+    metric *edit_rules;
+    metric *edit_programs;
 
     bool workload_labels;
 
@@ -582,6 +586,20 @@ pipeline *pipeline_new(void)
                        "Times the agent declined to collect its own container log.", nullptr),
         nullptr);
 
+    p->edit_rules = metrics_series(
+        metrics_define("logagent_edit_rules", METRIC_GAUGE,
+                       "Edit rules in force, from the configuration file.", nullptr),
+        nullptr);
+    p->edit_programs = metrics_series(
+        metrics_define("logagent_edit_programs_built_total", METRIC_COUNTER,
+                       "Times the edit rules were made into the program a file's records are "
+                       "run through: once for every file together while no rule asks about a "
+                       "pod, otherwise once for each file, and again when the rules change or "
+                       "what is known of its pod does. Rising with nothing changing is "
+                       "programs made over and over, which is what the rules then cost.",
+                       nullptr),
+        nullptr);
+
     /* What separates a control plane that reports what the fleet is doing
      * from one that hopes. An overlay can be accepted, held and displayed by
      * every agent and still match nothing -- a label that is spelled
@@ -657,6 +675,7 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->cfg        = cfg;
     p->sinks      = sinks;
     p->sink_count = sink_count;
+    metric_set(p->edit_rules, cfg->edit.count);
 
     /* Whether any configured text rule reads pod metadata: the parser memo's
      * meta generation and the accept-time deferral are both gated on it. */
@@ -1227,6 +1246,7 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
             p->edit_common_steps =
                 edits_kept(p, edit_program(t, &NO_POD, &p->meta, &p->edit_work), &p->edit_common,
                            &p->edit_common_room);
+            metric_inc(p->edit_programs);
         }
         /* What the file had of its own, under rules that named pods. */
         if (src->edit_room) {
@@ -1243,6 +1263,7 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
         src->edit_steps = edits_kept(p, edit_program(t, &src->pod, &p->meta, &p->edit_work),
                                      &src->edit, &src->edit_room);
         source_edit_made(src, &p->meta, p->edit_work.asked_pod);
+        metric_inc(p->edit_programs);
     }
     *steps = src->edit_steps;
     return src->edit;

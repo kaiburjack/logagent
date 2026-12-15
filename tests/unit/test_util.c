@@ -1,8 +1,10 @@
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "suites.h"
 #include "test.h"
 #include "util.h"
@@ -1622,6 +1624,74 @@ static void test_mem_find(void)
     CHECK(mem_find(longer + 1, 'a', 0) == nullptr);
 }
 
+/* FNV-1a, 64 bits, against the vectors its authors publish: what a text is
+ * told by must be the same number on every machine that reads it. */
+static void test_fnv1a64_vectors(void)
+{
+    CHECK_U64(fnv1a64("", 0), UINT64_C(0xcbf29ce484222325));
+    CHECK_U64(fnv1a64("a", 1), UINT64_C(0xaf63dc4c8601ec8c));
+    CHECK_U64(fnv1a64("foobar", 6), UINT64_C(0x85944171f73967e8));
+    /* Every byte counts, the last and a zero among them. */
+    CHECK(fnv1a64("foobar", 5) != fnv1a64("foobar", 6));
+    CHECK(fnv1a64("a\0b", 3) != fnv1a64("a\0c", 3));
+}
+
+/* What the agent says of itself is counted by level, whether the line was
+ * written or the rate limiter dropped it: a flood of errors reads as its own
+ * rate, not as the limiter's hundred a second. What is below the level in
+ * force is not said, and not counted. */
+static void test_log_messages_are_counted_by_level(void)
+{
+    /* The lines themselves are nothing this test reads. */
+    int keep = dup(STDERR_FILENO);
+    int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    CHECK(keep >= 0 && null >= 0);
+    if (keep < 0 || null < 0)
+        return;
+    fflush(stderr);
+    CHECK(dup2(null, STDERR_FILENO) >= 0);
+
+    log_level was = log_get_level();
+    log_set_level(LOG_INFO);
+    uint64_t e = log_said_count(LOG_ERROR), w = log_said_count(LOG_WARN);
+    uint64_t i = log_said_count(LOG_INFO), d = log_said_count(LOG_DEBUG);
+    log_warn("counted as a warning");
+    log_info("counted as information");
+    log_info("and again");
+    log_debug("below the level, and not said");
+    uint64_t dropped = log_suppressed_count();
+    for (unsigned k = 0; k < 400; k++)
+        log_error("flood %u", k);
+    uint64_t e2 = log_said_count(LOG_ERROR), w2 = log_said_count(LOG_WARN);
+    uint64_t i2 = log_said_count(LOG_INFO), d2 = log_said_count(LOG_DEBUG);
+    uint64_t dropped2 = log_suppressed_count();
+    log_set_level(LOG_DEBUG);
+    log_msg(LOG_DEBUG, "said once the level allows it");
+    uint64_t d3 = log_said_count(LOG_DEBUG);
+    /* And one that the level does not allow is not counted, whoever asks. */
+    log_set_level(LOG_WARN);
+    log_info("below the level");
+    log_msg(LOG_DEBUG, "and so is this");
+    uint64_t i3 = log_said_count(LOG_INFO), d4 = log_said_count(LOG_DEBUG);
+    log_set_level(was);
+
+    CHECK(dup2(keep, STDERR_FILENO) >= 0);
+    close(keep);
+    close(null);
+
+    CHECK_U64(w2, w + 1);
+    CHECK_U64(i2, i + 2);
+    CHECK_U64(d2, d);
+    CHECK_U64(e2, e + 400);
+    /* The burst is two hundred: the rest of the flood was dropped, and
+     * counted all the same. */
+    CHECK(dropped2 >= dropped + 150);
+    CHECK_U64(d3, d + 1);
+    CHECK_U64(i3, i2);
+    CHECK_U64(d4, d3);
+    CHECK_U64(log_said_count((log_level)99), 0);
+}
+
 void suite_util(void)
 {
     test_run("base64/decode", test_base64_decode);
@@ -1646,6 +1716,8 @@ void suite_util(void)
     test_run("util/u64-decimal", test_u64_decimal);
     test_run("util/u64-decimal-every-width", test_u64_decimal_every_width);
     test_run("util/token-file-read", test_token_file_read);
+    test_run("util/log-messages-are-counted-by-level", test_log_messages_are_counted_by_level);
+    test_run("util/fnv1a64-vectors", test_fnv1a64_vectors);
     test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
     test_run("glob", test_glob);

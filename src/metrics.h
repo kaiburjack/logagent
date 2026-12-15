@@ -106,6 +106,14 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
 void   metrics_keep(const char *const *values, unsigned count);
 size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace);
 
+/* The series the registry holds, and the times one was asked for and could
+ * not be made because the table of series or the pool of label values was
+ * full. A count the second has moved by is counters that are not being kept:
+ * the caller got nullptr, which every mutator takes, and nothing else says
+ * so but one line in the log. Both since metrics_reset(). */
+size_t   metrics_series_held(void);
+uint64_t metrics_series_refused(void);
+
 /* Counters are exported modulo this.
  *
  * Prometheus stores every sample as a float64, whose mantissa is 53 bits: it

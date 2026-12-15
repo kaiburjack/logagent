@@ -30,6 +30,13 @@ LA_PRINTF(2, 3) void log_msg(log_level level, const char *fmt, ...);
  * main so that a suppressed flood is still visible from outside. */
 uint64_t log_suppressed_count(void);
 
+/* Messages said at a level since start, those the rate limiter dropped
+ * included: an agent that is failing says so at a rate, and the limiter
+ * would otherwise make every flood look like a hundred a second. A message
+ * below the level in force is not said and not counted, nor is the
+ * limiter's own notice of what it dropped. */
+uint64_t log_said_count(log_level level);
+
 /* Releases the internal line buffer. Only useful for leak-clean shutdowns. */
 void log_shutdown(void);
 

@@ -839,6 +839,14 @@ static bool two_digits(const char *s, int *out)
     return true;
 }
 
+uint64_t fnv1a64(const void *data, size_t len)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = data, *end = p + len; p < end; p++)
+        h = (h ^ *p) * UINT64_C(1099511628211);
+    return h;
+}
+
 int days_in_month(int y, int m)
 {
     static const int dm[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };

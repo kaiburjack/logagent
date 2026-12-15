@@ -5,7 +5,10 @@
 
 #include "log.h"
 
-static constexpr int METRICS_MAX_FAMILIES = 128;
+/* Every family the source defines, the agent's and the control plane's
+ * together, with room over: scripts/metrics-doc.py counts them and fails
+ * when they no longer fit. */
+static constexpr int METRICS_MAX_FAMILIES = 256;
 
 /* Enough for the fixed metric set several times over, which is what the
  * workload dimension needs: a node running fifty containers multiplies a dozen
@@ -16,7 +19,7 @@ static constexpr int METRICS_MAX_SERIES = 4096;
 /* What a slot a sweep has given back holds in place of a family's position;
  * a slot past g_series_count has never been used. */
 static constexpr uint16_t SERIES_FREE = UINT16_MAX;
-static_assert(128 < SERIES_FREE, "a family's position must never read as a free slot");
+static_assert(METRICS_MAX_FAMILIES < SERIES_FREE, "a family's position must never read as a free slot");
 
 static metric_family g_families[METRICS_MAX_FAMILIES];
 static size_t        g_family_count;
@@ -24,6 +27,10 @@ static metric        g_series[METRICS_MAX_SERIES];
 static size_t        g_series_count;
 static bool          g_series_full_reported;
 static bool          g_intern_full_reported;
+/* Series there are, and those that could not be made: see
+ * metrics_series_held(). */
+static size_t        g_series_held;
+static uint64_t      g_series_refused;
 
 /* Series are found through an index on their family and label values: open
  * addressing over twice the series table, so it is never more than half
@@ -242,6 +249,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                 m = &g_series[i];
 
     if (!m) {
+        g_series_refused++;
         /* Once, not per call: the caller is on a hot path and the log has a
          * rate limiter it would otherwise spend its whole budget on. */
         if (!g_series_full_reported) {
@@ -275,12 +283,14 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             memset(m, 0, sizeof(*m));
             if (!fresh)
                 m->family = SERIES_FREE;
+            g_series_refused++;
             return nullptr;
         }
     }
 
     if (fresh)
         g_series_count++;
+    g_series_held++;
     uint16_t self = (uint16_t)(m - g_series + 1);
     m->family     = fam;
     m->value      = 0;
@@ -542,6 +552,16 @@ static void interned_reclaim(void)
     g_intern_slab_used  = slabs ? fill : 0;
 }
 
+size_t metrics_series_held(void)
+{
+    return g_series_held;
+}
+
+uint64_t metrics_series_refused(void)
+{
+    return g_series_refused;
+}
+
 size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
 {
     bool lost    = g_kept_short;
@@ -579,6 +599,7 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
                     f->series = next;
                 memset(m, 0, sizeof(*m));
                 m->family = SERIES_FREE;
+                g_series_held--;
                 retired++;
             } else {
                 prev = m;
@@ -617,6 +638,8 @@ void metrics_reset(void)
     memset(g_index, 0, sizeof(g_index));
     g_series_count         = 0;
     g_family_count         = 0;
+    g_series_held          = 0;
+    g_series_refused       = 0;
     g_series_full_reported = false;
     g_epoch++;
     g_intern_full_reported = false;

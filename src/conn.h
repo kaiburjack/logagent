@@ -180,6 +180,13 @@ bool conn_worn(const conn *c);
 /* For the tests: what counts as worn; 0 is CONN_WEAR_BYTES. */
 void conn_set_wear_limit(uint64_t bytes);
 
+/* Retires the series of peers that no connection has been for in `grace`
+ * calls in a row (metrics_sweep): a reload that points a sink at another
+ * host leaves the old one's behind, and the registry's room is fixed. A
+ * peer some connection is still for keeps its series, open or not. Returns
+ * how many were retired. */
+size_t conn_sweep_series(unsigned grace);
+
 /* For the tests: what turns a name into addresses, in getaddrinfo's words,
  * and what lets go of its answer; nullptr for either puts getaddrinfo, or
  * freeaddrinfo, back. A list a test builds itself is not one every C

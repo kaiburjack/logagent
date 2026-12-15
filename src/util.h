@@ -850,6 +850,10 @@ static inline bool swar_all_label_bytes(uint64_t v)
  * cannot be created at the same nanosecond with the same number. A 0 on
  * either side of a comparison matches, so a filesystem without birth times
  * loses nothing over the pair alone. */
+/* FNV-1a over `len` bytes, 64 bits: a number for what a text is, to be told
+ * from another text by. Not for anything an adversary chooses the input of. */
+uint64_t fnv1a64(const void *data, size_t len);
+
 /* Days in a month of a year, Gregorian. Shared so that every clock in the
  * tree refuses an impossible date rather than folding it into a real one. */
 int days_in_month(int y, int m);

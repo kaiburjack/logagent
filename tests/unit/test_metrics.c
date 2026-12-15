@@ -583,6 +583,91 @@ static void test_label_values_repack_in_the_slabs_they_had(void)
     metrics_reset();
 }
 
+/* The registry says how many series it holds and how many it had to refuse:
+ * a full table is counters that stop moving, and one line in the log is all
+ * that says so otherwise. Held follows what is made and what a sweep
+ * retires; refused counts each asking that got nothing, of either table. */
+static void test_series_held_and_refused_are_counted(void)
+{
+    metrics_reset();
+    CHECK_U64(metrics_series_held(), 0);
+    CHECK_U64(metrics_series_refused(), 0);
+
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+    metric_family *f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    metric_family *g = metrics_define("t_sink_total", METRIC_COUNTER, "by sink", "sink");
+    const char    *a[] = { "prod", "api-0", "server", "checkout" };
+    const char    *b[] = { "prod", "api-1", "server", "checkout" };
+    CHECK(metrics_seriesv(f, a, 4) && metrics_seriesv(f, b, 4) && metrics_series(g, "loki"));
+    CHECK_U64(metrics_series_held(), 3);
+    /* Found again, not made again. */
+    CHECK(metrics_seriesv(f, a, 4) != nullptr);
+    CHECK_U64(metrics_series_held(), 3);
+
+    /* One workload goes: its series is given back. */
+    metrics_keep(a, 4);
+    CHECK_U64(metrics_sweep(W, 4, 1), 1);
+    CHECK_U64(metrics_series_held(), 2);
+    CHECK_U64(metrics_series_refused(), 0);
+
+    /* The table filled, by seventy values of each of two labels, which are
+     * few and make 4900 series: each asking past its room is a refusal, and
+     * what is held is what there is room for. */
+    static const char *const XY[] = { "x", "y" };
+    metric_family *h = metrics_definev("t_many_total", METRIC_COUNTER, "many", XY, 2);
+    char           x[16], y[16];
+    unsigned       made = 0;
+    for (unsigned i = 0; i < 4900; i++) {
+        snprintf(x, sizeof(x), "x%u", i / 70);
+        snprintf(y, sizeof(y), "y%u", i % 70);
+        made += metrics_seriesv(h, (const char *[]){ x, y }, 2) != nullptr;
+    }
+    CHECK(made > 4000 && made < 4900);
+    CHECK_U64(metrics_series_held(), 2 + made);
+    CHECK_U64(metrics_series_refused(), 4900 - made);
+    /* One that is held is still found, and asking for it is no refusal. */
+    CHECK(metrics_seriesv(h, (const char *[]){ "x0", "y0" }, 2) != nullptr);
+    CHECK_U64(metrics_series_refused(), 4900 - made);
+
+    /* And the pool of label values, which series that share none run out
+     * of first. */
+    metrics_reset();
+    CHECK_U64(metrics_series_held(), 0);
+    CHECK_U64(metrics_series_refused(), 0);
+    static const char *const keys[] = { "a", "b", "c", "d", "e", "f" };
+    metric_family *wide = metrics_definev("t_wide_total", METRIC_COUNTER, "six labels", keys, 6);
+    char           wv[6][16];
+    made = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        const char *vals[6];
+        for (unsigned k = 0; k < 6; k++) {
+            snprintf(wv[k], sizeof(wv[k]), "v%u-%u", i, k);
+            vals[k] = wv[k];
+        }
+        made += metrics_seriesv(wide, vals, 6) != nullptr;
+    }
+    CHECK(made > 600 && made < 800);
+    CHECK_U64(metrics_series_held(), made);
+    CHECK_U64(metrics_series_refused(), 1000 - made);
+    metrics_reset();
+}
+
+/* Every family the source defines has a place: the agent's and the control
+ * plane's are not registered by one process, and all of them together still
+ * fit with the table's room to spare. */
+static void test_the_family_table_has_room(void)
+{
+    metrics_reset();
+    char     names[200][24];
+    unsigned made = 0;
+    for (unsigned i = 0; i < 200; i++) {
+        snprintf(names[i], sizeof(names[i]), "t_family_%u", i);
+        made += metrics_define(names[i], METRIC_GAUGE, "one of many", nullptr) != nullptr;
+    }
+    CHECK_U64(made, 200);
+    metrics_reset();
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
@@ -595,6 +680,9 @@ void suite_metrics(void)
     test_run("metrics/label-escaping", test_label_escaping);
     test_run("metrics/empty-family-omitted", test_empty_family_is_omitted);
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
+    test_run("metrics/series-held-and-refused-are-counted",
+             test_series_held_and_refused_are_counted);
+    test_run("metrics/the-family-table-has-room", test_the_family_table_has_room);
     test_run("metrics/label-values-run-out-before-series-do",
              test_label_values_run_out_before_series_do);
     test_run("metrics/label-values-repack-in-the-slabs-they-had",

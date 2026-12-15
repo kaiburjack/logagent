@@ -23,6 +23,7 @@
 #include "grpc.h"
 #include "http.h"
 #include "loop.h"
+#include "metrics.h"
 #include "mono.h"
 #include "suites.h"
 #include "test.h"
@@ -941,6 +942,253 @@ static void test_a_lookup_failing_here_fails_its_waiters_and_is_asked_again(void
     conn_set_resolver(nullptr, nullptr);
 }
 
+/* What one series reads in the exposition, UINT64_MAX when it is not there. */
+static uint64_t series_value(const char *series)
+{
+    uint64_t v   = UINT64_MAX;
+    buf      out = BUF_INIT;
+    if (metrics_render(&out) == 0 && buf_putc(&out, '\0') == 0) {
+        size_t n = strlen(series);
+        for (const char *p = out.p; (p = strstr(p, series)) != nullptr; p += n)
+            if ((p == out.p || p[-1] == '\n') && p[n] == ' ') {
+                v = strtoull(p + n + 1, nullptr, 10);
+                break;
+            }
+    }
+    buf_free(&out);
+    return v;
+}
+
+/* A peer's series are there for as long as a connection is for it, open or
+ * not, and go once none has been for a while: a reload that points a sink
+ * at another host does not leave the old host's in the registry for good. */
+static void test_a_peer_nothing_connects_to_gives_its_series_back(void)
+{
+    static const char GONE[]  = "logagent_connections_total{peer=\"old.conn.test:9001\",result=\"opened\"}";
+    static const char GONE2[] = "logagent_connect_ms_total{peer=\"old.conn.test:9001\",step=\"connect\"}";
+    static const char KEPT[]  = "logagent_connections_total{peer=\"kept.conn.test:9002\",result=\"failed\"}";
+    static const char TWICE[] = "logagent_connections_total{peer=\"twice.conn.test:9003\",result=\"opened\"}";
+
+    metrics_reset();
+    evloop     *loop  = loop_new();
+    conn_config gone  = { .host = "old.conn.test", .port = 9001, .connect_timeout_ms = 2000 };
+    conn_config kept  = { .host = "kept.conn.test", .port = 9002, .connect_timeout_ms = 2000 };
+    conn_config twice = { .host = "twice.conn.test", .port = 9003, .connect_timeout_ms = 2000 };
+    conn       *a     = loop ? conn_new(loop, &gone, on_conn, nullptr) : nullptr;
+    conn       *b     = loop ? conn_new(loop, &kept, on_conn, nullptr) : nullptr;
+    conn       *c1    = loop ? conn_new(loop, &twice, on_conn, nullptr) : nullptr;
+    conn       *c2    = loop ? conn_new(loop, &twice, on_conn, nullptr) : nullptr;
+    CHECK(a && b && c1 && c2);
+    if (a && b && c1 && c2) {
+        uint64_t held = metrics_series_held();
+        CHECK_U64(series_value(GONE), 0);
+        CHECK_U64(series_value(KEPT), 0);
+
+        /* All four are for somebody: sweeping takes nothing, however often. */
+        for (unsigned i = 0; i < 4; i++)
+            CHECK_U64(conn_sweep_series(2), 0);
+        CHECK_U64(metrics_series_held(), held);
+
+        /* One goes, and one of the two on a peer: the first peer's three
+         * series are given back at the second sweep that finds it gone, and
+         * the peer that still has a connection keeps its own. */
+        conn_free(a);
+        conn_free(c1);
+        a = c1 = nullptr;
+        CHECK_U64(conn_sweep_series(2), 0);
+        CHECK_U64(series_value(GONE), 0);
+        CHECK_U64(conn_sweep_series(2), 3);
+        CHECK_U64(series_value(GONE), UINT64_MAX);
+        CHECK_U64(series_value(GONE2), UINT64_MAX);
+        CHECK_U64(series_value(TWICE), 0);
+        CHECK_U64(metrics_series_held(), held - 3);
+
+        /* What stayed still counts where it did: a name that does not
+         * resolve is an attempt of the kept peer's that failed. */
+        conn_set_resolver(resolve_twins, release_twins);
+        CHECK(conn_open(b) == -1);
+        conn_set_resolver(nullptr, nullptr);
+        CHECK_U64(series_value(KEPT), 1);
+        for (unsigned i = 0; i < 4; i++)
+            CHECK_U64(conn_sweep_series(2), 0);
+        CHECK_U64(series_value(KEPT), 1);
+    }
+    conn_free(a);
+    conn_free(b);
+    conn_free(c1);
+    conn_free(c2);
+    /* And with nobody left, all of it goes. */
+    CHECK_U64(conn_sweep_series(1), 6);
+    CHECK_U64(series_value(KEPT), UINT64_MAX);
+    if (loop)
+        loop_free(loop);
+    metrics_reset();
+}
+
+/* An attempt to connect is counted once, when it ends, under its peer and
+ * by how: opened or failed. An address that refuses is not the attempt's
+ * end while there is another to try, an attempt its owner closes is
+ * neither, and the time of one that opened is summed -- the handshake's
+ * apart, for a peer that has one. */
+static void test_attempts_are_counted_by_how_they_end(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.3", &port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.3)\n");
+        return;
+    }
+    conn_set_resolver(resolve_twins, release_twins);
+    char opened[128], failed[128], connect_ms[128], tls_ms[128];
+    snprintf(opened, sizeof(opened),
+             "logagent_connections_total{peer=\"twins.conn.test:%u\",result=\"opened\"}", port);
+    snprintf(failed, sizeof(failed),
+             "logagent_connections_total{peer=\"twins.conn.test:%u\",result=\"failed\"}", port);
+    snprintf(connect_ms, sizeof(connect_ms),
+             "logagent_connect_ms_total{peer=\"twins.conn.test:%u\",step=\"connect\"}", port);
+    snprintf(tls_ms, sizeof(tls_ms),
+             "logagent_connect_ms_total{peer=\"twins.conn.test:%u\",step=\"tls\"}", port);
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host = "twins.conn.test", .port = port, .connect_timeout_ms = 2000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        /* There from the start, for a rate to begin from; and no handshake
+         * to time for a peer spoken to in the clear. */
+        CHECK_U64(series_value(opened), 0);
+        CHECK_U64(series_value(failed), 0);
+        CHECK_U64(series_value(connect_ms), 0);
+        CHECK_U64(series_value(tls_ms), UINT64_MAX);
+
+        /* Nothing listens at the first address and the second takes it:
+         * one attempt, which opened, forty milliseconds after it began. The
+         * clock is the stopped one until the attempts are over: what is
+         * counted is what passed here, and not what the machine took. */
+        CHECK(mono_fake());
+        (void)conn_open(c);
+        mono_advance(40);
+        CHECK(settle_all(loop, c, -1) == CONN_READY);
+        CHECK_U64(series_value(opened), 1);
+        CHECK_U64(series_value(failed), 0);
+        CHECK_U64(series_value(connect_ms), 40);
+
+        /* Closed and opened again is another, with its own time; closing is
+         * not failing. */
+        conn_close(c);
+        (void)conn_open(c);
+        mono_advance(5);
+        CHECK(settle_all(loop, c, -1) == CONN_READY);
+        CHECK_U64(series_value(opened), 2);
+        CHECK_U64(series_value(failed), 0);
+        CHECK_U64(series_value(connect_ms), 45);
+
+        /* One its owner closes while it connects is neither. */
+        conn_close(c);
+        if (conn_open(c) == 0 && conn_state_of(c) == CONN_CONNECTING) {
+            mono_advance(7);
+            conn_close(c);
+        } else {
+            CHECK(conn_state_of(c) == CONN_CONNECTING);
+        }
+        CHECK_U64(series_value(opened), 2);
+        CHECK_U64(series_value(failed), 0);
+
+        /* Nothing listens at either address: one attempt failed, not two. */
+        close(l);
+        l = -1;
+        (void)conn_open(c);
+        mono_advance(30);
+        CHECK(settle_all(loop, c, -1) == CONN_FAILED);
+        mono_real();
+        CHECK_U64(series_value(opened), 2);
+        CHECK_U64(series_value(failed), 1);
+        /* And neither what failed nor what was given up has its time among
+         * those that opened. */
+        CHECK_U64(series_value(connect_ms), 45);
+        conn_close(c);
+        CHECK_U64(series_value(failed), 1);
+    }
+    conn_free(c);
+
+    /* A name that does not resolve is an attempt that failed, each time. */
+    char        lost[128];
+    conn_config nowhere = { .host = "nowhere.conn.test", .port = port, .connect_timeout_ms = 2000 };
+    conn       *n       = loop ? conn_new(loop, &nowhere, on_conn, nullptr) : nullptr;
+    snprintf(lost, sizeof(lost),
+             "logagent_connections_total{peer=\"nowhere.conn.test:%u\",result=\"failed\"}", port);
+    CHECK(n != nullptr);
+    if (n) {
+        CHECK(conn_open(n) == -1);
+        CHECK_U64(series_value(lost), 1);
+        CHECK(conn_open(n) == -1);
+        CHECK_U64(series_value(lost), 2);
+    }
+    conn_free(n);
+    conn_set_resolver(nullptr, nullptr);
+
+    /* An address the kernel will not connect to at all, which TCP to a
+     * multicast group is: the failure is there as conn_open() returns, with
+     * no event to come, and it is the attempt's. */
+    char        at_once[128];
+    conn_config group = { .host = "224.0.0.1", .port = port, .connect_timeout_ms = 2000 };
+    conn       *g     = loop ? conn_new(loop, &group, on_conn, nullptr) : nullptr;
+    snprintf(at_once, sizeof(at_once),
+             "logagent_connections_total{peer=\"224.0.0.1:%u\",result=\"failed\"}", port);
+    CHECK(g != nullptr);
+    if (g) {
+        CHECK(conn_open(g) == -1);
+        CHECK(conn_state_of(g) == CONN_FAILED);
+        CHECK_U64(series_value(at_once), 1);
+        /* Told once: nothing that looks at it afterwards counts it again. */
+        conn_tick(g, now_mono_ms() + 5000);
+        CHECK(!conn_give_up(g, 1));
+        loop_run_once(loop, 0);
+        CHECK_U64(series_value(at_once), 1);
+    }
+    conn_free(g);
+
+    /* A peer spoken to over TLS has the handshake's step from the start,
+     * and a handshake it hangs up in is the attempt's failure. */
+    uint16_t tport = 0;
+    int      tl    = conn_tls_available() ? listen_at("127.0.0.2", &tport) : -1;
+    if (tl >= 0) {
+        CHECK(fcntl(tl, F_SETFL, O_NONBLOCK) == 0);
+        char        t_failed[128], t_opened[128], t_tls[128];
+        conn_config secure = { .host               = "127.0.0.2",
+                               .port               = tport,
+                               .tls                = true,
+                               .insecure           = true,
+                               .connect_timeout_ms = 2000 };
+        conn       *t      = loop ? conn_new(loop, &secure, on_conn, nullptr) : nullptr;
+        snprintf(t_failed, sizeof(t_failed),
+                 "logagent_connections_total{peer=\"127.0.0.2:%u\",result=\"failed\"}", tport);
+        snprintf(t_opened, sizeof(t_opened),
+                 "logagent_connections_total{peer=\"127.0.0.2:%u\",result=\"opened\"}", tport);
+        snprintf(t_tls, sizeof(t_tls),
+                 "logagent_connect_ms_total{peer=\"127.0.0.2:%u\",step=\"tls\"}", tport);
+        CHECK(t != nullptr);
+        if (t) {
+            CHECK_U64(series_value(t_tls), 0);
+            (void)conn_open(t);
+            CHECK(settle_all(loop, t, tl) == CONN_FAILED);
+            CHECK_U64(series_value(t_failed), 1);
+            CHECK_U64(series_value(t_opened), 0);
+            CHECK_U64(series_value(t_tls), 0);
+        }
+        conn_free(t);
+        close(tl);
+        conn_crypto_free();
+    } else {
+        printf("  (the TLS part skipped: a build without TLS, or no listener on 127.0.0.2)\n");
+    }
+
+    if (loop)
+        loop_free(loop);
+    if (l >= 0)
+        close(l);
+}
+
 void suite_conn(void)
 {
     test_run("conn/a-quiet-connection-is-probed", test_a_quiet_connection_is_probed);
@@ -959,6 +1207,10 @@ void suite_conn(void)
              test_an_answer_that_came_during_a_freeze_is_read);
     test_run("conn/a-connect-that-finished-during-a-freeze-is-kept",
              test_a_connect_that_finished_during_a_freeze_is_kept);
+    test_run("conn/attempts-are-counted-by-how-they-end",
+             test_attempts_are_counted_by_how_they_end);
+    test_run("conn/a-peer-nothing-connects-to-gives-its-series-back",
+             test_a_peer_nothing_connects_to_gives_its_series_back);
     test_run("conn/a-lookup-does-not-hold-the-loop", test_a_lookup_does_not_hold_the_loop);
     test_run("conn/a-slow-lookup-fails-at-the-deadline-and-is-kept",
              test_a_slow_lookup_fails_at_the_deadline_and_is_kept);

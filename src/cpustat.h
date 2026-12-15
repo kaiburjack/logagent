@@ -60,6 +60,47 @@ bool cpustat_instructions(uint64_t *out);
 #define CPUSTAT_PERF_ATTR_SIZE 64
 void cpustat_instruction_attr(unsigned char out[CPUSTAT_PERF_ATTR_SIZE]);
 
+/* What the kernel has counted of how the process ran, since it started.
+ *
+ * A context switch it asked for is a wait: for events, for a lock, for a
+ * page. One it did not ask for is the scheduler taking the CPU away, which
+ * an agent that should be a few per cent of a core meets only on a node
+ * with none to spare -- or under a CPU limit, see cpustat_throttle. A wait
+ * costs more than the instructions around it, so the first, against the
+ * records that went through, is the other half of what a log line costs.
+ *
+ * A minor fault is a page the kernel had in memory and had not mapped: the
+ * heap growing, a file read for the first time. A major one is a page it
+ * had to read from disk, and for a process that maps nothing but its own
+ * binary that is its own code having been evicted: memory pressure, in the
+ * one number that says the agent itself is paying for it. */
+typedef struct {
+    uint64_t voluntary;
+    uint64_t involuntary;
+    uint64_t minor_faults;
+    uint64_t major_faults;
+} cpustat_usage;
+
+/* False where the kernel would not say; `out` is then all zero. */
+bool cpustat_usage_read(cpustat_usage *out);
+
+/* What a CPU limit did to the container, as cgroup v2's cpu.stat counts it:
+ * the enforcement periods there have been, those in which the container
+ * had used its quota and was stopped until the next, and for how long in
+ * all. Throttled for 40 ms of every 100 is an agent that reads logs 40 per
+ * cent late and whose loop does not look stalled, because no one gap
+ * reaches the second loop_stalled_ms() needs. */
+typedef struct {
+    uint64_t periods;
+    uint64_t throttled_periods;
+    uint64_t throttled_ms;
+} cpustat_throttle;
+
+/* Reads the three out of cpu.stat's text. False, and `out` all zero, when
+ * none of them is there: a container with no limit set has them at zero,
+ * and the root cgroup does not have the lines at all. */
+bool cpustat_throttle_parse(const char *text, cpustat_throttle *out);
+
 void cpustat_free(void);
 
 #endif /* LOGAGENT_CPUSTAT_H */

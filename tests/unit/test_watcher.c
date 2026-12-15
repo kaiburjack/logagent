@@ -788,6 +788,66 @@ static void test_a_shrink_is_counted(void)
     env_done(&v);
 }
 
+/* More happened under the pods directory than the kernel's queue of events
+ * holds: it drops what does not fit and says only that it did. That is
+ * counted, everything is looked at again, and a line whose own event was
+ * among the dropped is read all the same -- now, not at the next scan a
+ * minute on. And the watches held are said: here the pods directory, the
+ * pod's, the container's and the file, and two more for a second container. */
+static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
+{
+    unsigned long queue = 0;
+    FILE         *limit = fopen("/proc/sys/fs/inotify/max_queued_events", "re");
+    if (limit) {
+        if (fscanf(limit, "%lu", &queue) != 1)
+            queue = 0;
+        fclose(limit);
+    }
+    if (queue == 0 || queue > 500000) {
+        printf("  (skipped: fs.inotify.max_queued_events is %lu)\n", queue);
+        return;
+    }
+
+    env v;
+    env_init(&v);
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    uint64_t before = rendered_total("logagent_inotify_overflows_total");
+    watcher_sample_gauges(v.w);
+    uint64_t watches = rendered_total("logagent_inotify_watches");
+    CHECK_U64(watches, 4);
+
+    /* Two events a turn, a create and a delete, and no two in a row alike
+     * for the kernel to make one of; nothing reads them meanwhile. */
+    char churn[320];
+    snprintf(churn, sizeof(churn), "%s/churn", v.pods);
+    for (unsigned long i = 0; i < queue / 2 + 64; i++) {
+        int fd = open(churn, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600);
+        if (fd >= 0)
+            close(fd);
+        unlink(churn);
+    }
+    /* The queue is full: this line's event is not in it. */
+    append_lines(v.log, "new", 1, 3);
+
+    pump(&v);
+    CHECK_U64(rendered_total("logagent_inotify_overflows_total") - before, 1);
+    CHECK_U64((uint64_t)v.n, 5);
+
+    char other[320];
+    make_log(&v, "sidecar", other, sizeof(other));
+    append_lines(other, "side", 1, 1);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_inotify_watches"), watches + 2);
+    /* Nothing dropped since: the one overflow is still the only one. */
+    CHECK_U64(rendered_total("logagent_inotify_overflows_total") - before, 1);
+    env_done(&v);
+}
+
 static void test_an_agreeing_position_is_not_counted(void)
 {
     env v;
@@ -5390,6 +5450,8 @@ void suite_watcher(void)
              test_position_past_the_end_still_reads_what_comes_next);
     test_run("watcher/shrunk-to-nothing-replays-nothing", test_a_file_shrunk_to_nothing_replays_nothing);
     test_run("watcher/shrink-is-counted", test_a_shrink_is_counted);
+    test_run("watcher/a-full-event-queue-is-counted-and-all-is-looked-at-again",
+             test_a_full_event_queue_is_counted_and_all_is_looked_at_again);
     test_run("watcher/agreement-is-not-counted", test_an_agreeing_position_is_not_counted);
     test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
     test_run("watcher/a-short-file-written-past-its-old-end-is-read-once",

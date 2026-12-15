@@ -2917,11 +2917,38 @@ static void test_otlp_reload_rules(void)
     config_free(base);
 }
 
+/* A configuration remembers what text it was parsed from, as a hash and a
+ * length: the same text is the same pair, another text another, and the
+ * built-in defaults, which no text made, are zero and zero. */
+static void test_a_configuration_knows_its_text(void)
+{
+    static const char TEXT[] = "input:\n  start_position: end\n";
+    config           *a      = config_parse(TEXT, sizeof(TEXT) - 1, g_err, sizeof(g_err));
+    config           *b      = config_parse(TEXT, sizeof(TEXT) - 1, g_err, sizeof(g_err));
+    config           *c      = config_parse(TEXT, sizeof(TEXT) - 2, g_err, sizeof(g_err));
+    config           *d      = config_defaults();
+    CHECK(a && b && c && d);
+    if (a && b && c && d) {
+        CHECK_U64(a->text_hash, fnv1a64(TEXT, sizeof(TEXT) - 1));
+        CHECK_U64(a->text_len, sizeof(TEXT) - 1);
+        CHECK_U64(b->text_hash, a->text_hash);
+        CHECK(c->text_hash != a->text_hash);
+        CHECK_U64(c->text_len, sizeof(TEXT) - 2);
+        CHECK_U64(d->text_hash, 0);
+        CHECK_U64(d->text_len, 0);
+    }
+    config_free(a);
+    config_free(b);
+    config_free(c);
+    config_free(d);
+}
+
 void suite_config(void)
 {
     test_run("config/a-control-plane-source-needs-an-endpoint",
              test_a_control_plane_source_needs_an_endpoint);
     test_run("config/defaults", test_defaults);
+    test_run("config/a-configuration-knows-its-text", test_a_configuration_knows_its_text);
     test_run("config/max-pods-said-as-its-default-reloads",
              test_max_pods_said_as_its_default_reloads);
     test_run("config/message-condition-binding", test_message_condition_binding);

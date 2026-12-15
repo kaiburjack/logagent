@@ -156,6 +156,16 @@ typedef struct {
     uint64_t (*taken)(const sink *s);
 } sink_vtable;
 
+/* The bounds a request's time is held against, each counted in
+ * logagent_sink_slow_requests_total{over} by the requests that took longer;
+ * one past a longer bound is counted under each shorter one too. The time
+ * summed is an average, and an average hides the one request in a hundred
+ * that waits ten seconds while the rest take twenty milliseconds -- which
+ * is the one that holds a batch, and what a destination in trouble looks
+ * like before it fails. Three counters a destination, where a histogram's
+ * buckets would be a dozen. */
+static constexpr uint64_t SINK_SLOW_MS[] = { 100, 1000, 10000 };
+
 struct sink {
     const sink_vtable *vt;
     char               name[SINK_NAME_MAX];
@@ -179,6 +189,8 @@ struct sink {
          * each one's start to its end: see sink_attempt_done(). */
         metric *requests;
         metric *request_ms;
+        /* And those that took longer than each of SINK_SLOW_MS. */
+        metric *slow[_Countof(SINK_SLOW_MS)];
         /* Labels, attributes and fields the destination's limits cut short
          * or left out, as records were written into a request. */
         metric *fields_cut;

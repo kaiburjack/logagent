@@ -186,6 +186,19 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                "takes to answer, a connect and a TLS handshake included when the request "
                "needed them.",
                s->name);
+    /* Every bound from the start, at zero: see the drop reasons above. */
+    static const char *const SLOW_OVER[] = { "100ms", "1s", "10s" };
+    static_assert(_Countof(SLOW_OVER) == _Countof(SINK_SLOW_MS), "a bound without a spelling");
+    metric_family *slow = metrics_definev(
+        "logagent_sink_slow_requests_total", METRIC_COUNTER,
+        "Requests a sink sent that took longer than `over` -- `100ms`, `1s`, `10s` -- from "
+        "their start to their end; one past a longer bound is counted under each shorter one "
+        "too. Against logagent_sink_requests_total, the share of requests that were slow.",
+        (const char *[]){ "sink", "over" }, 2);
+    for (size_t i = 0; i < _Countof(SINK_SLOW_MS); i++) {
+        const char *values[2] = { s->name, SLOW_OVER[i] };
+        s->m.slow[i]          = metrics_seriesv(slow, values, 2);
+    }
     s->m.fields_cut =
         series("logagent_sink_fields_cut_total", METRIC_COUNTER,
                "Labels, attributes and fields of records cut short or left out to fit the "
@@ -266,8 +279,12 @@ void sink_failed(sink *s, sink_error_kind kind)
 
 void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms)
 {
+    uint64_t took = now_ms > sent_ms ? now_ms - sent_ms : 0;
     metric_inc(s->m.requests);
-    metric_add(s->m.request_ms, now_ms > sent_ms ? now_ms - sent_ms : 0);
+    metric_add(s->m.request_ms, took);
+    for (size_t i = 0; i < _Countof(SINK_SLOW_MS); i++)
+        if (took > SINK_SLOW_MS[i])
+            metric_inc(s->m.slow[i]);
 }
 
 void sink_request_flush(sink *s)

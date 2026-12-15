@@ -177,6 +177,13 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
  * not be read, which is never written over, the load said it. */
 int checkpoint_flush(checkpoint *cp);
 
+/* Sets the gauges a scrape reads: the positions held, and for how long a
+ * flush has left something unwritten -- zero while the last one that had
+ * anything to write wrote all of it. A flush that fails is counted where it
+ * fails; this is what says the failing has gone on, and for how long a
+ * restart would read again. */
+void checkpoint_sample_gauges(checkpoint *cp);
+
 /* What a stop owes. The rules stopped a file while records read from it
  * before were still on their way -- held by a sink, or still in the reader's
  * hands -- and those were read under the rules that wanted them: the agent

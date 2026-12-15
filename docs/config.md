@@ -1412,6 +1412,33 @@ that answers in twenty milliseconds, which is the question when `logagent_sink_d
 grows with no errors beside it. A request is counted when it ends, so one that is still being
 waited on is in neither.
 
+What a mean hides is counted beside it. `logagent_sink_slow_requests_total{sink, over}` is the
+requests that took longer than `over` -- `100ms`, `1s`, `10s` -- one past a longer bound under
+each shorter one too, so its rate against the requests' is the share of them that were slow.
+
+Under the requests are the connections they travel on, counted for every client the process
+has -- a sink's, the subscription to a control plane, the API server's -- by the peer's host and
+port as they are configured:
+
+| metric | |
+|---|---|
+| `logagent_connections_total{peer, result}` | attempts to open a connection that have ended: `opened`, or `failed` -- a name that did not resolve, a connect or a TLS handshake refused or out of time, or one the process could not begin; an attempt its owner gives up on the way is neither |
+| `logagent_connect_ms_total{peer, step}` | milliseconds the attempts that opened one took: `connect`, from the start to the TCP connection, the name's lookup included, and `tls`, the handshake |
+
+A connection is kept, so `opened` moves as a process starts and after an idle close, and not
+with the requests. Where it does move with them, the destination or something on the way to it
+closes after each one, and every request pays again what a connection costs. That is the two
+counters as they stand, a mean since each process started, in which the connection a process
+opened before anything scraped it is counted too:
+
+```
+sum by (peer, step) (logagent_connect_ms_total) / on (peer) group_left () sum by (peer) (logagent_connections_total{result="opened"})
+```
+
+A peer's series are there while a connection is for it, open or not, and go about five minutes
+after the last one is: a sink that a reload points at another host does not keep the old
+host's.
+
 ### TLS
 
 An `https://` url brings in the vendored mbedTLS. There is no system trust
@@ -2688,6 +2715,9 @@ made into a small program, and a record is run through that.
   asked the pod cache anything, when that pod changes -- its labels, its annotations, its
   namespace's labels -- and not when some other pod on the node does. A file in `shop` whose
   only label rules are `payments`' never asked, and is never made again for a pod.
+  `logagent_edit_programs_built_total` counts the makings, and `logagent_edit_rules` the
+  rules they are made from: a count that rises with nothing changing is programs made over
+  and over, which is what the rules then cost.
 
 Inside a program, a record pays for what it can still decide:
 
@@ -3701,6 +3731,17 @@ nobody is reading when it matters:
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
 
+The writes that work are counted too. `logagent_checkpoint_writes_total` is the
+times everything that had changed was written, and
+`logagent_checkpoint_write_ms_total` the time every write took, the sync to
+disk included: the agent does nothing else in that time, so one over the other
+is what a slow disk costs it every `checkpoint.interval`.
+`logagent_checkpoint_positions` is how many positions are held.
+`logagent_checkpoint_stale_seconds` is for how long the file has been behind:
+zero while the last write was complete, and otherwise the time since a write
+first left something unwritten -- what a restart now would read again, as a
+time.
+
 ### What a start found
 
 A restart that went as it should reads on where the run before stopped, and says nothing. What
@@ -3879,6 +3920,10 @@ queue of change notifications, not the lines -- those are in their files
 either way -- and that queue is bounded (`fs.inotify.max_queued_events`, 16,384
 by default). A queue that overflows is recovered from by looking at every
 file, which is correct and is not cheap.
+`logagent_inotify_overflows_total` counts the times it has, and
+`logagent_inotify_watches` the watches the agent holds -- one for each directory
+of pod logs and one for each file being read -- against
+`fs.inotify.max_user_watches`, which is on all of a user's processes together.
 
 ### One container on its own
 
@@ -4258,6 +4303,10 @@ moving. Logs keep shipping; the metrics about them do not. On a node dense
 enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
 is the default, and this is what the default is for.
 
+`logagent_metrics_series` is the series the table holds now, and
+`logagent_metrics_series_refused_total` the times one was asked for and could
+not be made: anything but zero there is counts that are missing.
+
 ### A series that begins with a count
 
 A series of a workload, or of a level, is made as its first event is counted,
@@ -4400,6 +4449,41 @@ asked once, at startup, and the metric exists or does not from what the kernel
 said then — so a reload that changes it is refused by name rather than leaving
 a series nothing ever writes to.
 
+### What the node gives the process
+
+The kernel keeps its own account of the process, and it says whether a cost
+above is the agent's or the node's.
+
+| metric | |
+|---|---|
+| `logagent_loop_turns_total` | turns of the event loop: each is one wait for events and what was done about what came |
+| `logagent_context_switches_total{kind}` | times the process gave up the CPU: `voluntary`, to wait, and `involuntary`, taken from it while it had work to do |
+| `logagent_page_faults_total{kind}` | `minor`, answered from memory -- the heap growing, a page touched for the first time -- and `major`, read from disk |
+| `logagent_cgroup_cpu_periods_total` | enforcement periods of the container's CPU limit that have passed |
+| `logagent_cgroup_cpu_throttled_periods_total` | of those, the ones in which the container had used its quota and was stopped until the next |
+| `logagent_cgroup_cpu_throttled_ms_total` | milliseconds it was stopped for |
+
+Lines read over turns is how many lines one wakeup carries, and a wakeup costs
+more than reading a line does:
+
+```
+rate(logagent_lines_read_total[5m]) / rate(logagent_loop_turns_total[5m])
+```
+
+Near one on a busy node is an agent woken line by line.
+
+Throttling is what a graph of the container's CPU does not show. A container
+far below its limit on average is still stopped when a burst uses a period's
+quota in a part of the period -- a rollout's worth of new files, the backlog
+after an outage -- and nothing is read, sent or answered until the next. No one
+stop is long enough to count in `logagent_loop_stalled_ms_total`. The three are
+read from cgroup v2's `cpu.stat`, and stay at zero where no limit is set or the
+file is not there. Involuntary switches rising without them is a node short of
+CPU; with them, the limit.
+
+A major fault is the process's own code read back from disk, which is a node
+short of memory or a memory limit close to what the process uses.
+
 ## Reload
 
 `SIGHUP` reloads the file. So does changing it: the agent watches the *directory* holding it,
@@ -4425,6 +4509,19 @@ the line. File positions and open descriptors are never disturbed.
 that was applied, 0 from one that was refused until the next that is applied. At 0 the process
 runs on an older configuration than its file holds, and the line that said why is as far back in
 its log as the refusal is; the `LogagentConfigNotApplied` alert reads it.
+
+`logagent_config_hash{document}` says which text a process runs, as a number made of the text's
+bytes: `file` is the configuration file, and on an agent `overrides` and `logconfig` are the
+documents a control plane sends. The number names nothing. Two processes on the same text show
+the same one, so
+
+```
+count(count_values("hash", logagent_config_hash{document="file", role="agent"}))
+```
+
+is how many different files the agents run: one, except while a change is on its way to them.
+It is zero where there is no text -- the built-in defaults, or no document -- and a reload that
+was refused leaves it at the number of the file still in force.
 
 These need a restart, and saying so is better than pretending to apply them. Each sizes
 something that already exists — a buffer, an open socket, the tree being scanned — and none of
@@ -4616,6 +4713,9 @@ open, because the sanitizer's own reports need them; it says so at startup.
 `telemetry.log_level` is one of `error`, `warn`, `info` or `debug`; `-l` overrides it and keeps
 overriding it across reloads. The agent's own output is one JSON object per line on stderr,
 rate-limited so that a failing sink cannot turn one bad batch into a flood.
+`logagent_log_messages_total{level}` counts the messages at each level, one the rate limiter
+held back included and one below the level not; a rise under `error` or `warn` is the time to
+read the log at.
 
 `info` is the level to run in production: startup, configuration, sink endpoints, reloads, files
 retired by a filter, and anything that went wrong.

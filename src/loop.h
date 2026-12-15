@@ -97,6 +97,13 @@ static constexpr uint64_t LOOP_SLOW_SECOND_MS = 1000;
 static constexpr uint64_t LOOP_SLOW_MS[]      = { LOOP_SLOW_FIRST_MS, LOOP_SLOW_SECOND_MS };
 uint64_t loop_slow_turns(const evloop *l, size_t bound);
 
+/* How many waits for events have ended: the turns the loop has taken. Each
+ * is a system call and, when there was nothing ready, a context switch out
+ * and one back, which is most of what a line costs when lines come one at a
+ * time -- so the turns against the records read say how many records a turn
+ * carries, and whether the agent is batching or being woken for each. */
+uint64_t loop_turns(const evloop *l);
+
 /* The timers held, armed or not, and the descriptors watched: what every
  * owner that is gone has to have given back. Walks the tables; for a gauge,
  * not a hot path. */

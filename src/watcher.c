@@ -257,6 +257,8 @@ struct watcher {
         metric *ends_unknown;
         metric *scans;
         metric *inotify_events;
+        metric *inotify_overflows;
+        metric *inotify_watches;
         metric *open_errors;
         metric *watch_errors;
         metric *limit_hits;
@@ -2588,6 +2590,7 @@ static void handle_event(watcher *w, const struct inotify_event *e)
      * stale. This arrives with wd == -1 and would otherwise fall out of the
      * lookup below as an unknown watch. */
     if (e->mask & IN_Q_OVERFLOW) {
+        metric_inc(w->m.inotify_overflows);
         log_warn("inotify: the event queue overflowed; rescanning everything");
         w->rescan_pending = true;
         for (uint32_t i = 0; i < w->count; i++) {
@@ -3392,6 +3395,21 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         metrics_series(metrics_define("logagent_inotify_events_total", METRIC_COUNTER,
                                       "inotify events processed.", nullptr),
                        nullptr);
+    w->m.inotify_overflows = metrics_series(
+        metrics_define("logagent_inotify_overflows_total", METRIC_COUNTER,
+                       "Times the kernel's queue of inotify events was full and it dropped "
+                       "what did not fit. Every file is then looked at again, so nothing is "
+                       "missed, only read later; a count that keeps rising is a queue "
+                       "(fs.inotify.max_queued_events) too short for what the node writes.",
+                       nullptr),
+        nullptr);
+    w->m.inotify_watches = metrics_series(
+        metrics_define("logagent_inotify_watches", METRIC_GAUGE,
+                       "inotify watches held: one for each directory of pod logs and one for "
+                       "each file being read. The kernel's limit, fs.inotify.max_user_watches, "
+                       "is on all of a user's processes together.",
+                       nullptr),
+        nullptr);
     w->m.open_errors = metrics_series(
         metrics_define("logagent_file_open_errors_total", METRIC_COUNTER,
                        "Log files that could not be opened.", nullptr),
@@ -3820,6 +3838,9 @@ static void deleted_within_budget(watcher *w)
 
 void watcher_sample_gauges(watcher *w)
 {
+    if (w->cp)
+        checkpoint_sample_gauges(w->cp);
+    metric_set(w->m.inotify_watches, w->watch_count);
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
     metric_set(w->m.deleted_held, deleted_held(w));
     uint32_t held = 0;

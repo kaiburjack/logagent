@@ -575,6 +575,11 @@ typedef struct config {
     uint32_t generation; /* bumped on every successful load */
     /* Owners beyond the first: see config_hold(). */
     uint32_t holds;
+    /* fnv1a64() of the text this was parsed from and how long that was: what
+     * the configuration is, for telling an agent on one file from an agent
+     * on another. Both zero for the built-in defaults, which no text made. */
+    uint64_t text_hash;
+    size_t   text_len;
 
     input_config      input;
     checkpoint_config checkpoint;

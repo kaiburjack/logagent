@@ -486,6 +486,21 @@ struct conn {
     uint32_t addr_count;
     uint32_t addr_at;
 
+    /* An attempt conn_open() began that has neither opened the connection
+     * nor failed: when it began and, over TLS, when the handshake at the
+     * address it is at did. Counted when it ends, under the peer: see
+     * attempt_metrics(). */
+    bool     attempting;
+    uint64_t attempt_ms;
+    uint64_t handshake_ms;
+    conn *live_next; /* every connection there is: see conn_sweep_series() */
+    struct {
+        metric *opened;
+        metric *failed;
+        metric *connect_ms;
+        metric *tls_ms;
+    } m;
+
 #if LOGAGENT_HAVE_TLS
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config  ssl_conf;
@@ -540,6 +555,18 @@ static void attempt_failed_here(conn *c, char *at, size_t cap)
         return;
     dns_failed(c->host, c->port, &c->addrs[c->addr_at]);
     at_address(&c->addrs[c->addr_at], c->addr_at, c->addr_count, at, cap);
+}
+
+/* The attempt has come to its end without a connection, if it has: counted,
+ * once. Asked wherever the connection is handed back to its owner and not in
+ * fail(), which is also how one address of several is given up -- the
+ * attempt then goes on to the next -- and how an open connection ends. */
+static void attempt_settle(conn *c)
+{
+    if (!c->attempting || c->state != CONN_FAILED)
+        return;
+    c->attempting = false;
+    metric_inc(c->m.failed);
 }
 
 static void fail(conn *c, net_failure where, const char *fmt, ...)
@@ -941,6 +968,59 @@ void conn_crypto_free(void) {}
 
 static void on_io(void *ud, uint32_t events);
 
+/* The series of a connection's peer, by its host and port as they were
+ * configured: a destination, the control plane, the API server. What the
+ * sinks count is requests and their failures by kind; this is the
+ * connections under them, for every client there is, and it is what says
+ * that a peer is closing each one after a request, or that most of a
+ * request's time is a handshake. */
+static conn *g_live;
+
+static void peer_of(const conn *c, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s:%u", c->host, (unsigned)c->port);
+}
+
+static void attempt_metrics(conn *c)
+{
+    char peer[CONN_HOST_MAX + 8];
+    peer_of(c, peer, sizeof(peer));
+
+    metric_family *ended = metrics_definev(
+        "logagent_connections_total", METRIC_COUNTER,
+        "Attempts to open a connection that have ended, by the peer's host and port and by "
+        "how: `opened`, connected and, over TLS, the handshake done; `failed`, a name that "
+        "did not resolve, a connect or a handshake that was refused or ran out of time, or "
+        "one this process could not begin, for want of a socket or of its CA certificates. "
+        "An attempt its owner gives up on the way is neither. A connection that is kept is "
+        "one attempt for all of its requests, so `opened` rising with the requests is "
+        "connections that do not last.",
+        (const char *[]){ "peer", "result" }, 2);
+    metric_family *took = metrics_definev(
+        "logagent_connect_ms_total", METRIC_COUNTER,
+        "Milliseconds the attempts that opened a connection took, summed, in two steps: "
+        "`connect`, from the start to the TCP connection, the name's lookup included, and "
+        "`tls`, the handshake. Divided by logagent_connections_total{result=\"opened\"} over "
+        "the same interval, what a new connection costs.",
+        (const char *[]){ "peer", "step" }, 2);
+    c->m.opened     = metrics_seriesv(ended, (const char *[]){ peer, "opened" }, 2);
+    c->m.failed     = metrics_seriesv(ended, (const char *[]){ peer, "failed" }, 2);
+    c->m.connect_ms = metrics_seriesv(took, (const char *[]){ peer, "connect" }, 2);
+    /* A peer spoken to in the clear has no handshake to time. */
+    c->m.tls_ms = c->tls ? metrics_seriesv(took, (const char *[]){ peer, "tls" }, 2) : nullptr;
+}
+
+size_t conn_sweep_series(unsigned grace)
+{
+    for (const conn *c = g_live; c; c = c->live_next) {
+        char peer[CONN_HOST_MAX + 8];
+        peer_of(c, peer, sizeof(peer));
+        metrics_keep((const char *const[]){ peer }, 1);
+    }
+    static const char *const keys[] = { "peer" };
+    return metrics_sweep(keys, 1, grace);
+}
+
 conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
 {
     conn *c = calloc(1, sizeof(*c));
@@ -965,6 +1045,9 @@ conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
         goto oom;
     if (cfg->ca_pem && !(c->ca_pem = strdup(cfg->ca_pem)))
         goto oom;
+    attempt_metrics(c);
+    c->live_next = g_live;
+    g_live       = c;
     return c;
 
 oom:
@@ -978,6 +1061,11 @@ void conn_free(conn *c)
     if (!c)
         return;
     conn_close(c);
+    for (conn **at = &g_live; *at; at = &(*at)->live_next)
+        if (*at == c) {
+            *at = c->live_next;
+            break;
+        }
     free(c->ca_file);
     free(c->ca_pem);
     free(c);
@@ -988,6 +1076,17 @@ static void now_ready(conn *c)
 {
     c->state     = CONN_READY;
     c->err[0]    = '\0'; /* what an address before this one said */
+    if (c->attempting) {
+        /* Where the handshake began is where connecting ended; in the clear
+         * that is now. */
+        uint64_t now       = now_mono_ms();
+        uint64_t connected = c->tls ? c->handshake_ms : now;
+        c->attempting      = false;
+        metric_inc(c->m.opened);
+        metric_add(c->m.connect_ms, connected > c->attempt_ms ? connected - c->attempt_ms : 0);
+        if (c->tls)
+            metric_add(c->m.tls_ms, now > connected ? now - connected : 0);
+    }
     dns_entry *e = c->dns_held ? nullptr : dns_entry_of(c->host, c->port);
     if (e && e->count) {
         e->live++;
@@ -1024,6 +1123,7 @@ void conn_close(conn *c)
     c->in_loop       = false;
     c->registered    = 0;
     c->state         = CONN_CLOSED;
+    c->attempting    = false; /* its owner's doing: neither opened nor failed */
     c->want_write    = false;
     c->io_want_read  = false;
     c->io_want_write = false;
@@ -1130,18 +1230,22 @@ int conn_open(conn *c)
     if (c->state != CONN_CLOSED)
         conn_close(c);
 
-    c->err[0]  = '\0';
-    c->carried = 0;
+    c->err[0]       = '\0';
+    c->carried      = 0;
+    c->attempting   = true;
+    c->attempt_ms   = now_mono_ms();
+    c->handshake_ms = c->attempt_ms;
 
     if (c->tls && !conn_tls_available()) {
         fail(c, NET_FAIL_TLS, "this build has no TLS support; cannot connect to %s over TLS",
              c->host);
+        attempt_settle(c);
         return -1;
     }
 
     c->addr_count  = 0;
     c->addr_at     = 0;
-    c->deadline_ms = now_mono_ms() + c->connect_timeout_ms;
+    c->deadline_ms = c->attempt_ms + c->connect_timeout_ms;
     c->late_look   = false;
     int known = dns_cached(c->host, c->port, c->addrs, &c->addr_count, c->err, sizeof(c->err));
     if (known < 0 && resolver_running() && dns_ask(c->host, c->port)) {
@@ -1159,9 +1263,12 @@ int conn_open(conn *c)
     if (!known) {
         c->state   = CONN_FAILED;
         c->failure = NET_FAIL_RESOLVE;
+        attempt_settle(c);
         return -1;
     }
-    return connect_from(c, 0);
+    int rc = connect_from(c, 0);
+    attempt_settle(c);
+    return rc;
 }
 
 /* The resolver's thread has an answer for a name: into the cache, and every
@@ -1208,6 +1315,7 @@ static void dns_answered(const resolver_answer *a)
         } else {
             fail(c, NET_FAIL_RESOLVE, "%s", err);
         }
+        attempt_settle(c);
         if (c->cb)
             c->cb(c->ud);
     }
@@ -1256,7 +1364,8 @@ static void finish_connect(conn *c)
         return;
     }
 
-    c->state = CONN_HANDSHAKING;
+    c->state        = CONN_HANDSHAKING;
+    c->handshake_ms = now_mono_ms();
     if (!tls_start(c))
         return;
     tls_pump_handshake(c);
@@ -1279,6 +1388,7 @@ static void on_io(void *ud, uint32_t events)
     }
 
     update_interest(c);
+    attempt_settle(c);
 
     /* Last, and nothing after it: the callback is allowed to close us. */
     if (c->cb)
@@ -1312,6 +1422,7 @@ void conn_tick(conn *c, uint64_t now_ms)
         wait_remove(c);
         fail(c, NET_FAIL_RESOLVE, "resolving %s timed out after %ums", c->host,
              c->connect_timeout_ms);
+        attempt_settle(c);
         if (c->cb)
             c->cb(c->ud);
         return;
@@ -1325,6 +1436,7 @@ void conn_tick(conn *c, uint64_t now_ms)
     fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS, "%s to %s:%u timed out after %ums%s",
          connecting ? "connect" : "TLS handshake", c->host, (unsigned)c->port,
          c->connect_timeout_ms, at);
+    attempt_settle(c);
     if (c->cb)
         c->cb(c->ud);
 }
@@ -1336,6 +1448,7 @@ bool conn_give_up(conn *c, uint32_t waited_ms)
     if (c->resolving) {
         wait_remove(c);
         fail(c, NET_FAIL_RESOLVE, "resolving %s did not finish within %ums", c->host, waited_ms);
+        attempt_settle(c);
         return true;
     }
     bool connecting = c->state == CONN_CONNECTING;
@@ -1344,6 +1457,7 @@ bool conn_give_up(conn *c, uint32_t waited_ms)
     fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS,
          "%s to %s:%u did not finish within %ums%s", connecting ? "connect" : "TLS handshake",
          c->host, (unsigned)c->port, waited_ms, at);
+    attempt_settle(c);
     return true;
 }
 

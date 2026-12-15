@@ -2,7 +2,9 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -80,6 +82,55 @@ uint64_t cpustat_cpu_ms(void)
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0)
         return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+bool cpustat_usage_read(cpustat_usage *out)
+{
+    *out = (cpustat_usage){ 0 };
+    struct rusage ru;
+    /* The process, every thread of it, for the reason cpustat_cpu_ms() gives. */
+    if (getrusage(RUSAGE_SELF, &ru) != 0)
+        return false;
+    out->voluntary    = ru.ru_nvcsw > 0 ? (uint64_t)ru.ru_nvcsw : 0;
+    out->involuntary  = ru.ru_nivcsw > 0 ? (uint64_t)ru.ru_nivcsw : 0;
+    out->minor_faults = ru.ru_minflt > 0 ? (uint64_t)ru.ru_minflt : 0;
+    out->major_faults = ru.ru_majflt > 0 ? (uint64_t)ru.ru_majflt : 0;
+    return true;
+}
+
+/* The number after `key` where a line of `text` begins with it; false when
+ * no line does. The keys end in a space, so one is never the start of
+ * another's. */
+static bool stat_line(const char *text, const char *key, uint64_t *out)
+{
+    size_t klen = strlen(key);
+    for (const char *p = text; *p;) {
+        if (strncmp(p, key, klen) == 0) {
+            const char *digits = p + klen;
+            if (*digits < '0' || *digits > '9')
+                return false;
+            *out = strtoull(digits, nullptr, 10);
+            return true;
+        }
+        const char *end = strchr(p, '\n');
+        if (!end)
+            break;
+        p = end + 1;
+    }
+    return false;
+}
+
+bool cpustat_throttle_parse(const char *text, cpustat_throttle *out)
+{
+    *out = (cpustat_throttle){ 0 };
+    uint64_t usec  = 0;
+    bool     found = stat_line(text, "nr_periods ", &out->periods);
+    found          = stat_line(text, "nr_throttled ", &out->throttled_periods) || found;
+    if (stat_line(text, "throttled_usec ", &usec)) {
+        out->throttled_ms = usec / 1000u;
+        found             = true;
+    }
+    return found;
 }
 
 void cpustat_init(bool want_instructions)

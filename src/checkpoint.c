@@ -115,6 +115,15 @@ struct checkpoint {
      * the run before left (checkpoint_gc). */
     bool      collected;
     metric   *m_write_failures;
+    /* Flushes that left nothing unwritten, the time every flush took, and
+     * what checkpoint_sample_gauges() says: the positions held, and since
+     * when a flush has left something unwritten. */
+    metric   *m_writes;
+    metric   *m_write_ms;
+    metric   *m_positions;
+    metric   *m_stale;
+    bool      unwritten;
+    uint64_t  unwritten_since_ms;
     metric   *m_gone_files;
     metric   *m_gone_bytes;
     char     *dir;
@@ -443,6 +452,32 @@ checkpoint *checkpoint_open(const char *path)
                        "Times the positions file, or a document kept beside it -- the pushed "
                        "overrides and app config, the pod metadata -- could not be written, "
                        "or at startup read.",
+                       nullptr),
+        nullptr);
+    cp->m_writes = metrics_series(
+        metrics_define("logagent_checkpoint_writes_total", METRIC_COUNTER,
+                       "Times the positions that had changed were written to disk, and all of "
+                       "them were.",
+                       nullptr),
+        nullptr);
+    cp->m_write_ms = metrics_series(
+        metrics_define("logagent_checkpoint_write_ms_total", METRIC_COUNTER,
+                       "Milliseconds spent writing positions to disk, the sync included and "
+                       "the writes that failed too: time in which the agent does nothing else.",
+                       nullptr),
+        nullptr);
+    cp->m_positions = metrics_series(
+        metrics_define("logagent_checkpoint_positions", METRIC_GAUGE,
+                       "Positions held: one for each file being read, and for each file read "
+                       "before that is remembered so that it is not read again.",
+                       nullptr),
+        nullptr);
+    cp->m_stale = metrics_series(
+        metrics_define("logagent_checkpoint_stale_seconds", METRIC_GAUGE,
+                       "Seconds since a write of the positions first left something unwritten, "
+                       "with no complete one since: for how long what is on disk has been "
+                       "behind, which a restart now would read again. Zero while the last "
+                       "write was complete.",
                        nullptr),
         nullptr);
     cp->m_gone_files = metrics_series(
@@ -1781,11 +1816,53 @@ static bool drop_guards_file(const checkpoint *cp)
     return ok;
 }
 
+static bool has_unwritten(const checkpoint *cp)
+{
+    return cp->dirty || cp->voices_dirty || cp->guards_dirty || cp->ends_dirty;
+}
+
+static int flush_changes(checkpoint *cp);
+
 int checkpoint_flush(checkpoint *cp)
 {
     cp->urgent = false;
-    if (!cp->dirty && !cp->voices_dirty && !cp->guards_dirty && !cp->ends_dirty)
+    if (!has_unwritten(cp)) {
+        cp->unwritten = false;
         return 0;
+    }
+
+    uint64_t began = now_mono_ms();
+    int      rc    = flush_changes(cp);
+    uint64_t ended = now_mono_ms();
+    metric_add(cp->m_write_ms, ended > began ? ended - began : 0);
+    bool behind = has_unwritten(cp);
+    /* A write that failed in a step it does not take again has left nothing
+     * to write, and was not one in which everything was. */
+    if (rc == 0 && !behind)
+        metric_inc(cp->m_writes);
+    if (!behind) {
+        cp->unwritten = false;
+    } else if (!cp->unwritten) {
+        /* From when this one began: what it should have written was owed
+         * the disk by then. */
+        cp->unwritten          = true;
+        cp->unwritten_since_ms = began;
+    }
+    return rc;
+}
+
+void checkpoint_sample_gauges(checkpoint *cp)
+{
+    uint64_t now = now_mono_ms();
+    metric_set(cp->m_positions, cp->count);
+    metric_set(cp->m_stale, cp->unwritten && now > cp->unwritten_since_ms
+                                ? (now - cp->unwritten_since_ms) / 1000u
+                                : 0);
+}
+
+/* Writes what has changed: 0 when all of it is on disk. */
+static int flush_changes(checkpoint *cp)
+{
     /* What was loaded is not what the file holds, so writing it out would
      * discard the difference -- and the positions taken since are not kept,
      * which is a write that failed. The load said why, once. */

@@ -17,6 +17,7 @@ static struct {
     uint64_t  last_refill_ms;
     uint64_t  suppressed;       /* dropped since the last emitted summary */
     uint64_t  suppressed_total;
+    uint64_t  said[LOG_DEBUG + 1]; /* log_said_count() */
     buf       line;
 } g_log = {
     .level          = LOG_INFO,
@@ -61,6 +62,11 @@ bool log_level_from_name(const char *name, log_level *out)
 uint64_t log_suppressed_count(void)
 {
     return g_log.suppressed_total;
+}
+
+uint64_t log_said_count(log_level level)
+{
+    return (size_t)level < _Countof(g_log.said) ? g_log.said[level] : 0;
 }
 
 static bool take_token(uint64_t now_ms)
@@ -115,6 +121,8 @@ void log_msg(log_level level, const char *fmt, ...)
 {
     if (level > g_log.level)
         return;
+    if ((size_t)level < _Countof(g_log.said))
+        g_log.said[level]++;
 
     uint64_t now_ms = now_mono_ms();
     if (!take_token(now_ms)) {

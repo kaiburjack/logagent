@@ -17,11 +17,13 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "checkpoint.h"
 #include "deflate.h"
 #include "metrics.h"
+#include "mono.h"
 #include "source.h"
 #include "suites.h"
 #include "test.h"
@@ -1143,6 +1145,126 @@ static void test_a_hold_leaves_what_is_there(void)
     CHECK_U64(off, 77);
     CHECK(checkpoint_lookup(cp, 64, 102, 9, PATH_A ".new", &off));
     CHECK_U64(off, 300);
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+static uint64_t unlabelled(const char *name, metric_kind kind)
+{
+    return metric_get(metrics_series(metrics_define(name, kind, "", nullptr), nullptr));
+}
+
+/* What writing the positions costs and whether it is keeping up are said:
+ * a write is counted when everything that had changed is on disk, the time
+ * of every write is summed whether it succeeded or not, the positions held
+ * are a gauge, and so is for how long a write has left something unwritten
+ * -- from the first that did, and back to zero at the first that does not. */
+static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
+{
+    char path[512], tmp[540];
+    scratch_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    metrics_reset();
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+
+    /* A first run writes its file, empty as it is; after that, nothing
+     * changed is nothing written. */
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 0);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 1);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 1);
+    CHECK_U64(unlabelled("logagent_checkpoint_positions", METRIC_GAUGE), 0);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+
+    update_at(cp, PATH_A, 64, 100, 4096);
+    update_at(cp, PATH_B, 64, 101, 17);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK_U64(checkpoint_flush(cp), 0); /* and nothing since */
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 2);
+    CHECK_U64(unlabelled("logagent_checkpoint_positions", METRIC_GAUGE), 2);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+
+    /* The name the write goes to first is a pipe that nobody opens for
+     * eighty milliseconds: opening it waits that long, and a pipe cannot be
+     * synced, so the write fails. Its time is counted all the same -- by
+     * the kernel's clock, which the suite otherwise runs without. */
+    mono_real();
+    CHECK(mkfifo(tmp, 0o600) == 0);
+    pid_t reader = fork();
+    if (reader == 0) {
+        struct timespec wait = { 0, 80 * 1000 * 1000 };
+        nanosleep(&wait, nullptr);
+        int  fd = open(tmp, O_RDONLY | O_CLOEXEC);
+        char taken[4096];
+        while (fd >= 0 && read(fd, taken, sizeof(taken)) > 0)
+            ;
+        _exit(0);
+    }
+    CHECK(reader > 0);
+    if (reader <= 0) {
+        /* Nobody will open the pipe, and a write to it would wait for ever. */
+        unlink(tmp);
+        metrics_reset();
+        checkpoint_close(cp);
+        scratch_done(path);
+        return;
+    }
+    update_at(cp, PATH_A, 64, 100, 8192);
+    uint64_t began = now_mono_ms();
+    CHECK(checkpoint_flush(cp) != 0);
+    uint64_t took   = now_mono_ms() - began;
+    int      status = 0;
+    CHECK(waitpid(reader, &status, 0) == reader);
+    /* The writes before this one were on the stopped clock and took none of
+     * it: what is counted is this one's, as long as it was seen to take
+     * here, less the little either side of it. */
+    uint64_t spent = unlabelled("logagent_checkpoint_write_ms_total", METRIC_COUNTER);
+    CHECK(spent <= took && spent + 10 >= took);
+    CHECK(took >= 20 && took < 60000);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 2);
+    CHECK_U64(unlabelled("logagent_checkpoint_write_failures_total", METRIC_COUNTER), 1);
+    unlink(tmp);
+
+    /* The next one writes what that one did not. */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 3);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+
+    /* A directory in the way of that name: every write fails while it is
+     * there, and what is on disk is as old as the first that did. */
+    CHECK(mono_fake());
+    CHECK(mkdir(tmp, 0o700) == 0);
+    update_at(cp, PATH_B, 64, 101, 34);
+    CHECK(checkpoint_flush(cp) != 0);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+    mono_advance(90 * 1000);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 90);
+    CHECK(checkpoint_flush(cp) != 0);
+    mono_advance(30 * 1000);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 120);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 3);
+
+    CHECK(rmdir(tmp) == 0);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_sample_gauges(cp);
+    CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
+    CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 4);
+    CHECK_U64(unlabelled("logagent_checkpoint_positions", METRIC_GAUGE), 2);
+
+    metrics_reset();
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -2662,6 +2784,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
     test_run("checkpoint/the-directory-must-be-usable", test_the_directory_must_be_usable);
     test_run("checkpoint/roundtrip", test_roundtrip);
+    test_run("checkpoint/writes-are-counted-and-timed-and-a-failing-one-ages",
+             test_writes_are_counted_and_timed_and_a_failing_one_ages);
     test_run("checkpoint/voices-come-back", test_voices_come_back);
     test_run("checkpoint/a-failed-voices-write-is-written-at-the-next-flush",
              test_a_failed_voices_write_is_written_at_the_next_flush);

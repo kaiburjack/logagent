@@ -234,6 +234,18 @@ struct agent {
         metric *phase[PHASE_COUNT];
         metric *working_set;
         metric *log_suppressed;
+        metric *log_said[LOG_DEBUG + 1];
+        metric *loop_turns;
+        metric *switches[2]; /* voluntary, involuntary */
+        metric *faults[2];   /* minor, major */
+        metric *cpu_periods;
+        metric *cpu_throttled;
+        metric *cpu_throttled_ms;
+        metric *series;
+        metric *series_refused;
+        /* What is in force, as a number: the file, and on an agent the
+         * override document and the LogConfig one. See document_identity(). */
+        metric *config_hash[3];
         metric *reloads;
         metric *reload_errors;
         metric *reload_ok;
@@ -254,6 +266,41 @@ struct agent {
         metric *heap_releasable;
     } m;
 };
+
+/* What a text in force is, as a number a gauge can carry: 48 bits of its
+ * hash, which a float64 holds exactly, and zero for no text at all. Two
+ * processes on the same text say the same number, which is all it is for --
+ * it names nothing, and a fleet whose agents say more than one of it has
+ * agents on different texts. */
+static uint64_t document_identity(const char *text, size_t len)
+{
+    if (!len)
+        return 0;
+    uint64_t id = fnv1a64(text, len) >> 16;
+    return id ? id : 1;
+}
+
+/* The same of the configuration file, which is hashed where it is parsed. */
+static uint64_t config_identity(const config *c)
+{
+    if (!c->text_len)
+        return 0;
+    return c->text_hash >> 16 ? c->text_hash >> 16 : 1;
+}
+
+/* The same of the two documents a control plane sends, as they are in force
+ * now: asked wherever one is put in force or taken out of it. */
+static void documents_identified(agent *a)
+{
+    metric_set(a->m.config_hash[1],
+               a->overlay ? document_identity(config_overlay_text(a->overlay),
+                                              config_overlay_text_len(a->overlay))
+                          : 0);
+    metric_set(a->m.config_hash[2],
+               a->logconfig ? document_identity(config_logconfig_document(a->logconfig),
+                                                config_logconfig_document_len(a->logconfig))
+                            : 0);
+}
 
 static void usage(FILE *out, const char *argv0)
 {
@@ -625,6 +672,7 @@ static void reload_config(agent *a)
 
     metric_inc(a->m.reloads);
     metric_set(a->m.reload_ok, 1);
+    metric_set(a->m.config_hash[0], config_identity(a->cfg));
     log_info("configuration reloaded from %s", a->config_path);
 }
 
@@ -1311,6 +1359,11 @@ static void sinks_sweep_series(agent *a)
     size_t gone = metrics_sweep(keys, 1, SINK_SERIES_GRACE_SWEEPS);
     if (gone)
         log_debug("metrics: %zu series of sinks that are gone retired", gone);
+    /* And of the peers those sinks, or a control plane no longer named,
+     * connected to. */
+    gone = conn_sweep_series(SINK_SERIES_GRACE_SWEEPS);
+    if (gone)
+        log_debug("metrics: %zu series of peers nothing connects to retired", gone);
 }
 
 /* ---------------------------------------------------------------- driver -- */
@@ -1547,6 +1600,7 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
 
     uint32_t rules = config_overlay_rule_count(next);
     metric_set(a->m.overlay_rules, rules);
+    documents_identified(a);
     if (rules)
         log_info("overrides: %u rule(s) now applied ahead of the configured routes", rules);
     else
@@ -1668,7 +1722,15 @@ static void logconfig_said(agent *a, const config_logconfig *doc)
 /* The documents plan_sinks() bound under the configuration a reload put in
  * force. One that did not bind stays as it was: plan_sinks() let that through
  * only while every sink kept its place, so it still routes as it did. */
+static void install_documents_bound(agent *a, sink_plan *p);
+
 static void install_documents(agent *a, sink_plan *p)
+{
+    install_documents_bound(a, p);
+    documents_identified(a);
+}
+
+static void install_documents_bound(agent *a, sink_plan *p)
 {
     /* plan_sinks() had the room for both, so neither can be refused below
      * for want of it. Were one refused all the same, it would be handled as
@@ -1761,6 +1823,7 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
     config_logconfig_free(a->logconfig);
     a->logconfig = next;
     logconfig_said(a, next);
+    documents_identified(a);
 
     /* A changed document can flip whether a live file is worth reading;
      * without this the flip waits for the next periodic scan. */
@@ -2552,18 +2615,21 @@ static struct {
     int statm;
     int memory_current;
     int memory_stat;
-} g_gauge_fd = { -1, -1, -1 };
+    int cpu_stat;
+} g_gauge_fd = { -1, -1, -1, -1 };
 
 static void gauge_files_open(void)
 {
     g_gauge_fd.statm          = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
     g_gauge_fd.memory_current = open("/sys/fs/cgroup/memory.current", O_RDONLY | O_CLOEXEC);
     g_gauge_fd.memory_stat    = open("/sys/fs/cgroup/memory.stat", O_RDONLY | O_CLOEXEC);
+    g_gauge_fd.cpu_stat       = open("/sys/fs/cgroup/cpu.stat", O_RDONLY | O_CLOEXEC);
 }
 
 static void gauge_files_close(void)
 {
-    int *fds[] = { &g_gauge_fd.statm, &g_gauge_fd.memory_current, &g_gauge_fd.memory_stat };
+    int *fds[] = { &g_gauge_fd.statm, &g_gauge_fd.memory_current, &g_gauge_fd.memory_stat,
+                   &g_gauge_fd.cpu_stat };
     for (size_t i = 0; i < _Countof(fds); i++) {
         if (*fds[i] >= 0)
             close(*fds[i]);
@@ -2656,6 +2722,29 @@ static void sample_gauges(void *ud)
     }
     metric_set(a->m.working_set, read_working_set_bytes());
     metric_set(a->m.log_suppressed, log_suppressed_count());
+    for (size_t i = 0; i < _Countof(a->m.log_said); i++)
+        metric_set(a->m.log_said[i], log_said_count((log_level)i));
+    metric_set(a->m.loop_turns, loop_turns(a->loop));
+
+    cpustat_usage ru;
+    if (cpustat_usage_read(&ru)) {
+        metric_set(a->m.switches[0], ru.voluntary);
+        metric_set(a->m.switches[1], ru.involuntary);
+        metric_set(a->m.faults[0], ru.minor_faults);
+        metric_set(a->m.faults[1], ru.major_faults);
+    }
+    /* A read that fails leaves the counters where they were: back at zero
+     * they would read as the container having started again. */
+    char             cpu_stat[2048];
+    cpustat_throttle throttle;
+    if (read_small(g_gauge_fd.cpu_stat, cpu_stat, sizeof(cpu_stat)) > 0 &&
+        cpustat_throttle_parse(cpu_stat, &throttle)) {
+        metric_set(a->m.cpu_periods, throttle.periods);
+        metric_set(a->m.cpu_throttled, throttle.throttled_periods);
+        metric_set(a->m.cpu_throttled_ms, throttle.throttled_ms);
+    }
+    metric_set(a->m.series_refused, metrics_series_refused());
+    metric_set(a->m.series, metrics_series_held());
     metric_set(a->m.live_bytes, record_live_bytes());
     metric_set(a->m.live_records, record_live_count());
 
@@ -3053,6 +3142,92 @@ static void register_metrics(agent *a)
         metrics_define("logagent_log_suppressed_total", METRIC_COUNTER,
                        "Agent log messages dropped by the internal rate limiter.", nullptr),
         nullptr);
+    /* Every level from the start, at zero: the first error is then a rise
+     * from nothing and not a series that begins with it. */
+    metric_family *said = metrics_define(
+        "logagent_log_messages_total", METRIC_COUNTER,
+        "Messages the agent has logged about itself, by level -- error, warn, info, debug -- "
+        "those its rate limiter dropped included (logagent_log_suppressed_total). A message "
+        "below the configured level is not counted.",
+        "level");
+    for (size_t i = 0; i < _Countof(a->m.log_said); i++)
+        a->m.log_said[i] = metrics_series(said, log_level_name((log_level)i));
+
+    a->m.loop_turns = metrics_series(
+        metrics_define("logagent_loop_turns_total", METRIC_COUNTER,
+                       "Turns of the event loop: each is one wait for events and what was "
+                       "done about what came. Against the lines read, how many lines a turn "
+                       "carries; a turn for every line is an agent being woken line by line, "
+                       "which costs more than the reading does.",
+                       nullptr),
+        nullptr);
+    metric_family *switches = metrics_define(
+        "logagent_context_switches_total", METRIC_COUNTER,
+        "Times the process gave up the CPU, by kind: `voluntary`, to wait -- for events, "
+        "nearly always -- and `involuntary`, taken from it by the scheduler while it had "
+        "work to do, which is a node with no CPU to spare or a CPU limit being enforced.",
+        "kind");
+    a->m.switches[0] = metrics_series(switches, "voluntary");
+    a->m.switches[1] = metrics_series(switches, "involuntary");
+    metric_family *faults = metrics_define(
+        "logagent_page_faults_total", METRIC_COUNTER,
+        "Page faults the process has taken, by kind: `minor`, answered from memory -- the "
+        "heap growing, a page touched for the first time -- and `major`, read from disk, "
+        "which for this process is its own code evicted under memory pressure.",
+        "kind");
+    a->m.faults[0] = metrics_series(faults, "minor");
+    a->m.faults[1] = metrics_series(faults, "major");
+
+    a->m.cpu_periods = metrics_series(
+        metrics_define("logagent_cgroup_cpu_periods_total", METRIC_COUNTER,
+                       "Enforcement periods of the container's CPU limit that have passed, "
+                       "from cgroup v2's cpu.stat. Zero where no limit is set or the "
+                       "accounting is not visible.",
+                       nullptr),
+        nullptr);
+    a->m.cpu_throttled = metrics_series(
+        metrics_define("logagent_cgroup_cpu_throttled_periods_total", METRIC_COUNTER,
+                       "Of those periods, the ones in which the container had used its quota "
+                       "and was stopped until the next.",
+                       nullptr),
+        nullptr);
+    a->m.cpu_throttled_ms = metrics_series(
+        metrics_define("logagent_cgroup_cpu_throttled_ms_total", METRIC_COUNTER,
+                       "Milliseconds the container was stopped by its CPU limit. Nothing is "
+                       "read, sent or answered in that time, and no one stop is long enough "
+                       "to show in logagent_loop_stalled_ms_total.",
+                       nullptr),
+        nullptr);
+
+    a->m.series = metrics_series(
+        metrics_define("logagent_metrics_series", METRIC_GAUGE,
+                       "Series held in the metrics registry, which has a fixed room for "
+                       "them: see logagent_metrics_series_refused_total.",
+                       nullptr),
+        nullptr);
+    a->m.series_refused = metrics_series(
+        metrics_define("logagent_metrics_series_refused_total", METRIC_COUNTER,
+                       "Times a series was asked for and could not be made, the registry "
+                       "having no room for it or for its label values: what it would have "
+                       "counted is not counted. Workload metrics on a node of very many "
+                       "containers is how it fills.",
+                       nullptr),
+        nullptr);
+
+    metric_family *identity = metrics_define(
+        "logagent_config_hash", METRIC_GAUGE,
+        "What is in force, as a number made of its bytes: `file`, the configuration file, "
+        "and on an agent `overrides` and `logconfig`, the documents the control plane "
+        "sends. Processes on the same text show the same number, so more than one value "
+        "across the agents is agents on different texts -- a change on its way, or an agent "
+        "that kept what it had. Zero where there is none: the built-in defaults, or no "
+        "document yet.",
+        "document");
+    a->m.config_hash[0] = metrics_series(identity, "file");
+    if (!a->control_plane) {
+        a->m.config_hash[1] = metrics_series(identity, "overrides");
+        a->m.config_hash[2] = metrics_series(identity, "logconfig");
+    }
 
     metric_family *reloads =
         metrics_define("logagent_config_reloads_total", METRIC_COUNTER,
@@ -3455,6 +3630,7 @@ int main(int argc, char **argv)
     }
     apply_overrides(a.cfg, &a.ov);
     log_set_level(a.cfg->telemetry.level);
+    metric_set(a.m.config_hash[0], config_identity(a.cfg));
     /* After the level, so that whatever it says about the counter is said at
      * the level the operator asked for. */
     register_instruction_metric(&a);

@@ -190,6 +190,9 @@ static void test_a_failure_is_counted_under_its_kind(void)
     CHECK(!contains(text, "kind=\"unknown\""));
     CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 0\n"));
     CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"10s\"} 0\n"));
 
     sink_failed(&s, SINK_ERR_THROTTLED);
     sink_failed(&s, SINK_ERR_TLS);
@@ -206,6 +209,23 @@ static void test_a_failure_is_counted_under_its_kind(void)
     CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"server\"} 0\n"));
     CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 3\n"));
     CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 280\n"));
+    /* One of the three ran past a tenth of a second, and none past more. */
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 1\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 0\n"));
+
+    /* A request of exactly a bound has not run past it; one past a longer
+     * bound is counted under every shorter one. */
+    sink_attempt_done(&s, 5000, 5100);
+    sink_attempt_done(&s, 5000, 6000);
+    sink_attempt_done(&s, 5000, 6001);
+    sink_attempt_done(&s, 5000, 15000);
+    sink_attempt_done(&s, 5000, 15001);
+    sink_attempt_done(&s, 5000, 65000);
+    text = render();
+    CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 9\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 6\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 4\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"10s\"} 2\n"));
 
     sink_destroy(&s);
     teardown();

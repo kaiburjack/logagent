@@ -66,6 +66,7 @@ struct evloop {
     uint64_t     woke_ms;
     bool         woke;
     uint64_t     slow[_Countof(LOOP_SLOW_MS)];
+    uint64_t     turns; /* loop_turns() */
 };
 
 /* A gap between two looks at the clock longer than what was expected of it
@@ -304,6 +305,11 @@ uint64_t loop_stalled_ms(const evloop *l)
     return l->stalled_ms;
 }
 
+uint64_t loop_turns(const evloop *l)
+{
+    return l->turns;
+}
+
 uint64_t loop_slow_turns(const evloop *l, size_t bound)
 {
     return bound < _Countof(l->slow) ? l->slow[bound] : 0;
@@ -315,6 +321,7 @@ static void woke(evloop *l, uint64_t now)
 {
     l->woke_ms = now;
     l->woke    = true;
+    l->turns++;
 }
 
 /* The next wait begins: the stretch since the last one ended is over, and

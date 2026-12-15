@@ -6347,6 +6347,205 @@ static void scenario_loop_stall_is_counted(void)
     env_done(&e);
 }
 
+/* nr_periods of this process's cgroup, which the agent it starts is in too:
+ * false where cgroup v2's cpu.stat is not to be read or has no such line. */
+static bool cgroup_cpu_periods(unsigned long long *periods)
+{
+    FILE *f = fopen("/sys/fs/cgroup/cpu.stat", "re");
+    if (!f)
+        return false;
+    char line[128];
+    bool found = false;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "nr_periods %llu", periods) == 1)
+            found = true;
+    fclose(f);
+    return found;
+}
+
+/* What the agent says of its own running is there from its first scrape,
+ * and is what happened: the loop's turns go on as it works, a process that
+ * has waited has given up the CPU of its own accord and one that has run
+ * has touched memory, the CPU limit's periods are the cgroup's own, the
+ * registry holds the series it shows and has refused none, the positions
+ * were written and are not behind, the files are watched, and a connection
+ * to the destination was opened once for all the lines -- until nothing
+ * listens there, which is attempts that fail, and said so in the log. */
+static void scenario_the_agent_says_how_it_runs(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    /* The stub keeps a connection open, so that however many requests the
+     * lines make there is one connection under them. */
+    it_stub_keep_conns(&stub, 60000, false);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "checkpoint: { interval: 100ms }\n");
+    unsigned long long periods_before = 0, periods_after = 0;
+    bool               limited        = cgroup_cpu_periods(&periods_before);
+    env_start_config(&e);
+
+    /* What a start says at `warn` or above is the build's and the kernel's
+     * -- a sanitizer build, a kernel without Landlock -- and is there before
+     * a line is read. */
+    static const char  WARNED[] = "logagent_log_messages_total{level=\"warn\"}";
+    static const char  ERRED[]  = "logagent_log_messages_total{level=\"error\"}";
+    unsigned long long said     = metric_now(e.port, WARNED) + metric_now(e.port, ERRED);
+
+    unsigned long long turns = metric_now(e.port, "logagent_loop_turns_total");
+    CHECK(turns > 0);
+    write_lines(log, 5, "hello from the loki sink");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 5000));
+    CHECK(metric_now(e.port, "logagent_loop_turns_total") > turns);
+
+    unsigned long long v = 0;
+    CHECK(metric_now(e.port, "logagent_context_switches_total{kind=\"voluntary\"}") > 0);
+    CHECK(it_metric(e.port, "logagent_context_switches_total{kind=\"involuntary\"}", &v));
+    CHECK(metric_now(e.port, "logagent_page_faults_total{kind=\"minor\"}") > 0);
+    CHECK(it_metric(e.port, "logagent_page_faults_total{kind=\"major\"}", &v));
+
+    unsigned long long periods = 0, throttled = 0;
+    CHECK(it_metric(e.port, "logagent_cgroup_cpu_periods_total", &periods));
+    CHECK(it_metric(e.port, "logagent_cgroup_cpu_throttled_periods_total", &throttled));
+    CHECK(it_metric(e.port, "logagent_cgroup_cpu_throttled_ms_total", &v));
+    CHECK(throttled <= periods);
+    if (limited && cgroup_cpu_periods(&periods_after))
+        CHECK(periods >= periods_before && periods <= periods_after);
+    else
+        CHECK_U64(periods, 0);
+
+    /* Every series of the scrape is one the registry holds. */
+    CHECK(metric_now(e.port, "logagent_metrics_series") > 50);
+    CHECK(it_metric(e.port, "logagent_metrics_series_refused_total", &v));
+    CHECK_U64(v, 0);
+
+    /* The pods directory, the pod's, the container's and the file. */
+    CHECK_U64(metric_now(e.port, "logagent_inotify_watches"), 4);
+    CHECK(it_metric(e.port, "logagent_inotify_overflows_total", &v));
+    CHECK_U64(v, 0);
+
+    CHECK(it_wait_metric(e.port, "logagent_checkpoint_writes_total", 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_checkpoint_positions"), 1);
+    CHECK(it_metric(e.port, "logagent_checkpoint_write_ms_total", &v));
+    CHECK(it_metric(e.port, "logagent_checkpoint_stale_seconds", &v));
+    CHECK_U64(v, 0);
+
+    /* One connection, kept, for however many requests the lines made. */
+    char opened[128], failed[128], connect[128], tls[128];
+    snprintf(opened, sizeof(opened),
+             "logagent_connections_total{peer=\"127.0.0.1:%d\",result=\"opened\"}", port);
+    snprintf(failed, sizeof(failed),
+             "logagent_connections_total{peer=\"127.0.0.1:%d\",result=\"failed\"}", port);
+    snprintf(connect, sizeof(connect),
+             "logagent_connect_ms_total{peer=\"127.0.0.1:%d\",step=\"connect\"}", port);
+    snprintf(tls, sizeof(tls), "logagent_connect_ms_total{peer=\"127.0.0.1:%d\",step=\"tls\"}",
+             port);
+    CHECK_U64(metric_now(e.port, opened), 1);
+    CHECK(it_metric(e.port, failed, &v));
+    CHECK_U64(v, 0);
+    CHECK(it_metric(e.port, connect, &v));
+    CHECK(!it_metric(e.port, tls, &v)); /* in the clear: no handshake to time */
+
+    /* Each of the three bounds has its series from the start; and no
+     * request to a stub on this machine took ten seconds, however loaded
+     * the machine is. */
+    static const char *const OVER[] = { "100ms", "1s", "10s" };
+    for (size_t i = 0; i < _Countof(OVER); i++) {
+        char slow[128];
+        snprintf(slow, sizeof(slow),
+                 "logagent_sink_slow_requests_total{sink=\"loki\",over=\"%s\"}", OVER[i]);
+        v = 1;
+        CHECK(it_metric(e.port, slow, &v));
+        if (i == _Countof(OVER) - 1)
+            CHECK_U64(v, 0);
+    }
+
+    /* Every level is there. The agent runs at `warn` here: nothing below
+     * it is said, so nothing below it is counted, and delivering five lines
+     * to a destination that takes them is nothing to warn about. */
+    static const char *const LEVELS[] = { "error", "warn", "info", "debug" };
+    for (size_t i = 0; i < _Countof(LEVELS); i++) {
+        char level[96];
+        snprintf(level, sizeof(level), "logagent_log_messages_total{level=\"%s\"}", LEVELS[i]);
+        v = 1;
+        CHECK(it_metric(e.port, level, &v));
+        if (i >= 2)
+            CHECK_U64(v, 0);
+    }
+    CHECK_U64(metric_now(e.port, WARNED) + metric_now(e.port, ERRED), said);
+
+    /* The destination goes: each attempt to reach it fails, and is said. */
+    it_stub_stop(&stub);
+    write_lines(log, 1, "and nobody is listening");
+    CHECK(it_wait_metric(e.port, failed, 1, 8000));
+    CHECK_U64(metric_now(e.port, opened), 1);
+    CHECK(metric_now(e.port, WARNED) + metric_now(e.port, ERRED) > said);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The configuration a process runs is told by a number: another file,
+ * another number; a file that is refused, the number of the one still in
+ * force; and the first file again, the first number again -- which is what
+ * makes two agents on one file say the same. An agent with no control plane
+ * has no documents, and says zero for them. */
+static void scenario_the_configuration_in_force_is_a_number(void)
+{
+    static const char FILE_HASH[] = "logagent_config_hash{document=\"file\"}";
+    env               e;
+    env_init(&e);
+    static const char FIRST[] = "sinks:\n"
+                                "  - { name: file, type: stdout, path: %s }\n"
+                                "routes:\n"
+                                "  - { match: {}, sinks: [file] }\n";
+    static const char SECOND[] = "edit:\n"
+                                 "  - set: { seen: \"1\" }\n"
+                                 "sinks:\n"
+                                 "  - { name: file, type: stdout, path: %s }\n"
+                                 "routes:\n"
+                                 "  - { match: {}, sinks: [file] }\n";
+    env_config(&e, FIRST, e.out);
+    env_start_config(&e);
+
+    unsigned long long first = metric_now(e.port, FILE_HASH);
+    CHECK(first != 0);
+    unsigned long long v = 1;
+    CHECK(it_metric(e.port, "logagent_config_hash{document=\"overrides\"}", &v));
+    CHECK_U64(v, 0);
+    v = 1;
+    CHECK(it_metric(e.port, "logagent_config_hash{document=\"logconfig\"}", &v));
+    CHECK_U64(v, 0);
+
+    env_config(&e, SECOND, e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    unsigned long long second = metric_now(e.port, FILE_HASH);
+    CHECK(second != 0 && second != first);
+
+    /* Not a configuration: refused, said as an error, and the number is
+     * still the second file's. */
+    unsigned long long errors = metric_now(e.port, "logagent_log_messages_total{level=\"error\"}");
+    env_config(&e, "sinks: [ this is not a configuration\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK_U64(metric_now(e.port, FILE_HASH), second);
+    CHECK(metric_now(e.port, "logagent_log_messages_total{level=\"error\"}") > errors);
+
+    env_config(&e, FIRST, e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 5000));
+    CHECK_U64(metric_now(e.port, FILE_HASH), first);
+
+    env_stop(&e);
+    env_done(&e);
+}
+
 /* A failed attempt is counted under the kind that says what there is to do
  * about it, and under no other. Each case is a Loki sink whose destination
  * fails in one way: every kind's series is there at zero before anything is
@@ -9045,6 +9244,9 @@ static void scenario_reloads_give_back_what_they_take(void)
     env_start_measured(&e);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules", 1, 8000));
+    /* Each document in force is told by its number. */
+    CHECK(metric_now(e.port, "logagent_config_hash{document=\"overrides\"}") != 0);
+    CHECK(metric_now(e.port, "logagent_config_hash{document=\"logconfig\"}") != 0);
 
     static const char LINE[] = "{\"level\":\"info\",\"msg\":\"churn\",\"password\":\"hunter2\","
                                "\"auth\":\"Bearer abc.def.ghi\"}";
@@ -12641,6 +12843,10 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
                         &dropped));
         CHECK_U64(dropped, 1);
+        /* Four rules, made into one program for the two files' three
+         * records. */
+        CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 4);
+        CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 1);
 
         /* Rules of a namespace and of a container: each file its own. */
         edit_config(&e, "edit:\n"
@@ -12660,6 +12866,9 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(edited_as(&e, "three", "\"code\":\"1\"", nullptr));
         CHECK(edited_as(&e, "four", "\"usr\":\"eve\"", "\"code\""));
         CHECK(edited_as(&e, "four", nullptr, "prod-only"));
+        /* Two rules now, and a program made for each of the two files. */
+        CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 2);
+        CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 3);
 
         /* And rules of no pod again. */
         edit_config(&e, "edit:\n"
@@ -12678,6 +12887,8 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(edited_as(&e, "five", "\"code\":\"1\"", "status"));
         CHECK(edited_as(&e, "six", "\"all\":\"1\"", "\"code\""));
         CHECK(edited_as(&e, "six", "\"status\":\"2\"", nullptr));
+        /* One program for both again. */
+        CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 4);
 
         /* No rules at all: the fields as they were written. */
         edit_config(&e, "");
@@ -12687,6 +12898,9 @@ static void scenario_edit_rules_change_the_fields(void)
         if (expect_lines(&e, 7, 8000)) {
             it_wait_settled(e.out, 400, 3000);
             CHECK(edited_as(&e, "seven", "\"code\":\"2\"", "\"all\""));
+            /* And with no rules there is no program to make. */
+            CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 0);
+            CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 4);
         }
     }
 
@@ -19048,6 +19262,83 @@ static unsigned long long heap_held(int port)
  * capacity of the largest they had held, for the life of the process: a
  * quarter of a megabyte on an agent sized to run in a few, and on the
  * control plane a megabyte, and that again for every node subscribed. */
+/* The override document an agent runs is told by a number as its file is:
+ * the same text again is the same number, another text another -- and the
+ * control plane, which sends the documents and runs none, says its own
+ * file's number and nothing for them. */
+static void scenario_cp_the_document_in_force_is_a_number(void)
+{
+    static const char OVERRIDES[] = "logagent_config_hash{document=\"overrides\"}";
+    env               e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    const char *one = "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n";
+    const char *two = "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n"
+                      "  - match: {pod: noisy-1}\n"
+                      "    action: drop\n";
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", one, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    unsigned long long first = metric_now(e.port, OVERRIDES);
+    CHECK(first != 0);
+
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", two, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
+    unsigned long long second = metric_now(e.port, OVERRIDES);
+    CHECK(second != 0 && second != first);
+
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", one, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 8000));
+    CHECK_U64(metric_now(e.port, OVERRIDES), first);
+
+    /* It is the bytes that are told, not how many there are: a text as
+     * long as the first, of another pod, is another number. */
+    const char *other = "overrides:\n"
+                        "  - match: {pod: noisy-7}\n"
+                        "    action: drop\n";
+    CHECK_U64(strlen(other), strlen(one));
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", two, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", other, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 8000));
+    unsigned long long third = metric_now(e.port, OVERRIDES);
+    CHECK(third != 0 && third != first && third != second);
+
+    unsigned long long v = 0;
+    CHECK(metric_now(ce.tel, "logagent_config_hash{document=\"file\"}") != 0);
+    CHECK(!it_metric(ce.tel, OVERRIDES, &v));
+    CHECK(!it_metric(ce.tel, "logagent_config_hash{document=\"logconfig\"}", &v));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_cp_a_large_document_is_not_held_on_to(void)
 {
     env e;
@@ -35896,6 +36187,9 @@ int main(int argc, char **argv)
     test_run("es sink writes no name twice", scenario_es_duplicate_keys);
     test_run("phase accounting adds up", scenario_phase_accounting);
     test_run("time not running is counted as stalled", scenario_loop_stall_is_counted);
+    test_run("the agent says how it runs", scenario_the_agent_says_how_it_runs);
+    test_run("the configuration in force is a number",
+             scenario_the_configuration_in_force_is_a_number);
     test_run("error kind: a name that gives no address", scenario_error_kind_resolve);
     test_run("error kind: a connect that is refused", scenario_error_kind_connect);
     test_run("error kind: a handshake that fails", scenario_error_kind_tls);
@@ -36069,6 +36363,8 @@ int main(int argc, char **argv)
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("cp: a large document is not held on to",
              scenario_cp_a_large_document_is_not_held_on_to);
+    test_run("cp: the document in force is a number",
+             scenario_cp_the_document_in_force_is_a_number);
     test_run("k8s: a large pod is not held on to", scenario_k8s_a_large_pod_is_not_held_on_to);
     test_run("override save patches the configmap", scenario_override_save_patches_the_configmap);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
