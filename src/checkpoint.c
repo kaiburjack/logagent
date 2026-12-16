@@ -690,6 +690,13 @@ bool checkpoint_update_kept(checkpoint *cp, const source *src)
     return true;
 }
 
+void checkpoint_take_guard(checkpoint *cp, const source *src)
+{
+    cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
+    if (e)
+        take_guard(cp, e, src);
+}
+
 /* The entry's file is at the rotated name `path` now, which the entry takes
  * and owns. The files beside the positions name it by the file it is about,
  * and are written again with the name. Under a rotated name it is not its

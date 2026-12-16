@@ -986,6 +986,22 @@ static char on_record(const env *e, const char *path)
     return kind;
 }
 
+/* Whether the positions on disk hold a stop that says where its reading
+ * goes on. */
+static bool stop_resumes(const env *e)
+{
+    bool     is = false;
+    it_lines l  = it_read_lines(e->positions);
+    for (size_t k = 0; k < l.count && !is; k++) {
+        unsigned long long dev, ino, from, until, resume;
+        is = sscanf(l.line[k], "stop %llu %llu %llu %llu %llu", &dev, &ino, &from, &until,
+                    &resume) == 5 &&
+             resume != 0;
+    }
+    it_free_lines(&l);
+    return is;
+}
+
 /* What the kubelet does to the rotation before last: gzip it into
  * "<name>.gz", then delete the plain file. */
 static bool compress_like_the_kubelet(const char *path)
@@ -26343,8 +26359,20 @@ static void collect_off_loki_config(env *e, int fan, int port)
  * back: the next start sends those lines -- switching collection off stops
  * the file, not what was read from it before -- and none of what the
  * container wrote while collection was off. The stop is on disk the moment
- * it is decided; the next checkpoint is a minute away. */
-static void scenario_collect_off_keeps_what_was_in_flight(void)
+ * it is decided; the next checkpoint is a minute away.
+ *
+ * `compressed`: and the file rotated twice before the agent is back, so
+ * that what the stop owes is in the kubelet's compressed copy and nowhere
+ * else. The stop was made before any position of the file was written: it
+ * has to carry what tells the copy by. And some of the file was delivered
+ * before the destination went away: the stop owes from there, and the copy
+ * is read from there.
+ *
+ * `lifted`: and collection switched on again before the kill, with what the
+ * stop owes still not delivered: the stop says where the reading goes on,
+ * and the copy is read for what it owes and from there, with nothing of
+ * what was written in between. */
+static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
 {
     env e;
     env_init(&e);
@@ -26362,10 +26390,26 @@ static void scenario_collect_off_keeps_what_was_in_flight(void)
     }
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    collect_off_loki_config(&e, ce.fan, m.old_port);
+    collect_off_loki_config(&e, ce.fan, compressed ? m.new_port : m.old_port);
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
+    if (compressed) {
+        append_numbered(log, "sent", 1, 2);
+        bool sent = false;
+        for (int waited = 0; !sent && waited < 10000; waited += 100) {
+            char *kept = loki_kept_plain(&m.new_dest);
+            sent       = kept && times_in(kept, "sent-") >= 2;
+            free(kept);
+            if (!sent)
+                it_sleep_ms(100);
+        }
+        CHECK(sent);
+        collect_off_loki_config(&e, ce.fan, m.old_port);
+        it_signal(&e.proc, SIGHUP);
+        CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1,
+                             5000));
+    }
     append_numbered(log, "line", 1, 4);
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 8000));
 
@@ -26388,7 +26432,36 @@ static void scenario_collect_off_keeps_what_was_in_flight(void)
     CHECK(wait_for_entry(e.positions, "stop ", 3000));
     append_numbered(log, "off", 1, 3);
     it_sleep_ms(700); /* two scans: nothing reads them */
+    if (lifted) {
+        it_stub_set_logconfigs(&ce.api,
+                               "{\"kind\":\"LogConfigList\","
+                               "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
+        it_stub_set_logconfig_watch(
+            &ce.api, "{\"type\":\"DELETED\",\"object\":"
+                     "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                     "\"name\":\"default\",\"resourceVersion\":\"60\",\"generation\":1},"
+                     "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
+        bool resumes = false;
+        for (int waited = 0; !resumes && waited < 10000; waited += 50) {
+            resumes = stop_resumes(&e);
+            if (!resumes)
+                it_sleep_ms(50);
+        }
+        CHECK(resumes);
+        append_numbered(log, "after", 1, 2);
+        it_sleep_ms(700);
+    }
     it_kill(&e.proc);
+
+    char copy[PATH_MAX] = "";
+    if (compressed) {
+        char rotated[PATH_MAX];
+        snprintf(rotated, sizeof(rotated), "%s.20260821-120000", log);
+        snprintf(copy, sizeof(copy), "%s.gz", rotated);
+        CHECK(rename(log, rotated) == 0);
+        append_numbered(log, "next", 1, 2);
+        CHECK(compress_like_the_kubelet(rotated));
+    }
 
     /* Back, collection still off for the container, and the destination
      * up. */
@@ -26406,25 +26479,58 @@ static void scenario_collect_off_keeps_what_was_in_flight(void)
     }
 
     /* And then the file is stopped as it was: a mark, and nothing of what
-     * was written while collection was off, or since. */
+     * was written while collection was off, or since -- or, where
+     * collection is on again, read from where that was said. */
     CHECK(wait_for_mark(e.positions, 6000));
     append_numbered(log, "later", 1, 2);
+    size_t on = lifted ? 2 : 0;
+    for (int waited = 0; waited < 8000; waited += 100) {
+        kept = loki_kept_plain(&m.new_dest);
+        bool there = kept && times_in(kept, "later-") >= on && times_in(kept, "after-") >= on;
+        free(kept);
+        if (there)
+            break;
+        it_sleep_ms(100);
+    }
     it_sleep_ms(1200);
     kept = loki_kept_plain(&m.new_dest);
     CHECK(kept != nullptr);
     if (kept) {
         CHECK_U64(times_in(kept, "off-"), 0);
-        CHECK_U64(times_in(kept, "later-"), 0);
+        CHECK_U64(times_in(kept, "later-"), on);
+        CHECK_U64(times_in(kept, "next-"), on);
+        CHECK_U64(times_in(kept, "after-"), on);
+        CHECK_U64(times_in(kept, "line-"), 4);
+        /* What was delivered before the stop is not what the stop owes. */
+        CHECK_U64(times_in(kept, "sent-"), compressed ? 2 : 0);
         free(kept);
     }
 
     env_stop(&e);
+    /* The copy owes nothing now, and is one no start reads. */
+    if (compressed)
+        CHECK(on_record(&e, copy) == 'm');
     unsetenv("NODE_NAME");
     it_stub_stop(&m.old_dest);
     it_stub_stop(&m.new_dest);
     free(log);
     cp_env_stop(&ce);
     env_done(&e);
+}
+
+static void scenario_collect_off_keeps_what_was_in_flight(void)
+{
+    collect_off_keeps_what_was_in_flight(false, false);
+}
+
+static void scenario_what_a_stop_owed_is_read_from_its_compressed_copy(void)
+{
+    collect_off_keeps_what_was_in_flight(true, false);
+}
+
+static void scenario_a_lifted_stop_goes_on_in_its_compressed_copy(void)
+{
+    collect_off_keeps_what_was_in_flight(true, true);
 }
 
 /* collect: true from a resource re-includes what the ConfigMap excludes --
@@ -38021,6 +38127,10 @@ int main(int argc, char **argv)
     test_run("logconfig cleared reverts routing", scenario_logconfig_cleared_reverts);
     test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
     test_run("collect off keeps what was in flight", scenario_collect_off_keeps_what_was_in_flight);
+    test_run("what a stop owed is read from its compressed copy",
+             scenario_what_a_stop_owed_is_read_from_its_compressed_copy);
+    test_run("a lifted stop goes on in its compressed copy",
+             scenario_a_lifted_stop_goes_on_in_its_compressed_copy);
     test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);
     test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
     test_run("logconfig collect on still waits for its rules",

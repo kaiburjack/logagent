@@ -3792,7 +3792,7 @@ its inode:
 | a compressed copy, `0.log.<timestamp>.gz`, that a position names | its position to its end: what was owed of the file when the kubelet compressed it |
 | a compressed copy no entry names, on a node whose position file records copies | byte zero — a file written, rotated and compressed entirely while nothing was reading |
 | a compressed copy that is marked, or that no entry names on a node with no position file or one that does not record copies | nowhere: it was read, or nothing can say whether it was, and it is marked so |
-| stopped by the rules with lines it had read still owed — a stop, live or rotated away | where what is owed begins, and no further than where the reading stopped; then where the rules have let it go on, or nowhere while they still discard it. It waits for its pod's metadata first, like any file, so that what is read again is routed with it |
+| stopped by the rules with lines it had read still owed — a stop, live, rotated away or compressed since | where what is owed begins, and no further than where the reading stopped; then where the rules have let it go on, or nowhere while they still discard it. It waits for its pod's metadata first, like any file, so that what is read again is routed with it |
 
 A position can rest inside a line. The head of a line longer than `input.max_line_bytes` is a
 record, the rest of the line is thrown away, and an agent stopped before the line's newline was

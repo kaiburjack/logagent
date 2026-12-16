@@ -1223,6 +1223,66 @@ static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
     }
 }
 
+/* A stop is made by a decision, which may come before any position of its
+ * file was written: it takes the guard of the reading then, and its file's
+ * copy is told by it. With nothing read to take one from, the stop goes
+ * with the file. */
+static void test_a_stop_takes_the_guard_its_copy_is_told_by(void)
+{
+    uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
+    for (int round = 0; round < 2; round++) {
+        char dir[] = "/tmp/logagent-test-cp-guarded-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), "%s/5.log", dir);
+        snprintf(gz, sizeof(gz), "%s/5.log.20261212-160116.gz", dir);
+        write_file(log, COPY_TEXT);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        checkpoint_owed owed = { .from = half, .until = len };
+        checkpoint_stop(cp, st.st_dev, st.st_ino, 0, log, &owed);
+        source *s = src_at(log, st.st_dev, st.st_ino, len);
+        CHECK(s != nullptr);
+        if (s) {
+            s->read_offset = len;
+            if (round == 0) {
+                memcpy(s->guard, COPY_TEXT + len - SOURCE_GUARD, SOURCE_GUARD);
+                s->guard_len = SOURCE_GUARD;
+            }
+            checkpoint_take_guard(cp, s);
+            /* Once: the entry keeps the guard it has. */
+            s->read_offset = half;
+            checkpoint_take_guard(cp, s);
+            source_release(s);
+        }
+        /* The file went on after the stop, rotated, and was compressed. */
+        write_gz(gz, COPY_LONGER);
+        unlink(log);
+
+        checkpoint_gc(cp, nullptr);
+        struct stat gst;
+        CHECK(stat(gz, &gst) == 0);
+        checkpoint_owed is = { 0 };
+        bool followed = checkpoint_owes(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz, true, &is);
+        CHECK(followed == (round == 0));
+        if (followed) {
+            CHECK_U64(is.from, half);
+            CHECK_U64(is.until, len);
+        }
+        CHECK_U64(unlabelled_entries(cp), round == 0 ? 1 : 0);
+
+        checkpoint_close(cp);
+        unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
 /* What the first look of a start makes of a compressed copy no entry names.
  * Where the positions it loaded record copies, nobody read it: it is
  * entered at its first byte. So it is where they could not be loaded, which
@@ -3494,6 +3554,8 @@ void suite_checkpoint(void)
              test_the_format_line_says_what_the_file_records);
     test_run("checkpoint/a-stop-that-owes-is-no-copy-read-to-its-end",
              test_a_stop_that_owes_is_no_copy_read_to_its_end);
+    test_run("checkpoint/a-stop-takes-the-guard-its-copy-is-told-by",
+             test_a_stop_takes_the_guard_its_copy_is_told_by);
     test_run("checkpoint/a-mark-on-a-copy-gives-way-to-what-is-owed",
              test_a_mark_on_a_copy_gives_way_to_what_is_owed);
     test_run("checkpoint/later-copies-are-owed-from-their-first-byte",

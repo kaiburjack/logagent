@@ -170,6 +170,13 @@ void     checkpoint_ends_begin(checkpoint *cp, uint64_t now_ns);
  * drain has to group by as this run did. */
 bool checkpoint_update_kept(checkpoint *cp, const source *src);
 
+/* Gives the entry of the file `src` reads the guard of that reading, where
+ * the entry has none: what tells the kubelet's compressed copy of the file
+ * once the file is gone (checkpoint_gc). A position takes it as it is
+ * written; a stop is made by a decision, which may come before any position
+ * of the file was, and takes it here. */
+void checkpoint_take_guard(checkpoint *cp, const source *src);
+
 bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 uint64_t offset);
 

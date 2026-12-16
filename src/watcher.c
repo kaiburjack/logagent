@@ -1969,8 +1969,12 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     return fd;
 }
 
-/* A compressed rotation a position names: what the position says is owed is
- * read from what it decodes to, as from the plain file it was. */
+/* A compressed rotation an entry names: what a position says is owed is
+ * read from what it decodes to, as from the plain file it was -- and what a
+ * stop does, read before the rules stopped the file and never acknowledged,
+ * as from a plain rotation (adopt_owing()): that much whatever the rules say
+ * of the file now, once they can be asked what to route it by, and then
+ * from where they let the reading go on, if they did. */
 static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
 {
     if (!w->cp || find_source(w, st, path, nullptr))
@@ -1980,18 +1984,26 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
      * look whether anybody read. */
     if (!w->initial_scan_done)
         checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
-    uint64_t offset;
-    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset))
+    uint64_t        offset = 0;
+    checkpoint_owed owed;
+    bool            stopped =
+        checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed);
+    if (!stopped &&
+        !checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset))
         return;
 
     bool          unroutable;
     filter_result verdict = rotated_verdict(w, path, &unroutable);
-    if (unroutable || verdict == FILTER_SUPPRESS) {
+    if (stopped) {
+        if (verdict == FILTER_UNKNOWN)
+            return; /* the next scan asks again */
+        offset = owed.from;
+    } else if (unroutable || verdict == FILTER_SUPPRESS) {
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;
-    }
-    if (verdict != FILTER_ACCEPT)
+    } else if (verdict != FILTER_ACCEPT) {
         return; /* the next scan asks again */
+    }
     if (w->count >= w->cfg.max_open_files) {
         note_limit(w, path);
         return;
@@ -2016,12 +2028,23 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     close(gz);
     struct stat plain;
     bool        decoded = fd >= 0 && fstat(fd, &plain) == 0;
+    uint64_t    size    = decoded ? (uint64_t)plain.st_size : 0;
+    if (stopped) {
+        /* Shorter than the stop: what is there of what it owed is all
+         * there is. */
+        if (owed.until > size)
+            owed.until = size;
+        if (owed.resume > size)
+            owed.resume = size;
+    }
     /* Nothing past the position: a copy that holds nothing, or one read to
      * its end by a run that stopped while it still held it. Marked, as a
      * copy read to its end is (checkpoint_source()) -- a position on a copy
      * is what makes the looks list the copies, and this one would be
-     * decompressed at every one of them for as long as it is on the node. */
-    if (opened.st_size == 0 || (decoded && (uint64_t)plain.st_size <= offset)) {
+     * decompressed at every one of them for as long as it is on the node.
+     * A stop with nothing left of what it owed is what it comes to: where
+     * the rules let the reading go on, or a mark. */
+    if (opened.st_size == 0 || (decoded && !stopped && size <= offset)) {
         if (fd >= 0)
             close(fd);
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
@@ -2030,6 +2053,11 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     if (!decoded) {
         if (fd >= 0)
             close(fd);
+        return;
+    }
+    if (stopped && owed.from >= owed.until) {
+        close(fd);
+        checkpoint_stop(w->cp, st->st_dev, st->st_ino, birth, path, &owed);
         return;
     }
 
@@ -2059,12 +2087,24 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     src->maybe_more    = true;
     src->idle_since_ms = now_mono_ms();
     metric_inc(w->m.files_discovered);
-    uint64_t left = (uint64_t)plain.st_size > offset ? (uint64_t)plain.st_size - offset : 0;
+    uint64_t end = stopped ? owed.until : size;
+    if (stopped) {
+        src->forget_position = true;
+        src->stop_at         = owed.until;
+        src->revive          = owed.resume != 0;
+        src->revive_at       = owed.resume;
+    }
+    uint64_t left = end > offset ? end - offset : 0;
     metric_inc(w->m.rotated_files[ROTATED_COMPRESSED]);
     metric_add(w->m.rotated_bytes[ROTATED_COMPRESSED], left);
-    log_info("watcher: draining %s from offset %llu: the kubelet compressed it with %llu byte(s) "
-             "still owed",
-             path, (unsigned long long)offset, (unsigned long long)left);
+    if (stopped)
+        log_info("watcher: reading %llu byte(s) of %s again: read before the rules stopped the "
+                 "file the kubelet compressed, and not acknowledged",
+                 (unsigned long long)left, path);
+    else
+        log_info("watcher: draining %s from offset %llu: the kubelet compressed it with %llu "
+                 "byte(s) still owed",
+                 path, (unsigned long long)offset, (unsigned long long)left);
 }
 
 /* ------------------------------------------------- order in a container -- */
@@ -3059,6 +3099,9 @@ static void checkpoint_stopped(watcher *w, source *src)
         .resume = src->revive ? src->revive_at : 0,
     };
     checkpoint_stop(w->cp, src->dev, src->ino, src->birth_ns, src->path, &owed);
+    /* What it owes may have to be found in a compressed copy, by a start
+     * that finds the file rotated away and gone. */
+    checkpoint_take_guard(w->cp, src);
 }
 
 /* What became of a file a look did not find at its name. */

@@ -7,7 +7,9 @@ then a count of what reached Elasticsearch against what was written.
     python3 tools/perf/drills/chaos/chaos.py setup | run | finish | check | teardown
 
 Runs on the workstation: it drives kubectl (context kind-logagent) and podman
-(the kind nodes are podman containers). Everything it does and sees goes to
+(the kind nodes are podman containers). The agents' configuration has to route
+the chaos namespace to an elasticsearch sink with index "logs-k8s-%{namespace}";
+setup stops when nothing arrives there. Everything it does and sees goes to
 tools/perf/data/chaos/<stamp>/ (--out names another): events.jsonl, one line
 per action with its start and end, and report.json from the check. --only
 a_node_kill,a_agent_kill limits the actions; --no-cluster-restart leaves out
@@ -580,6 +582,22 @@ def setup():
     kc('apply', '-f', '-', input=cm.stdout)
     for d in DEPLOYS:
         wait_rollout('chaos', f'deploy/{d}', 300)
+    # The check counts in Elasticsearch: a fleet whose configuration does not
+    # send this namespace there would be drilled for nothing.
+    with EsForward():
+        deadline = now() + 180
+        while True:
+            try:
+                es_request('POST', f'/{INDEX}/_refresh')
+                if es_request('GET', f'/{INDEX}/_count')['count'] > 0:
+                    break
+            except Exception:
+                pass
+            if now() > deadline:
+                sys.exit(f'nothing of the chaos namespace reached the Elasticsearch index {INDEX} '
+                         'in three minutes: the agents\' configuration has to route that '
+                         'namespace to an elasticsearch sink with index "logs-k8s-%{namespace}"')
+            time.sleep(5)
     event('setup')
 
 
@@ -593,7 +611,7 @@ def finish():
     for n in WORKERS:
         node_sh(n, 'mkdir -p /var/lib/chaos-ledger && touch /var/lib/chaos-ledger/STOP')
     event('stopped')
-    last, same = -1, 0
+    last, same, failed = -1, 0, 0
     with EsForward():
         while same < 4:
             time.sleep(15)
@@ -602,7 +620,11 @@ def finish():
                 c = es_request('GET', f'/{INDEX}/_count')['count']
             except Exception as e:
                 event('count_failed', err=repr(e))
+                failed += 1
+                if failed >= 20:
+                    sys.exit(f'Elasticsearch has not answered for {INDEX} in five minutes: {e!r}')
                 continue
+            failed = 0
             same = same + 1 if c == last else 0
             last = c
     event('drained', docs=last)
