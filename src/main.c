@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <link.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -3615,8 +3617,37 @@ static void tune_allocator(void)
 #endif
 }
 
+/* What a position-independent binary relocates when it starts and nothing
+ * writes afterwards -- the tables of addresses the linker gathers and names
+ * in PT_GNU_RELRO: the constant tables that hold pointers, the offset table,
+ * the lists of constructors -- made read-only, every whole page of it. A
+ * dynamic loader does that for what it loads; musl's start code for a static
+ * binary does not, so the release binary does it here, before anything else
+ * runs. In a loaded binary the pages are read-only already.
+ *
+ * The first object dl_iterate_phdr names is the program itself. A kernel that
+ * refuses leaves the pages as they were, which is how they would be without
+ * this. */
+static int protect_relocated(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    (void)size;
+    (void)arg;
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_GNU_RELRO)
+            continue;
+        uintptr_t from = (info->dlpi_addr + ph->p_vaddr) & ~(page - 1);
+        uintptr_t to   = (info->dlpi_addr + ph->p_vaddr + ph->p_memsz) & ~(page - 1);
+        if (to > from)
+            (void)mprotect((void *)from, to - from, PROT_READ);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
+    dl_iterate_phdr(protect_relocated, nullptr);
     tune_allocator();
     agent a         = { 0 };
     a.start_real_ns = now_real_ns();

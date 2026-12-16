@@ -22,13 +22,17 @@ ARG TARGETARCH
 ARG VERSION
 # Two things prove the binary needs nothing from a filesystem it will not
 # have: no interpreter, and no shared object to load. -V runs it, under the
-# machine's emulation when the architecture is not its own.
+# machine's emulation when the architecture is not its own. The last line
+# reads what the binary is protected by, and refuses one that is not
+# position independent, has an executable stack or leaves what its start
+# relocated unmarked.
 RUN make static-$TARGETARCH ${VERSION:+VERSION=$VERSION} && \
     ./build/$TARGETARCH/logagent -V && \
     readelf -lW ./build/$TARGETARCH/logagent > /tmp/program-headers && \
     readelf -dW ./build/$TARGETARCH/logagent > /tmp/dynamic-section && \
     ! grep -q INTERP /tmp/program-headers && \
-    ! grep -q NEEDED /tmp/dynamic-section
+    ! grep -q NEEDED /tmp/dynamic-section && \
+    sh scripts/hardening-check.sh ./build/$TARGETARCH/logagent
 # The licences of what the binary is made of: the agent's, and those of the
 # libraries linked into it, which ask for their text to travel with it. One
 # directory, and every entry in it dated to the epoch. A release clamps the

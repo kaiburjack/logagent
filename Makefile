@@ -355,6 +355,13 @@ endif
 # objects were compiled one section per function. See the CFLAGS above.
 override LDFLAGS += -Wl,--gc-sections
 
+# What the loader relocates is read-only once it has (relro), and it binds
+# every symbol when the program starts rather than at its first call (now),
+# so that the table of bound addresses is part of what becomes read-only.
+# The static binaries have no loader: main() protects theirs. What a built
+# binary ended up with is scripts/hardening-check.sh's to say.
+override LDFLAGS += -Wl,-z,relro,-z,now
+
 # c11, where our own sources are c23: these are upstream's files, built here
 # but not maintained here, and the standard they are written against is
 # upstream's decision. A newer one buys them nothing and can only turn some

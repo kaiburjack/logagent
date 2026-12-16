@@ -8,6 +8,7 @@
  */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <limits.h>
@@ -2905,6 +2906,100 @@ static long proc_status_field(pid_t pid, const char *name)
     }
     free(text);
     return v;
+}
+
+/* What the binary's own start writes once and nothing writes again -- the
+ * tables of addresses a position-independent binary fills in when it is
+ * loaded, which the linker gathers and names in PT_GNU_RELRO -- is read-only
+ * in the running agent: every whole page of it, as the kernel's map of the
+ * process has it. A loader does that for a binary it loads; a static binary
+ * has none. */
+static void scenario_relocated_tables_are_read_only(void)
+{
+    /* Where the binary says the area is, and where its first byte goes. */
+    unsigned long long lo = 0, hi = 0, first = ~0ull;
+    int                fd = open(g_binary, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    Elf64_Ehdr eh = {};
+    if (fd >= 0 && pread(fd, &eh, sizeof(eh), 0) == (ssize_t)sizeof(eh)) {
+        for (unsigned i = 0; i < eh.e_phnum; i++) {
+            Elf64_Phdr ph = {};
+            if (pread(fd, &ph, sizeof(ph), (off_t)(eh.e_phoff + i * sizeof(ph))) !=
+                (ssize_t)sizeof(ph))
+                break;
+            if (ph.p_type == PT_LOAD && ph.p_vaddr < first)
+                first = ph.p_vaddr;
+            if (ph.p_type == PT_GNU_RELRO) {
+                lo = ph.p_vaddr;
+                hi = ph.p_vaddr + ph.p_memsz;
+            }
+        }
+    }
+    if (fd >= 0)
+        close(fd);
+    CHECK(eh.e_type == ET_DYN);
+    CHECK(hi > lo);
+
+    env e;
+    env_init(&e);
+    env_config(&e,
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(agent_logged(&e, "sandbox: ", 3000));
+
+    unsigned long long page = (unsigned long long)sysconf(_SC_PAGESIZE);
+    char               real[PATH_MAX], path[64], line[PATH_MAX + 128];
+    CHECK(realpath(g_binary, real) != nullptr);
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)e.proc.pid);
+
+    /* The binary's lowest mapping is where its first byte went. */
+    unsigned long long base = 0;
+    bool               have = false;
+    FILE              *f    = fopen(path, "re");
+    CHECK(f != nullptr);
+    while (f && !have && fgets(line, sizeof(line), f)) {
+        unsigned long long from = 0, to = 0;
+        char               perms[8], name[PATH_MAX];
+        name[0] = '\0';
+        if (sscanf(line, "%llx-%llx %7s %*s %*s %*s %4095s", &from, &to, perms, name) >= 3 &&
+            strcmp(name, real) == 0) {
+            base = from - (first & ~(page - 1));
+            have = true;
+        }
+    }
+    CHECK(have);
+
+    unsigned long long from_ro = base + (lo & ~(page - 1)), to_ro = base + (hi & ~(page - 1));
+    CHECK(to_ro > from_ro);
+    unsigned           pieces = 0, writable = 0;
+    if (f)
+        rewind(f);
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long long from = 0, to = 0;
+        char               perms[8];
+        if (sscanf(line, "%llx-%llx %7s", &from, &to, perms) != 3 || to <= from_ro ||
+            from >= to_ro)
+            continue;
+        pieces++;
+        if (strchr(perms, 'w')) {
+            writable++;
+            fprintf(stderr, "  writable: %s", line);
+        }
+    }
+    if (f)
+        fclose(f);
+    CHECK(pieces >= 1);
+    CHECK_U64(writable, 0);
+
+    env_stop(&e);
+    env_done(&e);
 }
 
 /* The sandbox, laid out the way a DaemonSet mounts things: the logs, the
@@ -36924,6 +37019,8 @@ int main(int argc, char **argv)
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("reload refuses an empty file", scenario_reload_refuses_an_empty_file);
+    test_run("what the start relocated is read-only afterwards",
+             scenario_relocated_tables_are_read_only);
     test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
     test_run("a sandbox layer turned off is said as off", scenario_sandbox_layer_turned_off);
     test_run("without a directory it can write its positions in, the agent stops at once",

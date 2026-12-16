@@ -56,7 +56,8 @@ RUN make -j"$(nproc)" LDFLAGS=-static-libgcc ${VERSION:+VERSION=$VERSION} && \
     ./build/logagent -V && \
     readelf -dW ./build/logagent > /tmp/dynamic-section && \
     grep NEEDED /tmp/dynamic-section > /tmp/needed && \
-    ! grep -vE 'libc\.so|ld-linux' /tmp/needed
+    ! grep -vE 'libc\.so|ld-linux' /tmp/needed && \
+    sh scripts/hardening-check.sh ./build/logagent
 
 # base rather than static: static-debian carries no libc, and this binary needs
 # one. It brings glibc, its loader and the NSS modules getaddrinfo dlopens.

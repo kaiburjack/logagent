@@ -26,6 +26,9 @@ jobs=$(sh scripts/cpus.sh)
 pass build    make -j"$jobs" build/logagent build/unit_tests build/itest static-arm64
 # The release image is built for each architecture on a machine of the other.
 pass cross    make -j"$jobs" static-amd64
+# What the three binaries are protected by, after the check has been shown a
+# binary that lacks each thing.
+pass hardening sh -c 'sh tools/perf/hardening-selftest.sh && sh scripts/hardening-check.sh build/amd64/logagent build/arm64/logagent build/logagent'
 pass fuzz-build make -j"$jobs" fuzz-build
 pass unit     make test
 pass smoke    sh tests/smoke.sh ./build/logagent
