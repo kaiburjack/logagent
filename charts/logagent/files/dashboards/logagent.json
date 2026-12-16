@@ -6163,6 +6163,99 @@
       "id": 957
     },
     {
+      "type": "timeseries",
+      "title": "What the last scan could not open, list or watch",
+      "description": "How many log files, directories of them and watches the agent is without, by agent and by why: what its last scan could not do, which is so until a scan can. `past the open limit` are files left unopened because `input.max_open_files` were open. `cannot read` are files that could not be opened, under the causes of the panel above, and under `read` those that are open and whose last read failed. `cannot list` are directories, and no file under one is found while it lasts. `no watch` are directories and files read once every `input.scan_interval` instead of as they are written.\n\nThe panel above draws the attempts, which rise with every scan and say nothing between two; this is what `LogagentFileLimitReached`, `LogagentLogFilesUnreadable` and `LogagentWatchesFailing` read. Empty is the good state.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 198
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (logagent_files_over_limit{node=~\"$node\"}) > 0",
+          "legendFormat": "{{pod}} \u00b7 past the open limit"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (pod, cause) (logagent_files_unreadable{node=~\"$node\"}) > 0",
+          "legendFormat": "{{pod}} \u00b7 cannot read \u00b7 {{cause}}"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (pod, cause) (logagent_dirs_unreadable{node=~\"$node\"}) > 0",
+          "legendFormat": "{{pod}} \u00b7 cannot list \u00b7 {{cause}}"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (pod, cause) (logagent_watches_unset{node=~\"$node\"}) > 0",
+          "legendFormat": "{{pod}} \u00b7 no watch \u00b7 {{cause}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "auto",
+            "pointSize": 5,
+            "spanNulls": false,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMax": 1
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "None"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 960
+    },
+    {
       "type": "row",
       "title": "Restart recovery",
       "collapsed": false,
@@ -6170,7 +6263,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 198
+        "y": 206
       },
       "panels": []
     },
@@ -6186,7 +6279,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 199
+        "y": 207
       },
       "targets": [
         {
@@ -6354,7 +6447,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 199
+        "y": 207
       },
       "targets": [
         {
@@ -6538,7 +6631,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 208
+        "y": 216
       },
       "panels": []
     },
@@ -6554,7 +6647,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 209
+        "y": 217
       },
       "targets": [
         {
@@ -6647,7 +6740,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 209
+        "y": 217
       },
       "targets": [
         {
@@ -6779,7 +6872,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 209
+        "y": 217
       },
       "targets": [
         {
@@ -6855,7 +6948,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 218
+        "y": 226
       },
       "targets": [
         {
@@ -7015,7 +7108,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 218
+        "y": 226
       },
       "targets": [
         {
@@ -7103,7 +7196,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 218
+        "y": 226
       },
       "targets": [
         {
@@ -7256,7 +7349,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 227
+        "y": 235
       },
       "targets": [
         {
@@ -7409,7 +7502,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 227
+        "y": 235
       },
       "targets": [
         {
@@ -7518,7 +7611,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 236
+        "y": 244
       },
       "panels": []
     },
@@ -7534,7 +7627,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 237
+        "y": 245
       },
       "targets": [
         {
@@ -7610,7 +7703,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 237
+        "y": 245
       },
       "targets": [
         {
@@ -7686,7 +7779,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 237
+        "y": 245
       },
       "targets": [
         {
@@ -7780,7 +7873,7 @@
         "h": 9,
         "w": 6,
         "x": 0,
-        "y": 246
+        "y": 254
       },
       "targets": [
         {
@@ -7892,7 +7985,7 @@
         "h": 9,
         "w": 6,
         "x": 6,
-        "y": 246
+        "y": 254
       },
       "targets": [
         {
@@ -8004,7 +8097,7 @@
         "h": 9,
         "w": 6,
         "x": 12,
-        "y": 246
+        "y": 254
       },
       "targets": [
         {
@@ -8136,7 +8229,7 @@
         "h": 9,
         "w": 6,
         "x": 18,
-        "y": 246
+        "y": 254
       },
       "targets": [
         {
@@ -8219,7 +8312,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 255
+        "y": 263
       },
       "targets": [
         {
@@ -8311,7 +8404,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 255
+        "y": 263
       },
       "targets": [
         {
@@ -8404,7 +8497,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 255
+        "y": 263
       },
       "targets": [
         {
@@ -8493,7 +8586,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 263
+        "y": 271
       },
       "panels": []
     },
@@ -8509,7 +8602,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 264
+        "y": 272
       },
       "targets": [
         {
@@ -8585,7 +8678,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 264
+        "y": 272
       },
       "targets": [
         {
@@ -8661,7 +8754,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 264
+        "y": 272
       },
       "targets": [
         {
@@ -8742,7 +8835,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 273
+        "y": 281
       },
       "targets": [
         {
@@ -8823,7 +8916,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 273
+        "y": 281
       },
       "targets": [
         {
@@ -9015,7 +9108,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 273
+        "y": 281
       },
       "targets": [
         {
@@ -9163,7 +9256,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 282
+        "y": 290
       }
     },
     {
@@ -9178,7 +9271,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 283
+        "y": 291
       },
       "targets": [
         {
@@ -9310,7 +9403,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 283
+        "y": 291
       },
       "targets": [
         {
@@ -9407,7 +9500,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 283
+        "y": 291
       },
       "targets": [
         {
@@ -9539,7 +9632,7 @@
         "h": 9,
         "w": 5,
         "x": 0,
-        "y": 292
+        "y": 300
       },
       "targets": [
         {
@@ -9691,7 +9784,7 @@
         "h": 9,
         "w": 5,
         "x": 5,
-        "y": 292
+        "y": 300
       },
       "targets": [
         {
@@ -9803,7 +9896,7 @@
         "h": 9,
         "w": 7,
         "x": 10,
-        "y": 292
+        "y": 300
       },
       "targets": [
         {
@@ -9884,7 +9977,7 @@
         "h": 9,
         "w": 7,
         "x": 17,
-        "y": 292
+        "y": 300
       },
       "targets": [
         {
@@ -9956,7 +10049,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 301
+        "y": 309
       },
       "panels": []
     },
@@ -9972,7 +10065,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 302
+        "y": 310
       },
       "fieldConfig": {
         "defaults": {
@@ -10038,7 +10131,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 302
+        "y": 310
       },
       "targets": [
         {
@@ -10132,7 +10225,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 302
+        "y": 310
       },
       "targets": [
         {
@@ -10198,7 +10291,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 308
+        "y": 316
       },
       "targets": [
         {
@@ -10295,7 +10388,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 308
+        "y": 316
       },
       "targets": [
         {
@@ -10392,7 +10485,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 317
+        "y": 325
       },
       "targets": [
         {
@@ -10553,7 +10646,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 317
+        "y": 325
       },
       "targets": [
         {
@@ -10685,7 +10778,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 317
+        "y": 325
       },
       "targets": [
         {
@@ -10766,7 +10859,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 326
+        "y": 334
       },
       "targets": [
         {
@@ -10898,7 +10991,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 326
+        "y": 334
       },
       "targets": [
         {
@@ -11011,7 +11104,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 326
+        "y": 334
       },
       "targets": [
         {
@@ -11089,7 +11182,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 334
+        "y": 342
       },
       "targets": [
         {
@@ -11227,7 +11320,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 334
+        "y": 342
       },
       "targets": [
         {
@@ -11304,7 +11397,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 334
+        "y": 342
       },
       "fieldConfig": {
         "defaults": {
@@ -11372,7 +11465,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 334
+        "y": 342
       },
       "fieldConfig": {
         "defaults": {
@@ -11430,7 +11523,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 342
+        "y": 350
       },
       "panels": [],
       "id": 900
@@ -11447,7 +11540,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 343
+        "y": 351
       },
       "targets": [
         {
@@ -11644,7 +11737,7 @@
         "h": 9,
         "w": 6,
         "x": 12,
-        "y": 343
+        "y": 351
       },
       "targets": [
         {
@@ -11737,7 +11830,7 @@
         "h": 9,
         "w": 6,
         "x": 18,
-        "y": 343
+        "y": 351
       },
       "targets": [
         {
@@ -11831,7 +11924,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 352
+        "y": 360
       },
       "targets": [
         {
@@ -11909,7 +12002,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 352
+        "y": 360
       },
       "targets": [
         {
@@ -12017,7 +12110,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 352
+        "y": 360
       },
       "targets": [
         {
@@ -12094,7 +12187,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 352
+        "y": 360
       },
       "targets": [
         {
@@ -12232,7 +12325,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 360
+        "y": 368
       },
       "targets": [
         {
@@ -12309,7 +12402,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 360
+        "y": 368
       },
       "targets": [
         {
@@ -12402,7 +12495,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 360
+        "y": 368
       },
       "targets": [
         {
@@ -12479,7 +12572,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 368
+        "y": 376
       },
       "targets": [
         {
@@ -12556,7 +12649,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 368
+        "y": 376
       },
       "targets": [
         {
@@ -12634,7 +12727,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 368
+        "y": 376
       },
       "targets": [
         {

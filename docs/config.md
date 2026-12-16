@@ -4945,7 +4945,7 @@ what else is true of the pod:
 | `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then; `cause` is what its requests fail as, or `silent` |
 | `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise, in a cluster that has the CRD; `cause` as above |
 | `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; `cause` is what its attempts to subscribe fail as, or `silent` |
-| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes; `cause` is why it refuses |
+| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes -- or, where they ask as seldom as a long `reconnect_max` lets them, in each of two quarters of an hour; `cause` is why it refuses |
 | `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; `cause` as for the pod watch |
 | `LogagentPodCacheFull` | pods there are now have no room in a pod cache (`max_pods`), for as long as they are there and not held |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take; `cause` is the `reason` they are counted under |
@@ -4958,9 +4958,9 @@ what else is true of the pod:
 | `LogagentPositionsNotWritten` | the positions file could not be written, or a document kept beside it could not be read at the start; `cause` is the error: `no_space`, `read_only`, `permission`, ... |
 | `LogagentLogsGoneUndelivered` | a start found log files gone that had not been delivered; for the hour after it |
 | `LogagentPositionsNotRead` | a start found no positions to go by and is sending files again; for the hour after it |
-| `LogagentFileLimitReached` | an agent has been at `input.max_open_files` for ten minutes, with `input.scan_interval` under five; the description says whether the files are the node's or held for a sink |
-| `LogagentLogFilesUnreadable` | log files could not be opened or read, or a directory of them could not be listed; `cause` is the error of the open, or `read` |
-| `LogagentWatchesFailing` | inotify watches could not be set, for ten minutes, with `input.scan_interval` under five; `cause` is `limit`, `memory`, `permission` or `other` |
+| `LogagentFileLimitReached` | an agent's scans have left files unopened at `input.max_open_files` for ten minutes; the description says whether the files are the node's or held for a sink |
+| `LogagentLogFilesUnreadable` | for five minutes there have been log files the agent cannot open or read, or directories of them it cannot list; `cause` is the error of the open, or `read` |
+| `LogagentWatchesFailing` | for ten minutes there have been inotify watches the agent cannot set; `cause` is `limit`, `memory`, `permission` or `other` |
 | `LogagentFilesWaiting` | files have been held unread for fifteen minutes, waiting for their pod's metadata or the control plane's rules; the description says which of them is behind |
 | `LogagentRestarting` | a process has started three times in half an hour; the description gives the kubelet's reason for the last ending, where kube-state-metrics is scraped |
 | `LogagentStalled` | a process was not running for more than ten seconds of ten minutes, or has come back from a stop longer than that; the description says whether its CPU limit stopped it or the node |
@@ -5049,9 +5049,13 @@ what most of the watch's requests failed as in the last ten minutes.
 | `server` at the agent; `slots` at the control plane | `control_plane.max_subscribers` are taken | raise it: more nodes than slots |
 
 **Log files are not read** -- `LogagentLogFilesUnreadable`, from
-`logagent_file_open_errors_total{cause}` for files, `logagent_dir_read_errors_total{cause}` for
-the directories they are in, and `logagent_read_errors_total`; and `LogagentWatchesFailing`,
-from `logagent_watch_errors_total{cause}`:
+`logagent_files_unreadable{cause}` for files and `logagent_dirs_unreadable{cause}` for the
+directories they are in; and `LogagentWatchesFailing`, from `logagent_watches_unset{cause}`.
+Each is what the agent's last scan could not do, which is so until a scan can -- and, under
+`read`, the files that are open and whose last read failed. How often it tried is counted
+beside them, in `logagent_file_open_errors_total{cause}`,
+`logagent_dir_read_errors_total{cause}`, `logagent_read_errors_total` and
+`logagent_watch_errors_total{cause}`:
 
 | `cause` | what is wrong | what to do |
 |---|---|---|
@@ -5065,7 +5069,8 @@ from `logagent_watch_errors_total{cause}`:
 | `limit` (watches) | `fs.inotify.max_user_watches` is used up, by all of the user's processes on the node | raise the sysctl |
 | `other` | an error that has no name here | the agent's log names the path and the error |
 
-`LogagentFileLimitReached` says in its description whether the open files are rotated ones
+`LogagentFileLimitReached`, from `logagent_files_over_limit`, the files the last scan left
+unopened, says in its description whether the open files are rotated ones
 held for a sink that is behind -- then the cause is delivery, above -- or the node simply has
 more log files than `input.max_open_files`. `LogagentFilesWaiting` says which word the files
 wait for: the control plane's (`LogagentControlPlaneStale`), the apiserver's

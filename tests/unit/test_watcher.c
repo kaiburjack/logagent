@@ -6536,10 +6536,236 @@ static void test_a_refused_watch_is_counted_under_its_cause(void)
     env_done(&v);
 }
 
+/* One series of a gauge that says its cause, as it stands; with no cause,
+ * the one series of a gauge that has none. */
+static uint64_t state_now(const char *family, const char *cause)
+{
+    return metric_get(metrics_series(
+        metrics_define(family, METRIC_GAUGE, "", cause ? "cause" : nullptr), cause));
+}
+
+/* A scan made as somebody whom a mode keeps out: the suite runs as root,
+ * whom none does. */
+static void scan_as_nobody(env *v)
+{
+    CHECK(seteuid(65534) == 0);
+    watcher_scan(v->w);
+    CHECK(seteuid(0) == 0);
+    /* A process that has changed who it is may no longer be traced, and
+     * the leak check at exit is a tracer. */
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+}
+
+/* What a scan could not open or list is so until a scan can, and is said
+ * as that: how many files and directories, under why. The counts of the
+ * attempts rise with every scan and say nothing between two of them: read
+ * over a window, files as shut as before were no trouble for as long as no
+ * scan came. */
+static void test_what_a_scan_could_not_open_is_said_until_one_can(void)
+{
+    env v;
+    env_init(&v);
+    append_lines(v.log, "app", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
+    CHECK_U64(rendered_total("logagent_dirs_unreadable"), 0);
+
+    char locked[320], rotated[352], shut_dir[320], shut[352];
+    make_log(&v, "locked", locked, sizeof(locked));
+    append_lines(locked, "locked", 1, 3);
+    snprintf(rotated, sizeof(rotated), "%s.20260821-130000", locked);
+    append_lines(rotated, "rotated", 1, 3);
+    snprintf(shut_dir, sizeof(shut_dir), "%s/default_web-1_" UID "/shut", v.pods);
+    make_log(&v, "shut", shut, sizeof(shut));
+    append_lines(shut, "shut", 1, 3);
+
+    const uint64_t opens = rendered_total("logagent_file_open_errors_total");
+    const uint64_t lists = rendered_total("logagent_dir_read_errors_total");
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0 && chmod(shut_dir, 0) == 0);
+    CHECK(chmod(rotated, 0) == 0);
+    for (unsigned scan = 1; scan <= 3; scan++) {
+        scan_as_nobody(&v);
+        CHECK_U64(state_now("logagent_files_unreadable", "permission"), 2);
+        CHECK_U64(rendered_total("logagent_files_unreadable"), 2);
+        CHECK_U64(state_now("logagent_dirs_unreadable", "permission"), 1);
+        CHECK_U64(rendered_total("logagent_dirs_unreadable"), 1);
+        CHECK_U64(rendered_total("logagent_file_open_errors_total") - opens, 2 * scan);
+        CHECK_U64(rendered_total("logagent_dir_read_errors_total") - lists, scan);
+    }
+
+    /* One of the two files let in: one is left, and the directory. */
+    CHECK(chmod(rotated, 0o644) == 0);
+    scan_as_nobody(&v);
+    CHECK_U64(state_now("logagent_files_unreadable", "permission"), 1);
+    CHECK_U64(state_now("logagent_dirs_unreadable", "permission"), 1);
+
+    /* All of them: nothing is. */
+    CHECK(chmod(locked, 0o644) == 0 && chmod(shut_dir, 0o755) == 0);
+    v.n = 0;
+    scan_as_nobody(&v);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 9);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
+    CHECK_U64(rendered_total("logagent_dirs_unreadable"), 0);
+
+    /* The tree's own directory gone is one directory that cannot be
+     * listed, for another reason, and back it is none. */
+    char away[160];
+    snprintf(away, sizeof(away), "%s/away", v.root);
+    CHECK(rename(v.pods, away) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(state_now("logagent_dirs_unreadable", "missing"), 1);
+    CHECK_U64(rendered_total("logagent_dirs_unreadable"), 1);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
+    CHECK(rename(away, v.pods) == 0);
+    watcher_scan(v.w);
+    CHECK_U64(rendered_total("logagent_dirs_unreadable"), 0);
+    env_done(&v);
+}
+
+/* The same for a watch: as many as the last scan could not set, under why
+ * the kernel refused them, until a scan sets them. */
+static void test_watches_a_scan_could_not_set_are_said_until_one_can(void)
+{
+    env v;
+    env_init(&v);
+    append_lines(v.log, "app", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_U64(rendered_total("logagent_watches_unset"), 0);
+
+    char late[320];
+    make_log(&v, "late", late, sizeof(late));
+    append_lines(late, "late", 1, 2);
+
+    uint64_t first = 0;
+    for (unsigned scan = 1; scan <= 3; scan++) {
+        const uint64_t attempts = rendered_total("logagent_watch_errors_total");
+        watches_refused_with    = ENOSPC;
+        watcher_scan(v.w);
+        watches_refused_with = 0;
+        pump(&v);
+        const uint64_t unset = state_now("logagent_watches_unset", "limit");
+        CHECK(unset >= 1);
+        CHECK_U64(rendered_total("logagent_watches_unset"), unset);
+        CHECK_U64(rendered_total("logagent_watch_errors_total") - attempts, unset);
+        if (scan == 1)
+            first = unset;
+        else
+            CHECK_U64(unset, first);
+    }
+
+    /* Refused for something else at the next scan, they are that. */
+    watches_refused_with = ENOMEM;
+    watcher_scan(v.w);
+    watches_refused_with = 0;
+    CHECK_U64(state_now("logagent_watches_unset", "limit"), 0);
+    CHECK_U64(state_now("logagent_watches_unset", "memory"), first);
+    CHECK_U64(rendered_total("logagent_watches_unset"), first);
+
+    /* And set, none is. The file was read all the while. */
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(rendered_total("logagent_watches_unset"), 0);
+    CHECK(has_message(&v, "late-2"));
+    env_done(&v);
+}
+
+/* And for the files past input.max_open_files: as many as the last scan
+ * left unopened, until it leaves none. */
+static void test_files_past_the_limit_are_said_until_none_is(void)
+{
+    env v;
+    env_init(&v);
+    char side[320], third[320];
+    make_log(&v, "side", side, sizeof(side));
+    make_log(&v, "third", third, sizeof(third));
+    append_lines(v.log, "a", 1, 1);
+    append_lines(side, "b", 1, 1);
+    append_lines(third, "c", 1, 1);
+
+    v.max_open_files = 1;
+    env_open(&v, false);
+    for (unsigned scan = 1; scan <= 3; scan++) {
+        const uint64_t hits = rendered_total("logagent_file_limit_hits_total");
+        watcher_scan(v.w);
+        CHECK_U64(state_now("logagent_files_over_limit", nullptr), 2);
+        CHECK_U64(rendered_total("logagent_file_limit_hits_total") - hits, 2);
+    }
+
+    v.max_open_files = 0;
+    set_max_open_files(&v, 2);
+    watcher_scan(v.w);
+    CHECK_U64(state_now("logagent_files_over_limit", nullptr), 1);
+    set_max_open_files(&v, 32);
+    watcher_scan(v.w);
+    CHECK_U64(state_now("logagent_files_over_limit", nullptr), 0);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    env_done(&v);
+}
+
+/* A file that is open and whose last read failed cannot be read either,
+ * and is said with those that cannot be opened, under a cause of its own:
+ * as the metrics are read, since a read fails and works again between two
+ * scans, and for as long as none has worked. */
+static void test_a_file_whose_read_failed_is_said_until_one_works(void)
+{
+    env v;
+    env_init(&v);
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    source *src = v.last_src;
+    CHECK(src != nullptr);
+    if (!src) {
+        env_done(&v);
+        return;
+    }
+    watcher_sample_gauges(v.w);
+    CHECK_U64(state_now("logagent_files_unreadable", "read"), 0);
+
+    /* The descriptor, swapped for one that may only be written. */
+    int was = dup(src->fd);
+    append_lines(v.log, "late", 1, 3);
+    int wfd = open(v.log, O_WRONLY | O_CLOEXEC);
+    CHECK(was >= 0 && wfd >= 0 && dup2(wfd, src->fd) == src->fd);
+    close(wfd);
+    pass(&v);
+    pump(&v);
+    CHECK(src->read_failed);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(state_now("logagent_files_unreadable", "read"), 1);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 1);
+
+    /* A scan asks again, is failed again, and takes nothing back. */
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(src->read_failed);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(state_now("logagent_files_unreadable", "read"), 1);
+
+    /* Readable again, it is read at the next scan, and is none. */
+    CHECK(dup2(was, src->fd) == src->fd);
+    close(was);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(!src->read_failed);
+    CHECK(has_message(&v, "late-3"));
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
+    env_done(&v);
+}
+
 /* A rate over a cause begins before its first failure: every cause of a
  * file that cannot be opened, of a directory that cannot be listed, of a
  * watch that cannot be set and of bytes let go unread is a series from the
- * start, at zero. */
+ * start, at zero. So is every cause of what a scan could not do, which an
+ * alert reads as it stands. */
 static void test_every_cause_is_a_series_from_the_start(void)
 {
     metrics_reset();
@@ -6556,9 +6782,18 @@ static void test_every_cause_is_a_series_from_the_start(void)
         CHECK(rendered_has(series));
         snprintf(series, sizeof(series), "logagent_dir_read_errors_total{cause=\"%s\"} 0\n", OPEN[i]);
         CHECK(rendered_has(series));
+        snprintf(series, sizeof(series), "logagent_files_unreadable{cause=\"%s\"} 0\n", OPEN[i]);
+        CHECK(rendered_has(series));
+        snprintf(series, sizeof(series), "logagent_dirs_unreadable{cause=\"%s\"} 0\n", OPEN[i]);
+        CHECK(rendered_has(series));
     }
+    CHECK(rendered_has("logagent_files_unreadable{cause=\"read\"} 0\n"));
+    CHECK(!rendered_has("logagent_dirs_unreadable{cause=\"read\"}"));
+    CHECK(rendered_has("logagent_files_over_limit 0\n"));
     for (size_t i = 0; i < sizeof(WATCH) / sizeof(WATCH[0]); i++) {
         snprintf(series, sizeof(series), "logagent_watch_errors_total{cause=\"%s\"} 0\n", WATCH[i]);
+        CHECK(rendered_has(series));
+        snprintf(series, sizeof(series), "logagent_watches_unset{cause=\"%s\"} 0\n", WATCH[i]);
         CHECK(rendered_has(series));
     }
     for (size_t i = 0; i < sizeof(ABANDONED) / sizeof(ABANDONED[0]); i++) {
@@ -6581,6 +6816,14 @@ void suite_watcher(void)
              test_a_compressed_copy_refused_is_counted_under_its_cause);
     test_run("watcher/a-refused-watch-is-counted-under-its-cause",
              test_a_refused_watch_is_counted_under_its_cause);
+    test_run("watcher/what-a-scan-could-not-open-is-said-until-one-can",
+             test_what_a_scan_could_not_open_is_said_until_one_can);
+    test_run("watcher/watches-a-scan-could-not-set-are-said-until-one-can",
+             test_watches_a_scan_could_not_set_are_said_until_one_can);
+    test_run("watcher/files-past-the-limit-are-said-until-none-is",
+             test_files_past_the_limit_are_said_until_none_is);
+    test_run("watcher/a-file-whose-read-failed-is-said-until-one-works",
+             test_a_file_whose_read_failed_is_said_until_one_works);
     test_run("watcher/dirread-lists-every-entry-once", test_dirread_lists_every_entry_once);
     test_run("watcher/dirread-failures-say-why", test_dirread_failures_say_why);
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);

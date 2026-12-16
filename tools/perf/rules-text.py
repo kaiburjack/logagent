@@ -172,22 +172,22 @@ for cause in ('no_space', 'read_only', 'permission', 'missing', 'io', 'unread', 
          {'LogagentPositionsNotWritten': [{'pod': 'a', 'cause': cause}]})
 for cause in ('permission', 'descriptors', 'memory', 'io', 'other'):
     case('log files that cannot be opened: %s' % cause,
-         {'logagent_file_open_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '12m',
+         {'logagent_files_unreadable{pod="a", cause="%s"}' % cause: '2+0x40'}, '12m',
          {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': cause}]})
 for cause in ('permission', 'missing', 'io'):
     case('directories of log files that cannot be listed: %s' % cause,
-         {'logagent_dir_read_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '12m',
+         {'logagent_dirs_unreadable{pod="a", cause="%s"}' % cause: '1+0x40'}, '12m',
          {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': cause}]})
 case('a directory that cannot be listed and files that cannot be opened, for one cause',
-     {'logagent_dir_read_errors_total{pod="a", cause="permission"}': '0+1x40',
-      'logagent_file_open_errors_total{pod="a", cause="permission"}': '0+2x40'}, '12m',
+     {'logagent_dirs_unreadable{pod="a", cause="permission"}': '1+0x40',
+      'logagent_files_unreadable{pod="a", cause="permission"}': '2+0x40'}, '12m',
      {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': 'permission'}]})
 case('log files whose reads fail',
-     {'logagent_read_errors_total{pod="a"}': '0+1x40'}, '12m',
+     {'logagent_files_unreadable{pod="a", cause="read"}': '1+0x40'}, '12m',
      {'LogagentLogFilesUnreadable': [{'pod': 'a', 'cause': 'read'}]})
 for cause in ('limit', 'memory', 'permission', 'other'):
     case('watches that cannot be set: %s' % cause,
-         {'logagent_watch_errors_total{pod="a", cause="%s"}' % cause: '0+1x40'}, '20m',
+         {'logagent_watches_unset{pod="a", cause="%s"}' % cause: '3+0x40'}, '20m',
          {'LogagentWatchesFailing': [{'pod': 'a', 'cause': cause}]})
 
 WAITING = {'logagent_files_deferred{pod="a"}': '3+0x40'}
@@ -212,11 +212,11 @@ case('files waiting with everything heard from',
      {'LogagentFilesWaiting': [{'pod': 'a'}]})
 
 case('the file limit reached by files held for a sink',
-     {'logagent_file_limit_hits_total{pod="a"}': '0+5x40',
+     {'logagent_files_over_limit{pod="a"}': '5+0x40',
       'logagent_files_held_after_rotation{pod="a"}': '37+0x40'}, '20m',
      {'LogagentFileLimitReached': [{'pod': 'a'}]})
 case('the file limit reached by the node\'s own files',
-     {'logagent_file_limit_hits_total{pod="a"}': '0+5x40',
+     {'logagent_files_over_limit{pod="a"}': '5+0x40',
       'logagent_files_held_after_rotation{pod="a"}': '0+0x40'}, '20m',
      {'LogagentFileLimitReached': [{'pod': 'a'}]})
 

@@ -264,9 +264,20 @@ data:
           # The control plane's side of the same silence, when it is a refusal.
           # One refusal is an agent that asked before its own pod was known, or
           # before this replica had listed the cluster; ten minutes of them is
-          # not.
+          # not. An agent that is refused asks again after at most its
+          # reconnect_max and a quarter, which is twelve and a half minutes at
+          # that setting's longest: refusals five minutes apart at most are the
+          # first line, and refusals in each of the last two quarters of an hour
+          # the second, which a few minutes of them as agents start are not.
           - alert: LogagentControlPlaneRefusing
-            expr: sum by (pod, cause) (increase(logagent_cp_connects_denied_total[5m])) > 0
+            expr: >-
+              sum by (pod, cause) (increase(logagent_cp_connects_denied_total[5m])) > 0
+              or
+              (
+                  sum by (pod, cause) (increase(logagent_cp_connects_denied_total[15m])) > 0
+                and
+                  sum by (pod, cause) (increase(logagent_cp_connects_denied_total[15m] offset 15m)) > 0
+              )
             for: 10m
             labels: {severity: warning}
             annotations:
@@ -687,16 +698,19 @@ data:
           # documents kept beside them count here too, and one of those that
           # cannot be read as the agent starts is counted before anything has
           # scraped it: the series begins at that count, which increase() does
-          # not see. What a series new in the ten minutes began at is added,
-          # under a label of its own so that `or` keeps both.
+          # not see. What a series new in the fifteen minutes began at is added,
+          # under a label of its own so that `or` keeps both. Fifteen minutes,
+          # because a write that failed is tried again every
+          # checkpoint.interval, which is ten at its longest: while it fails,
+          # every fifteen hold one.
           - alert: LogagentPositionsNotWritten
             expr: >-
               sum by (pod, cause) (
-                  increase(logagent_checkpoint_write_failures_total[10m])
+                  increase(logagent_checkpoint_write_failures_total[15m])
                 or
                   label_replace(
-                      min_over_time(logagent_checkpoint_write_failures_total[10m])
-                    unless logagent_checkpoint_write_failures_total offset 10m,
+                      min_over_time(logagent_checkpoint_write_failures_total[15m])
+                    unless logagent_checkpoint_write_failures_total offset 15m,
                     "born", "1", "", "")
               ) > 0
             labels: {severity: warning}
@@ -707,7 +721,7 @@ data:
                 last position written, and sends again what was delivered since; the pod
                 metadata and pushed configuration kept beside it may be out of date too.
                 One of those that could not be read as the agent started is said here
-                as well, for the ten minutes after: the agent began without it.
+                as well, for the fifteen minutes after: the agent began without it.
                 {{ if eq $labels.cause "no_space" -}}
                 The cause is no_space: the volume the positions live on, or its quota, is
                 full. Free space on the node's disk under checkpoint.path.
@@ -782,15 +796,15 @@ data:
           # More log files than the agent may have open. The ones past the limit
           # wait for others to close, and the kubelet does not wait for them.
           # The description says whether it is the node's files or files held
-          # open for a sink. A file past the limit is counted at each scan, and
-          # so is a watch that cannot be set, below: with input.scan_interval
-          # above five minutes neither rule's ten minutes are ever whole.
+          # open for a sink. What the last scan left unopened is read here, and
+          # below what it could not watch, open or list: so for as long as it
+          # is, however far apart input.scan_interval puts the scans.
           - alert: LogagentFileLimitReached
-            expr: increase(logagent_file_limit_hits_total[5m]) > 0
+            expr: logagent_files_over_limit > 0
             for: 10m
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} is at input.max_open_files and leaves log files unread"
+              summary: "{{ $labels.pod }} is at input.max_open_files and leaves {{ $value | humanize }} log file(s) unread"
               description: >-
                 The agent holds as many files open as it may. The ones past the limit are
                 not read until others close, and one the kubelet rotates away and deletes
@@ -807,22 +821,22 @@ data:
                 {{- end }}
 
           # Log files that are there and cannot be opened, and directories of
-          # them that cannot be listed, by why; or files whose reads fail. The
-          # two counters are added up a cause: one directory that may not be
-          # listed and the files of another that may not be opened are one
-          # permission.
+          # them that cannot be listed, by why; or files whose reads fail, the
+          # cause read. As the last scan found them. The two are added up a
+          # cause: one directory that may not be listed and the files of another
+          # that may not be opened are one permission. Five minutes, for the
+          # file that could not be opened at one scan and was at the next.
           - alert: LogagentLogFilesUnreadable
             expr: >-
               sum by (pod, cause) (
-                  increase(logagent_file_open_errors_total[15m])
+                  logagent_files_unreadable
                 or
-                  label_replace(increase(logagent_dir_read_errors_total[15m]), "of", "directory", "", "")
+                  label_replace(logagent_dirs_unreadable, "of", "directory", "", "")
               ) > 0
-              or
-              label_replace(sum by (pod) (increase(logagent_read_errors_total[15m])) > 0, "cause", "read", "", "")
+            for: 5m
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} failed to open or read log files or their directories {{ $value | humanize }} times in 15 minutes{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+              summary: "{{ $labels.pod }} cannot open or read {{ $value | humanize }} log file(s) or directories of them{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is
                 collected from those files while it lasts, and nothing from any file
@@ -858,11 +872,11 @@ data:
           # Files are still found and read without a watch, by the scan, so this
           # is lateness and CPU rather than loss.
           - alert: LogagentWatchesFailing
-            expr: sum by (pod, cause) (increase(logagent_watch_errors_total[5m])) > 0
+            expr: sum by (pod, cause) (logagent_watches_unset) > 0
             for: 10m
             labels: {severity: warning}
             annotations:
-              summary: "{{ $labels.pod }} cannot set inotify watches{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+              summary: "{{ $labels.pod }} cannot set {{ $value | humanize }} inotify watch(es){{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
               description: >-
                 Files without a watch are read once every input.scan_interval instead of
                 as they are written, so their lines arrive late.

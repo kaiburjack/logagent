@@ -1564,9 +1564,9 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is no_space: the volume the positions live on, or its quota, is
-                full. Free space on the node's disk under checkpoint.path.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is no_space: the volume the positions live on, or its quota,
+                is full. Free space on the node's disk under checkpoint.path.
 
   # positions that cannot be written: read_only
   - interval: 1m
@@ -1585,9 +1585,9 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is read_only: that volume is mounted read-only -- the hostPath in
-                the pod spec, or a file system the kernel remounted after errors.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is read_only: that volume is mounted read-only -- the
+                hostPath in the pod spec, or a file system the kernel remounted after errors.
 
   # positions that cannot be written: permission
   - interval: 1m
@@ -1606,9 +1606,10 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is permission: the directory or a file in it may not be written by
-                the user the agent runs as. Check its owner and mode against the pod's securityContext.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is permission: the directory or a file in it may not be
+                written by the user the agent runs as. Check its owner and mode against the pod's
+                securityContext.
 
   # positions that cannot be written: missing
   - interval: 1m
@@ -1627,9 +1628,9 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is missing: the directory of checkpoint.path is gone. Something
-                removed it under the running agent; a restart makes it again.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is missing: the directory of checkpoint.path is gone.
+                Something removed it under the running agent; a restart makes it again.
 
   # positions that cannot be written: io
   - interval: 1m
@@ -1648,9 +1649,9 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is io: the disk answers with errors. Look at the node's kernel
-                log.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is io: the disk answers with errors. Look at the node's
+                kernel log.
 
   # positions that cannot be written: unread
   - interval: 1m
@@ -1669,9 +1670,9 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is unread: the positions file could not be read in full when the
-                agent started, and it is not written over. The agent's log says at startup what was
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is unread: the positions file could not be read in full when
+                the agent started, and it is not written over. The agent's log says at startup what was
                 wrong with it; move it away once what it holds is not needed.
 
   # positions that cannot be written: memory
@@ -1691,8 +1692,8 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is memory: the process had none left for the write. See the
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is memory: the process had none left for the write. See the
                 container's memory limit, and input.max_open_files against the descriptors the container
                 may have.
 
@@ -1713,10 +1714,10 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The cause is descriptors: the process had none left for the write. See the
-                container's memory limit, and input.max_open_files against the descriptors the container
-                may have.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The cause is descriptors: the process had none left for the write. See
+                the container's memory limit, and input.max_open_files against the descriptors the
+                container may have.
 
   # positions that cannot be written: other
   - interval: 1m
@@ -1735,14 +1736,14 @@ tests:
                 Records are still delivered, but a restart now reads every file from the last position
                 written, and sends again what was delivered since; the pod metadata and pushed
                 configuration kept beside it may be out of date too. One of those that could not be read
-                as the agent started is said here as well, for the ten minutes after: the agent began
-                without it. The agent's log names the file and the error.
+                as the agent started is said here as well, for the fifteen minutes after: the agent
+                began without it. The agent's log names the file and the error.
 
   # log files that cannot be opened: permission
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a", cause="permission"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="permission"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1750,8 +1751,7 @@ tests:
           - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes:
-                permission
+                a cannot open or read 2 log file(s) or directories of them: permission
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1763,8 +1763,8 @@ tests:
   # log files that cannot be opened: descriptors
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a", cause="descriptors"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="descriptors"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1772,8 +1772,7 @@ tests:
           - exp_labels: {cause: "descriptors", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes:
-                descriptors
+                a cannot open or read 2 log file(s) or directories of them: descriptors
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1784,8 +1783,8 @@ tests:
   # log files that cannot be opened: memory
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a", cause="memory"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="memory"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1793,7 +1792,7 @@ tests:
           - exp_labels: {cause: "memory", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: memory
+                a cannot open or read 2 log file(s) or directories of them: memory
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1803,8 +1802,8 @@ tests:
   # log files that cannot be opened: io
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a", cause="io"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="io"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1812,7 +1811,7 @@ tests:
           - exp_labels: {cause: "io", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: io
+                a cannot open or read 2 log file(s) or directories of them: io
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1822,8 +1821,8 @@ tests:
   # log files that cannot be opened: other
   - interval: 1m
     input_series:
-      - series: 'logagent_file_open_errors_total{pod="a", cause="other"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="other"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1831,7 +1830,7 @@ tests:
           - exp_labels: {cause: "other", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: other
+                a cannot open or read 2 log file(s) or directories of them: other
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1840,8 +1839,8 @@ tests:
   # directories of log files that cannot be listed: permission
   - interval: 1m
     input_series:
-      - series: 'logagent_dir_read_errors_total{pod="a", cause="permission"}'
-        values: '0+1x40'
+      - series: 'logagent_dirs_unreadable{pod="a", cause="permission"}'
+        values: '1+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1849,8 +1848,7 @@ tests:
           - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes:
-                permission
+                a cannot open or read 1 log file(s) or directories of them: permission
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1862,8 +1860,8 @@ tests:
   # directories of log files that cannot be listed: missing
   - interval: 1m
     input_series:
-      - series: 'logagent_dir_read_errors_total{pod="a", cause="missing"}'
-        values: '0+1x40'
+      - series: 'logagent_dirs_unreadable{pod="a", cause="missing"}'
+        values: '1+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1871,7 +1869,7 @@ tests:
           - exp_labels: {cause: "missing", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: missing
+                a cannot open or read 1 log file(s) or directories of them: missing
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1882,8 +1880,8 @@ tests:
   # directories of log files that cannot be listed: io
   - interval: 1m
     input_series:
-      - series: 'logagent_dir_read_errors_total{pod="a", cause="io"}'
-        values: '0+1x40'
+      - series: 'logagent_dirs_unreadable{pod="a", cause="io"}'
+        values: '1+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1891,7 +1889,7 @@ tests:
           - exp_labels: {cause: "io", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: io
+                a cannot open or read 1 log file(s) or directories of them: io
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1901,10 +1899,10 @@ tests:
   # a directory that cannot be listed and files that cannot be opened, for one cause
   - interval: 1m
     input_series:
-      - series: 'logagent_dir_read_errors_total{pod="a", cause="permission"}'
-        values: '0+1x40'
-      - series: 'logagent_file_open_errors_total{pod="a", cause="permission"}'
-        values: '0+2x40'
+      - series: 'logagent_dirs_unreadable{pod="a", cause="permission"}'
+        values: '1+0x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="permission"}'
+        values: '2+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1912,8 +1910,7 @@ tests:
           - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 36 times in 15 minutes:
-                permission
+                a cannot open or read 3 log file(s) or directories of them: permission
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1925,8 +1922,8 @@ tests:
   # log files whose reads fail
   - interval: 1m
     input_series:
-      - series: 'logagent_read_errors_total{pod="a"}'
-        values: '0+1x40'
+      - series: 'logagent_files_unreadable{pod="a", cause="read"}'
+        values: '1+0x40'
     alert_rule_test:
       - eval_time: 12m
         alertname: LogagentLogFilesUnreadable
@@ -1934,7 +1931,7 @@ tests:
           - exp_labels: {cause: "read", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a failed to open or read log files or their directories 12 times in 15 minutes: read
+                a cannot open or read 1 log file(s) or directories of them: read
               description: >-
                 Log files are on the node and the agent cannot read them. Nothing is collected from
                 those files while it lasts, and nothing from any file under a directory that cannot be
@@ -1945,8 +1942,8 @@ tests:
   # watches that cannot be set: limit
   - interval: 1m
     input_series:
-      - series: 'logagent_watch_errors_total{pod="a", cause="limit"}'
-        values: '0+1x40'
+      - series: 'logagent_watches_unset{pod="a", cause="limit"}'
+        values: '3+0x40'
     alert_rule_test:
       - eval_time: 20m
         alertname: LogagentWatchesFailing
@@ -1954,7 +1951,7 @@ tests:
           - exp_labels: {cause: "limit", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a cannot set inotify watches: limit
+                a cannot set 3 inotify watch(es): limit
               description: >-
                 Files without a watch are read once every input.scan_interval instead of as they are
                 written, so their lines arrive late. The cause is limit: fs.inotify.max_user_watches is
@@ -1964,8 +1961,8 @@ tests:
   # watches that cannot be set: memory
   - interval: 1m
     input_series:
-      - series: 'logagent_watch_errors_total{pod="a", cause="memory"}'
-        values: '0+1x40'
+      - series: 'logagent_watches_unset{pod="a", cause="memory"}'
+        values: '3+0x40'
     alert_rule_test:
       - eval_time: 20m
         alertname: LogagentWatchesFailing
@@ -1973,7 +1970,7 @@ tests:
           - exp_labels: {cause: "memory", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a cannot set inotify watches: memory
+                a cannot set 3 inotify watch(es): memory
               description: >-
                 Files without a watch are read once every input.scan_interval instead of as they are
                 written, so their lines arrive late. The cause is memory: the kernel had none for the
@@ -1982,8 +1979,8 @@ tests:
   # watches that cannot be set: permission
   - interval: 1m
     input_series:
-      - series: 'logagent_watch_errors_total{pod="a", cause="permission"}'
-        values: '0+1x40'
+      - series: 'logagent_watches_unset{pod="a", cause="permission"}'
+        values: '3+0x40'
     alert_rule_test:
       - eval_time: 20m
         alertname: LogagentWatchesFailing
@@ -1991,7 +1988,7 @@ tests:
           - exp_labels: {cause: "permission", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a cannot set inotify watches: permission
+                a cannot set 3 inotify watch(es): permission
               description: >-
                 Files without a watch are read once every input.scan_interval instead of as they are
                 written, so their lines arrive late. The cause is permission: a security policy lets the
@@ -2001,8 +1998,8 @@ tests:
   # watches that cannot be set: other
   - interval: 1m
     input_series:
-      - series: 'logagent_watch_errors_total{pod="a", cause="other"}'
-        values: '0+1x40'
+      - series: 'logagent_watches_unset{pod="a", cause="other"}'
+        values: '3+0x40'
     alert_rule_test:
       - eval_time: 20m
         alertname: LogagentWatchesFailing
@@ -2010,7 +2007,7 @@ tests:
           - exp_labels: {cause: "other", pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a cannot set inotify watches: other
+                a cannot set 3 inotify watch(es): other
               description: >-
                 Files without a watch are read once every input.scan_interval instead of as they are
                 written, so their lines arrive late. The agent's log names the path and the error.
@@ -2133,8 +2130,8 @@ tests:
   # the file limit reached by files held for a sink
   - interval: 1m
     input_series:
-      - series: 'logagent_file_limit_hits_total{pod="a"}'
-        values: '0+5x40'
+      - series: 'logagent_files_over_limit{pod="a"}'
+        values: '5+0x40'
       - series: 'logagent_files_held_after_rotation{pod="a"}'
         values: '37+0x40'
     alert_rule_test:
@@ -2144,7 +2141,7 @@ tests:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a is at input.max_open_files and leaves log files unread
+                a is at input.max_open_files and leaves 5 log file(s) unread
               description: >-
                 The agent holds as many files open as it may. The ones past the limit are not read until
                 others close, and one the kubelet rotates away and deletes meanwhile is lost unread. 37
@@ -2155,8 +2152,8 @@ tests:
   # the file limit reached by the node's own files
   - interval: 1m
     input_series:
-      - series: 'logagent_file_limit_hits_total{pod="a"}'
-        values: '0+5x40'
+      - series: 'logagent_files_over_limit{pod="a"}'
+        values: '5+0x40'
       - series: 'logagent_files_held_after_rotation{pod="a"}'
         values: '0+0x40'
     alert_rule_test:
@@ -2166,7 +2163,7 @@ tests:
           - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
-                a is at input.max_open_files and leaves log files unread
+                a is at input.max_open_files and leaves 5 log file(s) unread
               description: >-
                 The agent holds as many files open as it may. The ones past the limit are not read until
                 others close, and one the kubelet rotates away and deletes meanwhile is lost unread.

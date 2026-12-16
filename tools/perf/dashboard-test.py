@@ -231,21 +231,52 @@ CASES = [
     ('agents refused once as they start',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"'): '0+0x87 2+0x32'},
      [], []),
+    # Agents that ask again every twelve minutes, a reconnect_max of ten and
+    # what is added to keep them apart, and are refused every time.
+    ('a control plane that refuses agents that seldom ask',
+     {s('logagent_cp_connects_denied_total', 'c', 'cause="token"'):
+      '0+0x5 4+0x11 8+0x11 12+0x11 16+0x11 20+0x11 24+0x11 28+0x11 32+0x30'},
+     ['ControlPlaneRefusing'], ['Metadata trouble']),
+    # And agents that were refused for two minutes a quarter of an hour ago:
+    # once in each of the two quarters of an hour, which meet there.
+    ('agents refused as they started a quarter of an hour ago',
+     {s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"'): '0+0x74 2+0x1 5+0x43'},
+     [], []),
+    # What a scan could not do, as it found it an hour ago: the attempts
+    # were counted then and not since.
     ('a pods directory that cannot be listed',
-     {s('logagent_dir_read_errors_total', 'a', 'cause="permission"'): RISING},
+     {s('logagent_dir_read_errors_total', 'a', 'cause="permission"'): '0+0x29 1+0x90',
+      s('logagent_dirs_unreadable', 'a', 'cause="permission"'): '0+0x29 1+0x90'},
      ['LogFilesUnreadable'], ['File trouble']),
     ('log files that cannot be opened',
-     {s('logagent_file_open_errors_total', 'a', 'cause="permission"'): RISING},
+     {s('logagent_file_open_errors_total', 'a', 'cause="permission"'): '0+0x29 2+0x90',
+      s('logagent_files_unreadable', 'a', 'cause="permission"'): '0+0x29 2+0x90'},
      ['LogFilesUnreadable'], ['File trouble']),
     ('log files that cannot be read',
-     {s('logagent_read_errors_total', 'a'): RISING},
+     {s('logagent_read_errors_total', 'a'): '0+0x29 1+0x90',
+      s('logagent_files_unreadable', 'a', 'cause="read"'): '0+0x29 1+0x90'},
      ['LogFilesUnreadable'], ['File trouble']),
     ('watches that cannot be set',
-     {s('logagent_watch_errors_total', 'a', 'cause="limit"'): RISING},
+     {s('logagent_watch_errors_total', 'a', 'cause="limit"'): '0+0x29 3+0x90',
+      s('logagent_watches_unset', 'a', 'cause="limit"'): '0+0x29 3+0x90'},
      ['WatchesFailing'], ['File trouble']),
     ('as many files open as may be',
-     {s('logagent_file_limit_hits_total', 'a'): RISING},
+     {s('logagent_file_limit_hits_total', 'a'): '0+0x29 4+0x90',
+      s('logagent_files_over_limit', 'a'): '0+0x29 4+0x90'},
      ['FileLimitReached'], ['File trouble']),
+    # A file that could not be opened at one scan and was at the next, and
+    # files past the limit for a few minutes: neither alert is firing, and
+    # the number is green.
+    ('a file that could not be opened for three minutes',
+     {s('logagent_file_open_errors_total', 'a', 'cause="descriptors"'): '0+0x86 9+0x33',
+      s('logagent_files_unreadable', 'a', 'cause="descriptors"'): '0+0x86 1+0x33'},
+     [], []),
+    ('files past the limit for six minutes',
+     {s('logagent_file_limit_hits_total', 'a'): '0+0x83 30+0x36',
+      s('logagent_files_over_limit', 'a'): '0+0x83 5+0x36',
+      s('logagent_watch_errors_total', 'a', 'cause="memory"'): '0+0x83 30+0x36',
+      s('logagent_watches_unset', 'a', 'cause="memory"'): '0+0x83 5+0x36'},
+     [], []),
     # Files wait for a moment whenever a pod starts: the alert is still
     # pending, and the table of firing alerts has no row for it.
     ('files held unread for five minutes',

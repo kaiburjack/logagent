@@ -213,6 +213,13 @@ struct watcher {
     uint32_t    scan_deferred;
     uint32_t    scan_limit_hits;
     uint32_t    scan_deferred_full;
+    /* What a scan could not do, by cause: log files it could not open,
+     * directories of them it could not list, watches it could not set.
+     * Counted from one scan's start to the next, and said as gauges when
+     * the scan is done. */
+    uint32_t    scan_unopened[FILE_ERR_CAUSES];
+    uint32_t    scan_unlisted[FILE_ERR_CAUSES];
+    uint32_t    scan_unwatched[WATCH_ERR_CAUSES];
     /* While a scan walks a container's directory: the latest instance among
      * its files, which every earlier one is superseded by. */
     uint64_t    scan_latest;
@@ -276,6 +283,11 @@ struct watcher {
         metric *dir_errors[FILE_ERR_CAUSES];
         metric *watch_errors[WATCH_ERR_CAUSES];
         metric *limit_hits;
+        metric *over_limit;
+        metric *unopened[FILE_ERR_CAUSES];
+        metric *unread; /* the same family's cause `read` */
+        metric *unlisted[FILE_ERR_CAUSES];
+        metric *unwatched[WATCH_ERR_CAUSES];
         metric *filtered;
         metric *deferred;
         metric *shrinks;
@@ -372,6 +384,32 @@ static unsigned watch_error_of(int err)
     }
 }
 
+/* A watch the kernel refused: counted for good under its cause, and among
+ * those this scan could not set, which logagent_watches_unset says when the
+ * scan is done. */
+static void watch_refused(watcher *w, int err)
+{
+    const unsigned cause = watch_error_of(err);
+    metric_inc(w->m.watch_errors[cause]);
+    w->scan_unwatched[cause]++;
+}
+
+/* The same for a log file that could not be opened, and for a directory of
+ * them that could not be listed. */
+static void open_refused(watcher *w, int err)
+{
+    const file_error cause = file_error_of(err);
+    metric_inc(w->m.open_errors[cause]);
+    w->scan_unopened[cause]++;
+}
+
+static void list_refused(watcher *w, int err)
+{
+    const file_error cause = file_error_of(err);
+    metric_inc(w->m.dir_errors[cause]);
+    w->scan_unlisted[cause]++;
+}
+
 /* inotify_add_watch is idempotent per inode, so this doubles as "ensure". */
 static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kind, source *src)
 {
@@ -380,7 +418,7 @@ static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kin
         int err = errno;
         if (err != ENOENT) {
             log_warn("inotify: cannot watch %s: %s", path, strerror(err));
-            metric_inc(w->m.watch_errors[watch_error_of(err)]);
+            watch_refused(w, err);
         }
         return -1;
     }
@@ -439,7 +477,7 @@ static int add_file_watch(watcher *w, source *src)
         int err = errno;
         if (err != ENOENT) {
             log_warn("inotify: cannot watch %s: %s", src->path, strerror(err));
-            metric_inc(w->m.watch_errors[watch_error_of(err)]);
+            watch_refused(w, err);
         }
         return -1;
     }
@@ -1015,7 +1053,7 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
                 log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
                          strerror(err));
             }
-            metric_inc(w->m.open_errors[file_error_of(err)]);
+            open_refused(w, err);
             *failed = true;
         }
         return nullptr;
@@ -1745,7 +1783,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
         int err = errno;
         if (err != ENOENT) {
             log_warn("watcher: cannot open %s: %s", path, strerror(err));
-            metric_inc(w->m.open_errors[file_error_of(err)]);
+            open_refused(w, err);
         }
         return false;
     }
@@ -1959,7 +1997,7 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         int err = errno;
         if (err != ENOENT) {
             log_warn("watcher: cannot open %s: %s", path, strerror(err));
-            metric_inc(w->m.open_errors[file_error_of(err)]);
+            open_refused(w, err);
         }
         return;
     }
@@ -2260,7 +2298,7 @@ static void scan_failed(watcher *w, const char *dir)
     if (!w->scan_incomplete)
         log_warn("watcher: cannot read %s: %s; retiring nothing under it this scan", dir,
                  strerror(err));
-    metric_inc(w->m.dir_errors[file_error_of(err)]);
+    list_refused(w, err);
     w->scan_incomplete = true;
     if (w->scan_failed_dirs < WATCHER_FAILED_DIRS &&
         (w->scan_failed_dir[w->scan_failed_dirs] = strdup(dir)) != nullptr)
@@ -2511,6 +2549,9 @@ void watcher_scan(watcher *w)
     w->scan_deferred      = 0;
     w->scan_limit_hits    = 0;
     w->scan_deferred_full = 0;
+    memset(w->scan_unopened, 0, sizeof(w->scan_unopened));
+    memset(w->scan_unlisted, 0, sizeof(w->scan_unlisted));
+    memset(w->scan_unwatched, 0, sizeof(w->scan_unwatched));
     w->scan_incomplete    = false;
     w->scan_failed_all    = false;
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
@@ -2523,7 +2564,7 @@ void watcher_scan(watcher *w)
          * every log on the node, and is counted as what it is. */
         int err = errno;
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(err));
-        metric_inc(w->m.dir_errors[file_error_of(err)]);
+        list_refused(w, err);
         w->scan_incomplete = true;
         w->scan_failed_all = true;
     } else {
@@ -2542,7 +2583,7 @@ void watcher_scan(watcher *w)
         if (d.error) {
             log_warn("watcher: cannot read %s: %s; retiring nothing this scan", w->cfg.pods_dir,
                      strerror(d.error));
-            metric_inc(w->m.dir_errors[file_error_of(d.error)]);
+            list_refused(w, d.error);
             w->scan_incomplete = true;
             w->scan_failed_all = true;
         }
@@ -2648,6 +2689,18 @@ void watcher_scan(watcher *w)
      * scan_deferred is what the latest scan set aside for metadata; the
      * unrouted ones have a gauge of their own. */
     metric_set(w->m.deferred, w->scan_deferred);
+
+    /* What this scan could not do, which is so until the next looks again.
+     * The counters of the attempts rise as often as the scans come: a
+     * window over one is empty between two scans far apart, with the files
+     * as unread as before. */
+    metric_set(w->m.over_limit, w->scan_limit_hits);
+    for (unsigned c = 0; c < FILE_ERR_CAUSES; c++) {
+        metric_set(w->m.unopened[c], w->scan_unopened[c]);
+        metric_set(w->m.unlisted[c], w->scan_unlisted[c]);
+    }
+    for (unsigned c = 0; c < WATCH_ERR_CAUSES; c++)
+        metric_set(w->m.unwatched[c], w->scan_unwatched[c]);
 }
 
 /* ------------------------------------------------------------- inotify -- */
@@ -3592,6 +3645,40 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                        "Files skipped because the open-file limit was reached.", nullptr),
         nullptr);
 
+    /* What the last scan could not do: the state the counters above count
+     * the attempts at. */
+    w->m.over_limit = metrics_series(
+        metrics_define("logagent_files_over_limit", METRIC_GAUGE,
+                       "Log files the last scan left unopened because input.max_open_files "
+                       "were open: not read until others close.",
+                       nullptr),
+        nullptr);
+    metric_family *unopened = metrics_define(
+        "logagent_files_unreadable", METRIC_GAUGE,
+        "Log files that are there and are not being read, by cause: those the last scan could "
+        "not open, under the causes of logagent_file_open_errors_total, and under read those "
+        "that are open and whose last read failed.",
+        "cause");
+    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
+        w->m.unopened[i] = metrics_series(unopened, file_error_name((file_error)i));
+    w->m.unread = metrics_series(unopened, "read");
+    metric_family *unlisted = metrics_define(
+        "logagent_dirs_unreadable", METRIC_GAUGE,
+        "Directories of pod logs the last scan could not list, by cause: no file under one "
+        "is found while that lasts, and with input.pods_dir itself that is every log on the "
+        "node. The causes are those of logagent_dir_read_errors_total.",
+        "cause");
+    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
+        w->m.unlisted[i] = metrics_series(unlisted, file_error_name((file_error)i));
+    metric_family *unwatched = metrics_define(
+        "logagent_watches_unset", METRIC_GAUGE,
+        "Directories and files the last scan could set no inotify watch on, by cause: they "
+        "are read once every input.scan_interval and not as they are written. The causes "
+        "are those of logagent_watch_errors_total.",
+        "cause");
+    for (unsigned i = 0; i < WATCH_ERR_CAUSES; i++)
+        w->m.unwatched[i] = metrics_series(unwatched, WATCH_ERR[i]);
+
     w->m.filtered = metrics_series(
         metrics_define("logagent_files_filtered", METRIC_GAUGE,
                        "Files not opened because input.include/exclude ruled them out.", nullptr),
@@ -4035,10 +4122,15 @@ void watcher_sample_gauges(watcher *w)
     metric_set(w->m.inotify_watches, w->watch_count);
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
     metric_set(w->m.deleted_held, deleted_held(w));
-    uint32_t held = 0;
-    for (uint32_t i = 0; i < w->count; i++)
-        held += w->sources[i]->retired && w->sources[i]->fd >= 0;
+    /* And the files that are open and whose last read failed: a read fails
+     * and works again between two scans, so this is looked at here. */
+    uint32_t held = 0, unread = 0;
+    for (uint32_t i = 0; i < w->count; i++) {
+        held   += w->sources[i]->retired && w->sources[i]->fd >= 0;
+        unread += w->sources[i]->read_failed && w->sources[i]->fd >= 0;
+    }
     metric_set(w->m.held_rotated, held);
+    metric_set(w->m.unread, unread);
 }
 
 /* Sweeps in a row a workload may go unnamed before its series are retired:

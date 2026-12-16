@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 191 families. [config.md](config.md) says how to read them,
+scrape shows for it: 195 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -27,6 +27,7 @@ counter restarts at zero with the process.
 | `logagent_deleted_bytes_abandoned_total` | counter | `cause` | Bytes of deleted log files let go unread, by cause. budget: the deleted files held open for a sink that takes nothing came to more than input.max_deleted_bytes. read_failed: reads of the file failed, and it was deleted with what was past them. undecided: it was deleted while it waited for what decides whether it is read, its pod's metadata or the control plane's rules. shutdown: the agent stopped with a deleted file not sent in full, and no rotated copy has the rest. |
 | `logagent_deleted_bytes_held` | gauge |  | Bytes of log files the kubelet has deleted that are still held open, because not everything in them has been delivered. |
 | `logagent_dir_read_errors_total` | counter | `cause` | Directories of pod logs that could not be listed, by cause, once for each scan that found one so. No file under it is found while that lasts, and with input.pods_dir itself that is every log on the node. permission: the directory's mode or owner, or a security profile, keeps the agent out. missing: input.pods_dir is not there -- the path is wrong, or the host's directory is not mounted. descriptors: the process or the node has no file descriptor left. memory: the kernel had none for it. io: the disk or its file system answered with an error. no_space, read_only and other are the rest of what a file operation can fail with; the log names the directory and the error. |
+| `logagent_dirs_unreadable` | gauge | `cause` | Directories of pod logs the last scan could not list, by cause: no file under one is found while that lasts, and with input.pods_dir itself that is every log on the node. The causes are those of logagent_dir_read_errors_total. |
 | `logagent_file_limit_hits_total` | counter |  | Files skipped because the open-file limit was reached. |
 | `logagent_file_open_errors_total` | counter | `cause` | Log files that could not be opened, by cause. permission: the file's mode or owner, or a security profile, keeps the agent out. descriptors: the process or the node has no file descriptor left. memory: the kernel had none for it. io: the disk or its file system answered with an error. missing: a directory on the way is gone. no_space, read_only and other are the rest of what a file operation can fail with; the log names the file and the error. |
 | `logagent_file_shrinks_total` | counter |  | Files that came back from a restart shorter than the position recorded from them, so the bytes now missing had already been delivered. |
@@ -38,11 +39,13 @@ counter restarts at zero with the process.
 | `logagent_files_gone_undelivered_total` | counter |  | Log files a start found gone -- deleted while no agent ran, or under one that was killed before it had delivered them, and in no rotated or compressed copy -- that held more than had been delivered of them when the positions were last written. |
 | `logagent_files_held_after_rotation` | gauge |  | Rotated or deleted log files still held open because not everything in them has been delivered; each keeps its bytes on disk and counts against input.max_open_files. |
 | `logagent_files_open` | gauge |  | Log files currently tracked. |
+| `logagent_files_over_limit` | gauge |  | Log files the last scan left unopened because input.max_open_files were open: not read until others close. |
 | `logagent_files_reread_total` | counter | `why` | Files read from their first byte on a node that had positions, by why theirs was not used: another_file, it was taken from another file than the one found, or nothing says it was not; no_positions, the positions file could not be read at this start. |
 | `logagent_files_retired_by_filter_total` | counter |  | Files that stopped being tailed because a filter began to exclude them. |
 | `logagent_files_retired_collect_total` | counter |  | Files stopped because a pushed collect rule turned them off. |
 | `logagent_files_retired_total` | counter |  | Log files finished with and closed. |
 | `logagent_files_retired_unrouted_total` | counter |  | Files stopped after a rule change left nothing they produce routable. |
+| `logagent_files_unreadable` | gauge | `cause` | Log files that are there and are not being read, by cause: those the last scan could not open, under the causes of logagent_file_open_errors_total, and under read those that are open and whose last read failed. |
 | `logagent_files_unrouted` | gauge |  | Files not read because the rules discard every record they could produce. |
 | `logagent_inotify_events_total` | counter |  | inotify events processed. |
 | `logagent_inotify_overflows_total` | counter |  | Times the kernel's queue of inotify events was full and it dropped what did not fit. Every file is then looked at again, so nothing is missed, only read later; a count that keeps rising is a queue (fs.inotify.max_queued_events) too short for what the node writes. |
@@ -61,6 +64,7 @@ counter restarts at zero with the process.
 | `logagent_termination_records_unknown_total` | counter |  | Logs of ended container instances that got no such record: the pod's status did not say how the instance ended, in time or at all. |
 | `logagent_unread_bytes` | gauge |  | Bytes written to the files being read that have not been read yet: how far behind the agent is. |
 | `logagent_watch_errors_total` | counter | `cause` | inotify watches that could not be established, by cause. limit: the user's fs.inotify.max_user_watches is used up, by every process of that user on the node together. memory: the kernel had none for it. permission: the directory or file may not be read. other: the log names the path and the error. |
+| `logagent_watches_unset` | gauge | `cause` | Directories and files the last scan could set no inotify watch on, by cause: they are read once every input.scan_interval and not as they are written. The causes are those of logagent_watch_errors_total. |
 
 ## Records
 

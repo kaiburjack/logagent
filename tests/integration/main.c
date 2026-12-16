@@ -13974,6 +13974,55 @@ static void scenario_max_open_files(void)
     env_done(&e);
 }
 
+/* The files past the ceiling are a state the agent says, besides the
+ * attempts it counts: as many as the last scan left unopened, the same
+ * through scan after scan, and none once a reload has made room for them.
+ * The count of attempts says nothing between two scans, and an alert that
+ * read it went quiet there with the files as unread as before. */
+static void scenario_files_past_the_limit_are_a_state(void)
+{
+    env e;
+    env_init(&e);
+
+    char *logs[6];
+    for (int i = 0; i < 6; i++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "api-%d", i);
+        logs[i] = it_make_container_dir(e.root, "prod", pod, UID_A, "app", "0.log");
+        write_lines(logs[i], 2, "hello");
+    }
+
+#define LIMIT_CONFIG                                                                               \
+    "input:\n"                                                                                     \
+    "  start_position: beginning\n"                                                                \
+    "  max_open_files: %d\n"                                                                       \
+    "  scan_interval: 200ms\n"                                                                     \
+    "sinks:\n"                                                                                     \
+    "  - { name: out, type: stdout, path: \"%s\" }\n"                                              \
+    "routes:\n"                                                                                    \
+    "  - { match: {}, sinks: [out] }\n"
+    env_config(&e, LIMIT_CONFIG, 3, e.out);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_files_over_limit", 3, 6000));
+    unsigned long long hits = metric_now(e.port, "logagent_file_limit_hits_total");
+    CHECK(it_wait_metric(e.port, "logagent_file_limit_hits_total", hits + 9, 6000));
+    CHECK_U64(metric_now(e.port, "logagent_files_over_limit"), 3);
+
+    env_config(&e, LIMIT_CONFIG, 16, e.out);
+#undef LIMIT_CONFIG
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 6, 6000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_over_limit", 1, 6000));
+    CHECK(it_wait_lines(e.out, 12, 6000));
+
+    env_stop(&e);
+    for (int i = 0; i < 6; i++)
+        free(logs[i]);
+    env_done(&e);
+}
+
 /* On a node never collected before, start_position: end leaves alone what is
  * already in the files -- all of them, the ones the first look could not open
  * too: more than input.max_open_files, or a descriptor table that was full.
@@ -37215,6 +37264,7 @@ int main(int argc, char **argv)
     test_run("one stalled sink does not stall another", scenario_one_sink_stalled_other_flows);
     test_run("read_chunk smaller than a line", scenario_read_chunk_smaller_than_a_line);
     test_run("max_open_files is a ceiling", scenario_max_open_files);
+    test_run("files past the limit are a state", scenario_files_past_the_limit_are_a_state);
     test_run("an earlier instance gives its slot back",
              scenario_an_earlier_instance_gives_its_slot_back);
     test_run("an ended pod gives its slot back", scenario_an_ended_pod_gives_its_slot_back);
