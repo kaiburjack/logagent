@@ -837,6 +837,57 @@ static void test_a_refused_edit_rule_says_why(void)
     lcstore_free(s);
 }
 
+/* A where the agents take as it is written, and not once the resource's
+ * selector stands before it -- a parenthesis deeper, a few terms more:
+ * the resource is refused for it, with the agents' reason, and every other
+ * resource is compiled and sent as before. */
+static void test_a_where_too_deep_with_its_selector_is_its_resources_alone(void)
+{
+    char deep[256] = { 0 }, wide[1100] = { 0 };
+    size_t at = 0;
+    for (int i = 0; i < 32; i++)
+        deep[at++] = '(';
+    at += (size_t)snprintf(deep + at, sizeof(deep) - at, "path = /a");
+    for (int i = 0; i < 32; i++)
+        deep[at++] = ')';
+    at = 0;
+    /* 511 terms alone, two more with the selector's test and its "and". */
+    for (int i = 0; i < 256; i++)
+        at += (size_t)snprintf(wide + at, sizeof(wide) - at, "%sa", i ? "||" : "");
+    const char *const WHERE[] = { deep, wide };
+
+    for (size_t k = 0; k < _Countof(WHERE); k++) {
+        lcstore *s = store_new();
+        if (!s)
+            return;
+        char culprit[2048];
+        snprintf(culprit, sizeof(culprit),
+                 "{\"metadata\":{\"uid\":\"u-deep\",\"namespace\":\"team-a\",\"name\":\"deep\","
+                 "\"resourceVersion\":\"5\",\"generation\":1},"
+                 "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"api\"}},"
+                 "\"routes\":[{\"match\":{\"where\":\"%s\"},\"sinks\":[\"loki\"]}]}}",
+                 WHERE[k]);
+        const char *docs[] = {
+            "{\"metadata\":{\"uid\":\"u-b\",\"namespace\":\"team-b\",\"name\":\"default\","
+            "\"resourceVersion\":\"4\",\"generation\":1},"
+            "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}",
+            culprit,
+        };
+        list_and_compile(s, docs, 2);
+        CHECK_U64(lcstore_rejected(s), 1);
+        struct edit_reasons r = { 0 };
+        lcstore_walk(s, collect_messages, &r);
+        CHECK_U64(r.n, 1);
+        if (r.n == 1)
+            CHECK(strstr(r.message[0], "routes[0].match.where") != nullptr);
+        size_t      len  = 0;
+        const char *text = lcstore_text(s, &len);
+        CHECK(text && strstr(text, "team-b/default") != nullptr);
+        CHECK(!text || strstr(text, "team-a/deep") == nullptr);
+        lcstore_free(s);
+    }
+}
+
 /* A stand-in for the apiserver on the loopback: the agents' ConfigMap,
  * `yaml` under logagent.yaml, as the answer to the next request on
  * `listener`. True once the store holds it. */
@@ -1313,6 +1364,8 @@ void suite_lcstore(void)
     test_run("lcstore/a-broken-edit-rule-is-its-resources-alone",
              test_a_broken_edit_rule_is_its_resources_alone);
     test_run("lcstore/a-refused-edit-rule-says-why", test_a_refused_edit_rule_says_why);
+    test_run("lcstore/a-where-too-deep-with-its-selector-is-its-resources-alone",
+             test_a_where_too_deep_with_its_selector_is_its_resources_alone);
     test_run("lcstore/edit-rules-have-a-ceiling", test_edit_rules_have_a_ceiling);
     test_run("lcstore/the-agents-configmap-is-the-evidence",
              test_the_agents_configmap_is_the_evidence);

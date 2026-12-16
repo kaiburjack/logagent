@@ -251,9 +251,19 @@ static bool valid_field_condition(jstr s)
     return name > 0;
 }
 
+/* Whether the agents' parser takes the expression; when not, its message,
+ * which names the offset. */
+static bool expr_parses(const char *s, size_t len, char *err, size_t errcap)
+{
+    arena a;
+    arena_init(&a, 4096);
+    bool ok = expr_parse(&a, s, len, err, errcap) != nullptr;
+    arena_free(&a);
+    return ok;
+}
+
 /* A routes[].match.where: what safe_scalar asks of a pattern, at the length an
- * expression needs, and an expression the agents' parser takes. The message
- * is the parser's, which names the offset. */
+ * expression needs, and an expression the agents' parser takes. */
 static bool valid_where(jstr s, char *err, size_t errcap)
 {
     if (s.len == 0 || s.len > 1024) {
@@ -267,11 +277,7 @@ static bool valid_where(jstr s, char *err, size_t errcap)
             return false;
         }
     }
-    arena a;
-    arena_init(&a, 4096);
-    bool ok = expr_parse(&a, s.s, s.len, err, errcap) != nullptr;
-    arena_free(&a);
-    return ok;
+    return expr_parses(s.s, s.len, err, errcap);
 }
 
 /* A field's name, as an edit rule names one: 1 to PARSE_MAX_KEY_BYTES bytes
@@ -558,6 +564,14 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
         buf_free(&w);
         if (!m->where)
             return -1;
+        /* What the agents parse is the expression behind the selector's:
+         * a parenthesis deeper and two terms longer. Refused here, it is
+         * this resource's alone; in the compiled document, it would be the
+         * whole document's. */
+        if (sel && !expr_parses(m->where, strlen(m->where), why, sizeof(why))) {
+            entry_reject(e, "InvalidValue", "%s.match.where: behind the selector, %s", what, why);
+            return 0;
+        }
     }
     return 0;
 }
