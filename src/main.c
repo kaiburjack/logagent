@@ -212,6 +212,7 @@ struct agent {
     loop_timer *checkpoint_timer;
     loop_timer *tick_bound; /* callback-less: bounds the sleep to the ticks' nearest deadline */
     uint64_t    checkpoint_ticks;
+    uint64_t    housekeeping_ms; /* see housekeeping_period() */
     uint64_t    start_mono_ms;
 #if defined(__GLIBC__)
     /* Whether the sink queues have been deep since the last drain-triggered
@@ -2940,6 +2941,32 @@ static void on_cp_housekeeping(void *ud)
 #endif
 }
 
+/* The time between the housekeeping passes of on_checkpoint_timer(): a
+ * minute. LOGAGENT_TEST_HOUSEKEEPING_MS shortens it, and exists for the
+ * integration tests alone: what the pass does in a live agent -- with files
+ * open, after a reload -- is otherwise reached by no test that ends in
+ * seconds. It can only shorten the period, which stats every position more
+ * often, and the agent warns in its log whenever it is set. */
+static uint64_t housekeeping_period(void)
+{
+    static constexpr uint64_t MINUTE = 60000;
+    const char              *v      = getenv("LOGAGENT_TEST_HOUSEKEEPING_MS");
+    if (!v || !*v)
+        return MINUTE;
+    char         *end = nullptr;
+    unsigned long ms  = strtoul(v, &end, 10);
+    if (*end || ms < 100 || ms > MINUTE) {
+        log_warn("LOGAGENT_TEST_HOUSEKEEPING_MS is \"%s\", not 100 to 60000; housekeeping "
+                 "runs once a minute",
+                 v);
+        return MINUTE;
+    }
+    log_warn("housekeeping every %lu ms, as LOGAGENT_TEST_HOUSEKEEPING_MS says: a setting for "
+             "tests",
+             ms);
+    return ms;
+}
+
 static void on_checkpoint_timer(void *ud)
 {
     agent *a = ud;
@@ -2954,9 +2981,10 @@ static void on_checkpoint_timer(void *ud)
     /* Collect positions whose file is gone, from time to time rather than only
      * at startup. Every rotated-away file leaves an entry behind, so on a node
      * that rotates often the position file grows without bound and every flush
-     * rewrites and fsyncs all of it. Once a minute is often enough: the cost is
-     * one stat() per remembered position and nothing is lost by being late. */
-    if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= 60000) {
+     * rewrites and fsyncs all of it. Once a minute (housekeeping_period()) is
+     * often enough: the cost is one stat() per remembered position and nothing
+     * is lost by being late. */
+    if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= a->housekeeping_ms) {
         a->checkpoint_ticks = 0;
         checkpoint_gc(a->cp, a->cfg->input.pods_dir);
         watcher_sweep_series(a->watcher);
@@ -4045,6 +4073,7 @@ int main(int argc, char **argv)
         schedule_reload(&a);
     }
 
+    a.housekeeping_ms  = housekeeping_period();
     a.checkpoint_timer = loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms,
                                         a.cfg->checkpoint.interval_ms, on_checkpoint_timer, &a);
     if (!a.checkpoint_timer)

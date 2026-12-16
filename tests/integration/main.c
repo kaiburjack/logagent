@@ -18116,6 +18116,120 @@ static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
     }
 }
 
+/* Until the agent, still answering, has no series of `name`. */
+static bool series_gone(int port, const char *name, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited += 50) {
+        unsigned long long v = 0, up = 0;
+        if (it_metric(port, "logagent_uptime_seconds", &up) && !it_metric(port, name, &v))
+            return true;
+        it_sleep_ms(50);
+    }
+    return false;
+}
+
+/* The housekeeping a live agent does once a minute, here every tenth of a
+ * second (LOGAGENT_TEST_HOUSEKEEPING_MS): the series of a workload whose
+ * files are gone and of a sink a reload took away are retired, after the
+ * passes that let a scrape see their last counts; the entry of a file that
+ * is gone and was never open -- every line of it dropped by a route -- is
+ * collected (one the agent reads is dropped by the reading that sees the
+ * file go); and a file that stays open through every pass keeps its
+ * position and its series, and is read on, each line once. */
+static void scenario_housekeeping_in_a_live_agent(void)
+{
+    env e;
+    env_init(&e);
+    char *gone  = it_make_container_dir(e.root, "prod", "gone-0", UID_A, "app", "0.log");
+    char *stays = it_make_container_dir(e.root, "prod", "stays-0", UID_B, "app", "0.log");
+    char *muted = it_make_container_dir(e.root, "prod", "muted-0", UID_C, "muted", "0.log");
+    char  spare[PATH_MAX], gone_dir[PATH_MAX], muted_dir[PATH_MAX];
+    snprintf(spare, sizeof(spare), "%s/spare.ndjson", e.root);
+    /* .../pods/<ns>_<pod>_<uid>/<container>/0.log */
+    snprintf(gone_dir, sizeof(gone_dir), "%s", gone);
+    snprintf(muted_dir, sizeof(muted_dir), "%s", muted);
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(gone_dir, '/');
+        if (slash)
+            *slash = '\0';
+        slash = strrchr(muted_dir, '/');
+        if (slash)
+            *slash = '\0';
+    }
+    write_lines(muted, 2, "dropped by the routes");
+
+    static const char HEAD[] = "input:\n"
+                               "  start_position: beginning\n"
+                               "enrich:\n"
+                               "  workload_metrics: true\n"
+                               "checkpoint:\n"
+                               "  interval: 100ms\n";
+    env_config(&e,
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: spare, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { container: muted }, action: drop }\n"
+               "  - { match: {}, sinks: [out, spare] }\n",
+               HEAD, e.out, spare);
+    setenv("LOGAGENT_TEST_HOUSEKEEPING_MS", "100", 1);
+    env_start_config(&e);
+    unsetenv("LOGAGENT_TEST_HOUSEKEEPING_MS");
+
+    write_lines(gone, 2, "from the pod that goes");
+    write_lines(stays, 2, "from the pod that stays");
+    CHECK(expect_lines(&e, 4, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total{pod=\"gone-0\"}", 2, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"spare\"}", 4, 5000));
+    CHECK(wait_file_holds(e.positions, "muted-0", 5000));
+
+    /* Two pods go, and a reload takes the spare sink away. */
+    it_rmtree(gone_dir);
+    it_rmtree(muted_dir);
+    env_config(&e,
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { container: muted }, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               HEAD, e.out);
+    it_signal(&e.proc, SIGHUP);
+
+    CHECK(series_gone(e.port, "logagent_lines_read_total{pod=\"gone-0\"}", 5000));
+    CHECK(series_gone(e.port, "logagent_sink_sent_total{sink=\"spare\"}", 5000));
+    bool collected = false;
+    for (int waited = 0; waited <= 5000 && !collected; waited += 50) {
+        collected = count_lines_saying(e.positions, "muted-0") == 0;
+        if (!collected)
+            it_sleep_ms(50);
+    }
+    CHECK(collected);
+
+    /* What stays open stays: its position, its series, and its reading. */
+    CHECK(count_lines_saying(e.positions, "stays-0") >= 1);
+    unsigned long long read = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total{pod=\"stays-0\"}", &read));
+    CHECK_U64(read, 2);
+    unsigned long long sent = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", &sent));
+    CHECK(sent >= 4);
+    write_lines(stays, 2, "after the housekeeping");
+    CHECK(wait_file_holds(e.out, "after the housekeeping", 5000));
+    it_wait_settled(e.out, 300, 3000);
+    CHECK_U64(it_count_lines(e.out), 6);
+    CHECK_U64(count_lines_saying(e.out, "from the pod that stays"), 2);
+    CHECK_U64(count_lines_saying(e.out, "after the housekeeping"), 2);
+    CHECK(count_lines_saying(e.errlog, "housekeeping every 100 ms") >= 1);
+
+    env_stop(&e);
+    free(gone);
+    free(stays);
+    free(muted);
+    env_done(&e);
+}
+
 /* Deleted while its files are still on disk, a pod is kept for them, and let
  * go once they are done with -- with no other pod deleted and no list swept
  * to ask about it. Kept on, it stayed in memory, and in what the agent writes
@@ -37913,6 +38027,7 @@ int main(int argc, char **argv)
     test_run("redact masks a joined pem block", scenario_redact_pem_across_join);
     test_run("severity from a lifted status", scenario_severity_from_lifted_status);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
+    test_run("housekeeping in a live agent", scenario_housekeeping_in_a_live_agent);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("reload refuses an empty file", scenario_reload_refuses_an_empty_file);
     test_run("what the start relocated is read-only afterwards",
