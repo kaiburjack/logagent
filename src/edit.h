@@ -3,7 +3,7 @@
  *     edit:
  *       - match: { namespace: payments }
  *         remove: [card_hint, "debug_*"]
- *         rename: { lvl: level }
+ *         rename: { usr: user }
  *         set:    { team: payments }
  *
  * A list of rules, each a match block and what to do to the fields of a

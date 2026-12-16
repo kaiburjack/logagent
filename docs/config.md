@@ -100,7 +100,7 @@ redact:                        # masking off unless keys or shapes are given
 edit:                          # no rules unless written: see "Editing fields"
   - match: { namespace: payments }
     remove: [card_hint, "debug_*"]
-    rename: { lvl: level }
+    rename: { usr: user }
     set: { team: payments }
 
 sinks:
@@ -2790,7 +2790,7 @@ edit:
   - remove: [trace_flags, "debug_*"]          # every record, of every pod
   - match: { namespace: payments }
     remove: [card_hint]
-    rename: { lvl: level }
+    rename: { usr: user }
     set: { team: payments }
   - match: { where: "code >= 500 && path = /api/*" }
     set: { failed: "1" }
@@ -2808,7 +2808,10 @@ A rule has at least one of `remove`, `rename` and `set`.
 **Every rule that matches is applied, in the order written**, each to the record as the rules
 before it left it. So a rule can test a field an earlier rule set, and a field an earlier rule
 removed is gone for the rules after it. Within one rule the order is fixed: `remove`, then
-`rename`, then `set`.
+`rename`, then `set`; and the renames of a rule are made in the order they are written, so
+`{ a: b, b: c }` leaves what `a` held under `c`. A rename that brings a value back to the
+name it had -- `{ a: b, b: a }` -- moves nothing and loses what `b` held, and is refused; a
+swap takes a spare name, `{ a: spare, b: a, spare: b }`.
 
 **The fields are the ones lifted out of the line** by a parser (see [Parsing](#parsing)), and
 whatever a rule before set. The message, the severity, the timestamp and what the sinks write
@@ -2816,6 +2819,18 @@ about the pod -- its namespace, its labels,
 [`enrich.fields`](#more-of-a-pod-on-every-record) -- are not fields in this sense and are not
 edited here. With `parse.json.lift_fields: false` there is nothing to edit but what the rules
 themselves set.
+
+A member the parser takes as the severity, the time or the message -- one of
+`parse.json.severity_keys`, `time_keys` and `message_keys`, so `level`, `lvl`, `ts`, `msg` and
+the like -- is never a field, whatever it held. A rule that removes or renames a field of such
+a name would find none on any line, and is refused, unless a rule of the section makes a field
+of that name with `set` or as the new name of a `rename`.
+
+**The message is not edited, and a line with no message key is its own message.** A JSON line
+that has none of `parse.json.message_keys` is sent whole as the record's text, beside the
+fields lifted out of it: a field removed here is then gone from the fields and still in that
+text, at every sink. Where the value itself must not be stored, mask it with
+[redaction](#redaction), which works on the text as well as on the fields.
 
 **Edits run after redaction and before routing.** A rule sees a masked value as `[REDACTED]`
 and never the secret. A route's `field:` condition, its `where:` and a sink's `label_fields`
@@ -2839,9 +2854,12 @@ nothing.
 
 **The limits are checked when the file is loaded.** At most 1024 rules, and at most 64
 removals, renames and sets in one of them. A name is 1 to 128 bytes with no control character
-in it, and a value that is set is no longer than `parse.json.max_field_bytes`. A record holds
-128 fields, so the distinct fields the rules set and `parse.json.max_fields` have to come to
-128 at most together -- which is what lets a `set` always find room.
+in it -- what is removed or renamed as much as what a field is called -- and a value that is
+set is no longer than `parse.json.max_field_bytes`. A record holds 128 fields, so the fields
+the rules can add to one record and `parse.json.max_fields` have to come to 128 at most
+together -- which is what lets a `set` always find room. A `set` adds a field where the record
+has none of that name: each name once, and once more for each time a `rename` has moved the
+field away before the name is set again.
 
 `logagent_fields_edited_total` counts the fields removed, renamed and set on records that went
 on to a sink, and carries the workload labels when `enrich.workload_metrics` is on. The section
@@ -2867,6 +2885,11 @@ made into a small program, and a record is run through that.
   `logagent_edit_programs_built_total` counts the makings, and `logagent_edit_rules` the
   rules they are made from: a count that rises with nothing changing is programs made over
   and over, which is what the rules then cost.
+- **Rules that fit no program are walked as written.** A program holds 4096 distinct field
+  names and some 65,000 steps, which rules within the limits below can still exceed. The
+  agent then says so once, in a warning, counts no program as made, and takes each record
+  through the rules one after another: the same result, for more work. The routing table is
+  treated the same way.
 
 Inside a program, a record pays for what it can still decide:
 

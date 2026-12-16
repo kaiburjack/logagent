@@ -120,6 +120,12 @@ struct pipeline {
     metric *edit_rules;
     metric *edit_programs;
     metric *route_programs;
+    /* The tables (merged_gen) whose rules were last said to have no
+     * program, edit rules and routing table; see program_made(). */
+    uint32_t edit_unmade_tables;
+    uint32_t route_unmade_tables;
+    bool     edit_unmade_said;
+    bool     route_unmade_said;
 
     bool workload_labels;
 
@@ -1217,6 +1223,30 @@ static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint
     return n;
 }
 
+/* A program that was made is counted. One that could not be -- the rules
+ * name more fields or take more steps than a program holds, or there was no
+ * memory for it -- leaves each record to the rules as they are written,
+ * which gives the same answer for more work: said, once for the tables
+ * that are in force, since that is then what the rules cost. */
+static void program_made(pipeline *p, uint16_t steps, bool edits)
+{
+    if (steps) {
+        metric_inc(edits ? p->edit_programs : p->route_programs);
+        return;
+    }
+    bool     *said   = edits ? &p->edit_unmade_said : &p->route_unmade_said;
+    uint32_t *tables = edits ? &p->edit_unmade_tables : &p->route_unmade_tables;
+    if (*said && *tables == p->merged_gen)
+        return;
+    *said   = true;
+    *tables = p->merged_gen;
+    log_warn("%s: no program could be made of %s -- more names or steps than one holds, or no "
+             "memory for it; each record is taken through %s as written, which gives the same "
+             "result and costs more",
+             edits ? "edit" : "route", edits ? "the rules" : "the table",
+             edits ? "them" : "it");
+}
+
 /* What a file had of its own, under tables or rules that named pods. */
 static void program_dropped(source_program *sp)
 {
@@ -1264,7 +1294,7 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
                 p->route_common_rule = rule_of_all(p);
             p->route_common_steps =
                 program_kept(p, n, &p->route_common, &p->route_common_room);
-            metric_inc(p->route_programs);
+            program_made(p, p->route_common_steps, false);
         }
         program_dropped(sp);
         prog  = p->route_common;
@@ -1277,7 +1307,7 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
                 src->route_rule = rule_of_all(p);
             sp->steps = program_kept(p, n, &sp->prog, &sp->room);
             source_program_made(src, sp, &p->meta, p->edit_work.asked_pod);
-            metric_inc(p->route_programs);
+            program_made(p, sp->steps, false);
         }
         prog  = sp->prog;
         steps = sp->steps;
@@ -1309,7 +1339,7 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
             p->edit_common_steps =
                 program_kept(p, edit_program(t, &NO_POD, &p->meta, &p->edit_work),
                              &p->edit_common, &p->edit_common_room);
-            metric_inc(p->edit_programs);
+            program_made(p, p->edit_common_steps, true);
         }
         program_dropped(&src->edit);
         *steps = p->edit_common_steps;
@@ -1320,7 +1350,7 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
         sp->steps = program_kept(p, edit_program(t, &src->pod, &p->meta, &p->edit_work),
                                  &sp->prog, &sp->room);
         source_program_made(src, sp, &p->meta, p->edit_work.asked_pod);
-        metric_inc(p->edit_programs);
+        program_made(p, sp->steps, true);
     }
     *steps = sp->steps;
     return sp->prog;

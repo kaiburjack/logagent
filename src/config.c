@@ -2550,7 +2550,7 @@ static bool bind_routes(binder *b, yaml_node *root)
  *     edit:
  *       - match: { container: api }
  *         remove: [trace_flags, "debug_*"]
- *         rename: { lvl: level }
+ *         rename: { usr: user }
  *         set:    { team: payments }
  *
  * See edit.h. A removal names a field or is a pattern over the keys; a
@@ -2610,9 +2610,16 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
             return false;
         for (uint32_t i = 0; i < remove->u.seq.count; i++) {
             const char *s;
-            if (!yaml_as_string(remove->u.seq.items[i], &s) || !*s || strlen(s) > UINT16_MAX) {
+            if (!yaml_as_string(remove->u.seq.items[i], &s) || !*s) {
                 berr(b, remove->u.seq.items[i]->line,
                      "%s[%u] must be the name of a field, or a pattern over names", sub, i);
+                return false;
+            }
+            if (!edit_name_ok(s)) {
+                berr(b, remove->u.seq.items[i]->line,
+                     "%s[%u] can be the name of no field, nor a pattern over names: 1 to %d "
+                     "bytes, with no control character among them",
+                     sub, i, PARSE_MAX_KEY_BYTES);
                 return false;
             }
             glob_plan *g = arena_calloc(a, sizeof(*g));
@@ -2639,8 +2646,14 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
             /* yaml_map_get is what marks the pair read: see bind_kv_map. */
             yaml_node  *v = yaml_map_get(rename, e->key);
             const char *to;
-            if (!*e->key || strlen(e->key) > UINT16_MAX || !v || !yaml_as_string(v, &to) ||
-                !edit_name_ok(to)) {
+            if (!edit_name_ok(e->key)) {
+                berr(b, e->line,
+                     "%s: \"%.40s\" can be the name of no field: 1 to %d bytes, with no "
+                     "control character among them",
+                     sub, e->key, PARSE_MAX_KEY_BYTES);
+                return false;
+            }
+            if (!v || !yaml_as_string(v, &to) || !edit_name_ok(to)) {
                 berr(b, e->line,
                      "%s: \"%s\" must be given a name of 1 to %d bytes, with no control "
                      "character in it",
@@ -2649,6 +2662,26 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
             }
             if (strcmp(e->key, to) == 0) {
                 berr(b, e->line, "%s renames \"%s\" to the name it has", sub, e->key);
+                return false;
+            }
+            /* The renames of a rule are made in the order written. One that
+             * gives a value the name it had before the renames above it --
+             * a: b, b: a -- has moved nothing, and what the names between
+             * held is gone: a swap it is not. */
+            const char *was = e->key;
+            for (uint16_t k = r->act_count; k-- > 0;) {
+                const cond_insn *up = &r->acts[k];
+                if (up->op != EDIT_RENAME)
+                    break;
+                const edit_text *named = up->arg;
+                if (named->len == strlen(was) && memcmp(named->s, was, named->len) == 0)
+                    was = up->key; /* NUL-terminated: a key of the file */
+            }
+            if (was != e->key && strcmp(was, to) == 0) {
+                berr(b, e->line,
+                     "%s: \"%s\" comes back to the name it had, and what the names between "
+                     "held is lost; a swap takes a spare name (a: spare, b: a, spare: b)",
+                     sub, to);
                 return false;
             }
             edit_text *t = arena_calloc(a, sizeof(*t));
@@ -2722,6 +2755,60 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
     return true;
 }
 
+/* Whether a rule of the table gives a field this name: a set of it, or a
+ * rename to it. */
+static bool edit_makes(const edit_table *t, const char *key, size_t len)
+{
+    for (uint32_t i = 0; i < t->count; i++)
+        for (uint16_t k = 0; k < t->rules[i].act_count; k++) {
+            const cond_insn *s = &t->rules[i].acts[k];
+            if (s->op == EDIT_SET && s->n == len && memcmp(s->key, key, len) == 0)
+                return true;
+            const edit_text *to = s->op == EDIT_RENAME ? s->arg : nullptr;
+            if (to && to->len == len && memcmp(to->s, key, len) == 0)
+                return true;
+        }
+    return false;
+}
+
+/* What the parser takes as a record's severity, its time or its message is
+ * never a field, whatever the member held (parse.h): a rule that removes or
+ * renames a field by one of those names finds none, on any line. Refused,
+ * unless a rule of the table makes a field of that name. */
+static bool edit_names_are_fields(binder *b, const yaml_node *n, const edit_table *t)
+{
+    const json_parse_config *jc = &b->c->json;
+    const struct {
+        const char *const *keys;
+        uint32_t           count;
+        const char        *list, *what;
+    } ROLES[] = {
+        { jc->severity_keys, jc->severity_key_count, "severity_keys", "severity" },
+        { jc->time_keys, jc->time_key_count, "time_keys", "time" },
+        { jc->message_keys, jc->message_key_count, "message_keys", "message" },
+    };
+    for (uint32_t i = 0; i < t->count; i++)
+        for (uint16_t k = 0; k < t->rules[i].act_count; k++) {
+            const cond_insn *s = &t->rules[i].acts[k];
+            if (s->op != EDIT_REMOVE && s->op != EDIT_RENAME)
+                continue;
+            for (size_t role = 0; role < _Countof(ROLES); role++)
+                for (uint32_t j = 0; j < ROLES[role].count; j++) {
+                    const char *key = ROLES[role].keys[j];
+                    if (strlen(key) != s->n || memcmp(key, s->key, s->n) != 0 ||
+                        edit_makes(t, key, s->n))
+                        continue;
+                    berr(b, n->u.seq.items[i]->line,
+                         "edit[%u] %s \"%s\", which is one of parse.json.%s: the parser "
+                         "takes it as the record's %s and it is never a field",
+                         i, s->op == EDIT_REMOVE ? "removes" : "renames", key,
+                         ROLES[role].list, ROLES[role].what);
+                    return false;
+                }
+        }
+    return true;
+}
+
 static bool bind_edit(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "edit");
@@ -2750,6 +2837,8 @@ static bool bind_edit(binder *b, yaml_node *root)
     }
     t->count = n->u.seq.count;
     edit_table_ready(t);
+    if (!edit_names_are_fields(b, n, t))
+        return false;
 
     /* A record holds so many fields and no more, and the sinks count on it:
      * what a line can have lifted and what the rules can add have to fit. */

@@ -17,8 +17,11 @@
 #include <string.h>
 
 #include "config.h"
+#include "log.h"
 #include "memstat.h"
+#include "metrics.h"
 #include "pipeline.h"
+#include "record.h"
 #include "route.h"
 #include "sink.h"
 #include "source.h"
@@ -444,6 +447,90 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
         source_release(src);
     rig_down(&r);
 #undef OWN_SINKS
+}
+
+/* Whether the record at the head of a sink's queue has the field. */
+static bool head_has(const sink *s, const char *key, const char *val)
+{
+    const record *r = rqueue_peek(&s->q);
+    if (!r)
+        return false;
+    record_field_iter it;
+    log_field         f;
+    record_fields_begin(r, &it);
+    while (record_field_next(&it, &f))
+        if (f.key_len == strlen(key) && memcmp(f.key, key, f.key_len) == 0)
+            return f.val_len == strlen(val) && memcmp(f.val, val, f.val_len) == 0;
+    return false;
+}
+
+/* Rules that cannot be made into a program are still the rules: each
+ * record is run through them as they are written. That is what they then
+ * cost, so it is said, once for the rules that are in force, and no program
+ * is counted as made. Here: more names than a program holds. */
+static void test_rules_no_program_holds_are_run_as_written(void)
+{
+    static char yaml[96 * 1024];
+    size_t      at = (size_t)snprintf(yaml, sizeof(yaml),
+                                      "sinks:\n  - { name: a, type: stdout, path: /dev/null }\n"
+                                      "routes:\n  - { match: {}, sinks: [a] }\n"
+                                      "edit:\n");
+    for (unsigned rule = 0; rule < 66; rule++) {
+        at += (size_t)snprintf(yaml + at, sizeof(yaml) - at, "  - remove: [");
+        for (unsigned k = 0; k < 63; k++)
+            at += (size_t)snprintf(yaml + at, sizeof(yaml) - at, "%sn%u_%u", k ? ", " : "", rule,
+                                   k);
+        at += (size_t)snprintf(yaml + at, sizeof(yaml) - at, "]\n");
+    }
+    /* And one that asks about the pod, so that each file has rules of its
+     * own to be made a program of. */
+    snprintf(yaml + at, sizeof(yaml) - at,
+             "  - match: { namespace: prod }\n    remove: [gone]\n    set: { marked: \"1\" }\n");
+
+    rig r;
+    if (!rig_up(&r, yaml, nullptr))
+        return;
+    sink a;
+    memset(&a, 0, sizeof a);
+    CHECK(sink_init(&a, "a", &keeps, 8, 1u << 20));
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    metric *made = metrics_series(
+        metrics_define("logagent_edit_programs_built_total", METRIC_COUNTER, "", nullptr),
+        nullptr);
+    uint64_t made_was = metric_get(made), warned = log_said_count(LOG_WARN);
+
+    source *src   = source_new("/var/log/pods/prod_api-7d9f_uid-1/app/0.log", 1, 7, 64);
+    source *other = nullptr;
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK(emit_line(r.pipe, src, 10, "{\"msg\":\"one\",\"gone\":\"x\",\"kept\":\"y\"}"));
+        CHECK_U64(rqueue_len(&a.q), 1);
+        CHECK(head_has(&a, "marked", "1"));
+        CHECK(head_has(&a, "kept", "y"));
+        CHECK(!head_has(&a, "gone", "x"));
+        CHECK_U64(metric_get(made), made_was);
+        CHECK_U64(log_said_count(LOG_WARN), warned + 1);
+
+        /* Said for the rules, not for each record of them nor for each
+         * file. */
+        CHECK(emit_line(r.pipe, src, 20, "{\"msg\":\"two\"}"));
+        CHECK_U64(rqueue_len(&a.q), 2);
+        other = source_new("/var/log/pods/prod_web-1_uid-2/web/0.log", 1, 8, 64);
+        CHECK(other != nullptr);
+        if (other) {
+            CHECK(emit_line(r.pipe, other, 10, "{\"msg\":\"three\"}"));
+            CHECK_U64(rqueue_len(&a.q), 3);
+        }
+        CHECK_U64(log_said_count(LOG_WARN), warned + 1);
+        CHECK_U64(metric_get(made), made_was);
+    }
+    sink_destroy(&a);
+    if (other)
+        source_release(other);
+    if (src)
+        source_release(src);
+    rig_down(&r);
 }
 
 static const char *SINKS = "sinks:\n"
@@ -1234,6 +1321,8 @@ void suite_matching(void)
     test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
+    test_run("matching/rules-no-program-holds-are-run-as-written",
+             test_rules_no_program_holds_are_run_as_written);
     test_run("unrouted/needs-a-certain-drop", test_proof_needs_a_certain_drop);
     test_run("unrouted/never-judges-a-record", test_proof_never_judges_a_record_scoped_expression);
     test_run("unrouted/conservative-about-unknown", test_proof_is_conservative_about_unknown_metadata);

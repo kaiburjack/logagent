@@ -60,10 +60,17 @@ bool edit_rule_ready(edit_rule *r, arena *a)
 
 void edit_table_ready(edit_table *t)
 {
-    /* The keys the rules set, each counted once, and no further than tells
-     * the configuration that a record cannot hold them. */
+    /* The fields the rules can add to one record: a set adds one where the
+     * record has none of its name. The names in `set` are those a field
+     * that was set may still go by, so that a second set of one is not a
+     * second field -- until a rename takes the first away under another
+     * name, and the next set of the old one adds again. A removal frees no
+     * room that the set before it did not take. Whether a rule applies to
+     * a record is not known here, so each step is one that may or may not
+     * have been taken. Counted no further than tells the configuration
+     * that a record cannot hold them. */
     const cond_insn *set[PARSE_MAX_FIELDS + 1];
-    uint32_t         sets = 0;
+    uint32_t         sets = 0, adds = 0;
 
     t->needs_meta = false;
     t->per_file   = false;
@@ -73,18 +80,31 @@ void edit_table_ready(edit_table *t)
             t->needs_meta = true;
         if (match_rule_names_pod(&r->match))
             t->per_file = true;
-        for (uint16_t k = 0; k < r->act_count && sets < _Countof(set); k++) {
+        for (uint16_t k = 0; k < r->act_count && adds < _Countof(set); k++) {
             const cond_insn *s = &r->acts[k];
-            if (s->op != EDIT_SET)
+            if (s->op != EDIT_SET && s->op != EDIT_RENAME)
                 continue;
             uint32_t at = 0;
             while (at < sets && !(set[at]->n == s->n && mem_eq(set[at]->key, s->key, s->n)))
                 at++;
-            if (at == sets)
-                set[sets++] = s;
+            if (s->op == EDIT_SET) {
+                if (at == sets) {
+                    set[sets++] = s;
+                    adds++;
+                }
+                continue;
+            }
+            /* Renamed to a name a set field goes by already, it takes that
+             * one's place and the count is what it was. */
+            const edit_text *to   = s->arg;
+            bool             held = false;
+            for (uint32_t j = 0; j < sets && !held; j++)
+                held = set[j]->n == to->len && mem_eq(set[j]->key, to->s, to->len);
+            if (at < sets && !held)
+                set[at] = set[--sets];
         }
     }
-    t->adds = sets;
+    t->adds = adds;
 }
 
 /* What is known of a record at a step (see "knowledge" below): one thing

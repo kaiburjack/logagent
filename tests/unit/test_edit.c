@@ -246,7 +246,7 @@ static void test_remove_rename_set(void)
 {
     must_load("edit:\n"
               "  - remove: [trace, \"debug_*\"]\n"
-              "    rename: { lvl: level }\n"
+              "    rename: { usr: user }\n"
               "    set: { team: payments }\n");
     program(&KNOWN);
 
@@ -254,13 +254,13 @@ static void test_remove_rename_set(void)
     put(&r, "a", "1");
     put(&r, "trace", "t");
     put(&r, "debug_x", "x");
-    put(&r, "lvl", "warn");
+    put(&r, "usr", "ann");
     put(&r, "debug_y", "y");
     put(&r, "z", "9");
     run(&r);
     /* The fields that are left keep their order, a renamed one its place,
      * and one that was not there is put at the end. */
-    CHECK_STR(shown(&r), "a=1 level=warn z=9 team=payments");
+    CHECK_STR(shown(&r), "a=1 user=ann z=9 team=payments");
     CHECK_U64(r.changes, 5);
     CHECK(r.plain);
 
@@ -281,18 +281,18 @@ static void test_remove_rename_set(void)
 static void test_one_field_a_key(void)
 {
     must_load("edit:\n"
-              "  - rename: { lvl: level }\n"
+              "  - rename: { usr: user }\n"
               "    set: { env: live }\n");
     program(&KNOWN);
 
     rec r = saying("m");
-    put(&r, "level", "info");
+    put(&r, "user", "bob");
     put(&r, "env", "dev");
-    put(&r, "lvl", "warn");
+    put(&r, "usr", "ann");
     run(&r);
     /* The renamed field is the one under the name; the one that had it is
      * gone. A field that is set keeps its place and has the value. */
-    CHECK_STR(shown(&r), "env=live level=warn");
+    CHECK_STR(shown(&r), "env=live user=ann");
     CHECK_U64(r.changes, 2);
 }
 
@@ -700,6 +700,89 @@ static void test_refused(void)
         at += (size_t)snprintf(many + at, sizeof(many) - at, "%sa%u", i ? ", " : "", i);
     snprintf(many + at, sizeof(many) - at, "]\n");
     refused(many, "write a second rule");
+}
+
+/* A rule that could do nothing, or other than it reads, is refused when
+ * the file is read. */
+static void test_rules_that_cannot_do_what_they_say(void)
+{
+    /* What the parser takes as a record's severity, its time or its message
+     * is never a field: a rule that removes or renames one would find none. */
+    refused("edit:\n  - rename: { lvl: level }\n", "parse.json.severity_keys");
+    refused("edit:\n  - remove: [severity]\n", "parse.json.severity_keys");
+    refused("edit:\n  - remove: [ts]\n", "parse.json.time_keys");
+    refused("edit:\n  - remove: [a, msg]\n", "parse.json.message_keys");
+    refused("parse:\n  json:\n    severity_keys: [sev]\nedit:\n  - remove: [sev]\n",
+            "parse.json.severity_keys");
+    /* A name the rules give a field is one, whatever the parser calls it;
+     * a pattern is over whatever fields there are; and a key the lists do
+     * not have is a field like any other. */
+    CHECK(load("edit:\n  - set: { level: high }\n  - remove: [level]\n"));
+    CHECK(load("edit:\n  - rename: { sev: level }\n  - rename: { level: lev }\n"));
+    CHECK(load("edit:\n  - remove: [\"l*\"]\n"));
+    CHECK(load("parse:\n  json:\n    severity_keys: [sev]\nedit:\n  - rename: { lvl: rank }\n"));
+
+    /* A name is as long as a key lifted out of a line can be, with nothing
+     * in it a terminal would act on: for what is removed and what is
+     * renamed as for what a field is called. */
+    char text[1024], long_name[PARSE_MAX_KEY_BYTES + 2];
+    memset(long_name, 'k', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    snprintf(text, sizeof(text), "edit:\n  - remove: [%s]\n", long_name);
+    refused(text, "1 to 128 bytes");
+    snprintf(text, sizeof(text), "edit:\n  - rename: { %s: b }\n", long_name);
+    refused(text, "1 to 128 bytes");
+    refused("edit:\n  - remove: [\"a\\tb\"]\n", "1 to 128 bytes");
+    refused("edit:\n  - rename: { \"a\\tb\": c }\n", "1 to 128 bytes");
+    long_name[PARSE_MAX_KEY_BYTES] = '\0';
+    snprintf(text, sizeof(text), "edit:\n  - remove: [%s]\n  - rename: { %s: b }\n", long_name,
+             long_name);
+    CHECK(load(text));
+
+    /* Renames of one rule are made in the order written, and a value that
+     * comes back to the name it had has moved nothing, at the cost of what
+     * the names between held. */
+    refused("edit:\n  - rename: { a: b, b: a }\n", "back to the name it had");
+    refused("edit:\n  - rename: { a: b, x: y, b: c, c: a }\n", "back to the name it had");
+    CHECK(load("edit:\n  - rename: { a: b, b: c }\n"));
+    CHECK(load("edit:\n  - rename: { a: b, c: a }\n"));
+    CHECK(load("edit:\n  - rename: { a: spare, b: a, spare: b }\n"));
+    CHECK(load("edit:\n  - rename: { a: b }\n  - rename: { b: a }\n"));
+
+    /* Room for what the rules add, however a name comes to be free again. */
+    refused("parse:\n  json:\n    max_fields: 127\n"
+            "edit:\n  - set: { a: \"1\" }\n  - rename: { a: b }\n  - set: { a: \"2\" }\n",
+            "a record holds");
+    CHECK(load("parse:\n  json:\n    max_fields: 126\n"
+               "edit:\n  - set: { a: \"1\" }\n  - rename: { a: b }\n  - set: { a: \"2\" }\n"));
+    CHECK(load("parse:\n  json:\n    max_fields: 127\n"
+               "edit:\n  - set: { a: \"1\" }\n  - remove: [a]\n  - set: { a: \"2\" }\n"));
+    /* Renamed onto a field that was set, it takes that one's place. */
+    CHECK(load("parse:\n  json:\n    max_fields: 126\n"
+               "edit:\n  - set: { a: \"1\", b: \"2\" }\n  - rename: { a: b }\n"
+               "  - set: { a: \"3\" }\n"));
+    refused("parse:\n  json:\n    max_fields: 127\n"
+            "edit:\n  - set: { a: \"1\", b: \"2\" }\n  - rename: { a: b }\n"
+            "  - set: { a: \"3\" }\n",
+            "a record holds");
+}
+
+/* And the record the count is for: as many fields as a line may have, and
+ * every set of the rules finds room. */
+static void test_a_set_always_finds_room(void)
+{
+    must_load("parse:\n  json:\n    max_fields: 126\n"
+              "edit:\n  - set: { a: \"1\" }\n  - rename: { a: b }\n  - set: { a: \"2\" }\n");
+    program(&KNOWN);
+    rec r = saying("m");
+    char key[126][8];
+    for (unsigned i = 0; i < 126; i++) {
+        snprintf(key[i], sizeof(key[i]), "f%u", i);
+        put(&r, key[i], "v");
+    }
+    run(&r);
+    const char *all = shown(&r);
+    CHECK(strstr(all, " b=1 a=2") != nullptr);
 }
 
 static void test_needs_the_pods(void)
@@ -3505,6 +3588,8 @@ void suite_edit(void)
     test_run("edit/a-pod-not-known-yet", test_a_pod_not_known_yet);
     test_run("edit/the-pod-is-asked-once", test_the_pod_is_asked_once);
     test_run("edit/refused", test_refused);
+    test_run("edit/rules-that-cannot-do-what-they-say", test_rules_that_cannot_do_what_they_say);
+    test_run("edit/a-set-always-finds-room", test_a_set_always_finds_room);
     test_run("edit/needs-the-pods", test_needs_the_pods);
     test_run("edit/rules-of-no-pod-are-one-program", test_rules_of_no_pod_are_one_program);
     test_run("edit/a-program-says-whether-it-asked-the-cache",
