@@ -11,10 +11,25 @@
 # Jobs of short-lived pods, deleted as soon as they finish, are made by
 # chaos.py as it goes. Every pod writes its ledger to /var/lib/chaos-ledger
 # on its node.
+#
+# The check counts what reached Elasticsearch, so the namespace sends its
+# lines there itself: a namespace default, which outranks a cluster-wide
+# LogConfig and the ConfigMap's own routes. The agents' ConfigMap has to
+# define the sinks it names; without an `es` the agents leave it out, and
+# chaos.py setup stops when nothing arrives.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: chaos
+---
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: default
+  namespace: chaos
+spec:
+  routes:
+    - sinks: [es, loki]
 ---
 apiVersion: apps/v1
 kind: Deployment

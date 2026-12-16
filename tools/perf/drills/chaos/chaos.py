@@ -7,9 +7,10 @@ then a count of what reached Elasticsearch against what was written.
     python3 tools/perf/drills/chaos/chaos.py setup | run | finish | check | teardown
 
 Runs on the workstation: it drives kubectl (context kind-logagent) and podman
-(the kind nodes are podman containers). The agents' configuration has to route
-the chaos namespace to an elasticsearch sink with index "logs-k8s-%{namespace}";
-setup stops when nothing arrives there. Everything it does and sees goes to
+(the kind nodes are podman containers). workload.yaml routes the chaos
+namespace to the sinks `es` and `loki`, which the agents' ConfigMap has to
+define, `es` as an elasticsearch sink with index "logs-k8s-%{namespace}"; setup
+stops when nothing arrives there. Everything it does and sees goes to
 tools/perf/data/chaos/<stamp>/ (--out names another): events.jsonl, one line
 per action with its start and end, and report.json from the check. --only
 a_node_kill,a_agent_kill limits the actions; --no-cluster-restart leaves out
@@ -595,8 +596,10 @@ def setup():
                 pass
             if now() > deadline:
                 sys.exit(f'nothing of the chaos namespace reached the Elasticsearch index {INDEX} '
-                         'in three minutes: the agents\' configuration has to route that '
-                         'namespace to an elasticsearch sink with index "logs-k8s-%{namespace}"')
+                         'in three minutes: the agents\' ConfigMap has to define the sink `es` '
+                         'that workload.yaml routes to, an elasticsearch sink with index '
+                         '"logs-k8s-%{namespace}" (kubectl get logconfig -n chaos says whether '
+                         'the route was accepted)')
             time.sleep(5)
     event('setup')
 
@@ -763,7 +766,8 @@ def check():
                      another reason (the kubelet removed or compressed the
                      file): the agent may or may not have had its chance --
                      see the events
-    A document without labels.run is garbled."""
+    A document without labels.run is garbled, but for the agent's termination
+    records, which are counted as termination_records."""
     events = [json.loads(l) for l in open(os.path.join(OUT, 'events.jsonl'))]
     led = ledgers()
     disk = on_disk()
@@ -825,9 +829,15 @@ def check():
         # that line's head: what the disk kept of it, shipped as it is.
         cut_files = {c['file'] for e in events if e.get('action') == 'a_node_power_loss'
                      for c in e.get('cuts', [])}
+        # The agent's own record of how an instance ended carries no seq, and
+        # is not a line of the generator's.
+        ended = {'match': {'labels.event': 'container_terminated'}}
+        report['termination_records'] = es_request('POST', f'/{INDEX}/_count', {
+            'query': {'bool': {'must_not': {'exists': {'field': 'labels.run'}},
+                               'filter': ended}}})['count']
         g = es_request('POST', f'/{INDEX}/_search', {
             'size': 1000, '_source': ['message', 'log.file.path', 'kubernetes.pod.name'],
-            'query': {'bool': {'must_not': {'exists': {'field': 'labels.run'}}}}})
+            'query': {'bool': {'must_not': [{'exists': {'field': 'labels.run'}}, ended]}}})
         hits = [h['_source'] for h in g['hits']['hits']]
         report['garbled_cut'] = sum(1 for h in hits if h.get('log.file.path') in cut_files)
         report['garbled'] = g['hits']['total']['value'] - report['garbled_cut']
@@ -861,7 +871,8 @@ def check():
         json.dump(report, f, indent=1, sort_keys=True)
     summary = {k: report[k] for k in ('runs', 'written', 'docs', 'on_disk_lost_total', 'cut_total',
                                       'died_with_node_total', 'not_on_disk_total', 'duplicates',
-                                      'garbled', 'garbled_cut', 'agent_counters')}
+                                      'garbled', 'garbled_cut', 'termination_records',
+                                      'agent_counters')}
     for k in ('on_disk_lost', 'not_on_disk'):
         summary[k + '_runs'] = len(report[k])
     event('check', **summary)
