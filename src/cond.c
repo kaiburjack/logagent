@@ -83,24 +83,24 @@ bool cond_match_make(cond_match *cm, arena *a, const match_rule *m)
             .absent   = m->field.negated,
         };
         if (m->field.value) {
-            if (!glob_plan_make(&cm->field_glob, a, m->field.value))
+            glob_plan *plan = arena_alloc(a, sizeof(*plan));
+            if (!plan || !glob_plan_make(plan, a, m->field.value))
                 return false;
             /* A pattern every value matches asks only whether there is one. */
-            if (cm->field_glob.kind != GLOB_PLAN_ALL) {
+            if (plan->kind != GLOB_PLAN_ALL) {
                 cm->field.is     = COND_IS_GLOB;
-                cm->field.u.glob = &cm->field_glob;
+                cm->field.u.glob = plan;
             }
         }
         cm->has_field = true;
     }
 
     if (m->message) {
-        if (!glob_plan_make(&cm->message_glob, a, m->message))
+        glob_plan *plan = arena_alloc(a, sizeof(*plan));
+        if (!plan || !glob_plan_make(plan, a, m->message))
             return false;
-        if (cm->message_glob.kind != GLOB_PLAN_ALL) {
-            cm->message = (cond_leaf){ .on     = COND_ON_MSG,
-                                       .is     = COND_IS_GLOB,
-                                       .u.glob = &cm->message_glob };
+        if (plan->kind != GLOB_PLAN_ALL) {
+            cm->message     = (cond_leaf){ .on = COND_ON_MSG, .is = COND_IS_GLOB, .u.glob = plan };
             cm->has_message = true;
         }
     }

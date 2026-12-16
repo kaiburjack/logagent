@@ -555,6 +555,107 @@ static void test_a_foreign_sink_leaves_out_its_edit_rules(void)
     config_free(base);
 }
 
+/* A pod the rules below ask nothing of. */
+static bool any_pod(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return true;
+}
+
+/* The fields of a record, after the edit rules, as "key=value ...". */
+static const char *fields_shown(const log_field *f, uint32_t n)
+{
+    static char out[512];
+    size_t      at = 0;
+    out[0]         = '\0';
+    for (uint32_t i = 0; i < n && at + 1 < sizeof(out); i++)
+        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s=%.*s", i ? " " : "",
+                               (int)f[i].key_len, f[i].key, (int)f[i].val_len, f[i].val);
+    return out;
+}
+
+/* One record through the file's program, or through the rules as written. */
+static const char *edited(const edit_table *t, bool written, const char *msg, const char *kind)
+{
+    static pod_identity id   = { (char *)"shop", (char *)"web-0", (char *)"u", (char *)"app" };
+    static edit_work    work = { 0 };
+    pod_meta            meta = { .known = any_pod };
+    log_field           f[PARSE_MAX_FIELDS];
+    f[0]             = (log_field){ "kind", 4, kind, (uint32_t)strlen(kind) };
+    f[1]             = (log_field){ "card", 4, "1", 1 };
+    route_input in   = { .id          = &id,
+                         .stream      = LOG_STREAM_STDOUT,
+                         .severity    = LOG_SEV_INFO,
+                         .fields      = f,
+                         .field_count = 2,
+                         .msg         = msg,
+                         .msg_len     = strlen(msg) };
+    bool        plain = true;
+    if (written) {
+        edit_apply(t, &meta, &in, f, PARSE_MAX_FIELDS, &plain);
+    } else {
+        uint16_t trial = 0, steps = edit_program(t, &id, &meta, &work);
+        CHECK(steps > 1);
+        if (steps > 1)
+            edit_run(work.prog, &in, f, PARSE_MAX_FIELDS, &plain, &trial);
+    }
+    return fields_shown(f, in.field_count);
+}
+
+/* The rules after a resource that is left out move up in the table, and
+ * each keeps its own patterns: a record meets the program made of them as
+ * it meets the rules as they are written. */
+static void test_edit_rules_after_one_left_out_keep_their_patterns(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: ops/typo\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: ops}\n"
+                                "    sinks: [elsewhere]\n"
+                                "edit:\n"
+                                "  - origin: ops/typo\n"
+                                "    match: {namespace: ops}\n"
+                                "    set: {ops: \"1\"}\n"
+                                "  - origin: shop/pay\n"
+                                "    match: {field: \"kind=pay*\"}\n"
+                                "    remove: [card]\n"
+                                "  - origin: shop/ship\n"
+                                "    match: {field: \"kind=ship*\"}\n"
+                                "    set: {carrier: dhl}\n"
+                                "  - origin: shop/refund\n"
+                                "    match: {message: \"*refund*\"}\n"
+                                "    set: {refund: \"1\"}\n"
+                                "  - origin: shop/resend\n"
+                                "    match: {message: \"*resend*\"}\n"
+                                "    set: {resend: \"1\"}\n");
+    CHECK(d != nullptr);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "did not parse: %s", g_err);
+        config_free(base);
+        return;
+    }
+    const edit_table *t = config_logconfig_edit(d);
+    CHECK_U64(t ? t->count : 99, 4);
+    if (t && t->count == 4) {
+        for (int written = 0; written < 2; written++) {
+            CHECK_STR(edited(t, written, "paid", "payment"), "kind=payment");
+            CHECK_STR(edited(t, written, "sent", "shipping"),
+                      "kind=shipping card=1 carrier=dhl");
+            CHECK_STR(edited(t, written, "a refund", "x"), "kind=x card=1 refund=1");
+            CHECK_STR(edited(t, written, "a resend", "x"), "kind=x card=1 resend=1");
+        }
+    }
+    config_logconfig_free(d);
+    config_free(base);
+}
+
 /* What the rules can add to a record, the ConfigMap's and the resources'
  * together, has to fit beside what a line can have lifted, and a value
  * they set has to be one a line could have. A resource whose edit rules
@@ -797,6 +898,8 @@ void suite_logconfig(void)
     test_run("logconfig/edit-rules-bind-with-their-origin", test_edit_rules_bind_with_their_origin);
     test_run("logconfig/a-foreign-sink-leaves-out-its-edit-rules",
              test_a_foreign_sink_leaves_out_its_edit_rules);
+    test_run("edit rules after one left out keep their patterns",
+             test_edit_rules_after_one_left_out_keep_their_patterns);
     test_run("logconfig/edit-rules-past-a-records-room-are-left-out",
              test_edit_rules_past_a_records_room_are_left_out);
     test_run("logconfig/outlives-the-configuration", test_the_document_outlives_the_configuration);

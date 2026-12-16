@@ -109,11 +109,12 @@ typedef struct {
 } cond_leaf;
 
 /* What a match block says of a record itself -- stream, min_severity, field
- * and message -- as leaves, made once from the rule. */
+ * and message -- as leaves, made once from the rule. Its patterns are in the
+ * arena it was made from, not in it: a rule holding one by value is moved,
+ * and copied into other tables, and each copy asks what the rule asks. */
 typedef struct cond_match {
-    cond_leaf  bits, field, message;
-    glob_plan  field_glob, message_glob;
-    bool       has_bits, has_field, has_message;
+    cond_leaf bits, field, message;
+    bool      has_bits, has_field, has_message;
 } cond_match;
 
 /* False when the memory for a pattern could not be had from `a`. */
