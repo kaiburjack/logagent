@@ -3842,6 +3842,63 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     env_done(&v);
 }
 
+/* The kubelet compresses a rotation between a start's collection of the
+ * positions and its first look at the files: the collection found the
+ * rotation's file and kept its entry at the plain name, and the look finds
+ * only the copy. The entry follows its file into the copy then, as the
+ * collection would have had the kubelet been a moment sooner: what was
+ * read of the file before the stop is not read again, and what was not is
+ * read once -- also when the collection that runs once a minute looks
+ * again. */
+static void test_a_rotation_compressed_as_a_start_looks_is_read_once(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    watcher_checkpoint(v.w);
+
+    /* The file grows and rotates, and the agent is killed before it looks. */
+    append_lines(v.log, "old", 4, 6);
+    char one[400];
+    snprintf(one, sizeof(one), "%s.20261216-100000", v.log);
+    CHECK(rename(v.log, one) == 0);
+    append_lines(v.log, "new", 1, 2);
+
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+    v.nheld = 0;
+    v.cp    = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    checkpoint_gc(v.cp, v.pods);
+    checkpoint_owe_later_copies(v.cp);
+    /* Now, before the first look. */
+    compress_away(one);
+    watcher_config cfg = env_cfg(&v, false);
+    v.w                = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+    CHECK(v.w != nullptr);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    checkpoint_gc(v.cp, v.pods);
+    watcher_scan(v.w);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 3 + 3 + 2);
+    CHECK_U64((uint64_t)count_message(&v, "old-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "old-3"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "old-4"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "old-6"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-2"), 1);
+    CHECK(position_of(&v, "old-6") < position_of(&v, "new-1"));
+
+    env_done(&v);
+}
+
 /* A position made before anything was read of its file has no guard, and
  * takes one at the first write after something was -- also when the file
  * has rotated by then, and its position is only moved from there on. */
@@ -6854,6 +6911,8 @@ void suite_watcher(void)
              test_a_closed_file_is_not_the_next_file_of_its_number);
     test_run("watcher/a-file-not-read-yet-is-found-in-its-copy-by-its-name",
              test_a_file_not_read_yet_is_found_in_its_copy_by_its_name);
+    test_run("watcher/a-rotation-compressed-as-a-start-looks-is-read-once",
+             test_a_rotation_compressed_as_a_start_looks_is_read_once);
     test_run("watcher/a-rotated-files-position-takes-its-guard",
              test_a_rotated_files_position_takes_its_guard);
     test_run("watcher/what-is-let-go-is-counted-once", test_what_is_let_go_is_counted_once);

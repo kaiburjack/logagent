@@ -1579,6 +1579,19 @@ void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
     plain[len - 3] = '\0';
     if (access(plain, F_OK) == 0)
         return;
+    /* Gone, and its entry still at its name: the start's collection found
+     * the file, and the kubelet compressed it before this first look. The
+     * entry follows it into the copy here, as that collection would have
+     * had the kubelet been a moment sooner. */
+    for (uint32_t i = 0; i < cp->count; i++) {
+        if (strcmp(cp->entries[i].path, plain) != 0)
+            continue;
+        if (followed_to_its_copy(cp, i) != FOLLOW_NOT) {
+            cp->dirty = true;
+            return;
+        }
+        break;
+    }
     bool unread = cp->unknown || cp->records_copies;
     if (!insert(cp, dev, ino, birth, 0, path, !unread))
         return;
