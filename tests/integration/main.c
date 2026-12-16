@@ -14820,6 +14820,58 @@ static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
     env_done(&e);
 }
 
+/* A configuration file changed while the agent starts is applied. The file
+ * is read first and watched once the agent runs, and between the two the
+ * agent waits: for the positions, for the pods to be listed -- here a
+ * control plane that does not answer, for a startup_grace -- and through its
+ * first scan. A ConfigMap updated in that stretch is seen by neither the
+ * read nor the watch, and unapplied it stays until its next change: the
+ * file is looked at once more when the watch is there. */
+static void scenario_a_config_changed_while_starting_is_applied(void)
+{
+    env e;
+    env_init(&e);
+    int  nobody = next_port();
+    char two[PATH_MAX];
+    snprintf(two, sizeof(two), "%s/two.out", e.root);
+#define STARTING_CONFIG                              \
+    "enrich:\n"                                      \
+    "  kubernetes:\n"                                \
+    "    enabled: true\n"                            \
+    "    source: control_plane\n"                    \
+    "    startup_grace: 4s\n"                        \
+    "    control_plane:\n"                           \
+    "      endpoint: \"127.0.0.1:%d\"\n"             \
+    "sinks:\n"                                       \
+    "  - { name: out, type: stdout, path: \"%s\" }\n"
+    env_config(&e, STARTING_CONFIG "routes:\n  - { match: {}, sinks: [out] }\n", nobody, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    e.port = next_port();
+    snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-c", e.config,     (char *)"-d", e.pods,
+        (char *)"-p",     e.positions,  (char *)"-a", e.addr,       (char *)"-l",
+        (char *)"info",   nullptr,
+    };
+    CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
+    /* Said once the file is read; the wait for the pods is what follows. */
+    CHECK(agent_logged(&e, "starting (config:", 10000));
+    env_config(&e,
+               STARTING_CONFIG "  - { name: two, type: stdout, path: \"%s\" }\n"
+                               "routes:\n  - { match: {}, sinks: [out, two] }\n",
+               nobody, e.out, two);
+
+    CHECK(it_wait_port(e.port, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 15000));
+    unsigned long long queued = 1;
+    CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"two\"}", &queued));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+#undef STARTING_CONFIG
+    env_done(&e);
+}
+
 /* A SIGTERM while the agent waits for its first pod metadata -- up to
  * enrich.kubernetes.startup_grace, here a control plane that does not
  * answer -- ends the wait: the kubelet's grace period runs from the signal,
@@ -37309,6 +37361,8 @@ int main(int argc, char **argv)
     test_run("reload lets go of a removed sink that cannot deliver",
              scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
     test_run("sigterm ends the startup wait", scenario_sigterm_ends_the_startup_wait);
+    test_run("a config changed while starting is applied",
+             scenario_a_config_changed_while_starting_is_applied);
     test_run("the probes are answered during the startup wait",
              scenario_the_probes_are_answered_during_the_startup_wait);
     test_run("a freeze does not count against a removed sink",

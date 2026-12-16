@@ -857,6 +857,14 @@ static void setup_config_watch(agent *a)
     log_debug("config: watching %s for changes", dir);
 }
 
+/* Whether the configuration file is another than the one this process
+ * started from: one changed, or put there, since it was read. */
+static bool config_moved_on(const agent *a)
+{
+    return a->config_from_file ? config_file_differs(a->cfg, a->config_path)
+                               : access(a->config_path, R_OK) == 0;
+}
+
 /* ----------------------------------------------------------------- sinks -- */
 
 static sink *make_sink(agent *a, const sink_config *sc)
@@ -3983,6 +3991,15 @@ int main(int argc, char **argv)
 
     /* On the built-in defaults too: a file that appears is read. */
     setup_config_watch(&a);
+    /* What changed between the reading of the file and the watch on it,
+     * neither has seen: the waits for the positions and for the pods to be
+     * listed lie between the two, and the first scan. A ConfigMap updated
+     * in them would stay unapplied until its next change. */
+    if (config_moved_on(&a)) {
+        log_info("config: %s changed while this agent started; reading it again",
+                 a.config_path);
+        schedule_reload(&a);
+    }
 
     a.checkpoint_timer = loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms,
                                         a.cfg->checkpoint.interval_ms, on_checkpoint_timer, &a);

@@ -614,6 +614,10 @@ config *config_load(const char *path, char *err, size_t errcap);
  * way to read it -- standard output for every record, and no rules. */
 config *config_load_for_reload(const char *path, char *err, size_t errcap);
 
+/* Whether the file at `path` holds other text than the text `c` was read
+ * from. A file that cannot be read says nothing it has changed to. */
+bool config_file_differs(const config *c, const char *path);
+
 /* Parses from memory. Used by the tests and by config_load itself. */
 config *config_parse(const char *text, size_t len, char *err, size_t errcap);
 

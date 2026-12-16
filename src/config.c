@@ -3109,6 +3109,15 @@ config *config_load_for_reload(const char *path, char *err, size_t errcap)
     return c;
 }
 
+bool config_file_differs(const config *c, const char *path)
+{
+    buf  text    = BUF_INIT;
+    bool differs = read_file(path, &text, nullptr, 0) == 0 &&
+                   fnv1a64(text.p ? text.p : "", text.len) != c->text_hash;
+    buf_free(&text);
+    return differs;
+}
+
 config *config_load(const char *path, char *err, size_t errcap)
 {
     buf text = BUF_INIT;
