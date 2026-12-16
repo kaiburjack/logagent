@@ -60,6 +60,24 @@ static constexpr size_t POD_FIELD_VALUE_MAX = 256;
  * pod's label, with the field's name where the label's key goes. */
 #define POD_FIELD_OTLP_PREFIX "k8s.pod.label."
 
+/* The Resource attributes an OTLP sink writes of the pod, its workload and
+ * the cluster, from the OpenTelemetry semantic conventions. Every one of
+ * these is Stable in the registry -- deliberately, because a sink that
+ * emitted a name still under development would have to be changed under the
+ * dashboards built on it. Here for the sink that writes them and for the
+ * configuration, which refuses a resource_attributes entry by one of these
+ * names: a Resource has each attribute once. */
+#define OTLP_RES_K8S_NAMESPACE "k8s.namespace.name"
+#define OTLP_RES_K8S_POD       "k8s.pod.name"
+#define OTLP_RES_K8S_POD_UID   "k8s.pod.uid"
+#define OTLP_RES_K8S_CONTAINER "k8s.container.name"
+#define OTLP_RES_K8S_NODE      "k8s.node.name"
+#define OTLP_RES_K8S_CLUSTER   "k8s.cluster.name"
+#define OTLP_RES_SERVICE_NAME  "service.name"
+#define OTLP_RES_SERVICE_NS    "service.namespace"
+#define OTLP_RES_SERVICE_INST  "service.instance.id"
+#define OTLP_RES_COMPONENT     "k8s.workload.component"
+
 typedef struct pod_field {
     const char     *name;        /* what the records call it */
     label_fallbacks labels;      /* the pod labels to try, in order */

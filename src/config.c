@@ -355,6 +355,20 @@ static const struct {
     { "component", SINK_LABEL_COMPONENT },
 };
 
+uint32_t config_stream_label_names(const sink_config *sc)
+{
+    if (strcmp(sc->type, "loki") != 0)
+        return 0;
+    uint32_t n = (uint32_t)__builtin_popcount(sc->labels) + (sc->cluster ? 1 : 0);
+    /* Loki counts every name but service_name, which it adds itself to a
+     * stream that has none. */
+    for (uint32_t i = 0; i < sc->label_field_count; i++)
+        n += strcmp(sc->label_fields[i], "service_name") != 0;
+    for (uint32_t i = 0; i < sc->static_label_count; i++)
+        n += strcmp(sc->static_labels[i].name, "service_name") != 0;
+    return n;
+}
+
 uint32_t sink_label_bit_named(const char *name)
 {
     for (size_t i = 0; i < _Countof(known); i++) {
@@ -2251,6 +2265,40 @@ static bool bind_sinks(binder *b, yaml_node *root)
                  is_otlp ? "; an otlp sink takes resource_attributes" : "");
             return false;
         }
+        if (s->cluster && is_stdout) {
+            berr(b, item->line,
+                 "%s.cluster is for a loki, an elasticsearch, an otlp or a cloud_logging "
+                 "sink; a stdout sink writes none",
+                 path);
+            return false;
+        }
+        if (is_otlp) {
+            /* A Resource has each attribute once, and which of two a
+             * receiver keeps is its own choice. */
+            static const char *const WRITTEN[] = {
+                OTLP_RES_K8S_NAMESPACE, OTLP_RES_K8S_POD,      OTLP_RES_K8S_POD_UID,
+                OTLP_RES_K8S_CONTAINER, OTLP_RES_K8S_NODE,     OTLP_RES_SERVICE_NAME,
+                OTLP_RES_SERVICE_NS,    OTLP_RES_SERVICE_INST, OTLP_RES_COMPONENT,
+            };
+            for (uint32_t k = 0; k < s->resource_attr_count; k++) {
+                const char *attr = s->resource_attributes[k].name;
+                if (s->cluster && strcmp(attr, OTLP_RES_K8S_CLUSTER) == 0) {
+                    berr(b, item->line,
+                         "%s.resource_attributes: \"%s\" is what %s.cluster is written as; "
+                         "name the cluster once",
+                         path, attr, path);
+                    return false;
+                }
+                for (size_t w = 0; w < _Countof(WRITTEN); w++)
+                    if (strcmp(attr, WRITTEN[w]) == 0) {
+                        berr(b, item->line,
+                             "%s.resource_attributes: \"%s\" is an attribute the sink writes "
+                             "itself, from the pod; a Resource has each once",
+                             path, attr);
+                        return false;
+                    }
+            }
+        }
         if (is_loki || is_es) {
             /* The cluster's name and the static labels are on every record
              * this sink sends, so each is held to what the destination takes
@@ -3005,6 +3053,14 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         yaml_node *tr = in ? yaml_map_get(in, "termination_records") : nullptr;
         berr(&b, tr ? tr->line : 0,
              "input.termination_records needs the pods, and enrich.kubernetes.enabled is false");
+        ok = false;
+    }
+    /* And a pod's fields are read from its labels and annotations. */
+    if (ok && c->enrich.field_count && !c->enrich.kubernetes) {
+        yaml_node *en = yaml_map_get(root, "enrich");
+        yaml_node *f  = en ? yaml_map_get(en, "fields") : nullptr;
+        berr(&b, f ? f->line : 0,
+             "enrich.fields reads the pods, and enrich.kubernetes.enabled is false");
         ok = false;
     }
     if (ok && !settle_keep_first(c)) {

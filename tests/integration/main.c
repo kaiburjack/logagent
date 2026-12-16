@@ -14928,6 +14928,43 @@ static void scenario_a_config_changed_while_starting_is_applied(void)
     env_done(&e);
 }
 
+/* What is allowed and will not work as written is said at the start: a
+ * Loki sink whose streams can carry more label names than Loki takes as it
+ * comes, and pod fields on an agent that has no pods to read them from. */
+static void scenario_a_start_says_what_will_not_work(void)
+{
+    env e;
+    env_init(&e);
+    int nobody = next_port();
+#define NINE_AND_CLUSTER                                                                   \
+    "    type: loki\n"                                                                     \
+    "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"                                  \
+    "    cluster: dev\n"                                                                   \
+    "    labels: [namespace, pod, container, node, stream, pod_uid, app, instance, component]\n"
+    env_config(&e,
+               "enrich:\n"
+               "  fields: { team: team }\n"
+               "sinks:\n"
+               "  - name: few\n" NINE_AND_CLUSTER
+               "    static_labels: { a1: x, a2: x, a3: x, a4: x, a5: x }\n"
+               "  - name: many\n" NINE_AND_CLUSTER
+               "    static_labels: { a1: x, a2: x, a3: x, a4: x, a5: x, a6: x }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [few, many] }\n",
+               nobody, nobody);
+#undef NINE_AND_CLUSTER
+    env_start_config(&e);
+
+    CHECK(agent_logged(&e, "sink many: a stream can carry 16 label names", 5000));
+    CHECK(agent_logged(&e, "Loki takes 15 unless", 1000));
+    /* Fifteen is what Loki takes. */
+    CHECK(!agent_logged(&e, "sink few: a stream can carry", 300));
+    CHECK(agent_logged(&e, "enrich.fields reads the pods' labels and annotations, but", 5000));
+
+    env_stop(&e);
+    env_done(&e);
+}
+
 /* A SIGTERM while the agent waits for its first pod metadata -- up to
  * enrich.kubernetes.startup_grace, here a control plane that does not
  * answer -- ends the wait: the kubelet's grace period runs from the signal,
@@ -37419,6 +37456,7 @@ int main(int argc, char **argv)
     test_run("reload lets go of a removed sink that cannot deliver",
              scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
     test_run("sigterm ends the startup wait", scenario_sigterm_ends_the_startup_wait);
+    test_run("a start says what will not work", scenario_a_start_says_what_will_not_work);
     test_run("a config changed while starting is applied",
              scenario_a_config_changed_while_starting_is_applied);
     test_run("the probes are answered during the startup wait",

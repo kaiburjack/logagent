@@ -89,19 +89,7 @@ static constexpr size_t OTLP_HEADER_LINE_MAX = 16u * 1024u;
  * the batch it travels in. */
 static constexpr int OTLP_ATTR_MAX = 1024;
 
-/* Resource attributes, from the OpenTelemetry semantic conventions. Every one
- * of these is Stable in the registry -- deliberately, because a sink that
- * emitted a name still under development would have to be changed under the
- * dashboards built on it. */
-#define A_K8S_NAMESPACE "k8s.namespace.name"
-#define A_K8S_POD       "k8s.pod.name"
-#define A_K8S_POD_UID   "k8s.pod.uid"
-#define A_K8S_CONTAINER "k8s.container.name"
-#define A_K8S_NODE      "k8s.node.name"
-#define A_K8S_CLUSTER   "k8s.cluster.name"
-#define A_SERVICE_NAME  "service.name"
-#define A_SERVICE_NS    "service.namespace"
-#define A_SERVICE_INST  "service.instance.id"
+/* The Resource attributes are workload.h's OTLP_RES_*. */
 
 /* Record attributes. log.file.path and log.iostream are *record* attributes
  * and not resource ones -- the conventions say so, and they are right: two
@@ -588,12 +576,12 @@ static bool build_resource(otlp_sink *os, const record *r)
 
     buf_reset(b);
 
-    if (PUT_LIT(os, b, F, A_K8S_NAMESPACE, src->pod.namespace_) != 0 ||
-        PUT_LIT(os, b, F, A_K8S_POD, src->pod.pod) != 0 ||
-        PUT_LIT(os, b, F, A_K8S_POD_UID, src->pod.pod_uid) != 0 ||
-        PUT_LIT(os, b, F, A_K8S_CONTAINER, src->pod.container) != 0 ||
-        PUT_LIT(os, b, F, A_K8S_NODE, os->node) != 0 ||
-        PUT_LIT(os, b, F, A_K8S_CLUSTER, os->cluster) != 0)
+    if (PUT_LIT(os, b, F, OTLP_RES_K8S_NAMESPACE, src->pod.namespace_) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_K8S_POD, src->pod.pod) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_K8S_POD_UID, src->pod.pod_uid) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_K8S_CONTAINER, src->pod.container) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_K8S_NODE, os->node) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_K8S_CLUSTER, os->cluster) != 0)
         return false;
 
     /* service.name is what an OTLP backend indexes by, and a record without
@@ -603,14 +591,14 @@ static bool build_resource(otlp_sink *os, const record *r)
     const char *service = src->workload[WL_APP];
     if (!service || !*service)
         service = src->pod.container;
-    if (PUT_LIT(os, b, F, A_SERVICE_NAME, service) != 0 ||
-        PUT_LIT(os, b, F, A_SERVICE_NS, src->pod.namespace_) != 0 ||
-        PUT_LIT(os, b, F, A_SERVICE_INST, src->workload[WL_INSTANCE]) != 0)
+    if (PUT_LIT(os, b, F, OTLP_RES_SERVICE_NAME, service) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_SERVICE_NS, src->pod.namespace_) != 0 ||
+        PUT_LIT(os, b, F, OTLP_RES_SERVICE_INST, src->workload[WL_INSTANCE]) != 0)
         return false;
 
     /* The remaining two workload dimensions travel under their own names --
      * app is already service.name, and instance is service.instance.id. */
-    if (PUT_LIT(os, b, F, "k8s.workload.component", src->workload[WL_COMPONENT]) != 0)
+    if (PUT_LIT(os, b, F, OTLP_RES_COMPONENT, src->workload[WL_COMPONENT]) != 0)
         return false;
 
     /* The pod's own fields (enrich.fields), where the conventions have a

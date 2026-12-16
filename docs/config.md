@@ -670,6 +670,10 @@ for something else: a Loki sink's `static_labels`, a Cloud Logging sink's
 UTF-8 or is a control character goes as an underscore: a label's value has
 neither, an annotation's is whatever was written.
 
+The fields are read from the pods: with `enrich.kubernetes.enabled: false`
+the setting is refused, and an agent that has no node to ask about
+(`$NODE_NAME` unset) says at its start that no record carries them.
+
 The value follows the pod. A pod that is relabelled says the new value from
 the next line on; the lines of a pod that has been deleted keep what it said
 last. The labels and annotations named here are among those a pod with too
@@ -1138,6 +1142,13 @@ most 63 bytes. A name the sink writes already -- one of `labels`' own, `cluster`
 `severity`, a `label_fields` entry -- is refused when the file is read, and so
 is a value Loki would not take: on every record, either would be every push
 refused. Together they may take 192 bytes of a stream's label set.
+
+Loki takes 15 label names on a stream unless its
+`max_label_names_per_series` says another number, and refuses every push
+that holds a stream with more. `labels`, `label_fields`, `cluster` and
+`static_labels` can come to 22 between them; a sink whose streams can carry
+more than 15 says so in a warning when it is made, and is not refused: the
+limit is the server's. `service_name` is the one name Loki does not count.
 
 ### A tenant per namespace
 
@@ -2202,6 +2213,10 @@ The `Resource` — what is true of the file:
 | `k8s.workload.component` | the pod's `component` label |
 | `k8s.pod.label.<name>` | each of `enrich.fields` the pod has a value for |
 | whatever `resource_attributes` lists | you |
+
+A Resource has each attribute once. A `resource_attributes` entry by one of
+the names above is refused when the file is read -- `k8s.cluster.name` only
+beside `cluster`, which is the same attribute said twice.
 
 The `LogRecord` — what is true of the line:
 

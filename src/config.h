@@ -243,6 +243,11 @@ typedef struct {
     bool        lift_nulls;
 } sink_config;
 
+/* How many label names a stream of this sink carries, for a loki sink; 0
+ * for another. Loki refuses a push in which a stream has more than its
+ * max_label_names_per_series. */
+uint32_t config_stream_label_names(const sink_config *sc);
+
 typedef struct {
     match_rule     match;
     multiline_rule rule;

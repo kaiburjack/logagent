@@ -1002,6 +1002,23 @@ static void warn_inflight(const config *cfg, const sink_config *sc)
                  allowed / batch, sc->batches_in_flight);
 }
 
+/* Allowed too, and the server's to say: Loki takes 15 label names on a
+ * stream unless its max_label_names_per_series says another number, and
+ * refuses the whole push that holds a stream with more. A sink's labels,
+ * label_fields, cluster and static_labels can come to 22. */
+static constexpr uint32_t LOKI_STOCK_LABEL_NAMES = 15;
+
+static void warn_label_names(const sink_config *sc)
+{
+    uint32_t names = config_stream_label_names(sc);
+    if (names > LOKI_STOCK_LABEL_NAMES)
+        log_warn("sink %s: a stream can carry %u label names (labels, label_fields, cluster "
+                 "and static_labels together), and Loki takes %u unless its "
+                 "max_label_names_per_series is raised: it refuses every push that holds a "
+                 "stream with more",
+                 sc->name, names, LOKI_STOCK_LABEL_NAMES);
+}
+
 static bool build_sinks(agent *a)
 {
     for (uint32_t i = 0; i < a->cfg->sink_count; i++) {
@@ -1010,6 +1027,7 @@ static bool build_sinks(agent *a)
             return false;
         a->sinks[a->sink_count++] = s;
         warn_inflight(a->cfg, &a->cfg->sinks[i]);
+        warn_label_names(&a->cfg->sinks[i]);
     }
     return true;
 }
@@ -1303,6 +1321,7 @@ static bool commit_sinks(agent *a, const config *old, sink_plan *p)
         if (!p->what[j])
             log_info("sink %s: added", sinks[j]->name);
         warn_inflight(next, &next->sinks[j]);
+        warn_label_names(&next->sinks[j]);
     }
 
     for (uint32_t i = 0; i < old->sink_count; i++) {
@@ -3974,6 +3993,10 @@ int main(int argc, char **argv)
                  "not available (enrich.kubernetes is off, or $NODE_NAME is unset): affected "
                  "files are held unread (see logagent_files_deferred) and routing rules that "
                  "need metadata will not match");
+    if (a.cfg->enrich.field_count && !pipeline_has_pod_metadata(a.pipe))
+        log_warn("enrich.fields reads the pods' labels and annotations, but pod metadata is not "
+                 "available ($NODE_NAME is unset): no record carries those fields, and a sink "
+                 "that takes its tenant from one sends every record under its tenant");
 
     watcher_config wcfg;
     watcher_config_from(&a, a.cfg, &wcfg);

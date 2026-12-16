@@ -1270,6 +1270,72 @@ static unsigned kept_names(const config *c)
     return n;
 }
 
+/* A setting that could do nothing, or would say one thing twice, is refused
+ * when the file is read: none is taken and then left out. */
+static void test_settings_that_cannot_do_what_they_say(void)
+{
+    /* A pod's fields are read from the pods, and with them a Loki sink's
+     * tenant_from. */
+    reject("enrich:\n  kubernetes: { enabled: false }\n  fields: { team: team }\n",
+           "enrich.kubernetes.enabled is false");
+    reject("enrich:\n  kubernetes: { enabled: false }\n  fields: { team: team }\n"
+           "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\", tenant: t, "
+           "tenant_from: team }\n",
+           "enrich.kubernetes.enabled is false");
+
+    /* A stdout sink writes no cluster. */
+    reject("sinks:\n  - { name: out, type: stdout, cluster: prod }\n",
+           "cluster is for");
+
+    /* An OTLP Resource has each attribute once: what the sink writes of the
+     * pod, of the workload and of the cluster is not also to be given. */
+    static const char *const WRITTEN[] = {
+        "k8s.namespace.name", "k8s.pod.name",      "k8s.pod.uid",         "k8s.container.name",
+        "k8s.node.name",      "service.name",      "service.namespace",   "service.instance.id",
+        "k8s.workload.component",
+    };
+    for (size_t i = 0; i < _Countof(WRITTEN); i++) {
+        char yaml[512];
+        snprintf(yaml, sizeof(yaml),
+                 "sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", "
+                 "resource_attributes: { \"%s\": \"mine\" } }\n",
+                 WRITTEN[i]);
+        reject(yaml, WRITTEN[i]);
+    }
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", cluster: prod, "
+           "resource_attributes: { \"k8s.cluster.name\": \"prod\" } }\n",
+           "k8s.cluster.name");
+    /* Without `cluster` the attribute is how a cluster is named there, and
+     * what else is true of all of it is the operator's to name. */
+    config *c = load("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", "
+                     "resource_attributes: { \"k8s.cluster.name\": \"prod\", "
+                     "\"deployment.environment.name\": \"live\" } }\n"
+                     "routes:\n  - { match: {}, sinks: [o] }\n");
+    CHECK(c != nullptr);
+    config_free(c);
+
+    /* The names a Loki stream of a sink carries, for whoever compares them
+     * with what the server takes. */
+    c = load("enrich:\n  fields: { team: team, tier: tier }\n"
+             "sinks:\n"
+             "  - name: l\n"
+             "    type: loki\n"
+             "    url: \"http://x:3100/p\"\n"
+             "    cluster: prod\n"
+             "    labels: [namespace, pod, container, stream]\n"
+             "    label_fields: [team, tier, status]\n"
+             "    static_labels: { env: live, region: eu, service_name: logs }\n"
+             "  - { name: e, type: elasticsearch, url: \"http://es:9200\", index: logs }\n"
+             "routes:\n  - { match: {}, sinks: [l, e] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        /* service_name is the one Loki does not count. */
+        CHECK_U64(config_stream_label_names(&c->sinks[0]), 4 + 3 + 1 + 2);
+        CHECK_U64(config_stream_label_names(&c->sinks[1]), 0);
+        config_free(c);
+    }
+}
+
 static void test_enrich_fields(void)
 {
     config *c = config_defaults();
@@ -2988,6 +3054,8 @@ void suite_config(void)
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/static-labels", test_static_labels);
     test_run("config/enrich-fields", test_enrich_fields);
+    test_run("config/settings-that-cannot-do-what-they-say",
+             test_settings_that_cannot_do_what_they_say);
     test_run("config/namespace-labels", test_namespace_labels);
     test_run("config/loki-tenant-from", test_loki_tenant_from);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
