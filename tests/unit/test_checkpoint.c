@@ -456,6 +456,7 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
 }
 
 static uint64_t unlabelled(const char *name, metric_kind kind);
+static void     fresh_copy_texts(void);
 
 /* Writes that failed, under one cause and under any. */
 static uint64_t write_failures(const char *cause)
@@ -943,6 +944,7 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
     scratch_path(path, sizeof(path));
 
     for (int round = 0; round < 3; round++) {
+        fresh_copy_texts();
         checkpoint *cp = checkpoint_open(path);
         CHECK(cp != nullptr);
         if (!cp)
@@ -1042,9 +1044,9 @@ static uint64_t owed_from(const checkpoint *cp, const char *path)
     return off;
 }
 
-/* Their lines stamped with the second the suite starts in, by stamp_now():
- * a line is written after the file it is in was made, and a copy whose line
- * at a guard says otherwise is not that file's. */
+/* Their lines stamped with the moment a case writes them, by
+ * fresh_copy_texts(): a line is written after the file it is in was made,
+ * and a copy whose line at a guard says otherwise is not that file's. */
 static char COPY_TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
                           "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
 /* A rotation that began as that one did, and went on. */
@@ -1052,16 +1054,25 @@ static char COPY_LONGER[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":15
                             "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n"
                             "2026-12-12T16:01:03.000000003Z stdout F {\"seq\":153882}\n";
 
-/* The second of every line's stamp in `text` made the current one. */
-static void stamp_now(char *text)
+/* Every line's stamp in `text` made `stamp`, but for its last digit. */
+static void stamp_lines(char *text, const char *stamp)
 {
-    time_t    now = time(nullptr);
-    struct tm tm;
-    gmtime_r(&now, &tm);
-    char second[20];
-    strftime(second, sizeof(second), "%Y-%m-%dT%H:%M:%S", &tm);
     for (char *line = text; *line; line = strchr(line, '\n') + 1)
-        memcpy(line, second, 19);
+        memcpy(line, stamp, 28);
+}
+
+/* COPY_TEXT and COPY_LONGER stamped now, alike as far as the first goes. */
+static void fresh_copy_texts(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    struct tm tm;
+    gmtime_r(&now.tv_sec, &tm);
+    char stamp[40];
+    size_t n = strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+    snprintf(stamp + n, sizeof(stamp) - n, ".%08ld", now.tv_nsec / 10);
+    stamp_lines(COPY_TEXT, stamp);
+    stamp_lines(COPY_LONGER, stamp);
 }
 
 /* A file read to its end, then compressed by the kubelet and removed: its
@@ -1076,6 +1087,7 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
 {
     uint64_t len = sizeof(COPY_TEXT) - 1;
     for (int round = 0; round < 3; round++) {
+        fresh_copy_texts();
         char dir[] = "/tmp/logagent-test-cp-read-XXXXXX";
         CHECK(mkdtemp(dir) != nullptr);
         char log[600], gz[700], decoy[8][700], path[512];
@@ -1161,6 +1173,7 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
 static void test_a_mark_follows_its_file_into_the_copy(void)
 {
     for (int round = 0; round < 3; round++) {
+        fresh_copy_texts();
         char dir[] = "/tmp/logagent-test-cp-mark-XXXXXX";
         CHECK(mkdtemp(dir) != nullptr);
         char log[600], gz[700], path[512];
@@ -1462,6 +1475,7 @@ static void test_a_copy_named_by_its_entry_is_not_taken_by_another(void)
  * stopped it: what it owes was read before they did, and is in the copy. */
 static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
 {
+    fresh_copy_texts();
     uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
     for (int round = 0; round < 2; round++) {
         char dir[] = "/tmp/logagent-test-cp-stopped-XXXXXX";
@@ -1509,6 +1523,7 @@ static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
  * with the file. */
 static void test_a_stop_takes_the_guard_its_copy_is_told_by(void)
 {
+    fresh_copy_texts();
     uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
     for (int round = 0; round < 2; round++) {
         char dir[] = "/tmp/logagent-test-cp-guarded-XXXXXX";
@@ -1584,6 +1599,7 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
         { "something that is no positions file\n", false, true },
     };
     for (size_t k = 0; k < sizeof(CASES) / sizeof(CASES[0]); k++) {
+        fresh_copy_texts();
         char dir[] = "/tmp/logagent-test-cp-found-XXXXXX";
         CHECK(mkdtemp(dir) != nullptr);
         char plain[600], gz[700], later[700], path[512];
@@ -1714,6 +1730,7 @@ static void test_the_format_line_says_what_the_file_records(void)
  * told that the bytes are in the copy. */
 static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
 {
+    fresh_copy_texts();
     uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
     for (int round = 0; round < 3; round++) {
         char dir[] = "/tmp/logagent-test-cp-gives-XXXXXX";
@@ -1979,6 +1996,54 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
         rmdir(dir);
         rmdir(other_dir);
         rmdir(top);
+        scratch_done(path);
+    }
+}
+
+/* Where births are not known, a file can have the number a gone one had,
+ * and a copy is no other name of a log: a position at the log's own name
+ * is not the copy's that has its number, nor follows it there; and a copy's
+ * entry is not taken back to the log's own name when the live file there
+ * has its number. */
+static void test_a_copy_is_never_the_log_renamed(void)
+{
+    for (int round = 0; round < 3; round++) {
+        fresh_copy_texts();
+        char dir[] = "/tmp/logagent-test-cp-renamed-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), "%s/0.log", dir);
+        snprintf(gz, sizeof(gz), "%s/0.log.20261212-160116.gz", dir);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        struct stat st;
+        if (round < 2) {
+            /* The log gone, and its number the copy's. */
+            write_gz(gz, COPY_TEXT);
+            CHECK(stat(gz, &st) == 0);
+            checkpoint_place(cp, st.st_dev, st.st_ino, 0, 10, log);
+            if (round == 0)
+                CHECK_U64(owed_from(cp, gz), UINT64_MAX);
+            else
+                checkpoint_gc(cp, nullptr);
+            CHECK_U64(owed_from(cp, gz), UINT64_MAX);
+            CHECK(!has_mark(cp, gz));
+        } else {
+            /* The copy gone, and its number the live log's. */
+            write_file(log, COPY_TEXT);
+            CHECK(stat(log, &st) == 0);
+            checkpoint_skip(cp, st.st_dev, st.st_ino, 0, gz);
+            checkpoint_gc(cp, nullptr);
+            CHECK(!has_mark(cp, log));
+            CHECK_U64(entry_offset(cp, log), UINT64_MAX);
+        }
+        checkpoint_close(cp);
+        unlink(gz);
+        unlink(log);
+        rmdir(dir);
         scratch_done(path);
     }
 }
@@ -3721,6 +3786,7 @@ static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
  * found, not a node that looks as if it was never collected. */
 static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 {
+    fresh_copy_texts();
     char path[512], aside[540];
     scratch_path(path, sizeof(path));
     snprintf(aside, sizeof(aside), "%s.v3", path);
@@ -3759,8 +3825,6 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 
 void suite_checkpoint(void)
 {
-    stamp_now(COPY_TEXT);
-    stamp_now(COPY_LONGER);
     test_run("checkpoint/a-newer-file-outlives-a-start-that-writes-nothing",
              test_a_newer_file_outlives_a_start_that_writes_nothing);
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
@@ -3846,6 +3910,7 @@ void suite_checkpoint(void)
              test_a_stop_that_owes_is_no_copy_read_to_its_end);
     test_run("checkpoint/a-later-copy-ending-alike-is-not-the-file",
              test_a_later_copy_ending_alike_is_not_the_file);
+    test_run("checkpoint/a-copy-is-never-the-log-renamed", test_a_copy_is_never_the_log_renamed);
     test_run("checkpoint/an-earlier-copy-ending-alike-is-not-the-file",
              test_an_earlier_copy_ending_alike_is_not_the_file);
     test_run("checkpoint/a-copy-named-by-its-entry-is-not-taken-by-another",

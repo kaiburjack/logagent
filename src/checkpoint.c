@@ -607,13 +607,22 @@ bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birt
     return true;
 }
 
+static bool is_copy_name(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 3 && strcmp(name + n - 3, ".gz") == 0;
+}
+
 /* Whether `path` is `recorded` with a rotation suffix on it: the same name up
  * to the recorded length, then a dot. "0.log" against "0.log.20260821-120000"
- * says yes; against "0.log2" or "10.log" it says no. */
+ * says yes; against "0.log2" or "10.log" it says no -- nor against
+ * "0.log.20260821-120000.gz": the kubelet renames a log to rotate it, and
+ * its compressed copy is a file of its own, never the log under another
+ * name. Where births are not known, a copy can have a number the log had. */
 static bool rotated_from(const char *recorded, const char *path)
 {
     size_t n = strlen(recorded);
-    return strncmp(recorded, path, n) == 0 && path[n] == '.';
+    return strncmp(recorded, path, n) == 0 && path[n] == '.' && !is_copy_name(path);
 }
 
 bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
@@ -1066,7 +1075,8 @@ static bool is_entrys(const cp_entry *e, const char *candidate, dev_t *dev, uint
 /* Where an entry's inode went when its path stopped pointing at it: the same
  * directory, under the recorded name with a rotation suffix. The kubelet
  * renames a log rather than copying it, so the inode is the same and the name
- * is the old one with a timestamp on the end. And the other way: a rotated
+ * is the old one with a timestamp on the end -- and the compressed copy it
+ * makes later is a file of its own, never where the log went. And the other way: a rotated
  * name's entry, met at the name before the rotation -- written down after
  * the rename, which a power cut then took back on a filesystem that put the
  * positions on disk first. Returns the new path, or nullptr when no sibling
@@ -1099,7 +1109,7 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
     char       *found = nullptr;
     const char *name;
     while (!found && (name = dirread_next(&d, nullptr)) != nullptr) {
-        if (strncmp(name, base, base_len) != 0 || name[base_len] != '.')
+        if (strncmp(name, base, base_len) != 0 || name[base_len] != '.' || is_copy_name(name))
             continue;
         char candidate[PATH_MAX];
         if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, name) >= (int)sizeof(candidate))
@@ -1112,9 +1122,9 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
         *unknown = true;
     dirread_close(&d);
 
-    /* "0.log.20261212-000000" back at "0.log". */
+    /* "0.log.20261212-000000" back at "0.log"; never a copy. */
     const char *dot = strstr(base, ".log.");
-    if (!found && dot) {
+    if (!found && dot && !is_copy_name(base)) {
         char candidate[PATH_MAX];
         size_t keep = (size_t)(dot - e->path) + 4;
         if (keep < sizeof(candidate)) {
@@ -1516,12 +1526,6 @@ static bool instance_of(const char *name, uint64_t *instance)
         return false;
     *instance = n;
     return true;
-}
-
-static bool is_copy_name(const char *name)
-{
-    size_t n = strlen(name);
-    return n > 3 && strcmp(name + n - 3, ".gz") == 0;
 }
 
 /* Whether the file the copy at `path` was made from is still there: the
