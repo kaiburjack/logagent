@@ -1021,7 +1021,7 @@ static void read_as_far_as(checkpoint *cp, const char *log, const struct stat *s
 }
 
 /* Whether the file at `path` has a mark. */
-static bool marked(const checkpoint *cp, const char *path)
+static bool has_mark(const checkpoint *cp, const char *path)
 {
     struct stat st;
     return stat(path, &st) == 0 &&
@@ -1097,10 +1097,10 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
                 return;
             checkpoint_gc(cp, nullptr);
         }
-        CHECK(marked(cp, gz));
+        CHECK(has_mark(cp, gz));
         CHECK_U64(owed_from(cp, gz), UINT64_MAX);
         for (size_t i = 0; i < decoys; i++) {
-            CHECK(!marked(cp, decoy[i]));
+            CHECK(!has_mark(cp, decoy[i]));
             CHECK_U64(owed_from(cp, decoy[i]), UINT64_MAX);
         }
         /* Nothing a scan has to look at copies for. */
@@ -1119,7 +1119,7 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
         struct stat gst;
         CHECK(stat(gz, &gst) == 0);
         checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz);
-        CHECK(marked(cp, gz));
+        CHECK(has_mark(cp, gz));
         CHECK(!checkpoint_names_compressed(cp));
 
         /* And gone with the copy. */
@@ -1165,7 +1165,7 @@ static void test_a_mark_follows_its_file_into_the_copy(void)
         unlink(log);
 
         checkpoint_gc(cp, nullptr);
-        CHECK(marked(cp, gz) == (round == 0));
+        CHECK(has_mark(cp, gz) == (round == 0));
         CHECK_U64(owed_from(cp, gz), UINT64_MAX);
         CHECK_U64(unlabelled_entries(cp), round == 0 ? 1 : 0);
         CHECK(!checkpoint_names_compressed(cp));
@@ -1211,7 +1211,7 @@ static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
         CHECK(checkpoint_owes(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz, true, &is));
         CHECK_U64(is.from, half);
         CHECK_U64(is.until, len);
-        CHECK(!marked(cp, gz));
+        CHECK(!has_mark(cp, gz));
         CHECK(checkpoint_names_compressed(cp));
         CHECK_U64(unlabelled_entries(cp), 1);
         CHECK_U64(unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER), gone);
@@ -1335,7 +1335,7 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
 
         checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
         CHECK_U64(unlabelled_entries(cp), 1);
-        CHECK(marked(cp, gz) == !CASES[k].read);
+        CHECK(has_mark(cp, gz) == !CASES[k].read);
         CHECK_U64(owed_from(cp, gz), CASES[k].read ? 0 : UINT64_MAX);
         CHECK(checkpoint_names_compressed(cp) == CASES[k].read);
         if (CASES[k].read) {
@@ -1362,7 +1362,7 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
         checkpoint_copy_found(cp, lst.st_dev, lst.st_ino, path_birth_ns(later), later);
         CHECK_U64(owed_from(cp, later), 0);
         checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
-        CHECK(marked(cp, gz) == !CASES[k].read);
+        CHECK(has_mark(cp, gz) == !CASES[k].read);
         CHECK_U64(owed_from(cp, gz), CASES[k].read ? 7 : UINT64_MAX);
         CHECK_U64(unlabelled_entries(cp), 2);
 
@@ -1471,7 +1471,7 @@ static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
         }
         for (int look = 0; look < 2; look++) {
             CHECK_U64(unlabelled_entries(cp), 1);
-            CHECK(marked(cp, gz) == (round == 1));
+            CHECK(has_mark(cp, gz) == (round == 1));
             CHECK_U64(owed_from(cp, gz), round == 1 ? UINT64_MAX : half);
             CHECK(checkpoint_names_compressed(cp) == (round != 1));
             CHECK_U64(unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER), gone);
