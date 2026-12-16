@@ -1197,12 +1197,12 @@ sinks:
 `namespace` is the pod's namespace, read from the log file's path: it needs
 no pod metadata and is never unknown. Any other value is the name of an entry
 of `enrich.fields`, so that the tenant is whatever the cluster already writes
-on its pods or its namespaces:
+on its namespaces:
 
 ```yaml
 enrich:
   fields:
-    org: { labels: [org], namespace_labels: [example.com/tenant] }
+    org: { namespace_labels: [example.com/tenant] }
   kubernetes:
     namespaces: true
 sinks:
@@ -1213,8 +1213,16 @@ sinks:
     tenant: unsorted
 ```
 
+Where the tenant is the isolation between teams, read it from the namespace,
+as above: a namespace's labels are set by whoever may edit the namespace, a
+cluster administrator as a rule. A field that also reads the pod's own
+`labels` or `annotations` reads them first, so whoever may create a pod in a
+namespace chooses its tenant -- another team's, to write into it, or one a
+gateway in front of Loki refuses, whose pushes are retried ahead of every
+other tenant's records on the node as long as the pod is there.
+
 `tenant` is required beside it, and is where a record goes that has no tenant
-of its own: a pod without the label, a pod the agent does not know yet, or a
+of its own: a namespace without the label, a pod the agent does not know yet, or a
 value Loki would not take as a tenant -- up to 150 letters, digits and
 `!-_.*'()`, and neither `.` nor `..`. The first such value is said once, with
 the container it came from. Enrichment does not hold a record back, so the
