@@ -3,6 +3,9 @@ name: PR title
 # Squash merges use the PR title as the commit message, and release-please
 # reads those commits: the title must be a Conventional Commit,
 #   <type>[(scope)][!]: <description>   e.g. "feat(sink): gzip for the OTLP sink".
+# A description is at most 100 characters, but in Dependabot's titles, which
+# it words itself: a grouped update reads "Bump <dependency> from <a> to <b>
+# in the <group> group across <n> directory", past 100 with a long name.
 # Runs on pull_request (not pull_request_target): it only reads the event.
 on:
   pull_request:
@@ -43,7 +46,9 @@ jobs:
             chore
             deps
           scopes: '[a-z0-9][a-z0-9._/-]*'
-          subjectPattern: '^[^ ].{0,99}$'
+          subjectPattern: >-
+            ${{ github.event.pull_request.user.login == 'dependabot[bot]'
+            && '^[^ ].*$' || '^[^ ].{0,99}$' }}
           subjectPatternError: >-
             The description "{subject}" must not start with a space and has at
             most 100 characters.
