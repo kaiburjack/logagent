@@ -825,6 +825,92 @@ static void test_workload_series_leave_room_for_the_rest(void)
     metrics_reset();
 }
 
+/* What a workload was refused is missing while that workload is here and
+ * has not been given it: not after the workload has gone, with nothing of
+ * it missing, and not before it has asked again, because room was given
+ * back for another. A workload asks again when the registry gives room
+ * back, and a quiet one only on its next line. */
+static void fill_to_the_kept_places(metric_family *f, unsigned *made)
+{
+    char v[24];
+    *made = 0;
+    for (unsigned i = 0; i < 5000; i++) {
+        snprintf(v, sizeof(v), "pod-%u", i);
+        if (!metrics_seriesv(f, (const char *[]){ "prod", v, "server", "x" }, 4))
+            break;
+        (*made)++;
+    }
+}
+
+/* Names every pod filled in but `but`, for the sweep after. */
+static void keep_but(unsigned made, unsigned but)
+{
+    char v[24];
+    for (unsigned i = 0; i < made; i++) {
+        if (i == but)
+            continue;
+        snprintf(v, sizeof(v), "pod-%u", i);
+        metrics_keep((const char *const[]){ "prod", v, "server", "x" }, 4);
+    }
+}
+
+static void test_what_is_refused_is_missing_while_its_workload_waits(void)
+{
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+
+    /* A Job's pod, refused every series it asked for, done and deleted:
+     * nothing of the workloads here is missing. The pod that found the
+     * table at its kept places was refused too, and goes the same way. */
+    metrics_reset();
+    metrics_unbounded_by("pod");
+    metric_family *f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    unsigned       made;
+    fill_to_the_kept_places(f, &made);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "job-1", "server", "x" }, 4));
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "job-1", "sidecar", "x" }, 4));
+    CHECK_U64(metrics_series_refused_now(), 3);
+    keep_but(made, made);
+    metrics_keep((const char *const[]){ "prod", "job-1", "server", "x" }, 4);
+    CHECK_U64(metrics_sweep(W, 4, 2), 0);
+    CHECK_U64(metrics_series_refused_now(), 3);
+    for (int sweep = 0; sweep < 2; sweep++) {
+        keep_but(made, made);
+        CHECK_U64(metrics_sweep(W, 4, 2), 0);
+    }
+    CHECK_U64(metrics_series_refused_now(), 0);
+    CHECK_U64(metrics_series_refused(), 3);
+
+    /* Two quiet pods refused, and another pod's series retired: there is
+     * room, and they are missing still, until each has asked and been
+     * given its series. */
+    metrics_reset();
+    metrics_unbounded_by("pod");
+    f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
+    fill_to_the_kept_places(f, &made);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "p", "server", "x" }, 4));
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "q", "server", "x" }, 4));
+    CHECK_U64(metrics_series_refused_now(), 3);
+    keep_but(made, 0);
+    metrics_keep((const char *const[]){ "prod", "p", "server", "x" }, 4);
+    metrics_keep((const char *const[]){ "prod", "q", "server", "x" }, 4);
+    CHECK_U64(metrics_sweep(W, 4, 1), 1);
+    CHECK(metrics_series_refused_now() >= 2);
+    /* p asks and is given its series; q asks twice, refused twice: one
+     * series missing, counted once. */
+    CHECK(metrics_seriesv(f, (const char *[]){ "prod", "p", "server", "x" }, 4) != nullptr);
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "q", "server", "x" }, 4));
+    CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "q", "server", "x" }, 4));
+    CHECK(metrics_series_refused_now() >= 1);
+    /* q goes, and nothing of what is here is missing. */
+    for (int sweep = 0; sweep < 2; sweep++) {
+        keep_but(made, 0);
+        metrics_keep((const char *const[]){ "prod", "p", "server", "x" }, 4);
+        (void)metrics_sweep(W, 4, 1);
+    }
+    CHECK_U64(metrics_series_refused_now(), 0);
+    metrics_reset();
+}
+
 /* A family past the table of families is not there, and none of its series:
  * that is a refusal too, and counted as one. */
 static void test_a_family_with_no_place_is_a_refusal(void)
@@ -881,6 +967,8 @@ void suite_metrics(void)
              test_what_is_refused_is_missing_until_there_is_room);
     test_run("metrics/workload-series-leave-room-for-the-rest",
              test_workload_series_leave_room_for_the_rest);
+    test_run("metrics/what-is-refused-is-missing-while-its-workload-waits",
+             test_what_is_refused_is_missing_while_its_workload_waits);
     test_run("metrics/a-family-with-no-place-is-a-refusal",
              test_a_family_with_no_place_is_a_refusal);
     test_run("metrics/the-family-table-has-room", test_the_family_table_has_room);

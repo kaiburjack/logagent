@@ -4590,8 +4590,10 @@ is the default, and this is what the default is for.
 
 `logagent_metrics_series` is the series the table holds now,
 `logagent_metrics_series_refused_total` the times one was asked for and could
-not be made, and `logagent_metrics_series_refused` those since the table last
-had room to give: above zero, counts are missing now, and
+not be made, and `logagent_metrics_series_refused` those missing now: a workload's
+until it is made -- the workload asks again whenever the table gives room back, a
+quiet one at its next line -- or the workload has left the node, any other until the
+table next has room to give. Above zero, counts are missing now, and
 `LogagentMetricsIncomplete` says so for as long.
 
 ### A series that begins with a count

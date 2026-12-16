@@ -114,10 +114,13 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace);
 size_t   metrics_series_held(void);
 uint64_t metrics_series_refused(void);
 
-/* The refusals since the registry last gave room back -- since
- * metrics_epoch() last moved, which is when whoever was refused asks again.
- * A refusal is a moment and what was refused is missing for as long as
- * there is no room: above nothing, something asked for is not there now. */
+/* The series refused that are missing now. One with the unbounded label
+ * (metrics_unbounded_by()) is missing until it is made -- its workload asks
+ * again when metrics_epoch() moves, a quiet one on its next line -- or until
+ * a sweep of the workloads has found its workload gone for the grace; up to
+ * a few hundred such are told apart, by which series they would have been.
+ * Any other refusal -- and one past those -- is counted until the registry
+ * next gives room back. Above nothing, something asked for is not there. */
 uint64_t metrics_series_refused_now(void);
 
 /* The series there is room for in all. */

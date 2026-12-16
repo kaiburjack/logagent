@@ -31,15 +31,77 @@ static bool          g_intern_full_reported;
  * metrics_series_held(). */
 static size_t        g_series_held;
 static uint64_t      g_series_refused;
-/* And those refused since room was last given back, and the label whose
- * series leave the last places free: see metrics.h. */
+/* And those refused since room was last given back that are not in the
+ * table below, and the label whose series leave the last places free: see
+ * metrics.h. */
 static uint64_t      g_series_refused_now;
 static const char   *g_unbounded_key;
 
-static void refused_one(void)
+/* A series refused that its workload may still ask for: which it would
+ * have been, and the value of its unbounded label, by which the sweep of
+ * the workloads tells that the workload is still here. One goes when the
+ * series is made after all, or when its workload has gone unnamed for a
+ * sweep's grace. A refusal of a series with no such label, or past the
+ * table, is counted in g_series_refused_now instead, until room is next
+ * given back. */
+typedef struct {
+    uint32_t hash;
+    uint16_t family;
+    uint16_t idle;
+    uint64_t owner;
+    bool     named;
+} refused_series;
+static constexpr unsigned REFUSED_KEPT = 256;
+static refused_series     g_refused[REFUSED_KEPT];
+static unsigned           g_refused_count;
+
+static uint64_t owner_of(const char *value)
+{
+    uint64_t h = 14695981039346656037u;
+    for (const unsigned char *c = (const unsigned char *)value; *c; c++) {
+        h ^= *c;
+        h *= 1099511628211u;
+    }
+    return h;
+}
+
+/* A refusal: of a family that has no place (`family` null), or of the
+ * series `want` of `family`, whose hash is `hash`. */
+static void refused_one(const metric_family *family, const char *const *want, uint32_t hash)
 {
     g_series_refused++;
-    g_series_refused_now++;
+    const char *owner = nullptr;
+    for (unsigned i = 0; family && g_unbounded_key && i < family->label_count; i++)
+        if (strcmp(family->label_keys[i], g_unbounded_key) == 0) {
+            owner = want[i];
+            break;
+        }
+    if (!owner || !*owner) {
+        g_series_refused_now++;
+        return;
+    }
+    uint16_t fam = (uint16_t)(family - g_families);
+    for (unsigned i = 0; i < g_refused_count; i++)
+        if (g_refused[i].hash == hash && g_refused[i].family == fam) {
+            g_refused[i].idle = 0; /* asked again: its workload is here */
+            return;
+        }
+    if (g_refused_count == REFUSED_KEPT) {
+        g_series_refused_now++;
+        return;
+    }
+    g_refused[g_refused_count++] =
+        (refused_series){ .hash = hash, .family = fam, .owner = owner_of(owner) };
+}
+
+/* The series `hash` of family `fam` was made: it is not missing. */
+static void refused_given(uint16_t fam, uint32_t hash)
+{
+    for (unsigned i = 0; i < g_refused_count; i++)
+        if (g_refused[i].hash == hash && g_refused[i].family == fam) {
+            g_refused[i] = g_refused[--g_refused_count];
+            return;
+        }
 }
 
 /* Series are found through an index on their family and label values: open
@@ -194,7 +256,7 @@ metric_family *metrics_definev(const char *name, metric_kind kind, const char *h
     }
     if (g_family_count == METRICS_MAX_FAMILIES) {
         log_error("metrics: family table full, dropping %s", name);
-        refused_one();
+        refused_one(nullptr, nullptr, 0);
         return nullptr;
     }
     if (label_count > METRIC_MAX_LABELS)
@@ -268,7 +330,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                 m = &g_series[i];
 
     if (!m) {
-        refused_one();
+        refused_one(family, want, hash);
         /* Once, not per call: the caller is on a hot path and the log has a
          * rate limiter it would otherwise spend its whole budget on. */
         if (!g_series_full_reported) {
@@ -302,7 +364,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             memset(m, 0, sizeof(*m));
             if (!fresh)
                 m->family = SERIES_FREE;
-            refused_one();
+            refused_one(family, want, hash);
             return nullptr;
         }
     }
@@ -316,6 +378,8 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     m->hash       = hash;
     m->next       = 0;
     g_index[slot] = self; /* the empty slot the probe above stopped on */
+    if (g_refused_count)
+        refused_given(fam, hash);
 
     /* Append rather than prepend so the exposition order matches the order in
      * which series appeared, which makes diffing two scrapes easier. */
@@ -455,6 +519,16 @@ void metrics_keep(const char *const *values, unsigned count)
 {
     if (count == 0 || count > SWEEP_MAX_KEYS)
         return;
+    /* A workload whose series were refused carries values no series does:
+     * it is told by them before anything else. */
+    for (unsigned i = 0; g_refused_count && i < count; i++) {
+        if (!values[i])
+            continue;
+        uint64_t o = owner_of(values[i]);
+        for (unsigned r = 0; r < g_refused_count; r++)
+            if (g_refused[r].owner == o)
+                g_refused[r].named = true;
+    }
     uint64_t t = 0;
     for (unsigned i = 0; i < count; i++) {
         uint16_t v = values[i] ? intern_find(values[i]) : 0;
@@ -599,7 +673,7 @@ uint64_t metrics_series_refused(void)
 
 uint64_t metrics_series_refused_now(void)
 {
-    return g_series_refused_now;
+    return g_refused_count + g_series_refused_now;
 }
 
 size_t metrics_series_capacity(void)
@@ -612,14 +686,41 @@ void metrics_unbounded_by(const char *label_key)
     g_unbounded_key = label_key;
 }
 
+/* A sweep of the workloads -- one whose keys have the unbounded label --
+ * lets go of the refusals of workloads it found gone for `grace` sweeps;
+ * `aged` false only forgets which were named, as a sweep that could not
+ * hold them all does. */
+static void refused_sweep(const char *const *keys, unsigned count, unsigned grace, bool aged)
+{
+    bool workloads = false;
+    for (unsigned k = 0; g_unbounded_key && k < count && !workloads; k++)
+        workloads = strcmp(keys[k], g_unbounded_key) == 0;
+    if (!workloads)
+        return;
+    for (unsigned i = 0; i < g_refused_count;) {
+        refused_series *r = &g_refused[i];
+        bool            named = r->named;
+        r->named              = false;
+        if (named)
+            r->idle = 0;
+        if (aged && !named && ++r->idle >= grace) {
+            *r = g_refused[--g_refused_count];
+            continue;
+        }
+        i++;
+    }
+}
+
 size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
 {
     bool lost    = g_kept_short;
     g_kept_short = false;
     if (count == 0 || count > SWEEP_MAX_KEYS || lost) {
         g_kept_count = 0;
+        refused_sweep(keys, count <= SWEEP_MAX_KEYS ? count : 0, grace, false);
         return 0;
     }
+    refused_sweep(keys, count, grace, true);
     if (g_kept_count > 1)
         qsort(g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
 
@@ -692,6 +793,7 @@ void metrics_reset(void)
     g_series_held          = 0;
     g_series_refused       = 0;
     g_series_refused_now   = 0;
+    g_refused_count        = 0;
     g_unbounded_key        = nullptr;
     g_series_full_reported = false;
     g_epoch++;

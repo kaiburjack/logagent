@@ -1010,9 +1010,9 @@ data:
           # A registry with no room: what a series that could not be made would
           # have counted is not counted, so the numbers of new workloads are
           # missing from every dashboard and alert -- for as long as there is no
-          # room. A refusal is counted once, and whoever was refused asks again
-          # when the registry gives room back: this is what it has refused since
-          # it last did.
+          # room. What a workload was refused is missing until it is made or the
+          # workload has left the node, the workload asking again whenever the
+          # registry gives room back; any other refusal until room is given back.
           - alert: LogagentMetricsIncomplete
             expr: logagent_metrics_series_refused > 0
             labels: {severity: warning}

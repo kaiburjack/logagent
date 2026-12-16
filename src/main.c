@@ -3361,10 +3361,11 @@ static void register_metrics(agent *a)
         nullptr);
     a->m.series_refused_now = metrics_series(
         metrics_define("logagent_metrics_series_refused", METRIC_GAUGE,
-                       "Series asked for and not made since the registry last had room to "
-                       "give: what they would count is not counted now, and will not be for "
-                       "as long as this is above zero. Whoever was refused asks again when "
-                       "series of workloads, sinks or peers that are gone are retired.",
+                       "Series asked for and not made, and missing now: what they would "
+                       "count is not counted. A workload's is missing until it is made -- the "
+                       "workload asks again when series of workloads, sinks or peers that are "
+                       "gone are retired, a quiet one at its next line -- or the workload has "
+                       "left the node; any other until the registry next has room to give.",
                        nullptr),
         nullptr);
 
