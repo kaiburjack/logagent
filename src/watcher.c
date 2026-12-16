@@ -635,15 +635,13 @@ static bool went_on_past_the_stop(const source *src);
  * reading now ends, from the file, still open. */
 static void give_back_unended(source *src)
 {
-    if (src->skipping || src->pending.len == 0)
-        return;
-    const unsigned char *p    = (const unsigned char *)src->pending.p;
-    size_t               keep = src->pending.len;
+    const unsigned char *p = (const unsigned char *)src->pending.p;
+    if (src->skipping || src->pending.len == 0 || p[src->pending.len - 1] == '\n')
+        return; /* every line read is ended */
+    size_t keep = src->pending.len - 1;
     while (keep > 0 && p[keep - 1] != '\n')
         keep--;
-    uint64_t back = src->pending.len - keep;
-    if (back == 0)
-        return;
+    uint64_t back    = src->pending.len - keep;
     src->pending.len = keep;
     src->read_offset -= back;
     src->guard_len = 0;
