@@ -503,6 +503,8 @@ void sink_zero_gauges(sink *s)
     metric_set(s->m.queue_bytes, 0);
     metric_set(s->m.queue_len, 0);
     metric_set(s->m.delay, 0);
+    if (s->vt->zero)
+        s->vt->zero(s);
 }
 
 int sink_local_fd(const sink *s)

@@ -3129,8 +3129,10 @@ static void register_instruction_metric(agent *a)
         return;
     a->m.instructions = metrics_series(
         metrics_define("logagent_instructions_total", METRIC_COUNTER,
-                       "Instructions this process has retired, from the CPU's own performance "
-                       "counter. Unlike CPU time this does not move when the clock speed does, "
+                       "Instructions this process has retired in user space, from the CPU's "
+                       "own performance counter: what the kernel does for it in system calls "
+                       "is not in the count, as it is in logagent_cpu_ms_total. Unlike CPU time "
+                       "this does not move when the clock speed does, "
                        "which is what makes two measurements of the same work comparable -- it "
                        "is the number the profiling drills compare. Absent where the machine "
                        "exposes no performance counters, or the sandbox forbids reading them.",
@@ -3225,8 +3227,9 @@ static void register_metrics(agent *a)
     metric_family *said = metrics_define(
         "logagent_log_messages_total", METRIC_COUNTER,
         "Messages the agent has logged about itself, by level -- error, warn, info, debug -- "
-        "those its rate limiter dropped included (logagent_log_suppressed_total). A message "
-        "below the configured level is not counted.",
+        "those its rate limiter dropped included (logagent_log_suppressed_total), and under "
+        "warn the line the limiter writes of how many it dropped. A message below the "
+        "configured level is not counted.",
         "level");
     for (size_t i = 0; i < _Countof(a->m.log_said); i++)
         a->m.log_said[i] = metrics_series(said, log_level_name((log_level)i));

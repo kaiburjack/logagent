@@ -110,7 +110,10 @@ void *__wrap_malloc(size_t n)
     bool outer = g_depth++ == 0;
     void *p    = __real_malloc(n);
     g_depth--;
-    if (outer)
+    /* One the allocator refused made no block: counted, the live blocks
+     * would be one too high for good, on the process that is out of memory
+     * and has that number read. The same below. */
+    if (outer && p)
         g_mallocs++;
     return p;
 }
@@ -122,7 +125,7 @@ void *__wrap_calloc(size_t n, size_t size)
     bool  outer = g_depth++ == 0;
     void *p     = __real_calloc(n, size);
     g_depth--;
-    if (outer)
+    if (outer && p)
         g_callocs++;
     return p;
 }
@@ -147,7 +150,7 @@ void *__wrap_realloc(void *p, size_t n)
     if (!outer)
         return q; /* a resize libc built out of malloc and free is still one */
     if (!p)
-        g_mallocs++;
+        g_mallocs += q != nullptr;
     else if (n == 0)
         g_frees++;
     else
@@ -184,7 +187,7 @@ char *__wrap_strdup(const char *s)
     bool  outer = g_depth++ == 0;
     char *p     = __real_strdup(s);
     g_depth--;
-    if (outer)
+    if (outer && p)
         g_mallocs++;
     return p;
 }
@@ -196,7 +199,7 @@ char *__wrap_strndup(const char *s, size_t n)
     bool  outer = g_depth++ == 0;
     char *p     = __real_strndup(s, n);
     g_depth--;
-    if (outer)
+    if (outer && p)
         g_mallocs++;
     return p;
 }

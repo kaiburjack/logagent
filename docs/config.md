@@ -4563,7 +4563,7 @@ questions.
 | metric | |
 |---|---|
 | `logagent_cpu_ms_total` | milliseconds of CPU, user and system together |
-| `logagent_instructions_total` | instructions retired, from the CPU's own performance counter |
+| `logagent_instructions_total` | instructions retired in user space, from the CPU's own performance counter; the kernel's work in the agent's system calls is in the first and not in this one |
 
 Divided by the records that went through, either one is the cost of a log
 line -- which is the number that says whether a change was worth making:

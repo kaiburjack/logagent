@@ -1014,6 +1014,17 @@ static void test_gauges_and_teardown(void)
     sink_tick(s, 1002);
     CHECK_U64(g_made, 2);
 
+    /* Taken out of the configuration, its series stay until they are swept:
+     * they say that nothing is waiting and nothing is out, not what was when
+     * it was last looked at. */
+    CHECK(in_flight_gauge(s, 1002) >= 1);
+    sink_zero_gauges(s);
+    CHECK_U64(metric_get(s->m.queue_len), 0);
+    CHECK_U64(metric_get(metrics_series(
+                  metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"),
+                  "x")),
+              0);
+
     CHECK_U64(record_live_count(), live + 6);
     sink_destroy(s);
     CHECK_U64(record_live_count(), live);

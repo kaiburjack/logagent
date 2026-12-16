@@ -151,6 +151,9 @@ typedef struct {
      * what is waiting and not where -- and sets whatever gauges the sink
      * keeps for itself. Optional. */
     void (*sample)(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *bytes);
+    /* Sets to zero the gauges `sample` sets for the sink itself: called for
+     * a sink that is gone, see sink_zero_gauges(). Optional. */
+    void (*zero)(sink *s);
     /* Whether the batch in hand has failed or been refused and is being
      * tried again. Optional. See sink_retrying(). */
     bool (*retrying)(const sink *s);
@@ -504,9 +507,9 @@ void sink_put_down_all(sink *s);
  * what the old sink had not yet started on. Returns how many moved. */
 uint32_t sink_pass_queue(sink *from, sink *to);
 
-/* Sets the queue and delay gauges to zero: for a sink that is gone, whose
- * series stay until they are swept and must not go on saying it holds
- * something. */
+/* Sets the queue and delay gauges to zero, and those its kind keeps for
+ * itself: for a sink that is gone, whose series stay until they are swept
+ * and must not go on saying it holds something or has something out. */
 void sink_zero_gauges(sink *s);
 
 /* The same for `n` records a sink holds outside its queue, for its put_down:

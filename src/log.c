@@ -146,6 +146,8 @@ void log_msg(log_level level, const char *fmt, ...)
                 (void)buf_append_json_escaped(&g_log.line, note, (size_t)len);
             if (buf_puts(&g_log.line, "\"}") == 0) {
                 emit(&g_log.line);
+                /* A line in the log like any other the agent said. */
+                g_log.said[LOG_WARN]++;
                 /* Cleared here and not a line earlier: building the notice
                  * can fail on a failed allocation, and a count zeroed for a
                  * line that never reached stderr is the silent gap this

@@ -458,6 +458,11 @@ static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *
     metric_set(ls->m_in_flight, out);
 }
 
+static void lanes_zero(sink *s)
+{
+    metric_set(((lanes_sink *)s)->m_in_flight, 0);
+}
+
 /* What the lanes hold, each as the sink they are lanes of was told to: it
  * was all read before what that sink still has queued. */
 static void lanes_put_down(sink *s)
@@ -494,6 +499,7 @@ static const sink_vtable LANES_VT = {
     .quiet    = lanes_quiet,
     .flush    = lanes_flush,
     .sample   = lanes_sample,
+    .zero     = lanes_zero,
     .retrying    = lanes_retrying,
     .waits       = lanes_waits,
     .holds_aside = lanes_holds_aside,

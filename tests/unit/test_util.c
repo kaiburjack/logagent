@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "memstat.h"
 #include "suites.h"
 #include "test.h"
 #include "util.h"
@@ -1637,6 +1638,109 @@ static void test_fnv1a64_vectors(void)
     CHECK(fnv1a64("a\0b", 3) != fnv1a64("a\0c", 3));
 }
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  define TEST_ALLOCATOR_ABORTS 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#    define TEST_ALLOCATOR_ABORTS 1
+#  endif
+#endif
+
+/* An allocation the allocator refused made no block: it is no allocation in
+ * the counts, and nothing a free will ever take away again. Counted, each
+ * one left the live blocks one too high for good -- on a process that is out
+ * of memory, where that number is what is being read. A size no allocator
+ * can give is what makes it refuse; a sanitizer's ends the process instead
+ * of refusing, so those builds have nothing to ask. */
+static void test_an_allocation_refused_is_no_block(void)
+{
+#if defined(TEST_ALLOCATOR_ABORTS)
+    printf("  (skipped: a sanitizer's allocator ends the process where another refuses)\n");
+#else
+    if (!memstat_counting()) {
+        printf("  (skipped: a build that does not count allocations)\n");
+        return;
+    }
+    volatile size_t never = SIZE_MAX / 2;
+    memstat_counts  before, after;
+    memstat_read(&before);
+    uint64_t live = memstat_live_blocks();
+
+    void *a = malloc(never);
+    void *b = calloc(never, 1);
+    void *c = realloc(nullptr, never);
+    CHECK(a == nullptr && b == nullptr && c == nullptr);
+    memstat_read(&after);
+    CHECK_U64(after.mallocs, before.mallocs);
+    CHECK_U64(after.callocs, before.callocs);
+    CHECK_U64(after.frees, before.frees);
+    CHECK_U64(memstat_live_blocks(), live);
+
+    /* One that is given is counted as ever, and a block that could not be
+     * made larger is the block it was. */
+    char *p = malloc(16);
+    CHECK(p != nullptr);
+    CHECK_U64(memstat_live_blocks(), live + 1);
+    void *q = realloc(p, never);
+    CHECK(q == nullptr);
+    CHECK_U64(memstat_live_blocks(), live + 1);
+    free(p);
+    CHECK_U64(memstat_live_blocks(), live);
+#endif
+}
+
+/* The line the rate limiter writes about what it dropped is a line the agent
+ * said, at warn: it is in the log, and counted as what is there. */
+static void test_the_limiters_own_line_is_counted(void)
+{
+    char path[] = "/tmp/logagent-test-log-XXXXXX";
+    int  to     = mkstemp(path);
+    int  keep   = dup(STDERR_FILENO);
+    CHECK(keep >= 0 && to >= 0);
+    if (keep < 0 || to < 0)
+        return;
+    unlink(path);
+    fflush(stderr);
+    CHECK(dup2(to, STDERR_FILENO) >= 0);
+
+    log_level was = log_get_level();
+    log_set_level(LOG_INFO);
+    /* Whatever an earlier flood left unsaid is said before this line, and
+     * is not what is looked at. */
+    mono_advance(60000);
+    log_info("the limiter's line for what came before, if it owes one");
+    off_t from = lseek(to, 0, SEEK_CUR);
+    mono_advance(60000);
+    uint64_t dropped = log_suppressed_count();
+    for (unsigned k = 0; k < 400; k++)
+        log_info("flood %u", k);
+    uint64_t dropped2 = log_suppressed_count();
+    uint64_t w = log_said_count(LOG_WARN), i = log_said_count(LOG_INFO);
+    mono_advance(60000);
+    log_info("the one that gets through, behind the limiter's line");
+    uint64_t w2 = log_said_count(LOG_WARN), i2 = log_said_count(LOG_INFO);
+    log_info("and one more, with nothing dropped before it");
+    uint64_t w3 = log_said_count(LOG_WARN);
+    log_set_level(was);
+
+    CHECK(dup2(keep, STDERR_FILENO) >= 0);
+    close(keep);
+
+    static char text[256 * 1024];
+    ssize_t     n = pread(to, text, sizeof(text) - 1, from);
+    close(to);
+    CHECK(n > 0);
+    text[n > 0 ? n : 0] = '\0';
+    const char *line    = strstr(text, "log rate limit exceeded, suppressed ");
+    CHECK(line != nullptr);
+    CHECK(line && strstr(line + 1, "log rate limit exceeded") == nullptr);
+
+    CHECK(dropped2 >= dropped + 150);
+    CHECK_U64(i2, i + 1);
+    CHECK_U64(w2, w + 1);
+    CHECK_U64(w3, w2);
+}
+
 /* What the agent says of itself is counted by level, whether the line was
  * written or the rate limiter dropped it: a flood of errors reads as its own
  * rate, not as the limiter's hundred a second. What is below the level in
@@ -1750,6 +1854,8 @@ void suite_util(void)
     test_run("util/u64-decimal-every-width", test_u64_decimal_every_width);
     test_run("util/token-file-read", test_token_file_read);
     test_run("util/log-messages-are-counted-by-level", test_log_messages_are_counted_by_level);
+    test_run("util/the-limiters-own-line-is-counted", test_the_limiters_own_line_is_counted);
+    test_run("util/an-allocation-refused-is-no-block", test_an_allocation_refused_is_no_block);
     test_run("util/fnv1a64-vectors", test_fnv1a64_vectors);
     test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
