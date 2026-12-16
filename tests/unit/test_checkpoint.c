@@ -1891,8 +1891,10 @@ static uint64_t entry_offset(const checkpoint *cp, const char *path)
 /* Copies a container wrote after a copy that still owes, which no entry
  * names, are entered at their first byte: later in the instance by their
  * stamps, and of any later instance. Earlier copies, plain files, another
- * container's and a copy with an entry of its own are left as they are; a
- * copy read to its end, or one the rules stopped, enters nothing. */
+ * container's, a copy with an entry of its own and one whose file is still
+ * beside it -- the kubelet between naming the copy and removing the file,
+ * which is read as it is -- are left as they are; a copy read to its end,
+ * or one the rules stopped, enters nothing. */
 static void test_later_copies_are_owed_from_their_first_byte(void)
 {
     for (int round = 0; round < 3; round++) {
@@ -1905,7 +1907,7 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
 
         static const char TEXT[] = "2026-12-12T12:00:00.000000001Z stdout F a line of a rotation\n";
         char owing[700], earlier[700], later[700], known[700], next_instance[700];
-        char plain[700], live[700], elsewhere[700], path[512];
+        char plain[700], live[700], elsewhere[700], half[700], half_plain[700], path[512];
         snprintf(owing, sizeof(owing), "%s/0.log.20261212-120000.gz", dir);
         snprintf(earlier, sizeof(earlier), "%s/0.log.20261212-110000.gz", dir);
         snprintf(later, sizeof(later), "%s/0.log.20261212-130000.gz", dir);
@@ -1914,11 +1916,14 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
         snprintf(plain, sizeof(plain), "%s/0.log.20261212-150000", dir);
         snprintf(live, sizeof(live), "%s/1.log", dir);
         snprintf(elsewhere, sizeof(elsewhere), "%s/0.log.20261212-130000.gz", other_dir);
-        const char *copies[] = { owing, earlier, later, known, next_instance, elsewhere };
+        snprintf(half_plain, sizeof(half_plain), "%s/0.log.20261212-133000", dir);
+        snprintf(half, sizeof(half), "%s.gz", half_plain);
+        const char *copies[] = { owing, earlier, later, known, next_instance, elsewhere, half };
         for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++)
             write_gz(copies[i], TEXT);
         write_file(plain, TEXT);
         write_file(live, TEXT);
+        write_file(half_plain, TEXT);
 
         scratch_path(path, sizeof(path));
         checkpoint *cp = checkpoint_open(path);
@@ -1949,6 +1954,8 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
         CHECK_U64(entry_offset(cp, plain), UINT64_MAX);
         CHECK_U64(entry_offset(cp, live), UINT64_MAX);
         CHECK_U64(entry_offset(cp, elsewhere), UINT64_MAX);
+        CHECK_U64(entry_offset(cp, half), UINT64_MAX);
+        CHECK_U64(entry_offset(cp, half_plain), UINT64_MAX);
 
         /* Again: nothing more, and what was entered is where it was. */
         checkpoint_owe_later_copies(cp);
@@ -1968,6 +1975,7 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
             unlink(copies[i]);
         unlink(plain);
         unlink(live);
+        unlink(half_plain);
         rmdir(dir);
         rmdir(other_dir);
         rmdir(top);

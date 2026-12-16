@@ -1524,9 +1524,25 @@ static bool is_copy_name(const char *name)
     return n > 3 && strcmp(name + n - 3, ".gz") == 0;
 }
 
+/* Whether the file the copy at `path` was made from is still there: the
+ * kubelet names the copy before it removes the file, and while the file is
+ * there, what was read of it is its own entry's to say -- or, with none,
+ * the file is read as a rotation no entry names. */
+static bool plain_file_there(const char *path)
+{
+    size_t len = strlen(path);
+    char   plain[PATH_MAX];
+    if (len < 4 || len - 3 >= sizeof(plain))
+        return false;
+    memcpy(plain, path, len - 3);
+    plain[len - 3] = '\0';
+    return access(plain, F_OK) == 0;
+}
+
 /* The copies in the directory of `path`, a copy that still owes, that its
  * container wrote after it -- later in the same instance, which the stamps
- * in the names order, or in any later instance -- and no entry names. */
+ * in the names order, or in any later instance -- and no entry names, of
+ * files that are gone. */
 static void owe_copies_after(checkpoint *cp, const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -1554,7 +1570,7 @@ static void owe_copies_after(checkpoint *cp, const char *path)
         if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, n) >= (int)sizeof(candidate))
             continue;
         struct stat st;
-        if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode))
+        if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode) || plain_file_there(candidate))
             continue;
         uint64_t birth = path_birth_ns(candidate);
         if (find(cp, st.st_dev, st.st_ino, birth))
@@ -1601,14 +1617,12 @@ void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
     size_t len = strlen(path);
     if (!is_copy_name(path) || len >= PATH_MAX || find(cp, dev, ino, birth))
         return;
-    /* The kubelet names the copy before it removes the file. While the file
-     * is there, what was read of it is its own entry's to say, and that
-     * entry follows it into the copy when it goes. */
+    /* The file's entry follows it into the copy when it goes. */
+    if (plain_file_there(path))
+        return;
     char plain[PATH_MAX];
     memcpy(plain, path, len - 3);
     plain[len - 3] = '\0';
-    if (access(plain, F_OK) == 0)
-        return;
     /* Gone, and its entry still at its name: the start's collection found
      * the file, and the kubelet compressed it before this first look. The
      * entry follows it into the copy here, as that collection would have
