@@ -174,6 +174,18 @@ struct watcher {
     bool     scan_failed_all;
     char    *scan_failed_dir[WATCHER_FAILED_DIRS];
     unsigned scan_failed_dirs;
+    /* Where the start's first look at the kubelet's compressed copies is
+     * still to be had: the directories no scan has listed since the start,
+     * of those the first one could not. The scan that lists one judges the
+     * copies in it as the first would have (checkpoint_copy_found()). A
+     * handful by name; past that, or when the tree itself was not listed,
+     * every directory the next scan lists. */
+    char    *unjudged[WATCHER_FAILED_DIRS];
+    unsigned unjudged_count;
+    bool     unjudged_all;
+    /* The directory scan_container_dir() is in is looked at for the first
+     * time since the start. */
+    bool     scan_first_look;
 
     source **sources;
     uint32_t count;
@@ -1982,7 +1994,7 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     uint64_t birth = path_birth_ns(path);
     /* What the positions of the run before do not name, they say at this
      * look whether anybody read. */
-    if (!w->initial_scan_done)
+    if (w->scan_first_look)
         checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
     uint64_t        offset = 0;
     checkpoint_owed owed;
@@ -2383,6 +2395,81 @@ static bool scan_missed(const watcher *w, const char *path)
     return false;
 }
 
+/* Whether `dir` is `in`, or under it. */
+static bool dir_within(const char *dir, const char *in)
+{
+    size_t n = strlen(in);
+    return strncmp(dir, in, n) == 0 && (dir[n] == '\0' || dir[n] == '/');
+}
+
+/* Whether a scan listing `dir` is the first look at it since the start. */
+static bool first_look_at(const watcher *w, const char *dir)
+{
+    if (!w->initial_scan_done || w->unjudged_all)
+        return true;
+    for (unsigned i = 0; i < w->unjudged_count; i++)
+        if (dir_within(dir, w->unjudged[i]))
+            return true;
+    return false;
+}
+
+/* `dir`, kept among the directories still to be looked at first, once. */
+static bool keep_unjudged(char **next, unsigned *n, const char *dir)
+{
+    for (unsigned i = 0; i < *n; i++)
+        if (strcmp(next[i], dir) == 0)
+            return true;
+    if (*n == WATCHER_FAILED_DIRS || (next[*n] = strdup(dir)) == nullptr)
+        return false;
+    (*n)++;
+    return true;
+}
+
+/* After a scan: of the directories whose first look was still to be had,
+ * those it did not list -- at the first scan, the ones it could not. */
+static void note_unjudged(watcher *w)
+{
+    bool every = !w->initial_scan_done || w->unjudged_all;
+    if (!every && w->unjudged_count == 0)
+        return;
+    if (w->scan_failed_all) {
+        /* Not known what was listed: what was still to be looked at still
+         * is. */
+        if (!w->initial_scan_done)
+            w->unjudged_all = true;
+        return;
+    }
+    char    *next[WATCHER_FAILED_DIRS];
+    unsigned n    = 0;
+    bool     kept = true;
+    for (unsigned f = 0; f < w->scan_failed_dirs && kept; f++) {
+        const char *failed = w->scan_failed_dir[f];
+        if (every) {
+            kept = keep_unjudged(next, &n, failed);
+            continue;
+        }
+        /* One still to be looked at in what could not be read, or what
+         * could not be read in one still to be looked at. */
+        for (unsigned u = 0; u < w->unjudged_count && kept; u++) {
+            if (dir_within(w->unjudged[u], failed))
+                kept = keep_unjudged(next, &n, w->unjudged[u]);
+            else if (dir_within(failed, w->unjudged[u]))
+                kept = keep_unjudged(next, &n, failed);
+        }
+    }
+    for (unsigned u = 0; u < w->unjudged_count; u++)
+        free(w->unjudged[u]);
+    w->unjudged_count = 0;
+    w->unjudged_all   = !kept;
+    if (!kept) {
+        for (unsigned i = 0; i < n; i++)
+            free(next[i]);
+        return;
+    }
+    memcpy(w->unjudged, next, n * sizeof(next[0]));
+    w->unjudged_count = n;
+}
+
 /* Where a file falls among its container's, by its name: "<n>.log" is
  * instance n's live file, "<n>.log.<stamp>" one of its rotations. A name
  * that says no instance goes after those that do. */
@@ -2485,9 +2572,10 @@ static void scan_container_dir(watcher *w, const char *dir)
     uint32_t    count      = 0;
     bool        sorted     = true;
     /* The copies are looked at while a position says one is to be read, and
-     * at the first look, which is when the ones no position names are
-     * judged. */
-    bool        compressed = w->cp && (!w->initial_scan_done ||
+     * at the first look at the directory, which is when the ones no
+     * position names are judged. */
+    w->scan_first_look     = first_look_at(w, dir);
+    bool        compressed = w->cp && (w->scan_first_look ||
                                        checkpoint_names_compressed(w->cp));
     w->scan_names.len      = 0;
     w->scan_latest       = 0;
@@ -2535,6 +2623,7 @@ static void scan_container_dir(watcher *w, const char *dir)
         scan_read_out(w, dir, &d);
     }
     w->scan_latest_known = false;
+    w->scan_first_look   = false;
     dirread_close(&d);
 }
 
@@ -2737,6 +2826,7 @@ void watcher_scan(watcher *w)
         w->deferred_full_warned = false;
     flush_decisions(w);
 
+    note_unjudged(w);
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
     metric_set(w->m.filtered, w->scan_filtered);
@@ -3864,6 +3954,8 @@ void watcher_free(watcher *w)
         checkpoint_set_held(w->cp, nullptr, nullptr);
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
         free(w->scan_failed_dir[i]);
+    for (unsigned i = 0; i < w->unjudged_count; i++)
+        free(w->unjudged[i]);
 
     if (w->scan_timer)
         loop_timer_cancel(w->loop, w->scan_timer);

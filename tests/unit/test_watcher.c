@@ -3842,6 +3842,70 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     env_done(&v);
 }
 
+/* A start whose first scan could not list a container's directory, or the
+ * tree, judges the copies in it at the scan that first can, as that first
+ * scan would have: one no position names, of a rotation compressed while no
+ * agent ran, is read whole, before the file after it -- and not left to the
+ * next start, by when the kubelet has deleted it. */
+static void copies_judged_when_listed(bool tree)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "app", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    /* While no agent ran: a container that rotated once, the rotation
+     * compressed. */
+    char side[320], side_dir[320], rotated[352];
+    make_log(&v, "side", side, sizeof(side));
+    snprintf(side_dir, sizeof(side_dir), "%s/default_web-1_" UID "/side", v.pods);
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", side);
+    append_lines(rotated, "copy", 1, 3);
+    compress_away(rotated);
+    append_lines(side, "live", 1, 2);
+
+    /* The start's first scan may not list that directory: made as somebody
+     * else, as the suite runs as root. */
+    v.n  = 0;
+    v.cp = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    const char *locked = tree ? v.pods : side_dir;
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0);
+    watcher_config cfg = env_cfg(&v, false);
+    CHECK(seteuid(65534) == 0);
+    v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+    CHECK(seteuid(0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    CHECK(chmod(locked, 0o755) == 0);
+    CHECK(v.w != nullptr);
+    if (!v.w)
+        return;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    static const char *const WANT[] = { "copy-1", "copy-2", "copy-3", "live-1", "live-2" };
+    for (int i = 0; i < 5 && i < v.n; i++)
+        CHECK_STR(v.msg[i], WANT[i]);
+    env_done(&v);
+}
+
+static void test_copies_a_first_scan_could_not_list_are_judged_when_it_can(void)
+{
+    copies_judged_when_listed(false);
+    copies_judged_when_listed(true);
+}
+
 /* The kubelet compresses a rotation between a start's collection of the
  * positions and its first look at the files: the collection found the
  * rotation's file and kept its entry at the plain name, and the look finds
@@ -6913,6 +6977,8 @@ void suite_watcher(void)
              test_a_file_not_read_yet_is_found_in_its_copy_by_its_name);
     test_run("watcher/a-rotation-compressed-as-a-start-looks-is-read-once",
              test_a_rotation_compressed_as_a_start_looks_is_read_once);
+    test_run("watcher/copies-a-first-scan-could-not-list-are-judged-when-it-can",
+             test_copies_a_first_scan_could_not_list_are_judged_when_it_can);
     test_run("watcher/a-rotated-files-position-takes-its-guard",
              test_a_rotated_files_position_takes_its_guard);
     test_run("watcher/what-is-let-go-is-counted-once", test_what_is_let_go_is_counted_once);

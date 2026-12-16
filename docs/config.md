@@ -513,7 +513,9 @@ written, rotated and compressed while the agent was down, however long that
 was and whatever became of the files before it -- and is read whole. Copies are
 read before the container's uncompressed files, in the order of the stamps in
 their names. Only a start does this: a copy that appears under a running agent
-is of a file that agent had, and is read through the file.
+is of a file that agent had, and is read through the file. A directory the
+start's first scan cannot list has its copies judged so by the first scan that
+can.
 
 The first agent on a node reads no copy. Nothing says whether what it finds was
 read by something else, so the copies there are marked, as the plain rotations
