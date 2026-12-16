@@ -235,6 +235,10 @@ struct source {
     bool     has_sink_override;
     uint32_t sink_gen;     /* pod-cache generation */
     uint32_t sink_cfg_gen; /* ... and configuration generation */
+    /* What the annotation last said, when it said anything: the override is
+     * places in the list of sinks, which a reload may move, and the names
+     * are what finds them again once the pod can no longer be asked. */
+    char *sink_choice;
 
     /* The pipeline's routing table as this file's records meet it. Where
      * its one step says every record of the file comes to the same rule,

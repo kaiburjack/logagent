@@ -20,8 +20,10 @@
 #include "memstat.h"
 #include "pipeline.h"
 #include "route.h"
+#include "sink.h"
 #include "source.h"
 #include "suites.h"
+#include "tailer.h"
 #include "test.h"
 
 /* ------------------------------------------------------- a fake pod cache -- */
@@ -303,6 +305,145 @@ static void rig_down(rig *r)
 {
     pipeline_free(r->pipe);
     config_free(r->cfg);
+}
+
+/* A sink that keeps what it is given, in its queue. */
+static const sink_vtable keeps = { .type = "keeps" };
+
+static bool emit_line(pipeline *p, source *src, uint64_t end, const char *msg)
+{
+    entry e = { .src          = src,
+                .ts_ns        = 1,
+                .start_offset = end - 10,
+                .end_offset   = end,
+                .safe_end     = end,
+                .msg          = msg,
+                .msg_len      = strlen(msg),
+                .line_count   = 1 };
+    return pipeline_emit(p, &e);
+}
+
+/* A pod's own choice of sinks is a choice of names, and stays one across a
+ * reload. It is kept for the file as the sinks' places in the list; a reload
+ * may put them in other places, and the places are found again by the names
+ * -- from the pod's annotation where the cache still has the pod, and from
+ * what the annotation last said where it has not: a pod that is gone while
+ * its file is still read. Left at the old places, the rest of that file went
+ * to whichever sinks stood there now. */
+static void test_a_pods_own_sinks_are_names_across_a_reload(void)
+{
+#define OWN_SINKS(first, second)                                       \
+    "enrich:\n"                                                        \
+    "  sink_annotation: logagent/sinks\n"                              \
+    "sinks:\n"                                                         \
+    "  - { name: " first ", type: stdout, path: /dev/null }\n"         \
+    "  - { name: " second ", type: stdout, path: /dev/null }\n"        \
+    "routes:\n"                                                        \
+    "  - { match: {}, sinks: [a] }\n"
+    fake_cache cache = { .known      = true,
+                         .ann_key    = "logagent/sinks",
+                         .ann_value  = "b",
+                         .generation = 1 };
+    rig r;
+    if (!rig_up(&r, OWN_SINKS("a", "b"), &cache))
+        return;
+    sink a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    CHECK(sink_init(&a, "a", &keeps, 8, 1u << 20) && sink_init(&b, "b", &keeps, 8, 1u << 20));
+    sink *as_made[] = { &a, &b };
+    pipeline_configure(r.pipe, r.cfg, as_made, 2);
+
+    source *src = source_new("/var/log/pods/prod_api-7d9f_uid-1/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK(emit_line(r.pipe, src, 10, "to the sink the pod named"));
+        CHECK_U64(rqueue_len(&b.q), 1);
+        CHECK_U64(rqueue_len(&a.q), 0);
+
+        /* The pod is gone from the cache, and a reload lists the sinks the
+         * other way round. */
+        cache.known = false;
+        char    err[CONFIG_ERROR_MAX] = { 0 };
+        config *turned = config_parse(OWN_SINKS("b", "a"), strlen(OWN_SINKS("b", "a")), err,
+                                      sizeof(err));
+        CHECK(turned != nullptr);
+        if (turned) {
+            sink *as_turned[] = { &b, &a };
+            pipeline_configure(r.pipe, turned, as_turned, 2);
+            CHECK(emit_line(r.pipe, src, 20, "still to the sink the pod named"));
+            CHECK_U64(rqueue_len(&b.q), 2);
+            CHECK_U64(rqueue_len(&a.q), 0);
+
+            /* And back, with the pod known again: asked, as ever. */
+            cache.known = true;
+            cache.generation++;
+            pipeline_configure(r.pipe, r.cfg, as_made, 2);
+            CHECK(emit_line(r.pipe, src, 30, "and after the next reload"));
+            CHECK_U64(rqueue_len(&b.q), 3);
+            CHECK_U64(rqueue_len(&a.q), 0);
+
+            /* A sink the pod named that a reload took away is one nobody
+             * configured: the table's answer stands, as for a pod that is
+             * known. */
+            cache.known = false;
+            config *less = config_parse(
+                "enrich:\n  sink_annotation: logagent/sinks\n"
+                "sinks:\n  - { name: a, type: stdout, path: /dev/null }\n"
+                "routes:\n  - { match: {}, sinks: [a] }\n",
+                strlen("enrich:\n  sink_annotation: logagent/sinks\n"
+                       "sinks:\n  - { name: a, type: stdout, path: /dev/null }\n"
+                       "routes:\n  - { match: {}, sinks: [a] }\n"),
+                err, sizeof(err));
+            CHECK(less != nullptr);
+            if (less) {
+                sink *only[] = { &a };
+                pipeline_configure(r.pipe, less, only, 1);
+                CHECK(emit_line(r.pipe, src, 40, "to the table's sink"));
+                CHECK_U64(rqueue_len(&b.q), 3);
+                CHECK_U64(rqueue_len(&a.q), 1);
+                pipeline_configure(r.pipe, r.cfg, as_made, 2);
+                config_free(less);
+            }
+
+            /* What is kept is what the annotation said last, not first. */
+            cache.known     = true;
+            cache.ann_value = "a";
+            cache.generation++;
+            CHECK(emit_line(r.pipe, src, 50, "the pod chose again"));
+            CHECK_U64(rqueue_len(&a.q), 2);
+            cache.known = false;
+            pipeline_configure(r.pipe, turned, as_turned, 2);
+            CHECK(emit_line(r.pipe, src, 60, "and its last choice stands"));
+            CHECK_U64(rqueue_len(&a.q), 3);
+            CHECK_U64(rqueue_len(&b.q), 3);
+            pipeline_configure(r.pipe, r.cfg, as_made, 2);
+
+            /* A choice withdrawn is none, and nothing of it is kept. */
+            cache.known     = true;
+            cache.ann_value = "b";
+            cache.generation++;
+            CHECK(emit_line(r.pipe, src, 70, "to the second sink once more"));
+            CHECK_U64(rqueue_len(&b.q), 4);
+            cache.ann_value = nullptr;
+            cache.generation++;
+            CHECK(emit_line(r.pipe, src, 80, "the pod names none"));
+            CHECK_U64(rqueue_len(&a.q), 4);
+            cache.known = false;
+            pipeline_configure(r.pipe, turned, as_turned, 2);
+            CHECK(emit_line(r.pipe, src, 90, "and none it is"));
+            CHECK_U64(rqueue_len(&a.q), 5);
+            CHECK_U64(rqueue_len(&b.q), 4);
+            pipeline_configure(r.pipe, r.cfg, as_made, 2);
+            config_free(turned);
+        }
+    }
+    sink_destroy(&a);
+    sink_destroy(&b);
+    if (src)
+        source_release(src);
+    rig_down(&r);
+#undef OWN_SINKS
 }
 
 static const char *SINKS = "sinks:\n"
@@ -1091,6 +1232,8 @@ void suite_matching(void)
     test_run("matching/filter-defers-on-expression", test_filter_defers_on_an_expression);
     test_run("matching/filter-with-an-or", test_filter_with_an_or);
     test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
+    test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
+             test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("unrouted/needs-a-certain-drop", test_proof_needs_a_certain_drop);
     test_run("unrouted/never-judges-a-record", test_proof_never_judges_a_record_scoped_expression);
     test_run("unrouted/conservative-about-unknown", test_proof_is_conservative_about_unknown_metadata);

@@ -282,6 +282,7 @@ void source_release(source *src)
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
     free(src->fields);
+    free(src->sink_choice);
     free(src->edit.prog);
     free(src->route.prog);
     free(src); /* the path lives in this block */

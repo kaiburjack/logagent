@@ -472,14 +472,27 @@ static void resolve_sink_override(pipeline *p, source *src)
     /* As with the workload labels: a pod the cache can no longer answer for is
      * not a pod that has withdrawn its annotation. Clearing the override on a
      * miss would ship the dying breath of a pod annotated "none" -- the one
-     * record set its author explicitly asked never to leave the node. */
-    if (p->meta.known && !p->meta.known(p->meta.ud, &src->pod))
-        return;
-
-    src->sink_gen     = gen;
-    src->sink_cfg_gen = p->cfg->generation;
-
-    const char *value = p->meta.annotation(p->meta.ud, &src->pod, key);
+     * record set its author explicitly asked never to leave the node. What
+     * the pod chose stands; but it is kept as places in the list of sinks,
+     * and after a reload the places are found again from the names it gave,
+     * or the rest of the file goes to whatever sinks stand there now. */
+    const char *value;
+    if (p->meta.known && !p->meta.known(p->meta.ud, &src->pod)) {
+        if (src->sink_cfg_gen == p->cfg->generation || !src->sink_choice)
+            return;
+        src->sink_cfg_gen = p->cfg->generation;
+        value             = src->sink_choice;
+    } else {
+        src->sink_gen     = gen;
+        src->sink_cfg_gen = p->cfg->generation;
+        value             = p->meta.annotation(p->meta.ud, &src->pod, key);
+        /* Kept for the day the pod cannot be asked. Without the memory for
+         * it, the places stand as they are until it can be. */
+        if (!value || !src->sink_choice || strcmp(src->sink_choice, value) != 0) {
+            free(src->sink_choice);
+            src->sink_choice = value ? strdup(value) : nullptr;
+        }
+    }
 
     /* Reset only once the cache has actually answered, so that "no annotation"
      * is a fact about the pod rather than about our knowledge of it. */
