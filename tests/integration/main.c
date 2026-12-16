@@ -5176,12 +5176,12 @@ static void scenario_es_a_removed_sink_holding_aside_is_let_go(void)
  * has a backlog Elasticsearch is still taking, a sink goes on delivering the
  * backlog: shutdown.drain_timeout is how long a destination may take
  * nothing, and this one takes a batch every few hundred milliseconds. Only
- * the held document is let go of. Counted from when the hold began, the
- * clock ran on while the others were taken, and everything still queued a
- * second later was dropped as "removed". */
+ * the held document is let go of. A clock counted from when the hold
+ * began runs on while the others are taken, and drops everything still
+ * queued a drain timeout later as "removed". */
 static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
 {
-    enum { BACKLOG = 120 };
+    enum { BACKLOG = 200 };
     env e;
     env_init(&e);
 
@@ -5199,7 +5199,7 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
         "    url: \"http://127.0.0.1:%d\"\n"
         "    index: \"logs-k8s-%%{namespace}\"\n"
         "    batch_entries: 10\n"
-        "    queue_records: 200\n"
+        "    queue_records: 300\n"
         "    batch_timeout: 100ms\n";
     char es[512];
     snprintf(es, sizeof(es), sinks_es, port);
@@ -5211,7 +5211,7 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
                "%s"
                "routes:\n"
                "  - { match: {}, sinks: [keep, es] }\n"
-               "shutdown: { drain_timeout: 1s }\n",
+               "shutdown: { drain_timeout: 3s }\n",
                e.out, es);
     env_start_config(&e);
 
@@ -5220,9 +5220,11 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
     CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
 
-    /* A backlog of twelve batches in the sink's queue, each answered after
-     * 300 ms: more than three seconds of delivery, three times the drain
-     * timeout. */
+    /* A backlog of twenty batches in the sink's queue, each answered after
+     * 300 ms: six seconds of delivery, twice the drain timeout. And the
+     * drain timeout is ten answers long: on a machine that gives this
+     * process or the stub nothing for a second or two, the answer that is
+     * late for it is still one in time. */
     it_stub_answer_after(&stub, 300);
     write_lines(prod, BACKLOG, "prod backlog");
     CHECK(it_wait_metric(e.port, "logagent_sink_submitted_total{sink=\"es\"}",
@@ -5235,15 +5237,15 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
                "  - { name: keep, type: stdout, path: \"%s\" }\n"
                "routes:\n"
                "  - { match: {}, sinks: [keep] }\n"
-               "shutdown: { drain_timeout: 1s }\n",
+               "shutdown: { drain_timeout: 3s }\n",
                e.out);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
     /* Every document of the backlog arrives; the held one alone is let go
      * of, once nothing else is being taken. */
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1 + BACKLOG, 15000));
-    CHECK(wait_said(&e, "letting go of what it holds", 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1 + BACKLOG, 30000));
+    CHECK(wait_said(&e, "letting go of what it holds", 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"removed\"}", 1,
                          3000));
     CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"removed\"}"),
