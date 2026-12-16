@@ -1337,43 +1337,51 @@ static bool copy_named_by_another(const checkpoint *cp, const cp_entry *e, const
     return false;
 }
 
-/* An entry whose file is gone, made the entry of the kubelet's compressed
- * copy of it when there is one beside it: see checkpoint_gc(). */
-static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
+/* The kubelet's compressed copy of the file an entry was about, where there
+ * is one beside it: its path, what it is, and whether the entry has read
+ * all of it (`read`). */
+typedef struct {
+    char        path[PATH_MAX];
+    struct stat st;
+    bool        read;
+} its_copy;
+
+static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
 {
-    cp_entry   *e     = &cp->entries[i];
+    const cp_entry *e     = &cp->entries[i];
     const char *slash = strrchr(e->path, '/');
     if (!slash || slash == e->path)
-        return FOLLOW_NOT;
+        return false;
     /* A mark wants nothing of its file, and nothing of the copy. */
     bool mark = !was_owed(e);
     const char *name = slash + 1;
     const char *dot  = strstr(name, ".log.");
     size_t      stem = dot ? (size_t)(dot - name) + 4 : strlen(name);
     if (stem < 4 || strncmp(name + stem - 4, ".log", 4) != 0)
-        return FOLLOW_NOT;
+        return false;
 
     char   dir[PATH_MAX];
     size_t dir_len = (size_t)(slash - e->path);
     if (dir_len >= sizeof(dir))
-        return FOLLOW_NOT;
+        return false;
     memcpy(dir, e->path, dir_len);
     dir[dir_len] = '\0';
 
-    char        found[PATH_MAX] = "";
-    struct stat st;
+    char *found = c->path;
+    found[0]    = '\0';
     /* At a rotated name, its own copy is "<that name>.gz", and decides: the
      * stamp in the name is the file's alone. */
     if (dot) {
-        if (snprintf(found, sizeof(found), "%s.gz", e->path) >= (int)sizeof(found))
-            return FOLLOW_NOT;
+        if (snprintf(found, sizeof(c->path), "%s.gz", e->path) >= (int)sizeof(c->path))
+            return false;
         if (access(found, F_OK) == 0) {
-            if (mark)
-                return stat(found, &st) == 0 && S_ISREG(st.st_mode)
-                           ? follow(cp, e, found, &st, true)
-                           : FOLLOW_NOT;
-            copy_is is = is_copy_of(e, found, true, &st);
-            return is == COPY_NOT ? FOLLOW_NOT : follow(cp, e, found, &st, is == COPY_READ);
+            if (mark) {
+                c->read = true;
+                return stat(found, &c->st) == 0 && S_ISREG(c->st.st_mode);
+            }
+            copy_is is = is_copy_of(e, found, true, &c->st);
+            c->read    = is == COPY_READ;
+            return is != COPY_NOT;
         }
         found[0] = '\0';
     }
@@ -1382,14 +1390,14 @@ static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
      * rules turned the file away, leaves the copy to the start that finds
      * it, and to what its rules want of what was written since. */
     if (mark)
-        return FOLLOW_NOT;
+        return false;
     /* It rotated as well as went: whichever copy holds what its guard was
      * taken from. One that ends where the position is, before one that goes
      * on past it: the first is as long as the file was read, to the byte,
      * and the second only begins as it did. */
     dirread d;
     if (!dirread_open(&d, dir))
-        return FOLLOW_NOT;
+        return false;
     copy_is     best = COPY_NOT;
     const char *n;
     while (best != COPY_READ && (n = dirread_next(&d, nullptr)) != nullptr) {
@@ -1406,12 +1414,30 @@ static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
         copy_is     is = is_copy_of(e, candidate, false, &its);
         if (is == COPY_NOT || (is == COPY_MORE && best != COPY_NOT))
             continue;
-        memcpy(found, candidate, sizeof(found));
-        st   = its;
-        best = is;
+        memcpy(found, candidate, sizeof(c->path));
+        c->st = its;
+        best  = is;
     }
     dirread_close(&d);
-    return best == COPY_NOT ? FOLLOW_NOT : follow(cp, e, found, &st, best == COPY_READ);
+    c->read = best == COPY_READ;
+    return best != COPY_NOT;
+}
+
+/* An entry whose file is gone, made the entry of the kubelet's compressed
+ * copy of it when there is one beside it: see checkpoint_gc(). */
+static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
+{
+    its_copy c;
+    if (!find_its_copy(cp, i, &c))
+        return FOLLOW_NOT;
+    return follow(cp, &cp->entries[i], c.path, &c.st, c.read);
+}
+
+bool checkpoint_copy_holds_rest(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    its_copy        c;
+    return e && was_owed(e) && find_its_copy(cp, (uint32_t)(e - cp->entries), &c) && !c.read;
 }
 
 bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)

@@ -299,6 +299,29 @@ static uint64_t append_lines(const char *path, const char *prefix, int from, int
     return (uint64_t)st.st_size;
 }
 
+/* append_lines(), each line stamped with the moment it is written, as a
+ * runtime stamps it: what tells a compressed copy by the lines it holds. */
+static uint64_t append_lines_now(const char *path, const char *prefix, int from, int to)
+{
+    FILE *f = fopen(path, "ae");
+    CHECK(f != nullptr);
+    if (f) {
+        for (int i = from; i <= to; i++) {
+            struct timespec now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            struct tm tm;
+            gmtime_r(&now.tv_sec, &tm);
+            char stamp[32];
+            strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+            fprintf(f, "%s.%09ldZ stdout F %s-%d\n", stamp, now.tv_nsec, prefix, i);
+        }
+        fclose(f);
+    }
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    return (uint64_t)st.st_size;
+}
+
 /* Writes a position file by hand: it is the only way to express a position
  * that disagrees with the file, which is the whole subject here. */
 static void record_position(const env *v, const char *log, uint64_t offset)
@@ -511,6 +534,7 @@ static void set_max_open_files(env *v, uint32_t n)
 
 /* What there is room for downstream, from env.room: defined below. */
 static uint32_t room_left(void *ud);
+static uint64_t gauge_now(const char *name);
 
 /* Appends `text` as it is: a line the runtime has not finished, say. */
 static void append_raw(const char *path, const char *text)
@@ -1727,6 +1751,49 @@ static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
     CHECK_U64(watcher_deferred_count(v.w), 1);
 
     g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* A rotation waiting to be decided, compressed and deleted by the kubelet
+ * meanwhile, is not let go unread: its copy holds what it is owed, read
+ * once the file can be decided -- and nothing of it is counted abandoned. */
+static void test_a_waiting_rotation_compressed_is_read_from_its_copy(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+    append_lines_now(v.log, "first", 1, 4);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-130000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines_now(v.log, "second", 1, 2);
+    watcher_scan(v.w);
+    CHECK_U64(watcher_deferred_count(v.w), 2);
+
+    abandoned_then then = abandoned_now();
+    compress_away(rotated);
+    watcher_scan(v.w);
+    CHECK_U64(abandoned_since(&then, "undecided"), 0);
+
+    /* Decided. */
+    g_verdict = FILTER_ACCEPT;
+    for (int round = 0; round < 4; round++) {
+        watcher_scan(v.w);
+        pump(&v);
+    }
+    CHECK_U64((uint64_t)v.n, 6);
+    static const char *const WANT[] = { "first-1", "first-2", "first-3",
+                                        "first-4", "second-1", "second-2" };
+    for (int k = 0; k < 6 && k < v.n; k++)
+        CHECK_STR(v.msg[k], WANT[k]);
+    CHECK_U64(abandoned_since(&then, "undecided"), 0);
     env_done(&v);
 }
 
@@ -4194,6 +4261,100 @@ static void test_what_is_let_go_is_counted_once(void)
     env_crash_and_start(&v);
     CHECK_U64(rendered_total("logagent_bytes_gone_undelivered_total") - gone, size - abandoned);
 
+    env_done(&v);
+}
+
+/* A file the rules stopped while what was read of it before was not
+ * acknowledged -- some of it still in the file's hands, for want of room --
+ * deleted with its pod before the agent stops: the stop is written as it
+ * stands, and the next start counts what it owed as gone -- once, and not
+ * at the stop as well. */
+static void test_a_stopped_file_deleted_at_shutdown_is_counted_once(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    v.room       = 2; /* and the rest waits in the file's hands */
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    uint64_t size = append_lines(v.log, "line", 1, 4);
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    v.room    = 0;
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    abandoned_then then = abandoned_now();
+    watcher_drain_end(v.w);
+    CHECK_U64(abandoned_since(&then, "shutdown"), 0);
+    watcher_checkpoint(v.w);
+
+    uint64_t gone = rendered_total("logagent_bytes_gone_undelivered_total");
+    g_verdict     = FILTER_ACCEPT;
+    env_crash_and_start(&v);
+    CHECK_U64(rendered_total("logagent_bytes_gone_undelivered_total") - gone, size);
+    env_done(&v);
+}
+
+/* A rotation the kubelet compressed and deleted while a sink took next to
+ * nothing, held past input.max_deleted_bytes and let go: what was not read
+ * of it is in the copy, and is read from there once what was is delivered
+ * -- nothing of it is counted abandoned. */
+static void test_a_deleted_rotation_let_go_is_read_from_its_copy(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.hold              = true;
+    v.room              = 1;
+    v.linger_ms         = 1;
+    v.max_deleted_bytes = 64;
+    append_lines_now(v.log, "app", 1, 6);
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    watcher_checkpoint(v.w);
+
+    /* Rotated, seen so, then compressed at the next rotation. */
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    compress_away(rotated);
+    watcher_scan(v.w);
+    pump(&v);
+    abandoned_then then = abandoned_now();
+    watcher_checkpoint(v.w);
+    CHECK_U64(abandoned_since(&then, "budget"), 0);
+    CHECK_U64(gauge_now("logagent_deleted_bytes_held"), 0);
+
+    /* The sink takes everything again. */
+    v.room = 64;
+    for (int round = 0; round < 8 && v.n < 6; round++) {
+        ack_held(&v);
+        pump(&v);
+        mono_advance(10);
+        watcher_checkpoint(v.w);
+        watcher_scan(v.w);
+        pump(&v);
+    }
+    CHECK_U64((uint64_t)v.n, 6);
+    for (int k = 0; k < 6 && k < v.n; k++) {
+        char want[16];
+        snprintf(want, sizeof(want), "app-%d", k + 1);
+        CHECK_STR(v.msg[k], want);
+    }
+    CHECK_U64(abandoned_since(&then, "budget"), 0);
     env_done(&v);
 }
 
@@ -7104,6 +7265,12 @@ void suite_watcher(void)
              test_a_rotation_compressed_as_a_start_looks_is_read_once);
     test_run("watcher/copies-a-first-scan-could-not-list-are-judged-when-it-can",
              test_copies_a_first_scan_could_not_list_are_judged_when_it_can);
+    test_run("watcher/a-waiting-rotation-compressed-is-read-from-its-copy",
+             test_a_waiting_rotation_compressed_is_read_from_its_copy);
+    test_run("watcher/a-stopped-file-deleted-at-shutdown-is-counted-once",
+             test_a_stopped_file_deleted_at_shutdown_is_counted_once);
+    test_run("watcher/a-deleted-rotation-let-go-is-read-from-its-copy",
+             test_a_deleted_rotation_let_go_is_read_from_its_copy);
     test_run("watcher/copies-decompressed-at-a-start-stay-within-the-budget",
              test_copies_decompressed_at_a_start_stay_within_the_budget);
     test_run("watcher/a-copy-that-cannot-be-decompressed-waits-a-minute",

@@ -626,6 +626,32 @@ static void note_deferred_full(watcher *w, const char *path)
 
 static bool scan_missed(const watcher *w, const char *path);
 static bool went_on_past_the_stop(const source *src);
+
+
+/* A line begun and not ended at what was read of a file whose copy holds
+ * the rest, let go of: given back, so that the reading of the copy, from
+ * where this one ends, has it whole -- and not shipped cut short as the
+ * last line of a file going away is. The guard is had again where the
+ * reading now ends, from the file, still open. */
+static void give_back_unended(source *src)
+{
+    if (src->skipping || src->pending.len == 0)
+        return;
+    const unsigned char *p    = (const unsigned char *)src->pending.p;
+    size_t               keep = src->pending.len;
+    while (keep > 0 && p[keep - 1] != '\n')
+        keep--;
+    uint64_t back = src->pending.len - keep;
+    if (back == 0)
+        return;
+    src->pending.len = keep;
+    src->read_offset -= back;
+    src->guard_len = 0;
+    if (src->read_offset >= SOURCE_GUARD &&
+        pread(src->fd, src->guard, SOURCE_GUARD, (off_t)(src->read_offset - SOURCE_GUARD)) ==
+            (ssize_t)SOURCE_GUARD)
+        src->guard_len = SOURCE_GUARD;
+}
 static uint64_t deleted_held(const watcher *w);
 
 /* Drops entries that the latest scan did not see: the file is gone. Unless
@@ -635,12 +661,35 @@ static uint64_t deleted_held(const watcher *w);
  * what it was owed with it, unread, and that is said and counted; a live log
  * renamed by a rotation is not gone, but found under its new name and kept
  * (adopt_rotated). */
+/* A rotation waiting to be decided that the kubelet compressed and then
+ * removed: what it is owed is in the copy, which is entered at the offset
+ * the file would have started at, and read from there once the rules can
+ * say what to do with it -- as a start reads a copy a position names. */
+static bool owed_to_copy(watcher *w, const deferred *d)
+{
+    char        gz[PATH_MAX];
+    struct stat st;
+    if (!w->cp || !d->rotated ||
+        snprintf(gz, sizeof(gz), "%s.gz", d->path) >= (int)sizeof(gz) || stat(gz, &st) != 0 ||
+        !S_ISREG(st.st_mode))
+        return false;
+    checkpoint_place(w->cp, st.st_dev, st.st_ino, path_birth_ns(gz), d->offset, gz);
+    log_info("watcher: %s was compressed while it waited to be decided; %llu byte(s) owed of it "
+             "are read from its copy, %s, once it is",
+             d->path, (unsigned long long)d->owed, gz);
+    return true;
+}
+
 static void deferred_sweep(watcher *w)
 {
     for (uint32_t i = 0; i < w->deferred_count;) {
         const deferred *d = &w->deferred_files[i];
         if (d->seen || scan_missed(w, d->path)) {
             i++;
+            continue;
+        }
+        if (!d->decided && d->owed && owed_to_copy(w, d)) {
+            deferred_drop_at(w, i);
             continue;
         }
         if (!d->decided && d->owed) {
@@ -4363,11 +4412,22 @@ static void let_go(watcher *w, source *src, uint64_t size)
 {
     uint64_t unread = owed_between(src, src->read_offset, size);
     char     who[SOURCE_DESCRIBE_MAX];
-    log_warn("watcher: letting go of %s, deleted with %llu byte(s) unread: the deleted files "
-             "held open came to more than input.max_deleted_bytes (%llu)",
-             source_describe(src, who, sizeof(who)), (unsigned long long)unread,
-             (unsigned long long)w->cfg.max_deleted_bytes);
-    metric_add(w->m.deleted_abandoned[ABANDONED_BUDGET], unread);
+    if (w->cp && checkpoint_copy_holds_rest(w->cp, src->dev, src->ino, src->birth_ns)) {
+        /* What was not read is in the copy, read from there once what was
+         * is delivered. */
+        give_back_unended(src);
+        log_info("watcher: letting go of %s, deleted with %llu byte(s) unread, which its "
+                 "compressed copy holds: the deleted files held open came to more than "
+                 "input.max_deleted_bytes (%llu)",
+                 source_describe(src, who, sizeof(who)), (unsigned long long)unread,
+                 (unsigned long long)w->cfg.max_deleted_bytes);
+    } else {
+        log_warn("watcher: letting go of %s, deleted with %llu byte(s) unread: the deleted "
+                 "files held open came to more than input.max_deleted_bytes (%llu)",
+                 source_describe(src, who, sizeof(who)), (unsigned long long)unread,
+                 (unsigned long long)w->cfg.max_deleted_bytes);
+        metric_add(w->m.deleted_abandoned[ABANDONED_BUDGET], unread);
+    }
     if (w->cp)
         checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, src->read_offset);
     src->unlinked = true;

@@ -311,6 +311,11 @@ void checkpoint_set_held(checkpoint *cp, checkpoint_held_fn *fn, void *ud);
  * false: what was not delivered is nowhere, and the caller counts it. */
 bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
 
+/* Whether the kubelet's compressed copy of a file whose entry still owes
+ * holds more than the entry's position: what checkpoint_leave_to_copy()
+ * would find, asked without moving anything. */
+bool checkpoint_copy_holds_rest(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
+
 /* Whether any entry is a compressed copy's with something to read in it:
  * until one is, a scan has no compressed file to look at. A mark on a copy
  * is not one. */
