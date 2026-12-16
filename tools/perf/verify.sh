@@ -38,6 +38,7 @@ pass asan     make ASAN=1 test
 pass tsan     make TSAN=1 test
 pass notls    sh -c "make -j$jobs TLS=0 && make TLS=0 test"
 pass noh2     make -j"$jobs" test-noh2
+pass dialect  sh tools/perf/cbmc-dialect-check.sh
 pass arm64    make test-arm64
 pass amd64    make test-amd64
 pass analyze  make analyze

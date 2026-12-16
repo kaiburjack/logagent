@@ -152,6 +152,7 @@ third_party/  mbedtls/ with logagent's two configuration headers, nghttp2/
 tests/        unit/         one suite per module
               integration/  the real binary against real files, plus stub servers
               fuzz/         the parsers under a fuzzer, with a regression corpus
+              cbmc/         bounded proofs of a few functions, for every input up to a size
 docs/         config.md, design.md, development.md, and metrics.md, which
               scripts/metrics-doc.py writes from the source
 deploy/       dev/          the kind cluster, the builder and its toolchain image, the

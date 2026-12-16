@@ -38,6 +38,7 @@ make TSAN=1 test itest  # and under ThreadSanitizer
 make valgrind           # unit tests under memcheck
 make analyze            # GCC's and clang's analyzers, clang-tidy, cppcheck: findings are errors
 make fuzz               # every libFuzzer target for FUZZ_SECONDS (10) each
+scripts/cbmc.sh         # the bounded proofs of tests/cbmc (CBMC, in a container)
 make TLS=0 test         # the builds with a part left out: without TLS,
 make test-noh2          # and without HTTP/2 (and so gRPC)
 scripts/devpod.sh check # unit, integration, smoke, and the end-to-end checks against real servers

@@ -64,6 +64,10 @@ check metrics-doc python3 scripts/metrics-doc.py --check
 check gitleaks scripts/tool gitleaks git --no-banner --redact .
 check pint env CONTAINER_ENGINE=podman scripts/pint.sh
 check semgrep env CONTAINER_ENGINE=podman scripts/semgrep.sh
+# Not of the Lint workflow but of CI, and here because it needs a container
+# engine, which the builder has none of: the bounded proofs. The image is
+# amd64 only, so on this machine it runs emulated and takes minutes.
+check cbmc env CONTAINER_ENGINE=podman scripts/cbmc.sh
 check grype env CONTAINER_ENGINE=podman scripts/grype.sh vendored
 
 if [ -n "$failed" ]; then

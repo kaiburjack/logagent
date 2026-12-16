@@ -68,12 +68,14 @@ jobs:
               - .cppcheck-suppressions
               - .release-please-manifest.json
               - scripts/leakdrill.sh
+              - scripts/cbmc.sh
+              - tools/perf/cbmc-dialect-check.sh
             image: &image
               - *c
               - Containerfile
               - Containerfile.glibc
               - .dockerignore
-              - tools/images.Dockerfile # BuildKit, binfmt, Trivy, Grype
+              - tools/images.Dockerfile # BuildKit, binfmt, Trivy, Grype, CBMC
               - .grype.yaml
               - scripts/grype.sh
               - scripts/vendored-sbom.sh
@@ -306,6 +308,29 @@ jobs:
       - name: Without HTTP/2
         if: success() || failure()
         run: make -j"$(nproc)" test-noh2
+      # The copy of the sources that the proofs job reads, built and run
+      # through the unit suite: that it means what the sources do.
+      - name: The sources as CBMC reads them
+        if: success() || failure()
+        run: sh tools/perf/cbmc-dialect-check.sh
+
+  # The bounded proofs of tests/cbmc (scripts/cbmc.sh): CBMC, in its own
+  # image, over a copy of the sources rewritten for its parser. On the
+  # runner itself: the script starts the container.
+  proofs:
+    name: Bounded proofs (CBMC)
+    needs: changes
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Proofs
+        run: scripts/cbmc.sh
 
   # The fuzz targets: every input in tests/fuzz/regressions and in the corpus
   # replayed, then a short run each from that corpus. The corpus is the one
@@ -550,7 +575,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: ${{ always() }}
-    needs: [changes, toolchain, toolchain-check, build, sanitizers, analyze, memcheck, variants, fuzz, image, chart]
+    needs: [changes, toolchain, toolchain-check, build, sanitizers, analyze, memcheck, variants, proofs, fuzz, image, chart]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
