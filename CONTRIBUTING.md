@@ -34,6 +34,7 @@ For the rest you need:
 make test               # unit tests
 make itest              # integration tests: the real binary against a synthetic pod tree
 make ASAN=1 test itest  # the same under AddressSanitizer and UBSan
+make TSAN=1 test itest  # and under ThreadSanitizer
 make valgrind           # unit tests under memcheck
 make analyze            # GCC's and clang's analyzers, clang-tidy, cppcheck: findings are errors
 make fuzz               # every libFuzzer target for FUZZ_SECONDS (10) each

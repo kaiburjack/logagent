@@ -123,12 +123,13 @@ static int next_port_at(const char *file, int line)
 #define UID_E "5e6f7081-92a3-b4c5-d6e7-f8091a2b3c4d"
 #define TS    "2026-08-21T09:00:00.000000000Z"
 
-/* Whether the agent is an AddressSanitizer build: `make ASAN=1 itest` builds
- * this harness with the agent's flags, so the harness's own build says. */
-#if defined(__SANITIZE_ADDRESS__)
+/* Whether the agent is an AddressSanitizer or a ThreadSanitizer build: `make
+ * ASAN=1 itest` and `make TSAN=1 itest` build this harness with the agent's
+ * flags, so the harness's own build says. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define ITEST_SANITIZED 1
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 #define ITEST_SANITIZED 1
 #endif
 #endif

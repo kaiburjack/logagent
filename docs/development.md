@@ -20,6 +20,7 @@ make                 # build/logagent
 make test            # unit tests
 make itest           # integration tests: the real binary against a synthetic pod tree
 make ASAN=1 test     # AddressSanitizer + UBSan
+make TSAN=1 test     # ThreadSanitizer: the event loop's thread and the thread that looks names up
 make static          # stripped static musl binaries for amd64 and arm64, cross-compiled
 make TLS=0           # no TLS: https:// urls are refused rather than downgraded
 ```

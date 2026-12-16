@@ -8,6 +8,7 @@
 #   make valgrind        run the unit tests under memcheck
 #   make ASAN=1 test     build + run under AddressSanitizer + UBSan
 #   make UBSAN=1 test    build + run under UBSan only
+#   make TSAN=1 test     build + run under ThreadSanitizer
 #   make static          cross-build static musl binaries for amd64 + arm64 (in the toolchain image)
 #   make TLS=0           build without TLS (https sinks then refuse to start)
 #   make clean
@@ -36,6 +37,9 @@ ifeq ($(ASAN),1)
 endif
 ifeq ($(UBSAN),1)
   BUILD_MODE := $(BUILD_MODE)-ubsan
+endif
+ifeq ($(TSAN),1)
+  BUILD_MODE := $(BUILD_MODE)-tsan
 endif
 ifeq ($(TLS),0)
   BUILD_MODE := $(BUILD_MODE)-notls
@@ -255,6 +259,21 @@ ifeq ($(UBSAN),1)
   override CFLAGS += -fsanitize=undefined -fno-sanitize-recover=all
   override LDFLAGS += -fsanitize=undefined
 endif
+# ThreadSanitizer. The agent is one event loop on one thread and one more
+# thread that looks names up (src/resolver.c); this is the build that watches
+# what the two share: an access to the same memory from both with no lock
+# held in common, a lock taken in two orders. A build of its own, since its
+# runtime and AddressSanitizer's each lay out the address space for
+# themselves. Our sources only: the vendored libraries are called from the
+# loop's thread alone.
+ifeq ($(TSAN),1)
+  ifeq ($(ASAN),1)
+    $(error TSAN=1 and ASAN=1 are two builds: each runtime wants the address space to itself)
+  endif
+  override CFLAGS := $(filter-out -O2 -O3 -flto=%,$(CFLAGS)) -O1 -fno-omit-frame-pointer \
+                     -fsanitize=thread
+  override LDFLAGS += -fsanitize=thread
+endif
 
 # The modules no log line passes through, compiled for size: startup and the
 # configuration, the sandbox, the apiserver and control-plane clients, the
@@ -300,7 +319,12 @@ strict_string_checks=1:check_initialization_order=1:strict_init_order=1:\
 detect_invalid_pointer_pairs=2:halt_on_error=1:print_stats=0:\
 allocator_may_return_null=0
 UBSAN_RUNTIME_OPTIONS := print_stacktrace=1:halt_on_error=1
-SAN_ENV := ASAN_OPTIONS='$(ASAN_RUNTIME_OPTIONS)' UBSAN_OPTIONS='$(UBSAN_RUNTIME_OPTIONS)'
+# The first report ends the process, as a core: a spawned agent that raced
+# is then a scenario that failed. second_deadlock_stack names both places of
+# a lock order that was taken both ways.
+TSAN_RUNTIME_OPTIONS := halt_on_error=1:abort_on_error=1:second_deadlock_stack=1
+SAN_ENV := ASAN_OPTIONS='$(ASAN_RUNTIME_OPTIONS)' UBSAN_OPTIONS='$(UBSAN_RUNTIME_OPTIONS)' \
+           TSAN_OPTIONS='$(TSAN_RUNTIME_OPTIONS)'
 
 # Counting the agent's own allocations means getting in front of them, which
 # the linker will do: every reference from our objects to malloc becomes a

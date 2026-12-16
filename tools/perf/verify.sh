@@ -35,6 +35,7 @@ pass smoke    sh tests/smoke.sh ./build/logagent
 pass valgrind make valgrind
 pass leakdrill make leakdrill
 pass asan     make ASAN=1 test
+pass tsan     make TSAN=1 test
 pass notls    sh -c "make -j$jobs TLS=0 && make TLS=0 test"
 pass noh2     make -j"$jobs" test-noh2
 pass arm64    make test-arm64
@@ -45,6 +46,7 @@ pass fuzz-run make fuzz FUZZ_SECONDS=10
 pass itest    ./build/itest build/logagent
 pass itest-musl ./build/itest build/arm64/logagent
 pass itest-asan make -j"$jobs" ASAN=1 itest
+pass itest-tsan make -j"$jobs" TSAN=1 itest
 
 if [ -n "$failed" ]; then
     echo "verify: failed:$failed"
