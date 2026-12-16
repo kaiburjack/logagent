@@ -1380,10 +1380,12 @@ static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
  * leaves out a resource that does not fit by itself (config.c), in the
  * order the rules apply; here it is told why, and left out for every
  * agent alike. Asked of the agents' own parser, a few resources at a time,
- * since that is how many it names. -1 only out of memory. */
+ * since that is how many it names. How many it left out; -1 only out of
+ * memory. */
 static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
 {
     static const char head[] = "version: 1\n";
+    int               left   = 0;
     for (;;) {
         buf doc = BUF_INIT;
         int rc  = buf_puts(&doc, head);
@@ -1395,18 +1397,19 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
         /* No edit rules in force: nothing to ask. */
         if (doc.len == sizeof(head) - 1) {
             buf_free(&doc);
-            return 0;
+            return left;
         }
         char              err[256] = { 0 };
         config_logconfig *d        = config_logconfig_parse(acfg, doc.p, doc.len, err, sizeof(err));
         buf_free(&doc);
         if (!d) {
-            /* Every resource's rules went through the parser alone: the
+            /* Every resource's rules went through the parser alone, and
+             * the ceilings keep them within what it takes at once: the
              * round trip in compile() says what is wrong with all of them. */
             log_debug("logconfigs: the edit rules do not parse against the agents' ConfigMap "
                       "(%s)",
                       err);
-            return 0;
+            return left;
         }
         const char *origin[16], *sink[16];
         uint32_t    lo      = config_logconfig_left_out(d, origin, sink, 16);
@@ -1428,7 +1431,59 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
         }
         config_logconfig_free(d);
         if (!demoted)
-            return 0;
+            return left;
+        left += (int)demoted;
+    }
+}
+
+/* What the resources in force take of the document's room. */
+typedef struct {
+    uint32_t routes, collect, mline, text, edit;
+    size_t   bytes;
+} lc_taken;
+
+/* Ceilings. Whole resources, served by privilege: the cluster tier the
+ * platform's operators write first, then the namespace defaults, then the
+ * applications -- canonical order within each, so the same ones are left
+ * out on every replica. A resource is left out for not fitting and for
+ * nothing else: one that comes after it and fits is in force, and each
+ * that is left out is told so. The document itself is emitted in canonical
+ * order, which is the order the agents rank it in. */
+static void draw_ceilings(lc_entry *const *list, uint32_t n, lc_taken *t)
+{
+    *t = (lc_taken){ 0 };
+    for (uint32_t end = n; end > 0;) {
+        /* The list is sorted by band, lowest first: backwards, band by band,
+         * is the cluster tier first, and forwards within one is canonical. */
+        uint32_t start = end - 1;
+        while (start > 0 && list[start - 1]->band == list[end - 1]->band)
+            start--;
+        for (uint32_t i = start; i < end; i++) {
+            lc_entry *e = list[i];
+            if (!e->accepted)
+                continue;
+            size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
+                        (e->frag_collect ? strlen(e->frag_collect) : 0) +
+                        (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
+                        (e->frag_text ? strlen(e->frag_text) : 0) +
+                        (e->frag_edit ? strlen(e->frag_edit) : 0);
+            if (t->routes + e->n_routes > LC_MAX_ROUTES ||
+                t->collect + e->n_collect > LC_MAX_SECTION ||
+                t->mline + e->n_multiline > LC_MAX_SECTION ||
+                t->text + e->n_text > LC_MAX_SECTION || t->edit + e->n_edit > LC_MAX_SECTION ||
+                t->bytes + fb > LC_DOC_MAX_BYTES) {
+                entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
+                                            "resource is not in force");
+                continue;
+            }
+            t->routes += e->n_routes;
+            t->collect += e->n_collect;
+            t->mline += e->n_multiline;
+            t->text += e->n_text;
+            t->edit += e->n_edit;
+            t->bytes += fb;
+        }
+        end = start;
     }
 }
 
@@ -1502,56 +1557,37 @@ static void compile(lcstore *s)
             if (config_sink_index(acfg, e->sinks[k]) < 0)
                 entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
-    if (acfg && edits_crowded(acfg, list, n) != 0) {
-        log_error("logconfigs: out of memory compiling the document; keeping the previous one");
-        return;
-    }
-
-    /* Ceilings. Whole resources, served by privilege: the cluster tier the
-     * platform's operators write first, then the namespace defaults, then
-     * the applications -- canonical order within each, so the same ones are
-     * left out on every replica. A resource is left out for not fitting and
-     * for nothing else: one that comes after it and fits is in force, and
-     * each that is left out is told so. The document itself is emitted in
-     * canonical order below, which is the order the agents rank it in. */
-    uint32_t routes = 0, collect = 0, mline = 0, text = 0, edit = 0;
-    size_t   bytes  = 0;
-    for (uint32_t end = n; end > 0;) {
-        /* The list is sorted by band, lowest first: backwards, band by band,
-         * is the cluster tier first, and forwards within one is canonical. */
-        uint32_t start = end - 1;
-        while (start > 0 && list[start - 1]->band == list[end - 1]->band)
-            start--;
-        for (uint32_t i = start; i < end; i++) {
-            lc_entry *e = list[i];
-            if (!e->accepted)
-                continue;
-            size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
-                        (e->frag_collect ? strlen(e->frag_collect) : 0) +
-                        (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
-                        (e->frag_text ? strlen(e->frag_text) : 0) +
-                        (e->frag_edit ? strlen(e->frag_edit) : 0);
-            if (routes + e->n_routes > LC_MAX_ROUTES || collect + e->n_collect > LC_MAX_SECTION ||
-                mline + e->n_multiline > LC_MAX_SECTION || text + e->n_text > LC_MAX_SECTION ||
-                edit + e->n_edit > LC_MAX_SECTION || bytes + fb > LC_DOC_MAX_BYTES) {
-                entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
-                                            "resource is not in force");
-                continue;
-            }
-            routes += e->n_routes;
-            collect += e->n_collect;
-            mline += e->n_multiline;
-            text += e->n_text;
-            edit += e->n_edit;
-            bytes += fb;
+    /* The ceilings, then the room a record has, judged on the edit rules
+     * the ceilings keep: one they leave out takes none of it, and those
+     * kept are within what the agents' parser takes at once. A resource
+     * the room leaves out leaves room under the ceilings, which are drawn
+     * again for those they left out -- until nothing more is. Each round
+     * leaves one out for good, so it ends. */
+    lc_taken t;
+    for (;;) {
+        draw_ceilings(list, n, &t);
+        int left = acfg ? edits_crowded(acfg, list, n) : 0;
+        if (left < 0) {
+            log_error("logconfigs: out of memory compiling the document; keeping the previous "
+                      "one");
+            return;
         }
-        end = start;
+        if (left == 0)
+            break;
+        for (uint32_t i = 0; i < n; i++) {
+            lc_entry *e = list[i];
+            if (!e->accepted && strcmp(e->reason, "Overflow") == 0) {
+                e->accepted = true;
+                str_copy(e->reason, sizeof(e->reason), "Accepted");
+                e->message[0] = '\0';
+            }
+        }
     }
 
     /* Emit. Sections appear only when something is in them. */
     buf out = BUF_INIT;
     int rc  = 0;
-    if (routes + collect + mline + text + edit > 0) {
+    if (t.routes + t.collect + t.mline + t.text + t.edit > 0) {
         rc |= buf_puts(&out, "version: 1\n");
         const struct {
             const char *key;

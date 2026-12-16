@@ -967,6 +967,52 @@ static bool configmap_served(int listener, evloop *l, cpstore *c, const char *ya
     return sent && cpstore_ready(c);
 }
 
+/* A control plane's store of the agents' ConfigMap, `yaml`, read from a
+ * stand-in apiserver; false, and nothing held, when it was not read. */
+typedef struct {
+    int      listener;
+    evloop  *l;
+    cpstore *agents;
+} agents_env;
+
+static bool agents_up(agents_env *a, const char *yaml)
+{
+    *a                    = (agents_env){ .listener = -1 };
+    a->listener           = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in at = { .sin_family = AF_INET };
+    at.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    socklen_t alen        = sizeof(at);
+    CHECK(a->listener >= 0 && bind(a->listener, (struct sockaddr *)&at, sizeof(at)) == 0 &&
+          listen(a->listener, 4) == 0 &&
+          getsockname(a->listener, (struct sockaddr *)&at, &alen) == 0);
+    char endpoint[32];
+    snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%d", (int)ntohs(at.sin_port));
+    a->l                = loop_new();
+    cpstore_config ccfg = {
+        .document   = CPSTORE_AGENT_CONFIG,
+        .namespace_ = CP_NS,
+        .name       = "logagent",
+        .key        = "logagent.yaml",
+        .endpoint   = endpoint,
+        .token_file = "",
+        .plaintext  = true,
+    };
+    a->agents = a->l ? cpstore_new(a->l, &ccfg) : nullptr;
+    CHECK(a->agents != nullptr);
+    if (a->agents && configmap_served(a->listener, a->l, a->agents, yaml))
+        return true;
+    test_failf(__FILE__, __LINE__, "the agents' ConfigMap was not read");
+    return false;
+}
+
+static void agents_down(agents_env *a)
+{
+    cpstore_free(a->agents);
+    loop_free(a->l);
+    if (a->listener >= 0)
+        close(a->listener);
+}
+
 /* With the agents' ConfigMap to check against, a resource is told what
  * would leave it out on every agent, and is left out of the document: a
  * sink none of them has, and edit rules a record has no room for -- more
@@ -987,37 +1033,13 @@ static void test_the_agents_configmap_is_the_evidence(void)
                                       "routes:\n"
                                       "  - match: {}\n"
                                       "    sinks: [loki]\n";
-    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    struct sockaddr_in at = { .sin_family = AF_INET };
-    at.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
-    socklen_t alen        = sizeof(at);
-    CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&at, sizeof(at)) == 0 &&
-          listen(listener, 4) == 0 &&
-          getsockname(listener, (struct sockaddr *)&at, &alen) == 0);
-    char endpoint[32];
-    snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%d", (int)ntohs(at.sin_port));
-
-    evloop        *l    = loop_new();
-    cpstore_config ccfg = {
-        .document   = CPSTORE_AGENT_CONFIG,
-        .namespace_ = CP_NS,
-        .name       = "logagent",
-        .key        = "logagent.yaml",
-        .endpoint   = endpoint,
-        .token_file = "",
-        .plaintext  = true,
-    };
-    cpstore *agents = l ? cpstore_new(l, &ccfg) : nullptr;
-    CHECK(agents != nullptr);
-    if (!agents || !configmap_served(listener, l, agents, AGENTS)) {
-        test_failf(__FILE__, __LINE__, "the agents' ConfigMap was not read");
-        cpstore_free(agents);
-        loop_free(l);
-        close(listener);
+    agents_env a;
+    if (!agents_up(&a, AGENTS)) {
+        agents_down(&a);
         return;
     }
 
-    lcstore_config cfg = { .cp_namespace = CP_NS, .agent_config = agents };
+    lcstore_config cfg = { .cp_namespace = CP_NS, .agent_config = a.agents };
     lcstore       *s   = lcstore_new(nullptr, &cfg);
     CHECK(s != nullptr);
     if (s) {
@@ -1058,9 +1080,141 @@ static void test_the_agents_configmap_is_the_evidence(void)
         CHECK(strstr(text, "pay/typo") == nullptr);
         lcstore_free(s);
     }
-    cpstore_free(agents);
-    loop_free(l);
-    close(listener);
+    agents_down(&a);
+}
+
+/* Every resource's verdict, by namespace and name. */
+struct verdicts_by_ns {
+    char     at[48][80];
+    char     reason[48][64];
+    uint32_t n;
+};
+
+static void collect_by_ns(void *ud, const lcstore_item *it)
+{
+    struct verdicts_by_ns *v = ud;
+    if (v->n < 48) {
+        snprintf(v->at[v->n], sizeof(v->at[v->n]), "%s/%s", it->ns, it->name);
+        str_copy(v->reason[v->n], sizeof(v->reason[v->n]), it->accepted ? "Accepted" : it->reason);
+        v->n++;
+    }
+}
+
+static const char *verdict_of(const struct verdicts_by_ns *v, const char *at)
+{
+    for (uint32_t i = 0; i < v->n; i++)
+        if (strcmp(v->at[i], at) == 0)
+            return v->reason[i];
+    return "(absent)";
+}
+
+/* A namespace default of `rules` edit rules that each set the severity,
+ * but for the first, which sets `first` when it is not null. */
+static void default_with_rules(char *out, size_t cap, const char *ns, unsigned rules,
+                               const char *first)
+{
+    int n = snprintf(out, cap,
+                     "{\"metadata\":{\"uid\":\"u-%s\",\"namespace\":\"%s\","
+                     "\"name\":\"default\",\"resourceVersion\":\"9\",\"generation\":1},"
+                     "\"spec\":{\"edit\":[",
+                     ns, ns);
+    for (unsigned i = 0; i < rules && n > 0 && (size_t)n < cap; i++)
+        n += snprintf(out + n, cap - (size_t)n, "%s%s", i ? "," : "",
+                      i == 0 && first ? first : "{\"severity\":\"info\"}");
+    if (n > 0 && (size_t)n < cap)
+        snprintf(out + n, cap - (size_t)n, "]}}");
+}
+
+/* The room a record has is judged on the rules the document holds, after
+ * its ceilings: a resource the ceilings leave out takes none of it, and
+ * one in the document is checked however many rules were asked for in all
+ * -- more than the agents' parser takes at once, which is what the
+ * ceilings are for. */
+static void test_the_room_is_judged_on_what_the_ceilings_keep(void)
+{
+    static const char *const AGENTS = "parse:\n"
+                                      "  json:\n"
+                                      "    max_fields: 127\n"
+                                      "sinks:\n"
+                                      "  - name: loki\n"
+                                      "    type: stdout\n"
+                                      "routes:\n"
+                                      "  - match: {}\n"
+                                      "    sinks: [loki]\n";
+    agents_env a;
+    if (!agents_up(&a, AGENTS)) {
+        agents_down(&a);
+        return;
+    }
+    lcstore_config cfg = { .cp_namespace = CP_NS, .agent_config = a.agents };
+    static char    docs[40][2048];
+    const char    *list[40];
+
+    /* Room for one field. Ten rules of the cluster's and fifteen defaults
+     * of 32 are 490 of the 512 edit rules there is room for; the sixteenth
+     * default, whose rules would set the one field, does not fit, and the
+     * application's, which sets another, does -- and has the room. */
+    lcstore *s = lcstore_new(nullptr, &cfg);
+    CHECK(s != nullptr);
+    if (s) {
+        unsigned n = 0;
+        default_with_rules(docs[n], sizeof(docs[n]), CP_NS, 10, nullptr);
+        n++;
+        for (unsigned i = 1; i <= 16; i++, n++) {
+            char ns[8];
+            snprintf(ns, sizeof(ns), "n%02u", i);
+            default_with_rules(docs[n], sizeof(docs[n]), ns, 32,
+                               i == 16 ? "{\"set\":{\"x\":\"1\"}}" : nullptr);
+        }
+        snprintf(docs[n++], sizeof(docs[0]), "%s",
+                 "{\"metadata\":{\"uid\":\"u-api\",\"namespace\":\"payments\","
+                 "\"name\":\"api\",\"resourceVersion\":\"9\",\"generation\":1},"
+                 "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"api\"}},"
+                 "\"edit\":[{\"set\":{\"y\":\"1\"}}]}}");
+        for (unsigned i = 0; i < n; i++)
+            list[i] = docs[i];
+        list_and_compile(s, list, n);
+        struct verdicts_by_ns v = { 0 };
+        lcstore_walk(s, collect_by_ns, &v);
+        CHECK_STR(verdict_of(&v, "payments/api"), "Accepted");
+        CHECK_STR(verdict_of(&v, "n16/default"), "Overflow");
+        const char *text = lcstore_text(s, nullptr);
+        CHECK(strstr(text, "\"payments/api\"") != nullptr);
+        CHECK(strstr(text, "n16/default") == nullptr);
+        lcstore_free(s);
+    }
+
+    /* Thirty-three defaults of 32 rules, more than the agents' parser takes
+     * in one document: sixteen fit the ceilings, and of those the fifth sets
+     * two fields where there is room for one. It is told so, and the
+     * seventeenth takes its place. */
+    s = lcstore_new(nullptr, &cfg);
+    CHECK(s != nullptr);
+    if (s) {
+        unsigned n = 0;
+        for (unsigned i = 1; i <= 33; i++, n++) {
+            char ns[8];
+            snprintf(ns, sizeof(ns), "n%02u", i);
+            default_with_rules(docs[n], sizeof(docs[n]), ns, 32,
+                               i == 5 ? "{\"set\":{\"x\":\"1\",\"y\":\"1\"}}" : nullptr);
+        }
+        for (unsigned i = 0; i < n; i++)
+            list[i] = docs[i];
+        list_and_compile(s, list, n);
+        const char *text = lcstore_text(s, nullptr);
+        CHECK(strstr(text, "n05/default") == nullptr);
+        CHECK(strstr(text, "n04/default") != nullptr);
+        CHECK(strstr(text, "n17/default") != nullptr);
+        CHECK(strstr(text, "n18/default") == nullptr);
+        struct verdicts_by_ns v = { 0 };
+        lcstore_walk(s, collect_by_ns, &v);
+        CHECK_STR(verdict_of(&v, "n05/default"), "EditDoesNotFit");
+        CHECK_STR(verdict_of(&v, "n17/default"), "Accepted");
+        CHECK_STR(verdict_of(&v, "n18/default"), "Overflow");
+        CHECK_U64(lcstore_rejected(s), 33 - 16);
+        lcstore_free(s);
+    }
+    agents_down(&a);
 }
 
 static void test_deletion_recompiles_to_less(void)
@@ -1397,6 +1551,8 @@ void suite_lcstore(void)
     test_run("lcstore/a-where-too-deep-with-its-selector-is-its-resources-alone",
              test_a_where_too_deep_with_its_selector_is_its_resources_alone);
     test_run("lcstore/edit-rules-have-a-ceiling", test_edit_rules_have_a_ceiling);
+    test_run("lcstore/the-room-is-judged-on-what-the-ceilings-keep",
+             test_the_room_is_judged_on_what_the_ceilings_keep);
     test_run("lcstore/the-agents-configmap-is-the-evidence",
              test_the_agents_configmap_is_the_evidence);
     test_run("lcstore/duplicate-default-loses-deterministically",
