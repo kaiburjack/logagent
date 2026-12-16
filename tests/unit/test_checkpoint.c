@@ -1014,6 +1014,7 @@ static void read_as_far_as(checkpoint *cp, const char *log, const struct stat *s
     source *s = src_at(log, st->st_dev, st->st_ino, at);
     if (!s)
         return;
+    s->birth_ns    = path_birth_ns(log);
     s->read_offset = at;
     memcpy(s->guard, text + at - SOURCE_GUARD, SOURCE_GUARD);
     s->guard_len = SOURCE_GUARD;
@@ -1041,12 +1042,27 @@ static uint64_t owed_from(const checkpoint *cp, const char *path)
     return off;
 }
 
-static const char COPY_TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
-                                "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
+/* Their lines stamped with the second the suite starts in, by stamp_now():
+ * a line is written after the file it is in was made, and a copy whose line
+ * at a guard says otherwise is not that file's. */
+static char COPY_TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
+                          "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
 /* A rotation that began as that one did, and went on. */
-static const char COPY_LONGER[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
-                                  "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n"
-                                  "2026-12-12T16:01:03.000000003Z stdout F {\"seq\":153882}\n";
+static char COPY_LONGER[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
+                            "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n"
+                            "2026-12-12T16:01:03.000000003Z stdout F {\"seq\":153882}\n";
+
+/* The second of every line's stamp in `text` made the current one. */
+static void stamp_now(char *text)
+{
+    time_t    now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    char second[20];
+    strftime(second, sizeof(second), "%Y-%m-%dT%H:%M:%S", &tm);
+    for (char *line = text; *line; line = strchr(line, '\n') + 1)
+        memcpy(line, second, 19);
+}
 
 /* A file read to its end, then compressed by the kubelet and removed: its
  * entry follows it into the copy as a mark, which says of the copy, for as
@@ -1235,29 +1251,31 @@ static void guards_as_format_2(const char *path, uint64_t written)
         fclose(f);
     }
     struct timespec when[2] = {
-        { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = 0 },
-        { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = 0 },
+        { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = (long)(written % 1000000000ull) },
+        { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = (long)(written % 1000000000ull) },
     };
     CHECK(utimensat(AT_FDCWD, guards, when, 0) == 0);
 }
 
 /* Thirty-two bytes can be the same in two files at one offset. A copy that
  * holds them where the guard does, but whose line there was written after
- * the guard was taken, is a later rotation and not the file: the position
- * does not follow into it, and the copy is left for a start to read whole.
- * Whether the guard was taken by this run or loaded: the guards file says
- * when each was taken, however much later the file was written -- and one
- * written by the version before, which did not say, is taken at the file's
- * time. A copy written before is the file, as it was; and the copy at the
- * file's own rotated name is its copy whatever its lines say. */
+ * the guard was taken, is a later rotation and not the file; one whose line
+ * there was written before the file was made is an earlier one. The
+ * position follows into neither, and the copy is left for a start to read
+ * whole. Whether the guard was taken by this run or loaded: the guards file
+ * says when each was taken, however much later the file was written -- and
+ * one written by the version before, which did not say, is taken at the
+ * file's time. A copy whose line was written in between is the file, as it
+ * was; and the copy at the file's own rotated name is its copy whatever its
+ * lines say. */
 static void test_a_later_copy_ending_alike_is_not_the_file(void)
 {
     static const char OWN[] = "2026-12-12T16:01:03.000000001Z" ALIKE
                               "2026-12-12T16:01:04.000000001Z" ALIKE;
-    uint64_t          day, written_2;
+    uint64_t          day;
     CHECK(rfc3339_parse("2026-12-12T16:01:03Z", 20, &day));
-    CHECK(rfc3339_parse("2026-12-12T16:01:10Z", 20, &written_2));
-    const uint64_t SEC = 1000000000ull, now = now_real_ns();
+    /* The guards file written an hour after the guard was taken. */
+    const uint64_t SEC = 1000000000ull, now = now_real_ns(), written = now + 3600 * SEC;
     /* What the line a guard ends in says of when it was written, in a
      * copy: from the moment the guard was taken, or the guards file of
      * the version before written. */
@@ -1270,11 +1288,12 @@ static void test_a_later_copy_ending_alike_is_not_the_file(void)
         bool    exact, follows;
     } ROUNDS[] = {
         { YEAR_MS, TAKEN, 0, false, false },
-        { -YEAR_MS / 365, TAKEN, 0, false, true },
-        /* The guards file written an hour after the guard was taken. */
+        { 0, TAKEN, 0, false, true },
+        /* A day before the file was made: it was, as the guard was taken. */
+        { -YEAR_MS / 365, TAKEN, 0, false, false },
         { 5 * 60 * 1000, TAKEN, 3, false, false },
         { 500, TAKEN, 3, false, true },
-        { 5 * 60 * 1000 - 230000, WRITTEN_2, 2, false, false },
+        { 5 * 60 * 1000, WRITTEN_2, 2, false, false },
         { 500, WRITTEN_2, 2, false, true },
         { YEAR_MS, TAKEN, 0, true, true },
     };
@@ -1299,13 +1318,13 @@ static void test_a_later_copy_ending_alike_is_not_the_file(void)
             CHECK_U64(checkpoint_flush(cp), 0);
             checkpoint_close(cp);
             if (ROUNDS[r].loaded == 2) {
-                guards_as_format_2(path, written_2);
+                guards_as_format_2(path, written);
             } else {
                 char guards[600];
                 snprintf(guards, sizeof(guards), "%s.guards", path);
                 struct timespec when[2] = {
-                    { .tv_sec = (time_t)(now / SEC + 3600), .tv_nsec = 0 },
-                    { .tv_sec = (time_t)(now / SEC + 3600), .tv_nsec = 0 },
+                    { .tv_sec = (time_t)(written / SEC), .tv_nsec = (long)(written % SEC) },
+                    { .tv_sec = (time_t)(written / SEC), .tv_nsec = (long)(written % SEC) },
                 };
                 CHECK(utimensat(AT_FDCWD, guards, when, 0) == 0);
             }
@@ -1314,7 +1333,7 @@ static void test_a_later_copy_ending_alike_is_not_the_file(void)
             if (!cp)
                 return;
         }
-        uint64_t from  = ROUNDS[r].from == TAKEN ? now : written_2;
+        uint64_t from  = ROUNDS[r].from == TAKEN ? now : written;
         uint64_t later = (uint64_t)((int64_t)from + ROUNDS[r].at_ms * 1000000);
         char     copy[512];
         alike_text(copy, sizeof(copy), day, later);
@@ -1328,6 +1347,64 @@ static void test_a_later_copy_ending_alike_is_not_the_file(void)
 
         checkpoint_close(cp);
         unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* A file at the log's own name whose rotation was compressed while no
+ * agent ran, beside the copy of an earlier rotation read to its end, both
+ * ending alike: the earlier copy's lines were written before the file was
+ * made, and it is not the file's, in whichever order the directory lists
+ * the two. It stays a mark; the file's copy is read from the position. */
+static void test_an_earlier_copy_ending_alike_is_not_the_file(void)
+{
+    uint64_t earlier;
+    CHECK(rfc3339_parse("2026-12-12T15:49:01Z", 20, &earlier));
+    const uint64_t now = now_real_ns();
+    for (int round = 0; round < 2; round++) {
+        char dir[] = "/tmp/logagent-test-cp-earlier-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char old[600], old_gz[700], log[600], gz[700], path[512];
+        snprintf(old, sizeof(old), "%s/5.log.20261212-155000", dir);
+        snprintf(old_gz, sizeof(old_gz), "%s.gz", old);
+        snprintf(log, sizeof(log), "%s/5.log", dir);
+        snprintf(gz, sizeof(gz), "%s/5.log.20991212-160116.gz", dir);
+        char old_text[512], text[512];
+        alike_text(old_text, sizeof(old_text), earlier, earlier + 1000000000ull);
+        alike_text(text, sizeof(text), now, now);
+        uint64_t len = strlen(text), line = len / 3;
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        /* The earlier rotation read to its end, compressed and marked. */
+        write_file(old, old_text);
+        struct stat st;
+        CHECK(stat(old, &st) == 0);
+        read_as_far_as(cp, old, &st, old_text, len);
+        write_file(log, text);
+        CHECK(stat(log, &st) == 0);
+        read_as_far_as(cp, log, &st, text, 2 * line);
+        if (round == 1)
+            write_gz(gz, text);
+        write_gz(old_gz, old_text);
+        unlink(old);
+        checkpoint_gc(cp, nullptr);
+        CHECK(has_mark(cp, old_gz));
+        if (round == 0)
+            write_gz(gz, text);
+        unlink(log);
+
+        checkpoint_gc(cp, nullptr);
+        CHECK_U64(owed_from(cp, gz), 2 * line);
+        CHECK(has_mark(cp, old_gz));
+        CHECK_U64(owed_from(cp, old_gz), UINT64_MAX);
+
+        checkpoint_close(cp);
+        unlink(gz);
+        unlink(old_gz);
         rmdir(dir);
         scratch_done(path);
     }
@@ -3674,6 +3751,8 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 
 void suite_checkpoint(void)
 {
+    stamp_now(COPY_TEXT);
+    stamp_now(COPY_LONGER);
     test_run("checkpoint/a-newer-file-outlives-a-start-that-writes-nothing",
              test_a_newer_file_outlives_a_start_that_writes_nothing);
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
@@ -3759,6 +3838,8 @@ void suite_checkpoint(void)
              test_a_stop_that_owes_is_no_copy_read_to_its_end);
     test_run("checkpoint/a-later-copy-ending-alike-is-not-the-file",
              test_a_later_copy_ending_alike_is_not_the_file);
+    test_run("checkpoint/an-earlier-copy-ending-alike-is-not-the-file",
+             test_an_earlier_copy_ending_alike_is_not_the_file);
     test_run("checkpoint/a-copy-named-by-its-entry-is-not-taken-by-another",
              test_a_copy_named_by_its_entry_is_not_taken_by_another);
     test_run("checkpoint/a-stop-takes-the-guard-its-copy-is-told-by",

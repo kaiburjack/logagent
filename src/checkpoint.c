@@ -1215,27 +1215,32 @@ static bool look_at(void *ud, const unsigned char *p, size_t n)
         uint64_t b = end < l->e->guard_at ? end : l->e->guard_at;
         memcpy(l->guard + (a - from), p + (a - start), (size_t)(b - a));
     }
-    if (l->e->guard_by && start < l->e->guard_at)
+    if ((l->e->guard_by || l->e->birth) && start < l->e->guard_at)
         look_at_heads(l, p, start, end);
     l->at = end;
     return l->at < l->need;
 }
 
-/* How much later than the guard's time a line may say it was written and
- * still be one the guard was taken from: the runtime stamps a line before
- * it writes it, the kernel the guards file after, on a coarser clock. */
+/* How much later than the guard's time, or earlier than the file's birth, a
+ * line may say it was written and still be one of the file the guard was
+ * taken from: the runtime stamps a line before it writes it, into the file
+ * it has open then, and the kernel times files on a coarser clock. */
 static constexpr uint64_t GUARD_BY_SLACK_NS = 1000000000ull;
 
 /* Whether the line the guard ends in, as the candidate holds it, was
- * written after the guard was taken: a CRI line's time, where it has one. */
-static bool written_after_guard(const copy_look *l)
+ * written when no line of the file the guard was taken from can have
+ * been: after the guard was taken -- a later rotation -- or before the
+ * file was made -- an earlier one. A CRI line's time, where it has one. */
+static bool written_apart_from_guard(const copy_look *l)
 {
-    if (!l->e->guard_by || !l->head_len)
+    if (!l->head_len)
         return false;
     const unsigned char *sp = memchr(l->head, ' ', l->head_len);
     uint64_t             t  = 0;
-    return sp && rfc3339_parse((const char *)l->head, (size_t)(sp - l->head), &t) &&
-           t > l->e->guard_by + GUARD_BY_SLACK_NS;
+    if (!sp || !rfc3339_parse((const char *)l->head, (size_t)(sp - l->head), &t))
+        return false;
+    return (l->e->guard_by && t > l->e->guard_by + GUARD_BY_SLACK_NS) ||
+           (l->e->birth && t + GUARD_BY_SLACK_NS < l->e->birth);
 }
 
 /* How much the gzip file open at `fd` decodes to, from its trailer: the
@@ -1271,7 +1276,10 @@ typedef enum { COPY_NOT, COPY_MORE, COPY_READ } copy_is;
  * written after the guard was taken -- a later rotation of the container,
  * the case being one whose file and copy were deleted while the agent was
  * down, and whose position would otherwise have the later copy read from
- * there on, and nothing of it before. */
+ * there on, and nothing of it before -- or before the file was made: an
+ * earlier rotation, which the directory may list first, and which would
+ * be read again from the position while the file's own copy was read
+ * whole. */
 static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
 {
     if (e->guard_len == 0 && !exact)
@@ -1289,7 +1297,7 @@ static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struc
             copy_look l = { .e = e, .need = e->guard_at };
             gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
             is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash &&
-                 (exact || !written_after_guard(&l));
+                 (exact || !written_apart_from_guard(&l));
             munmap(map, (size_t)st->st_size);
         }
     }
