@@ -575,11 +575,14 @@ static const char *fields_shown(const log_field *f, uint32_t n)
     return out;
 }
 
+/* What edited() makes the file's program in; the test that asks frees it. */
+static edit_work g_edited_work;
+
 /* One record through the file's program, or through the rules as written. */
 static const char *edited(const edit_table *t, bool written, const char *msg, const char *kind)
 {
     static pod_identity id   = { (char *)"shop", (char *)"web-0", (char *)"u", (char *)"app" };
-    static edit_work    work = { 0 };
+    edit_work          *work = &g_edited_work;
     pod_meta            meta = { .known = any_pod };
     log_field           f[PARSE_MAX_FIELDS];
     f[0]             = (log_field){ "kind", 4, kind, (uint32_t)strlen(kind) };
@@ -595,10 +598,10 @@ static const char *edited(const edit_table *t, bool written, const char *msg, co
     if (written) {
         edit_apply(t, &meta, &in, f, PARSE_MAX_FIELDS, &plain);
     } else {
-        uint16_t trial = 0, steps = edit_program(t, &id, &meta, &work);
+        uint16_t trial = 0, steps = edit_program(t, &id, &meta, work);
         CHECK(steps > 1);
         if (steps > 1)
-            edit_run(work.prog, &in, f, PARSE_MAX_FIELDS, &plain, &trial);
+            edit_run(work->prog, &in, f, PARSE_MAX_FIELDS, &plain, &trial);
     }
     return fields_shown(f, in.field_count);
 }
@@ -652,6 +655,7 @@ static void test_edit_rules_after_one_left_out_keep_their_patterns(void)
             CHECK_STR(edited(t, written, "a resend", "x"), "kind=x card=1 resend=1");
         }
     }
+    edit_work_free(&g_edited_work);
     config_logconfig_free(d);
     config_free(base);
 }
