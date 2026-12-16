@@ -5080,20 +5080,23 @@ the dashboards, as ConfigMaps for Grafana's sidecar. Without the chart they are
 Every alert is a `warning`, carries the `pod` it is about where there is one, and says in its
 description what it means and what to look at. An alert whose problem can have more than one
 cause says which: in a `cause` label where the cause is what the alert is about, so that it is
-there to route and to group by, and in the description where the cause is found by asking
-what else is true of the pod:
+there to route and to group by, and in the summary and description where the cause can change
+while the problem lasts -- an outage that refuses connections and then answers 503 -- or is
+found by asking what else is true of the pod. Prometheus takes other labels for another
+alert, one that waits out its `for` from the start, so a cause that can change is not a label:
+the alert goes on firing as one for as long as the problem lasts.
 
 | Alert | Fires when |
 |---|---|
-| `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then; `cause` is what its requests fail as, or `silent` |
-| `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise, in a cluster that has the CRD; `cause` as above |
-| `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; `cause` is what its attempts to subscribe fail as, or `silent` |
+| `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then; its text names the cause: what most of its requests failed as in the last ten minutes, or `silent` |
+| `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise, in a cluster that has the CRD; the cause in its text as above |
+| `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; its text names the cause: what most of its attempts to subscribe failed as in the last ten minutes, or `silent` |
 | `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes -- or, where they ask as seldom as a long `reconnect_max` lets them, in each of two quarters of an hour; `cause` is why it refuses |
-| `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; `cause` as for the pod watch |
+| `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; the cause in its text as for the pod watch |
 | `LogagentPodCacheFull` | pods there are now have no room in a pod cache (`max_pods`), for as long as they are there and not held |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take; `cause` is the `reason` they are counted under |
 | `LogagentRecordsLostToMemory` | records were discarded for want of memory |
-| `LogagentSinkFailing` | a sink has held a batch its destination does not take for more than half of ten minutes, for five; `cause` is what it waits on, as in [What a sink is waiting for](#what-a-sink-is-waiting-for), or `several` |
+| `LogagentSinkFailing` | a sink has held a batch its destination does not take for more than half of ten minutes, for five, whatever it failed as; its text names the cause: what it waited on for more than half the time, as in [What a sink is waiting for](#what-a-sink-is-waiting-for), or `several` |
 | `LogagentSinkSlow` | a sink's queue has been full behind a destination that answers, for more than half of fifteen minutes, for ten |
 | `LogagentLogsLate` | a sink's oldest record has waited more than five minutes, for five minutes; the description says where the sink's time went |
 | `LogagentBacklog` | more than 64 MiB has been written and unread for fifteen minutes, growing or not, for as long as it is; the description says what holds the reading back: a sink, the CPU limit, or the one core the agent has |
@@ -5124,9 +5127,9 @@ and not between two clocks.
 
 Each alert's description says what its cause means and what to do about it. This is the same,
 in one place: the causes an alert can name, the metric that counts them, and the remedy. A
-cause in a label comes from a counter that carries the same word, so the history of a cause is
-that counter by `cause` -- the *logagent* dashboard draws each -- and an alert that names none
-comes from a process that counts none.
+cause, in a label or in the text, comes from a counter that carries the same word, so the
+history of a cause is that counter by `cause` -- the *logagent* dashboard draws each -- and an
+alert that names none comes from a process that counts none.
 
 **Logs are late, or a sink does not deliver** -- `LogagentSinkFailing`, `LogagentSinkSlow`,
 `LogagentLogsLate`, `LogagentBacklog`. The cause is where the sink's time goes,

@@ -18,7 +18,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "resolve", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: resolve
@@ -44,7 +44,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "connect", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: connect
@@ -70,7 +70,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "tls", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: tls
@@ -96,7 +96,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "timeout", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: timeout
@@ -123,7 +123,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "connection", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: connection
@@ -149,7 +149,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "auth", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: auth
@@ -176,7 +176,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "throttled", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: throttled
@@ -203,7 +203,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "server", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: server
@@ -228,7 +228,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "token", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: token
@@ -254,7 +254,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "answer", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: answer
@@ -280,7 +280,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "local", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: local
@@ -306,7 +306,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "rejected", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: rejected
@@ -333,7 +333,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "several", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: several
@@ -432,7 +432,7 @@ tests:
       - eval_time: 30m
         alertname: LogagentSinkFailing
         exp_alerts:
-          - exp_labels: {cause: "throttled", pod: "a", severity: "warning", sink: "loki"}
+          - exp_labels: {pod: "a", severity: "warning", sink: "loki"}
             exp_annotations:
               summary: >-
                 a cannot deliver to loki: throttled
@@ -600,7 +600,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: silent
@@ -625,7 +625,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "resolve", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: resolve
@@ -648,7 +648,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "connect", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: connect
@@ -671,7 +671,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "tls", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: tls
@@ -695,7 +695,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "timeout", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: timeout
@@ -718,7 +718,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "connection", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: connection
@@ -742,7 +742,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "token", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: token
@@ -766,7 +766,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "unauthorized", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: unauthorized
@@ -789,7 +789,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: forbidden
@@ -813,7 +813,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "not_found", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: not_found
@@ -836,7 +836,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "throttled", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: throttled
@@ -857,7 +857,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "server", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: server
@@ -880,7 +880,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentEnrichmentStale
         exp_alerts:
-          - exp_labels: {cause: "answer", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver in 12m 0s: answer
@@ -905,7 +905,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentLogConfigStale
         exp_alerts:
-          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver about LogConfigs in 12m 0s: forbidden
@@ -931,7 +931,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentLogConfigStale
         exp_alerts:
-          - exp_labels: {cause: "not_found", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver about LogConfigs in 12m 0s: not_found
@@ -954,7 +954,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentLogConfigStale
         exp_alerts:
-          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the apiserver about LogConfigs in 12m 0s: silent
@@ -981,7 +981,7 @@ tests:
       - eval_time: 15m
         alertname: LogagentNamespacesNotRead
         exp_alerts:
-          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a cannot read the cluster's namespaces: forbidden
@@ -1006,7 +1006,7 @@ tests:
       - eval_time: 15m
         alertname: LogagentNamespacesNotRead
         exp_alerts:
-          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a cannot read the cluster's namespaces: silent
@@ -1030,7 +1030,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "silent", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: silent
@@ -1052,7 +1052,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "resolve", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: resolve
@@ -1074,7 +1074,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "connect", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: connect
@@ -1096,7 +1096,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "tls", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: tls
@@ -1118,7 +1118,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "timeout", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: timeout
@@ -1140,7 +1140,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "connection", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: connection
@@ -1163,7 +1163,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "unauthorized", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: unauthorized
@@ -1186,7 +1186,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "forbidden", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: forbidden
@@ -1209,7 +1209,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "conflict", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: conflict
@@ -1230,7 +1230,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "server", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: server
@@ -1252,7 +1252,7 @@ tests:
       - eval_time: 12m
         alertname: LogagentControlPlaneStale
         exp_alerts:
-          - exp_labels: {cause: "answer", pod: "a", severity: "warning"}
+          - exp_labels: {pod: "a", severity: "warning"}
             exp_annotations:
               summary: >-
                 a has not heard from the control plane in 12m 0s: answer

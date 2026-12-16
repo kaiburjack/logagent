@@ -28,61 +28,62 @@ groups:
       #
       # The cause is what most of the requests that failed in the last ten
       # minutes failed as; with none failing, the watch is open and silent.
+      # It is named in the text, not by a label: an alert is a pod's, and
+      # one whose cause changes while the watch stays stale goes on firing.
       - alert: LogagentEnrichmentStale
         expr: >-
-          (logagent_k8s_stale_seconds > 300)
-          * on (pod) group_left (cause)
-          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_k8s_errors_total[10m])) > 0) ^ 0)
-          or on (pod)
-          label_replace(logagent_k8s_stale_seconds > 300, "cause", "silent", "", "")
+          logagent_k8s_stale_seconds > 300
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+          summary: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_k8s_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
+            {{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}{{ if $cause }}: {{ $cause }}{{ end }}
           description: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_k8s_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
             Its pod cache is frozen at whatever it last knew. Records still ship --
             the paths give namespace, pod and container -- but every label-derived
             field is stale, and pods created since are enriched with nothing at all.
-            {{ if eq $labels.cause "silent" -}}
+            {{ if eq $cause "silent" -}}
             The cause is silent: no request failed. The watch is open and nothing comes
             over it, not even the bookmark the apiserver sends about once a minute, so
             something on the way holds the connection and passes nothing on -- a proxy
             or load balancer idle on a long request.
-            {{- else if eq $labels.cause "resolve" -}}
+            {{- else if eq $cause "resolve" -}}
             The cause is resolve: the apiserver's name gives no address. Check
             enrich.kubernetes.endpoint and the cluster's DNS from this node.
-            {{- else if eq $labels.cause "connect" -}}
+            {{- else if eq $cause "connect" -}}
             The cause is connect: no TCP connection to the apiserver. It is down, or a
             NetworkPolicy or firewall keeps this pod from it.
-            {{- else if eq $labels.cause "tls" -}}
+            {{- else if eq $cause "tls" -}}
             The cause is tls: no TLS session with the apiserver. What
             enrich.kubernetes.ca_file trusts did not sign its certificate, or the
             endpoint's name is not one the certificate carries.
-            {{- else if eq $labels.cause "timeout" -}}
+            {{- else if eq $cause "timeout" -}}
             The cause is timeout: the apiserver takes the connection and does not
             answer in time. It is overloaded; look at its own latency.
-            {{- else if eq $labels.cause "connection" -}}
+            {{- else if eq $cause "connection" -}}
             The cause is connection: the connection is lost before the answer is
             whole -- an apiserver restarting, or a load balancer cutting long requests.
-            {{- else if eq $labels.cause "token" -}}
+            {{- else if eq $cause "token" -}}
             The cause is token: the service-account token file cannot be read. Check
             enrich.kubernetes.token_file and that the pod mounts its token.
-            {{- else if eq $labels.cause "unauthorized" -}}
+            {{- else if eq $cause "unauthorized" -}}
             The cause is unauthorized: the apiserver answers 401 and does not accept
             the token -- expired and not renewed, or another cluster's.
-            {{- else if eq $labels.cause "forbidden" -}}
+            {{- else if eq $cause "forbidden" -}}
             The cause is forbidden: the apiserver answers 403. The service account's
             ClusterRole lacks get, list or watch on pods; the chart's ClusterRole grants them.
-            {{- else if eq $labels.cause "not_found" -}}
+            {{- else if eq $cause "not_found" -}}
             The cause is not_found: the apiserver answers 404 and does not serve
             pods at the path asked.
-            {{- else if eq $labels.cause "throttled" -}}
+            {{- else if eq $cause "throttled" -}}
             The cause is throttled: the apiserver answers 429, its priority and
             fairness limits holding this client back.
-            {{- else if eq $labels.cause "server" -}}
+            {{- else if eq $cause "server" -}}
             The cause is server: the apiserver answers 5xx. The trouble is its own.
             {{- else -}}
-            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            {{ if $cause }}The cause is {{ $cause }}: an answer this process
             could not use, or a request it could not make. {{ end }}Its log quotes what
             the apiserver said.
             {{- end }}
@@ -92,59 +93,58 @@ groups:
       # trouble.
       - alert: LogagentLogConfigStale
         expr: >-
-          (logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1)
-          * on (pod) group_left (cause)
-          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_cp_logconfig_errors_total[10m])) > 0) ^ 0)
-          or on (pod)
-          label_replace(logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1, "cause", "silent", "", "")
+          logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+          summary: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_cp_logconfig_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
+            {{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}{{ if $cause }}: {{ $cause }}{{ end }}
           description: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_cp_logconfig_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
             The compiled rule document the fleet routes by is frozen. A LogConfig
             edited since has not reached any agent, so what the cluster collects is
             what it collected before the change.
-            {{ if eq $labels.cause "silent" -}}
+            {{ if eq $cause "silent" -}}
             The cause is silent: no request failed. The watch is open and nothing comes
             over it, not even the bookmark the apiserver sends about once a minute, so
             something on the way holds the connection and passes nothing on -- a proxy
             or load balancer idle on a long request.
-            {{- else if eq $labels.cause "resolve" -}}
+            {{- else if eq $cause "resolve" -}}
             The cause is resolve: the apiserver's name gives no address. Check
             enrich.kubernetes.endpoint and the cluster's DNS from this node.
-            {{- else if eq $labels.cause "connect" -}}
+            {{- else if eq $cause "connect" -}}
             The cause is connect: no TCP connection to the apiserver. It is down, or a
             NetworkPolicy or firewall keeps this pod from it.
-            {{- else if eq $labels.cause "tls" -}}
+            {{- else if eq $cause "tls" -}}
             The cause is tls: no TLS session with the apiserver. What
             enrich.kubernetes.ca_file trusts did not sign its certificate, or the
             endpoint's name is not one the certificate carries.
-            {{- else if eq $labels.cause "timeout" -}}
+            {{- else if eq $cause "timeout" -}}
             The cause is timeout: the apiserver takes the connection and does not
             answer in time. It is overloaded; look at its own latency.
-            {{- else if eq $labels.cause "connection" -}}
+            {{- else if eq $cause "connection" -}}
             The cause is connection: the connection is lost before the answer is
             whole -- an apiserver restarting, or a load balancer cutting long requests.
-            {{- else if eq $labels.cause "token" -}}
+            {{- else if eq $cause "token" -}}
             The cause is token: the service-account token file cannot be read. Check
             enrich.kubernetes.token_file and that the pod mounts its token.
-            {{- else if eq $labels.cause "unauthorized" -}}
+            {{- else if eq $cause "unauthorized" -}}
             The cause is unauthorized: the apiserver answers 401 and does not accept
             the token -- expired and not renewed, or another cluster's.
-            {{- else if eq $labels.cause "forbidden" -}}
+            {{- else if eq $cause "forbidden" -}}
             The cause is forbidden: the apiserver answers 403. The service account's
             ClusterRole lacks get, list or watch on logconfigs.logagent.dev; the chart's ClusterRole grants them.
-            {{- else if eq $labels.cause "not_found" -}}
+            {{- else if eq $cause "not_found" -}}
             The cause is not_found: the apiserver answers 404 and does not serve
             logconfigs.logagent.dev at the path asked.
-            {{- else if eq $labels.cause "throttled" -}}
+            {{- else if eq $cause "throttled" -}}
             The cause is throttled: the apiserver answers 429, its priority and
             fairness limits holding this client back.
-            {{- else if eq $labels.cause "server" -}}
+            {{- else if eq $cause "server" -}}
             The cause is server: the apiserver answers 5xx. The trouble is its own.
             {{- else -}}
-            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            {{ if $cause }}The cause is {{ $cause }}: an answer this process
             could not use, or a request it could not make. {{ end }}Its log quotes what
             the apiserver said.
             {{- end }}
@@ -155,55 +155,54 @@ groups:
       # in the last ten minutes failed as.
       - alert: LogagentControlPlaneStale
         expr: >-
-          (logagent_cp_client_stale_seconds > 300)
-          * on (pod) group_left (cause)
-          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_cp_client_failures_total[10m])) > 0) ^ 0)
-          or on (pod)
-          label_replace(logagent_cp_client_stale_seconds > 300, "cause", "silent", "", "")
+          logagent_cp_client_stale_seconds > 300
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+          summary: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_cp_client_failures_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
+            {{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}{{ if $cause }}: {{ $cause }}{{ end }}
           description: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_cp_client_failures_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
             This agent's pod metadata and pushed rules are frozen at what it was last
             sent.
-            {{ if eq $labels.cause "silent" -}}
+            {{ if eq $cause "silent" -}}
             The cause is silent: no attempt failed. The subscription is open and
             nothing comes over it, so something on the way holds the connection and
             passes nothing on.
-            {{- else if eq $labels.cause "resolve" -}}
+            {{- else if eq $cause "resolve" -}}
             The cause is resolve: the control plane's name gives no address. Check
             enrich.kubernetes.control_plane.endpoint, the Service, and DNS from this
             node.
-            {{- else if eq $labels.cause "connect" -}}
+            {{- else if eq $cause "connect" -}}
             The cause is connect: no TCP connection. No control plane replica is
             ready behind the Service, or a NetworkPolicy keeps this agent from it.
-            {{- else if eq $labels.cause "tls" -}}
+            {{- else if eq $cause "tls" -}}
             The cause is tls: no TLS session with the control plane. Its certificate
             is not signed by what the agent's ca_file trusts, or one side speaks
             plain HTTP.
-            {{- else if eq $labels.cause "timeout" -}}
+            {{- else if eq $cause "timeout" -}}
             The cause is timeout: the control plane takes the connection and does not
             answer in time. Look at its CPU and at LogagentStalled for its pods.
-            {{- else if eq $labels.cause "connection" -}}
+            {{- else if eq $cause "connection" -}}
             The cause is connection: the subscription is closed before its snapshot
             is whole -- a control plane restarting, or dropping subscribers that do
             not keep up (logagent_cp_subscriber_drops_total).
-            {{- else if or (eq $labels.cause "unauthorized") (eq $labels.cause "forbidden") -}}
-            The cause is {{ $labels.cause }}: the control plane refuses the agent's
+            {{- else if or (eq $cause "unauthorized") (eq $cause "forbidden") -}}
+            The cause is {{ $cause }}: the control plane refuses the agent's
             bearer token. The secret the agents mount is not the one the control
             plane has; LogagentControlPlaneRefusing fires for the control plane.
-            {{- else if eq $labels.cause "conflict" -}}
+            {{- else if eq $cause "conflict" -}}
             The cause is conflict: the control plane cannot tell this agent's node
             from the address it asks from. Its pod is not in the control plane's
             cache yet, or another pod holds its address; see
             LogagentControlPlaneRefusing and LogagentPodCacheFull.
-            {{- else if eq $labels.cause "server" -}}
+            {{- else if eq $cause "server" -}}
             The cause is server: the control plane answers 503. It has not listed the
             cluster yet, or every subscriber slot is taken;
             LogagentControlPlaneRefusing says which.
             {{- else -}}
-            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer the agent
+            {{ if $cause }}The cause is {{ $cause }}: an answer the agent
             could not use, or a request it could not make. {{ end }}Its log quotes what
             the control plane said.
             {{- end }}
@@ -272,59 +271,58 @@ groups:
             (sum by (pod) (increase(logagent_k8s_namespace_errors_total[10m])) > 0
             and on (pod) sum by (pod) (logagent_k8s_namespace_lists_total) == 0)
           )
-          * on (pod) group_left (cause)
-          (topk by (pod) (1, sum by (pod, cause) (increase(logagent_k8s_namespace_errors_total[10m])) > 0) ^ 0)
-          or on (pod)
-          label_replace(max by (pod) (logagent_k8s_namespace_stale_seconds) > 300, "cause", "silent", "", "")
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot read the cluster's namespaces{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+          summary: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_k8s_namespace_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
+            {{ $labels.pod }} cannot read the cluster's namespaces{{ if $cause }}: {{ $cause }}{{ end }}
           description: >-
+            {{- $cause := "silent" -}}{{- with printf `topk(1, sum by (cause) (increase(logagent_k8s_namespace_errors_total{pod=%q}[10m])) > 0)` $labels.pod | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
             Rules, fields and tenants that read a namespace's label go by what was
             last known, or by nothing: a filter that asks about one holds its files
             unread (LogagentFilesWaiting), a route that asks does not match, a field
             is absent and a Loki tenant taken from one is the sink's own.
-            {{ if eq $labels.cause "silent" -}}
+            {{ if eq $cause "silent" -}}
             The cause is silent: no request failed. The watch is open and nothing comes
             over it, not even the bookmark the apiserver sends about once a minute, so
             something on the way holds the connection and passes nothing on -- a proxy
             or load balancer idle on a long request.
-            {{- else if eq $labels.cause "resolve" -}}
+            {{- else if eq $cause "resolve" -}}
             The cause is resolve: the apiserver's name gives no address. Check
             enrich.kubernetes.endpoint and the cluster's DNS from this node.
-            {{- else if eq $labels.cause "connect" -}}
+            {{- else if eq $cause "connect" -}}
             The cause is connect: no TCP connection to the apiserver. It is down, or a
             NetworkPolicy or firewall keeps this pod from it.
-            {{- else if eq $labels.cause "tls" -}}
+            {{- else if eq $cause "tls" -}}
             The cause is tls: no TLS session with the apiserver. What
             enrich.kubernetes.ca_file trusts did not sign its certificate, or the
             endpoint's name is not one the certificate carries.
-            {{- else if eq $labels.cause "timeout" -}}
+            {{- else if eq $cause "timeout" -}}
             The cause is timeout: the apiserver takes the connection and does not
             answer in time. It is overloaded; look at its own latency.
-            {{- else if eq $labels.cause "connection" -}}
+            {{- else if eq $cause "connection" -}}
             The cause is connection: the connection is lost before the answer is
             whole -- an apiserver restarting, or a load balancer cutting long requests.
-            {{- else if eq $labels.cause "token" -}}
+            {{- else if eq $cause "token" -}}
             The cause is token: the service-account token file cannot be read. Check
             enrich.kubernetes.token_file and that the pod mounts its token.
-            {{- else if eq $labels.cause "unauthorized" -}}
+            {{- else if eq $cause "unauthorized" -}}
             The cause is unauthorized: the apiserver answers 401 and does not accept
             the token -- expired and not renewed, or another cluster's.
-            {{- else if eq $labels.cause "forbidden" -}}
+            {{- else if eq $cause "forbidden" -}}
             The cause is forbidden: the apiserver answers 403. The service account's
             ClusterRole lacks get, list or watch on namespaces; the chart grants them with enrich.kubernetes.namespaces.
-            {{- else if eq $labels.cause "not_found" -}}
+            {{- else if eq $cause "not_found" -}}
             The cause is not_found: the apiserver answers 404 and does not serve
             namespaces at the path asked.
-            {{- else if eq $labels.cause "throttled" -}}
+            {{- else if eq $cause "throttled" -}}
             The cause is throttled: the apiserver answers 429, its priority and
             fairness limits holding this client back.
-            {{- else if eq $labels.cause "server" -}}
+            {{- else if eq $cause "server" -}}
             The cause is server: the apiserver answers 5xx. The trouble is its own.
             {{- else -}}
-            {{ if $labels.cause }}The cause is {{ $labels.cause }}: an answer this process
+            {{ if $cause }}The cause is {{ $cause }}: an answer this process
             could not use, or a request it could not make. {{ end }}Its log quotes what
             the apiserver said.
             {{- end }}
@@ -425,77 +423,79 @@ groups:
       # destination's answer or, from a failed attempt until the batch is
       # taken, the kind of the failure. The share of an interval under a
       # failure's kind is the share of it that failure held the sink's
-      # records up. More than half of ten minutes, for five: one failed
-      # attempt among thousands is no part of that, and a sink waiting out a
-      # Retry-After of a quarter of an hour is all of it. A sink that fails
-      # now for one cause and now for another, none of them half the time,
-      # is said once, as `several`.
+      # records up. More than half of ten minutes under failures of any
+      # kind, for five: one failed attempt among thousands is no part of
+      # that, and a sink waiting out a Retry-After of a quarter of an hour is
+      # all of it. The alert is the pod's and the sink's; the text names the
+      # kind that held more than half of the time, or `several` where none
+      # did. An outage whose kind changes -- refused connections, then 503s
+      # while the destination starts -- or that fails two ways by turns goes
+      # on firing as one alert.
       - alert: LogagentSinkFailing
         expr: >-
-          sum by (pod, sink, cause) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5
-          or on (pod, sink)
-          label_replace(
-            sum by (pod, sink) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5,
-            "cause", "several", "", "")
+          sum by (pod, sink) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.pod }} cannot deliver to {{ $labels.sink }}{{ if $labels.cause }}: {{ $labels.cause }}{{ end }}"
+          summary: >-
+            {{- $cause := "several" -}}{{- with printf `sum by (cause) (rate(logagent_sink_wait_ms_total{pod=%q,sink=%q,cause!~'batch|request'}[10m])) / 1000 > 0.5` $labels.pod $labels.sink | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
+            {{ $labels.pod }} cannot deliver to {{ $labels.sink }}: {{ $cause }}
           description: >-
+            {{- $cause := "several" -}}{{- with printf `sum by (cause) (rate(logagent_sink_wait_ms_total{pod=%q,sink=%q,cause!~'batch|request'}[10m])) / 1000 > 0.5` $labels.pod $labels.sink | query -}}{{- $cause = . | first | label "cause" -}}{{- end -}}
             For {{ $value | humanizePercentage }} of the last ten minutes this sink held
             records it could not deliver.
-            {{ if eq $labels.cause "resolve" -}}
+            {{ if eq $cause "resolve" -}}
             The cause is resolve: the host in the sink's url gives no address. Check
             the name, and whether the cluster's DNS answers for it from this node.
-            {{- else if eq $labels.cause "connect" -}}
+            {{- else if eq $cause "connect" -}}
             The cause is connect: no TCP connection is made. The destination is down,
             the port in the sink's url is wrong, or a NetworkPolicy or firewall is in
             between.
-            {{- else if eq $labels.cause "tls" -}}
+            {{- else if eq $cause "tls" -}}
             The cause is tls: no TLS session comes about. The certificate is not
             signed by what ca_file trusts, its names or dates do not fit the url, or
             the port speaks plain HTTP.
-            {{- else if eq $labels.cause "timeout" -}}
+            {{- else if eq $cause "timeout" -}}
             The cause is timeout: the destination takes the connection and does not
             answer within the sink's timeout. It is overloaded or stuck, so look at
             its own load and logs; a timeout shorter than a healthy answer takes cuts
             healthy requests off too.
-            {{- else if eq $labels.cause "connection" -}}
+            {{- else if eq $cause "connection" -}}
             The cause is connection: the connection is closed before the answer is
             whole. The destination is restarting, or a proxy before it cuts requests
             off -- an idle timeout, a body larger than it passes on.
-            {{- else if eq $labels.cause "auth" -}}
+            {{- else if eq $cause "auth" -}}
             The cause is auth: the destination answers 401 or 403. The credential is
             wrong or expired, or the role behind it may not write here; Elasticsearch
             refusing single documents for an index the role does not cover counts
             here too.
-            {{- else if eq $labels.cause "throttled" -}}
+            {{- else if eq $cause "throttled" -}}
             The cause is throttled: the destination answers 429, because this node
             sends more than its limits allow. Raise them there -- Loki's
             ingestion_rate_mb and per_stream_rate_limit, Elasticsearch's write queue,
             a Cloud Logging quota -- or send less, with a route that drops what nobody
             reads.
-            {{- else if eq $labels.cause "server" -}}
+            {{- else if eq $cause "server" -}}
             The cause is server: the destination answers 5xx. The trouble is its own,
             and its logs say what.
-            {{- else if eq $labels.cause "token" -}}
+            {{- else if eq $cause "token" -}}
             The cause is token: the sink has no access token, because the metadata
             server gives none. Check the service account of the node or of the
             workload identity, and the sink's metadata_endpoint.
-            {{- else if eq $labels.cause "answer" -}}
+            {{- else if eq $cause "answer" -}}
             The cause is answer: what comes back is not what this kind of sink reads.
             The url leads to something else -- a proxy's own page, another API.
-            {{- else if eq $labels.cause "local" -}}
+            {{- else if eq $cause "local" -}}
             The cause is local: the agent cannot build or start the request, for want
             of memory. See the container's memory limit and
             LogagentRecordsLostToMemory.
-            {{- else if eq $labels.cause "several" -}}
+            {{- else if eq $cause "several" -}}
             No one cause had half of that time:
             {{- range $i, $e := printf `sort_desc(sum by (cause) (rate(logagent_sink_wait_ms_total{pod=%q,sink=%q,cause!~"batch|request"}[10m])) / 1000 > 0.02)` $labels.pod $labels.sink | query }}{{ if $i }},{{ end }} {{ $e.Labels.cause }} {{ $e.Value | humanizePercentage }}{{ end }}.
             A destination that fails now one way and now another is most often one
             that is restarting or overloaded.
             {{- else -}}
-            The cause is {{ $labels.cause }}: the destination refuses the records, and
+            The cause is {{ $cause }}: the destination refuses the records, and
             the sink holds them to send again.
             {{- end }}
             The agent's log quotes what the destination said. Nothing is lost while

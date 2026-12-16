@@ -322,11 +322,11 @@ CASES = [
      {s('logagent_resident_memory_bytes', 'a'): '30000000+0x120'},
      [], ['Memory, top agent']),
 ]
-# The table of firing alerts, in a case whose alert names a cause: a row an
-# alert, a pod, a sink and the cause, whose value is when it began, in
-# milliseconds.
+# The table of firing alerts: a row an alert, a pod and a sink, whose value
+# is when it began, in milliseconds. The sink's alert names its cause in its
+# text, not in a label of the row.
 TABLE_CASE = 'a destination that is down'
-TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki", cause="server"}']
+TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki"}']
 # Half of ten minutes is under the cause five minutes in.
 TABLE_SINCE = 300000
 # The line that says when records were lost, in the case that loses them in

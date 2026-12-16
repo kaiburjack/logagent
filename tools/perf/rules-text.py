@@ -68,10 +68,10 @@ for cause in ('resolve', 'connect', 'tls', 'timeout', 'connection', 'auth', 'thr
               'token', 'answer', 'local', 'rejected'):
     case('a sink that cannot deliver: %s' % cause,
          wait('a', 'loki', **{cause: 1.0}), '12m',
-         {'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki', 'cause': cause}]})
+         {'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki'}]})
 case('a sink that fails now one way and now another',
      wait('a', 'loki', connect=0.45, timeout=0.40, batch=0.15), '12m',
-     {'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki', 'cause': 'several'}]})
+     {'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki'}]})
 case('a destination slower than the node writes',
      merged(wait('a', 'loki', request=0.9, batch=0.1),
             {'logagent_sink_full_ms_total{pod="a", sink="loki"}': ms(0.75),
@@ -84,7 +84,7 @@ case('records late behind a destination that asks for less',
      merged(wait('a', 'loki', throttled=0.7, request=0.2, batch=0.02),
             {'logagent_sink_delay_seconds{pod="a", sink="loki"}': '400+0x40'}), '30m',
      {'LogagentLogsLate': [{'pod': 'a', 'sink': 'loki'}],
-      'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki', 'cause': 'throttled'}]})
+      'LogagentSinkFailing': [{'pod': 'a', 'sink': 'loki'}]})
 case('records late on an agent that does not say what its sinks wait for',
      {'logagent_sink_delay_seconds{pod="a", sink="loki"}': '400+0x40'}, '30m',
      {'LogagentLogsLate': [{'pod': 'a', 'sink': 'loki'}]})
@@ -136,22 +136,22 @@ def quiet(stale, errors, cause, pod='a'):
 for cause in API:
     case('a pod watch that hears nothing: %s' % cause,
          quiet('logagent_k8s_stale_seconds', 'logagent_k8s_errors_total', cause), '12m',
-         {'LogagentEnrichmentStale': [{'pod': 'a', 'cause': cause}]})
+         {'LogagentEnrichmentStale': [{'pod': 'a'}]})
 for cause in ('forbidden', 'not_found', 'silent'):
     case('a LogConfig watch that hears nothing: %s' % cause,
          merged(quiet('logagent_cp_logconfig_stale_seconds', 'logagent_cp_logconfig_errors_total', cause),
                 {'logagent_cp_logconfig_available{pod="a"}': '1+0x40'}), '12m',
-         {'LogagentLogConfigStale': [{'pod': 'a', 'cause': cause}]})
+         {'LogagentLogConfigStale': [{'pod': 'a'}]})
 for cause in ('forbidden', 'silent'):
     case('a namespace watch that hears nothing: %s' % cause,
          merged(quiet('logagent_k8s_namespace_stale_seconds', 'logagent_k8s_namespace_errors_total', cause),
                 {'logagent_k8s_namespace_lists_total{pod="a"}': '1+0x40'}), '15m',
-         {'LogagentNamespacesNotRead': [{'pod': 'a', 'cause': cause}]})
+         {'LogagentNamespacesNotRead': [{'pod': 'a'}]})
 for cause in ('silent', 'resolve', 'connect', 'tls', 'timeout', 'connection', 'unauthorized', 'forbidden',
               'conflict', 'server', 'answer'):
     case('an agent that hears nothing from the control plane: %s' % cause,
          quiet('logagent_cp_client_stale_seconds', 'logagent_cp_client_failures_total', cause), '12m',
-         {'LogagentControlPlaneStale': [{'pod': 'a', 'cause': cause}]})
+         {'LogagentControlPlaneStale': [{'pod': 'a'}]})
 for cause in ('token', 'not_ready', 'unknown_pod', 'other_node', 'slots'):
     case('a control plane that refuses agents: %s' % cause,
          {'logagent_cp_connects_denied_total{pod="c", cause="%s"}' % cause: '0+3x40'}, '20m',

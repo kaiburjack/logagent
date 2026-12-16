@@ -1181,7 +1181,7 @@
       "id": 16,
       "type": "table",
       "title": "Alerts firing",
-      "description": "The agent's alerts that are firing, the longest-standing last. The cause is what the alert found behind the problem, where one alert can have several: what a sink waits on, why a file cannot be read. Each alert's own text, in Prometheus or wherever it is routed to, says what that cause means and what to do; `docs/config.md` has them all in one table.\n\nRead from the `ALERTS` series of the Prometheus that evaluates `charts/logagent/files/prometheus-rules.yaml`: where those rules are not loaded, this is empty whatever is wrong.",
+      "description": "The agent's alerts that are firing, the longest-standing last. The cause is what the alert found behind the problem, where one alert stands for several: why a file cannot be read, why records were dropped. An alert whose cause can change while its problem lasts -- a sink that cannot deliver, a watch or a control plane that is not heard from -- names it in its text instead, and goes on firing as one alert. Each alert's own text, in Prometheus or wherever it is routed to, says what that cause means and what to do; `docs/config.md` has them all in one table.\n\nRead from the `ALERTS` series of the Prometheus that evaluates `charts/logagent/files/prometheus-rules.yaml`: where those rules are not loaded, this is empty whatever is wrong.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

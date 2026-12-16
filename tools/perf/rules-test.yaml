@@ -95,11 +95,111 @@ tests:
       - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
         eval_time: 12m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", cause="auth", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="c", sink="loki", cause="several", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="c", sink="loki", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="d", sink="loki", cause="throttled", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="d", sink="loki", severity="warning"}'
+            value: 1
+
+  # An outage is one alert for as long as it lasts, whatever it fails as:
+  # connections refused for half an hour and then 503s while the
+  # destination starts -- at the turn neither is more than half of the ten
+  # minutes, and both together are all of them.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="connect"}'
+        values: '0+60000x30 1800000+0x30'
+      - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="server"}'
+        values: '0+0x30 0+60000x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 36m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 38m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 55m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
+            value: 1
+
+  # And one that fails two ways by turns, four minutes each -- a balancer
+  # before a dead backend that times out some connections and refuses
+  # others: neither way is ever more than six of ten minutes for five.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="loki", cause="connect"}'
+        values: '0 60000 120000 180000 240000 240000 240000 240000 240000 300000 360000 420000 480000 480000 480000 480000 480000 540000 600000 660000 720000 720000 720000 720000 720000 780000 840000 900000 960000 960000 960000 960000 960000 1020000 1080000 1140000 1200000 1200000 1200000 1200000 1200000 1260000 1320000 1380000 1440000 1440000'
+      - series: 'logagent_sink_wait_ms_total{pod="b", sink="loki", cause="timeout"}'
+        values: '0 0 0 0 0 60000 120000 180000 240000 240000 240000 240000 240000 300000 360000 420000 480000 480000 480000 480000 480000 540000 600000 660000 720000 720000 720000 720000 720000 780000 840000 900000 960000 960000 960000 960000 960000 1020000 1080000 1140000 1200000 1200000 1200000 1200000 1200000 1260000'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", severity="warning"}'
+            value: 1
+
+  # A pod watch stale throughout, its requests failing to connect for ten
+  # minutes and then timing out: one alert, firing through the turn.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_k8s_stale_seconds{pod="a"}'
+        values: '400+60x40'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="connect"}'
+        values: '0+3x10 30+0x30'
+      - series: 'logagent_k8s_errors_total{pod="a", cause="timeout"}'
+        values: '0+0x10 0+3x30'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 17m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
+        eval_time: 25m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
   # A destination that answers, and slower than the node writes: a's queue
@@ -142,7 +242,7 @@ tests:
       - expr: ALERTS{alertname="LogagentSinkFailing", alertstate="firing"}
         eval_time: 30m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", cause="server", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", severity="warning"}'
             value: 1
 
   # Three starts of one container in half an hour; one is a restart.
@@ -463,14 +563,14 @@ tests:
       - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
         eval_time: 8m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", cause="forbidden", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing"}
         eval_time: 20m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", cause="forbidden", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="norole", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", cause="silent", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", severity="warning"}'
             value: 1
 
   # A sandbox layer that was asked for and is not there, and one turned off.
@@ -524,16 +624,16 @@ tests:
       - expr: ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing"}
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", cause="forbidden", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="b", cause="silent", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="b", severity="warning"}'
             value: 1
           - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="d", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing"}
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing", pod="c", cause="connect", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing", pod="c", severity="warning"}'
             value: 1
 
   # LogConfigs: a control plane in a cluster without the CRD looks every
@@ -561,12 +661,12 @@ tests:
       - expr: ALERTS{alertname="LogagentLogConfigStale", alertstate="firing"}
         eval_time: 13m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", cause="unauthorized", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", severity="warning"}'
             value: 1
       - expr: ALERTS{alertname="LogagentLogConfigStale", alertstate="firing"}
         eval_time: 30m
         exp_samples:
-          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", cause="unauthorized", severity="warning"}'
+          - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", severity="warning"}'
             value: 1
 
   # What a count does not say, the label does: positions that cannot be
