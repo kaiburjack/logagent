@@ -330,8 +330,12 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     return m;
 }
 
+/* The page is UTF-8 whatever a value holds: a byte that is part of no
+ * sequence is written as U+FFFD. Prometheus refuses a scrape in which one
+ * label value is not UTF-8, and with it every series of the process. */
 static int append_escaped(buf *out, const char *s, bool escape_quote)
 {
+    const char *end = s + strlen(s);
     for (const char *p = s; *p; p++) {
         switch (*p) {
         case '\\':
@@ -350,6 +354,18 @@ static int append_escaped(buf *out, const char *s, bool escape_quote)
             }
             [[fallthrough]];
         default:
+            if ((unsigned char)*p >= 0x80) {
+                size_t n = utf8_seq_len((const unsigned char *)p, (size_t)(end - p));
+                if (n == 0) {
+                    if (buf_puts(out, "\xef\xbf\xbd") != 0)
+                        return -1;
+                } else {
+                    if (buf_append(out, p, n) != 0)
+                        return -1;
+                    p += n - 1;
+                }
+                break;
+            }
             if (buf_putc(out, *p) != 0)
                 return -1;
         }

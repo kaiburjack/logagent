@@ -141,6 +141,57 @@ static void test_label_escaping(void)
     metrics_reset();
 }
 
+/* Whether `text` is UTF-8 from end to end. */
+static bool is_utf8(const char *text)
+{
+    size_t len = strlen(text);
+    for (size_t i = 0; i < len;) {
+        size_t n = utf8_seq_len((const unsigned char *)text + i, len - i);
+        if (!n)
+            return false;
+        i += n;
+    }
+    return true;
+}
+
+/* The page is UTF-8 whatever a label value holds. Prometheus refuses a
+ * scrape with one label value that is not, and with it every series of the
+ * agent: every rule over them goes quiet at once. A byte that begins no
+ * sequence, a sequence cut short, an overlong one and half a surrogate pair
+ * are each written as U+FFFD, a byte at a time; text that is UTF-8 is written
+ * as it is. */
+static void test_a_label_value_that_is_not_text_keeps_the_page_readable(void)
+{
+    metrics_reset();
+
+    metric_family *f = metrics_define("logagent_bytes_test", METRIC_COUNTER, "Bytes.", "pod");
+    metric_inc(metrics_series(f, "caf\xc3\xa9"));         /* é */
+    metric_inc(metrics_series(f, "a\xff\xfe" "b"));       /* no sequence begins so */
+    metric_inc(metrics_series(f, "cut\xe2\x82"));         /* the euro sign, less its last byte */
+    metric_inc(metrics_series(f, "long\xc0\xaf"));        /* a slash in two bytes */
+    metric_inc(metrics_series(f, "half\xed\xa0\x80"));    /* a high surrogate alone */
+    metric_inc(metrics_series(f, "\xf0\x9f\x98\x80"));    /* four bytes, as they should be */
+
+    const char *text = render();
+    CHECK(text != nullptr && is_utf8(text));
+    CHECK(contains(text, "logagent_bytes_test{pod=\"caf\xc3\xa9\"} 1\n"));
+    CHECK(contains(text, "logagent_bytes_test{pod=\"a\xef\xbf\xbd\xef\xbf\xbd" "b\"} 1\n"));
+    CHECK(contains(text, "logagent_bytes_test{pod=\"cut\xef\xbf\xbd\xef\xbf\xbd\"} 1\n"));
+    CHECK(contains(text, "logagent_bytes_test{pod=\"long\xef\xbf\xbd\xef\xbf\xbd\"} 1\n"));
+    CHECK(contains(text,
+                   "logagent_bytes_test{pod=\"half\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"} 1\n"));
+    CHECK(contains(text, "logagent_bytes_test{pod=\"\xf0\x9f\x98\x80\"} 1\n"));
+
+    /* And under the label every series carries. */
+    metrics_global_label("cluster", "east\xff");
+    text = render();
+    CHECK(text != nullptr && is_utf8(text));
+    CHECK(contains(text, "cluster=\"east\xef\xbf\xbd\""));
+    metrics_global_label(nullptr, nullptr);
+
+    metrics_reset();
+}
+
 static void test_empty_family_is_omitted(void)
 {
     metrics_reset();
@@ -820,6 +871,8 @@ void suite_metrics(void)
     test_run("metrics/gauge-semantics", test_gauge_semantics);
     test_run("metrics/null-metric-safe", test_null_metric_is_safe);
     test_run("metrics/label-escaping", test_label_escaping);
+    test_run("metrics/a-label-value-that-is-not-text-keeps-the-page-readable",
+             test_a_label_value_that_is_not_text_keeps_the_page_readable);
     test_run("metrics/empty-family-omitted", test_empty_family_is_omitted);
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
     test_run("metrics/series-held-and-refused-are-counted",
