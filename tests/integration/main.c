@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "itlib.h"
@@ -466,6 +467,26 @@ static void append_numbered(const char *path, const char *prefix, int from, int 
         char msg[64];
         snprintf(msg, sizeof(msg), "%s-%d", prefix, i);
         it_append_cri(path, TS, "stdout", "F", msg);
+    }
+}
+
+/* As append_numbered(), each line stamped when it is written, as a runtime
+ * stamps it: never before its file was made, nor after the agent last took
+ * a guard of a file it was not in. The agent judges a compressed copy no
+ * position names by those times, which TS, months before any file here
+ * was made, would fail. */
+static void append_numbered_now(const char *path, const char *prefix, int from, int to)
+{
+    for (int i = from; i <= to; i++) {
+        char            msg[64], ts[40];
+        struct timespec now;
+        struct tm       tm;
+        clock_gettime(CLOCK_REALTIME, &now);
+        gmtime_r(&now.tv_sec, &tm);
+        size_t n = strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm);
+        snprintf(ts + n, sizeof(ts) - n, ".%09ldZ", now.tv_nsec);
+        snprintf(msg, sizeof(msg), "%s-%d", prefix, i);
+        it_append_cri(path, ts, "stdout", "F", msg);
     }
 }
 
@@ -1053,7 +1074,7 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
 
     env_start(&e, "end");
-    append_numbered(p, "pre", 1, 5);
+    append_numbered_now(p, "pre", 1, 5);
     if (!expect_lines(&e, 5, 8000))
         goto out;
     env_stop(&e);
@@ -1065,18 +1086,18 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
     snprintf(third, sizeof(third), "%s.20260821-140000", p);
     size_t delivered = it_file_size(p);
-    append_numbered(p, "owed", 1, 4);
+    append_numbered_now(p, "owed", 1, 4);
     size_t owed = it_file_size(p) - delivered;
     CHECK(rename(p, first) == 0);
-    append_numbered(p, "middle", 1, 3);
+    append_numbered_now(p, "middle", 1, 3);
     size_t middle = it_file_size(p);
     CHECK(compress_like_the_kubelet(first));
     CHECK(rename(p, second) == 0);
-    append_numbered(p, "third", 1, 2);
+    append_numbered_now(p, "third", 1, 2);
     size_t latest = it_file_size(p);
     CHECK(compress_like_the_kubelet(second));
     CHECK(rename(p, third) == 0);
-    append_numbered(p, "post", 1, 2);
+    append_numbered_now(p, "post", 1, 2);
     /* And a copy with nothing in it, as a power cut leaves one. */
     char *q = it_make_container_dir(e.root, "default", "web-2", UID_B, "app", "0.log");
     char  empty[PATH_MAX];
@@ -1130,7 +1151,7 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     CHECK(agent_never_logged(&e, "cannot derive pod identity"));
 
     env_stop(&e);
-    append_numbered(p, "later", 1, 1);
+    append_numbered_now(p, "later", 1, 1);
     env_start(&e, "end");
     if (expect_lines(&e, 17, 8000)) {
         it_wait_settled(e.out, 400, 3000);
@@ -1360,7 +1381,7 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
                "  - { match: {}, sinks: [out] }\n",
                e.out, port);
     env_start_config(&e);
-    append_numbered(p, "read", 1, 4);
+    append_numbered_now(p, "read", 1, 4);
     if (!expect_lines(&e, 4, 8000))
         goto out;
     env_stop(&e);
@@ -1370,7 +1391,7 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
     char held[PATH_MAX], held_copy[PATH_MAX];
     snprintf(held, sizeof(held), "%s.20260821-110000", q);
     snprintf(held_copy, sizeof(held_copy), "%s.gz", held);
-    append_numbered(held, "held", 1, 2);
+    append_numbered_now(held, "held", 1, 2);
     CHECK(compress_like_the_kubelet(held));
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 1,
@@ -1383,18 +1404,18 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
     snprintf(copy[0], sizeof(copy[0]), "%s.gz", first);
     snprintf(copy[1], sizeof(copy[1]), "%s.gz", second);
-    append_numbered(p, "more", 1, 2);
+    append_numbered_now(p, "more", 1, 2);
     if (!expect_lines(&e, 6, 8000))
         goto out;
     CHECK(rename(p, first) == 0);
-    append_numbered(p, "next", 1, 2);
+    append_numbered_now(p, "next", 1, 2);
     if (!expect_lines(&e, 8, 8000))
         goto out;
     CHECK(compress_like_the_kubelet(first));
 
     /* And the file after it, which no positions written have heard of. */
     CHECK(rename(p, second) == 0);
-    append_numbered(p, "third", 1, 2);
+    append_numbered_now(p, "third", 1, 2);
     if (!expect_lines(&e, 10, 8000))
         goto out;
     CHECK(compress_like_the_kubelet(second));
@@ -1416,7 +1437,7 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
         env_start_config(&e);
         char tag[16];
         snprintf(tag, sizeof(tag), "later%d", start);
-        append_numbered(p, tag, 1, 1);
+        append_numbered_now(p, tag, 1, 1);
         size_t want = 11 + (size_t)start;
         if (expect_lines(&e, want, 8000)) {
             it_wait_settled(e.out, 400, 3000);
@@ -26739,7 +26760,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
     env_start_config(&e);
 
     if (compressed) {
-        append_numbered(log, "sent", 1, 2);
+        append_numbered_now(log, "sent", 1, 2);
         bool sent = false;
         for (int waited = 0; !sent && waited < 10000; waited += 100) {
             char *kept = loki_kept_plain(&m.new_dest);
@@ -26754,7 +26775,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
         CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1,
                              5000));
     }
-    append_numbered(log, "line", 1, 4);
+    append_numbered_now(log, "line", 1, 4);
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 8000));
 
     /* The list says the version of the event it follows, as an apiserver's
@@ -26774,7 +26795,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
                                 "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
     CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
     CHECK(wait_for_entry(e.positions, "stop ", 3000));
-    append_numbered(log, "off", 1, 3);
+    append_numbered_now(log, "off", 1, 3);
     it_sleep_ms(700); /* two scans: nothing reads them */
     if (lifted) {
         it_stub_set_logconfigs(&ce.api,
@@ -26792,7 +26813,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
                 it_sleep_ms(50);
         }
         CHECK(resumes);
-        append_numbered(log, "after", 1, 2);
+        append_numbered_now(log, "after", 1, 2);
         it_sleep_ms(700);
     }
     it_kill(&e.proc);
@@ -26803,7 +26824,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
         snprintf(rotated, sizeof(rotated), "%s.20260821-120000", log);
         snprintf(copy, sizeof(copy), "%s.gz", rotated);
         CHECK(rename(log, rotated) == 0);
-        append_numbered(log, "next", 1, 2);
+        append_numbered_now(log, "next", 1, 2);
         CHECK(compress_like_the_kubelet(rotated));
     }
 
@@ -26826,7 +26847,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
      * was written while collection was off, or since -- or, where
      * collection is on again, read from where that was said. */
     CHECK(wait_for_mark(e.positions, 6000));
-    append_numbered(log, "later", 1, 2);
+    append_numbered_now(log, "later", 1, 2);
     size_t on = lifted ? 2 : 0;
     for (int waited = 0; waited < 8000; waited += 100) {
         kept = loki_kept_plain(&m.new_dest);
