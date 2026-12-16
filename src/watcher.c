@@ -198,6 +198,10 @@ struct watcher {
     bool     unjudged_all;
     copy_failure copy_failed[COPY_FAILURES_MAX];
     uint32_t     copy_failed_count;
+    /* Copies the last scan left compressed, for want of room beside the
+     * positions; said once while there are some. */
+    uint32_t     scan_copies_waiting;
+    bool         copies_waiting_said;
     /* The directory scan_container_dir() is in is looked at for the first
      * time since the start. */
     bool     scan_first_look;
@@ -622,6 +626,7 @@ static void note_deferred_full(watcher *w, const char *path)
 
 static bool scan_missed(const watcher *w, const char *path);
 static bool went_on_past_the_stop(const source *src);
+static uint64_t deleted_held(const watcher *w);
 
 /* Drops entries that the latest scan did not see: the file is gone. Unless
  * the scan could not see where it is, which says nothing about the file --
@@ -2006,6 +2011,34 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     return fd;
 }
 
+/* What the gzip file open at `gz` decodes to, as its trailer says (the
+ * length of its last member, which for the kubelet's one member is all of
+ * it, modulo 4 GiB) -- and no less than the file: nothing decodes to less
+ * than a tenth of it, and a trailer that says less is one past 4 GiB. */
+static uint64_t decoded_length(int gz, const struct stat *st)
+{
+    unsigned char tail[4];
+    uint64_t      len = 0;
+    if (st->st_size >= 18 &&
+        pread(gz, tail, sizeof(tail), st->st_size - 4) == (ssize_t)sizeof(tail))
+        len = (uint32_t)tail[0] | (uint32_t)tail[1] << 8 | (uint32_t)tail[2] << 16 |
+              (uint32_t)tail[3] << 24;
+    return len > (uint64_t)st->st_size ? len : (uint64_t)st->st_size;
+}
+
+/* The bytes the copies being read decoded into, beside the positions. */
+static uint64_t decoded_held(const watcher *w)
+{
+    uint64_t    held = 0;
+    struct stat st;
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        if (src->compressed && src->fd >= 0 && fstat(src->fd, &st) == 0)
+            held += (uint64_t)st.st_size;
+    }
+    return held;
+}
+
 /* The failure the last attempt at the copy `st` met, if any. */
 static copy_failure *copy_failure_of(watcher *w, const struct stat *st)
 {
@@ -2100,6 +2133,17 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     struct stat opened;
     if (fstat(gz, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
         close(gz);
+        return;
+    }
+    /* What the copies being read decoded into, with the deleted files held
+     * open, is kept within input.max_deleted_bytes: past it, the copy waits
+     * on the node, compressed, for a scan after one of those is done with.
+     * One is read whatever its size, or none ever would be. */
+    uint64_t in_use = decoded_held(w);
+    if (w->cfg.max_deleted_bytes && in_use &&
+        in_use + deleted_held(w) + decoded_length(gz, &opened) > w->cfg.max_deleted_bytes) {
+        close(gz);
+        w->scan_copies_waiting++;
         return;
     }
     uint64_t born = file_birth_ns(gz);
@@ -2771,6 +2815,7 @@ void watcher_scan(watcher *w)
     w->scan_deferred      = 0;
     w->scan_limit_hits    = 0;
     w->scan_deferred_full = 0;
+    w->scan_copies_waiting = 0;
     memset(w->scan_unopened, 0, sizeof(w->scan_unopened));
     memset(w->scan_unlisted, 0, sizeof(w->scan_unlisted));
     memset(w->scan_unwatched, 0, sizeof(w->scan_unwatched));
@@ -2897,6 +2942,13 @@ void watcher_scan(watcher *w)
         w->limit_warned = false;
     if (!w->scan_deferred_full)
         w->deferred_full_warned = false;
+    if (w->scan_copies_waiting && !w->copies_waiting_said)
+        log_info("watcher: %u compressed cop%s wait%s to be read: what the copies being read "
+                 "decoded into, with the deleted files held open, is at input.max_deleted_bytes "
+                 "(%llu)",
+                 w->scan_copies_waiting, w->scan_copies_waiting == 1 ? "y" : "ies",
+                 w->scan_copies_waiting == 1 ? "s" : "", (unsigned long long)w->cfg.max_deleted_bytes);
+    w->copies_waiting_said = w->scan_copies_waiting != 0;
     flush_decisions(w);
 
     note_unjudged(w);

@@ -3906,6 +3906,60 @@ static void test_copies_a_first_scan_could_not_list_are_judged_when_it_can(void)
     copies_judged_when_listed(true);
 }
 
+/* A start after a long outage finds many copies no position names: what
+ * they decode into beside the positions is kept within
+ * input.max_deleted_bytes, with one read whatever its size -- here, one at
+ * a time -- and the others wait on the node, compressed, until there is
+ * room, then are read in their turn. */
+static void test_copies_decompressed_at_a_start_stay_within_the_budget(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "app", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    char side[320];
+    make_log(&v, "side", side, sizeof(side));
+    for (int c = 0; c < 6; c++) {
+        char rotated[352];
+        snprintf(rotated, sizeof(rotated), "%s.20260821-12%02d00", side, c);
+        append_lines(rotated, "copy", 3 * c + 1, 3 * c + 3);
+        compress_away(rotated);
+    }
+    v.n                 = 0;
+    v.hold              = true;
+    v.linger_ms         = 1;
+    v.max_deleted_bytes = 1;
+    env_open(&v, false);
+    pump(&v);
+    metric *open =
+        metrics_series(metrics_define("logagent_files_open", METRIC_GAUGE, "", nullptr), nullptr);
+    CHECK_U64(metric_get(open), 2);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    for (int round = 0; round < 16 && v.n < 18; round++) {
+        ack_held(&v);
+        pump(&v);
+        mono_advance(10);
+        watcher_scan(v.w);
+        pump(&v);
+        CHECK(metric_get(open) <= 2);
+    }
+    CHECK_U64((uint64_t)v.n, 18);
+    for (int k = 0; k < 18 && k < v.n; k++) {
+        char want[16];
+        snprintf(want, sizeof(want), "copy-%d", k + 1);
+        CHECK_STR(v.msg[k], want);
+    }
+    env_done(&v);
+}
+
 /* A copy that cannot be decompressed -- no room beside the positions, or,
  * here, no permission to write there -- is tried again once a minute, not
  * at every scan, and is counted unreadable under why meanwhile; once it
@@ -7050,6 +7104,8 @@ void suite_watcher(void)
              test_a_rotation_compressed_as_a_start_looks_is_read_once);
     test_run("watcher/copies-a-first-scan-could-not-list-are-judged-when-it-can",
              test_copies_a_first_scan_could_not_list_are_judged_when_it_can);
+    test_run("watcher/copies-decompressed-at-a-start-stay-within-the-budget",
+             test_copies_decompressed_at_a_start_stay_within_the_budget);
     test_run("watcher/a-copy-that-cannot-be-decompressed-waits-a-minute",
              test_a_copy_that_cannot_be_decompressed_waits_a_minute);
     test_run("watcher/a-rotated-files-position-takes-its-guard",

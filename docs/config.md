@@ -503,7 +503,12 @@ takes it for its own. It reads the rest from it. A file the agent still has open
 has not confirmed, is read through what it holds, and its copy is left alone
 until a start needs it. The copy is decompressed into a file in the positions' directory
 (`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
-file did while it is read, and none after.
+file did while it is read, and none after. What the copies being read take so,
+with the deleted files held open, is kept within `input.max_deleted_bytes`: past
+it a copy waits on the node, compressed, until one is done with -- one is read
+whatever its size -- and the container's files after it are not held back for
+it. One that cannot be decompressed, for want of room or otherwise, is tried
+again once a minute, and counted meanwhile in `logagent_files_unreadable`.
 
 A copy that was read keeps a mark in the position file for as long as it is on
 the node: the position of a file read to its end follows the file into its copy
