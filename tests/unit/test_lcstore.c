@@ -837,6 +837,34 @@ static void test_a_refused_edit_rule_says_why(void)
     lcstore_free(s);
 }
 
+/* A resource's rename map comes from the apiserver with its names sorted,
+ * not as written, and the agents rename in the order they get: a map whose
+ * result depends on that order is refused, with what to write instead. */
+static void test_a_rename_that_hangs_on_order_is_refused(void)
+{
+    /* x and y swapped through tmp, as the apiserver sends it: the agents
+     * would rename tmp first, then x to tmp, then y to x. */
+    const char *swap = refusal("{\"edit\":[{\"rename\":{\"tmp\":\"y\",\"x\":\"tmp\","
+                               "\"y\":\"x\"}}]}");
+    CHECK(strstr(swap, "edit[0].rename") != nullptr);
+    CHECK(strstr(swap, "one rule for each step") != nullptr);
+    /* A chain, in either order. */
+    CHECK(strstr(refusal("{\"edit\":[{\"rename\":{\"a\":\"b\",\"b\":\"c\"}}]}"),
+                 "edit[0].rename renames a to b, and b to another name") != nullptr);
+    CHECK(strstr(refusal("{\"edit\":[{\"set\":{\"k\":\"v\"}},{\"rename\":{\"b\":\"c\","
+                         "\"a\":\"b\"}}]}"),
+                 "edit[1].rename renames a to b, and b to another name") != nullptr);
+    /* Two fields onto one name: which survives would be the sort's. */
+    CHECK(strstr(refusal("{\"edit\":[{\"rename\":{\"a\":\"x\",\"b\":\"x\"}}]}"),
+                 "edit[0].rename gives x to two fields") != nullptr);
+    /* The same steps, one rule each, are taken in the order written. */
+    CHECK_STR(refusal("{\"edit\":[{\"rename\":{\"x\":\"tmp\"}},{\"rename\":{\"y\":\"x\"}},"
+                      "{\"rename\":{\"tmp\":\"y\"}}]}"),
+              "");
+    /* Renames that meet nowhere stand. */
+    CHECK_STR(refusal("{\"edit\":[{\"rename\":{\"usr\":\"user\",\"lvl\":\"level\"}}]}"), "");
+}
+
 /* A where the agents take as it is written, and not once the resource's
  * selector stands before it -- a parenthesis deeper, a few terms more:
  * the resource is refused for it, with the agents' reason, and every other
@@ -1364,6 +1392,8 @@ void suite_lcstore(void)
     test_run("lcstore/a-broken-edit-rule-is-its-resources-alone",
              test_a_broken_edit_rule_is_its_resources_alone);
     test_run("lcstore/a-refused-edit-rule-says-why", test_a_refused_edit_rule_says_why);
+    test_run("lcstore/a-rename-that-hangs-on-order-is-refused",
+             test_a_rename_that_hangs_on_order_is_refused);
     test_run("lcstore/a-where-too-deep-with-its-selector-is-its-resources-alone",
              test_a_where_too_deep_with_its_selector_is_its_resources_alone);
     test_run("lcstore/edit-rules-have-a-ceiling", test_edit_rules_have_a_ceiling);

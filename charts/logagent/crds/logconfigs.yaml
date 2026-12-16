@@ -213,10 +213,18 @@ spec:
                           type: string
                           minLength: 1
                           maxLength: 128
-                      # old: new
+                      # old: new. The apiserver keeps a map's names
+                      # sorted, not as written: a new name may be neither
+                      # an old one (a chain or a swap takes a rule for each
+                      # step) nor another's new one.
                       rename:
                         type: object
                         maxProperties: 32
+                        x-kubernetes-validations:
+                          - rule: "self.all(k, !(self[k] in self))"
+                            message: "a new name is not one of the names renamed: a LogConfig's renames come in no set order, so a chain or a swap takes one rule for each step"
+                          - rule: "self.all(k, self.exists_one(j, self[j] == self[k]))"
+                            message: "two fields renamed to one name: which one it kept would depend on an order a LogConfig does not set"
                         additionalProperties:
                           type: string
                           minLength: 1

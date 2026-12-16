@@ -583,6 +583,45 @@ static const char *const LC_SEVERITY[] = {
     [LOG_SEV_FATAL] = "fatal",
 };
 
+/* Whether a rule's rename map does what it says whatever order its names are
+ * taken in. The agent renames in the order of the document, as a
+ * ConfigMap's are written, but a resource's map comes from the apiserver
+ * with its names sorted: a new name that is also an old one -- a chain, a
+ * swap -- or one new name for two fields would do what the sort makes of
+ * it. Such a map rejects the entry; a chain or a swap takes a rule for each
+ * step, which the rules' order keeps. */
+static bool rename_order_free(lc_entry *e, const json_value *map, const char *what)
+{
+    for (const json_member *a = map->u.obj.first; a; a = a->next) {
+        if (a->value->kind != JSON_STRING)
+            continue;
+        jstr to = jstr_of(a->value);
+        for (const json_member *o = map->u.obj.first; o; o = o->next) {
+            if (o == a)
+                continue;
+            if (o->key_len == to.len && memcmp(o->key, to.s, to.len) == 0) {
+                entry_reject(e, "InvalidEdit",
+                             "%s.rename renames %.*s to %.*s, and %.*s to another name: a "
+                             "LogConfig's renames are taken in no set order, so a chain or a "
+                             "swap takes one rule for each step",
+                             what, (int)(a->key_len > 64 ? 64 : a->key_len), a->key,
+                             (int)(to.len > 64 ? 64 : to.len), to.s,
+                             (int)(to.len > 64 ? 64 : to.len), to.s);
+                return false;
+            }
+            if (o->value->kind == JSON_STRING && o->value->u.str.len == to.len &&
+                memcmp(o->value->u.str.s, to.s, to.len) == 0) {
+                entry_reject(e, "InvalidEdit",
+                             "%s.rename gives %.*s to two fields: which one it kept would be "
+                             "down to the order its names come in, which a LogConfig does not set",
+                             what, (int)(to.len > 64 ? 64 : to.len), to.s);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* What one edit rule does, after its head: each name and value checked and
  * quoted. A rule that does nothing, or one whose parts are not what they
  * should be, rejects the entry; -1 only out of memory. */
@@ -640,6 +679,8 @@ static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *w
             entry_reject(e, "InvalidEdit", "%s.%s must hold 1 to 32 fields", what, MAPS[x].key);
             return 0;
         }
+        if (x == 0 && !rename_order_free(e, map, what))
+            return 0;
         rc |= buf_printf(b, "    %s: {", MAPS[x].key);
         uint32_t k = 0;
         for (const json_member *mb = map->u.obj.first; mb; mb = mb->next, k++) {

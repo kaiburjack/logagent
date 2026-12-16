@@ -3514,7 +3514,11 @@ the first route that matches decides, every edit rule that matches applies, each
 the rules before it left it; so they apply in the reverse order of the routes: the ConfigMap's
 first, then the cluster tier's, the namespace defaults' and the applications' last, and the most
 specific resource has the last word on its own records. A resource whose edit rule the agents
-would refuse is refused itself, with their reason on its status.
+would refuse is refused itself, with their reason on its status. The apiserver keeps a
+resource's maps with their names sorted, not as written, so a `rename` whose result would
+depend on its order is refused: a new name that is also a name renamed -- a chain, a swap --
+or one new name for two fields. A chain or a swap takes one rule for each step, in the order
+of the list: `[{rename: {a: spare}}, {rename: {b: a}}, {rename: {spare: b}}]`.
 
 Changing a LogConfig changes what the agents do within seconds: the pods are not restarted, and
 the workload is not rolled out.
