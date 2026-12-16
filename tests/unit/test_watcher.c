@@ -3906,6 +3906,77 @@ static void test_copies_a_first_scan_could_not_list_are_judged_when_it_can(void)
     copies_judged_when_listed(true);
 }
 
+/* A copy that cannot be decompressed -- no room beside the positions, or,
+ * here, no permission to write there -- is tried again once a minute, not
+ * at every scan, and is counted unreadable under why meanwhile; once it
+ * can be, it is read. The container's file after it is read in the
+ * meantime: its lines do not wait on the agent's disk. */
+static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "app", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    char side[320], rotated[352];
+    make_log(&v, "side", side, sizeof(side));
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", side);
+    append_lines(rotated, "copy", 1, 3);
+    compress_away(rotated);
+    append_lines(side, "live", 1, 2);
+
+    metric *unreadable = metrics_series(
+        metrics_define("logagent_files_unreadable", METRIC_GAUGE, "", "cause"), "permission");
+    metric *refused = metrics_series(
+        metrics_define("logagent_file_open_errors_total", METRIC_COUNTER, "", "cause"),
+        "permission");
+    uint64_t refused_before = metric_get(refused);
+
+    /* Made as somebody else, who may not write beside the positions. */
+    v.n  = 0;
+    v.cp = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    CHECK(chmod(v.root, 0o755) == 0);
+    watcher_config cfg = env_cfg(&v, false);
+    CHECK(seteuid(65534) == 0);
+    v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+    uint64_t said = log_said_count(LOG_WARN) + log_suppressed_count();
+    if (v.w) {
+        watcher_scan(v.w);
+        watcher_scan(v.w);
+    }
+    uint64_t said_again = log_said_count(LOG_WARN) + log_suppressed_count();
+    CHECK(seteuid(0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    CHECK(v.w != nullptr);
+    if (!v.w)
+        return;
+    CHECK_U64(said_again - said, 0);
+    CHECK_U64(metric_get(refused) - refused_before, 1);
+    CHECK_U64(metric_get(unreadable), 1);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    /* A minute on, and room for it. */
+    mono_advance(60000);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(metric_get(unreadable), 0);
+    CHECK_U64((uint64_t)v.n, 5);
+    static const char *const WANT[] = { "live-1", "live-2", "copy-1", "copy-2", "copy-3" };
+    for (int k = 0; k < 5 && k < v.n; k++)
+        CHECK_STR(v.msg[k], WANT[k]);
+    env_done(&v);
+}
+
 /* The kubelet compresses a rotation between a start's collection of the
  * positions and its first look at the files: the collection found the
  * rotation's file and kept its entry at the plain name, and the look finds
@@ -6979,6 +7050,8 @@ void suite_watcher(void)
              test_a_rotation_compressed_as_a_start_looks_is_read_once);
     test_run("watcher/copies-a-first-scan-could-not-list-are-judged-when-it-can",
              test_copies_a_first_scan_could_not_list_are_judged_when_it_can);
+    test_run("watcher/a-copy-that-cannot-be-decompressed-waits-a-minute",
+             test_a_copy_that_cannot_be_decompressed_waits_a_minute);
     test_run("watcher/a-rotated-files-position-takes-its-guard",
              test_a_rotated_files_position_takes_its_guard);
     test_run("watcher/what-is-let-go-is-counted-once", test_what_is_let_go_is_counted_once);

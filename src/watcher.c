@@ -24,6 +24,19 @@
  * scan_missed(). */
 enum { WATCHER_FAILED_DIRS = 8 };
 
+/* A compressed copy the last attempt could not decompress -- no room for
+ * it beside the positions, say. Tried again once a minute, and counted
+ * unreadable under why meanwhile: at every scan, each attempt would decode
+ * it again up to the failure, and with no room fill the disk each time. */
+typedef struct {
+    dev_t      dev;
+    ino_t      ino;
+    uint64_t   at_ms;
+    file_error cause;
+} copy_failure;
+enum { COPY_FAILURES_MAX = 64 };
+static constexpr uint64_t COPY_RETRY_MS = 60000;
+
 /* Structural changes anywhere in the tree trigger a rescan. */
 static constexpr uint32_t DIR_WATCH_MASK =
     IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF;
@@ -183,6 +196,8 @@ struct watcher {
     char    *unjudged[WATCHER_FAILED_DIRS];
     unsigned unjudged_count;
     bool     unjudged_all;
+    copy_failure copy_failed[COPY_FAILURES_MAX];
+    uint32_t     copy_failed_count;
     /* The directory scan_container_dir() is in is looked at for the first
      * time since the start. */
     bool     scan_first_look;
@@ -1937,11 +1952,14 @@ static bool write_decompressed(void *ud, const unsigned char *p, size_t n)
 /* An unlinked file beside the positions -- the one directory nothing but
  * the agent writes, and on the node's disk -- holding what the gzip file
  * open at `gz` decodes to: a plain file again, read like any other, gone
- * when its descriptor is closed. -1 when it cannot be made. A copy damaged
- * part of the way -- a power cut while the kubelet wrote it -- holds what
- * it decodes to up to there. */
-static int decompressed_copy(watcher *w, int gz, const struct stat *st, const char *path)
+ * when its descriptor is closed. -1 when it cannot be made, with `err` the
+ * error that kept it from being made, or 0 for a copy there is nothing to
+ * make of. A copy damaged part of the way -- a power cut while the kubelet
+ * wrote it -- holds what it decodes to up to there. */
+static int decompressed_copy(watcher *w, int gz, const struct stat *st, const char *path,
+                             int *err)
 {
+    *err            = 0;
     const char *dir = w->cp ? checkpoint_dir(w->cp) : nullptr;
     if (!dir || st->st_size <= 0)
         return -1;
@@ -1950,19 +1968,24 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     int fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0o600);
     if (fd < 0) {
         char tmp[PATH_MAX];
-        if (snprintf(tmp, sizeof(tmp), "%s/.logagent-gunzip-XXXXXX", dir) >= (int)sizeof(tmp))
+        if (snprintf(tmp, sizeof(tmp), "%s/.logagent-gunzip-XXXXXX", dir) >= (int)sizeof(tmp)) {
+            *err = ENAMETOOLONG;
             return -1;
+        }
         fd = mkostemp(tmp, O_CLOEXEC);
         if (fd < 0) {
-            log_warn("watcher: cannot make a file in %s to decompress %s into: %s", dir, path,
-                     strerror(errno));
+            *err = errno;
+            log_warn("watcher: cannot make a file in %s to decompress %s into: %s; trying again "
+                     "in a minute",
+                     dir, path, strerror(*err));
             return -1;
         }
         unlink(tmp);
     }
     void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, gz, 0);
     if (map == MAP_FAILED) {
-        log_warn("watcher: cannot map %s: %s", path, strerror(errno));
+        *err = errno;
+        log_warn("watcher: cannot map %s: %s; trying again in a minute", path, strerror(*err));
         close(fd);
         return -1;
     }
@@ -1970,7 +1993,9 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     gunzip_status st_ = gunzip(map, (size_t)st->st_size, write_decompressed, &d, nullptr);
     munmap(map, (size_t)st->st_size);
     if (d.err) {
-        log_warn("watcher: cannot decompress %s into %s: %s", path, dir, strerror(d.err));
+        *err = d.err;
+        log_warn("watcher: cannot decompress %s into %s: %s; trying again in a minute", path, dir,
+                 strerror(d.err));
         close(fd);
         return -1;
     }
@@ -1979,6 +2004,43 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
                  st_ == GUNZIP_STOPPED ? "too large" : gunzip_status_name(st_),
                  (unsigned long long)d.at);
     return fd;
+}
+
+/* The failure the last attempt at the copy `st` met, if any. */
+static copy_failure *copy_failure_of(watcher *w, const struct stat *st)
+{
+    for (uint32_t i = 0; i < w->copy_failed_count; i++)
+        if (w->copy_failed[i].dev == st->st_dev && w->copy_failed[i].ino == st->st_ino)
+            return &w->copy_failed[i];
+    return nullptr;
+}
+
+/* The attempt at the copy `st` failed with `err`: in place of the oldest
+ * failure when there is no room for one more. */
+static void copy_failed(watcher *w, const struct stat *st, int err)
+{
+    copy_failure *f = copy_failure_of(w, st);
+    if (!f && w->copy_failed_count < COPY_FAILURES_MAX)
+        f = &w->copy_failed[w->copy_failed_count++];
+    if (!f) {
+        f = &w->copy_failed[0];
+        for (uint32_t i = 1; i < w->copy_failed_count; i++)
+            if (w->copy_failed[i].at_ms < f->at_ms)
+                f = &w->copy_failed[i];
+    }
+    *f = (copy_failure){ .dev   = st->st_dev,
+                         .ino   = st->st_ino,
+                         .at_ms = now_mono_ms(),
+                         .cause = file_error_of(err) };
+    open_refused(w, err);
+}
+
+/* The copy `st` decompressed: no failure stands for it. */
+static void copy_decompressed(watcher *w, const struct stat *st)
+{
+    copy_failure *f = copy_failure_of(w, st);
+    if (f)
+        *f = w->copy_failed[--w->copy_failed_count];
 }
 
 /* A compressed rotation an entry names: what a position says is owed is
@@ -2020,6 +2082,11 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         note_limit(w, path);
         return;
     }
+    const copy_failure *failed = copy_failure_of(w, st);
+    if (failed && now_mono_ms() - failed->at_ms < COPY_RETRY_MS) {
+        w->scan_unopened[failed->cause]++;
+        return;
+    }
 
     int gz = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (gz < 0) {
@@ -2036,8 +2103,14 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         return;
     }
     uint64_t born = file_birth_ns(gz);
-    int      fd   = decompressed_copy(w, gz, &opened, path);
+    int      err;
+    int      fd = decompressed_copy(w, gz, &opened, path, &err);
     close(gz);
+    if (fd < 0 && err) {
+        copy_failed(w, st, err);
+        return;
+    }
+    copy_decompressed(w, st);
     struct stat plain;
     bool        decoded = fd >= 0 && fstat(fd, &plain) == 0;
     uint64_t    size    = decoded ? (uint64_t)plain.st_size : 0;
@@ -3773,7 +3846,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         "no file descriptor left. memory: the kernel had none for it. io: the disk or its "
         "file system answered with an error. missing: a directory on the way is gone. "
         "no_space, read_only and other are the rest of what a file operation can fail with; "
-        "the log names the file and the error.",
+        "the log names the file and the error. A compressed copy counts each attempt to "
+        "decompress it beside the positions that failed, at most one a minute.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         w->m.open_errors[i] = metrics_series(open_errors, file_error_name((file_error)i));
@@ -3822,7 +3896,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     metric_family *unopened = metrics_define(
         "logagent_files_unreadable", METRIC_GAUGE,
         "Log files that are there and are not being read, by cause: those the last scan could "
-        "not open, under the causes of logagent_file_open_errors_total, and under read those "
+        "not open, or as compressed copies decompress, under the causes of "
+        "logagent_file_open_errors_total, and under read those "
         "that are open and whose last read failed.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)

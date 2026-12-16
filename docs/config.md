@@ -5196,6 +5196,7 @@ beside them, in `logagent_file_open_errors_total{cause}`,
 | `descriptors` | the process or the node has no file descriptor left | `input.max_open_files` against what the container may open; `fs.file-max` |
 | `memory` | the kernel had none for it | the node's memory, the container's limit |
 | `io` | the disk or its file system answers with errors | the node's kernel log |
+| `no_space` | a compressed copy cannot be decompressed: the disk the positions are on has no room for what it holds | that disk (`checkpoint.path`); it is tried again once a minute |
 | `read` | the files open and reading them fails | a disk returning errors; `LogagentBacklogAbandoned` counts what is lost of it |
 | `limit` (watches) | `fs.inotify.max_user_watches` is used up, by all of the user's processes on the node | raise the sysctl |
 | `other` | an error that has no name here | the agent's log names the path and the error |
