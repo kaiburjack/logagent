@@ -297,6 +297,12 @@ typedef struct {
     metric *m_retries;
     metric *m_bytes;
     metric *m_ceiling;
+    metric *m_configured;
+    /* Whether this sink has said what it may push. The two gauges carry the
+     * sink's name alone and are the numbers of the sink that works under
+     * it: one made for a reload that is then refused never works, and what
+     * it was configured with is nobody's ceiling. */
+    bool ceiling_shown;
 } loki_sink;
 
 static_assert(LOKI_MAX_STREAMS <= 256, "a record's stream index is one byte");
@@ -1742,6 +1748,12 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 {
     loki_sink *ls = (loki_sink *)s;
 
+    if (!ls->ceiling_shown) {
+        ls->ceiling_shown = true;
+        metric_set(ls->m_ceiling, ls->max_push_bytes);
+        metric_set(ls->m_configured, ls->max_push_cfg);
+    }
+
     http_tick(ls->http, now_ms);
 
     if (ls->state == LOKI_INFLIGHT) {
@@ -2223,16 +2235,15 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                        "refuses a push as larger than it accepts.",
                        "sink"),
         ls->base.name);
-    metric_set(ls->m_ceiling, ls->max_push_bytes);
     /* And the value it started from, so that "lowered" is a comparison a
-     * dashboard can make rather than a number it has to know. Set once:
-     * max_push_bytes cannot change on a reload. */
-    metric_set(metrics_series(metrics_define("logagent_loki_configured_push_bytes", METRIC_GAUGE,
-                                             "max_push_bytes as configured; the ceiling below "
-                                             "it is what Loki has been seen to accept.",
-                                             "sink"),
-                              ls->base.name),
-               ls->max_push_bytes);
+     * dashboard can make rather than a number it has to know. Both are set
+     * when the sink first works: see ceiling_shown. */
+    ls->m_configured = metrics_series(
+        metrics_define("logagent_loki_configured_push_bytes", METRIC_GAUGE,
+                       "max_push_bytes as configured; the ceiling below it is what Loki has "
+                       "been seen to accept.",
+                       "sink"),
+        ls->base.name);
 
     log_info("sink %s: pushing to %s%s", sc->name, sc->url, tls ? "" : " (plain HTTP)");
     return &ls->base;

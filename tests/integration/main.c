@@ -3787,6 +3787,62 @@ static void scenario_loki_delivers(void)
     env_done(&e);
 }
 
+/* A reload that is refused leaves nothing of itself behind. The sinks it
+ * adds or replaces are made before the last of them can refuse it, and a
+ * Loki sink says what it may push in two gauges that carry its name alone:
+ * the name the running sink has, whose numbers they are. */
+static void scenario_loki_a_refused_reload_leaves_the_push_ceiling(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    max_push_bytes: 2MB\n");
+    env_start_config(&e);
+
+    write_lines(log, 3, "under the ceiling it started with");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 5000));
+    unsigned long long configured = 0, ceiling = 0;
+    CHECK(it_metric(e.port, "logagent_loki_configured_push_bytes{sink=\"loki\"}", &configured));
+    CHECK_U64(configured, 2u << 20);
+
+    /* Another ceiling for it, and after it in the list a sink whose file
+     * cannot be made. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    max_push_bytes: 1MB\n"
+               "  - { name: file, type: stdout, path: \"%s/no/such/directory/out\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, file] }\n",
+               port, e.root);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(agent_logged(&e, "sink file could not be made", 5000));
+
+    CHECK(it_metric(e.port, "logagent_loki_configured_push_bytes{sink=\"loki\"}", &configured));
+    CHECK_U64(configured, 2u << 20);
+    CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
+    CHECK_U64(ceiling, 2u << 20);
+
+    write_lines(log, 2, "and still under it");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A server closes a kept connection once it has been idle long enough --
  * nginx after 75 s, a cloud load balancer after 60 -- and the agent's next
  * request can cross the close on the wire: it goes out on a connection the
@@ -37143,6 +37199,8 @@ int main(int argc, char **argv)
     test_run("config check accepts a good config",
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("loki a refused reload leaves the push ceiling",
+             scenario_loki_a_refused_reload_leaves_the_push_ceiling);
     test_run("loki sink resends at once when a kept connection was closed",
              scenario_loki_resends_at_once_when_a_kept_connection_was_closed);
     test_run("loki sink closes an idle connection before the server",
