@@ -102,6 +102,13 @@ typedef struct {
 
 void memstat_heap_read(memstat_heap *out);
 
+/* Whether the allocator in use keeps that account: glibc's, from 2.33, when
+ * it is the one allocating. musl's keeps none, and neither does one standing
+ * in for glibc's -- a sanitizer's, valgrind's, one preloaded: a read there
+ * is four zeroes that say nothing, which is also what a heap holding nothing
+ * would read. Asked once something has been allocated. */
+bool memstat_heap_known(void);
+
 /* Allocations made to fail, for the unit tests: they link this file built
  * with LOGAGENT_ALLOC_FAULTS, and the agent does not, so in the agent these do
  * nothing and memstat_can_fail() is false -- as it is in a build that does not

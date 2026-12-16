@@ -9316,6 +9316,10 @@ static holding read_holding_at(int port, pid_t pid)
         least(&h.inotify, proc_inotify_watches(pid));
         least(&h.series, scrape_samples(port));
     }
+    /* Not published where the allocator keeps no account: 0, as a reading
+     * that says nothing. */
+    if (h.heap == ULLONG_MAX)
+        h.heap = 0;
     return h;
 }
 
@@ -11526,6 +11530,30 @@ static void scenario_a_quiet_sink_returns_its_batch_buffers(void)
     env_stop(&e);
     gcp_stubs_stop(&g);
     it_stub_stop(&loki);
+    free(log);
+    env_done(&e);
+}
+
+/* A gauge is published by a process that can answer for it. The heap's
+ * account is the allocator's own, which glibc keeps and musl does not, nor
+ * a sanitizer's in glibc's place: such a build has no logagent_heap_bytes
+ * series rather than four that read zero, which is what a heap that holds
+ * nothing would read. */
+static void scenario_the_heap_is_said_where_it_is_known(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start(&e, "beginning");
+    it_append_cri(log, TS, "stdout", "F", "a line, so that something was allocated");
+    expect_lines(&e, 1, 5000);
+
+    unsigned long long up = 0, in_use = 0;
+    CHECK(it_metric(e.port, "logagent_uptime_seconds", &up));
+    if (it_metric(e.port, "logagent_heap_bytes{state=\"in_use\"}", &in_use))
+        CHECK(in_use > 0);
+
+    env_stop(&e);
     free(log);
     env_done(&e);
 }
@@ -19959,17 +19987,20 @@ static void scenario_override_saved_through_the_page(void)
 
 /* What the allocator holds: handed out, inside the heap and in blocks of
  * their own -- the least of several readings a moment apart. glibc's
- * accounting; zero under musl, which has none, and says nothing there. */
+ * accounting; zero under musl, which has none and publishes none, and says
+ * nothing there. ULLONG_MAX when the page was not to be read. */
 static unsigned long long heap_held(int port)
 {
     unsigned long long least_seen = ULLONG_MAX;
     for (int i = 0; i < 7; i++) {
         if (i)
             it_sleep_ms(150);
-        unsigned long long in_use = 0, mapped = 0;
+        unsigned long long in_use = 0, mapped = 0, up = 0;
+        if (!it_metric(port, "logagent_uptime_seconds", &up))
+            continue;
         if (!it_metric(port, "logagent_heap_bytes{state=\"in_use\"}", &in_use) ||
             !it_metric(port, "logagent_heap_bytes{state=\"mmapped\"}", &mapped))
-            continue;
+            in_use = mapped = 0;
         if (in_use + mapped < least_seen)
             least_seen = in_use + mapped;
     }
@@ -37851,6 +37882,7 @@ int main(int argc, char **argv)
     test_run("a quiet sink returns its batch buffers",
              scenario_a_quiet_sink_returns_its_batch_buffers);
     test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);
+    test_run("the heap is said where it is known", scenario_the_heap_is_said_where_it_is_known);
     test_run("cloud logging insertId survives a restart",
              scenario_gcp_insert_id_survives_a_restart);
     test_run("cloud logging label_fields absent and empty",

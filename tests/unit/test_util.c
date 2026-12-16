@@ -1689,6 +1689,23 @@ static void test_an_allocation_refused_is_no_block(void)
 #endif
 }
 
+/* The heap's account is said to be known where it is: read, it is not four
+ * zeroes there, and it is nothing but zeroes where it is not. */
+static void test_the_heap_is_known_where_it_is_read(void)
+{
+    void *held = malloc(4096);
+    CHECK(held != nullptr);
+    memstat_heap h;
+    memstat_heap_read(&h);
+    /* Not known under a sanitizer or valgrind either, whose allocator
+     * stands in for glibc's and answers nothing. */
+    if (!memstat_heap_known())
+        CHECK_U64(h.in_use + h.heap_free + h.mmapped + h.releasable + h.arena, 0);
+    else
+        CHECK(h.in_use >= 4096);
+    free(held);
+}
+
 /* The line the rate limiter writes about what it dropped is a line the agent
  * said, at warn: it is in the log, and counted as what is there. */
 static void test_the_limiters_own_line_is_counted(void)
@@ -1855,6 +1872,7 @@ void suite_util(void)
     test_run("util/token-file-read", test_token_file_read);
     test_run("util/log-messages-are-counted-by-level", test_log_messages_are_counted_by_level);
     test_run("util/the-limiters-own-line-is-counted", test_the_limiters_own_line_is_counted);
+    test_run("util/the-heap-is-known-where-it-is-read", test_the_heap_is_known_where_it_is_read);
     test_run("util/an-allocation-refused-is-no-block", test_an_allocation_refused_is_no_block);
     test_run("util/fnv1a64-vectors", test_fnv1a64_vectors);
     test_run("rfc3339/format-local", test_rfc3339_format_local);

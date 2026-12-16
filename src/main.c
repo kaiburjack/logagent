@@ -3481,13 +3481,22 @@ static void register_metrics(agent *a)
                  "logagent_alloc_calls_total will stay at zero");
     }
 
+    /* As with the live blocks above: the family either way, its series
+     * where there is an answer. musl's allocator keeps no account, nor does
+     * one put in glibc's place, and four zeroes are what a heap that holds
+     * nothing would read. */
     metric_family *heap = metrics_define(
         "logagent_heap_bytes", METRIC_GAUGE,
-        "The allocator's own accounting of the heap, by state.", "state");
-    a->m.heap_in_use     = metrics_series(heap, "in_use");
-    a->m.heap_free       = metrics_series(heap, "free");
-    a->m.heap_mmapped    = metrics_series(heap, "mmapped");
-    a->m.heap_releasable = metrics_series(heap, "releasable");
+        "The allocator's own accounting of the heap, by state. Published where the allocator "
+        "keeps one: glibc's does, musl's -- the static image -- and one preloaded in glibc's "
+        "place do not.",
+        "state");
+    if (memstat_heap_known()) {
+        a->m.heap_in_use     = metrics_series(heap, "in_use");
+        a->m.heap_free       = metrics_series(heap, "free");
+        a->m.heap_mmapped    = metrics_series(heap, "mmapped");
+        a->m.heap_releasable = metrics_series(heap, "releasable");
+    }
 
     metric *start = metrics_series(metrics_define("logagent_start_time_seconds", METRIC_GAUGE,
                                                   "Unix start time of the process.", nullptr),

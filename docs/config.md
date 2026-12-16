@@ -4814,7 +4814,9 @@ holds, in every build; and in the glibc image (`Containerfile.glibc`) also
 `logagent_alloc_blocks_live`, the allocations the process has live, and
 `logagent_heap_bytes{state="in_use"}`. In the static image neither says anything: a static link
 hides some of libc's frees from the count of blocks, which is therefore not published, and
-musl's allocator keeps no accounting of its own, so the heap reads zero.
+musl's allocator keeps no accounting of its own, so the heap is not published either. Nor is
+it where another allocator is preloaded in glibc's place, which leaves glibc's nothing to account
+for.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.

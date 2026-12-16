@@ -331,6 +331,17 @@ uint64_t memstat_failed(void)
 }
 #endif
 
+bool memstat_heap_known(void)
+{
+    /* glibc's allocator has an arena or a mapping once anything was
+     * allocated. One standing in for it -- a sanitizer's, valgrind's, one
+     * preloaded -- leaves glibc's with neither, and mallinfo2 with nothing
+     * to say. */
+    memstat_heap h;
+    memstat_heap_read(&h);
+    return h.arena + h.mmapped != 0;
+}
+
 void memstat_heap_read(memstat_heap *out)
 {
     memset(out, 0, sizeof(*out));
