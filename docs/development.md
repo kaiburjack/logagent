@@ -25,11 +25,13 @@ make static          # stripped static musl binaries for amd64 and arm64, cross-
 make TLS=0           # no TLS: https:// urls are refused rather than downgraded
 ```
 
-A `TSAN=1` build runs as it is on arm64. On an amd64 kernel that places a process anywhere in
-2^32 pages (`vm.mmap_rnd_bits=32`, Ubuntu's setting) ThreadSanitizer has no room in most of
-those places and starts the program again with address randomization off; the default seccomp
-profile of a container refuses the `personality()` call that does it, and the run ends with
-"unable to disable ASLR". CI runs the two suites under it on its arm64 runner for that reason.
+A `TSAN=1` build starts where the kernel places the process in a part of the address space
+ThreadSanitizer has room for. Where it does not -- with `vm.mmap_rnd_bits` at 32, Ubuntu's
+setting on amd64, most of the time -- ThreadSanitizer starts the program again with address
+randomization off, and the default seccomp profile of a container refuses the `personality()`
+call that does it: the run ends with "unable to disable ASLR". GitHub's runners are such
+kernels under such a container, so CI does not run the two suites under it;
+`tools/perf/verify.sh` does, in the development builder.
 
 `make static` cross-compiles both architectures with the toolchain image's clang against each
 target's Alpine sysroot, so it runs where that image runs: `scripts/devpod.sh run make static`
