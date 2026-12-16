@@ -296,16 +296,39 @@ void checkpoint_moved(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, cons
 typedef bool checkpoint_held_fn(void *ud, dev_t dev, ino_t ino, uint64_t birth);
 void checkpoint_set_held(checkpoint *cp, checkpoint_held_fn *fn, void *ud);
 
-/* For a stop, about a file that is gone by every name with bytes not
- * delivered: its entry made the entry of the kubelet's compressed copy of
- * it, where there is one with something past the position -- what the next
- * start reads from -- and true. Dropped otherwise, and false: those bytes
- * are nowhere, and the caller counts them. */
+/* About a file that is gone by every name: its entry made the entry of the
+ * kubelet's compressed copy of it, where there is one, and true. With
+ * something in the copy past the position it is what the next start reads
+ * from; with the file read to its end it is a mark, which says so of the
+ * copy for as long as the copy is there. Dropped where there is no copy, and
+ * false: what was not delivered is nowhere, and the caller counts it. */
 bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
 
-/* Whether any entry is a compressed copy's, which only checkpoint_gc()
- * makes: until one is, a scan has no compressed file to look at. */
+/* Whether any entry is a compressed copy's with something to read in it:
+ * until one is, a scan has no compressed file to look at. A mark on a copy
+ * is not one. */
 bool checkpoint_names_compressed(const checkpoint *cp);
+
+/* Whether the file this was loaded from keeps an entry on every compressed
+ * copy that was read, or that nothing is wanted of -- which this version
+ * does, and says on the format's line. It decides what a *missing* entry
+ * for a copy means at a start: with this, "never read"; without it -- a
+ * node's first positions, or an older version's -- "read to its end, or
+ * never read". */
+bool checkpoint_records_copies(const checkpoint *cp);
+
+/* A compressed copy at `path`, as the first look of a start finds it. One
+ * an entry names already is left to it, and so is one whose file is still
+ * beside it, which the kubelet is about to remove. Any other was never
+ * read where the positions record copies, or could not be loaded: written,
+ * rotated and compressed while nothing was reading, it is entered at its
+ * first byte. Where they do not record copies it is marked, as one that
+ * was on the node before they could say: the positions this start writes
+ * do record them, and would say of it at the next start that nobody read
+ * it. Only at a start: a copy that turns up later is of a file this
+ * process had, which is read through its descriptor. */
+void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                           const char *path);
 
 /* The directory the positions file is in, where nothing but the agent
  * writes: for the scratch copy of a compressed rotation (watcher.c). */
@@ -323,9 +346,11 @@ const char *checkpoint_dir(const checkpoint *cp);
  * file deleted. The entry then follows it there, if the copy holds the bytes
  * the position's guard was taken from, and holds more than the position:
  * the watcher reads the rest from it. Without a guard only the copy of the
- * rotated name it had, "<that name>.gz", is taken for it. A copy that holds
- * no more than the position is of a file read to its end, which keeps its
- * position as evidence (watcher.c, checkpoint_source) and owes nothing. */
+ * rotated name it had, "<that name>.gz", is taken for it. A copy that ends
+ * where the position is, is of a file read to its end: the entry follows it
+ * as a mark, which is what tells a later start that the copy was read. A
+ * mark at a rotated name follows its file into "<that name>.gz" the same
+ * way. */
 /* `root` is the pod log tree, and is what makes "gone" believable: a file
  * that cannot be found is only gone if the tree it was in can be seen. With
  * the tree missing, unreadable or empty -- a volume that was not mounted, a
@@ -342,7 +367,9 @@ void checkpoint_gc(checkpoint *cp, const char *root);
  * after a file that still owes was read: such a copy is of a file written,
  * rotated and compressed while the agent was down, which no position could
  * name. Only at start: later on, a file the watcher has open is read through
- * its descriptor, and its copy must not be read as well. */
+ * its descriptor, and its copy must not be read as well. This is what reads
+ * them where the positions do not record copies; where they do, the first
+ * look takes every copy no entry names for unread (checkpoint_copy_found). */
 void checkpoint_owe_later_copies(checkpoint *cp);
 
 

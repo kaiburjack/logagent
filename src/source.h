@@ -177,6 +177,10 @@ struct source {
      * consumer -- where a rotated file's absence from the table is evidence
      * and has to be kept. */
     bool         unlinked;
+    /* Its position was left to the kubelet's compressed copy of it, or
+     * dropped for want of one: done once, when the file is gone and all of
+     * it delivered (watcher.c, checkpoint_source). */
+    bool         left_to_copy;
     pod_identity pod;
 
     /* The workload this file belongs to, in three parts: what the software is,

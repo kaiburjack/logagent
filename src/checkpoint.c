@@ -24,6 +24,11 @@
  * latest look is followed by `seen dev ino birth size`. */
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
+/* After the number, on its line: what else the file says of itself. A
+ * version that does not know a word reads the number and nothing more.
+ * "copies": every compressed copy that was read, or that nothing is wanted
+ * of, has an entry here -- see checkpoint_records_copies(). */
+#define CHECKPOINT_COPIES       "copies"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
 #define CHECKPOINT_ENDS_MAGIC "logagent-ends 1"
 #define CHECKPOINT_GUARDS_MAGIC "logagent-guards 2"
@@ -138,6 +143,9 @@ struct checkpoint {
      * once it has been drained. Version 1 dropped those, so an entry missing
      * from such a file says nothing about whether the file was read. */
     bool      records_drained;
+    /* And by one that keeps an entry on every compressed copy it has read:
+     * checkpoint_records_copies(). */
+    bool      records_copies;
 };
 
 /* The inode number is not an identity across a deletion: the filesystem
@@ -271,6 +279,24 @@ static int format_named(const char *digits)
     return format;
 }
 
+/* Whether `word` is among the words after the number on the format's line. */
+static bool format_says(const char *digits, const char *word)
+{
+    size_t      len = strlen(word);
+    const char *p   = digits;
+    while (*p >= '0' && *p <= '9')
+        p++;
+    while (*p == ' ') {
+        while (*p == ' ')
+            p++;
+        size_t n = strcspn(p, " \r\n");
+        if (n == len && memcmp(p, word, len) == 0)
+            return true;
+        p += n;
+    }
+    return false;
+}
+
 static void load(checkpoint *cp)
 {
     FILE *f = fopen(cp->path, "re");
@@ -308,6 +334,8 @@ static void load(checkpoint *cp)
         strncmp(line, CHECKPOINT_MAGIC_PREFIX, strlen(CHECKPOINT_MAGIC_PREFIX)) == 0)
         version = format_named(line + strlen(CHECKPOINT_MAGIC_PREFIX));
     cp->records_drained = version == 2;
+    cp->records_copies  = version == 2 &&
+                          format_says(line + strlen(CHECKPOINT_MAGIC_PREFIX), CHECKPOINT_COPIES);
     if (version > 2) {
         /* Written by a version that knows more than this one: a roll back.
          * It cannot be read here and must not be written over -- it is what
@@ -1152,23 +1180,28 @@ static bool copy_length(int fd, struct stat *st, uint64_t *len)
     return true;
 }
 
-/* Whether the gzip file at `path` is the copy of the file `e` was about,
- * with something in it past the position: its guard bytes are the ones it
- * holds there -- or, with no guard, it is `exact`, the copy of the rotated
- * name `e` was at. How long it is comes from its trailer, which for the
- * kubelet's one member is the whole file's length: a file read to its end
- * is told from it without decoding a byte, and a guard is checked by
+/* What the gzip file at `path` is to the file `e` was about: not its copy,
+ * its copy with something in it that `e` owes -- past a position, or up to
+ * where the rules stopped the reading -- or its copy read to its end, with
+ * nothing owed. */
+typedef enum { COPY_NOT, COPY_MORE, COPY_READ } copy_is;
+
+/* Its copy holds at the guard the bytes the guard was taken from -- or,
+ * with no guard, is `exact`, the copy of the rotated name `e` was at -- and
+ * is no shorter than the position. How long it is comes from its trailer,
+ * which for the kubelet's one member is the whole file's length: a copy too
+ * short is told from it without decoding a byte, and a guard is checked by
  * decoding as far as the guard and no further. */
-static bool is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
+static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
 {
     if (e->guard_len == 0 && !exact)
-        return false;
+        return COPY_NOT;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0)
-        return false;
+        return COPY_NOT;
     uint64_t len  = 0;
     uint64_t past = e->skip ? e->until : e->offset;
-    bool     is   = copy_length(fd, st, &len) && len > past;
+    bool     is   = copy_length(fd, st, &len) && len >= past;
     if (is && e->guard_len) {
         is        = false;
         void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -1180,29 +1213,37 @@ static bool is_copy_of(const cp_entry *e, const char *path, bool exact, struct s
         }
     }
     close(fd);
-    return is;
+    return !is ? COPY_NOT : len > past || owes(e) ? COPY_MORE : COPY_READ;
 }
 
-static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st);
+/* What became of an entry whose file is gone: nothing, for want of a copy;
+ * it is the copy's entry now; or the copy had a mark, which has taken what
+ * the entry said, and the entry is the caller's to drop. */
+typedef enum { FOLLOW_NOT, FOLLOW_MOVED, FOLLOW_GIVEN } followed;
 
-/* An owed entry whose file is gone, made the entry of the kubelet's
- * compressed copy of it when there is one beside it: see checkpoint_gc(). */
-static bool followed_to_its_copy(checkpoint *cp, uint32_t i)
+static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
+                       bool read);
+
+/* An entry whose file is gone, made the entry of the kubelet's compressed
+ * copy of it when there is one beside it: see checkpoint_gc(). */
+static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
 {
     cp_entry   *e     = &cp->entries[i];
     const char *slash = strrchr(e->path, '/');
-    if (!was_owed(e) || !slash || slash == e->path)
-        return false;
+    if (!slash || slash == e->path)
+        return FOLLOW_NOT;
+    /* A mark wants nothing of its file, and nothing of the copy. */
+    bool mark = !was_owed(e);
     const char *name = slash + 1;
     const char *dot  = strstr(name, ".log.");
     size_t      stem = dot ? (size_t)(dot - name) + 4 : strlen(name);
     if (stem < 4 || strncmp(name + stem - 4, ".log", 4) != 0)
-        return false;
+        return FOLLOW_NOT;
 
     char   dir[PATH_MAX];
     size_t dir_len = (size_t)(slash - e->path);
     if (dir_len >= sizeof(dir))
-        return false;
+        return FOLLOW_NOT;
     memcpy(dir, e->path, dir_len);
     dir[dir_len] = '\0';
 
@@ -1212,18 +1253,33 @@ static bool followed_to_its_copy(checkpoint *cp, uint32_t i)
      * stamp in the name is the file's alone. */
     if (dot) {
         if (snprintf(found, sizeof(found), "%s.gz", e->path) >= (int)sizeof(found))
-            return false;
-        if (access(found, F_OK) == 0)
-            return is_copy_of(e, found, true, &st) && follow(cp, e, found, &st);
+            return FOLLOW_NOT;
+        if (access(found, F_OK) == 0) {
+            if (mark)
+                return stat(found, &st) == 0 && S_ISREG(st.st_mode)
+                           ? follow(cp, e, found, &st, true)
+                           : FOLLOW_NOT;
+            copy_is is = is_copy_of(e, found, true, &st);
+            return is == COPY_NOT ? FOLLOW_NOT : follow(cp, e, found, &st, is == COPY_READ);
+        }
         found[0] = '\0';
     }
-    /* At the log's own name, it rotated as well as went: whichever copy
-     * holds what its guard was taken from. */
+    /* A mark at the log's own name goes with its file. Most have nothing a
+     * copy could be told by; one with a guard, from a reading before the
+     * rules turned the file away, leaves the copy to the start that finds
+     * it, and to what its rules want of what was written since. */
+    if (mark)
+        return FOLLOW_NOT;
+    /* It rotated as well as went: whichever copy holds what its guard was
+     * taken from. One that ends where the position is, before one that goes
+     * on past it: the first is as long as the file was read, to the byte,
+     * and the second only begins as it did. */
     dirread d;
     if (!dirread_open(&d, dir))
-        return false;
+        return FOLLOW_NOT;
+    copy_is     best = COPY_NOT;
     const char *n;
-    while (!found[0] && (n = dirread_next(&d, nullptr)) != nullptr) {
+    while (best != COPY_READ && (n = dirread_next(&d, nullptr)) != nullptr) {
         size_t len = strlen(n);
         if (len < stem + 4 || strncmp(n, name, stem) != 0 || n[stem] != '.' ||
             strcmp(n + len - 3, ".gz") != 0)
@@ -1231,11 +1287,16 @@ static bool followed_to_its_copy(checkpoint *cp, uint32_t i)
         char candidate[PATH_MAX];
         if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, n) >= (int)sizeof(candidate))
             continue;
-        if (is_copy_of(e, candidate, false, &st))
-            memcpy(found, candidate, sizeof(found));
+        struct stat its;
+        copy_is     is = is_copy_of(e, candidate, false, &its);
+        if (is == COPY_NOT || (is == COPY_MORE && best != COPY_NOT))
+            continue;
+        memcpy(found, candidate, sizeof(found));
+        st   = its;
+        best = is;
     }
     dirread_close(&d);
-    return found[0] && follow(cp, e, found, &st);
+    return best == COPY_NOT ? FOLLOW_NOT : follow(cp, e, found, &st, best == COPY_READ);
 }
 
 bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
@@ -1243,27 +1304,81 @@ bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e)
         return false;
-    if (followed_to_its_copy(cp, (uint32_t)(e - cp->entries))) {
+    followed how = followed_to_its_copy(cp, (uint32_t)(e - cp->entries));
+    if (how == FOLLOW_MOVED) {
         cp->dirty = true;
         return true;
     }
     checkpoint_forget(cp, dev, ino, birth);
-    return false;
+    return how == FOLLOW_GIVEN;
 }
 
-/* The entry made the copy's. */
-static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st)
+/* What a mark says, and nothing a position said. */
+static void made_a_mark(checkpoint *cp, cp_entry *e)
 {
-    /* A copy another entry already follows: that one is its entry. */
-    uint64_t birth = path_birth_ns(found);
-    if (find(cp, st->st_dev, st->st_ino, birth))
-        return false;
+    cp->voices_dirty |= has_voice(e);
+    cp->guards_dirty |= e->guard_len != 0;
+    e->skip      = true;
+    e->offset    = 0;
+    e->until     = 0;
+    e->resume    = 0;
+    e->seen      = 0;
+    e->voice[0]  = 0;
+    e->voice[1]  = 0;
+    e->guard_len = 0;
+    e->prior     = false;
+    e->prior_len = 0;
+}
+
+/* The entry made the copy's: with what it still owes of the file when
+ * there is more in the copy, and as a mark when the file was `read` to its
+ * end, or was one nothing is wanted of -- what says of the copy, for as
+ * long as it is on the node, that no start has anything to read in it. */
+static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
+                       bool read)
+{
+    uint64_t  birth = path_birth_ns(found);
+    cp_entry *there = find(cp, st->st_dev, st->st_ino, birth);
+    if (there && there != e) {
+        /* A copy another entry is on already. That one is its entry --
+         * unless it is a mark and this one owes: a mark says only that
+         * nothing was wanted of the copy when it was made, and what a
+         * position still owes of the file is in there. The mark takes what
+         * the position says, where it is; the position's own entry is the
+         * caller's to drop. */
+        if (read || !there->skip || owes(there))
+            return FOLLOW_NOT;
+        log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
+                 "kubelet's compressed copy, %s",
+                 e->path, found);
+        cp->voices_dirty |= has_voice(e);
+        cp->guards_dirty |= e->guard_len != 0;
+        cp->ends_dirty |= e->end_owed;
+        char *path = there->path;
+        *there       = *e;
+        there->path  = path;
+        there->dev   = st->st_dev;
+        there->ino   = st->st_ino;
+        there->birth = birth;
+        there->end_owed = false;
+        e->end_owed  = false;
+        e->guard_len = 0;
+        e->voice[0]  = 0;
+        e->voice[1]  = 0;
+        cp->dirty    = true;
+        return FOLLOW_GIVEN;
+    }
     char *path = strdup(found);
     if (!path)
-        return false;
-    log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
-             "kubelet's compressed copy, %s",
-             e->path, found);
+        return FOLLOW_NOT;
+    if (!read)
+        log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
+                 "kubelet's compressed copy, %s",
+                 e->path, found);
+    else
+        log_debug("checkpoint: %s is gone, and nothing of it is owed; its compressed copy, %s, "
+                  "is marked as one no start reads",
+                  e->path, found);
     free(e->path);
     e->path  = path;
     e->dev   = st->st_dev;
@@ -1276,7 +1391,9 @@ static bool follow(checkpoint *cp, cp_entry *e, const char *found, const struct 
     cp->guards_dirty |= e->guard_len != 0;
     cp->ends_dirty |= e->end_owed;
     e->end_owed = false;
-    return true;
+    if (read)
+        made_a_mark(cp, e);
+    return FOLLOW_MOVED;
 }
 
 /* The restart count a name of the kubelet's begins with -- "<N>.log",
@@ -1373,6 +1490,34 @@ void checkpoint_owe_later_copies(checkpoint *cp)
     }
 }
 
+void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                           const char *path)
+{
+    size_t len = strlen(path);
+    if (!is_copy_name(path) || len >= PATH_MAX || find(cp, dev, ino, birth))
+        return;
+    /* The kubelet names the copy before it removes the file. While the file
+     * is there, what was read of it is its own entry's to say, and that
+     * entry follows it into the copy when it goes. */
+    char plain[PATH_MAX];
+    memcpy(plain, path, len - 3);
+    plain[len - 3] = '\0';
+    if (access(plain, F_OK) == 0)
+        return;
+    bool unread = cp->unknown || cp->records_copies;
+    if (!insert(cp, dev, ino, birth, 0, path, !unread))
+        return;
+    cp->dirty = true;
+    if (unread)
+        log_info("checkpoint: %s was never read -- written, rotated and compressed while "
+                 "nothing was reading -- and is read from its first byte",
+                 path);
+    else
+        log_debug("checkpoint: %s was on the node before its positions could say whether it "
+                  "was read; it is not read",
+                  path);
+}
+
 void checkpoint_gc(checkpoint *cp, const char *root)
 {
     if (root && cp->count && !tree_is_there(root)) {
@@ -1391,7 +1536,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
      * go (watcher.c), with what it held then. */
     bool     first   = !cp->collected;
     cp->collected    = true;
-    uint32_t removed = 0, followed = 0;
+    uint32_t removed = 0, moved = 0;
     for (uint32_t i = 0; i < cp->count;) {
         struct stat st;
         bool        renumbered = false;
@@ -1442,12 +1587,12 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         bool     unknown;
         dev_t    dev   = 0;
         uint64_t birth = 0;
-        char    *moved = rotated_name_of(&cp->entries[i], &unknown, &dev, &birth);
-        if (moved) {
-            renamed(cp, &cp->entries[i], moved);
+        char    *to    = rotated_name_of(&cp->entries[i], &unknown, &dev, &birth);
+        if (to) {
+            renamed(cp, &cp->entries[i], to);
             if (cp->entries[i].birth != 0)
                 learn_identity(cp, &cp->entries[i], dev, birth);
-            followed++;
+            moved++;
             i++;
             continue;
         }
@@ -1467,14 +1612,17 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        if (followed_to_its_copy(cp, i)) {
-            followed++;
+        followed how = followed_to_its_copy(cp, i);
+        if (how == FOLLOW_MOVED) {
+            moved++;
             i++;
             continue;
         }
         /* The inode is gone: this position can never be useful again. What
-         * the file held past it went with the file. */
-        uint64_t lost = first && !renumbered ? undelivered(&cp->entries[i]) : 0;
+         * the file held past it went with the file -- or is the copy's
+         * entry's to say, when that took it. */
+        uint64_t lost =
+            first && !renumbered && how == FOLLOW_NOT ? undelivered(&cp->entries[i]) : 0;
         if (lost) {
             log_warn("checkpoint: %s is gone, and so are %llu byte(s) of it that were not "
                      "delivered: it was that much longer than its position when the positions "
@@ -1491,10 +1639,10 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         cp->count--;
         removed++;
     }
-    if (removed || followed) {
+    if (removed || moved) {
         cp->dirty = true;
-        log_debug("checkpoint: dropped %u stale entr(ies), followed %u to a rotated name",
-                  removed, followed);
+        log_debug("checkpoint: dropped %u stale entr(ies), followed %u to another name",
+                  removed, moved);
     }
 }
 
@@ -2002,7 +2150,7 @@ static int flush_changes(checkpoint *cp)
 
     int rc  = 0;
     int why = 0; /* the errno of the step that failed */
-    if (fprintf(f, "%s\n", CHECKPOINT_MAGIC) < 0) {
+    if (fprintf(f, "%s %s\n", CHECKPOINT_MAGIC, CHECKPOINT_COPIES) < 0) {
         why = errno;
         rc  = -1;
     }
@@ -2129,9 +2277,14 @@ bool checkpoint_unknown(const checkpoint *cp)
 bool checkpoint_names_compressed(const checkpoint *cp)
 {
     for (uint32_t i = 0; i < cp->count; i++)
-        if (is_copy_name(cp->entries[i].path))
+        if (was_owed(&cp->entries[i]) && is_copy_name(cp->entries[i].path))
             return true;
     return false;
+}
+
+bool checkpoint_records_copies(const checkpoint *cp)
+{
+    return cp->records_copies;
 }
 
 bool checkpoint_records_drained(const checkpoint *cp)

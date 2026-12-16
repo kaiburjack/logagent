@@ -1005,6 +1005,434 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
     rmdir(dir);
 }
 
+/* An entry for `log`, read as far as `at` of `text`, with the guard a
+ * reading takes there. */
+static void read_as_far_as(checkpoint *cp, const char *log, const struct stat *st,
+                           const char *text, uint64_t at)
+{
+    source *s = src_at(log, st->st_dev, st->st_ino, at);
+    if (!s)
+        return;
+    s->read_offset = at;
+    memcpy(s->guard, text + at - SOURCE_GUARD, SOURCE_GUARD);
+    s->guard_len = SOURCE_GUARD;
+    checkpoint_update(cp, s);
+    source_release(s);
+}
+
+/* Whether the file at `path` has a mark. */
+static bool marked(const checkpoint *cp, const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 &&
+           checkpoint_skipped_rotated(cp, st.st_dev, st.st_ino, path_birth_ns(path), path);
+}
+
+/* Where the position on the file at `path` says its reading goes on, or
+ * UINT64_MAX when it has none. */
+static uint64_t owed_from(const checkpoint *cp, const char *path)
+{
+    struct stat st;
+    uint64_t    off = 0;
+    if (stat(path, &st) != 0 ||
+        !checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, path_birth_ns(path), path, &off))
+        return UINT64_MAX;
+    return off;
+}
+
+static const char COPY_TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
+                                "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
+/* A rotation that began as that one did, and went on. */
+static const char COPY_LONGER[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
+                                  "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n"
+                                  "2026-12-12T16:01:03.000000003Z stdout F {\"seq\":153882}\n";
+
+/* A file read to its end, then compressed by the kubelet and removed: its
+ * entry follows it into the copy as a mark, which says of the copy, for as
+ * long as it is on the node, that it was read -- what a start goes by, for
+ * which a copy no entry names is one nobody read. Found by the rotated name
+ * the entry had; or, for an entry at the log's own name, by its guard among
+ * the copies, the one that ends where the position is and none that goes on
+ * past it; and by the watcher's own asking about a file it read through its
+ * descriptor. */
+static void test_a_file_read_to_its_end_marks_its_copy(void)
+{
+    uint64_t len = sizeof(COPY_TEXT) - 1;
+    for (int round = 0; round < 3; round++) {
+        char dir[] = "/tmp/logagent-test-cp-read-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], decoy[8][700], path[512];
+        snprintf(log, sizeof(log), round == 1 ? "%s/5.log" : "%s/5.log.20261212-160116", dir);
+        snprintf(gz, sizeof(gz), "%s/5.log.20261212-160116.gz", dir);
+        write_file(log, COPY_TEXT);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        read_as_far_as(cp, log, &st, COPY_TEXT, len);
+        CHECK_U64(checkpoint_flush(cp), 0);
+        if (round != 2) {
+            checkpoint_close(cp);
+            cp = nullptr;
+        }
+
+        /* The kubelet: the copies, then the file removed. */
+        size_t decoys = round == 1 ? sizeof(decoy) / sizeof(decoy[0]) : 0;
+        for (size_t i = 0; i < decoys; i++) {
+            snprintf(decoy[i], sizeof(decoy[i]), "%s/5.log.20261212-15%02zu00.gz", dir, i);
+            write_gz(decoy[i], COPY_LONGER);
+        }
+        write_gz(gz, COPY_TEXT);
+        unlink(log);
+
+        if (round == 2) {
+            CHECK(checkpoint_leave_to_copy(cp, st.st_dev, st.st_ino, 0));
+        } else {
+            cp = checkpoint_open(path);
+            CHECK(cp != nullptr);
+            if (!cp)
+                return;
+            checkpoint_gc(cp, nullptr);
+        }
+        CHECK(marked(cp, gz));
+        CHECK_U64(owed_from(cp, gz), UINT64_MAX);
+        for (size_t i = 0; i < decoys; i++) {
+            CHECK(!marked(cp, decoy[i]));
+            CHECK_U64(owed_from(cp, decoy[i]), UINT64_MAX);
+        }
+        /* Nothing a scan has to look at copies for. */
+        CHECK(!checkpoint_names_compressed(cp));
+        CHECK_U64(unlabelled_entries(cp), 1);
+
+        /* Written down so, found so by the next start, and left as it is by
+         * that start's look at the copy. */
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+        cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        checkpoint_gc(cp, nullptr);
+        struct stat gst;
+        CHECK(stat(gz, &gst) == 0);
+        checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz);
+        CHECK(marked(cp, gz));
+        CHECK(!checkpoint_names_compressed(cp));
+
+        /* And gone with the copy. */
+        unlink(gz);
+        checkpoint_gc(cp, nullptr);
+        CHECK_U64(unlabelled_entries(cp), 0);
+        checkpoint_close(cp);
+        for (size_t i = 0; i < decoys; i++)
+            unlink(decoy[i]);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* A mark follows its file into the copy as well: nothing was wanted of the
+ * file, and nothing is of what the kubelet made of it. At the rotated name
+ * it was last seen at, that is. At the log's own name the mark goes with the
+ * file: nothing says which copy is its file's -- or a guard does, from a
+ * reading before the rules turned the file away, and then the copy holds
+ * what was written to it since, which is for the start that finds it and
+ * its rules to say. */
+static void test_a_mark_follows_its_file_into_the_copy(void)
+{
+    for (int round = 0; round < 3; round++) {
+        char dir[] = "/tmp/logagent-test-cp-mark-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), round == 0 ? "%s/5.log.20261212-160116" : "%s/5.log", dir);
+        snprintf(gz, sizeof(gz), "%s/5.log.20261212-160116.gz", dir);
+        write_file(log, COPY_TEXT);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        if (round == 2)
+            read_as_far_as(cp, log, &st, COPY_TEXT, (sizeof(COPY_TEXT) - 1) / 2);
+        checkpoint_skip(cp, st.st_dev, st.st_ino, path_birth_ns(log), log);
+        CHECK_U64(unlabelled_entries(cp), 1);
+        write_gz(gz, COPY_TEXT);
+        unlink(log);
+
+        checkpoint_gc(cp, nullptr);
+        CHECK(marked(cp, gz) == (round == 0));
+        CHECK_U64(owed_from(cp, gz), UINT64_MAX);
+        CHECK_U64(unlabelled_entries(cp), round == 0 ? 1 : 0);
+        CHECK(!checkpoint_names_compressed(cp));
+
+        checkpoint_close(cp);
+        unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* A stop that still owes follows its file into the copy as the stop it
+ * is, whether or not anything was written to the file after the rules
+ * stopped it: what it owes was read before they did, and is in the copy. */
+static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
+{
+    uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
+    for (int round = 0; round < 2; round++) {
+        char dir[] = "/tmp/logagent-test-cp-stopped-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), "%s/5.log.20261212-160116", dir);
+        snprintf(gz, sizeof(gz), "%s.gz", log);
+        const char *text = round == 0 ? COPY_TEXT : COPY_LONGER;
+        write_file(log, text);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        checkpoint_owed owed = { .from = half, .until = len };
+        checkpoint_stop(cp, st.st_dev, st.st_ino, path_birth_ns(log), log, &owed);
+        write_gz(gz, text);
+        unlink(log);
+        uint64_t gone = unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER);
+
+        checkpoint_gc(cp, nullptr);
+        struct stat gst;
+        CHECK(stat(gz, &gst) == 0);
+        checkpoint_owed is = { 0 };
+        CHECK(checkpoint_owes(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz, true, &is));
+        CHECK_U64(is.from, half);
+        CHECK_U64(is.until, len);
+        CHECK(!marked(cp, gz));
+        CHECK(checkpoint_names_compressed(cp));
+        CHECK_U64(unlabelled_entries(cp), 1);
+        CHECK_U64(unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER), gone);
+
+        checkpoint_close(cp);
+        unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* What the first look of a start makes of a compressed copy no entry names.
+ * Where the positions it loaded record copies, nobody read it: it is
+ * entered at its first byte. So it is where they could not be loaded, which
+ * is a replay. Where they do not record copies -- none yet, or an older
+ * version's -- it may have been read, and is marked: what this start writes
+ * does record them, and the start after would otherwise read it. Not while
+ * its file is still beside it, not a copy that has an entry, and nothing
+ * that is no copy. */
+static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
+{
+    static const struct {
+        const char *positions; /* as the start finds them; nullptr for none */
+        bool        records, read;
+    } CASES[] = {
+        { nullptr, false, false },
+        { "logagent-positions 2\n", false, false },
+        { "logagent-positions 1\n", false, false },
+        { "logagent-positions 2 copies\n", true, true },
+        { "something that is no positions file\n", false, true },
+    };
+    for (size_t k = 0; k < sizeof(CASES) / sizeof(CASES[0]); k++) {
+        char dir[] = "/tmp/logagent-test-cp-found-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char plain[600], gz[700], later[700], path[512];
+        snprintf(plain, sizeof(plain), "%s/5.log.20261212-160116", dir);
+        snprintf(gz, sizeof(gz), "%s.gz", plain);
+        snprintf(later, sizeof(later), "%s/5.log.20261212-170000.gz", dir);
+        write_gz(gz, COPY_TEXT);
+        struct stat gst;
+        CHECK(stat(gz, &gst) == 0);
+        uint64_t born = path_birth_ns(gz);
+
+        scratch_path(path, sizeof(path));
+        if (CASES[k].positions)
+            write_file(path, CASES[k].positions);
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        CHECK(checkpoint_records_copies(cp) == CASES[k].records);
+        checkpoint_gc(cp, nullptr);
+
+        /* The kubelet has named the copy and not yet removed the file. */
+        write_file(plain, COPY_TEXT);
+        checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
+        CHECK_U64(unlabelled_entries(cp), 0);
+        unlink(plain);
+        checkpoint_copy_found(cp, 1, 2, 3, plain);
+        CHECK_U64(unlabelled_entries(cp), 0);
+
+        checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
+        CHECK_U64(unlabelled_entries(cp), 1);
+        CHECK(marked(cp, gz) == !CASES[k].read);
+        CHECK_U64(owed_from(cp, gz), CASES[k].read ? 0 : UINT64_MAX);
+        CHECK(checkpoint_names_compressed(cp) == CASES[k].read);
+        if (CASES[k].read) {
+            /* Read some way: the entry it has is the one that says. */
+            checkpoint_place(cp, gst.st_dev, gst.st_ino, born, 7, gz);
+            checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
+            CHECK_U64(owed_from(cp, gz), 7);
+        }
+
+        /* Whatever this start found, what it writes records copies: at the
+         * start after, a copy no entry names is one nobody read, and the
+         * one judged here is as it was left. */
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+        cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        CHECK(checkpoint_records_copies(cp));
+        checkpoint_gc(cp, nullptr);
+        write_gz(later, COPY_TEXT);
+        struct stat lst;
+        CHECK(stat(later, &lst) == 0);
+        checkpoint_copy_found(cp, lst.st_dev, lst.st_ino, path_birth_ns(later), later);
+        CHECK_U64(owed_from(cp, later), 0);
+        checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
+        CHECK(marked(cp, gz) == !CASES[k].read);
+        CHECK_U64(owed_from(cp, gz), CASES[k].read ? 7 : UINT64_MAX);
+        CHECK_U64(unlabelled_entries(cp), 2);
+
+        checkpoint_close(cp);
+        unlink(gz);
+        unlink(later);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* What a positions file says of itself after its format's number: a word
+ * among others, whole, and only of a format that has it. A version that
+ * does not know a word reads the number, which is what this one writes
+ * first. */
+static void test_the_format_line_says_what_the_file_records(void)
+{
+    static const struct {
+        const char *line;
+        bool        copies;
+    } CASES[] = {
+        { "logagent-positions 2 copies\n", true },
+        { "logagent-positions 2 copies\r\n", true },
+        { "logagent-positions 2 later copies\n", true },
+        { "logagent-positions 2 copies later\n", true },
+        { "logagent-positions 2  copies\n", true },
+        { "logagent-positions 2\n", false },
+        { "logagent-positions 2 copiesx\n", false },
+        { "logagent-positions 2 xcopies\n", false },
+        { "logagent-positions 2 copie\n", false },
+        { "logagent-positions 2copies\n", false },
+        { "logagent-positions 1 copies\n", false },
+    };
+    char path[512];
+    for (size_t k = 0; k < sizeof(CASES) / sizeof(CASES[0]); k++) {
+        scratch_path(path, sizeof(path));
+        write_file(path, CASES[k].line);
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        if (checkpoint_records_copies(cp) != CASES[k].copies)
+            fprintf(stderr, "       case %zu: %s", k, CASES[k].line);
+        CHECK(checkpoint_records_copies(cp) == CASES[k].copies);
+        CHECK(!checkpoint_unknown(cp));
+        checkpoint_close(cp);
+        scratch_done(path);
+    }
+
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(!checkpoint_records_copies(cp));
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    const char *text = slurp(path);
+    CHECK(text != nullptr && strcmp(text, "logagent-positions 2 copies\n") == 0);
+    scratch_done(path);
+}
+
+/* A mark on a copy says that nothing was wanted of it when the mark was
+ * made. A position whose file went into that copy with bytes not delivered
+ * says what is: the mark takes what the position holds, the position's own
+ * entry goes, and nothing is counted as gone with the file. A position that
+ * owes nothing leaves the mark as it is. At a start's collection, and when
+ * the watcher asks about a file it read through its descriptor, which is
+ * told that the bytes are in the copy. */
+static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
+{
+    uint64_t len = sizeof(COPY_TEXT) - 1, half = len / 2;
+    for (int round = 0; round < 3; round++) {
+        char dir[] = "/tmp/logagent-test-cp-gives-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), "%s/5.log.20261212-160116", dir);
+        snprintf(gz, sizeof(gz), "%s.gz", log);
+        write_file(log, COPY_TEXT);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        read_as_far_as(cp, log, &st, COPY_TEXT, round == 1 ? len : half);
+        checkpoint_seen(cp, st.st_dev, st.st_ino, 0, len);
+        write_gz(gz, COPY_TEXT);
+        unlink(log);
+        struct stat gst;
+        CHECK(stat(gz, &gst) == 0);
+        checkpoint_skip(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz);
+        CHECK_U64(unlabelled_entries(cp), 2);
+        CHECK_U64(checkpoint_flush(cp), 0);
+        uint64_t gone = unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER);
+        if (round == 2) {
+            CHECK(checkpoint_leave_to_copy(cp, st.st_dev, st.st_ino, 0));
+        } else {
+            checkpoint_close(cp);
+            cp = checkpoint_open(path);
+            CHECK(cp != nullptr);
+            if (!cp)
+                return;
+            checkpoint_gc(cp, nullptr);
+        }
+        for (int look = 0; look < 2; look++) {
+            CHECK_U64(unlabelled_entries(cp), 1);
+            CHECK(marked(cp, gz) == (round == 1));
+            CHECK_U64(owed_from(cp, gz), round == 1 ? UINT64_MAX : half);
+            CHECK(checkpoint_names_compressed(cp) == (round != 1));
+            CHECK_U64(unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER), gone);
+            if (look == 1)
+                break;
+            /* And written so. */
+            CHECK_U64(checkpoint_flush(cp), 0);
+            checkpoint_close(cp);
+            cp = checkpoint_open(path);
+            CHECK(cp != nullptr);
+            if (!cp)
+                return;
+            checkpoint_gc(cp, nullptr);
+        }
+        checkpoint_close(cp);
+        unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
 /* A file the agent still reads through its descriptor is not gone, whatever
  * its names: its entry is the reading's to move and to drop. */
 static void test_gc_leaves_a_held_file_alone(void)
@@ -1957,7 +2385,7 @@ static void test_mark_is_spelled_with_a_word(void)
     if (text) {
         CHECK(strstr(text, "skip 64 100 0 " PATH_A "\n") != nullptr);
         CHECK(strstr(text, "64 101 42 0 " PATH_B "\n") != nullptr);
-        CHECK(strncmp(text, "logagent-positions 2\n", 21) == 0);
+        CHECK(strncmp(text, "logagent-positions 2 copies\n", 28) == 0);
         CHECK_U64(line_count(text), 3);
     }
     checkpoint_close(nullptr); /* a no-op, and proof it is one */
@@ -2896,7 +3324,7 @@ static void test_a_newer_file_is_set_aside(void)
     /* And it writes its own, beside it. */
     CHECK(checkpoint_flush(cp) == 0);
     const char *own = slurp(path);
-    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2 copies\n", 28) == 0);
     kept = slurp(aside);
     CHECK(kept != nullptr && strcmp(kept, newer) == 0);
 
@@ -2932,7 +3360,7 @@ static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
     CHECK(kept != nullptr && strcmp(kept, newer) == 0);
     CHECK(checkpoint_flush(cp) == 0);
     const char *own = slurp(path);
-    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2 copies\n", 28) == 0);
 
     checkpoint_close(cp);
     unlink(path);
@@ -2971,7 +3399,7 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 
     CHECK(checkpoint_flush(next) == 0);
     const char *own = slurp(path);
-    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2 copies\n", 28) == 0);
     kept = slurp(aside);
     CHECK(kept != nullptr && strcmp(kept, newer) == 0);
 
@@ -3056,6 +3484,18 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc-leaves-a-held-file-alone", test_gc_leaves_a_held_file_alone);
     test_run("checkpoint/gc-drops-the-file-whose-number-a-new-one-has",
              test_gc_drops_the_file_whose_number_a_new_one_has);
+    test_run("checkpoint/a-file-read-to-its-end-marks-its-copy",
+             test_a_file_read_to_its_end_marks_its_copy);
+    test_run("checkpoint/a-mark-follows-its-file-into-the-copy",
+             test_a_mark_follows_its_file_into_the_copy);
+    test_run("checkpoint/a-copy-no-entry-names-is-judged-at-a-start",
+             test_a_copy_no_entry_names_is_judged_at_a_start);
+    test_run("checkpoint/the-format-line-says-what-the-file-records",
+             test_the_format_line_says_what_the_file_records);
+    test_run("checkpoint/a-stop-that-owes-is-no-copy-read-to-its-end",
+             test_a_stop_that_owes_is_no_copy_read_to_its_end);
+    test_run("checkpoint/a-mark-on-a-copy-gives-way-to-what-is-owed",
+             test_a_mark_on_a_copy_gives_way_to_what_is_owed);
     test_run("checkpoint/later-copies-are-owed-from-their-first-byte",
              test_later_copies_are_owed_from_their_first_byte);
     test_run("checkpoint/gc-follows-a-rotation-the-filesystem-lost",

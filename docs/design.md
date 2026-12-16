@@ -42,9 +42,10 @@ keeps draining through the fd we already hold — even after it is unlinked — 
 becomes a separate source. Rotated names (`0.log.20260821-120000`, `*.gz`) are opened by name
 only for what a position says they still owe: a rotation that was not read to its end when the
 agent stopped, and the kubelet's compressed copy of one (`*.gz`), which it makes of the previous
-rotation at each rotation before deleting the plain file, and the copies after it that the agent
-was down for. A copy is decompressed into an unlinked file beside the positions and read from
-there.
+rotation at each rotation before deleting the plain file. A copy that was read keeps a mark
+among the positions while it is on the node, so a start can take a copy no entry names for what
+it is: one written while the agent was down, read from its first byte. A copy is decompressed
+into an unlinked file beside the positions and read from there.
 
 **A container's files go out in the order they were written.** Over its life, a container
 writes one `N.log` per instance and that instance's rotations, and a destination that keys

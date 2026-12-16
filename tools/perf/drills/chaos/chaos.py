@@ -18,7 +18,9 @@ What is done, at random, one action every 10-40 s, up to three at once and
 never two on one node (gen.pl and workload.yaml say what the containers do):
   agent     SIGKILL; delete the pod (SIGTERM); SIGSTOP for 10-40 s (the
             liveness probe may kill it); a rollout of the whole DaemonSet;
-            the node's network cut from the agent's pod for 20-60 s
+            the node's network cut from the agent's pod for 20-60 s; none on
+            the node for 4-5 min, three rotations of a fast pod, or for about
+            8, which is longer than the kubelet keeps a rotation
   node      graceful reboot (podman stop/start); hard kill (podman kill);
             a power loss: agent and containerd frozen, the tail of every
             drill log the page cache held cut off, then a hard kill;
@@ -185,7 +187,19 @@ def a_agent_away(node):
     (one about every 80 s), and none of its files held open meanwhile: the
     kubelet compresses the rotation the agent was reading, and a whole file
     is written, rotated and compressed with no agent to see it."""
-    secs = random.randint(240, 300)
+    return agent_away(node, random.randint(240, 300))
+
+
+def a_agent_away_long(node):
+    """No agent on the node for longer than the kubelet keeps a rotation of a
+    fast pod (five files of it, and the fifth rotation deletes the oldest):
+    the compressed copy of the file the agent was reading is gone before the
+    agent is back, and the copies made since, which no position names, are
+    all that is left of what it was away for."""
+    return agent_away(node, random.randint(450, 510))
+
+
+def agent_away(node, secs):
     kc('label', 'node', node, f'{AWAY}=true', '--overwrite')
     deadline = now() + 120
     while now() < deadline and node_sh(node, PIDS_AGENT).stdout.split():
@@ -398,7 +412,7 @@ ACTIONS = [
     (a_agent_partition, 4), (a_node_reboot, 3), (a_node_kill, 3), (a_node_power_loss, 3),
     (a_kubelet_restart, 3), (a_containerd_restart, 2), (a_apiserver_outage, 1),
     (a_sink_outage, 4), (a_cp_outage, 2), (a_cp_kill, 3), (a_pod_delete, 8), (a_deploy_roll, 2),
-    (a_drain, 2), (a_agent_away, 1),
+    (a_drain, 2), (a_agent_away, 1), (a_agent_away_long, 1),
 ]
 WHOLE = {a_agents_rollout, a_apiserver_outage, a_cluster_restart, a_sink_outage, a_cp_outage,
          a_cp_kill, a_deploy_roll}

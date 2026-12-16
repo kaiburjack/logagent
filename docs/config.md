@@ -496,14 +496,29 @@ the rest from it. A file the agent still has open, or has lines of that a sink
 has not confirmed, is read through what it holds, and its copy is left alone
 until a start needs it. The copy is decompressed into a file in the positions' directory
 (`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
-file did while it is read, and none after. A copy is read only for what a
-position says is owed, with one exception at start: a container's files are
-read one after another, so the copies it made after one that still owes were
-not read at all -- files written, rotated and compressed while the agent was
-down, which no position names -- and they are read whole, in order. Any other
-copy no position names may have been delivered in full, and is not read.
-Copies are read before the container's uncompressed files, in the order of
-the stamps in their names.
+file did while it is read, and none after.
+
+A copy that was read keeps a mark in the position file for as long as it is on
+the node: the position of a file read to its end follows the file into its copy
+as a mark, and so does the position of a copy once all of it is delivered. That
+is what lets a start tell the copies apart. One no entry names was never read --
+written, rotated and compressed while the agent was down, however long that
+was and whatever became of the files before it -- and is read whole. Copies are
+read before the container's uncompressed files, in the order of the stamps in
+their names. Only a start does this: a copy that appears under a running agent
+is of a file that agent had, and is read through the file.
+
+The first agent on a node reads no copy. Nothing says whether what it finds was
+read by something else, so the copies there are marked, as the plain rotations
+beside them are. So are the copies a version that kept no such marks leaves
+behind, at the first start of one that does, except those written after a copy
+that still owed, which were certainly not read. And where the position file is
+there but cannot be used, every copy is read, as every other file is.
+
+Two things can make a start read a copy that was read before, and neither
+skips one that was not: a file the agent never saw under its rotated name, of
+which nothing was read after the agent started -- there is then nothing to tell
+its copy by -- and a position file lost or set aside.
 
 A file nothing will write to again is let go of the same way: an instance's
 `N.log` once its container has a later one or its status says it has terminated
@@ -2564,7 +2579,7 @@ is its device, inode, creation time and path; the creation time is what tells a 
 next one the filesystem hands its inode number, at the same path the next `0.log`, and is 0 where
 the filesystem does not report one:
 
-    logagent-positions 2
+    logagent-positions 2 copies
     64516 148437036 3493974 1756886400123456789 /var/log/pods/prod_api-0_1f2e.../app/0.log
     skip 64516 148437400 1756886411000000000 /var/log/pods/prod_istio-0_2a3b.../istio-proxy/0.log
     stop 64516 148437512 20480 24576 0 1756886420000000000 /var/log/pods/prod_web-0_3c4d.../app/0.log
@@ -2583,6 +2598,11 @@ ordinary position, and the mark is collected like any other entry once the file 
 version 1 and treats a version 2 file as no position file at all, and one that reads version 2 but
 does not know the word `stop` passes over the line and reads that file from byte zero — either
 costs a replay and never a silent skip.
+
+The word `copies` after the version says that the file keeps a mark on every
+[compressed copy](#rotation) that was read. A version that does not know the word reads the
+number and ignores the rest, and writes the line back without it; the next start of one that
+does know it then marks the copies it finds rather than read them.
 
 **A rule that discards only *some* of a file's lines changes none of this.** `min_severity`,
 a `message` glob, a field or expression condition — anything decided per record — is not proof
@@ -3769,6 +3789,9 @@ its inode:
 | rotated away — `0.log.<timestamp>` whose inode a position names, with bytes past it | its position to its end, then closed: the tail the agent was owed when the file rotated, whether it rotated while the agent was down or while it was behind |
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |
 | rotated away, and marked rather than positioned | nowhere: the rules were discarding everything from it when it was the log, or it was already on the node at the first start, where nothing can say whether it was ever read — and nothing in it is owed |
+| a compressed copy, `0.log.<timestamp>.gz`, that a position names | its position to its end: what was owed of the file when the kubelet compressed it |
+| a compressed copy no entry names, on a node whose position file records copies | byte zero — a file written, rotated and compressed entirely while nothing was reading |
+| a compressed copy that is marked, or that no entry names on a node with no position file or one that does not record copies | nowhere: it was read, or nothing can say whether it was, and it is marked so |
 | stopped by the rules with lines it had read still owed — a stop, live or rotated away | where what is owed begins, and no further than where the reading stopped; then where the rules have let it go on, or nowhere while they still discard it. It waits for its pod's metadata first, like any file, so that what is read again is routed with it |
 
 A position can rest inside a line. The head of a line longer than `input.max_line_bytes` is a

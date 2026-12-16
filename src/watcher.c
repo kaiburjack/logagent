@@ -1878,10 +1878,11 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 /* --------------------------------------- the kubelet's compressed copies -- */
 
 /* "0.log.20260821-120000.gz": a rotated log the kubelet compressed, at the
- * rotation after its own, deleting the plain file. Its own inode, and a
- * position only when checkpoint_gc() moved one onto it: never read for
- * having no entry, which says nothing about a file that was not plain when
- * any agent could have read it. */
+ * rotation after its own, deleting the plain file. Its own inode, and read
+ * for what a position on it says is owed: one checkpoint_gc() moved onto it
+ * from the file, or one the first look of a start gave it at its first byte
+ * for having no entry at all (checkpoint_copy_found). A copy that was read,
+ * or that nothing is wanted of, keeps a mark while it is on the node. */
 static bool is_compressed_rotation(const char *name)
 {
     size_t n = strlen(name);
@@ -1975,6 +1976,10 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     if (!w->cp || find_source(w, st, path, nullptr))
         return;
     uint64_t birth = path_birth_ns(path);
+    /* What the positions of the run before do not name, they say at this
+     * look whether anybody read. */
+    if (!w->initial_scan_done)
+        checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
     uint64_t offset;
     if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset))
         return;
@@ -2009,12 +2014,23 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     uint64_t born = file_birth_ns(gz);
     int      fd   = decompressed_copy(w, gz, &opened, path);
     close(gz);
-    if (fd < 0)
-        return;
     struct stat plain;
-    if (fstat(fd, &plain) != 0 || (uint64_t)plain.st_size <= offset) {
-        close(fd);
-        return; /* nothing past the position */
+    bool        decoded = fd >= 0 && fstat(fd, &plain) == 0;
+    /* Nothing past the position: a copy that holds nothing, or one read to
+     * its end by a run that stopped while it still held it. Marked, as a
+     * copy read to its end is (checkpoint_source()) -- a position on a copy
+     * is what makes the looks list the copies, and this one would be
+     * decompressed at every one of them for as long as it is on the node. */
+    if (opened.st_size == 0 || (decoded && (uint64_t)plain.st_size <= offset)) {
+        if (fd >= 0)
+            close(fd);
+        checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
+        return;
+    }
+    if (!decoded) {
+        if (fd >= 0)
+            close(fd);
+        return;
     }
 
     source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
@@ -2428,7 +2444,11 @@ static void scan_container_dir(watcher *w, const char *dir)
     const char *name;
     uint32_t    count      = 0;
     bool        sorted     = true;
-    bool        compressed = w->cp && checkpoint_names_compressed(w->cp);
+    /* The copies are looked at while a position says one is to be read, and
+     * at the first look, which is when the ones no position names are
+     * judged. */
+    bool        compressed = w->cp && (!w->initial_scan_done ||
+                                       checkpoint_names_compressed(w->cp));
     w->scan_names.len      = 0;
     w->scan_latest       = 0;
     w->scan_latest_known = false;
@@ -2945,8 +2965,9 @@ static void arm_due(watcher *w, uint64_t now)
  * still open.
  *
  * A compressed copy's position is the copy's, and what makes a start read
- * it: kept while the copy is read, and dropped once all of it is delivered,
- * a copy no position names being one that owes nothing.
+ * it: kept while the copy is read, and made a mark once all of it is
+ * delivered -- a copy no entry names at all being one that nobody read,
+ * which the next start reads whole.
  *
  * A decided stop takes its position with it, as a skip mark, once it owes
  * nothing (checkpoint_stopped()). A filter exclusion keeps it, because the
@@ -2976,8 +2997,19 @@ static void checkpoint_source(watcher *w, source *src)
     } else if ((src->retired || src->finished) && !src->excluded && src->unlinked) {
         if (delivered(src)) {
             /* Gone, and nothing owed of it: nothing for its position to be
-             * evidence about (below). */
-            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+             * evidence about (below) -- but for the compressed copy the
+             * kubelet left of it, which it marks as read where there is
+             * one. Once: from then on the entry is the copy's, or there is
+             * none. With the guard the reading has by now, which is what
+             * tells the copy of a file never seen under its rotated name;
+             * and for a file that came and went between two writes of the
+             * positions, with an entry made for the purpose. */
+            if (!src->left_to_copy) {
+                src->left_to_copy = true;
+                if (!checkpoint_update_kept(w->cp, src))
+                    checkpoint_update(w->cp, src);
+                (void)checkpoint_leave_to_copy(w->cp, src->dev, src->ino, src->birth_ns);
+            }
         } else {
             (void)checkpoint_update_kept(w->cp, src);
             if (src->fd >= 0)
@@ -2985,8 +3017,9 @@ static void checkpoint_source(watcher *w, source *src)
         }
     } else if (src->compressed && src->fd < 0 && !src->excluded && !src->read_failed &&
                delivered(src)) {
-        /* A copy read to its end and delivered. */
-        checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+        /* A copy read to its end and delivered: marked, for as long as it
+         * is on the node, as one no start has anything to read in. */
+        checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
     } else if (src->fd < 0) {
         /* Closed, and written down as it closed (reap()): from here its
          * entry is moved, and never made again. One that is not on the

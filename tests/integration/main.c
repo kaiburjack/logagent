@@ -968,6 +968,24 @@ out:
     env_done(&e);
 }
 
+/* What the positions on disk hold for the file at `path`: 'm' for a mark,
+ * 'p' for a position, 's' for a stop, 0 for nothing. */
+static char on_record(const env *e, const char *path)
+{
+    char     kind = 0;
+    size_t   n    = strlen(path);
+    it_lines l    = it_read_lines(e->positions);
+    for (size_t k = 0; k < l.count && !kind; k++) {
+        const char *line = l.line[k];
+        size_t      len  = strlen(line);
+        if (len <= n || line[len - n - 1] != ' ' || strcmp(line + len - n, path) != 0)
+            continue;
+        kind = strncmp(line, "skip ", 5) == 0 ? 'm' : strncmp(line, "stop ", 5) == 0 ? 's' : 'p';
+    }
+    it_free_lines(&l);
+    return kind;
+}
+
 /* What the kubelet does to the rotation before last: gzip it into
  * "<name>.gz", then delete the plain file. */
 static bool compress_like_the_kubelet(const char *path)
@@ -1043,6 +1061,15 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     CHECK(compress_like_the_kubelet(second));
     CHECK(rename(p, third) == 0);
     append_numbered(p, "post", 1, 2);
+    /* And a copy with nothing in it, as a power cut leaves one. */
+    char *q = it_make_container_dir(e.root, "default", "web-2", UID_B, "app", "0.log");
+    char  empty[PATH_MAX];
+    snprintf(empty, sizeof(empty), "%s.20260821-110000.gz", q);
+    free(q);
+    FILE *f = fopen(empty, "we");
+    CHECK(f != nullptr);
+    if (f)
+        fclose(f);
 
     env_start(&e, "end");
     /* What the restart found waiting under other names, and how much of it:
@@ -1099,9 +1126,299 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     /* Drained, they are not found waiting again. */
     CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
     CHECK_U64(n, 0);
+    /* Nor looked into again. The stop before came while the copies were
+     * still held, and left each a position at its end: nothing is past it,
+     * and the start that found that out has marked them -- a position on a
+     * copy is what makes every look decompress it to see. */
+    env_stop(&e);
+    char copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s.gz", first);
+    CHECK(on_record(&e, copy) == 'm');
+    snprintf(copy, sizeof(copy), "%s.gz", second);
+    CHECK(on_record(&e, copy) == 'm');
+    /* As the one that never held anything is. */
+    CHECK(on_record(&e, empty) == 'm');
 
 out:
     env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* Down for longer than the kubelet keeps a rotation. The file the agent was
+ * reading was rotated, compressed and, three rotations on, deleted: what was
+ * written to it after the agent stopped went with it, and no position has
+ * anything left to follow. The files after it -- written, rotated and
+ * compressed with no agent running, which no position names -- are on the
+ * node still, and are read whole, in the order they were written, then the
+ * plain rotation and the live file. Read, they are not read again by the
+ * start after. */
+static void scenario_restart_reads_the_copies_a_long_stop_left(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+    env_stop(&e);
+
+    char first[PATH_MAX], second[PATH_MAX], third[PATH_MAX], fourth[PATH_MAX], gone[PATH_MAX];
+    snprintf(first, sizeof(first), "%s.20260821-120000", p);
+    snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    snprintf(third, sizeof(third), "%s.20260821-140000", p);
+    snprintf(fourth, sizeof(fourth), "%s.20260821-150000", p);
+    snprintf(gone, sizeof(gone), "%s.gz", first);
+    append_numbered(p, "lost", 1, 4);
+    CHECK(rename(p, first) == 0);
+    append_numbered(p, "second", 1, 3);
+    size_t second_len = it_file_size(p);
+    CHECK(compress_like_the_kubelet(first));
+    CHECK(rename(p, second) == 0);
+    append_numbered(p, "third", 1, 3);
+    size_t third_len = it_file_size(p);
+    CHECK(compress_like_the_kubelet(second));
+    CHECK(rename(p, third) == 0);
+    append_numbered(p, "fourth", 1, 2);
+    size_t fourth_len = it_file_size(p);
+    CHECK(compress_like_the_kubelet(third));
+    CHECK(rename(p, fourth) == 0);
+    append_numbered(p, "post", 1, 2);
+    /* As many as the kubelet keeps, and the oldest goes. */
+    CHECK(unlink(gone) == 0);
+
+    env_start(&e, "end");
+    unsigned long long n = 0;
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 2,
+                         10000));
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"plain\"}", 1, 10000));
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", &n));
+    CHECK_U64(n, 2);
+    CHECK(it_metric(e.port, "logagent_rotated_bytes_read_total{from=\"compressed\"}", &n));
+    CHECK_U64(n, second_len + third_len);
+    CHECK(it_metric(e.port, "logagent_rotated_bytes_read_total{from=\"plain\"}", &n));
+    CHECK_U64(n, fourth_len);
+    if (expect_lines(&e, 15, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 15);
+        static const char *const in_order[] = { "pre-5",   "second-1", "second-3",
+                                                "third-1", "third-3",  "fourth-1",
+                                                "fourth-2", "post-1",  "post-2" };
+        size_t                   was        = 0;
+        for (size_t i = 0; i < sizeof(in_order) / sizeof(in_order[0]); i++) {
+            CHECK_U64(count_message(&l, in_order[i]), 1);
+            size_t at = index_of_message(&l, in_order[i]);
+            if (i > 0 && !(at != SIZE_MAX && at > was))
+                fprintf(stderr, "       %s is line %zu, not after %s (line %zu)\n", in_order[i],
+                        at, in_order[i - 1], was);
+            CHECK(i == 0 || (at != SIZE_MAX && at > was));
+            was = at;
+        }
+        /* Nowhere on the node any more. */
+        CHECK_U64(count_message(&l, "lost-1"), 0);
+        it_free_lines(&l);
+    }
+
+    /* Read to their ends and let go of: each copy keeps a mark. */
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 2, 10000));
+    env_stop(&e);
+    char copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s.gz", second);
+    CHECK(on_record(&e, copy) == 'm');
+    snprintf(copy, sizeof(copy), "%s.gz", third);
+    CHECK(on_record(&e, copy) == 'm');
+    append_numbered(p, "later", 1, 1);
+    env_start(&e, "end");
+    if (expect_lines(&e, 16, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 16);
+        CHECK(has_message(&l, "later-1"));
+        it_free_lines(&l);
+    }
+    /* Read once: the copies are on the node still, and known for read. */
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
+    CHECK_U64(n, 0);
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* A rotation the agent read while it ran is compressed by the kubelet at
+ * the next one, and the file removed. The copy is of a file that was read:
+ * it is marked so as the file goes, and no start after reads it -- for a
+ * start, a copy no entry names is one nobody read.
+ *
+ * Nor does the running agent read it, whose looks see the copy before it is
+ * marked: they list the copies here, for one of another container that
+ * cannot be delivered. And the mark is made from what the reading knows of
+ * the file, not from what the positions last said of it -- which here is
+ * less than was read for the first file, and nothing at all for the second:
+ * none are written between the start and the stop. */
+static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    char *q = it_make_container_dir(e.root, "default", "web-2", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 100ms\n"
+               "  rotated_linger: 30s\n"
+               "checkpoint: { interval: 10m }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - name: held\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: { pod: web-2 }, sinks: [held] }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out, port);
+    env_start_config(&e);
+    append_numbered(p, "read", 1, 4);
+    if (!expect_lines(&e, 4, 8000))
+        goto out;
+    env_stop(&e);
+
+    /* A copy made while nothing ran, of a container whose destination takes
+     * nothing: read at the start, and owed for as long as that lasts. */
+    char held[PATH_MAX], held_copy[PATH_MAX];
+    snprintf(held, sizeof(held), "%s.20260821-110000", q);
+    snprintf(held_copy, sizeof(held_copy), "%s.gz", held);
+    append_numbered(held, "held", 1, 2);
+    CHECK(compress_like_the_kubelet(held));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 1,
+                         10000));
+
+    /* Read on past what the positions say of it, then rotated, and
+     * compressed at the rotation after. */
+    char first[PATH_MAX], second[PATH_MAX], copy[2][PATH_MAX];
+    snprintf(first, sizeof(first), "%s.20260821-120000", p);
+    snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    snprintf(copy[0], sizeof(copy[0]), "%s.gz", first);
+    snprintf(copy[1], sizeof(copy[1]), "%s.gz", second);
+    append_numbered(p, "more", 1, 2);
+    if (!expect_lines(&e, 6, 8000))
+        goto out;
+    CHECK(rename(p, first) == 0);
+    append_numbered(p, "next", 1, 2);
+    if (!expect_lines(&e, 8, 8000))
+        goto out;
+    CHECK(compress_like_the_kubelet(first));
+
+    /* And the file after it, which no positions written have heard of. */
+    CHECK(rename(p, second) == 0);
+    append_numbered(p, "third", 1, 2);
+    if (!expect_lines(&e, 10, 8000))
+        goto out;
+    CHECK(compress_like_the_kubelet(second));
+
+    /* Looked at, more than once, with their files gone. */
+    unsigned long long n = 0;
+    CHECK(it_metric(e.port, "logagent_scans_total", &n));
+    CHECK(it_wait_metric(e.port, "logagent_scans_total", n + 3, 10000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 10);
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
+    CHECK_U64(n, 1);
+    env_stop(&e);
+    CHECK(on_record(&e, copy[0]) == 'm');
+    CHECK(on_record(&e, copy[1]) == 'm');
+    CHECK(on_record(&e, held_copy) == 'p');
+
+    for (int start = 0; start < 2; start++) {
+        env_start_config(&e);
+        char tag[16];
+        snprintf(tag, sizeof(tag), "later%d", start);
+        append_numbered(p, tag, 1, 1);
+        size_t want = 11 + (size_t)start;
+        if (expect_lines(&e, want, 8000)) {
+            it_wait_settled(e.out, 400, 3000);
+            it_lines l = it_read_lines(e.out);
+            CHECK_U64(l.count, want);
+            CHECK_U64(count_message(&l, "read-1"), 1);
+            CHECK_U64(count_message(&l, "more-2"), 1);
+            CHECK_U64(count_message(&l, "next-1"), 1);
+            it_free_lines(&l);
+        }
+        /* The one that is owed, and no other. */
+        CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
+        CHECK_U64(n, 1);
+        env_stop(&e);
+    }
+
+out:
+    env_stop(&e);
+    it_stub_stop(&loki);
+    free(p);
+    free(q);
+    env_done(&e);
+}
+
+/* The copies that were on a node before anything collected there are not
+ * what a start reads: its first agent leaves them, as it leaves the plain
+ * rotation beside them, and so does every start after -- which finds
+ * positions, and must not take a copy they do not name for one nobody
+ * read. */
+static void scenario_a_first_agent_reads_no_compressed_copy(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    char first[PATH_MAX], second[PATH_MAX], third[PATH_MAX];
+    snprintf(first, sizeof(first), "%s.20260821-120000", p);
+    snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    snprintf(third, sizeof(third), "%s.20260821-140000", p);
+    append_numbered(p, "old", 1, 3);
+    CHECK(rename(p, first) == 0);
+    append_numbered(p, "older", 1, 3);
+    CHECK(compress_like_the_kubelet(first));
+    CHECK(rename(p, second) == 0);
+    append_numbered(p, "plain", 1, 2);
+    CHECK(compress_like_the_kubelet(second));
+    CHECK(rename(p, third) == 0);
+    append_numbered(p, "live", 1, 2);
+
+    for (int start = 0; start < 3; start++) {
+        env_start(&e, "beginning");
+        size_t want = 2 + (size_t)start;
+        if (expect_lines(&e, want, 8000)) {
+            it_wait_settled(e.out, 400, 3000);
+            it_lines l = it_read_lines(e.out);
+            CHECK_U64(l.count, want);
+            CHECK_U64(count_message(&l, "live-1"), 1);
+            CHECK_U64(count_message(&l, "old-1"), 0);
+            CHECK_U64(count_message(&l, "older-1"), 0);
+            CHECK_U64(count_message(&l, "plain-1"), 0);
+            it_free_lines(&l);
+        }
+        unsigned long long n = 0;
+        CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
+        CHECK_U64(n, 0);
+        env_stop(&e);
+        char tag[16];
+        snprintf(tag, sizeof(tag), "more%d", start);
+        append_numbered(p, tag, 1, 1);
+    }
+
     free(p);
     env_done(&e);
 }
@@ -37134,6 +37451,12 @@ int main(int argc, char **argv)
              scenario_restart_reads_a_file_rotated_twice_while_down);
     test_run("restart reads what compressed rotations owed",
              scenario_restart_reads_what_compressed_rotations_owed);
+    test_run("restart reads the copies a long stop left",
+             scenario_restart_reads_the_copies_a_long_stop_left);
+    test_run("a rotation read while running is not read from its copy",
+             scenario_a_rotation_read_while_running_is_not_read_from_its_copy);
+    test_run("a first agent reads no compressed copy",
+             scenario_a_first_agent_reads_no_compressed_copy);
     test_run("a kill behind on a compressed file loses nothing",
              scenario_a_kill_behind_on_a_compressed_file_loses_nothing);
     test_run("a stop behind on a compressed file loses nothing",
