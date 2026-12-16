@@ -885,6 +885,23 @@ tests:
           - labels: 'ALERTS{alertname="LogagentPositionsNotWritten", alertstate="firing", pod="a", cause="read_only", severity="warning"}'
             value: 1
 
+  # A roll of the agents across a large cluster, or nodes added for most of
+  # an hour: a new agent a minute, each refused as unknown_pod as it asks
+  # before its pod's address has reached the control plane, and subscribed
+  # seconds later. Nothing is wrong, and nothing fires; an agent that is
+  # refused for longer is LogagentControlPlaneStale's, on its own pod.
+  - interval: 1m
+    input_series:
+      - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="unknown_pod"}'
+        values: '0+1x45'
+      - series: 'logagent_cp_connects_total{pod="cp-1"}'
+        values: '0+1x45'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LogagentControlPlaneRefusing"}
+        eval_time: 20m
+      - expr: ALERTS{alertname="LogagentControlPlaneRefusing"}
+        eval_time: 40m
+
   # Agents that ask the control plane again every twelve minutes -- a
   # reconnect_max of ten, and what is added to keep them apart -- and are
   # refused each time: cp-1 refuses for as long as they ask. cp-2 refused

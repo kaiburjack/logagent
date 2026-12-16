@@ -152,7 +152,7 @@ for cause in ('silent', 'resolve', 'connect', 'tls', 'timeout', 'connection', 'u
     case('an agent that hears nothing from the control plane: %s' % cause,
          quiet('logagent_cp_client_stale_seconds', 'logagent_cp_client_failures_total', cause), '12m',
          {'LogagentControlPlaneStale': [{'pod': 'a'}]})
-for cause in ('token', 'not_ready', 'unknown_pod', 'other_node', 'slots'):
+for cause in ('token', 'not_ready', 'other_node', 'slots'):
     case('a control plane that refuses agents: %s' % cause,
          {'logagent_cp_connects_denied_total{pod="c", cause="%s"}' % cause: '0+3x40'}, '20m',
          {'LogagentControlPlaneRefusing': [{'pod': 'c', 'cause': cause}]})

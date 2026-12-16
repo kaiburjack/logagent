@@ -1216,8 +1216,10 @@ tests:
               description: >-
                 This agent's pod metadata and pushed rules are frozen at what it was last sent. The
                 cause is conflict: the control plane cannot tell this agent's node from the address it
-                asks from. Its pod is not in the control plane's cache yet, or another pod holds its
-                address; see LogagentControlPlaneRefusing and LogagentPodCacheFull.
+                asks from. No pod in its cache holds that address -- the cache is behind
+                (LogagentEnrichmentStale on the control plane) or full (LogagentPodCacheFull), or the
+                agents reach it through something that hides their address -- or a pod on another node
+                holds it (LogagentControlPlaneRefusing, other_node).
 
   # an agent that hears nothing from the control plane: server
   - interval: 1m
@@ -1299,26 +1301,6 @@ tests:
                 this replica has not listed the pods, the namespaces or the pushed documents, and serves
                 nothing until it has. LogagentEnrichmentStale, LogagentNamespacesNotRead or
                 LogagentLogConfigStale for this pod says what it is waiting on.
-
-  # a control plane that refuses agents: unknown_pod
-  - interval: 1m
-    input_series:
-      - series: 'logagent_cp_connects_denied_total{pod="c", cause="unknown_pod"}'
-        values: '0+3x40'
-    alert_rule_test:
-      - eval_time: 20m
-        alertname: LogagentControlPlaneRefusing
-        exp_alerts:
-          - exp_labels: {cause: "unknown_pod", pod: "c", severity: "warning"}
-            exp_annotations:
-              summary: >-
-                c keeps refusing agents that ask to subscribe: unknown_pod
-              description: >-
-                Agents are asking this control plane for their pods and being turned away, so they
-                enrich from what they last knew (LogagentControlPlaneStale). The cause is unknown_pod:
-                no pod in this control plane's cache holds the address the agent asks from. Its cache is
-                behind (LogagentEnrichmentStale) or out of room (LogagentPodCacheFull), or the agents
-                reach it through something that hides their address.
 
   # a control plane that refuses agents: other_node
   - interval: 1m

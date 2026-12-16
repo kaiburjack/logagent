@@ -5091,7 +5091,7 @@ the alert goes on firing as one for as long as the problem lasts.
 | `LogagentEnrichmentStale` | a pod watch has gone five minutes unconfirmed: records ship with the labels of then; its text names the cause: what most of its requests failed as in the last ten minutes, or `silent` |
 | `LogagentLogConfigStale` | the control plane's LogConfig watch has, likewise, in a cluster that has the CRD; the cause in its text as above |
 | `LogagentControlPlaneStale` | an agent has heard nothing from the control plane for five minutes; its text names the cause: what most of its attempts to subscribe failed as in the last ten minutes, or `silent` |
-| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes -- or, where they ask as seldom as a long `reconnect_max` lets them, in each of two quarters of an hour; `cause` is why it refuses |
+| `LogagentControlPlaneRefusing` | a control plane has refused agents that ask to subscribe, for ten minutes -- or, where they ask as seldom as a long `reconnect_max` lets them, in each of two quarters of an hour; `cause` is why it refuses. Not for `unknown_pod`, which every agent meets as it starts: one that goes on meeting it is stale, and `LogagentControlPlaneStale` says so |
 | `LogagentNamespacesNotRead` | a namespace watch has gone five minutes unconfirmed, or has been refused its first list for five; the cause in its text as for the pod watch |
 | `LogagentPodCacheFull` | pods there are now have no room in a pod cache (`max_pods`), for as long as they are there and not held |
 | `LogagentRecordsDropped` | a sink discarded records its destination will never take; `cause` is the `reason` they are counted under |
@@ -5189,7 +5189,7 @@ what most of the watch's requests failed as in the last ten minutes.
 | `tls` | no TLS session | the agent's `ca_file` against the control plane's certificate; one side speaking plain HTTP |
 | `timeout`, `connection` | no answer in time, or the stream closed before its snapshot was whole | the control plane's CPU, its restarts, `logagent_cp_subscriber_drops_total` |
 | `unauthorized`, `forbidden` at the agent; `token` at the control plane | the bearer token is not the one the control plane has | the secret both mount, and that a rotation reached both |
-| `conflict` at the agent; `unknown_pod` at the control plane | no pod in the control plane's cache holds the address the agent asks from | a cache that is behind (`LogagentEnrichmentStale`) or out of room (`LogagentPodCacheFull`); something between that hides the agent's address |
+| `conflict` at the agent; `unknown_pod` counted at the control plane | no pod in the control plane's cache holds the address the agent asks from | a cache that is behind (`LogagentEnrichmentStale`) or out of room (`LogagentPodCacheFull`); something between that hides the agent's address. Every agent is refused so as it starts, until its pod's address reaches the cache, so the control plane's alert leaves it out: an agent refused for longer is said by its own `LogagentControlPlaneStale` |
 | `other_node` | the pod holding the agent's address is on another node | an address reused from a node that went down: delete its pods |
 | `server` at the agent; `not_ready` at the control plane | the replica has not listed the cluster yet | what it waits on: its own stale alerts |
 | `server` at the agent; `slots` at the control plane | `control_plane.max_subscribers` are taken | raise it: more nodes than slots |
