@@ -171,7 +171,7 @@ jobs:
 
   # AddressSanitizer and UBSan over the unit and integration suites.
   sanitizers:
-    name: ASan, UBSan and TSan (${{ matrix.arch }})
+    name: ${{ matrix.tsan && 'ASan, UBSan and TSan' || 'ASan and UBSan' }} (${{ matrix.arch }})
     needs: [changes, toolchain]
     if: needs.changes.outputs.c == 'true'
     runs-on: ${{ matrix.runner }}
@@ -185,8 +185,10 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-26.04
+            tsan: false
           - arch: arm64
             runner: ubuntu-26.04-arm
+            tsan: true
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -206,15 +208,20 @@ jobs:
         run: make ASAN=1 itest
       # The same two suites under ThreadSanitizer, a build of its own
       # (build-tsan): what the loop's thread and the one that looks names up
-      # share.
+      # share. On arm64 alone. The amd64 runner places a process anywhere in
+      # 2^32 pages (vm.mmap_rnd_bits), most of which ThreadSanitizer has no
+      # room for; it then starts the program again with address
+      # randomization off, by personality(ADDR_NO_RANDOMIZE), and the
+      # container's seccomp profile refuses that call. The arm64 runner's
+      # placement fits as it is, and the sources are the same.
       - name: Build (ThreadSanitizer)
-        if: success() || failure()
+        if: (success() || failure()) && matrix.tsan
         run: make -j"$(nproc)" TSAN=1 build-tsan/logagent build-tsan/unit_tests build-tsan/itest
       - name: Unit tests (ThreadSanitizer)
-        if: success() || failure()
+        if: (success() || failure()) && matrix.tsan
         run: make TSAN=1 test
       - name: Integration tests (ThreadSanitizer)
-        if: success() || failure()
+        if: (success() || failure()) && matrix.tsan
         run: make TSAN=1 itest
 
   # GCC's analyzer, clang's, cppcheck and clang-tidy, each with findings as

@@ -25,6 +25,12 @@ make static          # stripped static musl binaries for amd64 and arm64, cross-
 make TLS=0           # no TLS: https:// urls are refused rather than downgraded
 ```
 
+A `TSAN=1` build runs as it is on arm64. On an amd64 kernel that places a process anywhere in
+2^32 pages (`vm.mmap_rnd_bits=32`, Ubuntu's setting) ThreadSanitizer has no room in most of
+those places and starts the program again with address randomization off; the default seccomp
+profile of a container refuses the `personality()` call that does it, and the run ends with
+"unable to disable ASLR". CI runs the two suites under it on its arm64 runner for that reason.
+
 `make static` cross-compiles both architectures with the toolchain image's clang against each
 target's Alpine sysroot, so it runs where that image runs: `scripts/devpod.sh run make static`
 in the development builder, or `podman build` with `Containerfile`, which does the same and
