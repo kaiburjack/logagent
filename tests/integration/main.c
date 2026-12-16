@@ -7652,6 +7652,8 @@ static void scenario_gcp_delivers(void)
     write_lines(log, 4, "hello from the cloud logging sink");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
+    /* And the requests that carried them are counted as having ended. */
+    CHECK(metric_now(e.port, "logagent_sink_requests_total{sink=\"gcp\"}") >= 1);
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
@@ -33255,6 +33257,10 @@ static void gcp_says_a_token_too_long(env *e, it_stub *meta, it_stub *api)
     unsigned long long sent = 1;
     CHECK(it_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 0);
+    /* Nor is what never left a request that ended. */
+    unsigned long long requests = 1;
+    CHECK(it_metric(e->port, "logagent_sink_requests_total{sink=\"gcp\"}", &requests));
+    CHECK_U64(requests, 0);
     env_stop(e);
     free(log);
 }

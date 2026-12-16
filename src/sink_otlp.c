@@ -1080,10 +1080,10 @@ static const char *codec_said(sink_compression c)
     return c == SINK_COMPRESS_GZIP ? " gzipped" : c == SINK_COMPRESS_LZ4 ? " lz4" : "";
 }
 
-static void send_batch(otlp_sink *os, uint64_t now_ms)
+static void send_batch(otlp_sink *os)
 {
     os->state   = OTLP_INFLIGHT;
-    os->sent_at = now_ms;
+    os->sent_at = sink_attempt_started(&os->base);
     bool        packed   = os->codec != SINK_COMPRESS_NONE;
     const char *wire     = packed ? os->packed.p : os->body.p;
     size_t      wire_len = packed ? os->packed.len : os->body.len;
@@ -1096,6 +1096,7 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     if (os->use_grpc) {
         if (!grpc_call(os->grpc, os->path, nullptr, wire, wire_len, otlp_grpc_done, os)) {
             log_warn("sink %s: could not start the export", os->base.name);
+            sink_attempt_unsent(&os->base);
             grpc_response failed = { .ok      = false,
                                      .error   = "the call could not be started",
                                      .failure = NET_FAIL_LOCAL };
@@ -1119,6 +1120,7 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     if (!http_request(os->http, "POST", os->path, hdrs, nh, wire, wire_len, otlp_http_done,
                       os)) {
         log_warn("sink %s: could not start the export", os->base.name);
+        sink_attempt_unsent(&os->base);
         http_response failed = { .ok      = false,
                                  .error   = "the request could not be started",
                                  .failure = NET_FAIL_LOCAL };
@@ -1407,7 +1409,7 @@ static void otlp_http_done(void *ud, const http_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&os->base, os->sent_at, now);
+    sink_attempt_done(&os->base, now);
 
     /* An answer not read in full is an answer (http.h), and its status the
      * verdict. What is lost is what it said: of a 2xx, which records, if
@@ -1479,7 +1481,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&os->base, os->sent_at, now);
+    sink_attempt_done(&os->base, now);
 
     if (r->ok && r->code == GRPC_OK) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
@@ -1539,7 +1541,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
             arm_timer(os, os->next_try_ms - now_ms);
             return false;
         }
-        send_batch(os, now_ms);
+        send_batch(os);
         return false;
     }
 
@@ -1629,7 +1631,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     os->attempt          = 0;
     os->batch_started_ms = now_ms;
     os->flush_now        = false;
-    send_batch(os, now_ms);
+    send_batch(os);
     return false;
 }
 

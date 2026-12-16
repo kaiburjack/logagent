@@ -193,7 +193,8 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                s->name);
     s->m.request_ms =
         series("logagent_sink_request_ms_total", METRIC_COUNTER,
-               "Milliseconds from each request's start to its end, summed: divided by "
+               "Milliseconds from where each request left the agent, encoded, to where its "
+               "answer was read or it ended without one, summed: divided by "
                "logagent_sink_requests_total over the same interval, how long the destination "
                "takes to answer, a connect and a TLS handshake included when the request "
                "needed them.",
@@ -363,9 +364,24 @@ void sink_failed(sink *s, sink_error_kind kind)
     s->wait.failed = kind;
 }
 
-void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms)
+uint64_t sink_attempt_started(sink *s)
 {
-    uint64_t took = now_ms > sent_ms ? now_ms - sent_ms : 0;
+    s->attempt.out   = true;
+    s->attempt.at_ms = now_mono_ms();
+    return s->attempt.at_ms;
+}
+
+void sink_attempt_unsent(sink *s)
+{
+    s->attempt.out = false;
+}
+
+void sink_attempt_done(sink *s, uint64_t now_ms)
+{
+    if (!s->attempt.out)
+        return;
+    s->attempt.out = false;
+    uint64_t took  = now_ms > s->attempt.at_ms ? now_ms - s->attempt.at_ms : 0;
     metric_inc(s->m.requests);
     metric_add(s->m.request_ms, took);
     for (size_t i = 0; i < _Countof(SINK_SLOW_MS); i++)

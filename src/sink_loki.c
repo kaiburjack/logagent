@@ -1388,7 +1388,7 @@ static void arm_timer(loki_sink *ls, uint64_t delay_ms)
 
 static void loki_done(void *ud, const http_response *r);
 
-static void send_batch(loki_sink *ls, uint64_t now_ms)
+static void send_batch(loki_sink *ls)
 {
     http_header hdrs[3];
     size_t      nh = 0;
@@ -1401,7 +1401,7 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
         hdrs[nh++] = (http_header){ "X-Scope-OrgID", ls->tenant };
 
     ls->state    = LOKI_INFLIGHT;
-    ls->sent_at  = now_ms;
+    ls->sent_at  = sink_attempt_started(&ls->base);
     log_debug("sink %s: pushing %u of %u record(s), %zu byte(s) -> %zu compressed",
               ls->base.name, ls->send_count, ls->rec_count, ls->raw_len, ls->packed.len);
     /* Wake up while the request is outstanding so http_tick() can enforce its
@@ -1411,6 +1411,7 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
     if (!http_request(ls->http, "POST", ls->path, hdrs, nh, ls->packed.p, ls->packed.len,
                       loki_done, ls)) {
         log_warn("sink %s: could not start the push", ls->base.name);
+        sink_attempt_unsent(&ls->base);
         http_response failed = { .ok      = false,
                                  .error   = "the request could not be started",
                                  .failure = NET_FAIL_LOCAL };
@@ -1523,7 +1524,7 @@ static void loki_done(void *ud, const http_response *r)
 {
     loki_sink *ls  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&ls->base, ls->sent_at, now);
+    sink_attempt_done(&ls->base, now);
 
     /* An answer not read in full is an answer (http.h), and its status the
      * verdict: a refusal sent again would be refused again, for ever, with
@@ -1757,7 +1758,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             arm_timer(ls, ls->next_try_ms - now_ms);
             return false;
         }
-        send_batch(ls, now_ms);
+        send_batch(ls);
         return false;
     }
 
@@ -1886,7 +1887,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
      * flush_now sends every batch the instant it holds a single record,
      * disabling timeout batching altogether. */
     ls->flush_now        = false;
-    send_batch(ls, now_ms);
+    send_batch(ls);
     return false;
 }
 

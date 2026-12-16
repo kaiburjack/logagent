@@ -118,7 +118,7 @@ counter restarts at zero with the process.
 | `logagent_sink_full_ms_total` | counter | `sink` | Milliseconds a sink's queue was full and took no more records: reading of every file routed to the sink stood still for as long. Over an interval, the share of it this sink held the reading back: near all of it is a destination that takes records slower than the node writes them. |
 | `logagent_sink_queue_bytes` | gauge | `sink` | Bytes of records waiting in a sink queue. |
 | `logagent_sink_queue_records` | gauge | `sink` | Records waiting in a sink queue. |
-| `logagent_sink_request_ms_total` | counter | `sink` | Milliseconds from each request's start to its end, summed: divided by logagent_sink_requests_total over the same interval, how long the destination takes to answer, a connect and a TLS handshake included when the request needed them. |
+| `logagent_sink_request_ms_total` | counter | `sink` | Milliseconds from where each request left the agent, encoded, to where its answer was read or it ended without one, summed: divided by logagent_sink_requests_total over the same interval, how long the destination takes to answer, a connect and a TLS handshake included when the request needed them. |
 | `logagent_sink_requests_split_total` | counter | `sink` | Requests refused as too large, by the destination or by something on the way to it, whose records went again in smaller requests. |
 | `logagent_sink_requests_total` | counter | `sink` | Requests a sink sent that have ended, with an answer of any kind or without one. |
 | `logagent_sink_sent_total` | counter | `sink` | Records confirmed delivered by a sink. |

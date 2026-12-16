@@ -271,6 +271,13 @@ struct sink {
         sink_error_kind failed;
     } wait;
 
+    /* The request that is out, if one is, and when it left: see
+     * sink_attempt_started(). */
+    struct {
+        bool     out;
+        uint64_t at_ms;
+    } attempt;
+
     /* What becomes of the records it still holds when it is torn down: see
      * sink_put_down(). Set by whoever tears it down; zero is abandoning
      * them, which is what a shutdown does. */
@@ -398,13 +405,26 @@ void sink_dropped(sink *s, sink_drop_reason why, uint64_t n);
  * is counted, so that every failure carries a kind. */
 void sink_failed(sink *s, sink_error_kind kind);
 
-/* A request the sink sent at `sent_ms` has ended at `now_ms`: with an
- * answer, whatever the answer, or without one. Counted in
- * logagent_sink_requests_total, and its time in
- * logagent_sink_request_ms_total: the two rates divided are how long the
- * destination takes, a connect and a handshake included when the request
- * needed them. */
-void sink_attempt_done(sink *s, uint64_t sent_ms, uint64_t now_ms);
+/* A request leaves: called where it is handed to the transport, with the
+ * batch read, encoded and compressed. Its time runs from the clock's own
+ * time here, which is returned, and not from the time the sink was ticked
+ * at: that is the loop's, taken at the top of a turn, before the turn read
+ * and parsed what the files held and before this sink encoded anything, and
+ * a request timed from it is charged the agent's own work. */
+uint64_t sink_attempt_started(sink *s);
+
+/* The transport did not take it: nothing left, and nothing will end. */
+void sink_attempt_unsent(sink *s);
+
+/* The request that left has ended at `now_ms`: with an answer, whatever the
+ * answer, or without one. Counted in logagent_sink_requests_total, and its
+ * time in logagent_sink_request_ms_total: the two rates divided are how
+ * long the destination takes, a connect and a handshake included when the
+ * request needed them. The end is where the loop read the answer, so what
+ * the agent did between the answer's arriving and its turn coming to it is
+ * in that time: a turn's work, at most. With no request out it counts
+ * nothing. */
+void sink_attempt_done(sink *s, uint64_t now_ms);
 
 /* Tells a batching sink to stop waiting for its batch to fill.
  *

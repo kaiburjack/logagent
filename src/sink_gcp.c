@@ -2293,12 +2293,12 @@ static void gcp_done(void *ud, const http_response *r);
 
 static void grpc_done(void *ud, const grpc_response *r);
 
-static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
+static void send_batch(gcp_sink *gs, const char *token)
 {
     gs->token_serial = gcemeta_token_serial(gs->meta);
 
     gs->state     = GCP_INFLIGHT;
-    gs->sent_at   = now_ms;
+    gs->sent_at   = sink_attempt_started(&gs->base);
     gs->flush_now = false;
     log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
               gs->body.len);
@@ -2315,6 +2315,7 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
         log_error("sink %s: the access token (%zu bytes) does not fit the Authorization "
                   "header (%zu)",
                   gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
+        sink_attempt_unsent(&gs->base);
         if (is_grpc(gs)) {
             grpc_response failed = { .ok      = false,
                                      .error   = "the access token does not fit",
@@ -2333,6 +2334,7 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
         if (!grpc_call(gs->grpc, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done,
                        gs)) {
             log_warn("sink %s: could not start the write", gs->base.name);
+            sink_attempt_unsent(&gs->base);
             grpc_response failed = { .ok      = false,
                                      .error   = "the call could not be started",
                                      .failure = NET_FAIL_LOCAL };
@@ -2349,6 +2351,7 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
     if (!http_request(gs->http, "POST", gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done,
                       gs)) {
         log_warn("sink %s: could not start the write", gs->base.name);
+        sink_attempt_unsent(&gs->base);
         http_response failed = { .ok      = false,
                                  .error   = "the request could not be started",
                                  .failure = NET_FAIL_LOCAL };
@@ -2505,7 +2508,7 @@ static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
-    sink_attempt_done(&gs->base, gs->sent_at, now);
+    sink_attempt_done(&gs->base, now);
 
     /* A 2xx not read in full took the request: under partialSuccess a
      * refusal comes back with the status of an entry it refused, never a 2xx
@@ -2737,7 +2740,7 @@ static void grpc_done(void *ud, const grpc_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
-    sink_attempt_done(&gs->base, gs->sent_at, now);
+    sink_attempt_done(&gs->base, now);
 
     if (r->ok && r->code == GRPC_OK) {
         sink_count_sent(&gs->base, gs->enc_count);
@@ -2849,7 +2852,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         } else if (!token) {
             want_wake(&wake, GCP_TOKEN_WAIT_MS);
         } else {
-            send_batch(gs, now_ms, token);
+            send_batch(gs, token);
             return false;
         }
         arm_timer(gs, wake);
@@ -2947,7 +2950,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
 
     gs->attempt          = 0;
     gs->batch_started_ms = now_ms;
-    send_batch(gs, now_ms, token);
+    send_batch(gs, token);
     return false;
 }
 

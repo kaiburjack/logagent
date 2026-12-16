@@ -177,6 +177,14 @@ static void test_a_drop_is_counted_under_its_reason(void)
 /* The same for a failure's kind: all eleven at zero from the start and none
  * without a kind, a failure under the one it was given, and the requests
  * that ended beside the time they took. */
+/* A request that left and ended `ms` later. */
+static void attempt_of(sink *s, uint64_t ms)
+{
+    (void)sink_attempt_started(s);
+    mono_advance(ms);
+    sink_attempt_done(s, now_mono_ms());
+}
+
 static void test_a_failure_is_counted_under_its_kind(void)
 {
     setup();
@@ -207,9 +215,10 @@ static void test_a_failure_is_counted_under_its_kind(void)
     sink_failed(&s, SINK_ERR_TLS);
     sink_failed(&s, SINK_ERR_THROTTLED);
     sink_failed(&s, SINK_ERR_KINDS); /* not a kind: counted all the same */
-    sink_attempt_done(&s, 1000, 1250);
-    sink_attempt_done(&s, 2000, 2030);
-    sink_attempt_done(&s, 3000, 2990); /* a clock read before the send's: no time */
+    attempt_of(&s, 250);
+    attempt_of(&s, 30);
+    (void)sink_attempt_started(&s);
+    sink_attempt_done(&s, now_mono_ms() - 10); /* a clock read before the send's: no time */
 
     text = render();
     CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"throttled\"} 2\n"));
@@ -224,17 +233,29 @@ static void test_a_failure_is_counted_under_its_kind(void)
 
     /* A request of exactly a bound has not run past it; one past a longer
      * bound is counted under every shorter one. */
-    sink_attempt_done(&s, 5000, 5100);
-    sink_attempt_done(&s, 5000, 6000);
-    sink_attempt_done(&s, 5000, 6001);
-    sink_attempt_done(&s, 5000, 15000);
-    sink_attempt_done(&s, 5000, 15001);
-    sink_attempt_done(&s, 5000, 65000);
+    attempt_of(&s, 100);
+    attempt_of(&s, 1000);
+    attempt_of(&s, 1001);
+    attempt_of(&s, 10000);
+    attempt_of(&s, 10001);
+    attempt_of(&s, 60000);
     text = render();
     CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 9\n"));
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 6\n"));
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 4\n"));
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"10s\"} 2\n"));
+
+    /* An end with no request out is no request: one that ended already, one
+     * the transport did not take, one that never left. */
+    sink_attempt_done(&s, now_mono_ms() + 500);
+    (void)sink_attempt_started(&s);
+    sink_attempt_unsent(&s);
+    mono_advance(500);
+    sink_attempt_done(&s, now_mono_ms());
+    text = render();
+    CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 9\n"));
+    CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 82382\n"));
+    CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 6\n"));
 
     sink_destroy(&s);
     teardown();
@@ -1877,6 +1898,207 @@ static sink *otlp_at(evloop *l, int listener, sink_compression codec)
     return sink_otlp_new(&sc, l, "node");
 }
 
+/* One record through the sink `s`, on a turn of the loop that began at
+ * `turn`: the request it makes is taken, kept for `kept_ms` and answered
+ * with `status` and `body`. Whether the sink took the answer. The loop is
+ * run without a wait, which on the stopped clock is without moving it, and
+ * what has to arrive is waited for by the kernel's clock: the only time that
+ * passes for the sink is the time this says. */
+static uint64_t g_one_offset;
+
+static bool one_request(int listener, evloop *l, sink *s, uint64_t turn, uint64_t kept_ms,
+                        int status, const char *body)
+{
+    record *r = sized_record(g_src, g_one_offset += 10, 100);
+    if (!r || !sink_submit(s, r))
+        return false;
+    sink_request_flush(s);
+    int fd = -1;
+    for (int i = 0; i < 400 && fd < 0; i++) {
+        (void)sink_tick(s, turn);
+        (void)loop_run_once(l, 0);
+        struct pollfd p = { .fd = listener, .events = POLLIN };
+        (void)poll(&p, 1, 5);
+        fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    }
+    if (fd < 0)
+        return false;
+    /* The whole request, so that closing the connection is no reset. */
+    char   req[8192];
+    size_t have = 0, want = 0;
+    for (int i = 0; i < 400 && (want == 0 || have < want); i++) {
+        (void)loop_run_once(l, 0);
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        (void)poll(&p, 1, 5);
+        ssize_t n = read(fd, req + have, sizeof(req) - 1 - have);
+        if (n > 0)
+            have += (size_t)n;
+        req[have]       = '\0';
+        const char *end = strstr(req, "\r\n\r\n");
+        const char *cl  = strstr(req, "Content-Length: ");
+        if (end && cl)
+            want = (size_t)(end + 4 - req) + strtoul(cl + 16, nullptr, 10);
+    }
+    mono_advance(kept_ms);
+    char resp[256];
+    int  len  = snprintf(resp, sizeof(resp),
+                         "HTTP/1.1 %d Stub\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                         status, strlen(body), body);
+    bool sent = want && have >= want && write(fd, resp, (size_t)len) == len;
+    for (int i = 0; i < 400 && !sink_quiet(s); i++) {
+        (void)loop_run_once(l, 0);
+        if (!sink_quiet(s))
+            usleep(1000);
+    }
+    close(fd);
+    return sent && sink_quiet(s);
+}
+
+/* What the three counters of a sink's requests say. */
+static bool requests_are(const char *name, unsigned requests, unsigned long long ms,
+                         unsigned over_100ms)
+{
+    char want[3][128];
+    snprintf(want[0], sizeof(want[0]), "logagent_sink_requests_total{sink=\"%s\"} %u\n", name,
+             requests);
+    snprintf(want[1], sizeof(want[1]), "logagent_sink_request_ms_total{sink=\"%s\"} %llu\n", name,
+             ms);
+    snprintf(want[2], sizeof(want[2]),
+             "logagent_sink_slow_requests_total{sink=\"%s\",over=\"100ms\"} %u\n", name,
+             over_100ms);
+    const char *text = render();
+    bool        is   = true;
+    for (size_t i = 0; i < 3; i++)
+        if (!contains(text, want[i])) {
+            char *sp = strrchr(want[i], ' ');
+            *sp      = '\0';
+            const char *at = strstr(text, want[i]);
+            fprintf(stderr, "       %s: %.*s, want %s", want[i],
+                    at ? (int)strcspn(at + strlen(want[i]) + 1, "\n") : 7,
+                    at ? at + strlen(want[i]) + 1 : "nothing", sp + 1);
+            is = false;
+        }
+    return is;
+}
+
+/* A request's time is the destination's: from when the request leaves to
+ * when its answer is read. The time a sink is ticked at is the loop's, taken
+ * at the top of a turn, before the turn read and parsed what the files held
+ * and before this sink encoded its batch: counted from there, a request is
+ * charged the agent's own work, and a destination that answers at once is a
+ * slow one on exactly the agent that is busy. Each of the three sinks that
+ * can be reached without a credential, on a turn that took 150 ms before it
+ * came to the sink; and after it a request the destination did keep. */
+static void test_a_requests_time_starts_when_it_leaves(void)
+{
+    static const struct {
+        const char *name;
+        int         status;
+        const char *body;
+    } SINKS[] = {
+        { "loki", 204, "" },
+        { "es", 200, "{\"errors\":false}" },
+        { "otlp", 200, "" },
+    };
+    for (size_t k = 0; k < _Countof(SINKS); k++) {
+        setup();
+        g_one_offset     = 0;
+        evloop *l        = loop_new();
+        int     listener = listen_loopback();
+        sink   *s        = nullptr;
+        if (l && listener >= 0)
+            s = k == 0   ? loki_at(l, listener, 8, 1, 20)
+                : k == 1 ? es_at(l, listener, SINK_COMPRESS_NONE)
+                         : otlp_at(l, listener, SINK_COMPRESS_NONE);
+        CHECK(s != nullptr);
+        if (s) {
+            uint64_t turn = now_mono_ms();
+            mono_advance(150); /* the turn's reading and parsing */
+            CHECK(one_request(listener, l, s, turn, 0, SINKS[k].status, SINKS[k].body));
+            CHECK(requests_are(SINKS[k].name, 1, 0, 0));
+
+            turn = now_mono_ms();
+            CHECK(one_request(listener, l, s, turn, 250, SINKS[k].status, SINKS[k].body));
+            CHECK(requests_are(SINKS[k].name, 2, 250, 1));
+        }
+        if (s)
+            sink_destroy(s);
+        if (listener >= 0)
+            close(listener);
+        if (l)
+            loop_free(l);
+        teardown();
+    }
+}
+
+/* A request that could not be started is no request that ended: nothing was
+ * sent, and no time passed for a destination to be charged with. A header
+ * value that would end its line is what the client refuses to send; the
+ * failure is counted as the local one it is, and that is all. */
+static void test_a_request_never_sent_has_not_ended(void)
+{
+    for (int k = 0; k < 2; k++) {
+        setup();
+        evloop *l        = loop_new();
+        int     listener = listen_loopback();
+        sink   *s        = nullptr;
+        if (l && listener >= 0) {
+            struct sockaddr_in at   = { 0 };
+            socklen_t          alen = sizeof(at);
+            CHECK(getsockname(listener, (struct sockaddr *)&at, &alen) == 0);
+            char url[64];
+            snprintf(url, sizeof(url), "http://127.0.0.1:%d/x", (int)ntohs(at.sin_port));
+            sink_config sc = {
+                .name              = k == 0 ? "loki" : "otlp",
+                .type              = k == 0 ? "loki" : "otlp",
+                .url               = url,
+                .labels            = SINK_LABEL_NAMESPACE,
+                .queue_records     = 64,
+                .queue_bytes       = 1u << 20,
+                .batch_entries     = 8,
+                .batch_bytes       = 1u << 20,
+                .batch_timeout_ms  = 20,
+                .batches_in_flight = 1,
+                .max_push_bytes    = 1u << 20,
+                .timeout_ms        = 5000,
+            };
+            if (k == 0) {
+                sc.tenant = "one\ntwo";
+            } else {
+                sc.headers[0]   = (sink_kv){ "x-scope", "one\ntwo" };
+                sc.header_count = 1;
+            }
+            s = k == 0 ? sink_loki_new(&sc, l, "node") : sink_otlp_new(&sc, l, "node");
+        }
+        CHECK(s != nullptr);
+        if (s) {
+            const char *name = k == 0 ? "loki" : "otlp";
+            record     *r    = sized_record(g_src, 10, 100);
+            CHECK(r != nullptr && sink_submit(s, r));
+            sink_request_flush(s);
+            const uint64_t turn = now_mono_ms();
+            mono_advance(150);
+            for (int i = 0; i < 10 && !sink_retrying(s); i++) {
+                (void)sink_tick(s, turn);
+                (void)loop_run_once(l, 0);
+            }
+            CHECK(sink_retrying(s));
+            char line[128];
+            snprintf(line, sizeof(line),
+                     "logagent_sink_errors_total{sink=\"%s\",kind=\"local\"} 1\n", name);
+            CHECK(contains(render(), line));
+            CHECK(requests_are(name, 0, 0, 0));
+        }
+        if (s)
+            sink_destroy(s);
+        if (listener >= 0)
+            close(listener);
+        if (l)
+            loop_free(l);
+        teardown();
+    }
+}
+
 /* What a sink has settled, by its own count: sent, or dropped for a reason. */
 static uint64_t settled(const sink *s)
 {
@@ -2351,6 +2573,9 @@ void suite_sink(void)
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/the-wait-is-counted-under-its-cause", test_the_wait_is_counted_under_its_cause);
     test_run("sink/a-full-queue-is-counted", test_a_full_queue_is_counted);
+    test_run("sink/a-requests-time-starts-when-it-leaves",
+             test_a_requests_time_starts_when_it_leaves);
+    test_run("sink/a-request-never-sent-has-not-ended", test_a_request_never_sent_has_not_ended);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",

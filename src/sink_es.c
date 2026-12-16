@@ -1055,7 +1055,7 @@ static void arm_timer(es_sink *es, uint64_t delay_ms)
 
 static void es_done(void *ud, const http_response *r);
 
-static void send_batch(es_sink *es, uint64_t now_ms)
+static void send_batch(es_sink *es)
 {
     http_header hdrs[3];
     size_t      nh = 0;
@@ -1070,7 +1070,7 @@ static void send_batch(es_sink *es, uint64_t now_ms)
     size_t      wire_len = es->gzip ? es->packed.len : es->body.len;
 
     es->state   = ES_INFLIGHT;
-    es->sent_at = now_ms;
+    es->sent_at = sink_attempt_started(&es->base);
     log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->base.name, es->enc_count,
               wire_len, es->gzip ? " gzipped" : "");
     /* Wake while the request is outstanding so http_tick can enforce its own
@@ -1079,6 +1079,7 @@ static void send_batch(es_sink *es, uint64_t now_ms)
 
     if (!http_request(es->http, "POST", es->path, hdrs, nh, wire, wire_len, es_done, es)) {
         log_warn("sink %s: could not start the bulk request", es->base.name);
+        sink_attempt_unsent(&es->base);
         http_response failed = { .ok      = false,
                                  .error   = "the request could not be started",
                                  .failure = NET_FAIL_LOCAL };
@@ -1171,7 +1172,7 @@ static void es_done(void *ud, const http_response *r)
 {
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
-    sink_attempt_done(&es->base, es->sent_at, now);
+    sink_attempt_done(&es->base, now);
 
     /* A refusal not read in full is a refusal (http.h): sent again, it would
      * be refused again, for ever. A 2xx not read in full is not taken that
@@ -1512,7 +1513,7 @@ static bool es_tick(sink *s, uint64_t now_ms)
      * flush_now sends every batch the instant it holds one record, disabling
      * timeout batching altogether. */
     es->flush_now = false;
-    send_batch(es, now_ms);
+    send_batch(es);
     return false;
 }
 

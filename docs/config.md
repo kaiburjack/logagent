@@ -1414,6 +1414,13 @@ with the connect and the TLS handshake of those that needed one:
 rate(logagent_sink_request_ms_total[5m]) / rate(logagent_sink_requests_total[5m])
 ```
 
+A request starts where it leaves the agent, with its batch read, encoded and compressed, and
+ends where the agent reads the answer: the agent's own work on the batch is not in its time,
+however busy the agent is. What is in it besides the destination is the part of a turn of the
+agent's loop that lies between an answer arriving and the loop coming to it: one turn's work
+at most, the reading of which `input.iteration_budget` bounds. A request that could not be
+started is none of these requests; it is `logagent_sink_errors_total{kind="local"}` alone.
+
 A mean, not a distribution: enough to tell a destination that answers in two seconds from one
 that answers in twenty milliseconds, which is the question when `logagent_sink_delay_seconds`
 grows with no errors beside it. A request is counted when it ends, so one that is still being
