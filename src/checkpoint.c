@@ -89,6 +89,11 @@ typedef struct {
     uint64_t guard_hash;
     uint8_t  guard_len;
     uint32_t guard_cuts;
+    /* By when the bytes of the guard had been read, on the wall clock, in
+     * nanoseconds: when this run took it, or when the guards file it was
+     * loaded from was written. 0: not known. A line written after it is
+     * not the one the guard was taken from (is_copy_of()). */
+    uint64_t guard_by;
     /* The guard taken before the file was cut, while the positions on disk
      * are still the ones it goes with: written in place of the new guard
      * until the next positions are (checkpoint_flush). prior_len 0: there
@@ -259,6 +264,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->guard_hash = 0;
     e->guard_len  = 0;
     e->guard_cuts = 0;
+    e->guard_by   = 0;
     e->prior      = false;
     e->prior_len  = 0;
     e->path     = strdup(path);
@@ -676,6 +682,7 @@ static void take_guard(checkpoint *cp, cp_entry *e, const source *src)
     e->guard_len     = src->guard_len;
     e->guard_hash    = guard_hash(src->guard, src->guard_len);
     e->guard_cuts    = src->cuts;
+    e->guard_by      = now_real_ns();
     cp->guards_dirty = true;
 }
 
@@ -1151,13 +1158,46 @@ static bool was_owed(const cp_entry *e)
 }
 
 /* Reading a candidate copy: the bytes before the guard's end, and whether
- * there is anything past the position. */
+ * there is anything past the position; and the first bytes of the line the
+ * guard ends in, where a CRI line has the time it was written. */
 typedef struct {
     const cp_entry *e;
     uint64_t        at;
     uint64_t        need; /* how far it is decoded */
     unsigned char   guard[256];
+    unsigned char   head[40];
+    uint8_t         head_len;
+    bool            head_full; /* the line goes on past `head` */
 } copy_look;
+
+/* The first bytes of each line before the guard's end, kept for the last
+ * one: the line its last byte is in. A newline that is that byte ends the
+ * line, and starts none. */
+static void look_at_heads(copy_look *l, const unsigned char *p, uint64_t start, uint64_t end)
+{
+    uint64_t stop = end < l->e->guard_at ? end : l->e->guard_at;
+    uint64_t last = l->e->guard_at - 1;
+    for (uint64_t i = start; i < stop;) {
+        const unsigned char *q    = p + (i - start);
+        size_t               left = (size_t)(stop - i);
+        const unsigned char *nl   = memchr(q, '\n', left);
+        size_t               to   = nl ? (size_t)(nl - q) : left;
+        if (!l->head_full) {
+            size_t room = sizeof(l->head) - l->head_len;
+            size_t take = to < room ? to : room;
+            memcpy(l->head + l->head_len, q, take);
+            l->head_len = (uint8_t)(l->head_len + take);
+            l->head_full = take == room && to > take;
+        }
+        if (!nl)
+            return;
+        i += to + 1;
+        if (i - 1 < last) {
+            l->head_len  = 0;
+            l->head_full = false;
+        }
+    }
+}
 
 static bool look_at(void *ud, const unsigned char *p, size_t n)
 {
@@ -1169,8 +1209,27 @@ static bool look_at(void *ud, const unsigned char *p, size_t n)
         uint64_t b = end < l->e->guard_at ? end : l->e->guard_at;
         memcpy(l->guard + (a - from), p + (a - start), (size_t)(b - a));
     }
+    if (l->e->guard_by && start < l->e->guard_at)
+        look_at_heads(l, p, start, end);
     l->at = end;
     return l->at < l->need;
+}
+
+/* How much later than the guard's time a line may say it was written and
+ * still be one the guard was taken from: the runtime stamps a line before
+ * it writes it, the kernel the guards file after, on a coarser clock. */
+static constexpr uint64_t GUARD_BY_SLACK_NS = 1000000000ull;
+
+/* Whether the line the guard ends in, as the candidate holds it, was
+ * written after the guard was taken: a CRI line's time, where it has one. */
+static bool written_after_guard(const copy_look *l)
+{
+    if (!l->e->guard_by || !l->head_len)
+        return false;
+    const unsigned char *sp = memchr(l->head, ' ', l->head_len);
+    uint64_t             t  = 0;
+    return sp && rfc3339_parse((const char *)l->head, (size_t)(sp - l->head), &t) &&
+           t > l->e->guard_by + GUARD_BY_SLACK_NS;
 }
 
 /* How much the gzip file open at `fd` decodes to, from its trailer: the
@@ -1198,7 +1257,15 @@ typedef enum { COPY_NOT, COPY_MORE, COPY_READ } copy_is;
  * is no shorter than the position. How long it is comes from its trailer,
  * which for the kubelet's one member is the whole file's length: a copy too
  * short is told from it without decoding a byte, and a guard is checked by
- * decoding as far as the guard and no further. */
+ * decoding as far as the guard and no further.
+ *
+ * Thirty-two bytes can be the same in two files at one offset: a container
+ * that writes lines of one length ending alike. So a copy that is not
+ * `exact` is not the file either where the line the guard ends in was
+ * written after the guard was taken -- a later rotation of the container,
+ * the case being one whose file and copy were deleted while the agent was
+ * down, and whose position would otherwise have the later copy read from
+ * there on, and nothing of it before. */
 static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
 {
     if (e->guard_len == 0 && !exact)
@@ -1215,7 +1282,8 @@ static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struc
         if (map != MAP_FAILED) {
             copy_look l = { .e = e, .need = e->guard_at };
             gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
-            is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash;
+            is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash &&
+                 (exact || !written_after_guard(&l));
             munmap(map, (size_t)st->st_size);
         }
     }
@@ -1919,6 +1987,12 @@ static void load_guards(checkpoint *cp)
         buf_free(&path);
         return;
     }
+    /* Every guard in it was taken before it was written. */
+    struct stat written;
+    uint64_t    by = fstat(fileno(f), &written) == 0
+                         ? (uint64_t)written.st_mtim.tv_sec * 1000000000ull +
+                               (uint64_t)written.st_mtim.tv_nsec
+                         : 0;
     static char line[PATH_MAX + 160];
     bool        ok = fgets(line, sizeof(line), f) != nullptr;
     bool        named =
@@ -1946,6 +2020,7 @@ static void load_guards(checkpoint *cp)
         e->guard_hash = hash;
         /* Of the file as this run finds it, which has not been seen cut. */
         e->guard_cuts = 0;
+        e->guard_by   = by;
     }
     if (!ok)
         log_warn("checkpoint: %s is not a guards file; files resume where their positions say "

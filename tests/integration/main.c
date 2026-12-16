@@ -1265,6 +1265,59 @@ out:
     env_done(&e);
 }
 
+/* Down for longer than the kubelet keeps a rotation, with a container whose
+ * lines are all one length and end alike, as a probe's are. Its file and
+ * that file's copy are gone; the copy after holds, where the position's
+ * guard was taken, the very bytes the guard was taken from -- in a line
+ * written while the agent was down. It is not the file: it is read whole,
+ * not from where the file was read to. */
+static void scenario_a_later_copy_ending_alike_is_read_whole(void)
+{
+    static const char MSG[] = "GET /healthz 200 from the kubelet probe";
+    env               e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "beginning");
+    for (int i = 0; i < 3; i++)
+        it_append_cri(p, "2026-08-21T09:00:00.000000001Z", "stdout", "F", MSG);
+    if (!expect_lines(&e, 3, 8000))
+        goto out;
+    env_stop(&e);
+
+    char first[PATH_MAX], second[PATH_MAX], gone[PATH_MAX];
+    snprintf(first, sizeof(first), "%s.20260821-120000", p);
+    snprintf(second, sizeof(second), "%s.20260821-130000", p);
+    snprintf(gone, sizeof(gone), "%s.gz", first);
+    CHECK(rename(p, first) == 0);
+    for (int i = 0; i < 5; i++)
+        it_append_cri(p, "2099-08-21T09:00:00.000000001Z", "stdout", "F", MSG);
+    CHECK(compress_like_the_kubelet(first));
+    CHECK(rename(p, second) == 0);
+    it_append_cri(p, "2099-08-21T09:00:01.000000001Z", "stdout", "F", "live");
+    CHECK(compress_like_the_kubelet(second));
+    CHECK(unlink(gone) == 0);
+
+    env_start(&e, "beginning");
+    if (expect_lines(&e, 9, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 9);
+        CHECK_U64(count_message(&l, MSG), 8);
+        CHECK_U64(count_message(&l, "live"), 1);
+        CHECK(index_of_message(&l, "live") == 8);
+        it_free_lines(&l);
+    }
+    unsigned long long n = 0;
+    CHECK(it_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", &n));
+    CHECK_U64(n, 1);
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 /* A rotation the agent read while it ran is compressed by the kubelet at
  * the next one, and the file removed. The copy is of a file that was read:
  * it is marked so as the file goes, and no start after reads it -- for a
@@ -37563,6 +37616,8 @@ int main(int argc, char **argv)
              scenario_a_rotation_read_while_running_is_not_read_from_its_copy);
     test_run("a first agent reads no compressed copy",
              scenario_a_first_agent_reads_no_compressed_copy);
+    test_run("a later copy ending alike is read whole",
+             scenario_a_later_copy_ending_alike_is_read_whole);
     test_run("a kill behind on a compressed file loses nothing",
              scenario_a_kill_behind_on_a_compressed_file_loses_nothing);
     test_run("a stop behind on a compressed file loses nothing",

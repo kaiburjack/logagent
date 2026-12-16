@@ -27,6 +27,7 @@
 #include "source.h"
 #include "suites.h"
 #include "test.h"
+#include "util.h"
 
 #define PATH_A "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/app/0.log"
 #define PATH_B "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/sidecar/0.log"
@@ -1169,6 +1170,95 @@ static void test_a_mark_follows_its_file_into_the_copy(void)
         CHECK_U64(owed_from(cp, gz), UINT64_MAX);
         CHECK_U64(unlabelled_entries(cp), round == 0 ? 1 : 0);
         CHECK(!checkpoint_names_compressed(cp));
+
+        checkpoint_close(cp);
+        unlink(gz);
+        rmdir(dir);
+        scratch_done(path);
+    }
+}
+
+/* Lines of one length that end alike: the guard's thirty-two bytes are the
+ * same at the same offset in every rotation of the container. */
+#define ALIKE " stdout F GET /healthz 200 from the kubelet probe\n"
+
+/* Thirty-two bytes can be the same in two files at one offset. A copy that
+ * holds them where the guard does, but whose line there was written after
+ * the guard was taken, is a later rotation and not the file: the position
+ * does not follow into it, and the copy is left for a start to read whole.
+ * Whether the guard was taken by this run or loaded, when the guards file
+ * says how late it can have been. A copy written before is the file, as it
+ * was; and the copy at the file's own rotated name is its copy whatever its
+ * lines say. */
+static void test_a_later_copy_ending_alike_is_not_the_file(void)
+{
+    static const char OWN[] = "2026-12-12T16:01:03.000000001Z" ALIKE
+                              "2026-12-12T16:01:04.000000001Z" ALIKE;
+    /* Its first line as early as the file's: what goes is the line the
+     * guard ends in. */
+    static const char LATER[] = "2026-12-12T16:01:03.000000001Z" ALIKE
+                                "2099-12-12T16:01:04.000000001Z" ALIKE
+                                "2099-12-12T16:01:05.000000001Z" ALIKE;
+    static const char EARLIER[] = "2026-12-12T16:01:03.000000001Z" ALIKE
+                                  "2026-12-12T16:01:04.000000001Z" ALIKE
+                                  "2026-12-12T16:01:05.000000001Z" ALIKE;
+    /* Loaded: the guards file written at 16:01:10, and a copy whose line
+     * at the guard is from 16:05, or from 16:01:10.5, inside the slack. */
+    static const char AFTER_WRITE[] = "2026-12-12T16:01:03.000000001Z" ALIKE
+                                      "2026-12-12T16:05:00.000000001Z" ALIKE
+                                      "2026-12-12T16:05:01.000000001Z" ALIKE;
+    static const char AT_WRITE[] = "2026-12-12T16:01:03.000000001Z" ALIKE
+                                   "2026-12-12T16:01:10.500000001Z" ALIKE
+                                   "2026-12-12T16:01:11.000000001Z" ALIKE;
+    static const struct {
+        const char *copy;
+        bool        loaded, exact, follows;
+    } ROUNDS[] = {
+        { LATER, false, false, false },     { EARLIER, false, false, true },
+        { AFTER_WRITE, true, false, false }, { AT_WRITE, true, false, true },
+        { LATER, false, true, true },
+    };
+    uint64_t len = sizeof(OWN) - 1;
+    for (size_t r = 0; r < sizeof(ROUNDS) / sizeof(ROUNDS[0]); r++) {
+        char dir[] = "/tmp/logagent-test-cp-alike-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[700], path[512];
+        snprintf(log, sizeof(log), ROUNDS[r].exact ? "%s/5.log.20261212-160116" : "%s/5.log",
+                 dir);
+        snprintf(gz, sizeof(gz), ROUNDS[r].exact ? "%s.gz" : "%s.20991212-160116.gz", log);
+        write_file(log, OWN);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        read_as_far_as(cp, log, &st, OWN, len);
+        if (ROUNDS[r].loaded) {
+            CHECK_U64(checkpoint_flush(cp), 0);
+            checkpoint_close(cp);
+            char guards[600];
+            snprintf(guards, sizeof(guards), "%s.guards", path);
+            uint64_t             written;
+            CHECK(rfc3339_parse("2026-12-12T16:01:10Z", 20, &written));
+            struct timespec when[2] = {
+                { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = 0 },
+                { .tv_sec = (time_t)(written / 1000000000ull), .tv_nsec = 0 },
+            };
+            CHECK(utimensat(AT_FDCWD, guards, when, 0) == 0);
+            cp = checkpoint_open(path);
+            CHECK(cp != nullptr);
+            if (!cp)
+                return;
+        }
+        write_gz(gz, ROUNDS[r].copy);
+        unlink(log);
+
+        checkpoint_gc(cp, nullptr);
+        CHECK_U64(owed_from(cp, gz), ROUNDS[r].follows ? len : UINT64_MAX);
+        CHECK(!has_mark(cp, gz));
+        CHECK_U64(unlabelled_entries(cp), ROUNDS[r].follows ? 1 : 0);
 
         checkpoint_close(cp);
         unlink(gz);
@@ -3554,6 +3644,8 @@ void suite_checkpoint(void)
              test_the_format_line_says_what_the_file_records);
     test_run("checkpoint/a-stop-that-owes-is-no-copy-read-to-its-end",
              test_a_stop_that_owes_is_no_copy_read_to_its_end);
+    test_run("checkpoint/a-later-copy-ending-alike-is-not-the-file",
+             test_a_later_copy_ending_alike_is_not_the_file);
     test_run("checkpoint/a-stop-takes-the-guard-its-copy-is-told-by",
              test_a_stop_takes_the_guard_its_copy_is_told_by);
     test_run("checkpoint/a-mark-on-a-copy-gives-way-to-what-is-owed",
