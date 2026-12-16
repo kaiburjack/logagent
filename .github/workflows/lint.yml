@@ -110,8 +110,11 @@ jobs:
       # The linters that are not Go tools, at the versions this repository
       # pins, never the runner image's: shellcheck (tools/images.Dockerfile;
       # a static binary, copied out of its image) and yamllint
-      # (tools/python/requirements.txt, every hash checked).
+      # (tools/python/requirements.txt, every hash checked). Their steps
+      # below run only when this one succeeded: otherwise the runner
+      # image's own versions would run in their place, with other findings.
       - name: shellcheck and yamllint, the pinned versions
+        id: pinned
         env:
           SHELLCHECK: ${{ steps.pins.outputs.shellcheck }}
         run: |
@@ -134,7 +137,7 @@ jobs:
       # nearly all SC2086 in the drills and tools/perf/, whose flag lists
       # and PID lists are split on purpose.
       - name: shellcheck
-        if: success() || failure()
+        if: (success() || failure()) && steps.pinned.outcome == 'success'
         run: git ls-files -z -- '*.sh' scripts/tool | xargs -0 --no-run-if-empty shellcheck --severity=warning
       - name: hadolint
         if: success() || failure()
@@ -144,7 +147,7 @@ jobs:
           git ls-files -z -- '*Containerfile*' '*Dockerfile' | xargs -0 --no-run-if-empty \
             docker run --rm --network none -v "$PWD:/src:ro" -w /src "$HADOLINT" hadolint
       - name: yamllint
-        if: success() || failure()
+        if: (success() || failure()) && steps.pinned.outcome == 'success'
         run: yamllint --strict --format github .
       # Versions pinned in more than one place must agree.
       - name: Version pins in sync
