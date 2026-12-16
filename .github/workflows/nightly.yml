@@ -23,9 +23,9 @@ defaults:
 # What a pull request has no time for: each fuzz target for minutes instead
 # of CI's ten seconds, from a corpus that grows night after night; the
 # integration suite under the sanitizers several times over, for what only
-# shows up now and then; and Trivy over the tree. The C jobs run in the
-# toolchain image, as in CI (ci.yml); scheduled and manual runs run on main
-# and save their caches.
+# shows up now and then; Trivy over the tree; and Grype over the libraries
+# compiled into the binary. The C jobs run in the toolchain image, as in CI
+# (ci.yml); scheduled and manual runs run on main and save their caches.
 #
 # The fuzz corpus is one cache entry, fuzz-corpus-<run>, which CI's fuzz job
 # reads too: each target's job starts from the newest one, fuzzes, and cuts
@@ -234,3 +234,30 @@ jobs:
           scan-ref: .
           scanners: vuln,secret,misconfig
           severity: HIGH,CRITICAL
+
+  # What is known against the libraries compiled into the binary, by version
+  # (scripts/grype.sh vendored). Nightly because the answer changes when the
+  # database does, not when the tree does; CI asks when the tree does.
+  grype:
+    name: Grype (vendored libraries)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Grype DB cache key (one per day)
+        id: grype-day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/grype
+          key: grype-db-${{ runner.arch }}-${{ steps.grype-day.outputs.day }}
+          restore-prefix: grype-db-${{ runner.arch }}-
+          save: "true"
+      - name: Vendored libraries
+        env:
+          GRYPE_DB_CACHE_DIR: ${{ github.workspace }}/.cache/grype
+        run: scripts/grype.sh vendored

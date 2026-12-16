@@ -1,10 +1,12 @@
 #!/bin/sh
 # The Lint workflow (.github/workflows/lint.yml) on the workstation, at the
 # versions it pins: actionlint and gitleaks from tools/go.mod (scripts/tool),
-# the shellcheck and hadolint images of tools/images.Dockerfile under
-# podman, yamllint from tools/python/requirements.txt in a venv of its own,
-# the version-sync check, and the metrics reference against the source and
-# the dashboards (scripts/metrics-doc.py). zizmor is left to CI.
+# the shellcheck, hadolint, pint and Semgrep images of tools/images.Dockerfile
+# under podman, yamllint from tools/python/requirements.txt in a venv of its
+# own, the version-sync check, and the metrics reference against the source
+# and the dashboards (scripts/metrics-doc.py). zizmor is left to CI. And
+# Grype over the libraries compiled into the binary, which CI asks in its
+# image job and nightly.
 #
 #   sh tools/perf/lint.sh
 #
@@ -60,6 +62,9 @@ check yamllint "$(yamllint_bin)" --strict .
 check version-sync scripts/check-version-sync.sh
 check metrics-doc python3 scripts/metrics-doc.py --check
 check gitleaks scripts/tool gitleaks git --no-banner --redact .
+check pint env CONTAINER_ENGINE=podman scripts/pint.sh
+check semgrep env CONTAINER_ENGINE=podman scripts/semgrep.sh
+check grype env CONTAINER_ENGINE=podman scripts/grype.sh vendored
 
 if [ -n "$failed" ]; then
     echo "lint: failed:$failed"

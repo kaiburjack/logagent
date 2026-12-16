@@ -947,11 +947,23 @@ RELEASE_MAKE = CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" LIB_CFLAGS="$(
 
 # -static-pie: self-contained -- no interpreter, no shared object, which is
 # what Containerfile checks -- and the code at a random address.
-static-amd64:
+static-amd64: musl-is-x86_64
 	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" $(RELEASE_MAKE) all
 
-static-arm64:
+static-arm64: musl-is-aarch64
 	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" $(RELEASE_MAKE) all
+
+# The C library a release binary is made of is the sysroot's, and
+# third_party/musl/VERSION is where the tree says which: by that file
+# scripts/vendored-sbom.sh describes the binary to a vulnerability scanner.
+# A sysroot with another musl stops the release build until the file names it.
+musl-is-%:
+	@want=$$(cat third_party/musl/VERSION); \
+	got=$$(strings -a $(SYSROOT_DIR)/$*-alpine-linux-musl/usr/lib/libc.a | \
+	       grep -x -E '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | tr '\n' ' '); \
+	[ "$$got" = "$$want " ] || { \
+	    echo "musl in $(SYSROOT_DIR)/$*-alpine-linux-musl is '$$got', third_party/musl/VERSION says '$$want'" >&2; \
+	    exit 1; }
 
 # The unit suite built as a release binary is, for either architecture, and
 # run. `make test` runs it as the builder's own architecture only, and some

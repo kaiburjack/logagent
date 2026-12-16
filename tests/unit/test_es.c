@@ -178,14 +178,14 @@ static void test_rejects_a_template_that_leaves_no_room(void)
 
     char t[ES_INDEX_MAX + 32];
     memset(t, 'a', ES_INDEX_MAX - 1);
-    strcpy(t + ES_INDEX_MAX - 1, "%{app}");
+    memcpy(t + ES_INDEX_MAX - 1, "%{app}", sizeof("%{app}"));
     CHECK(!es_index_compile(&ix, t, err, sizeof(err)));
     CHECK(strstr(err, "shorter than") != nullptr);
 
     /* One byte shorter is accepted, and the placeholder does get that byte:
      * the check has to draw the line where rendering does, not near it. */
     memset(t, 'a', ES_INDEX_MAX - 2);
-    strcpy(t + ES_INDEX_MAX - 2, "%{app}");
+    memcpy(t + ES_INDEX_MAX - 2, "%{app}", sizeof("%{app}"));
     CHECK(es_index_compile(&ix, t, err, sizeof(err)));
 
     const char *v[ES_INDEX_VALUES];

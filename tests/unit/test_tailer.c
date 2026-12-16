@@ -74,10 +74,12 @@ static void pump_dry(tailer *t, source *src)
 }
 
 /* Writes `content` to a scratch file; `path_out` (when given) receives the
- * file's name so a test can shrink or grow it later. */
+ * file's name so a test can shrink or grow it later: an array of
+ * sizeof(FEED_PATH). */
+#define FEED_PATH "/tmp/logagent-test-tailer-XXXXXX"
 static source *feed_file(tailer *t, const char *content, char *path_out)
 {
-    char path[] = "/tmp/logagent-test-tailer-XXXXXX";
+    char path[] = FEED_PATH;
     int  fd     = mkstemp(path);
     CHECK(fd >= 0);
     CHECK(write(fd, content, strlen(content)) == (ssize_t)strlen(content));
@@ -90,7 +92,7 @@ static source *feed_file(tailer *t, const char *content, char *path_out)
     src->fd = open(path, O_RDONLY);
     CHECK(src->fd >= 0);
     if (path_out)
-        strcpy(path_out, path);
+        memcpy(path_out, path, sizeof(path));
     else
         unlink(path);
 
@@ -373,7 +375,7 @@ static void test_read_buffer_rests_and_comes_back(void)
     tailer_for(&t, &s, nullptr);
     CHECK(t.chunk == nullptr); /* nothing has been read yet */
 
-    char    path[64];
+    char    path[sizeof(FEED_PATH)];
     source *src = feed_file(&t, TS " stdout F one\n" TS " stdout F two\n", path);
     CHECK_U64((uint64_t)s.n, 2);
     CHECK(t.chunk != nullptr);
@@ -502,7 +504,7 @@ static void test_flush_keeps_a_live_files_group(void)
     tailer t;
     sink   s;
     tailer_for(&t, &s, &r);
-    char        path[64];
+    char        path[sizeof(FEED_PATH)];
     const char *head = TS " stdout F 2026-12-11T10:00:00Z ERROR boom\n";
     source     *src  = feed_file(&t, head, path);
     CHECK_U64((uint64_t)s.n, 0);
@@ -1078,7 +1080,7 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     int  n = snprintf(text, sizeof(text), TS " stdout F head\n" TS " stdout F   ");
     memset(text + n, 'x', 300); /* the newline has not come yet */
     text[n + 300] = '\0';
-    char    path[64];
+    char    path[sizeof(FEED_PATH)];
     source *src = feed_file(&t, text, path);
     CHECK_U64((uint64_t)s.n, 0);
 
@@ -1348,7 +1350,7 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     tailer_set_workload_labels(&t, false);
     uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
 
-    char    path[64];
+    char    path[sizeof(FEED_PATH)];
     source *src = feed_file(&t, TS " stdout F head\n", path);
     CHECK(src->join_active);
     int fd = open(path, O_WRONLY | O_APPEND);
@@ -1391,7 +1393,7 @@ static void test_flush_expired_asks_the_file(void)
     tailer_set_workload_labels(&t, false);
     uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
 
-    char    path[64];
+    char    path[sizeof(FEED_PATH)];
     source *src = feed_file(&t, TS " stdout F head\n", path);
     CHECK(src->join_active);
     CHECK(src->eof && !src->maybe_more);
@@ -1583,7 +1585,7 @@ static void test_shrunken_file_restarts(void)
 {
     tailer t;
     sink   s;
-    char   path[64];
+    char   path[sizeof(FEED_PATH)];
     tailer_for(&t, &s, nullptr);
     source *src = feed_file(&t, TS " stdout F before one\n" TS " stdout F before two\n", path);
     CHECK_U64((uint64_t)s.n, 2);

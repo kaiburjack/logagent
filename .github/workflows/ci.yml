@@ -73,7 +73,10 @@ jobs:
               - Containerfile
               - Containerfile.glibc
               - .dockerignore
-              - tools/images.Dockerfile # BuildKit, binfmt, Trivy
+              - tools/images.Dockerfile # BuildKit, binfmt, Trivy, Grype
+              - .grype.yaml
+              - scripts/grype.sh
+              - scripts/vendored-sbom.sh
             chart:
               - *image
               - charts/**
@@ -435,6 +438,22 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      # Grype (scripts/grype.sh): a second database on the same image, and
+      # the libraries compiled into the binary -- Mbed TLS, nghttp2, musl --
+      # by version, which no scan of an image sees. Its database is one cache
+      # entry a day as well, shared with the nightly scan.
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/grype
+          key: grype-db-${{ runner.arch }}-${{ steps.trivy-day.outputs.day }}
+          restore-prefix: grype-db-${{ runner.arch }}-
+          save: ${{ env.SAVE_CACHE }}
+      - name: Grype (the vendored libraries; the glibc image, HIGH/CRITICAL with a fix available)
+        env:
+          GRYPE_DB_CACHE_DIR: ${{ github.workspace }}/.cache/grype
+        run: |
+          scripts/grype.sh vendored
+          scripts/grype.sh image logagent:ci-glibc
 
   # The Helm chart: scripts/chart-lint.sh (helm lint, kubeconform for three
   # Kubernetes minors, kube-linter, helm-unittest, helm-docs, and every

@@ -90,7 +90,7 @@ jobs:
 
   # Every check runs even when an earlier one failed, to report all findings.
   lint:
-    name: actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks
+    name: actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks, pint
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -161,12 +161,35 @@ jobs:
       - name: gitleaks (full history)
         if: success() || failure()
         run: scripts/tool gitleaks git --no-banner --redact --verbose .
+      # The chart's alert rules (.pint.hcl): an expression that parses, a
+      # template that uses only labels its query keeps, and the summary,
+      # description and severity every alert carries.
+      - name: pint
+        if: success() || failure()
+        run: scripts/pint.sh
+
+  # Semgrep's registry rules over the workflows, the Containerfiles, the
+  # scripts and the C: scripts/semgrep.sh names the rule sets and why,
+  # .semgrepignore what is not read. The image is the one
+  # tools/images.Dockerfile pins; the rules are read from semgrep.dev.
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Semgrep
+        run: scripts/semgrep.sh
 
   # The check to require in branch protection.
   lint-ok:
     name: lint-ok
     if: ${{ always() }}
-    needs: [zizmor, zizmor-sarif, lint]
+    needs: [zizmor, zizmor-sarif, lint, semgrep]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

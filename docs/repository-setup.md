@@ -56,7 +56,7 @@ comes after the first push, once the workflows have run and their check names ar
   | Check | Workflow | Notes |
   |---|---|---|
   | `ci-ok` | CI | aggregates all CI jobs; jobs skipped because their area did not change count as passed |
-  | `lint-ok` | Lint | zizmor, actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks (full history) |
+  | `lint-ok` | Lint | zizmor, actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks (full history), pint over the alert rules, Semgrep |
   | `pr-title` | PR title | Conventional Commit title |
   | `dependency-review` | Dependency review | vulnerable or new risky dependencies |
   | `analyze (actions)` | CodeQL | optional but recommended; the C sources are not analysed by CodeQL (codeql.yml says why), `make analyze` covers them in CI |

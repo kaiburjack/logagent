@@ -49,11 +49,8 @@ body=$(curl -sG "$LOKI/loki/api/v1/query_range" \
 
 # One python pass over the response, printing "key value" lines for the shell
 # to check, because the interesting properties are all about entry contents.
-# What it assigns:
-app_labelled='' has_info='' labelled='' n_entries='' n_streams='' n_traces=''
-orphan_traces='' trace_has_frames='' trace_joined='' trace_severity=''
-trace_starts_with_message=''
-eval "$(printf '%s' "$body" | python3 -c '
+# A value is text an application logged: the shell reads it and never runs it.
+facts=$(printf '%s' "$body" | python3 -c '
 import json, sys
 
 d = json.load(sys.stdin)
@@ -61,7 +58,7 @@ res = d.get("data", {}).get("result", [])
 entries = [(ts, s["stream"], line) for s in res for ts, line in s["values"]]
 
 def out(k, v):
-    print("%s=%s" % (k, json.dumps(str(v))))
+    print("%s %s" % (k, " ".join(str(v).split())))
 
 out("n_entries", len(entries))
 out("n_streams", len(res))
@@ -107,7 +104,22 @@ else:
 # A trace must not also arrive as loose fragments.
 out("orphan_traces", sum(1 for _, _, l in entries
                          if l.startswith("java.lang.") or l.startswith("Caused by:")))
-')"
+') || true
+# fact KEY: the value the pass above printed for it.
+fact() {
+    printf '%s\n' "$facts" | sed -n "s/^$1 //p"
+}
+app_labelled=$(fact app_labelled)
+has_info=$(fact has_info)
+labelled=$(fact labelled)
+n_entries=$(fact n_entries)
+n_streams=$(fact n_streams)
+n_traces=$(fact n_traces)
+orphan_traces=$(fact orphan_traces)
+trace_has_frames=$(fact trace_has_frames)
+trace_joined=$(fact trace_joined)
+trace_severity=$(fact trace_severity)
+trace_starts_with_message=$(fact trace_starts_with_message)
 
 if [ "$n_entries" -gt 0 ]; then
     check "the application's logs reached Loki" ok ok

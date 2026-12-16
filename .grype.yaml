@@ -1,0 +1,12 @@
+# Grype (scripts/grype.sh). Each entry is a known vulnerability of something
+# the release is made of that cannot be reached in it, with the reason. An
+# entry goes when the library moves past the vulnerability.
+ignore:
+  # musl's qsort corrupts its stack when the array has more elements than the
+  # 64th Leonardo number on a 64-bit platform, which no address space holds;
+  # on a 32-bit platform the bound is about seven million. The agent is built
+  # for amd64 and arm64 only, and what it sorts are lists of files, of names
+  # and of header fields. Grype's database names no release that fixes it.
+  - vulnerability: CVE-2026-40200
+    package:
+      name: musl

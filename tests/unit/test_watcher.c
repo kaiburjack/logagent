@@ -1419,7 +1419,8 @@ static void forget_births(const env *v)
     CHECK(f != nullptr);
     if (!f)
         return;
-    char text[8192] = "", line[1024], out[1100];
+    char   text[8192] = "", line[1024], out[1100];
+    size_t used       = 0;
     while (fgets(line, sizeof(line), f)) {
         unsigned long long dev, ino, off, birth;
         int                pos = 0;
@@ -1429,7 +1430,10 @@ static void forget_births(const env *v)
                      strchr(line, '/') ? strchr(line, '/') : "");
             rest = out;
         }
-        strncat(text, rest, sizeof(text) - strlen(text) - 1);
+        used += str_copy(text + used, sizeof(text) - used, rest);
+        CHECK(used < sizeof(text));
+        if (used >= sizeof(text))
+            break;
     }
     fclose(f);
     f = fopen(v->positions, "we");
