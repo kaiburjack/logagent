@@ -2905,6 +2905,40 @@ static void test_a_newer_file_is_set_aside(void)
     unlink(aside);
 }
 
+/* However its format is numbered: a number too long to be told is still
+ * that of a later version, not whatever is left of it in thirty-two bits --
+ * 2, for the one here, which would be read as this version's own file and
+ * written over. */
+static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
+{
+    char path[512], aside[540];
+    scratch_path(path, sizeof(path));
+    snprintf(aside, sizeof(aside), "%s.v2147483647", path);
+    static const char newer[] =
+        "logagent-positions 4294967298\n1 2 3 4 5 /var/log/pods/x/app/0.log\n";
+    FILE *f = fopen(path, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(newer, f);
+        fclose(f);
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(checkpoint_existed(cp));
+    const char *kept = slurp(aside);
+    CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+    CHECK(checkpoint_flush(cp) == 0);
+    const char *own = slurp(path);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+
+    checkpoint_close(cp);
+    unlink(path);
+    unlink(aside);
+}
+
 /* Set aside, the newer file stays where it is until this start's own file
  * replaces it. A start that ends before its first flush -- a sink that cannot
  * be built, a probe that kills it in the grace -- leaves the next one what it
@@ -2952,6 +2986,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-newer-file-outlives-a-start-that-writes-nothing",
              test_a_newer_file_outlives_a_start_that_writes_nothing);
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
+    test_run("checkpoint/a-format-past-counting-is-a-newer-one",
+             test_a_file_of_a_format_past_counting_is_a_newer_one);
     test_run("checkpoint/a-file-longer-than-its-position-says-how-long",
              test_a_file_longer_than_its_position_says_how_long);
     test_run("checkpoint/a-size-without-its-position-says-nothing",

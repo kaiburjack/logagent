@@ -260,6 +260,17 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     return e;
 }
 
+/* The format a positions file says it is: the digits after the prefix. One
+ * with more of them than a number holds is still a later format than this
+ * build's, and is told as the largest there is. */
+static int format_named(const char *digits)
+{
+    int format = 0;
+    for (; *digits >= '0' && *digits <= '9'; digits++)
+        format = format > (INT_MAX - 9) / 10 ? INT_MAX : format * 10 + (*digits - '0');
+    return format;
+}
+
 static void load(checkpoint *cp)
 {
     FILE *f = fopen(cp->path, "re");
@@ -295,7 +306,7 @@ static void load(checkpoint *cp)
     int  version = 0;
     if (fgets(line, sizeof(line), f) &&
         strncmp(line, CHECKPOINT_MAGIC_PREFIX, strlen(CHECKPOINT_MAGIC_PREFIX)) == 0)
-        version = atoi(line + strlen(CHECKPOINT_MAGIC_PREFIX));
+        version = format_named(line + strlen(CHECKPOINT_MAGIC_PREFIX));
     cp->records_drained = version == 2;
     if (version > 2) {
         /* Written by a version that knows more than this one: a roll back.
