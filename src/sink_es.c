@@ -1735,8 +1735,9 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
 
     /* strdup'd, like the credential paths below: these point into the
      * configuration's YAML arena, the sink is built once and never rebuilt,
-     * and a reload frees that arena underneath it. */
-    for (uint32_t i = 0; i < sc->label_field_count; i++) {
+     * and a reload frees that arena underneath it. No more than the array
+     * holds, whatever the count says. */
+    for (uint32_t i = 0; i < sc->label_field_count && i < _Countof(es->label_fields); i++) {
         if (!(es->label_fields[i] = strdup(sc->label_fields[i])))
             goto fail;
         es->label_field_lens[i] = strlen(es->label_fields[i]);

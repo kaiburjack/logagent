@@ -2105,8 +2105,9 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->label_mask = sc->labels;
     /* strdup'd, like tenant below: these point into the configuration's YAML
      * arena, the sink is built once and never rebuilt, and a reload frees that
-     * arena underneath it. */
-    for (uint32_t i = 0; i < sc->label_field_count; i++) {
+     * arena underneath it. No more than the array holds, whatever the count
+     * says. */
+    for (uint32_t i = 0; i < sc->label_field_count && i < _Countof(ls->label_fields); i++) {
         if (!(ls->label_fields[i] = strdup(sc->label_fields[i])))
             goto fail;
         ls->label_field_lens[i] = strlen(ls->label_fields[i]);

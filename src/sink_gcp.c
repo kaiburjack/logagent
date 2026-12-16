@@ -3116,7 +3116,8 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         (sc->location && !(gs->cfg_location = strdup(sc->location))))
         goto fail;
 
-    for (uint32_t i = 0; i < sc->label_field_count; i++) {
+    /* No more than the array holds, whatever the count says. */
+    for (uint32_t i = 0; i < sc->label_field_count && i < _Countof(gs->label_fields); i++) {
         if (!(gs->label_fields[gs->label_field_count] = strdup(sc->label_fields[i])))
             goto fail;
         gs->label_field_lens[gs->label_field_count] = strlen(sc->label_fields[i]);
