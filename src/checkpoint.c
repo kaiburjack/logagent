@@ -31,7 +31,10 @@
 #define CHECKPOINT_COPIES       "copies"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
 #define CHECKPOINT_ENDS_MAGIC "logagent-ends 1"
-#define CHECKPOINT_GUARDS_MAGIC "logagent-guards 2"
+#define CHECKPOINT_GUARDS_MAGIC "logagent-guards 3"
+/* Lines without the time each guard was taken: read, with the time the
+ * file was written for every guard in it. */
+#define CHECKPOINT_GUARDS_MAGIC_2 "logagent-guards 2"
 /* Lines that do not name their file: what an entry was when they were
  * written says nothing about what it is now, and they are not read. */
 #define CHECKPOINT_GUARDS_MAGIC_1 "logagent-guards 1"
@@ -90,9 +93,10 @@ typedef struct {
     uint8_t  guard_len;
     uint32_t guard_cuts;
     /* By when the bytes of the guard had been read, on the wall clock, in
-     * nanoseconds: when this run took it, or when the guards file it was
-     * loaded from was written. 0: not known. A line written after it is
-     * not the one the guard was taken from (is_copy_of()). */
+     * nanoseconds: when it was taken, as the guards file says, or when a
+     * guards file that does not say was written. 0: not known. A line
+     * written after it is not the one the guard was taken from
+     * (is_copy_of()). */
     uint64_t guard_by;
     /* The guard taken before the file was cut, while the positions on disk
      * are still the ones it goes with: written in place of the new guard
@@ -101,6 +105,7 @@ typedef struct {
     bool     prior;
     uint64_t prior_at;
     uint64_t prior_hash;
+    uint64_t prior_by;
     uint8_t  prior_len;
 } cp_entry;
 
@@ -842,6 +847,7 @@ void checkpoint_update(checkpoint *cp, const source *src)
             e->prior      = true;
             e->prior_at   = e->guard_at;
             e->prior_hash = e->guard_hash;
+            e->prior_by   = e->guard_by;
             e->prior_len  = e->guard_len;
         }
         drop_guard(cp, e);
@@ -1299,6 +1305,20 @@ typedef enum { FOLLOW_NOT, FOLLOW_MOVED, FOLLOW_GIVEN } followed;
 static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
                        bool read);
 
+/* Whether an entry other than `e` is at the plain name the copy `copy` was
+ * made from: the copy is that file's, by its name, whatever bytes it shares
+ * with `e`'s, and that entry follows it there in its turn. */
+static bool copy_named_by_another(const checkpoint *cp, const cp_entry *e, const char *copy)
+{
+    size_t len = strlen(copy) - 3;
+    for (uint32_t j = 0; j < cp->count; j++) {
+        const cp_entry *o = &cp->entries[j];
+        if (o != e && o->path && strncmp(o->path, copy, len) == 0 && o->path[len] == '\0')
+            return true;
+    }
+    return false;
+}
+
 /* An entry whose file is gone, made the entry of the kubelet's compressed
  * copy of it when there is one beside it: see checkpoint_gc(). */
 static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
@@ -1361,6 +1381,8 @@ static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
             continue;
         char candidate[PATH_MAX];
         if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, n) >= (int)sizeof(candidate))
+            continue;
+        if (copy_named_by_another(cp, e, candidate))
             continue;
         struct stat its;
         copy_is     is = is_copy_of(e, candidate, false, &its);
@@ -1918,10 +1940,11 @@ static bool write_ends(checkpoint *cp)
 static bool guard_line(FILE *f, const cp_entry *e)
 {
     return !e->guard_len || !e->path ||
-           fprintf(f, "%llu %llu %llu %llu %u %016llx %s\n", (unsigned long long)e->dev,
+           fprintf(f, "%llu %llu %llu %llu %u %016llx %llu %s\n", (unsigned long long)e->dev,
                    (unsigned long long)e->ino, (unsigned long long)e->birth,
                    (unsigned long long)e->guard_at, (unsigned)e->guard_len,
-                   (unsigned long long)e->guard_hash, e->path) >= 0;
+                   (unsigned long long)e->guard_hash, (unsigned long long)e->guard_by,
+                   e->path) >= 0;
 }
 
 /* The guard that goes with the positions on disk: the one taken before a cut
@@ -1933,6 +1956,7 @@ static bool guard_line_on_disk(FILE *f, const cp_entry *e)
     cp_entry was   = *e;
     was.guard_at   = e->prior_at;
     was.guard_hash = e->prior_hash;
+    was.guard_by   = e->prior_by;
     was.guard_len  = e->prior_len;
     return guard_line(f, &was);
 }
@@ -2000,7 +2024,8 @@ static void load_guards(checkpoint *cp)
         buf_free(&path);
         return;
     }
-    /* Every guard in it was taken before it was written. */
+    /* Every guard in it was taken before it was written: the time of a
+     * guard whose line does not say its own. */
     struct stat written;
     uint64_t    by = fstat(fileno(f), &written) == 0
                          ? (uint64_t)written.st_mtim.tv_sec * 1000000000ull +
@@ -2008,17 +2033,22 @@ static void load_guards(checkpoint *cp)
                          : 0;
     static char line[PATH_MAX + 160];
     bool        ok = fgets(line, sizeof(line), f) != nullptr;
-    bool        named =
+    bool        timed =
         ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC "\n", sizeof(CHECKPOINT_GUARDS_MAGIC)) == 0;
-    ok = named || (ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC_1 "\n",
-                                 sizeof(CHECKPOINT_GUARDS_MAGIC_1)) == 0);
+    bool named = timed || (ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC_2 "\n",
+                                         sizeof(CHECKPOINT_GUARDS_MAGIC_2)) == 0);
+    ok         = named || (ok && strncmp(line, CHECKPOINT_GUARDS_MAGIC_1 "\n",
+                                         sizeof(CHECKPOINT_GUARDS_MAGIC_1)) == 0);
     while (named && fgets(line, sizeof(line), f)) {
-        unsigned long long dev, ino, birth, at, hash;
+        unsigned long long dev, ino, birth, at, hash, taken = by;
         unsigned           len;
         int                name = 0;
-        if (sscanf(line, "%llu %llu %llu %llu %u %llx %n", &dev, &ino, &birth, &at, &len, &hash,
-                   &name) != 6 ||
-            name == 0 || len == 0 || len > SOURCE_GUARD || at < len)
+        bool               read =
+            timed ? sscanf(line, "%llu %llu %llu %llu %u %llx %llu %n", &dev, &ino, &birth, &at,
+                           &len, &hash, &taken, &name) == 7
+                  : sscanf(line, "%llu %llu %llu %llu %u %llx %n", &dev, &ino, &birth, &at, &len,
+                           &hash, &name) == 6;
+        if (!read || name == 0 || len == 0 || len > SOURCE_GUARD || at < len)
             continue;
         size_t end = strlen(line);
         while (end && (line[end - 1] == '\n' || line[end - 1] == '\r'))
@@ -2033,7 +2063,7 @@ static void load_guards(checkpoint *cp)
         e->guard_hash = hash;
         /* Of the file as this run finds it, which has not been seen cut. */
         e->guard_cuts = 0;
-        e->guard_by   = by;
+        e->guard_by   = taken;
     }
     if (!ok)
         log_warn("checkpoint: %s is not a guards file; files resume where their positions say "

@@ -496,8 +496,9 @@ first look that found it there, or, for a file it never saw under one, as the
 copy that holds, at the position's guard, the bytes it read there, in a line
 whose time as the runtime stamped it is no later than when it read them (with
 a second's slack): a later rotation of a container whose lines are all one
-length and end alike can hold the same bytes at the same place. It reads the
-rest from it. A file the agent still has open, or has lines of that a sink
+length and end alike can hold the same bytes at the same place. A copy whose
+rotated name another position has is that file's copy, and no other position
+takes it for its own. It reads the rest from it. A file the agent still has open, or has lines of that a sink
 has not confirmed, is read through what it holds, and its copy is left alone
 until a start needs it. The copy is decompressed into a file in the positions' directory
 (`checkpoint.path`), unlinked at once, so it takes as much disk as the plain
