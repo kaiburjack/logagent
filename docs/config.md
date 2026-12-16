@@ -230,7 +230,9 @@ runtime dump does -- `panic:`, `fatal error:`, `SIGQUIT:` -- ships as `FATAL`
 when no parser read a level off it. With `go` joining (which `auto` locks onto
 at the first such head), the whole dump is one fatal record. These two -- the
 status code and the dump head -- are the only places where a severity is
-inferred from something other than the application naming one.
+inferred from something other than the application naming one. An
+[edit rule](#editing-fields) can give one to a record that has none, by its stream
+or anything else a match block tests, or replace the one it has.
 
 **Nothing is ever dropped for failing to parse.** JSON is tried first, then the
 container's text mode, and if neither recognises the line then the line is the
@@ -2806,7 +2808,8 @@ resources is a planned follow-up; today the section lives in the ConfigMap alone
 
 `edit:` changes the fields of a record before it is routed: a field is removed, renamed, or
 set. It is for the fields nobody wants to pay to store, the ones two teams spell differently,
-and the constant a dashboard wants on every record of one workload.
+and the constant a dashboard wants on every record of one workload. A rule can also give a
+record its severity.
 
 ```yaml
 edit:
@@ -2825,8 +2828,35 @@ edit:
 | `remove` | a list of field names, or of globs over names: `"debug_*"` removes every field whose name begins so |
 | `rename` | `old: new`. A record with no field `old` is left as it is. One that already has a field `new` loses it to the renamed one: no record has two fields of one name |
 | `set` | `name: value`. The value is the text written, not an expression, and a field already there has its value replaced |
+| `severity` | a severity, spelled as `min_severity` takes one: the record's severity from here on, whatever it had -- written in the line, or [inferred](#parsing-lines-that-are-not-json) from a status code |
+| `default_severity` | the same, for a record that has none: a severity the line gave, or the agent inferred, stays |
 
-A rule has at least one of `remove`, `rename` and `set`.
+A rule has at least one of `remove`, `rename`, `set`, `severity` and `default_severity`, and
+not both of the last two.
+
+**A severity for the lines that name none.** The agent gives a record a severity only where the
+line says one, or where a status code or a crash says it (see
+[Parsing lines that are not JSON](#parsing-lines-that-are-not-json)); it never takes one from
+the stream, because a great many programs write all they have to stderr -- Go's `log`
+package, klog, Python's default handler -- and every one of those lines would be an error.
+Where a workload is known to use the streams that way, a rule says so:
+
+```yaml
+edit:
+  - match: { namespace: payments, stream: stderr }
+    default_severity: error
+  - match: { namespace: payments, stream: stdout }
+    default_severity: info
+  - match: { where: "status >= 500 || response_code >= 500" }
+    severity: warn        # an upstream's 5xx is not this service failing
+```
+
+The third rule replaces what a status code gave, and the severity an application wrote as
+well: the match decides which records. nginx lifts the code as `status` and Envoy as
+`response_code`. The severity is set after the rule's fields are changed; the rules after it,
+the routes' `min_severity` and `where`, the sinks and the `level` label of the agent's own
+metrics all see the severity the rules left. It is not a field, and is not counted in
+`logagent_fields_edited_total`.
 
 **Every rule that matches is applied, in the order written**, each to the record as the rules
 before it left it. So a rule can test a field an earlier rule set, and a field an earlier rule
@@ -2839,8 +2869,8 @@ swap takes a spare name, `{ a: spare, b: a, spare: b }`.
 **The fields are the ones lifted out of the line** by a parser (see [Parsing](#parsing)), and
 whatever a rule before set. The message, the severity, the timestamp and what the sinks write
 about the pod -- its namespace, its labels,
-[`enrich.fields`](#more-of-a-pod-on-every-record) -- are not fields in this sense and are not
-edited here. With `parse.json.lift_fields: false` there is nothing to edit but what the rules
+[`enrich.fields`](#more-of-a-pod-on-every-record) -- are not fields in this sense, and of them
+only the severity is changed here, by `severity` and `default_severity`. With `parse.json.lift_fields: false` there is nothing to edit but what the rules
 themselves set.
 
 A member the parser takes as the severity, the time or the message -- one of

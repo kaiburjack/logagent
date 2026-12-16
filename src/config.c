@@ -2599,8 +2599,18 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
     yaml_node *remove = yaml_map_get(item, "remove");
     yaml_node *rename = yaml_map_get(item, "rename");
     yaml_node *set    = yaml_map_get(item, "set");
-    if (!remove && !rename && !set) {
-        berr(b, item->line, "%s does nothing: it takes remove, rename or set", path);
+    yaml_node *sev    = yaml_map_get(item, "severity");
+    yaml_node *unset  = yaml_map_get(item, "default_severity");
+    if (!remove && !rename && !set && !sev && !unset) {
+        berr(b, item->line,
+             "%s does nothing: it takes remove, rename, set, severity or default_severity",
+             path);
+        return false;
+    }
+    /* One replaces any severity, the other gives one to a record that has
+     * none: together the second could never apply. */
+    if (sev && unset) {
+        berr(b, unset->line, "%s takes severity or default_severity, not both", path);
         return false;
     }
 
@@ -2742,6 +2752,26 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                                                                                  : 0 }))
                 return false;
         }
+    }
+
+    /* After the fields: what the rule does to the severity does not change
+     * them, and a rule's tests were all asked before any of it was done. */
+    if (sev || unset) {
+        yaml_node   *v = sev ? sev : unset;
+        const char  *s;
+        log_severity to;
+        if (!yaml_as_string(v, &s) || !log_severity_parse(s, strlen(s), &to) ||
+            to == LOG_SEV_UNKNOWN) {
+            berr(b, v->line, "%s.%s is not a severity: \"%s\"", path,
+                 sev ? "severity" : "default_severity",
+                 v->kind == YAML_SCALAR ? v->u.scalar.s : "");
+            return false;
+        }
+        if (!edit_step(b, v->line, path, r,
+                       (cond_insn){ .op    = EDIT_SEVERITY,
+                                    .n     = (uint16_t)to,
+                                    .flags = unset ? EDIT_F_UNSET : 0 }))
+            return false;
     }
 
     if (r->act_count == 0) {

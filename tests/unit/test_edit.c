@@ -203,6 +203,7 @@ static void run(rec *r)
     r->changes =
         g_steps > 1 ? edit_run(g_prog, &in, r->f, PARSE_MAX_FIELDS, &r->plain, &g_trial) : 0;
     r->n           = in.field_count;
+    r->sev         = in.severity;
 }
 
 /* And through the rules as they are written. */
@@ -214,6 +215,7 @@ static void apply(rec *r, fake_pods *pods)
         return;
     r->changes = edit_apply(&g_cfg->edit, &m, &in, r->f, PARSE_MAX_FIELDS, &r->plain);
     r->n       = in.field_count;
+    r->sev     = in.severity;
 }
 
 /* The fields as "key=value key=value", in the order they are in. */
@@ -357,6 +359,183 @@ static void test_a_rule_sees_the_rules_before_it(void)
     put(&a, "code", "500");
     apply(&a, &KNOWN);
     CHECK_STR(shown(&a), "plan=gold");
+}
+
+/* A record with no severity, a record whose severity was inferred or
+ * written: the stream gives the first one, and a status code replaces any.
+ * Both ways of applying the rules give the same. */
+static void test_a_rule_sets_the_severity(void)
+{
+    must_load("edit:\n"
+              "  - match: { stream: stderr }\n"
+              "    default_severity: error\n"
+              "  - match: { stream: stdout }\n"
+              "    default_severity: info\n"
+              "  - match: { field: \"status=5*\" }\n"
+              "    severity: warning\n");
+    program(&KNOWN);
+    CHECK(g_steps > 1);
+    static const struct {
+        log_stream   stream;
+        log_severity sev;
+        const char  *status;
+        log_severity want;
+    } CASES[] = {
+        { LOG_STREAM_STDOUT, LOG_SEV_UNKNOWN, nullptr, LOG_SEV_INFO },
+        { LOG_STREAM_STDERR, LOG_SEV_UNKNOWN, nullptr, LOG_SEV_ERROR },
+        { LOG_STREAM_STDERR, LOG_SEV_DEBUG, nullptr, LOG_SEV_DEBUG },
+        { LOG_STREAM_STDOUT, LOG_SEV_FATAL, "200", LOG_SEV_FATAL },
+        { LOG_STREAM_STDOUT, LOG_SEV_ERROR, "503", LOG_SEV_WARN },
+        { LOG_STREAM_STDERR, LOG_SEV_UNKNOWN, "500", LOG_SEV_WARN },
+        { LOG_STREAM_STDOUT, LOG_SEV_TRACE, "500", LOG_SEV_WARN },
+    };
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        rec r    = saying("m");
+        r.stream = CASES[i].stream;
+        r.sev    = CASES[i].sev;
+        if (CASES[i].status)
+            put(&r, "status", CASES[i].status);
+        rec a = r;
+        run(&r);
+        apply(&a, &KNOWN);
+        CHECK_U64(r.sev, CASES[i].want);
+        CHECK_U64(a.sev, CASES[i].want);
+        /* A severity is not a field: the fields are as they were. */
+        CHECK_U64(r.changes, 0);
+        CHECK_U64(r.n, CASES[i].status ? 1 : 0);
+    }
+}
+
+/* What a rule made the severity is what the rules after it ask about: a
+ * min_severity, a where that names it, and a test of the stream and the
+ * severity that came before the change is asked again. */
+static void test_a_rule_sees_the_severity_set_before_it(void)
+{
+    must_load("edit:\n"
+              "  - match: { min_severity: warn }\n"
+              "    set: { before: \"1\" }\n"
+              "  - match: { stream: stderr }\n"
+              "    default_severity: error\n"
+              "  - match: { field: \"status=503\" }\n"
+              "    severity: debug\n"
+              "  - match: { min_severity: warn }\n"
+              "    set: { loud: \"1\" }\n"
+              "  - match: { where: \"severity = debug\" }\n"
+              "    set: { quiet: \"1\" }\n");
+    program(&KNOWN);
+    static const struct {
+        log_stream   stream;
+        log_severity sev;
+        const char  *status;
+        const char  *want;
+    } CASES[] = {
+        { LOG_STREAM_STDERR, LOG_SEV_UNKNOWN, nullptr, "loud=1" },
+        { LOG_STREAM_STDOUT, LOG_SEV_UNKNOWN, nullptr, "" },
+        { LOG_STREAM_STDERR, LOG_SEV_ERROR, nullptr, "before=1 loud=1" },
+        { LOG_STREAM_STDERR, LOG_SEV_ERROR, "503", "status=503 before=1 quiet=1" },
+        { LOG_STREAM_STDERR, LOG_SEV_UNKNOWN, "503", "status=503 quiet=1" },
+        { LOG_STREAM_STDOUT, LOG_SEV_DEBUG, nullptr, "quiet=1" },
+    };
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        rec r    = saying("m");
+        r.stream = CASES[i].stream;
+        r.sev    = CASES[i].sev;
+        if (CASES[i].status)
+            put(&r, "status", CASES[i].status);
+        rec a = r;
+        run(&r);
+        apply(&a, &KNOWN);
+        CHECK_STR(shown(&r), CASES[i].want);
+        CHECK_STR(shown(&a), CASES[i].want);
+    }
+}
+
+/* A change the severity is known to have had already is no step: after a
+ * default for every record there is no record without one, and a second
+ * default does nothing; nor does setting the one a record is known to
+ * have. */
+static void test_a_severity_known_is_not_set_again(void)
+{
+    must_load("edit:\n"
+              "  - default_severity: info\n"
+              "  - default_severity: error\n"
+              "  - match: { stream: stderr }\n"
+              "    severity: notice\n"
+              "  - match: { stream: stderr }\n"
+              "    severity: notice\n");
+    program(&KNOWN);
+    unsigned sets = 0;
+    for (uint16_t i = 0, n = steps_run(); i < n; i++)
+        sets += STEP(i).op == EDIT_SEVERITY;
+    CHECK_U64(sets, 2);
+    rec r = saying("m");
+    r.sev = LOG_SEV_UNKNOWN;
+    run(&r);
+    CHECK_U64(r.sev, LOG_SEV_INFO);
+    r        = saying("m");
+    r.sev    = LOG_SEV_UNKNOWN;
+    r.stream = LOG_STREAM_STDERR;
+    run(&r);
+    CHECK_U64(r.sev, LOG_SEV_NOTICE);
+}
+
+/* The severity is the stream's in a rule of only that: the program asks
+ * nothing of the fields of a record for it. */
+static void test_a_severity_alone_reads_no_field(void)
+{
+    must_load("edit:\n"
+              "  - match: { stream: stderr }\n"
+              "    default_severity: error\n");
+    program(&KNOWN);
+    rec r    = saying("m");
+    r.sev    = LOG_SEV_UNKNOWN;
+    r.stream = LOG_STREAM_STDERR;
+    put(&r, "a", "1");
+    run(&r);
+    CHECK_U64(r.sev, LOG_SEV_ERROR);
+    CHECK_STR(shown(&r), "a=1");
+    rec o = saying("m");
+    o.sev = LOG_SEV_UNKNOWN;
+    run(&o);
+    CHECK_U64(o.sev, LOG_SEV_UNKNOWN);
+}
+
+/* The severity a rule sets is no field of the record: its program is of
+ * one shape whichever it sets. */
+static void test_a_severity_is_no_fields(void)
+{
+    static const char *const SEVS[] = { "trace", "debug", "info",  "notice",
+                                        "warn",  "error", "fatal" };
+    static const char *const RULES[] = {
+        "edit:\n  - match:\n      where: '(label.other = x || field[\"odd key\"] || !code || "
+        "code = *)'\n    default_severity: ",
+        "edit:\n  - match:\n      field: \"name=200\"\n      where: 'user != zed'\n"
+        "    severity: ",
+    };
+    for (size_t r = 0; r < _Countof(RULES); r++) {
+        cond_insn first[64];
+        uint16_t  first_steps = 0;
+        for (size_t v = 0; v < _Countof(SEVS); v++) {
+            char text[512];
+            snprintf(text, sizeof(text), "%s%s\n", RULES[r], SEVS[v]);
+            must_load(text);
+            program(&KNOWN);
+            CHECK(g_steps > 1 && g_steps <= _Countof(first));
+            if (g_steps <= 1 || g_steps > _Countof(first))
+                return;
+            if (!v) {
+                first_steps = g_steps;
+                memcpy(first, g_prog, g_steps * sizeof(*first));
+                continue;
+            }
+            CHECK_U64(g_steps, first_steps);
+            for (uint16_t i = 0; i < g_steps && i < first_steps; i++) {
+                const cond_insn *a = &first[i], *b = &g_prog[i];
+                CHECK(a->op == b->op && a->yes == b->yes && a->no == b->no &&
+                      (a->op == EDIT_SEVERITY || a->n == b->n));
+            }
+        }
+    }
 }
 
 static void test_names_that_are_not_plain(void)
@@ -661,6 +840,7 @@ static void test_refused(void)
 {
     refused("edit: nope\n", "edit must be");
     refused("edit:\n  - match: { namespace: a }\n", "does nothing");
+    refused("edit:\n  - match: { namespace: a }\n", "default_severity");
     refused("edit:\n  - remove: []\n", "does nothing");
     refused("edit:\n  - remove: [\"\"]\n", "name of a field");
     refused("edit:\n  - remove: a\n", "remove must be");
@@ -671,6 +851,12 @@ static void test_refused(void)
     refused("edit:\n  - set: { \"a\\tb\": c }\n", "cannot name a field");
     refused("edit:\n  - remove: [a]\n    delete: [b]\n", "delete");
     refused("edit:\n  - match: { where: \"a ==\" }\n    remove: [a]\n", "where");
+    refused("edit:\n  - severity: loud\n", "is not a severity");
+    refused("edit:\n  - default_severity: [info]\n", "is not a severity");
+    refused("edit:\n  - severity: \"\"\n", "is not a severity");
+    refused("edit:\n  - severity: info\n    default_severity: info\n", "not both");
+    CHECK(load("edit:\n  - severity: WARNING\n"));
+    CHECK(load("edit:\n  - match: { stream: stdout }\n    default_severity: info\n"));
 
     /* A value no longer than a lifted one is let be. */
     char text[4096], big[2049];
@@ -1120,6 +1306,7 @@ static void listed(void)
         [COND_FIELD_GLOB] = "glob",  [COND_FIELD_ORDER] = "order",   [COND_FIELD_IS] = "is",
         [COND_FIELD_BEGINS] = "begins", [COND_FIELD_AMONG] = "among", [EDIT_REMOVE] = "remove",
         [EDIT_REMOVE_GLOB] = "remove-glob", [EDIT_RENAME] = "rename", [EDIT_SET] = "set",
+        [EDIT_SEVERITY] = "severity",
         [EDIT_REMOVE_KEYS] = "remove-keys", [EDIT_END] = "end",      [EDIT_HEAD] = "head",
         [EDIT_TAKE] = "take",          [EDIT_PICK] = "pick",
     };
@@ -1589,6 +1776,8 @@ static size_t rule(char *out, size_t cap)
     static const char *const SETS[]       = { "team: a", "code: \"200\"", "\"Odd Name\": v",
                                               "status: \"\"", "x_c: c", "user: zed",
                                               "latency: \"150\"" };
+    static const char *const SEVERITIES[] = { "trace", "info", "notice", "warn", "error",
+                                              "fatal" };
 
     size_t at = matching(out, cap);
 
@@ -1606,6 +1795,11 @@ static size_t rule(char *out, size_t cap)
     }
     if (!rnd(2)) {
         at += (size_t)snprintf(out + at, cap - at, "    rename: { %s }\n", PICK(RENAMES));
+        acts++;
+    }
+    if (!rnd(5)) {
+        at += (size_t)snprintf(out + at, cap - at, "    %sseverity: %s\n",
+                               rnd(2) ? "default_" : "", PICK(SEVERITIES));
         acts++;
     }
     if (!acts || !rnd(2))
@@ -1646,7 +1840,7 @@ static rec saying_at_random(void)
 
 static bool same(const rec *a, const rec *b)
 {
-    if (a->n != b->n || a->changes != b->changes || a->plain != b->plain)
+    if (a->n != b->n || a->changes != b->changes || a->plain != b->plain || a->sev != b->sev)
         return false;
     for (uint32_t i = 0; i < a->n; i++)
         if (a->f[i].key_len != b->f[i].key_len || a->f[i].val_len != b->f[i].val_len ||
@@ -3040,6 +3234,63 @@ static const char *both(rec r, uint32_t *changes)
     return shown(&a);
 }
 
+/* A severity set on the way leaves the first field to be looked for alone,
+ * as without it: before the field is asked about, for some records or for
+ * every one, or after, on the way to the end. A rule giving the lines that
+ * name none a severity, ahead of every other, costs the rules after it
+ * nothing of that. */
+static void test_a_severity_set_first_keeps_the_first_field_alone(void)
+{
+    static const char *const SETS[] = {
+        "edit:\n"
+        "  - match: { stream: stderr }\n"
+        "    default_severity: error\n"
+        "  - match: { field: \"level=error\" }\n"
+        "    set: { x: \"1\" }\n",
+        "edit:\n"
+        "  - default_severity: error\n"
+        "  - match: { field: \"level=error\" }\n"
+        "    set: { x: \"1\" }\n",
+        "edit:\n"
+        "  - match: { field: \"level=error\" }\n"
+        "    set: { x: \"1\" }\n"
+        "  - default_severity: error\n",
+    };
+    for (size_t k = 0; k < _Countof(SETS); k++) {
+        must_load(SETS[k]);
+        program(&KNOWN);
+
+        rec settled = saying("m"), unsettled = saying("m");
+        settled.stream = unsettled.stream = LOG_STREAM_STDERR;
+        settled.sev = unsettled.sev = LOG_SEV_UNKNOWN;
+        put(&settled, "a", "1");
+        put(&settled, "level", "info");
+        put(&unsettled, "a", "1");
+        put(&unsettled, "level", "error");
+
+        /* A record the look does not settle counts against it, */
+        g_trial = 0;
+        for (unsigned i = 1; i <= 3; i++) {
+            CHECK_STR(both(unsettled, nullptr), "a=1 level=error x=1");
+            CHECK_U64(g_trial, i);
+        }
+        /* one it settles for it; */
+        CHECK_STR(both(settled, nullptr), "a=1 level=info");
+        CHECK_U64(g_trial, 1);
+        /* and the severity is set, settled or not. */
+        rec a = settled, b = unsettled;
+        run(&a);
+        run(&b);
+        CHECK_U64(a.sev, LOG_SEV_ERROR);
+        CHECK_U64(b.sev, LOG_SEV_ERROR);
+        rec out = settled;
+        out.stream = LOG_STREAM_STDOUT;
+        run(&out);
+        CHECK_U64(out.sev, k ? LOG_SEV_ERROR : LOG_SEV_UNKNOWN);
+    }
+    g_trial = 0;
+}
+
 /* The kinds of lookup the program made last has for the lengths of its
  * keys, a bit a kind. */
 static unsigned lookups(void)
@@ -3588,6 +3839,14 @@ void suite_edit(void)
     test_run("edit/a-pod-not-known-yet", test_a_pod_not_known_yet);
     test_run("edit/the-pod-is-asked-once", test_the_pod_is_asked_once);
     test_run("edit/refused", test_refused);
+    test_run("edit/a-rule-sets-the-severity", test_a_rule_sets_the_severity);
+    test_run("edit/a-rule-sees-the-severity-set-before-it",
+             test_a_rule_sees_the_severity_set_before_it);
+    test_run("edit/a-severity-known-is-not-set-again", test_a_severity_known_is_not_set_again);
+    test_run("edit/a-severity-alone-reads-no-field", test_a_severity_alone_reads_no_field);
+    test_run("edit/a-severity-is-no-fields", test_a_severity_is_no_fields);
+    test_run("edit/a-severity-set-first-keeps-the-first-field-alone",
+             test_a_severity_set_first_keeps_the_first_field_alone);
     test_run("edit/rules-that-cannot-do-what-they-say", test_rules_that_cannot_do_what_they_say);
     test_run("edit/a-set-always-finds-room", test_a_set_always_finds_room);
     test_run("edit/needs-the-pods", test_needs_the_pods);

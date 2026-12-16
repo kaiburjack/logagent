@@ -311,6 +311,23 @@ static void value_of(const cond_insn *s, const char **val, uint32_t *len)
     }
 }
 
+/* The streams and severities a record can be of after the EDIT_SEVERITY
+ * `s`, from those it could be of before: of each stream, the severities the
+ * step replaces become the one it sets. */
+static uint16_t severity_bits(uint16_t bits, const cond_insn *s)
+{
+    uint16_t out = bits;
+    for (unsigned i = 0; i < 2; i++) {
+        const log_stream st   = i ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT;
+        const unsigned   none = cond_bit(st, LOG_SEV_UNKNOWN);
+        const uint16_t   from = (s->flags & EDIT_F_UNSET) ? (uint16_t)(1u << none)
+                                                          : (uint16_t)(0xFFu << none);
+        if (bits & from)
+            out = (uint16_t)((out & ~from) | 1u << cond_bit(st, (log_severity)s->n));
+    }
+    return out;
+}
+
 static uint16_t key_of(const cond_insn *s)
 {
     return cond_asks_fields(s->op) ? s->n : THE_MESSAGE;
@@ -330,6 +347,9 @@ static uint16_t way(const cond_insn *prog, const cond_insn *keys, const cond_ins
     if (s->op >= COND_ACTS) {
         if (s->op == EDIT_REMOVE_GLOB)
             return (s->flags & EDIT_F_SKIP) ? s->no : 0;
+        /* A severity every record that comes here has already. */
+        if (s->op == EDIT_SEVERITY)
+            return severity_bits(k->bits, s) == k->bits ? s->no : 0;
         if (s->op != EDIT_REMOVE && s->op != EDIT_RENAME)
             return 0;
         if ((s->op == EDIT_REMOVE && (s->flags & EDIT_F_SKIP)) ||
@@ -450,6 +470,9 @@ static void after_act(known *k, const cond_insn *s, uint16_t at, const cond_insn
     }
     case EDIT_SET:
         settle(k, s->n, F_IS, at);
+        break;
+    case EDIT_SEVERITY:
+        k->bits = severity_bits(k->bits, s);
         break;
     default:
         break;
@@ -695,7 +718,7 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
     for (uint16_t u = 1; u < last; u++) {
         const cond_insn *s = &prog[u];
         if (s->op == COND_BITS || s->op == EDIT_REMOVE_GLOB || s->op == EDIT_TAKE ||
-            s->op == EDIT_PICK)
+            s->op == EDIT_PICK || s->op == EDIT_SEVERITY)
             continue;
         uint16_t slot = s->op >= COND_ACTS || cond_asks_fields(s->op) ? s->n : key_count;
         if (tail[slot])
@@ -1793,14 +1816,16 @@ static bool looked_at(looking *l, uint32_t u)
 
 /* Whether a record can come from the step `u` to the end -- or to a rule
  * that takes it, which is one -- with nothing asked of it on the way but
- * its stream, its severity, its message and its field under `key`. The
- * values of a COND_FIELD_AMONG are not followed: a value that is none of
- * them is. */
+ * its stream, its severity, its message and its field under `key`, and
+ * nothing done to it but its severity set. The values of a
+ * COND_FIELD_AMONG are not followed: a value that is none of them is. */
 static bool ends_on(looking *l, uint32_t u, unsigned key)
 {
     const cond_insn *s = &l->prog[u];
     if (s->op == EDIT_END || s->op == EDIT_TAKE)
         return true;
+    if (s->op == EDIT_SEVERITY)
+        return !looked_at(l, u) && ends_on(l, s->no, key);
     if (s->op >= COND_ACTS || (cond_asks_fields(s->op) && s->n != key) || looked_at(l, u))
         return false;
     if (s->op != COND_FIELD_AMONG && ends_on(l, s->yes, key))
@@ -1809,10 +1834,16 @@ static bool ends_on(looking *l, uint32_t u, unsigned key)
 }
 
 /* The tests of a field a record can come to first, from `u` on, are marked
- * where the field's own tests can end the program. */
+ * where the field's own tests can end the program. A severity set on the
+ * way is set before any field is looked for (run()). */
 static void first_marked(looking *l, uint32_t u)
 {
     cond_insn *s = &l->prog[u];
+    if (s->op == EDIT_SEVERITY) {
+        if (!looked_at(l, u))
+            first_marked(l, s->no);
+        return;
+    }
     if (s->op >= COND_ACTS)
         return;
     if (cond_asks_fields(s->op)) {
@@ -1993,7 +2024,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
     for (uint32_t i = 1; i + 1 < len; i++) {
         cond_insn *s   = &w->prog[i];
         uint16_t   key = 0;
-        if (s->op == EDIT_TAKE || s->op == EDIT_PICK)
+        if (s->op == EDIT_TAKE || s->op == EDIT_PICK || s->op == EDIT_SEVERITY)
             continue;
         if (s->op >= COND_ACTS ? s->op != EDIT_REMOVE_GLOB : cond_asks_fields(s->op)) {
             key = key_number(w, &ck, s->key, s->n);
@@ -2395,11 +2426,12 @@ static constexpr unsigned TRIAL_REST = 64;
         [COND_FIELD_AMONG] = &&among,   [EDIT_REMOVE] = &&remove,
         [EDIT_REMOVE_GLOB] = &&remove_glob, [EDIT_RENAME] = &&rename,
         [EDIT_SET] = &&set,             [EDIT_REMOVE_KEYS] = &&remove_keys,
+        [EDIT_SEVERITY] = &&severity,
         [EDIT_TAKE] = &&end, [EDIT_PICK] = &&end,            [EDIT_END] = &&end,
         [EDIT_HEAD] = &&end,
     };
 
-    const unsigned bit     = cond_bit(in->stream, in->severity);
+    unsigned       bit     = cond_bit(in->stream, in->severity); /* as a step leaves it */
     const unsigned head    = prog[0].flags;
     uint32_t       count   = in->field_count;
     uint32_t       changes = 0;
@@ -2413,6 +2445,14 @@ static constexpr unsigned TRIAL_REST = 64;
     double   num    = 0;
     uint8_t  at[COND_KEYS_MAX];
 
+/* The severity the step `s` sets, where it does. */
+#define SEVERITY()                                                        \
+    do {                                                                  \
+        if (!(s->flags & EDIT_F_UNSET) || in->severity == LOG_SEV_UNKNOWN) { \
+            in->severity = (log_severity)s->n;                            \
+            bit          = cond_bit(in->stream, in->severity);            \
+        }                                                                 \
+    } while (0)
 /* On to the step `to`; and to the one a test names for its answer. */
 #define GO(to)            \
     do {                  \
@@ -2506,6 +2546,11 @@ static constexpr unsigned TRIAL_REST = 64;
                     continue;
                 }
                 break;
+            case EDIT_SEVERITY:
+                /* No field is read for it. */
+                SEVERITY();
+                s = &prog[s->no];
+                continue;
             case EDIT_END:
             case EDIT_HEAD:
                 if (alone != COND_NO_KEY)
@@ -2529,6 +2574,9 @@ pass:
 
 bits:
     WAY((s->n >> bit) & 1u);
+severity:
+    SEVERITY();
+    GO(s->no);
 msg_is:
     WAY(in->msg_len == s->len && mem_eq(in->msg, s->arg, s->len));
 msg_begins:
@@ -2687,6 +2735,7 @@ end:
 #undef GO
 #undef WAY
 #undef TAKE_OUT
+#undef SEVERITY
 }
 
 uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uint32_t cap,
@@ -3194,6 +3243,10 @@ static void act(plainly *e, const cond_insn *s)
         e->changes++;
         break;
     }
+    case EDIT_SEVERITY:
+        if (!(s->flags & EDIT_F_UNSET) || e->in->severity == LOG_SEV_UNKNOWN)
+            e->in->severity = (log_severity)s->n;
+        break;
     default:
         break;
     }

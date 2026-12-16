@@ -1597,6 +1597,8 @@ bool pipeline_emit(void *ud, const entry *e)
             edited = edit_apply(&p->cfg->edit, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
                                 &pl.keys_plain);
         pl.field_count = in.field_count;
+        /* A rule can have set it. */
+        pl.severity = in.severity;
     }
     /* A line nothing was lifted from has its text and nothing else. A field
      * a rule set beside it is not that text written out again, and a sink

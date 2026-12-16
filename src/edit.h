@@ -5,11 +5,15 @@
  *         remove: [card_hint, "debug_*"]
  *         rename: { usr: user }
  *         set:    { team: payments }
+ *       - match: { stream: stderr }
+ *         default_severity: error
  *
  * A list of rules, each a match block and what to do to the fields of a
- * record that meets it. Every rule that is met is applied, in the order
- * they are written, each to the record as the ones before left it; within a
- * rule the fields are removed first, then renamed, then set.
+ * record that meets it, and to its severity. Every rule that is met is
+ * applied, in the order they are written, each to the record as the ones
+ * before left it; within a rule the fields are removed first, then renamed,
+ * then set, and the severity set last: `severity` replaces the record's,
+ * `default_severity` gives one to a record that has none.
  *
  * The fields are the ones lifted out of the line, and the ones a rule
  * before set: what the sinks write of the pod -- its namespace, its labels,
@@ -56,6 +60,8 @@ enum : uint8_t {
     EDIT_REMOVE_GLOB,        /* every field whose key matches `arg`, a glob_plan */
     EDIT_RENAME,             /* the field under the key to `arg`, an edit_text: key `yes` */
     EDIT_SET,                /* the key to `arg`, an edit_text */
+    EDIT_SEVERITY,           /* the record's severity to `n`; with EDIT_F_UNSET only where
+                              * it has none. No field, and `key` is nullptr */
     EDIT_REMOVE_KEYS,        /* in a program: the fields under `len` keys, numbered from `n` */
     EDIT_PICK,               /* a routing program: on to the first rule the record can be of */
     EDIT_TAKE,               /* a routing program: the record is the rule's numbered `len` */
@@ -66,6 +72,8 @@ enum : uint8_t {
 /* The name the step gives a field is one every sink takes as it is
  * (record_name_is_plain). */
 static constexpr uint8_t EDIT_F_PLAIN = 1u << 0;
+/* An EDIT_SEVERITY for a record that has no severity: default_severity. */
+static constexpr uint8_t EDIT_F_UNSET = 1u << 5;
 
 typedef struct {
     const char *s;

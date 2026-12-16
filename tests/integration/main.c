@@ -3159,6 +3159,76 @@ static void scenario_json_a_restamp_is_counted_once(void)
     env_done(&e);
 }
 
+/* A level for the lines that name none, by the stream they were written
+ * to; and one in place of the level a status code gave. The routes see the
+ * level the rules left: a min_severity route takes the stderr line, and not
+ * the 503 that a rule made a warning. */
+static void scenario_edit_rules_set_the_severity(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    char  alarms[PATH_MAX];
+    snprintf(alarms, sizeof(alarms), "%s/alarms.ndjson", e.root);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: \"%s\" }\n"
+               "  - { name: alarms, type: stdout, path: \"%s\" }\n"
+               "edit:\n"
+               "  - match: { stream: stderr }\n"
+               "    default_severity: error\n"
+               "  - match: { stream: stdout }\n"
+               "    default_severity: info\n"
+               "  - match: { field: \"status=5*\" }\n"
+               "    severity: warn\n"
+               "routes:\n"
+               "  - { match: { min_severity: error }, sinks: [file, alarms] }\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out, alarms);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "plain on stdout");
+    it_append_cri(log, TS, "stderr", "F", "plain on stderr");
+    it_append_cri(log, TS, "stderr", "F", "{\"level\":\"debug\",\"msg\":\"chatty on stderr\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"upstream failed\",\"status\":503}");
+
+    if (expect_lines(&e, 4, 5000)) {
+        it_wait_settled(e.out, 300, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        static const struct {
+            const char *msg, *sev;
+        } WANT[] = {
+            { "plain on stdout", "INFO" },
+            { "plain on stderr", "ERROR" },
+            { "chatty on stderr", "DEBUG" },
+            { "upstream failed", "WARNING" },
+        };
+        for (size_t i = 0; i < _Countof(WANT); i++) {
+            const char *rec = find_message(&l, WANT[i].msg);
+            CHECK(rec != nullptr);
+            if (!rec)
+                continue;
+            char *sev = it_json_str(rec, "severity");
+            CHECK_STR(sev, WANT[i].sev);
+            free(sev);
+        }
+        it_free_lines(&l);
+
+        it_lines a = it_read_lines(alarms);
+        CHECK_U64(a.count, 1);
+        CHECK(find_message(&a, "plain on stderr") != nullptr);
+        it_free_lines(&a);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_json_lifting(void)
 {
     env e;
@@ -37706,6 +37776,7 @@ int main(int argc, char **argv)
     test_run("a rescan allocates nothing", scenario_a_rescan_allocates_nothing);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
+    test_run("edit rules set the severity", scenario_edit_rules_set_the_severity);
     test_run("JSON: an implausible time is not believed",
              scenario_json_an_implausible_time_is_not_believed);
     test_run("json: a restamp is counted once", scenario_json_a_restamp_is_counted_once);
