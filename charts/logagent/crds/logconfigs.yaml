@@ -19,8 +19,9 @@
 #
 # What a LogConfig may say is exactly the per-application surface: where
 # records go (naming sinks the platform defined -- a team cannot invent an
-# endpoint), whether a container's files are read at all, how lines are joined
-# into records, and which text parser applies. Sink definitions, credentials,
+# endpoint), what is done to the records' fields and severity, whether a
+# container's files are read at all, how lines are joined into records, and
+# which text parser applies. Sink definitions, credentials,
 # buffers and limits stay in the platform's ConfigMap on purpose.
 #
 # The schema here is the first line of defence, not the authority: the control
@@ -160,6 +161,81 @@ spec:
                       action:
                         type: string
                         enum: [drop]
+
+                # What is done to the selected pods' records before they are
+                # routed: fields removed, renamed or set, and the severity.
+                # Every rule that matches applies, in order, each to the
+                # record as the rules before left it -- the ConfigMap's edit
+                # rules first, then the cluster tier's, the namespace's and
+                # the application's, so the most specific resource has the
+                # last word on its own records.
+                edit:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    x-kubernetes-validations:
+                      - rule: "has(self.remove) || has(self.rename) || has(self.set) || has(self.severity) || has(self.defaultSeverity)"
+                        message: "each edit rule removes, renames or sets fields, or sets the severity"
+                      - rule: "!(has(self.severity) && has(self.defaultSeverity))"
+                        message: "severity replaces any severity, defaultSeverity gives one to a record that has none: not both"
+                    properties:
+                      match:
+                        type: object
+                        properties:
+                          container:
+                            type: string
+                            minLength: 1
+                            maxLength: 256
+                          stream:
+                            type: string
+                            enum: [stdout, stderr]
+                          minSeverity:
+                            type: string
+                            enum: [trace, debug, info, notice, warn, error, fatal]
+                          message:
+                            type: string
+                            minLength: 1
+                            maxLength: 256
+                          field:
+                            type: string
+                            minLength: 1
+                            maxLength: 256
+                          where:
+                            type: string
+                            minLength: 1
+                            maxLength: 1024
+                      # Names of fields, or globs over names.
+                      remove:
+                        type: array
+                        maxItems: 32
+                        items:
+                          type: string
+                          minLength: 1
+                          maxLength: 128
+                      # old: new
+                      rename:
+                        type: object
+                        maxProperties: 32
+                        additionalProperties:
+                          type: string
+                          minLength: 1
+                          maxLength: 128
+                      # name: value, the text written
+                      set:
+                        type: object
+                        maxProperties: 32
+                        additionalProperties:
+                          type: string
+                          maxLength: 256
+                      # The record's severity, whatever it had.
+                      severity:
+                        type: string
+                        enum: [trace, debug, info, notice, warn, error, fatal]
+                      # The record's severity where it has none.
+                      defaultSeverity:
+                        type: string
+                        enum: [trace, debug, info, notice, warn, error, fatal]
 
                 # Whether files are read at all. `default: false` reads
                 # nothing from the matched pods; `exclude` names containers

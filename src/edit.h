@@ -86,6 +86,9 @@ typedef struct {
     cond_insn *acts;
     uint16_t   act_count;
     int        line; /* where it was written, for diagnostics */
+    /* The LogConfig resource it came from, "namespace/name"; nullptr for
+     * the ConfigMap's. */
+    const char *origin;
 } edit_rule;
 
 typedef struct {

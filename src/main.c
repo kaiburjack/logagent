@@ -260,7 +260,7 @@ struct agent {
         /* Whether the document last given is out of force: the overrides,
          * and the LogConfig document. See document_given(). */
         metric *document_refused[2];
-        metric *logconfig_rules[4]; /* routes, collect, multiline, text */
+        metric *logconfig_rules[5]; /* routes, collect, multiline, text, edit */
         metric *logconfig_errors;
         metric *logconfig_left_out;
         metric *alloc_calls;
@@ -1778,23 +1778,33 @@ static void logconfig_said(agent *a, const config_logconfig *doc)
     metric_set(a->m.logconfig_rules[2], n);
     config_logconfig_text(doc, &n);
     metric_set(a->m.logconfig_rules[3], n);
+    metric_set(a->m.logconfig_rules[4], config_logconfig_edit(doc)->count);
 
     const char *lo_origin[4], *lo_sink[4];
     uint32_t    left_out = config_logconfig_left_out(doc, lo_origin, lo_sink, 4);
     metric_set(a->m.logconfig_left_out, left_out);
     for (uint32_t i = 0; i < left_out && i < 4; i++) {
-        if (lo_origin[i])
+        if (lo_origin[i] && lo_sink[i])
             log_warn("app config: LogConfig %s names sink \"%s\", which this agent does not "
                      "have; its rules are left out",
                      lo_origin[i], lo_sink[i]);
-        else
+        else if (lo_origin[i])
+            log_warn("app config: LogConfig %s has edit rules that would give a record more "
+                     "fields than parse.json.max_fields leaves room for, or set a value longer "
+                     "than parse.json.max_field_bytes; its rules are left out",
+                     lo_origin[i]);
+        else if (lo_sink[i])
             log_warn("app config: a route names sink \"%s\", which this agent does not have, "
                      "and is left out",
                      lo_sink[i]);
+        else
+            log_warn("app config: an edit rule would give a record more fields than "
+                     "parse.json.max_fields leaves room for, or set a value longer than "
+                     "parse.json.max_field_bytes, and is left out");
     }
     if (left_out > 4)
         log_warn("app config: %u more LogConfig(s) left out for naming a sink this agent "
-                 "does not have",
+                 "does not have, or for edit rules a record has no room for",
                  left_out - 4);
 
     uint32_t total = config_logconfig_rule_count(doc);
@@ -3426,6 +3436,7 @@ static void register_metrics(agent *a)
         a->m.logconfig_rules[1] = metrics_series(lcr, "collect");
         a->m.logconfig_rules[2] = metrics_series(lcr, "multiline");
         a->m.logconfig_rules[3] = metrics_series(lcr, "text");
+        a->m.logconfig_rules[4] = metrics_series(lcr, "edit");
         a->m.logconfig_errors   = metrics_series(
             metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
                            "LogConfig documents this agent could not apply.", nullptr),
@@ -3433,7 +3444,8 @@ static void register_metrics(agent *a)
         a->m.logconfig_left_out = metrics_series(
             metrics_define("logagent_logconfig_resources_left_out", METRIC_GAUGE,
                            "LogConfig resources this agent leaves out of the document in force, "
-                           "each for naming a sink it does not have.",
+                           "each for naming a sink it does not have or for edit rules a record "
+                           "has no room for.",
                            nullptr),
             nullptr);
     }

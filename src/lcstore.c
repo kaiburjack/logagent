@@ -58,8 +58,8 @@ typedef struct lc_entry {
     bool        has_selector;
 
     /* The compiled fragments: ready-to-concatenate YAML list entries. */
-    char    *frag_routes, *frag_collect, *frag_multiline, *frag_text;
-    uint32_t n_routes, n_collect, n_multiline, n_text;
+    char    *frag_routes, *frag_collect, *frag_multiline, *frag_text, *frag_edit;
+    uint32_t n_routes, n_collect, n_multiline, n_text, n_edit;
 
     char   **sinks; /* the sink names the routes use, for the evidence check */
     uint32_t n_sinks;
@@ -165,8 +165,8 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
     vsnprintf(e->message, sizeof(e->message), fmt, ap);
     va_end(ap);
     /* A rejected resource contributes nothing, whatever was built so far. */
-    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = nullptr;
-    e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = e->frag_edit = nullptr;
+    e->n_routes = e->n_collect = e->n_multiline = e->n_text = e->n_edit = 0;
     e->n_sinks  = 0;
 }
 
@@ -272,6 +272,34 @@ static bool valid_where(jstr s, char *err, size_t errcap)
     bool ok = expr_parse(&a, s.s, s.len, err, errcap) != nullptr;
     arena_free(&a);
     return ok;
+}
+
+/* A field's name, as an edit rule names one: 1 to PARSE_MAX_KEY_BYTES bytes
+ * with no control character, which is what the agents take (config.c). */
+static bool valid_field_name(jstr s)
+{
+    if (!s.s || s.len == 0 || s.len > (size_t)PARSE_MAX_KEY_BYTES)
+        return false;
+    for (size_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.s[i];
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    }
+    return true;
+}
+
+/* A value an edit rule sets: up to 256 bytes, none of them a control
+ * character, and it may be empty. */
+static bool valid_set_value(const json_value *v)
+{
+    if (!v || v->kind != JSON_STRING || v->u.str.len > 256)
+        return false;
+    for (size_t i = 0; i < v->u.str.len; i++) {
+        unsigned char c = (unsigned char)v->u.str.s[i];
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    }
+    return true;
 }
 
 static bool safe_scalar(jstr s)
@@ -445,6 +473,206 @@ static char *selector_where(lc_entry *e, const json_value *ml, const json_value 
     return out;
 }
 
+/* A rule's match block, as routes[] and edit[] spell it. */
+typedef struct {
+    const char *container, *stream, *minsev, *message, *field;
+    const char *where; /* the rule's, narrowed by the selector; or the selector's */
+} lc_match;
+
+/* Each constraint checked, and the rule's where narrowed by the resource's
+ * selector `sel`, since both have to hold. `what` names the rule in the
+ * verdict ("routes[3]"). A constraint that is not one rejects the entry;
+ * -1 only out of memory. */
+static int parse_match(lc_entry *e, const json_value *match, const char *what, const char *sel,
+                       lc_match *m)
+{
+    *m = (lc_match){ .where = sel };
+    jstr js;
+    js = jstr_of(json_object_get(match, "message"));
+    if (js.s) {
+        if (!safe_scalar(js)) {
+            entry_reject(e, "InvalidValue", "%s.match.message", what);
+            return 0;
+        }
+        /* Checked, like collect.exclude below and for the same reason:
+         * put_head() writes no line for a null constraint, and a rule that
+         * loses one matches more than it was asked to -- a drop rule that
+         * loses its container drops the namespace, and a cluster-tier one
+         * drops everything. */
+        if (!(m->message = astrndup(e, js)))
+            return -1;
+    }
+    js = jstr_of(json_object_get(match, "container"));
+    if (js.s) {
+        if (!safe_scalar(js)) {
+            entry_reject(e, "InvalidValue", "%s.match.container", what);
+            return 0;
+        }
+        if (!(m->container = astrndup(e, js)))
+            return -1;
+    }
+    js = jstr_of(json_object_get(match, "stream"));
+    if (js.s) {
+        if (!(JSTR_IS(js, "stdout") || JSTR_IS(js, "stderr"))) {
+            entry_reject(e, "InvalidValue", "%s.match.stream", what);
+            return 0;
+        }
+        if (!(m->stream = astrndup(e, js)))
+            return -1;
+    }
+    js = jstr_of(json_object_get(match, "minSeverity"));
+    if (js.s) {
+        log_severity sev;
+        char        *c = astrndup(e, js);
+        if (!c)
+            return -1;
+        if (!log_severity_parse(c, strlen(c), &sev)) {
+            entry_reject(e, "InvalidValue", "%s.match.minSeverity", what);
+            return 0;
+        }
+        m->minsev = c;
+    }
+    js = jstr_of(json_object_get(match, "field"));
+    if (js.s) {
+        if (!safe_scalar(js) || !valid_field_condition(js)) {
+            entry_reject(e, "InvalidValue", "%s.match.field", what);
+            return 0;
+        }
+        if (!(m->field = astrndup(e, js)))
+            return -1;
+    }
+    js = jstr_of(json_object_get(match, "where"));
+    if (js.s) {
+        char why[160];
+        if (!valid_where(js, why, sizeof(why))) {
+            entry_reject(e, "InvalidValue", "%s.match.where: %s", what, why);
+            return 0;
+        }
+        buf w  = BUF_INIT;
+        int rc = 0;
+        if (sel && (buf_putc(&w, '(') != 0 || buf_puts(&w, sel) != 0 || buf_puts(&w, ") && (") != 0))
+            rc = -1;
+        if (rc == 0 && (buf_append(&w, js.s, js.len) != 0 || (sel && buf_putc(&w, ')') != 0)))
+            rc = -1;
+        m->where = rc == 0 ? arena_strndup(&e->a, w.p, w.len) : nullptr;
+        buf_free(&w);
+        if (!m->where)
+            return -1;
+    }
+    return 0;
+}
+
+/* The severities as the document spells them, by log_severity. */
+static const char *const LC_SEVERITY[] = {
+    [LOG_SEV_TRACE] = "trace", [LOG_SEV_DEBUG] = "debug", [LOG_SEV_INFO] = "info",
+    [LOG_SEV_NOTICE] = "notice", [LOG_SEV_WARN] = "warn", [LOG_SEV_ERROR] = "error",
+    [LOG_SEV_FATAL] = "fatal",
+};
+
+/* What one edit rule does, after its head: each name and value checked and
+ * quoted. A rule that does nothing, or one whose parts are not what they
+ * should be, rejects the entry; -1 only out of memory. */
+static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *what)
+{
+    const json_value *rm = json_object_get(r, "remove");
+    const json_value *rn = json_object_get(r, "rename");
+    const json_value *st = json_object_get(r, "set");
+    const json_value *sv = json_object_get(r, "severity");
+    const json_value *ds = json_object_get(r, "defaultSeverity");
+    if (!rm && !rn && !st && !sv && !ds) {
+        entry_reject(e, "InvalidEdit",
+                     "%s does nothing: it takes remove, rename, set, severity or defaultSeverity",
+                     what);
+        return 0;
+    }
+    if (sv && ds) {
+        entry_reject(e, "InvalidEdit", "%s takes severity or defaultSeverity, not both", what);
+        return 0;
+    }
+    int rc = 0;
+    if (rm) {
+        if (rm->kind != JSON_ARRAY || rm->u.arr.count == 0 || rm->u.arr.count > 32) {
+            entry_reject(e, "InvalidEdit", "%s.remove must name 1 to 32 fields", what);
+            return 0;
+        }
+        rc |= buf_puts(b, "    remove: [");
+        for (uint32_t k = 0; k < rm->u.arr.count; k++) {
+            jstr  js   = jstr_of(rm->u.arr.items[k]);
+            char *name = valid_field_name(js) ? astrndup(e, js) : nullptr;
+            if (!valid_field_name(js)) {
+                entry_reject(e, "InvalidEdit", "%s.remove[%u] is not a field's name", what, k);
+                return 0;
+            }
+            if (!name)
+                return -1;
+            rc |= k ? buf_puts(b, ", ") : 0;
+            rc |= put_quoted(b, name);
+        }
+        rc |= buf_puts(b, "]\n");
+    }
+    const struct {
+        const json_value *map;
+        const char       *key;
+    } MAPS[] = { { rn, "rename" }, { st, "set" } };
+    for (size_t x = 0; x < _Countof(MAPS); x++) {
+        const json_value *map = MAPS[x].map;
+        if (!map)
+            continue;
+        uint32_t members = 0;
+        for (const json_member *mb = map->kind == JSON_OBJECT ? map->u.obj.first : nullptr; mb;
+             mb = mb->next)
+            members++;
+        if (map->kind != JSON_OBJECT || members == 0 || members > 32) {
+            entry_reject(e, "InvalidEdit", "%s.%s must hold 1 to 32 fields", what, MAPS[x].key);
+            return 0;
+        }
+        rc |= buf_printf(b, "    %s: {", MAPS[x].key);
+        uint32_t k = 0;
+        for (const json_member *mb = map->u.obj.first; mb; mb = mb->next, k++) {
+            jstr name = { mb->key, mb->key_len };
+            bool set  = x == 1;
+            if (!valid_field_name(name)) {
+                entry_reject(e, "InvalidEdit", "%s.%s has a key that is not a field's name", what,
+                             MAPS[x].key);
+                return 0;
+            }
+            if (set ? !valid_set_value(mb->value) : !valid_field_name(jstr_of(mb->value))) {
+                entry_reject(e, "InvalidEdit",
+                             set ? "%s.%s.%.*s must be up to 256 characters, none of them a "
+                                   "control character"
+                                 : "%s.%s.%.*s is not a field's name",
+                             what, MAPS[x].key, (int)(name.len > 64 ? 64 : name.len), name.s);
+                return 0;
+            }
+            char *k_s = astrndup(e, name);
+            char *v_s = arena_strndup(&e->a, mb->value->u.str.s, mb->value->u.str.len);
+            if (!k_s || !v_s)
+                return -1;
+            rc |= k ? buf_puts(b, ", ") : 0;
+            rc |= put_quoted(b, k_s);
+            rc |= buf_puts(b, ": ");
+            rc |= put_quoted(b, v_s);
+        }
+        rc |= buf_puts(b, "}\n");
+    }
+    const json_value *sev = sv ? sv : ds;
+    if (sev) {
+        jstr         js = jstr_of(sev);
+        log_severity to = LOG_SEV_UNKNOWN;
+        char        *c  = js.s ? astrndup(e, js) : nullptr;
+        if (js.s && !c)
+            return -1;
+        if (!c || !log_severity_parse(c, strlen(c), &to) || to == LOG_SEV_UNKNOWN ||
+            (size_t)to >= _Countof(LC_SEVERITY)) {
+            entry_reject(e, "InvalidEdit", "%s.%s is not a severity", what,
+                         sv ? "severity" : "defaultSeverity");
+            return 0;
+        }
+        rc |= buf_printf(b, "    %s: %s\n", sv ? "severity" : "default_severity", LC_SEVERITY[to]);
+    }
+    return rc;
+}
+
 /* Reads one spec into fragments and a verdict. The entry arena was reset by
  * the caller; nothing from the transient watch event survives except copies. */
 static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
@@ -501,97 +729,18 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 break;
             }
 
-            const char *container = nullptr, *stream = nullptr, *minsev = nullptr, *message = nullptr;
-            const char *field = nullptr, *rwhere = nullptr;
-            jstr        js;
-            js = jstr_of(json_object_get(match, "message"));
-            if (js.s) {
-                if (!safe_scalar(js)) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.message", i);
-                    break;
-                }
-                message = astrndup(e, js);
-                /* Checked, like collect.exclude below and for the same
-                 * reason: put_head() writes no line for a null constraint,
-                 * and a rule that loses one matches more than it was asked
-                 * to -- a drop rule that loses its container drops the
-                 * namespace, and a cluster-tier one drops everything. */
-                if (!message) {
-                    rc = -1;
-                    break;
-                }
+            lc_match m = { 0 };
+            char     what[32];
+            snprintf(what, sizeof(what), "routes[%u]", i);
+            if (parse_match(e, match, what, where, &m) != 0) {
+                rc = -1;
+                break;
             }
-            js = jstr_of(json_object_get(match, "container"));
-            if (js.s) {
-                if (!safe_scalar(js)) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.container", i);
-                    break;
-                }
-                container = astrndup(e, js);
-                if (!container) {
-                    rc = -1;
-                    break;
-                }
-            }
-            js = jstr_of(json_object_get(match, "stream"));
-            if (js.s) {
-                if (!(JSTR_IS(js, "stdout") || JSTR_IS(js, "stderr"))) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.stream", i);
-                    break;
-                }
-                stream = astrndup(e, js);
-                if (!stream) {
-                    rc = -1;
-                    break;
-                }
-            }
-            js = jstr_of(json_object_get(match, "minSeverity"));
-            if (js.s) {
-                log_severity sev;
-                char        *c = astrndup(e, js);
-                if (!c || !log_severity_parse(c, strlen(c), &sev)) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.minSeverity", i);
-                    break;
-                }
-                minsev = c;
-            }
-            js = jstr_of(json_object_get(match, "field"));
-            if (js.s) {
-                if (!safe_scalar(js) || !valid_field_condition(js)) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.field", i);
-                    break;
-                }
-                field = astrndup(e, js);
-                if (!field) {
-                    rc = -1;
-                    break;
-                }
-            }
-            js = jstr_of(json_object_get(match, "where"));
-            if (js.s) {
-                char why[160];
-                if (!valid_where(js, why, sizeof(why))) {
-                    entry_reject(e, "InvalidValue", "routes[%u].match.where: %s", i, why);
-                    break;
-                }
-                /* Narrowed by the selector, as every rule of this resource
-                 * is: both have to hold. */
-                buf w = BUF_INIT;
-                if (where && (buf_putc(&w, '(') != 0 || buf_puts(&w, where) != 0 ||
-                              buf_puts(&w, ") && (") != 0))
-                    rc = -1;
-                if (buf_append(&w, js.s, js.len) != 0 || (where && buf_putc(&w, ')') != 0))
-                    rc = -1;
-                rwhere = rc == 0 ? arena_strndup(&e->a, w.p, w.len) : nullptr;
-                buf_free(&w);
-                if (!rwhere) {
-                    rc = -1;
-                    break;
-                }
-            }
-
-            rc |= put_head(&b, e, true, container, stream, minsev, rwhere ? rwhere : where,
-                           message, field);
+            if (!e->accepted)
+                break;
+            jstr js;
+            rc |= put_head(&b, e, true, m.container, m.stream, m.minsev, m.where, m.message,
+                           m.field);
             if (act) {
                 js = jstr_of(act);
                 if (!JSTR_IS(js, "drop")) {
@@ -794,7 +943,55 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     }
     if (e->accepted && rc == 0) {
         e->frag_text = frag_take(e, &b);
+        buf_reset(&b);
     }
+
+    /* edit */
+    const json_value *edit = json_object_get(spec, "edit");
+    if (e->accepted && rc == 0 && edit && edit->kind == JSON_ARRAY) {
+        for (uint32_t i = 0; i < edit->u.arr.count && e->accepted && rc == 0; i++) {
+            const json_value *r = edit->u.arr.items[i];
+            char              what[32];
+            snprintf(what, sizeof(what), "edit[%u]", i);
+            lc_match m = { 0 };
+            if (parse_match(e, json_object_get(r, "match"), what, where, &m) != 0) {
+                rc = -1;
+                break;
+            }
+            if (!e->accepted)
+                break;
+            rc |= put_head(&b, e, false, m.container, m.stream, m.minsev, m.where, m.message,
+                           m.field);
+            if (rc == 0)
+                rc = put_edit_acts(e, &b, r, what);
+            e->n_edit++;
+        }
+    }
+    /* The agents bind the document whole, so a rule of this resource they
+     * would refuse is refused here, with their reason: one team's rule
+     * refused there would be every agent refusing every team's. */
+    if (e->accepted && rc == 0 && b.len) {
+        buf t = BUF_INIT;
+        if (buf_puts(&t, "version: 1\nedit:\n") != 0 || buf_append(&t, b.p, b.len) != 0) {
+            rc = -1;
+        } else {
+            char              why[CONFIG_ERROR_MAX] = { 0 };
+            config_logconfig *d = config_logconfig_parse(nullptr, t.p, t.len, why, sizeof(why));
+            if (!d) {
+                /* Its line is in a document of the resource's rules alone,
+                 * which nobody sees. */
+                const char *at    = why;
+                const char *colon = strstr(why, ": ");
+                if (strncmp(why, "line ", 5) == 0 && colon)
+                    at = colon + 2;
+                entry_reject(e, "InvalidEdit", "%s", at);
+            }
+            config_logconfig_free(d);
+        }
+        buf_free(&t);
+    }
+    if (e->accepted && rc == 0)
+        e->frag_edit = frag_take(e, &b);
 
     buf_free(&b);
     if (rc != 0 && e->accepted)
@@ -996,8 +1193,8 @@ static bool sink_put(void *ud, const json_value *obj)
     e->gen     = gen;
     e->spec_fp = fp;
     arena_reset(&e->a);
-    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = nullptr;
-    e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = e->frag_edit = nullptr;
+    e->n_routes = e->n_collect = e->n_multiline = e->n_text = e->n_edit = 0;
     e->sinks   = nullptr;
     e->n_sinks = 0;
     e->ns      = arena_strdup(&e->a, ns);
@@ -1094,6 +1291,92 @@ static const config *agent_cfg(lcstore *s)
     return s->agent_parsed;
 }
 
+/* The edit section: in the order the rules apply, which is the reverse of
+ * the routes' -- every edit rule that matches applies, and the last word is
+ * the most specific resource's: the cluster tier, then the namespaces',
+ * then the applications', canonical within each. `list` is sorted by band,
+ * lowest first. */
+static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
+{
+    int  rc  = 0;
+    bool any = false;
+    for (uint32_t end = n; end > 0 && rc == 0;) {
+        uint32_t start = end - 1;
+        while (start > 0 && list[start - 1]->band == list[end - 1]->band)
+            start--;
+        for (uint32_t i = start; i < end && rc == 0; i++) {
+            const lc_entry *e = list[i];
+            if (!e->accepted || !e->frag_edit)
+                continue;
+            if (!any) {
+                rc |= buf_puts(out, "edit:\n");
+                any = true;
+            }
+            rc |= buf_puts(out, e->frag_edit);
+        }
+        end = start;
+    }
+    return rc;
+}
+
+/* What the edit rules ask of a record's room, against the agents'
+ * ConfigMap: what they add to one record, with the ConfigMap's own, beside
+ * what a line can have lifted, and how long a value they set is. An agent
+ * leaves out a resource that does not fit by itself (config.c), in the
+ * order the rules apply; here it is told why, and left out for every
+ * agent alike. Asked of the agents' own parser, a few resources at a time,
+ * since that is how many it names. -1 only out of memory. */
+static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
+{
+    static const char head[] = "version: 1\n";
+    for (;;) {
+        buf doc = BUF_INIT;
+        int rc  = buf_puts(&doc, head);
+        rc |= put_edits(&doc, list, n);
+        if (rc != 0) {
+            buf_free(&doc);
+            return -1;
+        }
+        /* No edit rules in force: nothing to ask. */
+        if (doc.len == sizeof(head) - 1) {
+            buf_free(&doc);
+            return 0;
+        }
+        char              err[256] = { 0 };
+        config_logconfig *d        = config_logconfig_parse(acfg, doc.p, doc.len, err, sizeof(err));
+        buf_free(&doc);
+        if (!d) {
+            /* Every resource's rules went through the parser alone: the
+             * round trip in compile() says what is wrong with all of them. */
+            log_debug("logconfigs: the edit rules do not parse against the agents' ConfigMap "
+                      "(%s)",
+                      err);
+            return 0;
+        }
+        const char *origin[16], *sink[16];
+        uint32_t    lo      = config_logconfig_left_out(d, origin, sink, 16);
+        uint32_t    demoted = 0;
+        for (uint32_t k = 0; k < lo && k < 16; k++) {
+            if (sink[k] || !origin[k])
+                continue;
+            for (uint32_t i = 0; i < n; i++) {
+                lc_entry *e = list[i];
+                if (!e->accepted || strcmp(e->origin, origin[k]) != 0)
+                    continue;
+                entry_demote(e, "EditDoesNotFit",
+                             "its edit rules would give a record more fields than the agents' "
+                             "parse.json.max_fields leaves room for, or set a value longer "
+                             "than parse.json.max_field_bytes");
+                demoted++;
+                break;
+            }
+        }
+        config_logconfig_free(d);
+        if (!demoted)
+            return 0;
+    }
+}
+
 static int entry_cmp(const void *pa, const void *pb)
 {
     const lc_entry *a = *(lc_entry *const *)pa;
@@ -1128,6 +1411,7 @@ static void compile(lcstore *s)
         lc_entry *e = list[i];
         if (!e->accepted && (strcmp(e->reason, "DuplicateDefault") == 0 ||
                              strcmp(e->reason, "UnknownSink") == 0 ||
+                             strcmp(e->reason, "EditDoesNotFit") == 0 ||
                              strcmp(e->reason, "Overflow") == 0)) {
             e->accepted = true;
             str_copy(e->reason, sizeof(e->reason), "Accepted");
@@ -1163,6 +1447,10 @@ static void compile(lcstore *s)
             if (config_sink_index(acfg, e->sinks[k]) < 0)
                 entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
+    if (acfg && edits_crowded(acfg, list, n) != 0) {
+        log_error("logconfigs: out of memory compiling the document; keeping the previous one");
+        return;
+    }
 
     /* Ceilings. Whole resources, served by privilege: the cluster tier the
      * platform's operators write first, then the namespace defaults, then
@@ -1171,7 +1459,7 @@ static void compile(lcstore *s)
      * for nothing else: one that comes after it and fits is in force, and
      * each that is left out is told so. The document itself is emitted in
      * canonical order below, which is the order the agents rank it in. */
-    uint32_t routes = 0, collect = 0, mline = 0, text = 0;
+    uint32_t routes = 0, collect = 0, mline = 0, text = 0, edit = 0;
     size_t   bytes  = 0;
     for (uint32_t end = n; end > 0;) {
         /* The list is sorted by band, lowest first: backwards, band by band,
@@ -1186,10 +1474,11 @@ static void compile(lcstore *s)
             size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
                         (e->frag_collect ? strlen(e->frag_collect) : 0) +
                         (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
-                        (e->frag_text ? strlen(e->frag_text) : 0);
+                        (e->frag_text ? strlen(e->frag_text) : 0) +
+                        (e->frag_edit ? strlen(e->frag_edit) : 0);
             if (routes + e->n_routes > LC_MAX_ROUTES || collect + e->n_collect > LC_MAX_SECTION ||
                 mline + e->n_multiline > LC_MAX_SECTION || text + e->n_text > LC_MAX_SECTION ||
-                bytes + fb > LC_DOC_MAX_BYTES) {
+                edit + e->n_edit > LC_MAX_SECTION || bytes + fb > LC_DOC_MAX_BYTES) {
                 entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
                                             "resource is not in force");
                 continue;
@@ -1198,6 +1487,7 @@ static void compile(lcstore *s)
             collect += e->n_collect;
             mline += e->n_multiline;
             text += e->n_text;
+            edit += e->n_edit;
             bytes += fb;
         }
         end = start;
@@ -1206,7 +1496,7 @@ static void compile(lcstore *s)
     /* Emit. Sections appear only when something is in them. */
     buf out = BUF_INIT;
     int rc  = 0;
-    if (routes + collect + mline + text > 0) {
+    if (routes + collect + mline + text + edit > 0) {
         rc |= buf_puts(&out, "version: 1\n");
         const struct {
             const char *key;
@@ -1234,6 +1524,7 @@ static void compile(lcstore *s)
                 rc |= buf_puts(&out, frag);
             }
         }
+        rc |= put_edits(&out, list, n);
     }
     if (rc != 0) {
         log_error("logconfigs: out of memory compiling the document; keeping the previous one");
@@ -1548,7 +1839,7 @@ void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it)
                .accepted = e->accepted,
                .reason   = e->reason,
                .message  = e->message,
-               .rules    = e->n_routes + e->n_collect + e->n_multiline + e->n_text,
+               .rules    = e->n_routes + e->n_collect + e->n_multiline + e->n_text + e->n_edit,
         };
         fn(ud, &it);
     }

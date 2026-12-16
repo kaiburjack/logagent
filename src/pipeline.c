@@ -65,6 +65,15 @@ struct pipeline {
     route_table merged;
     route_rule *merge_buf;
     uint32_t    merge_cap;
+    /* The edit rules in the order they apply, rebuilt with `merged`: the
+     * configuration's, then the LogConfig document's. `edits` is the
+     * configuration's own table where the document has none, or where the
+     * buffer could not be grown -- the ConfigMap's rules alone then, which
+     * the log says. */
+    const edit_table *edits;
+    edit_table        edit_merged;
+    edit_rule        *edit_buf;
+    uint32_t          edit_cap;
     /* Where a file's edit program is made before it is the file's. */
     edit_work   edit_work;
     /* The one program of every file, where no edit rule asks anything of a
@@ -619,7 +628,9 @@ pipeline *pipeline_new(void)
 
     p->edit_rules = metrics_series(
         metrics_define("logagent_edit_rules", METRIC_GAUGE,
-                       "Edit rules in force, from the configuration file.", nullptr),
+                       "Edit rules in force, from the configuration file and the LogConfig "
+                       "document.",
+                       nullptr),
         nullptr);
     p->edit_programs = metrics_series(
         metrics_define("logagent_edit_programs_built_total", METRIC_COUNTER,
@@ -704,6 +715,7 @@ void pipeline_free(pipeline *p)
     buf_free(&p->rendered);
     buf_free(&p->redacted);
     free(p->merge_buf);
+    free(p->edit_buf);
     edit_work_free(&p->edit_work);
     free(p->edit_common);
     free(p->route_common);
@@ -717,7 +729,6 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->cfg        = cfg;
     p->sinks      = sinks;
     p->sink_count = sink_count;
-    metric_set(p->edit_rules, cfg->edit.count);
 
     /* Whether any configured text rule reads pod metadata: the parser memo's
      * meta generation and the accept-time deferral are both gated on it. */
@@ -750,9 +761,45 @@ static bool merged_room(pipeline *p, uint32_t want)
  * out of two arenas. */
 static bool merged_table(pipeline *p);
 
+/* The edit rules in the order they apply. */
+static bool merged_edits(pipeline *p)
+{
+    const edit_table *own  = p->cfg ? &p->cfg->edit : nullptr;
+    const edit_table *lce  = config_logconfig_edit(p->lc);
+    const uint32_t    mine = own ? own->count : 0, theirs = lce ? lce->count : 0;
+
+    p->edits = own;
+    bool ok  = true;
+    if (theirs) {
+        if (mine + theirs > p->edit_cap) {
+            edit_rule *grown = realloc(p->edit_buf, (size_t)(mine + theirs) * sizeof(*grown));
+            if (grown) {
+                p->edit_buf = grown;
+                p->edit_cap = mine + theirs;
+            }
+        }
+        if (mine + theirs <= p->edit_cap) {
+            if (mine)
+                memcpy(p->edit_buf, own->rules, (size_t)mine * sizeof(*p->edit_buf));
+            memcpy(p->edit_buf + mine, lce->rules, (size_t)theirs * sizeof(*p->edit_buf));
+            p->edit_merged = (edit_table){ .rules = p->edit_buf, .count = mine + theirs };
+            edit_table_ready(&p->edit_merged);
+            p->edits = &p->edit_merged;
+        } else {
+            log_error("edit: no memory for the LogConfig resources' %u edit rule(s); the "
+                      "ConfigMap's apply alone",
+                      theirs);
+            ok = false;
+        }
+    }
+    metric_set(p->edit_rules, p->edits ? p->edits->count : 0);
+    return ok;
+}
+
 static bool rebuild_merged(pipeline *p)
 {
     bool ok = merged_table(p);
+    ok &= merged_edits(p);
     /* A table none of whose rules names a pod is one program for every
      * file, and one that does a program a file. */
     p->routes_per_file = false;
@@ -1331,7 +1378,7 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
  * file in turn. */
 static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
 {
-    const edit_table *t = &p->cfg->edit;
+    const edit_table *t = p->edits;
     if (!t->per_file) {
         if (p->edit_common_tables != p->merged_gen) {
             static const pod_identity NO_POD = { 0 };
@@ -1587,14 +1634,14 @@ bool pipeline_emit(void *ud, const entry *e)
      * call; the record made below copies it. */
     uint32_t lifted = pl.field_count;
     uint32_t edited = 0;
-    if (p->cfg->edit.count) {
+    if (p->edits && p->edits->count) {
         uint16_t         steps;
         const cond_insn *prog = edits_for(p, e->src, &steps);
         if (steps > 1)
             edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain,
                               &e->src->edit.trial);
         else if (steps == 0)
-            edited = edit_apply(&p->cfg->edit, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
+            edited = edit_apply(p->edits, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
                                 &pl.keys_plain);
         pl.field_count = in.field_count;
         /* A rule can have set it. */

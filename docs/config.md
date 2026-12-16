@@ -2916,8 +2916,9 @@ field away before the name is set again.
 
 `logagent_fields_edited_total` counts the fields removed, renamed and set on records that went
 on to a sink, and carries the workload labels when `enrich.workload_metrics` is on. The section
-is read again by a reload, and applies from the next line of a file already being read. It
-lives in the ConfigMap alone: a LogConfig resource does not carry edit rules.
+is read again by a reload, and applies from the next line of a file already being read.
+LogConfig resources carry edit rules too, which apply after these: see
+[LogConfigs](#logconfigs-per-application-configuration-by-custom-resource).
 
 ### What the rules cost
 
@@ -3457,6 +3458,11 @@ spec:
     - {container: checkout, mode: java}
   parser:                      # which text parser reads non-JSON lines
     - {container: istio-proxy, mode: istio}
+  edit:                        # what is done to the fields; every rule that matches applies
+    - match: {field: "status=5*"}
+      severity: warn
+    - remove: ["debug_*"]
+      rename: {usr: user}
 ```
 
 **One workload, by its owner.** The selector names pods by `matchLabels`, by `owner` -- one
@@ -3492,6 +3498,15 @@ spells them. A route's match takes `container`, `stream`, `minSeverity`, `messag
 narrowed by the selector. A `where` the agents could not parse, or a `field` with no name before
 its `=`, refuses the resource with the reason on its status rather than reaching them.
 
+**Edit rules.** `edit:` takes the rules of the ConfigMap's [edit section](#editing-fields) --
+`remove`, `rename`, `set`, `severity`, and `defaultSeverity` for what the ConfigMap spells
+`default_severity` -- with the match a route takes, narrowed by the selector the same way. Where
+the first route that matches decides, every edit rule that matches applies, each to the record as
+the rules before it left it; so they apply in the reverse order of the routes: the ConfigMap's
+first, then the cluster tier's, the namespace defaults' and the applications' last, and the most
+specific resource has the last word on its own records. A resource whose edit rule the agents
+would refuse is refused itself, with their reason on its status.
+
 Changing a LogConfig changes what the agents do within seconds: the pods are not restarted, and
 the workload is not rolled out.
 
@@ -3518,20 +3533,27 @@ are rejected, and the lexicographically-first name wins, the same winner on ever
 application rule should beat or lose to the team's own has no answer anyone agreed to yet.
 
 **Verdicts are per resource.** The control plane validates each one and writes the answer onto
-its status — `Accepted`, or the reason it is not: an invalid selector, a sink no agent has, a
-duplicate default, the compiled document at its ceiling. One team's broken resource is skipped
+its status — `Accepted`, or the reason it is not: an invalid selector or edit rule, a sink no
+agent has, edit rules a record has no room for, a duplicate default, the compiled document at
+its ceiling. One team's broken resource is skipped
 with its reason on it; every other team's stays in force. `logagent_cp_logconfigs_rejected`
 counts them, and the web interface lists them with their reasons. Writing a verdict needs
 `patch` on `logconfigs/status`; `logagent_cp_logconfig_status_writes_total` counts the writes
 taken and `logagent_cp_logconfig_status_errors_total` the ones that failed, which the log says
 too, naming the permission when it is the one missing.
 
-A sink no agent has is checked against the agents' ConfigMap, which the control plane reads only
-when `control_plane.agent_config` names it; when it does, the first verdicts wait for that read,
-or for it to fail. Without it, or while it fails, a resource naming
-a sink that does not exist reaches the agents — and each agent leaves that resource out, every
-rule of it, says so in its log, and counts it in `logagent_logconfig_resources_left_out`; the
-rest of the document is in force. Its status cannot say so: only the control plane writes it.
+Two things are checked against the agents' ConfigMap, which the control plane reads only when
+`control_plane.agent_config` names it: the sinks a resource names, and what its edit rules ask of
+a record. The fields the rules can add to one record -- the ConfigMap's and the resources' together,
+in the order they apply -- have to fit beside `parse.json.max_fields`, as the ConfigMap's alone do
+(see the limits under [Editing fields](#editing-fields)), and a value a rule sets can be no longer
+than `parse.json.max_field_bytes`. A resource naming a sink no agent has is left out with
+`UnknownSink` on its status, and one whose edit rules would not fit, with `EditDoesNotFit`: the
+first that fit are kept, and every one after that fits too. When the ConfigMap is named, the first
+verdicts wait for that read, or for it to fail. Without it, or while it fails, such a resource
+reaches the agents — and each agent leaves it out, every rule of it, in the same way, says so in
+its log, and counts it in `logagent_logconfig_resources_left_out`; the rest of the document is in
+force. Its status cannot say so: only the control plane writes it.
 
 The compiled document has room for 512 routes, 512 rules in each other section and 256 KB.
 When the resources together want more, the cluster tier is served first, then the namespace
@@ -3547,7 +3569,9 @@ the document in force is held back as an
 older override document is; the document in force is remembered beside the checkpoint
 and replayed at startup, so a node that reboots while the control plane is down comes back
 doing what the fleet was told; deleting the last resource pushes the empty document, which is
-a real state and reverts everything.
+a real state and reverts everything. The document has an `edit` section only while some resource
+has edit rules, and an agent that does not know that section refuses the document whole and keeps
+the one before: the agents are upgraded before the first resource with edit rules is created.
 
 Three behaviours are worth knowing exactly:
 
@@ -3628,7 +3652,7 @@ Watch `logagent_logconfig_rules` (what each agent holds, by section),
 to merely being present) and `logagent_pushed_document_refused` (nodes that run without the
 document they were sent) — the same trio the overrides have, for the same reasons — and
 `logagent_logconfig_resources_left_out`, which is above zero while a resource names a sink the
-agent does not have.
+agent does not have, or has edit rules a record has no room for.
 
 ## Parsing
 

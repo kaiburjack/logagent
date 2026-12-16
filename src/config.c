@@ -3577,12 +3577,14 @@ struct config_logconfig {
     uint32_t            multiline_count;
     text_override      *text;
     uint32_t            text_count;
+    /* The edit rules are the shim's edit table, each with its origin. */
     char               *doc;
     size_t              doc_len;
     uint32_t            rule_count;
-    /* Resources left out for naming a sink this agent does not have, and
-     * the first of them: origin (nullptr for a rule that names none) and the
-     * sink. See leave_out_foreign(). */
+    /* Resources left out, and the first of them: origin (nullptr for a rule
+     * that names none) and the sink it names that this agent does not have,
+     * or nullptr where its edit rules do not fit a record. See
+     * leave_out(). */
     uint32_t            left_out;
     const char         *left_out_origin[LC_LEFT_OUT_NAMED];
     const char         *left_out_sink[LC_LEFT_OUT_NAMED];
@@ -3691,6 +3693,46 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
+/* The edit section: rules as the ConfigMap's edit section takes them, each
+ * with the resource it came from. What turns on the agent's own
+ * configuration -- how many fields the rules add beside what a line can
+ * have lifted, and how long a value set may be -- is not checked here,
+ * where the control plane checking its output has none: see leave_out().
+ * Nor is a rule that removes or renames a field the agent takes as a
+ * record's severity, time or message: it finds none. */
+static bool bind_lc_edit(binder *b, yaml_node *n, config_logconfig *d)
+{
+    if (!want_kind(b, n, YAML_SEQ, "edit"))
+        return false;
+    if (n->u.seq.count > CONFIG_LOGCONFIG_MAX_RULES) {
+        berr(b, n->line, "%u edit rules; the limit is %u", n->u.seq.count,
+             CONFIG_LOGCONFIG_MAX_RULES);
+        return false;
+    }
+    if (n->u.seq.count == 0)
+        return true;
+
+    edit_table *t = &d->shim->edit;
+    t->rules      = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*t->rules));
+    if (!t->rules) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[48], sub[64];
+        snprintf(path, sizeof(path), "edit[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path) || !bind_edit_rule(b, item, path, &t->rules[i]))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.origin", path);
+        if (!bind_string(b, item, "origin", sub, &t->rules[i].origin))
+            return false;
+    }
+    t->count = n->u.seq.count;
+    edit_table_ready(t);
+    return true;
+}
+
 static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
 {
     if (!want_kind(b, n, YAML_SEQ, "text"))
@@ -3774,24 +3816,106 @@ static bool lc_gone(const char *const *gone, uint32_t n, const char *origin)
     return false;
 }
 
-/* A resource whose routes name a sink this agent does not have is left out
- * here -- every rule of it, in every section -- and the rest of the document
- * is in force. It is what the control plane does itself when it can check the
- * names against the agents' ConfigMap, and what it cannot do when it has
- * nothing to check them against: one team's typo, refused whole here, would
- * freeze every team's LogConfigs on every node, and leave a node starting
- * with none of them. A route that says no resource is its own, and goes
- * alone. Run on a document already bound whole, so that what is wrong in
- * shape anywhere still refuses all of it; entry i of each section is rule i
- * of what it bound. False only out of memory. */
-static bool leave_out_foreign(const config *base, yaml_node *root, config_logconfig *d)
+/* Whether the edit rules of `t` marked in `in`, after the ConfigMap's
+ * (`all` holds those, and room for the rest), fit a record beside what
+ * `base` lets a line have lifted: no more fields added to one record than
+ * there is room for, as the ConfigMap's own are held to (bind_edit), and
+ * no value set longer than a lifted one may be. */
+static bool lc_edit_fits(const config *base, edit_rule *all, uint32_t mine, const edit_table *t,
+                         const uint8_t *in)
 {
-    yaml_node *routes = yaml_map_get(root, "routes");
-    if (!routes || routes->kind != YAML_SEQ || routes->u.seq.count == 0)
+    uint32_t n = mine;
+    for (uint32_t i = 0; i < t->count; i++) {
+        if (!in[i])
+            continue;
+        for (uint16_t k = 0; k < t->rules[i].act_count; k++) {
+            const cond_insn *s = &t->rules[i].acts[k];
+            if (s->op == EDIT_SET && ((const edit_text *)s->arg)->len > base->json.max_field_bytes)
+                return false;
+        }
+        all[n++] = t->rules[i];
+    }
+    edit_table trial = { .rules = all, .count = n };
+    edit_table_ready(&trial);
+    return base->json.max_fields + trial.adds <= PARSE_MAX_FIELDS;
+}
+
+/* The resources whose edit rules do not fit a record, added to `gone`, and
+ * the rules naming none that do not, marked in `alone`. In the order the
+ * rules apply, a resource's rules all at once: the first that fit are kept,
+ * and any after one that did not are kept when they fit. False only out of
+ * memory. */
+static bool lc_edit_crowded(const config *base, config_logconfig *d, const char **gone,
+                            uint32_t *ngone, uint8_t *alone)
+{
+    const edit_table *t    = &d->shim->edit;
+    const uint32_t    mine = base->edit.count;
+    edit_rule        *all  = malloc((size_t)(mine + t->count) * sizeof(*all));
+    uint8_t          *in   = malloc(t->count);
+    if (!all || !in) {
+        free(all);
+        free(in);
+        return false;
+    }
+    if (mine)
+        memcpy(all, base->edit.rules, (size_t)mine * sizeof(*all));
+
+    /* All of them at once first: what fits whole needs no more asking. */
+    for (uint32_t i = 0; i < t->count; i++)
+        in[i] = !lc_gone(gone, *ngone, t->rules[i].origin);
+    if (!lc_edit_fits(base, all, mine, t, in)) {
+        memset(in, 0, t->count);
+        for (uint32_t i = 0; i < t->count; i++) {
+            const char *o = t->rules[i].origin;
+            if (in[i] || lc_gone(gone, *ngone, o))
+                continue; /* taken with its resource, or left out with it */
+            for (uint32_t j = i; j < t->count; j++)
+                if (j == i || (o && t->rules[j].origin && strcmp(t->rules[j].origin, o) == 0))
+                    in[j] = 2;
+            const bool fits = lc_edit_fits(base, all, mine, t, in);
+            for (uint32_t j = i; j < t->count; j++)
+                if (in[j] == 2)
+                    in[j] = fits;
+            if (fits)
+                continue;
+            if (o)
+                gone[(*ngone)++] = o;
+            else
+                alone[i] = 1;
+            if (d->left_out < LC_LEFT_OUT_NAMED) {
+                d->left_out_origin[d->left_out] = o;
+                d->left_out_sink[d->left_out]   = nullptr;
+            }
+            d->left_out++;
+        }
+    }
+    free(all);
+    free(in);
+    return true;
+}
+
+/* A resource is left out here -- every rule of it, in every section -- when
+ * its routes name a sink this agent does not have, or when its edit rules,
+ * after the ConfigMap's and those of the resources before it, would not fit
+ * a record (lc_edit_fits); and the rest of the document is in force. It is
+ * what the control plane does itself when it can check the resources
+ * against the agents' ConfigMap, and what it cannot do when it has nothing
+ * to check them against: one team's typo, refused whole here, would freeze
+ * every team's LogConfigs on every node, and leave a node starting with
+ * none of them. A rule that says no resource is its own, and goes alone.
+ * Run on a document already bound whole, so that what is wrong in shape
+ * anywhere still refuses all of it; entry i of each section is rule i of
+ * what it bound. False only out of memory. */
+static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
+{
+    yaml_node  *routes = yaml_map_get(root, "routes");
+    uint32_t    nr     = routes && routes->kind == YAML_SEQ ? routes->u.seq.count : 0;
+    edit_table *et     = &d->shim->edit;
+    if (!nr && !et->count)
         return true;
-    uint32_t     nr   = routes->u.seq.count;
-    const char **gone = arena_calloc(&d->shim->arena, nr * sizeof(*gone));
-    if (!gone)
+    const char **gone  = arena_calloc(&d->shim->arena, (size_t)(nr + et->count) * sizeof(*gone));
+    uint8_t     *alone = et->count ? arena_calloc(&d->shim->arena, et->count) : nullptr;
+    if (!gone || (et->count && !alone))
         return false;
     uint32_t ngone = 0;
     for (uint32_t i = 0; i < nr; i++) {
@@ -3808,6 +3932,8 @@ static bool leave_out_foreign(const config *base, yaml_node *root, config_logcon
         }
         d->left_out++;
     }
+    if (et->count && !lc_edit_crowded(base, d, gone, &ngone, alone))
+        return false;
     if (!d->left_out)
         return true;
 
@@ -3840,6 +3966,19 @@ static bool leave_out_foreign(const config *base, yaml_node *root, config_logcon
         if (!lc_gone(gone, ngone, lc_origin(lc_item(tx, i))))
             d->text[keep++] = d->text[i];
     d->text_count = keep;
+
+    keep = 0;
+    for (uint32_t i = 0; i < et->count; i++) {
+        const char *o = et->rules[i].origin;
+        if (o ? lc_gone(gone, ngone, o) : alone[i])
+            continue;
+        /* Not onto itself: a rule is large, and the copy is a memcpy. */
+        if (keep != i)
+            et->rules[keep] = et->rules[i];
+        keep++;
+    }
+    et->count = keep;
+    edit_table_ready(et);
     return true;
 }
 
@@ -3869,6 +4008,9 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     }
     arena_init(&d->shim->arena, 8u * 1024u);
     d->shim->generation = next_generation();
+    /* A value an edit rule sets is held to the agent's bound apart, in
+     * leave_out(). */
+    d->shim->json.max_field_bytes = SIZE_MAX;
     memcpy(d->doc, text, len);
     d->doc[len] = '\0';
     d->doc_len  = len;
@@ -3910,8 +4052,9 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         return nullptr;
     }
 
-    /* Sink names are not this binding's question: leave_out_foreign() asks
-     * it of the whole document once it is bound. */
+    /* Sink names, and what the edit rules ask of a record's room, are not
+     * this binding's question: leave_out() asks them of the whole document
+     * once it is bound. */
     binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = true };
 
     /* Refused whole rather than picked over: a future control plane that
@@ -3945,6 +4088,8 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         ok = bind_lc_multiline(&b, n, d);
     if (ok && (n = yaml_map_get(root, "text")) != nullptr)
         ok = bind_lc_text(&b, n, d);
+    if (ok && (n = yaml_map_get(root, "edit")) != nullptr)
+        ok = bind_lc_edit(&b, n, d);
 
     const char *unknown_key  = nullptr;
     int         unknown_line = 0;
@@ -3957,15 +4102,15 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         config_logconfig_free(d);
         return nullptr;
     }
-    if (base && !leave_out_foreign(base, root, d)) {
+    if (base && !leave_out(base, root, d)) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
         config_logconfig_free(d);
         return nullptr;
     }
 
-    d->rule_count =
-        d->shim->routes.count + d->collect_count + d->multiline_count + d->text_count;
+    d->rule_count = d->shim->routes.count + d->collect_count + d->multiline_count +
+                    d->text_count + d->shim->edit.count;
     return d;
 }
 
@@ -3981,6 +4126,11 @@ void config_logconfig_free(config_logconfig *d)
 const route_table *config_logconfig_routes(const config_logconfig *d)
 {
     return d ? &d->shim->routes : nullptr;
+}
+
+const edit_table *config_logconfig_edit(const config_logconfig *d)
+{
+    return d ? &d->shim->edit : nullptr;
 }
 
 const collect_rule *config_logconfig_collect(const config_logconfig *d, uint32_t *count)

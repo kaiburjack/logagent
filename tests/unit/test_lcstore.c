@@ -6,14 +6,21 @@
  * deterministic, per-resource failures stay per-resource, and the output
  * always survives the agents' own parser.
  */
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "cpstore.h"
+#include "edit.h"
 #include "json.h"
 #include "lcstore.h"
+#include "loop.h"
+#include "mono.h"
 #include "suites.h"
 #include "test.h"
 
@@ -272,6 +279,116 @@ static const char *budget_reason(const struct budget_verdicts *v, const char *na
  * tier first, left the operators' own default out once the teams had used
  * it up; and leaving out everything after the first that did not fit left
  * out resources there was room for. */
+/* A resource's edit rules, narrowed by its namespace and its selector as
+ * its routes are, in the order they apply: the cluster tier's first, then
+ * the namespace's, then the application's -- the reverse of the routes',
+ * since every edit rule that matches applies and the last word is the most
+ * specific resource's. */
+static void test_edit_rules_compile_cluster_first(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *app =
+        "{\"metadata\":{\"uid\":\"u-app\",\"namespace\":\"payments\",\"name\":\"checkout\","
+        "\"resourceVersion\":\"201\",\"generation\":1},"
+        "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+        "\"edit\":[{\"match\":{\"field\":\"status=5*\",\"where\":\"path = /api/*\"},"
+        "\"severity\":\"warn\"},"
+        "{\"remove\":[\"card_hint\",\"debug_*\"],\"rename\":{\"usr\":\"user\"},"
+        "\"set\":{\"team\":\"pay \\\"ments\\\" \\\\ co\"}}]}}";
+    const char *ns =
+        "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\",\"name\":\"default\","
+        "\"resourceVersion\":\"202\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"match\":{\"stream\":\"stderr\"},"
+        "\"defaultSeverity\":\"error\"}]}}";
+    const char *cluster =
+        "{\"metadata\":{\"uid\":\"u-cl\",\"namespace\":\"" CP_NS "\",\"name\":\"default\","
+        "\"resourceVersion\":\"203\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"match\":{\"container\":\"istio-proxy\"},"
+        "\"remove\":[\"x_*\"]}]}}";
+    const char *docs[] = { app, ns, cluster };
+    list_and_compile(s, docs, 3);
+    CHECK_U64(lcstore_rejected(s), 0);
+
+    size_t      len  = 0;
+    const char *text = lcstore_text(s, &len);
+    CHECK(strstr(text, "edit:") != nullptr);
+    char              err[256] = { 0 };
+    config_logconfig *d        = config_logconfig_parse(nullptr, text, len, err, sizeof(err));
+    CHECK(d != nullptr);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "round trip failed: %s\n%s", err, text);
+        lcstore_free(s);
+        return;
+    }
+    const edit_table *t = config_logconfig_edit(d);
+    CHECK_U64(t ? t->count : 0, 4);
+    if (t && t->count == 4) {
+        CHECK_STR(t->rules[0].origin, CP_NS "/default");
+        CHECK_STR(t->rules[0].match.namespace_, "*");
+        CHECK_STR(t->rules[0].match.container, "istio-proxy");
+        CHECK_STR(t->rules[1].origin, "payments/default");
+        CHECK_STR(t->rules[1].match.namespace_, "payments");
+        CHECK(t->rules[1].match.has_stream);
+        CHECK(t->rules[1].acts[0].op == EDIT_SEVERITY &&
+              (t->rules[1].acts[0].flags & EDIT_F_UNSET));
+        CHECK_STR(t->rules[2].origin, "payments/checkout");
+        CHECK_STR(t->rules[2].match.namespace_, "payments");
+        CHECK(t->rules[2].acts[0].op == EDIT_SEVERITY &&
+              !(t->rules[2].acts[0].flags & EDIT_F_UNSET));
+        CHECK_STR(t->rules[3].origin, "payments/checkout");
+        CHECK_U64(t->rules[3].act_count, 4);
+        if (t->rules[3].act_count == 4) {
+            const edit_text *v = t->rules[3].acts[3].arg;
+            CHECK_STR(v ? v->s : "", "pay \"ments\" \\ co");
+        }
+    }
+    /* The selector narrows a rule's own where, and both have to hold. */
+    CHECK(strstr(text, "where: \"(label[app] == \\\"checkout\\\") && (path = /api/*)\"") !=
+          nullptr);
+    config_logconfig_free(d);
+    lcstore_free(s);
+}
+
+/* An edit rule the agents would refuse is refused here, with their reason
+ * on its resource: the document is bound whole, and one team's rule would
+ * be every agent refusing every team's. */
+static void test_a_broken_edit_rule_is_its_resources_alone(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+    const char *bad =
+        "{\"metadata\":{\"uid\":\"u-bad\",\"namespace\":\"shop\",\"name\":\"default\","
+        "\"resourceVersion\":\"301\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"set\":{\"ok\":\"1\"}},{\"rename\":{\"a\":\"a\"}}]}}";
+    const char *bad_name =
+        "{\"metadata\":{\"uid\":\"u-bad2\",\"namespace\":\"ops\",\"name\":\"default\","
+        "\"resourceVersion\":\"302\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"set\":{\"a\\u0001b\":\"1\"}}]}}";
+    const char *nothing =
+        "{\"metadata\":{\"uid\":\"u-bad3\",\"namespace\":\"web\",\"name\":\"default\","
+        "\"resourceVersion\":\"303\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"match\":{\"stream\":\"stderr\"}}]}}";
+    const char *docs[] = { CR_NS, bad, bad_name, nothing };
+    list_and_compile(s, docs, 4);
+
+    CHECK_U64(lcstore_count(s), 4);
+    CHECK_U64(lcstore_rejected(s), 3);
+    struct budget_verdicts v = { 0 };
+    lcstore_walk(s, collect_budget, &v);
+    uint32_t invalid = 0;
+    for (uint32_t i = 0; i < v.n; i++)
+        invalid += strcmp(v.reason[i], "InvalidEdit") == 0;
+    CHECK_U64(invalid, 3);
+    /* The one that is valid is in force. */
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    CHECK(strstr(lcstore_text(s, nullptr), "edit:") == nullptr);
+    lcstore_free(s);
+}
+
 static void test_the_budget_serves_the_cluster_tier_first(void)
 {
     lcstore *s = store_new();
@@ -601,6 +718,272 @@ static void test_the_first_compile_waits_for_the_agents_configmap(void)
     cpstore_free(agents);
 }
 
+struct edit_reasons {
+    char message[4][256];
+    uint32_t n;
+};
+
+static void collect_messages(void *ud, const lcstore_item *it)
+{
+    struct edit_reasons *r = ud;
+    if (!it->accepted && r->n < 4)
+        str_copy(r->message[r->n++], sizeof(r->message[0]), it->message);
+}
+
+/* Edit rules count against the document's room as the other sections do:
+ * 512 of them. Seventeen namespaces of 32 want 544, and the last in name
+ * order is left out with Overflow; the others are in force. */
+static void test_edit_rules_have_a_ceiling(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+    char       *docs[17];
+    const char *view[17];
+    for (unsigned d = 0; d < 17; d++) {
+        buf b = BUF_INIT;
+        MUST_OK(buf_printf(&b,
+                           "{\"metadata\":{\"uid\":\"u-e%02u\",\"namespace\":\"ns%02u\","
+                           "\"name\":\"edits\",\"resourceVersion\":\"7\",\"generation\":1},"
+                           "\"spec\":{\"edit\":[",
+                           d, d));
+        for (unsigned i = 0; i < 32; i++)
+            MUST_OK(buf_printf(&b, "%s{\"set\":{\"f%u\":\"1\"}}", i ? "," : "", i));
+        MUST_OK(buf_puts(&b, "]}}"));
+        MUST_OK(buf_putc(&b, '\0'));
+        docs[d] = b.p;
+        view[d] = docs[d];
+    }
+    list_and_compile(s, view, 17);
+    struct budget_verdicts v = { 0 };
+    lcstore_walk(s, collect_budget, &v);
+    CHECK_U64(lcstore_rejected(s), 1);
+    char              err[256] = { 0 };
+    size_t            len      = 0;
+    const char       *text     = lcstore_text(s, &len);
+    config_logconfig *d        = config_logconfig_parse(nullptr, text, len, err, sizeof(err));
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK_U64(config_logconfig_edit(d)->count, 512);
+        config_logconfig_free(d);
+    }
+    CHECK(strstr(text, "ns15/edits") != nullptr);
+    CHECK(strstr(text, "ns16/edits") == nullptr);
+    for (unsigned i = 0; i < 17; i++)
+        free(docs[i]);
+    lcstore_free(s);
+}
+
+/* The status of the one resource `spec` makes, when it is refused: its
+ * message, or "" when it is not. */
+static const char *refusal(const char *spec)
+{
+    static char message[256];
+    message[0] = '\0';
+    lcstore *s = store_new();
+    if (!s)
+        return message;
+    char doc[1024];
+    snprintf(doc, sizeof(doc),
+             "{\"metadata\":{\"uid\":\"u-r\",\"namespace\":\"shop\",\"name\":\"default\","
+             "\"resourceVersion\":\"1\",\"generation\":1},\"spec\":%s}",
+             spec);
+    const char *docs[] = { doc };
+    list_and_compile(s, docs, 1);
+    struct edit_reasons r = { 0 };
+    lcstore_walk(s, collect_messages, &r);
+    if (r.n == 1)
+        str_copy(message, sizeof(message), r.message[0]);
+    lcstore_free(s);
+    return message;
+}
+
+/* What the status says of a refused edit rule: which rule, and why -- in
+ * the resource's own spelling where it has one, and in the agents' words
+ * for what only they check. */
+static void test_a_refused_edit_rule_says_why(void)
+{
+    CHECK(strstr(refusal("{\"edit\":[{\"severity\":\"warn\",\"defaultSeverity\":\"info\"}]}"),
+                 "edit[0] takes severity or defaultSeverity, not both") != nullptr);
+    CHECK(strstr(refusal("{\"edit\":[{\"set\":{\"a\":\"1\"}},{\"match\":{\"stream\":"
+                         "\"stderr\"}}]}"),
+                 "edit[1] does nothing: it takes remove, rename, set, severity or "
+                 "defaultSeverity") != nullptr);
+    CHECK(strstr(refusal("{\"edit\":[{\"rename\":{\"a\\u0001\":\"b\"}}]}"),
+                 "edit[0].rename has a key that is not a field's name") != nullptr);
+    CHECK(strstr(refusal("{\"edit\":[{\"remove\":[\"ok\",\"a\\u007f\"]}]}"),
+                 "edit[0].remove[1] is not a field's name") != nullptr);
+    CHECK(strstr(refusal("{\"edit\":[{\"set\":{\"a\":\"x\\ty\"}}]}"),
+                 "edit[0].set.a must be up to 256 characters") != nullptr);
+
+    lcstore *s = store_new();
+    if (!s)
+        return;
+    const char *bad =
+        "{\"metadata\":{\"uid\":\"u-bad\",\"namespace\":\"shop\",\"name\":\"default\","
+        "\"resourceVersion\":\"301\",\"generation\":1},"
+        "\"spec\":{\"edit\":[{\"set\":{\"ok\":\"1\"}},{\"rename\":{\"a\":\"a\"}}]}}";
+    const char *docs[] = { bad };
+    list_and_compile(s, docs, 1);
+    struct edit_reasons r = { 0 };
+    lcstore_walk(s, collect_messages, &r);
+    CHECK_U64(r.n, 1);
+    if (r.n == 1) {
+        CHECK(strstr(r.message[0], "edit[1]") != nullptr);
+        CHECK(strstr(r.message[0], "the name it has") != nullptr);
+        /* No line: it would be one of a document nobody sees. */
+        CHECK(strncmp(r.message[0], "line ", 5) != 0);
+    }
+    lcstore_free(s);
+}
+
+/* A stand-in for the apiserver on the loopback: the agents' ConfigMap,
+ * `yaml` under logagent.yaml, as the answer to the next request on
+ * `listener`. True once the store holds it. */
+static bool configmap_served(int listener, evloop *l, cpstore *c, const char *yaml)
+{
+    int fd = -1;
+    for (int i = 0; i < 400 && fd < 0; i++) {
+        (void)cpstore_tick(c, now_mono_ms());
+        (void)loop_run_once(l, 5);
+        fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    }
+    if (fd < 0)
+        return false;
+    char   req[4096] = { 0 };
+    size_t have      = 0;
+    for (int i = 0; i < 200 && !strstr(req, "\r\n\r\n"); i++) {
+        (void)loop_run_once(l, 5);
+        ssize_t n = read(fd, req + have, sizeof(req) - 1 - have);
+        if (n > 0)
+            have += (size_t)n;
+        req[have] = '\0';
+    }
+    buf body = BUF_INIT;
+    MUST_OK(buf_puts(&body, "{\"metadata\":{\"resourceVersion\":\"1\"},"
+                            "\"data\":{\"logagent.yaml\":\""));
+    for (const char *q = yaml; *q; q++) {
+        if (*q == '\n')
+            MUST_OK(buf_puts(&body, "\\n"));
+        else if (*q == '"' || *q == '\\')
+            MUST_OK(buf_printf(&body, "\\%c", *q));
+        else
+            MUST_OK(buf_putc(&body, *q));
+    }
+    MUST_OK(buf_puts(&body, "\"}}"));
+    char head[160];
+    int  hl = snprintf(head, sizeof(head),
+                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                       "Content-Length: %zu\r\n\r\n",
+                       body.len);
+    bool sent = strstr(req, "GET /api/v1/namespaces/" CP_NS "/configmaps/logagent") &&
+                write(fd, head, (size_t)hl) == hl &&
+                write(fd, body.p, body.len) == (ssize_t)body.len;
+    buf_free(&body);
+    for (int i = 0; sent && i < 400 && !cpstore_ready(c); i++) {
+        (void)cpstore_tick(c, now_mono_ms());
+        (void)loop_run_once(l, 5);
+    }
+    close(fd);
+    return sent && cpstore_ready(c);
+}
+
+/* With the agents' ConfigMap to check against, a resource is told what
+ * would leave it out on every agent, and is left out of the document: a
+ * sink none of them has, and edit rules a record has no room for -- more
+ * fields than fit beside what a line can have lifted, with the ConfigMap's
+ * own and those of the resources before it in the order the rules apply,
+ * or a value longer than a lifted one may be. The rest is in force. */
+static void test_the_agents_configmap_is_the_evidence(void)
+{
+    static const char *const AGENTS = "parse:\n"
+                                      "  json:\n"
+                                      "    max_fields: 120\n"
+                                      "    max_field_bytes: 16\n"
+                                      "sinks:\n"
+                                      "  - name: loki\n"
+                                      "    type: stdout\n"
+                                      "edit:\n"
+                                      "  - set: { a: \"1\", b: \"1\" }\n"
+                                      "routes:\n"
+                                      "  - match: {}\n"
+                                      "    sinks: [loki]\n";
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in at = { .sin_family = AF_INET };
+    at.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    socklen_t alen        = sizeof(at);
+    CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&at, sizeof(at)) == 0 &&
+          listen(listener, 4) == 0 &&
+          getsockname(listener, (struct sockaddr *)&at, &alen) == 0);
+    char endpoint[32];
+    snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%d", (int)ntohs(at.sin_port));
+
+    evloop        *l    = loop_new();
+    cpstore_config ccfg = {
+        .document   = CPSTORE_AGENT_CONFIG,
+        .namespace_ = CP_NS,
+        .name       = "logagent",
+        .key        = "logagent.yaml",
+        .endpoint   = endpoint,
+        .token_file = "",
+        .plaintext  = true,
+    };
+    cpstore *agents = l ? cpstore_new(l, &ccfg) : nullptr;
+    CHECK(agents != nullptr);
+    if (!agents || !configmap_served(listener, l, agents, AGENTS)) {
+        test_failf(__FILE__, __LINE__, "the agents' ConfigMap was not read");
+        cpstore_free(agents);
+        loop_free(l);
+        close(listener);
+        return;
+    }
+
+    lcstore_config cfg = { .cp_namespace = CP_NS, .agent_config = agents };
+    lcstore       *s   = lcstore_new(nullptr, &cfg);
+    CHECK(s != nullptr);
+    if (s) {
+#define LC(ns_, name_, spec)                                                                       \
+    "{\"metadata\":{\"uid\":\"u-" name_ "\",\"namespace\":\"" ns_ "\",\"name\":\"" name_ "\","   \
+    "\"resourceVersion\":\"9\",\"generation\":1},\"spec\":" spec "}"
+        const char *docs[] = {
+            /* The cluster's: two of the six there is room for. */
+            LC(CP_NS, "platform", "{\"edit\":[{\"set\":{\"c\":\"1\",\"d\":\"1\",\"a\":\"2\"}}]}"),
+            /* A value longer than the agents let a field have. */
+            LC("ops", "long", "{\"edit\":[{\"set\":{\"k\":\"seventeen bytes!!\"}}]}"),
+            /* Five more, past the four left. */
+            LC("shop", "wide",
+               "{\"edit\":[{\"set\":{\"e\":\"1\",\"f\":\"1\"}},"
+               "{\"match\":{\"container\":\"api\"},\"set\":{\"g\":\"1\",\"h\":\"1\",\"i\":\"1\"}}]}"),
+            /* One, after it: in. */
+            LC("web", "narrow", "{\"edit\":[{\"set\":{\"j\":\"1\"}}]}"),
+            LC("pay", "typo", "{\"routes\":[{\"sinks\":[\"nowhere\"]}]}"),
+            LC("billing", "fine", "{\"routes\":[{\"sinks\":[\"loki\"]}]}"),
+        };
+#undef LC
+        list_and_compile(s, docs, _Countof(docs));
+        struct budget_verdicts v = { 0 };
+        lcstore_walk(s, collect_budget, &v);
+        CHECK_STR(budget_reason(&v, "platform"), "Accepted");
+        CHECK_STR(budget_reason(&v, "long"), "EditDoesNotFit");
+        CHECK_STR(budget_reason(&v, "wide"), "EditDoesNotFit");
+        CHECK_STR(budget_reason(&v, "narrow"), "Accepted");
+        CHECK_STR(budget_reason(&v, "typo"), "UnknownSink");
+        CHECK_STR(budget_reason(&v, "fine"), "Accepted");
+        CHECK_U64(lcstore_rejected(s), 3);
+        const char *text = lcstore_text(s, nullptr);
+        CHECK(strstr(text, "\"" CP_NS "/platform\"") != nullptr);
+        CHECK(strstr(text, "\"web/narrow\"") != nullptr);
+        CHECK(strstr(text, "\"billing/fine\"") != nullptr);
+        CHECK(strstr(text, "ops/long") == nullptr);
+        CHECK(strstr(text, "shop/wide") == nullptr);
+        CHECK(strstr(text, "pay/typo") == nullptr);
+        lcstore_free(s);
+    }
+    cpstore_free(agents);
+    loop_free(l);
+    close(listener);
+}
+
 static void test_deletion_recompiles_to_less(void)
 {
     lcstore *s = store_new();
@@ -926,6 +1309,13 @@ void suite_lcstore(void)
     test_run("lcstore/selector-keys-sorted-and-bracketed",
              test_selector_keys_are_sorted_and_bracketed);
     test_run("lcstore/one-broken-resource-stays-one", test_one_broken_resource_stays_one);
+    test_run("lcstore/edit-rules-compile-cluster-first", test_edit_rules_compile_cluster_first);
+    test_run("lcstore/a-broken-edit-rule-is-its-resources-alone",
+             test_a_broken_edit_rule_is_its_resources_alone);
+    test_run("lcstore/a-refused-edit-rule-says-why", test_a_refused_edit_rule_says_why);
+    test_run("lcstore/edit-rules-have-a-ceiling", test_edit_rules_have_a_ceiling);
+    test_run("lcstore/the-agents-configmap-is-the-evidence",
+             test_the_agents_configmap_is_the_evidence);
     test_run("lcstore/duplicate-default-loses-deterministically",
              test_duplicate_default_loses_deterministically);
     test_run("lcstore/the-budget-serves-the-cluster-tier-first",

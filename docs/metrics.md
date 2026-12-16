@@ -72,7 +72,7 @@ counter restarts at zero with the process.
 |---|---|---|---|
 | `logagent_backpressure_total` | counter | `reason`, *workload* | Times reading stopped to let the pipeline catch up. |
 | `logagent_edit_programs_built_total` | counter |  | Times the edit rules were made into the program a file's records are run through: once for every file together while no rule asks about a pod, otherwise once for each file, and again when the rules change or what is known of its pod does. Rising with nothing changing is programs made over and over, which is what the rules then cost. |
-| `logagent_edit_rules` | gauge |  | Edit rules in force, from the configuration file. |
+| `logagent_edit_rules` | gauge |  | Edit rules in force, from the configuration file and the LogConfig document. |
 | `logagent_fields_edited_total` | counter | *workload* | Fields of records removed, renamed or set by the edit rules. |
 | `logagent_fields_lifted_total` | counter | *workload* | Key/value pairs lifted out of log lines by either parser. |
 | `logagent_json_parsed_total` | counter | *workload* | Log lines that parsed as a JSON object and were lifted. |
@@ -220,7 +220,7 @@ counter restarts at zero with the process.
 | `logagent_log_messages_total` | counter | `level` | Messages the agent has logged about itself, by level -- error, warn, info, debug -- those its rate limiter dropped included (logagent_log_suppressed_total), and under warn the line the limiter writes of how many it dropped. A message below the configured level is not counted. |
 | `logagent_log_suppressed_total` | counter |  | Agent log messages dropped by the internal rate limiter. |
 | `logagent_logconfig_errors_total` | counter |  | LogConfig documents this agent could not apply. |
-| `logagent_logconfig_resources_left_out` | gauge |  | LogConfig resources this agent leaves out of the document in force, each for naming a sink it does not have. |
+| `logagent_logconfig_resources_left_out` | gauge |  | LogConfig resources this agent leaves out of the document in force, each for naming a sink it does not have or for edit rules a record has no room for. |
 | `logagent_logconfig_rules` | gauge | `section` | Rules from the compiled LogConfig document currently applied. |
 | `logagent_loop_fds` | gauge |  | Descriptors the event loop watches: connections, listeners, and its inotify and signal descriptors. |
 | `logagent_loop_slow_turns_total` | counter | `over` | Times the event loop ran for longer than `over` between two waits for events: its callbacks, timers and reading in one stretch, in which no connection is answered -- a destination's, a scrape's, the kubelet's probe. One past 1s is counted under 100ms as well. |

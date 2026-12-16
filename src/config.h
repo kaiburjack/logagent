@@ -811,6 +811,9 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
 void              config_logconfig_free(config_logconfig *d);
 
 const route_table        *config_logconfig_routes(const config_logconfig *d);
+/* The resources' edit rules, in the order they apply: after the
+ * ConfigMap's, the cluster tier's first and the application tier's last. */
+const edit_table         *config_logconfig_edit(const config_logconfig *d);
 const collect_rule       *config_logconfig_collect(const config_logconfig *d, uint32_t *count);
 const multiline_override *config_logconfig_multiline(const config_logconfig *d, uint32_t *count);
 const text_override      *config_logconfig_text(const config_logconfig *d, uint32_t *count);
@@ -820,12 +823,15 @@ const char               *config_logconfig_document(const config_logconfig *d);
 const char               *config_logconfig_sink_name(const config_logconfig *d, uint32_t i);
 size_t                    config_logconfig_document_len(const config_logconfig *d);
 uint32_t                  config_logconfig_generation(const config_logconfig *d);
-/* Rules across all four sections; what the "is anything in force" gauge shows. */
+/* Rules across all five sections; what the "is anything in force" gauge shows. */
 uint32_t config_logconfig_rule_count(const config_logconfig *d);
-/* The resources left out of the document, each for naming a sink `base`
- * does not have. The first `cap` are described: the resource's
- * "namespace/name" (nullptr for a route that names none) and the first sink
- * it named that is not there. */
+/* The resources left out of the document, every rule of each: for naming
+ * a sink `base` does not have, or for edit rules that would give a record
+ * more fields than it holds beside what `base` lets a line have lifted, or
+ * set a value longer than a lifted one may be. The first `cap` are
+ * described: the resource's "namespace/name" (nullptr for a rule that
+ * names none) and the first sink it named that is not there, or nullptr
+ * for the edit rules. */
 uint32_t config_logconfig_left_out(const config_logconfig *d, const char **origins,
                                    const char **sinks, uint32_t cap);
 

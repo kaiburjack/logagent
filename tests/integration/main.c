@@ -26033,6 +26033,113 @@ static void scenario_logconfig_routes_by_label(void)
     env_done(&e);
 }
 
+/* Edit rules from LogConfigs, through the control plane: each tier's
+ * resource narrowed to its own records, and every rule that matches
+ * applied, the ConfigMap's first, then the cluster tier's, the namespace's
+ * and the application's -- here each sets one field, and the last word is
+ * the most specific. The application's rules are its pods' alone. */
+static void scenario_logconfig_edit_rules(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(
+            &e, &ce, nullptr, "1s",
+            LC_LIST_AT("60",
+                       "{\"metadata\":{\"uid\":\"lc-cl\",\"namespace\":\"logagent-ns\","
+                       "\"name\":\"default\",\"resourceVersion\":\"61\",\"generation\":1},"
+                       "\"spec\":{\"edit\":[{\"match\":{\"stream\":\"stderr\"},"
+                       "\"defaultSeverity\":\"error\"},{\"set\":{\"tier\":\"cluster\"}}]}},"
+                       "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\",\"name\":"
+                       "\"default\",\"resourceVersion\":\"62\",\"generation\":1},"
+                       "\"spec\":{\"edit\":[{\"set\":{\"tier\":\"namespace\",\"ns_seen\":\"1\"}}]}},"
+                       "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","
+                       "\"resourceVersion\":\"63\",\"generation\":1},"
+                       "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                       "\"edit\":[{\"match\":{\"where\":\"msg = *slow*\"},"
+                       "\"set\":{\"tier\":\"app\"},\"severity\":\"warn\"},"
+                       "{\"remove\":[\"debug_*\"],\"rename\":{\"usr\":\"user\"}}]}}"))) {
+        env_done(&e);
+        return;
+    }
+
+    char *api   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *noisy = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "edit:\n"
+               "  - set: { tier: configmap, owner: platform }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               ce.fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"edit\"}", 5, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 6);
+
+    it_append_cri(api, TS, "stdout", "F",
+                  "{\"msg\":\"a slow call\",\"usr\":\"kai\",\"debug_sql\":\"select 1\"}");
+    it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"a quick call\",\"usr\":\"kai\"}");
+    it_append_cri(api, TS, "stderr", "F", "plain on stderr");
+    it_append_cri(noisy, TS, "stdout", "F",
+                  "{\"msg\":\"a noisy slow call\",\"usr\":\"eve\",\"debug_sql\":\"select 2\"}");
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_wait_settled(e.out, 300, 3000);
+        CHECK_U64(it_count_lines(e.out), 4);
+        CHECK(edited_as(&e, "a slow call", "\"tier\":\"app\"", "debug_sql"));
+        CHECK(edited_as(&e, "a slow call", "\"user\":\"kai\"", "\"usr\""));
+        CHECK(edited_as(&e, "a slow call", "\"owner\":\"platform\"", nullptr));
+        CHECK(edited_as(&e, "a slow call", "\"ns_seen\":\"1\"", nullptr));
+        CHECK(edited_as(&e, "a quick call", "\"tier\":\"namespace\"", "\"usr\""));
+        CHECK(edited_as(&e, "plain on stderr", "\"tier\":\"namespace\"", nullptr));
+        /* Not the application's: its rules are for its pods. */
+        CHECK(edited_as(&e, "a noisy slow call", "\"tier\":\"namespace\"", "\"user\""));
+        CHECK(edited_as(&e, "a noisy slow call", "\"debug_sql\"", nullptr));
+
+        it_lines l = it_read_lines(e.out);
+        static const struct {
+            const char *msg, *sev;
+        } WANT[] = {
+            { "a slow call", "WARNING" },
+            { "plain on stderr", "ERROR" },
+        };
+        for (size_t i = 0; i < _Countof(WANT); i++) {
+            const char *rec = find_message(&l, WANT[i].msg);
+            CHECK(rec != nullptr);
+            if (!rec)
+                continue;
+            char *sev = it_json_str(rec, "severity");
+            CHECK_STR(sev, WANT[i].sev);
+            free(sev);
+        }
+        const char *quick = find_message(&l, "a quick call");
+        char       *sev   = quick ? it_json_str(quick, "severity") : nullptr;
+        CHECK(quick != nullptr && (!sev || strcmp(sev, "WARNING") != 0));
+        free(sev);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(api);
+    free(noisy);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A LogConfig for a workload: `selector.owner` and a route's `where`. The
  * control plane derives each pod's owner -- the Deployment, through the
  * ReplicaSet named after it and the pod's hash -- and sends it on with the
@@ -38213,6 +38320,7 @@ int main(int argc, char **argv)
     test_run("logconfig: a status write refused is said",
              scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("logconfig edit rules", scenario_logconfig_edit_rules);
     test_run("logconfig selects a workload", scenario_logconfig_selects_a_workload);
     test_run("cp: a replica says it cannot read the LogConfigs",
              scenario_cp_replica_says_it_cannot_read_logconfigs);

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "edit.h"
 #include "suites.h"
 #include "test.h"
 
@@ -451,6 +452,199 @@ static void test_text_needs_a_mode(void)
     config_free(base);
 }
 
+/* The edit section: rules as the ConfigMap's edit section takes them, each
+ * with the resource it came from, in the order they apply. */
+static void test_edit_rules_bind_with_their_origin(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "edit:\n"
+                                "  - origin: logagent-dev/default\n"
+                                "    match: {namespace: \"*\", stream: stderr}\n"
+                                "    default_severity: error\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments, where: 'label.app == "
+                                "\"checkout\"'}\n"
+                                "    remove: [\"card_hint\", \"debug_*\"]\n"
+                                "    rename: {\"usr\": \"user\"}\n"
+                                "    set: {\"team\": \"pay \\\"ments\\\"\"}\n"
+                                "    severity: warn\n");
+    CHECK(d != nullptr);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+        config_free(base);
+        return;
+    }
+    const edit_table *t = config_logconfig_edit(d);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK_U64(t->count, 2);
+        if (t->count == 2) {
+            CHECK_STR(t->rules[0].origin ? t->rules[0].origin : "", "logagent-dev/default");
+            CHECK_U64(t->rules[0].act_count, 1);
+            CHECK(t->rules[0].acts[0].op == EDIT_SEVERITY);
+            CHECK_STR(t->rules[1].origin ? t->rules[1].origin : "", "payments/checkout");
+            /* Two removals, a rename, a set and the severity. */
+            CHECK_U64(t->rules[1].act_count, 5);
+            CHECK(t->rules[1].match.where != nullptr);
+            const edit_text *v = t->rules[1].acts[3].arg;
+            CHECK_STR(v ? v->s : "", "pay \"ments\"");
+        }
+        /* What the rules need of the pods, made ready as the ConfigMap's
+         * are. */
+        CHECK(t->needs_meta);
+        CHECK_U64(t->adds, 1);
+    }
+    CHECK_U64(config_logconfig_rule_count(d), 2);
+    config_logconfig_free(d);
+
+    /* Held to what the ConfigMap's rules are held to, and refused whole. */
+    reject(base, "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n", "does nothing");
+    reject(base,
+           "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n"
+           "    rename: {x: x}\n",
+           "the name it has");
+    reject(base,
+           "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n"
+           "    severity: loud\n",
+           "is not a severity");
+    reject(base,
+           "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n"
+           "    set: {x: y}\n    colour: blue\n",
+           "colour");
+    config_free(base);
+}
+
+/* A resource left out for naming a sink this agent lacks loses its edit
+ * rules with the rest. */
+static void test_a_foreign_sink_leaves_out_its_edit_rules(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: ops/typo\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: ops}\n"
+                                "    sinks: [elsewhere]\n"
+                                "edit:\n"
+                                "  - origin: shop/default\n"
+                                "    match: {namespace: shop}\n"
+                                "    set: {shop: \"1\"}\n"
+                                "  - origin: ops/typo\n"
+                                "    match: {namespace: ops}\n"
+                                "    set: {ops: \"1\"}\n");
+    CHECK(d != nullptr);
+    if (d) {
+        const edit_table *t = config_logconfig_edit(d);
+        CHECK_U64(t ? t->count : 99, 1);
+        if (t && t->count == 1)
+            CHECK_STR(t->rules[0].origin ? t->rules[0].origin : "", "shop/default");
+        const char *origin[4] = { 0 }, *sink[4] = { 0 };
+        CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 1);
+        CHECK_STR(origin[0] ? origin[0] : "", "ops/typo");
+        config_logconfig_free(d);
+    }
+    config_free(base);
+}
+
+/* What the rules can add to a record, the ConfigMap's and the resources'
+ * together, has to fit beside what a line can have lifted, and a value
+ * they set has to be one a line could have. A resource whose edit rules
+ * would take a record past it is left out, every rule of it, and every
+ * resource that fits is in force, after it too. In the order the rules
+ * apply: the first that fit are kept. */
+static void test_edit_rules_past_a_records_room_are_left_out(void)
+{
+    static const char *const ROOMY =
+        "parse:\n"
+        "  json:\n"
+        "    max_fields: 120\n"
+        "    max_field_bytes: 16\n"
+        "sinks:\n"
+        "  - name: out\n"
+        "    type: stdout\n"
+        "edit:\n"
+        "  - set: { a: \"1\", b: \"1\" }\n"
+        "routes:\n"
+        "  - match: {}\n"
+        "    sinks: [out]\n";
+    char    err[CONFIG_ERROR_MAX] = { 0 };
+    config *base                  = config_parse(ROOMY, strlen(ROOMY), err, sizeof(err));
+    CHECK(base != nullptr);
+    if (!base) {
+        test_failf(__FILE__, __LINE__, "the base did not load: %s", err);
+        return;
+    }
+    /* 120 lifted and 2 the ConfigMap sets: 6 more fit. The cluster's
+     * default adds two (a is the ConfigMap's already), shop/wide five more,
+     * which is past it, and web/narrow one. */
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: shop/wide\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: shop}\n"
+                                "    sinks: [out]\n"
+                                "edit:\n"
+                                "  - origin: logagent-dev/default\n"
+                                "    match: {namespace: \"*\"}\n"
+                                "    set: {c: \"1\", d: \"1\", a: \"2\"}\n"
+                                "  - origin: shop/wide\n"
+                                "    match: {namespace: shop}\n"
+                                "    set: {e: \"1\", f: \"1\"}\n"
+                                "  - origin: shop/wide\n"
+                                "    match: {namespace: shop, container: api}\n"
+                                "    set: {g: \"1\", h: \"1\", j: \"1\"}\n"
+                                "  - origin: web/narrow\n"
+                                "    match: {namespace: web}\n"
+                                "    set: {i: \"1\"}\n"
+                                "    default_severity: info\n"
+                                "  - origin: web/long\n"
+                                "    match: {namespace: web}\n"
+                                "    set: {k: \"seventeen bytes!!\"}\n");
+    CHECK(d != nullptr);
+    if (d) {
+        const edit_table *t = config_logconfig_edit(d);
+        CHECK_U64(t ? t->count : 99, 2);
+        if (t && t->count == 2) {
+            CHECK_STR(t->rules[0].origin ? t->rules[0].origin : "", "logagent-dev/default");
+            CHECK_STR(t->rules[1].origin ? t->rules[1].origin : "", "web/narrow");
+        }
+        /* Its route goes with them. */
+        CHECK_U64(config_logconfig_routes(d)->count, 0);
+        const char *origin[4] = { 0 }, *sink[4] = { 0 };
+        CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 2);
+        CHECK_STR(origin[0] ? origin[0] : "", "shop/wide");
+        CHECK(sink[0] == nullptr);
+        CHECK_STR(origin[1] ? origin[1] : "", "web/long");
+        CHECK(sink[1] == nullptr);
+        config_logconfig_free(d);
+    }
+
+    /* Without a base nothing is known of the room, and nothing is left
+     * out. */
+    d = parse(nullptr,
+              "version: 1\n"
+              "edit:\n"
+              "  - origin: shop/wide\n"
+              "    match: {namespace: shop}\n"
+              "    set: {e: \"1\", f: \"1\"}\n");
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK_U64(config_logconfig_edit(d)->count, 1);
+        config_logconfig_free(d);
+    }
+    config_free(base);
+}
+
 static void test_unknown_keys_refuse_the_document(void)
 {
     config *base = base_config();
@@ -600,6 +794,11 @@ void suite_logconfig(void)
              test_multiline_may_name_labels_but_not_records);
     test_run("logconfig/text-needs-a-mode", test_text_needs_a_mode);
     test_run("logconfig/unknown-keys-refuse", test_unknown_keys_refuse_the_document);
+    test_run("logconfig/edit-rules-bind-with-their-origin", test_edit_rules_bind_with_their_origin);
+    test_run("logconfig/a-foreign-sink-leaves-out-its-edit-rules",
+             test_a_foreign_sink_leaves_out_its_edit_rules);
+    test_run("logconfig/edit-rules-past-a-records-room-are-left-out",
+             test_edit_rules_past_a_records_room_are_left_out);
     test_run("logconfig/outlives-the-configuration", test_the_document_outlives_the_configuration);
     test_run("logconfig/shape-check-without-a-base", test_shape_check_without_a_base);
     test_run("logconfig/collect-first-match-wins", test_collect_check_first_match_wins);
