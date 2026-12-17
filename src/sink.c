@@ -4,6 +4,7 @@
 #include "http.h"
 #include "sink.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -826,6 +827,26 @@ void netsink_call(netsink *ns, const char *method, const char *bearer, const cha
                                    .error   = "the call could not be started",
                                    .failure = NET_FAIL_LOCAL };
     done(ns, &failed);
+}
+
+bool netsink_mentions(const http_response *r, const char *needle, bool any_case)
+{
+    size_t nlen = strlen(needle);
+    if (!r->body || r->body_len < nlen)
+        return false;
+    for (size_t i = 0; i + nlen <= r->body_len; i++) {
+        size_t k = 0;
+        if (any_case)
+            while (k < nlen &&
+                   tolower((unsigned char)r->body[i + k]) == tolower((unsigned char)needle[k]))
+                k++;
+        else
+            while (k < nlen && r->body[i + k] == needle[k])
+                k++;
+        if (k == nlen)
+            return true;
+    }
+    return false;
 }
 
 /* A failed attempt is logged as a warning on the first attempt and every

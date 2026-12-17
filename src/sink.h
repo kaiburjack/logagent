@@ -402,6 +402,32 @@ void sink_gauges_set(sink *s, const sink_gauges *g);
  * wait time once, under the worst cause among them. The others count none. */
 void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms);
 
+/* The file and stream that a sink's per-file memo was built for. A memo
+ * holds for a record of the same source struct, inode, serial and stream. */
+typedef struct {
+    const source *src;
+    ino_t         ino;
+    uint32_t      serial;
+    log_stream    stream;
+} sink_memo;
+
+static inline bool sink_memo_holds(const sink_memo *m, const record *r)
+{
+    return m->src == r->src && m->ino == r->src->ino && m->serial == r->src->serial &&
+           m->stream == r->stream;
+}
+
+static inline void sink_memo_set(sink_memo *m, const record *r)
+{
+    *m = (sink_memo){ .src = r->src, .ino = r->src->ino, .serial = r->src->serial,
+                      .stream = r->stream };
+}
+
+static inline const char *sink_or_empty(const char *s)
+{
+    return s ? s : "";
+}
+
 /* ------------------------------------------------------- network sinks --
  *
  * The shared core of the Loki, Elasticsearch, Cloud Logging and OTLP sinks.
@@ -558,6 +584,9 @@ void netsink_sending(netsink *ns);
 #ifdef LOGAGENT_HTTP_H
 void netsink_post(netsink *ns, const char *path, const http_header *hdrs, size_t nh,
                   const char *body, size_t len, http_done_fn done);
+/* Returns true if the response body contains `needle`. If `any_case` is
+ * true, ASCII letters match in either case. */
+bool netsink_mentions(const http_response *r, const char *needle, bool any_case);
 #endif
 #ifdef LOGAGENT_GRPC_H
 void netsink_call(netsink *ns, const char *method, const char *bearer, const char *msg,

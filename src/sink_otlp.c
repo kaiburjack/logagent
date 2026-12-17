@@ -147,10 +147,8 @@ typedef struct {
     /* The InstrumentationScope block: the same bytes for the process's life. */
     buf scope;
     /* log.iostream and log.file.path of the last record's file (file_attrs). */
-    buf           attrs;
-    const source *attrs_src;
-    uint32_t      attrs_serial;
-    log_stream    attrs_stream;
+    buf       attrs;
+    sink_memo attrs_of;
     /* The Resource of the group being written. */
     buf resource;
     /* Repaired key and value: one attribute can need both. */
@@ -455,15 +453,16 @@ static bool put_marks(buf *b, const record *r, bool cut)
 }
 
 /* log.iostream and log.file.path, encoded when the file or stream changes and
- * copied after. Keyed like a group, by source and serial. */
+ * copied after. The memo is keyed by source, inode, serial and stream
+ * (sink_memo). */
 static bool file_attrs(otlp_sink *os, const record *r)
 {
     const source *src = r->src;
-    if (os->attrs_src == src && os->attrs_serial == src->serial && os->attrs_stream == r->stream)
+    if (sink_memo_holds(&os->attrs_of, r))
         return true;
 
     /* Cleared first, so a failure part-way cannot leave a half-built memo. */
-    os->attrs_src = nullptr;
+    os->attrs_of.src = nullptr;
     buf_reset(&os->attrs);
     /* The stream name is the agent's own; the path is made safe like a line. */
     const char *stream = log_stream_name(r->stream);
@@ -472,9 +471,7 @@ static bool file_attrs(otlp_sink *os, const record *r)
         return false;
     if (PUT_LIT(os, &os->attrs, OTLP_F_ATTRIBUTES, A_LOG_FILE, src->path) != 0)
         return false;
-    os->attrs_src    = src;
-    os->attrs_serial = src->serial;
-    os->attrs_stream = r->stream;
+    sink_memo_set(&os->attrs_of, r);
     return true;
 }
 

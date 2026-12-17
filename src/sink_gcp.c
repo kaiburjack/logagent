@@ -207,10 +207,7 @@ typedef struct {
     uint64_t         iid_birth;
     const gce_facts *iid_facts;
 
-    const source    *id_src;
-    ino_t            id_ino;
-    uint32_t         id_serial;
-    log_stream       id_stream;
+    sink_memo        id; /* what id_memo was built for, with id_facts */
     const gce_facts *id_facts;
 
     /* Lifted fields sent as labels, which Cloud Logging indexes. */
@@ -243,11 +240,6 @@ static bool is_grpc(const gcp_sink *gs)
 }
 
 /* ------------------------------------------------------------ identity -- */
-
-static const char *or_empty(const char *s)
-{
-    return s ? s : "";
-}
 
 /* Config wins over the metadata server; a plain VM has no GKE facts. */
 static const char *project_of(const gcp_sink *gs)
@@ -346,31 +338,36 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
 
     if (!heads_ready(gs) || buf_append(b, gs->res_head.p, gs->res_head.len) != 0)
         return -1;
-    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "namespace_name", or_empty(id->namespace_)) != 0)
+    if (buf_puts_lit(b, ",") != 0 ||
+        put_kv(b, "namespace_name", sink_or_empty(id->namespace_)) != 0)
         return -1;
-    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "pod_name", or_empty(id->pod)) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "pod_name", sink_or_empty(id->pod)) != 0)
         return -1;
-    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "container_name", or_empty(id->container)) != 0)
+    if (buf_puts_lit(b, ",") != 0 ||
+        put_kv(b, "container_name", sink_or_empty(id->container)) != 0)
         return -1;
     return buf_puts_lit(b, "}}");
 }
 
 /* ---------------------------------------------------------- httpRequest -- */
 
-static int put_hr_field(buf *b, bool *any, const char *key, size_t key_len, const httplog_val *v)
+/* Writes "key":"val", with a comma before it if *any is set, and sets *any.
+ * Writes nothing if val is nullptr. */
+static int put_member_n(buf *b, bool *any, const char *key, size_t key_len, const char *val,
+                        size_t len)
 {
-    if (!v->v)
+    if (!val)
         return 0;
     if ((*any && buf_putc(b, ',') != 0) || buf_putc(b, '"') != 0 ||
         buf_append(b, key, key_len) != 0 || buf_puts_lit(b, "\":") != 0)
         return -1;
     *any = true;
-    return put_json_str(b, v->v, v->len);
+    return put_json_str(b, val, len);
 }
 /* The key is a literal, so its length is a constant. Presence is checked at
  * the call: most fields are absent, and a call costs its prologue. */
 #define put_hr_str(b, any, key, val)                                                      \
-    ((val)->v ? put_hr_field((b), (any), "" key, sizeof(key) - 1, (val)) : 0)
+    ((val)->v ? put_member_n((b), (any), "" key, sizeof(key) - 1, (val)->v, (val)->len) : 0)
 
 static int encode_http_request(buf *b, const httplog_val *slot)
 {
@@ -678,13 +675,7 @@ static const char *const OPERATION_KEYS[] = { "id", "producer", "first", "last" 
 /* `"key":` and the value as a JSON string, comma first if not the first. */
 static int put_member(buf *b, bool *any, const char *key, const json_scalar *v)
 {
-    if (!v->s)
-        return 0;
-    if ((*any && buf_putc(b, ',') != 0) || buf_putc(b, '"') != 0 || buf_puts(b, key) != 0 ||
-        buf_puts_lit(b, "\":") != 0)
-        return -1;
-    *any = true;
-    return put_json_str(b, v->s, v->len);
+    return put_member_n(b, any, key, strlen(key), v->s, v->len);
 }
 
 static int encode_special(gcp_sink *gs, buf *b, const gcp_special *sp)
@@ -1087,9 +1078,11 @@ static int encode_resource_pb(gcp_sink *gs, buf *b, uint32_t field, const record
      * The head has the type and first three; the file the last three. */
     if (!heads_ready(gs) || buf_append(b, gs->res_head.p, gs->res_head.len) != 0)
         return -1;
-    if (pb_map_entry_str(b, PB_RESOURCE_LABELS, "namespace_name", or_empty(id->namespace_)) != 0 ||
-        pb_map_entry_str(b, PB_RESOURCE_LABELS, "pod_name", or_empty(id->pod)) != 0 ||
-        pb_map_entry_str(b, PB_RESOURCE_LABELS, "container_name", or_empty(id->container)) != 0)
+    if (pb_map_entry_str(b, PB_RESOURCE_LABELS, "namespace_name",
+                         sink_or_empty(id->namespace_)) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "pod_name", sink_or_empty(id->pod)) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "container_name",
+                         sink_or_empty(id->container)) != 0)
         return -1;
     return pb_end(b, m);
 }
@@ -1391,7 +1384,7 @@ static bool heads_ready(gcp_sink *gs)
     if (gs->head_ready && gs->head_facts == f)
         return true;
 
-    const char *project = or_empty(project_of(gs));
+    const char *project = sink_or_empty(project_of(gs));
     gs->head_ready      = false;
     buf_reset(&gs->name_head);
     buf_reset(&gs->res_head);
@@ -1405,9 +1398,9 @@ static bool heads_ready(gcp_sink *gs)
         if (pb_string(&gs->res_head, PB_RESOURCE_TYPE, "k8s_container") != 0 ||
             pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "project_id", project) != 0 ||
             pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "location",
-                             or_empty(location_of(gs))) != 0 ||
+                             sink_or_empty(location_of(gs))) != 0 ||
             pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "cluster_name",
-                             or_empty(cluster_of(gs))) != 0)
+                             sink_or_empty(cluster_of(gs))) != 0)
             return false;
     } else {
         /* Both as JSON members cut where the file's part begins, comma
@@ -1420,9 +1413,9 @@ static bool heads_ready(gcp_sink *gs)
                          ",\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0 ||
             put_kv(&gs->res_head, "project_id", project) != 0 ||
             buf_puts_lit(&gs->res_head, ",") != 0 ||
-            put_kv(&gs->res_head, "location", or_empty(location_of(gs))) != 0 ||
+            put_kv(&gs->res_head, "location", sink_or_empty(location_of(gs))) != 0 ||
             buf_puts_lit(&gs->res_head, ",") != 0 ||
-            put_kv(&gs->res_head, "cluster_name", or_empty(cluster_of(gs))) != 0)
+            put_kv(&gs->res_head, "cluster_name", sink_or_empty(cluster_of(gs))) != 0)
             return false;
     }
     gs->head_facts = f;
@@ -1457,10 +1450,8 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
 {
     const gce_facts *f = gcemeta_facts(gs->meta);
 
-    if (gs->id_src != r->src || gs->id_ino != r->src->ino ||
-        gs->id_serial != r->src->serial || gs->id_stream != r->stream ||
-        gs->id_facts != f) {
-        gs->id_src      = nullptr; /* poisoned until the build below succeeds */
+    if (!sink_memo_holds(&gs->id, r) || gs->id_facts != f) {
+        gs->id.src      = nullptr; /* poisoned until the build below succeeds */
         gs->id_memo.len = 0;
 
         if (put_log_name(gs, &gs->id_memo, PB_ENTRY_LOG_NAME, r->stream == LOG_STREAM_STDERR) != 0)
@@ -1511,11 +1502,8 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
             }
         }
 
-        gs->id_src    = r->src;
-        gs->id_ino    = r->src->ino;
-        gs->id_serial = r->src->serial;
-        gs->id_stream = r->stream;
-        gs->id_facts  = f;
+        sink_memo_set(&gs->id, r);
+        gs->id_facts = f;
     }
 
     /* Leave out what the request says for this entry; it still counts
@@ -1758,8 +1746,9 @@ static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, s
         metric_inc(gs->m_cut);
         log_warn("sink %s: an entry from %s/%s/%s is %zu bytes and the limit is %u; sent with "
                  "%zu of its message's %zu bytes and %u field(s) left out",
-                 gs->ns.base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
-                 or_empty(r->src->pod.container), was, GCP_MAX_ENTRY,
+                 gs->ns.base.name, sink_or_empty(r->src->pod.namespace_),
+                 sink_or_empty(r->src->pod.pod), sink_or_empty(r->src->pod.container), was,
+                 GCP_MAX_ENTRY,
                  utf8_cut(r->msg, r->msg_len, gs->fit.msg_len), (size_t)r->msg_len,
                  gs->fit.fields_out);
     }
@@ -1812,9 +1801,9 @@ static bool encode_batch(gcp_sink *gs)
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
                      gs->ns.base.name, entry_len,
-                     or_empty(gs->ns.recs[i]->src->pod.namespace_),
-                     or_empty(gs->ns.recs[i]->src->pod.pod),
-                     or_empty(gs->ns.recs[i]->src->pod.container), GCP_MAX_ENTRY);
+                     sink_or_empty(gs->ns.recs[i]->src->pod.namespace_),
+                     sink_or_empty(gs->ns.recs[i]->src->pod.pod),
+                     sink_or_empty(gs->ns.recs[i]->src->pod.container), GCP_MAX_ENTRY);
             sink_dropped(&gs->ns.base, SINK_DROP_TOO_LARGE, 1);
             gs->body.len = before;
             /* Released here: left in the batch, a 2xx would count it as sent,
@@ -1926,17 +1915,6 @@ static void send_batch(gcp_sink *gs, const char *token)
 }
 
 /* Cloud Logging's errors are JSON naming what it objected to. */
-static bool body_mentions(const http_response *r, const char *needle)
-{
-    size_t nlen = strlen(needle);
-    if (!r->body || r->body_len < nlen)
-        return false;
-    for (size_t i = 0; i + nlen <= r->body_len; i++)
-        if (memcmp(r->body + i, needle, nlen) == 0)
-            return true;
-    return false;
-}
-
 static const char *rejection_hint(const gcp_sink *gs, const http_response *r)
 {
     if (r->status == 401)
@@ -1949,13 +1927,13 @@ static const char *rejection_hint(const gcp_sink *gs, const http_response *r)
     if (r->status != 400)
         return "";
 
-    if (body_mentions(r, "logName"))
+    if (netsink_mentions(r, "logName", false))
         return gs->cfg_project || gcemeta_facts(gs->meta)
                    ? " (the log name was rejected; check the project)"
                    : " (the project is not known yet -- is the metadata server reachable?)";
-    if (body_mentions(r, "resource"))
+    if (netsink_mentions(r, "resource", false))
         return " (the k8s_container resource was rejected; cluster or location may be empty)";
-    if (body_mentions(r, "timestamp"))
+    if (netsink_mentions(r, "timestamp", false))
         return " (a timestamp was rejected; Cloud Logging refuses entries far in the future)";
     return "";
 }
@@ -2043,7 +2021,7 @@ static void gcp_done(void *ud, const http_response *r)
         /* A 200 may describe refused entries; they would be refused again, so
          * count them as dropped and log it. */
         uint32_t refused = 0;
-        if (!taken_unread && r->body_len > 2 && body_mentions(r, "error")) {
+        if (!taken_unread && r->body_len > 2 && netsink_mentions(r, "error", false)) {
             refused = partial_failures(r);
             if (refused > gs->enc_count)
                 refused = gs->enc_count;
@@ -2081,7 +2059,7 @@ static void gcp_done(void *ud, const http_response *r)
      * The rest was delivered; resending would write it twice. A list naming
      * no entry, or all of them, means the batch was refused. */
     if (r->ok && r->status >= 400 && r->status < 500 && r->body_len > 2 &&
-        body_mentions(r, "logEntryErrors")) {
+        netsink_mentions(r, "logEntryErrors", false)) {
         uint32_t refused = partial_failures(r);
         if (refused && refused < gs->enc_count) {
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): "

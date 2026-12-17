@@ -97,11 +97,8 @@ typedef struct {
 
     /* Action line and identity fields, encoded once per (file, stream) run.
      * The inode catches a reused source address, the serial a relabel. */
-    buf           id_memo;
-    const source *id_src;
-    ino_t         id_ino;
-    uint32_t      id_serial;
-    log_stream    id_stream;
+    buf       id_memo;
+    sink_memo id; /* what id_memo was built for, with id_birth */
     /* With document ids the memo has two parts and the record's stamp and
      * offset go between them; id_split is where the first ends (0 without). */
     size_t   id_split;
@@ -224,11 +221,6 @@ static bool load_credential(es_sink *es)
 }
 
 /* --------------------------------------------------------------- encoder -- */
-
-static const char *or_empty(const char *s)
-{
-    return s ? s : "";
-}
 
 /* The log.level pair, comma first, with its length. ECS uses lower case and
  * "critical" for FATAL, "warning" for WARN. An unknown severity is left out
@@ -365,12 +357,11 @@ static size_t index_for(const es_sink *es, const record *r, char *dst, size_t ca
 static bool identity_memo(es_sink *es, const record *r)
 {
     const source *src = r->src;
-    if (es->id_src == src && es->id_ino == src->ino && es->id_stream == r->stream &&
-        es->id_serial == src->serial && es->id_birth == src->birth_ns)
+    if (sink_memo_holds(&es->id, r) && es->id_birth == src->birth_ns)
         return true;
 
     /* Invalidated first: a failure midway must not leave half a memo valid. */
-    es->id_src = nullptr;
+    es->id.src = nullptr;
     buf_reset(&es->id_memo);
     buf *b = &es->id_memo;
 
@@ -455,11 +446,8 @@ static bool identity_memo(es_sink *es, const record *r)
             return false;
     }
 
-    es->id_src    = src;
-    es->id_ino    = src->ino;
-    es->id_stream = r->stream;
-    es->id_serial = src->serial;
-    es->id_birth  = src->birth_ns;
+    sink_memo_set(&es->id, r);
+    es->id_birth = src->birth_ns;
     return true;
 }
 
@@ -754,9 +742,9 @@ static bool encode_batch(es_sink *es)
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u, and "
                      "it is over without its message",
-                     es->ns.base.name, was, or_empty(es->ns.recs[i]->src->pod.namespace_),
-                     or_empty(es->ns.recs[i]->src->pod.pod),
-                     or_empty(es->ns.recs[i]->src->pod.container), ES_MAX_DOC);
+                     es->ns.base.name, was, sink_or_empty(es->ns.recs[i]->src->pod.namespace_),
+                     sink_or_empty(es->ns.recs[i]->src->pod.pod),
+                     sink_or_empty(es->ns.recs[i]->src->pod.container), ES_MAX_DOC);
             sink_dropped(&es->ns.base, SINK_DROP_TOO_LARGE, 1);
             b->len = before;
             record_release(es->ns.recs[i]);
@@ -798,7 +786,7 @@ static void batch_release(es_sink *es)
     es->enc_count          = 0;
     es->enc_limit          = 0;
     es->ns.rec_bytes       = 0;
-    es->id_src             = nullptr;
+    es->id.src             = nullptr;
     es->held_for_privilege = false;
     buf_reset(&es->body);
     buf_reset(&es->packed);
@@ -823,8 +811,9 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
             metric_inc(es->m_cut);
             log_warn("sink %s: a document from %s/%s/%s went with its message cut to fit; the "
                      "limit is %u bytes",
-                     es->ns.base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
-                     or_empty(r->src->pod.container), ES_MAX_DOC);
+                     es->ns.base.name, sink_or_empty(r->src->pod.namespace_),
+                     sink_or_empty(r->src->pod.pod), sink_or_empty(r->src->pod.container),
+                     ES_MAX_DOC);
         }
         record_release(es->ns.recs[i]);
     }
@@ -836,7 +825,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     es->enc_count    = 0;
     es->enc_limit    = 0;
     es->ns.rec_bytes = 0;
-    es->id_src       = nullptr;
+    es->id.src       = nullptr;
     for (uint32_t i = 0; i < es->ns.rec_count; i++)
         es->ns.rec_bytes += record_footprint(es->ns.recs[i]);
     buf_reset(&es->body);

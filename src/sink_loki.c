@@ -172,10 +172,7 @@ typedef struct {
     buf           id_memo;
     /* severity=NAME as an encoded pair, built once per severity. */
     buf sev_memo[LOG_SEV_FATAL + 1];
-    const source *id_src;
-    ino_t         id_ino;
-    uint32_t      id_serial;
-    log_stream    id_stream;
+    sink_memo     id; /* what id_memo was built for */
     /* The source's serial when the memo was taken: build_labels() reads its
      * workload strings, which the pod cache can change mid-batch. */
     uint32_t      memo_serial;
@@ -582,7 +579,7 @@ static void batch_release(loki_sink *ls)
     /* The identity memo is keyed on the source's address. Releasing the batch
      * may free the source, and a new one at the same address with the same
      * inode would inherit the old pod's metadata. */
-    ls->id_src       = nullptr;
+    ls->id.src       = nullptr;
     buf_reset(&ls->packed);
 }
 
@@ -662,7 +659,7 @@ static void batch_settle(loki_sink *ls, uint32_t n)
     ls->est_full   = false;
     ls->memo_src   = nullptr;
     ls->memo_idx   = -1;
-    ls->id_src     = nullptr; /* as in batch_release: a release may free a source */
+    ls->id.src     = nullptr; /* as in batch_release: a release may free a source */
     buf_reset(&ls->packed);
 }
 
@@ -845,9 +842,8 @@ static bool put_severity(loki_sink *ls, buf *w, log_severity sev)
  * per entry tell which pod it was, without a stream per pod. */
 static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 {
-    if (ls->id_src != r->src || ls->id_ino != r->src->ino ||
-        ls->id_serial != r->src->serial || ls->id_stream != r->stream) {
-        ls->id_src      = nullptr; /* poisoned until the build below succeeds */
+    if (!sink_memo_holds(&ls->id, r)) {
+        ls->id.src      = nullptr; /* poisoned until the build below succeeds */
         ls->id_memo.len = 0;
         const loki_facts facts = facts_of(ls, r);
         for (size_t i = 0; i < _Countof(facts.f); i++) {
@@ -872,10 +868,7 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
             if (!promoted && !put_metadata_raw_to(&ls->id_memo, fname, nlen, fval, vlen))
                 return false;
         }
-        ls->id_src    = r->src;
-        ls->id_ino    = r->src->ino;
-        ls->id_serial = r->src->serial;
-        ls->id_stream = r->stream;
+        sink_memo_set(&ls->id, r);
     }
     return buf_append(w, ls->id_memo.p, ls->id_memo.len) == 0;
 }
@@ -895,8 +888,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
     size_t at_least = head;
     if (ls->structured_metadata) {
         at_least += r->blob_len - 2u * r->field_count;
-        if (ls->id_src == r->src && ls->id_ino == r->src->ino &&
-            ls->id_serial == r->src->serial && ls->id_stream == r->stream)
+        if (sink_memo_holds(&ls->id, r))
             at_least += ls->id_memo.len;
         if (r->severity != LOG_SEV_UNKNOWN)
             at_least += ls->sev_memo[r->severity].len;
@@ -1197,23 +1189,6 @@ static uint64_t loki_limit_in(const http_response *r)
     return any ? v : 0;
 }
 
-/* Case-insensitive substring search over a body that is not NUL-terminated. */
-static bool body_mentions(const http_response *r, const char *needle)
-{
-    size_t nlen = strlen(needle);
-    if (!r->body || r->body_len < nlen)
-        return false;
-    for (size_t i = 0; i + nlen <= r->body_len; i++) {
-        size_t k = 0;
-        while (k < nlen &&
-               tolower((unsigned char)r->body[i + k]) == tolower((unsigned char)needle[k]))
-            k++;
-        if (k == nlen)
-            return true;
-    }
-    return false;
-}
-
 /* A hint about what to change, from the status and Loki's message, since the
  * raw body is truncated in the log. */
 static const char *rejection_hint(const loki_sink *ls, const http_response *r)
@@ -1225,13 +1200,13 @@ static const char *rejection_hint(const loki_sink *ls, const http_response *r)
     if (r->status != 400)
         return "";
 
-    if (body_mentions(r, "too new"))
+    if (netsink_mentions(r, "too new", true))
         return " (this node's clock is ahead of Loki's, or the logs carry future timestamps)";
-    if (body_mentions(r, "too old"))
+    if (netsink_mentions(r, "too old", true))
         return " (older than Loki's reject_old_samples_max_age)";
-    if (body_mentions(r, "structured metadata") && ls->structured_metadata)
+    if (netsink_mentions(r, "structured metadata", true) && ls->structured_metadata)
         return " (this Loki will not take structured metadata; set structured_metadata: false)";
-    if (body_mentions(r, "label"))
+    if (netsink_mentions(r, "label", true))
         return " (check this sink's labels)";
     return "";
 }
@@ -1319,7 +1294,7 @@ static void loki_done(void *ud, const http_response *r)
      * re-cut. Each refusal shortens or drops the push, so this cannot loop: a
      * single record, or a push the new ceiling would not shorten (under the
      * floor, or all label sets), is dropped. */
-    bool too_large = r->ok && (r->status == 413 || body_mentions(r, "larger than max"));
+    bool too_large = r->ok && (r->status == 413 || netsink_mentions(r, "larger than max", true));
     if (too_large && ls->send_count == 1) {
         char what[96];
         snprintf(what, sizeof(what), "Loki refused a push of it alone with HTTP %d", r->status);
@@ -1379,7 +1354,7 @@ static void loki_done(void *ud, const http_response *r)
     /* So is a 5xx saying "invalid name": Loki repeats it for a name it
      * refuses, and holding it would stall every file on the node. The sink
      * sends no such name; this covers rules it does not know yet. */
-    if (r->ok && r->status >= 500 && body_mentions(r, "invalid name"))
+    if (r->ok && r->status >= 500 && netsink_mentions(r, "invalid name", true))
         permanent = true;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
