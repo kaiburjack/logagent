@@ -8,13 +8,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* What getdents64(2) writes, one entry after another, is the kernel's
- * linux_dirent64: an 8-byte inode, an 8-byte offset, the entry's length in
- * two bytes, its type in one, then the name. On the 64-bit targets the
- * agent is built for, both libcs' struct dirent are that layout -- musl's
- * readdir() hands out the getdents64 buffer as it is -- so its offsets are
- * the kernel's, pinned here. Read field by field with memcpy, so that nothing
- * depends on where in the buffer an entry starts. */
+/* getdents64(2) writes the kernel's linux_dirent64: 8-byte inode, 8-byte
+ * offset, 2-byte length, 1-byte type, then the name. On our 64-bit targets
+ * both libcs' struct dirent has that layout, so its offsets are used, pinned
+ * here. Fields are read with memcpy, so an entry's alignment does not
+ * matter. */
 static constexpr size_t RECLEN_AT = offsetof(struct dirent, d_reclen);
 static constexpr size_t TYPE_AT   = offsetof(struct dirent, d_type);
 static constexpr size_t NAME_AT   = offsetof(struct dirent, d_name);
@@ -49,9 +47,9 @@ const char *dirread_next(dirread *d, unsigned char *type)
     size_t               left = d->end - d->pos;
     unsigned short       reclen;
     memcpy(&reclen, e + RECLEN_AT, sizeof(reclen));
-    /* An entry the kernel would never write -- shorter than its own header
-     * and a name's terminator, or running past what it returned, or with no
-     * terminator inside it -- is a failed read, not a name. */
+    /* An entry the kernel would never write (shorter than its header plus a
+     * terminator, past the end of the read, or unterminated) is a failed
+     * read. */
     if (left < NAME_AT + 1 || reclen < NAME_AT + 1 || reclen > left ||
         !memchr(e + NAME_AT, '\0', reclen - NAME_AT)) {
         d->error = EIO;

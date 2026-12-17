@@ -36,8 +36,7 @@ bool url_escape_query(char *dst, size_t cap, const char *src)
     size_t            n     = 0;
     for (const char *p = src; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        /* RFC 3986 unreserved. Everything else is escaped, which is more than
-         * strictly required and costs nothing here. */
+        /* RFC 3986 unreserved; everything else is escaped, more than needed. */
         bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
         if (plain) {
@@ -96,10 +95,8 @@ bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len)
     dst[n] = '\0';
     return true;
 
-    /* Empty rather than half-decoded. Every caller reads the buffer whether
-     * this said yes or no, and a part-written one does not merely hold a
-     * truncated value: in a slot that is reused -- a subscriber table's -- the
-     * bytes past the prefix this call wrote are the previous occupant's. */
+    /* Empty, not half-decoded: callers read the buffer either way, and in a
+     * reused slot the bytes past a partial write are the previous value's. */
 refuse:
     if (cap)
         dst[0] = '\0';
@@ -130,8 +127,8 @@ bool url_query_get(const char *query, size_t query_len, const char *name, char *
 
 /* --------------------------------------------------------------- jitter -- */
 
-/* xorshift32. Seeded from the pid and the clock, which is enough to make two
- * pods started in the same second disagree, and is the whole requirement. */
+/* xorshift32, seeded from the pid and the clock: enough for two pods started
+ * in the same second to differ. */
 static uint32_t rnd_next(void)
 {
     static uint32_t s;
@@ -162,9 +159,8 @@ struct arena_block {
     arena_block *next;
     size_t       cap;
     size_t       used;
-    /* The header is 24 bytes on LP64, so without this the payload would start
-     * 8 bytes past a 16-byte boundary and every "aligned" offset inside it
-     * would be misaligned by 8. */
+    /* The header is 24 bytes on LP64; without this every offset in the
+     * payload would be misaligned by 8. */
     _Alignas(ARENA_ALIGN) char data[];
 };
 
@@ -202,21 +198,16 @@ void *arena_alloc(arena *a, size_t n)
         return p;
     }
 
-    /* A large request gets a dedicated block spliced in *behind* the head so
-     * the head block's remaining space stays available for small allocations. */
+    /* A large request gets its own block, linked behind the head so the head's
+     * free space stays usable for small allocations. */
     if (need > a->block_size / 2) {
         arena_block *big = arena_new_block(a, need);
         if (!big)
             return nullptr;
         big->used = need;
         if (!b) {
-            /* Nothing to splice behind yet. An ordinary block goes in front,
-             * so that the oversized one is reachable as head->next and a
-             * reset can free it: made the head instead, it always has room,
-             * nothing is ever pushed in front of it, and it is pinned for the
-             * life of the arena. One 4 MB line arriving first would hold its
-             * block for the process's life, where the same line arriving
-             * second does not. */
+            /* No head yet: add an ordinary one, so a reset frees the big block
+             * (as the head it would be kept for the arena's life). */
             arena_block *first = arena_new_block(a, a->block_size);
             if (!first) {
                 a->total -= sizeof(*big) + big->cap;
@@ -318,8 +309,7 @@ int buf_grow(buf *b, size_t extra)
     return 0;
 }
 
-/* The appends as GCC's analyzer sees them; every other build has util.h's
- * inline ones, and the reason is written there. */
+/* Out-of-line appends for GCC's analyzer only; see util.h. */
 #ifdef LOGAGENT_GCC_ANALYZER
 int buf_append(buf *b, const void *data, size_t n)
 {
@@ -368,10 +358,8 @@ int buf_vprintf(buf *b, const char *fmt, va_list ap)
     int w = vsnprintf(b->p + b->len, (size_t)n + 1, fmt, ap);
     if (w < 0)
         return -1;
-    /* What it would have written, not what it did -- and only n + 1 bytes were
-     * reserved. Taking it at its word on a disagreement between the two passes
-     * puts len past cap, where buf_reserve's cap - len underflows and every
-     * later append writes past the block with no growth at all. */
+    /* w is what it would have written. Add at most n: only n + 1 bytes were
+     * reserved, and len past cap would break buf_reserve's cap - len. */
     b->len += (size_t)w < (size_t)n ? (size_t)w : (size_t)n;
     return 0;
 }
@@ -385,12 +373,10 @@ int buf_printf(buf *b, const char *fmt, ...)
     return rc;
 }
 
-/* Returns the length of the UTF-8 sequence starting at p, or 0 if the bytes
- * are not a valid, shortest-form, non-surrogate encoding. */
 size_t utf8_seq_len(const unsigned char *p, size_t avail)
 {
     if (avail == 0)
-        return 0; /* the header offers 0 as an input; reading p[0] first is a byte past the end */
+        return 0; /* p[0] would be past the end */
     unsigned char c = p[0];
     if (c < 0x80)
         return 1;
@@ -420,18 +406,16 @@ size_t utf8_seq_len(const unsigned char *p, size_t avail)
     return 0;
 }
 
-/* The lanes of a word that need a look before they can go into a JSON
- * string as they are: a control byte, a quote, a backslash, or a byte with
- * its high bit set. Zero says all eight can. */
+/* The lanes of a word that cannot go into a JSON string unchecked: a control
+ * byte, quote, backslash or high bit. Zero if all eight can. */
 static inline uint64_t json_special(uint64_t v)
 {
     return swar_has_less(v, 0x20) | swar_has_byte(v, '"') | swar_has_byte(v, '\\') |
            (v & SWAR_HIGHS);
 }
 
-/* The same of sixteen bytes at once, a lane each. Below 0x20 and at 0x80 or
- * above is one unsigned compare once 0x20 is taken away: the control bytes
- * wrap round to the top. */
+/* The same for sixteen bytes. After subtracting 0x20, control bytes wrap to
+ * the top, so one unsigned compare finds them and bytes >= 0x80. */
 static inline block16 json_special16(const unsigned char *p)
 {
     static const lanes16 SPACE = { 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
@@ -449,12 +433,9 @@ static inline block16 json_special16(const unsigned char *p)
     return hit;
 }
 
-/* How much of the front of p[0..n) is known to need no escaping: n when
- * none of it does. Sixteen bytes at a time while sixteen are left, else a
- * word, and the last block or word read from the end rather than a byte loop
- * over what is left of it. A string with something in its tail gets back
- * only the blocks before it, which is all the caller needs: the rest is the
- * slow path's to walk. */
+/* How many leading bytes of p[0..n) need no escaping (n if all). Scans 16 or
+ * 8 bytes a step and reads the last block from the end, not by a byte loop;
+ * if that tail is not clean, only the blocks before it count. */
 static inline size_t json_clean_prefix(const unsigned char *p, size_t n)
 {
     if (n >= sizeof(block16)) {
@@ -486,8 +467,8 @@ static inline size_t json_clean_prefix(const unsigned char *p, size_t n)
     return n && json_special(swar_load_short(p, n)) ? 0 : n;
 }
 
-/* The same n bytes copied as two halves that overlap, so that the escaper's
- * entry point can finish a short string without calling anything. 1 <= n <= 32. */
+/* Copies n bytes (1 <= n <= 32) as two overlapping halves, so the escaper's
+ * entry point calls nothing for a short string. */
 static inline void copy_upto32(char *d, const char *s, size_t n)
 {
     if (n >= 16) {
@@ -507,9 +488,8 @@ static inline void copy_upto32(char *d, const char *s, size_t n)
     }
 }
 
-/* An append the buffer is known to have room for, by memcpy. Its own
- * function so that the escaper's entry point makes no call it has to come
- * back from, and so needs to save nothing on the way in. */
+/* An append known to fit. Separate so the escaper's entry point makes only
+ * tail calls and saves nothing on entry. */
 [[gnu::noinline]] static int append_fits(buf *b, const char *s, size_t n)
 {
     size_t at = b->len;
@@ -518,8 +498,8 @@ static inline void copy_upto32(char *d, const char *s, size_t n)
     return 0;
 }
 
-/* The string that does have something to escape, from byte i on; everything
- * before i is known clean and not yet written. */
+/* A string with something to escape at or after byte i; the bytes before i
+ * are clean and not yet written. */
 [[gnu::noinline]] static int json_escape_from(buf *b, const char *s, size_t n, size_t i)
 {
     static const char hex[] = "0123456789abcdef";
@@ -530,16 +510,9 @@ static inline void copy_upto32(char *d, const char *s, size_t n)
         return -1;
 
     while (i < n) {
-        /* Almost none of a log line needs escaping, so find the run that does
-         * not and take it in one append. A byte at a time through buf_putc is
-         * a call and a capacity check per character, and lands near the top of
-         * the profile.
-         *
-         * Words while a word is left, the way the JSON parser scans a
-         * string: a lane under 0x20, a quote, a backslash or a high bit set
-         * is a byte that needs looking at, and the lowest such lane is where
-         * the run ends. The byte loop then finishes a tail too short for a
-         * word, or re-tests the one byte a word found. */
+        /* Most of a log line needs no escaping: find the clean run, a word at
+         * a time, and append it at once. The byte loop finishes a short tail
+         * or re-tests the byte a word flagged. */
         size_t run = i;
         while (n - run >= sizeof(uint64_t)) {
             uint64_t v;
@@ -603,14 +576,9 @@ static inline void copy_upto32(char *d, const char *s, size_t n)
 
 int buf_append_json_escaped(buf *b, const char *s, size_t n)
 {
-    /* Almost no string that reaches here has anything in it to escape: a
-     * key, a level, a logger, a thread name, most messages. Those are the
-     * ones this function is for -- a few words to see that they are clean and
-     * one copy -- and every call it makes is its last act, so that it needs
-     * no frame of its own: it runs several times for every log line and the
-     * strings average twenty bytes, where the entry and exit of a larger
-     * function cost more than the scan. Anything else goes to the loop
-     * above. */
+    /* Most strings here (keys, levels, most messages) need no escaping: check
+     * a few words, then copy once. Runs several times per line, so every call
+     * is a tail call and needs no stack frame. */
     size_t clean = json_clean_prefix((const unsigned char *)s, n);
     if (clean != n)
         return json_escape_from(b, s, n, clean);
@@ -658,9 +626,8 @@ const char *mem_find(const char *s, int c, size_t n)
         }
         if (i == n)
             return nullptr;
-        /* What is left is shorter than a block, so it is read as the last
-         * whole one. The bytes that block shares with the one before were
-         * just found clean, so its first hit is the first hit. */
+        /* Read the tail as the last whole block. Its overlap with the block
+         * before was clean, so its first hit is the first hit. */
         size_t at = block16_find(s + n - BLOCK, needle);
         return at < BLOCK ? s + n - BLOCK + at : nullptr;
     }
@@ -690,12 +657,9 @@ size_t utf8_cut(const char *s, size_t len, size_t cap)
 {
     if (len <= cap)
         return len;
-    /* Back to the start of the sequence the cut landed inside. At most three
-     * bytes: a sequence is four at the longest, so a fourth continuation byte
-     * is not part of one and there is nothing to back out of. Unbounded, a
-     * value that is entirely continuation bytes -- binary in a lifted field --
-     * walks all the way to zero and the whole value is thrown away, which on
-     * a Loki label is the empty stream label the caller is trying to avoid. */
+    /* Back up to the start of the sequence: at most three bytes. Unbounded,
+     * a value of only continuation bytes would be cut to nothing, the empty
+     * Loki label the caller is avoiding. */
     size_t n = cap;
     for (int back = 0; back < 3 && n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80; back++)
         n--;
@@ -736,16 +700,14 @@ void buf_compact(buf *b, size_t keep)
     size_t want = b->len > keep ? b->len : keep;
     if (b->cap <= want * 2)
         return;
-    /* Nothing to keep at all: release rather than realloc to zero, which
-     * frees the block and hands back nullptr -- a dangling p with its old
-     * cap, and the next append writes into freed memory. */
+    /* Free rather than realloc to zero, which frees the block and returns
+     * nullptr, leaving p dangling. */
     if (want == 0) {
         buf_free(b);
         return;
     }
-    /* A realloc that shrinks can still fail, and glibc's may return a
-     * different block; either way the buffer is intact and the only thing
-     * lost is the saving. */
+    /* A shrinking realloc can fail; the buffer is then intact and only the
+     * saving is lost. */
     char *p = realloc(b->p, want);
     if (!p)
         return;
@@ -792,11 +754,8 @@ static int64_t days_from_civil(int y, int m, int d)
     return (int64_t)era * 146097 + doe - 719468;
 }
 
-/* Consecutive log lines carry the same date essentially always, and this runs
- * once per line on the CRI timestamp. A pure function of three small integers,
- * so the last answer is worth remembering: it turns six divisions into three
- * comparisons. A real date never has month zero, so the zeroed initial state
- * cannot be hit. */
+/* Consecutive lines nearly always share a date, so the last result is cached.
+ * No date has month 0, so the zeroed start never hits. */
 static int     civil_y, civil_m, civil_d;
 static int64_t civil_days;
 
@@ -860,12 +819,8 @@ int days_in_month(int y, int m)
 
 uint64_t rfc3339_dates_worked_out;
 
-/* Whether the nineteen bytes at s are the remembered front of a timestamp,
- * the separator at byte 10 aside.
- *
- * Sixteen bytes and three rather than nineteen at once: a compare of a word
- * or two the compiler turns into loads, one it cannot becomes a call to the
- * library, and this is two calls per line of text. */
+/* Whether the 19 bytes at s are the remembered front, ignoring byte 10. As
+ * 16 + 3 bytes, which compile to loads; 19 would be a library call. */
 static inline bool rfc3339_memo_is(bool ok, const char *prefix, const char *s)
 {
     return ok && ((memcmp(s, prefix, 16) == 0 && memcmp(s + 16, prefix + 16, 3) == 0) ||
@@ -873,9 +828,8 @@ static inline bool rfc3339_memo_is(bool ok, const char *prefix, const char *s)
                    memcmp(s + 11, prefix + 11, 8) == 0));
 }
 
-/* The calendar seconds of the nineteen bytes at s, validated, or false: what
- * the memo below spares nearly every call. Out of line, so that a call the
- * memo answers needs no frame. */
+/* The validated calendar seconds of the 19 bytes at s, or false. The memo
+ * spares nearly every call; out of line so a memo hit needs no frame. */
 [[gnu::noinline]] static bool rfc3339_wall(const char *s, int64_t *out)
 {
     if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
@@ -903,16 +857,15 @@ static inline bool rfc3339_memo_is(bool ok, const char *prefix, const char *s)
     return true;
 }
 
-/* The memo rfc3339_parse keeps; see there. Single-threaded, like
- * everything here. */
+/* The memo rfc3339_parse keeps; see there. */
 static char     rfc_memo_prefix[2][19];
 static bool     rfc_memo_ok[2];
 static int64_t  rfc_memo_wall[2];
 static unsigned rfc_memo_last; /* which of the two was used last */
 static unsigned rfc_memo_next; /* which of the two to try first */
 
-/* Everything after the nineteen bytes the memo covers: the fraction, the
- * zone, and the bounds, given the wall-clock seconds of the front. */
+/* What follows the 19 bytes the memo covers (fraction, zone, range check),
+ * given the front's wall-clock seconds. */
 static inline bool rfc3339_tail(const char *s, size_t len, int64_t wall, uint64_t *out_ns)
 {
     size_t   i    = 19;
@@ -920,19 +873,13 @@ static inline bool rfc3339_tail(const char *s, size_t len, int64_t wall, uint64_
     if (s[i] == '.') { /* s[19] exists: len >= 20 was checked at entry */
         i++;
         size_t start = i;
-        /* The first digit is worth 1e8 ns, the ninth 1. Looked up rather than
-         * divided down: a nanosecond timestamp has nine of them and this runs
-         * on every line, so it was nine integer divisions per log line. */
+        /* Digit k is worth SCALE[k] ns: a lookup, not a division per digit. */
         static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
                                            1000u,      100u,      10u,      1u };
         size_t   digit = 0;
         uint32_t eight;
-        /* A runtime's timestamp carries nine digits, so the fraction is a
-         * word of digits and one more: the word is converted in one go and
-         * the loop takes the ninth. An application's carries three --
-         * milliseconds, as Java and most loggers write them -- which are
-         * taken at once when a byte that is not a digit follows. Anything
-         * else is read a digit at a time. */
+        /* Fast paths: a runtime's nine digits as eight plus one, and an
+         * application's three (milliseconds) followed by a non-digit. */
         if (len - i >= 8 && swar_digits8(s + i, &eight)) {
             frac  = eight * 10u;
             digit = 8;
@@ -981,17 +928,10 @@ static inline bool rfc3339_tail(const char *s, size_t len, int64_t wall, uint64_
         return false;
 
     int64_t secs = wall - offset_sec;
-    if (secs < 0) /* pre-epoch timestamps are not something we ship */
+    if (secs < 0) /* pre-epoch: refused */
         return false;
-    /* Nanoseconds in a uint64 run out on 2554-07-21, and the year here comes
-     * from four digits of somebody's log line, so 9999 is reachable and wraps
-     * silently. The same boundary the JSON number path enforces: a date we
-     * cannot represent is refused, not folded into a plausible-looking one.
-     *
-     * The fraction is part of the sum and therefore part of the check. On the
-     * last representable second, 2554-07-21T23:34:33Z, everything from
-     * .709551616 up wraps to 1970 -- a one-second window that a check on the
-     * seconds alone lets straight through. */
+    /* Nanoseconds in a uint64 end at 2554-07-21T23:34:33.709551615Z; refuse
+     * rather than wrap. The fraction counts: the last second can wrap too. */
     if (secs > 18446744073LL || (secs == 18446744073LL && frac > 709551615u))
         return false;
 
@@ -999,10 +939,8 @@ static inline bool rfc3339_tail(const char *s, size_t len, int64_t wall, uint64_
     return true;
 }
 
-/* A front the memo does not have: worked out, remembered over the memo that
- * was not used last, and the rest read as for any other. A call of its own,
- * reached as the last thing rfc3339_parse does, so that a call the memo
- * answers needs no frame for it. */
+/* A front not in the memo: computed and stored over the memo not used last.
+ * A separate tail call, so a memo hit needs no frame. */
 [[gnu::noinline]] static bool rfc3339_parse_new_front(const char *s, size_t len,
                                                      uint64_t *out_ns)
 {
@@ -1023,28 +961,14 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     if (len < 20)
         return false;
 
-    /* Consecutive lines land within the same second, so the civil front of
-     * the timestamp -- "2026-08-27T14:21:02" -- repeats for hundreds of lines
-     * while only the fraction moves. A compare against the last prefix
-     * replaces six field parses and their validation. The memo keys on the
-     * digits and punctuation but not on the separator at byte 10: a text
-     * line's own timestamp writes a space where the runtime's writes a T,
-     * and the two are parsed in turn for every line of it, so keying on that
-     * byte would miss on every call. The memo holds only prefixes that passed
-     * validation, and stores wall-clock seconds with no zone applied: the
-     * zone is part of the tail and is parsed fresh every time.
+    /* Lines within one second share the front "2026-08-27T14:21:02", so a
+     * compare against a remembered, validated front replaces six field
+     * parses. The separator at byte 10 is ignored: a text line's timestamp
+     * may have a space where the runtime's has a T. The zone is in the tail.
      *
-     * Two of them, the one used last and the one before it. The runtime
-     * writes UTC and an application writes what its TZ says, so the two
-     * timestamps of a line are the same second and, as wall clocks, an hour
-     * or several apart: with one memo each of them evicted the other on
-     * every call, and every line parsed two calendars.
-     *
-     * And which to try first follows from the last two calls: the two
-     * timestamps of a text line are asked in turn, and when the last two
-     * answers came from different memos the next is the other one's again --
-     * tried first, it spares every call of such a line a failed compare.
-     * Single-threaded, like everything here. */
+     * Two memos, as the runtime's UTC and the application's local time on
+     * one line differ as wall clocks. When the last two calls alternated
+     * between them, the other memo is tried first. */
     unsigned m = rfc_memo_next;
     if (!rfc3339_memo_is(rfc_memo_ok[m], rfc_memo_prefix[m], s)) {
         m ^= 1u;
@@ -1106,8 +1030,7 @@ size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap)
 {
     time_t    secs = (time_t)(ns / 1000000000u);
     struct tm tm;
-    /* An unset or UTC TZ renders the established shape: +00:00 and Z name
-     * the same instant, and Z is what this agent's logs have always said. */
+    /* An unset or UTC TZ gives the Z form. */
     if (!localtime_r(&secs, &tm) || tm.tm_gmtoff == 0)
         return rfc3339_format(ns, out, cap);
     if (cap < 36)
@@ -1142,10 +1065,9 @@ size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap)
 
 /* --------------------------------------------------------------- string -- */
 
-/* Returns the position just past the ']' of the bracket expression that starts
- * at p, or nullptr if there is no closing bracket -- in which case the '[' is
- * matched literally, which is what shells do and what keeps a typo in a config
- * pattern from silently matching everything. */
+/* The position past the ']' closing the bracket expression at p, or nullptr
+ * if unclosed. Then the '[' matches literally, as in shells, so a typo does
+ * not match everything. */
 static const char *class_end(const char *p)
 {
     const char *q = p + 1;
@@ -1192,14 +1114,11 @@ static bool class_match(const char *p, unsigned char c)
     return hit != negate;
 }
 
-/* The matcher that backtracks: when a byte does not fit, the last '*' takes
- * one more and the rest of the pattern is tried again from there. Fast for
- * the patterns people write, and iterative, so a hostile one cannot blow the
- * stack -- but the rest of the pattern can match most of the way at every
- * byte before it fails, which costs the pattern's length for every byte of
- * the subject: "*aaa...ab", 256 bytes, against a 256 KB line of a's is sixty
- * million steps. So it counts the pattern bytes it reads, and gives up with
- * -1 past `budget`; otherwise 1 for a match, 0 for none. */
+/* The backtracking matcher: on a mismatch the last '*' takes one more byte
+ * and the rest of the pattern is retried. Iterative, but it can cost the
+ * pattern's length per subject byte ("*aaa...ab", 256 bytes, against a 256 KB
+ * line of a's is sixty million steps). So it counts pattern bytes read and
+ * returns -1 past `budget`; otherwise 1 for a match, 0 for none. */
 static int glob_backtrack(const char *pattern, const char *s, size_t n, size_t budget)
 {
     const char *star  = nullptr; /* pattern position just after the last '*' */
@@ -1264,9 +1183,8 @@ typedef struct {
 
 enum : uint8_t { GLOB_LIT, GLOB_ANY, GLOB_CLASS, GLOB_STAR };
 
-/* The position of a pattern that begins at p, read as glob_backtrack reads
- * it -- a run of '*' is one, an unclosed '[' and a trailing '\' are
- * themselves -- and where the next one begins. */
+/* Reads the pattern position at p as glob_backtrack does (a run of '*' is
+ * one; an unclosed '[' or a trailing '\' is literal); returns the next. */
 static const char *glob_unit_at(const char *p, glob_unit *u)
 {
     if (*p == '*') {
@@ -1300,11 +1218,10 @@ static size_t glob_units(const char *p, glob_unit *u)
     return m;
 }
 
-/* A pattern as an automaton run on all of its states at once: a bit per
- * position, bit k standing for "the first k positions match what has been
- * read", a word for every sixty-four of them. A byte of the subject moves
- * on one the bits of the positions it fits, and a '*' keeps its own: a few
- * operations a word, whatever the pattern. */
+/* A pattern as a bit-parallel automaton: bit k means "the first k positions
+ * match what has been read", 64 positions per word. Each subject byte moves
+ * on the bits of the positions it fits, and a '*' keeps its own: a few
+ * operations per word, whatever the pattern. */
 typedef struct {
     const char *key;        /* the address the pattern was given at */
     char       *pattern;    /* the pattern itself, which `u` points into */
@@ -1356,8 +1273,7 @@ static glob_auto *glob_compile(const char *pattern)
     return a;
 }
 
-/* The positions byte c fits, worked out the first time c is met: a line of
- * few distinct bytes costs few rows. */
+/* The positions byte c fits, computed the first time c is seen. */
 static const uint64_t *glob_row(glob_auto *a, unsigned char c)
 {
     uint64_t *row = a->rows + (size_t)c * a->w;
@@ -1373,9 +1289,8 @@ static const uint64_t *glob_row(glob_auto *a, unsigned char c)
     return row;
 }
 
-/* A '*' matches nothing as well: a position reached before one is reached
- * after it too. A run of '*' is one position, so no two stand side by side
- * and one pass is enough. */
+/* A '*' also matches nothing, so a position reached before one is reached
+ * after it too. A run of '*' is one position, so one pass suffices. */
 static void glob_close(uint64_t *v, const uint64_t *star, size_t w)
 {
     uint64_t carry = 0;
@@ -1412,12 +1327,10 @@ static bool glob_run(glob_auto *a, const char *s, size_t n)
     return (d[a->m / 64] >> (a->m % 64)) & 1;
 }
 
-/* The automata of the patterns that have needed one, kept by the address the
- * pattern was given at -- a pattern lives as long as the configuration that
- * holds it, and is matched again on every line -- and checked against its
- * text, since the address can come to hold another. One for each costly
- * pattern a configuration holds, which for the patterns people write is
- * none; past that the oldest makes way. */
+/* Automata of costly patterns, keyed by the pattern's address (a pattern
+ * lives as long as its config and is matched on every line) and checked
+ * against its text, since the address may be reused. Usually there are none;
+ * past GLOB_KEPT the oldest is replaced. */
 enum { GLOB_KEPT = 16 };
 static glob_auto *g_glob_kept[GLOB_KEPT];
 static size_t     g_glob_kept_n;
@@ -1480,9 +1393,8 @@ bool glob_match_n(const char *pattern, const char *s, size_t n)
     glob_auto *a = g_glob_kept_n ? glob_kept(pattern) : nullptr;
     if (a)
         return glob_run(a, s, n);
-    /* Four pattern bytes a subject byte, and a thousand to begin with: more
-     * than the patterns people write spend, and little enough that no match
-     * costs more than a few times reading the line. */
+    /* Four pattern bytes per subject byte, plus 1024: more than ordinary
+     * patterns need, and no match costs more than a few reads of the line. */
     size_t budget = n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
     int    r      = glob_backtrack(pattern, s, n, budget);
     if (r >= 0)
@@ -1505,10 +1417,8 @@ bool line_error_led(const char *s, size_t len)
     while (i < len && s[i] == ' ')
         i++;
     size_t tok = i;
-    /* Even an application's own error class name ("DatabaseConnectionError")
-     * ends well inside 48 characters, and this runs on every undecided line
-     * -- the bounded walk keeps a line-long token (a base64 dump, say) from
-     * being scanned end to end for nothing. */
+    /* Error class names end well within 48 characters. The bound keeps a
+     * line-long token (a base64 dump) from being scanned on every line. */
     size_t stop = tok + 48 < len ? tok + 48 : len;
     while (i < stop &&
            ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
@@ -1536,9 +1446,8 @@ bool glob_match(const char *pattern, const char *s)
     return glob_match_n(pattern, s, strlen(s));
 }
 
-/* How likely a byte is to be met in a log line, as a rank: the byte of a
- * piece that is searched for is the one met least, so that most of the line
- * is passed sixteen bytes a step. Nothing depends on it but the time. */
+/* How rare a byte is in log lines, as a rank. A piece is searched for by its
+ * rarest byte, so most of the line is skipped 16 bytes a step. Speed only. */
 static unsigned glob_byte_rank(unsigned char c)
 {
     if (c == ' ' || c == 'e' || c == 't' || c == 'a' || c == 'o' || c == 'i' || c == 'n' ||
@@ -1571,9 +1480,7 @@ bool glob_plan_make(glob_plan *g, arena *a, const char *pattern)
     if (stars > UINT16_MAX)
         return true;
 
-    /* The text with its escapes taken out, a piece after a piece, and the
-     * pieces between two stars each: there is one fewer of those than there
-     * are stars. */
+    /* The unescaped text, and the pieces between two stars. */
     char       *bytes = arena_alloc(a, text + 1);
     glob_piece *mid   = stars > 1 ? arena_calloc(a, (stars - 1) * sizeof(*mid)) : nullptr;
     if (!bytes || (stars > 1 && !mid))
@@ -1598,7 +1505,7 @@ bool glob_plan_make(glob_plan *g, arena *a, const char *pattern)
             g->tail     = bytes + from;
             g->tail_len = (uint32_t)len;
         } else if (seen > 0 && len > 0 && piece + 1 < stars) {
-            /* Between two stars, of which there is one fewer than stars. */
+            /* A piece between two stars. */
             glob_piece *m = &mid[piece++];
             m->s          = bytes + from;
             m->len        = (uint32_t)len;
@@ -1629,9 +1536,8 @@ bool glob_plan_make(glob_plan *g, arena *a, const char *pattern)
     return true;
 }
 
-/* The first place the piece is at in [p, end), or nullptr; *spent is the
- * bytes compared at places it was not, and past `budget` the answer is
- * nullptr with *spent above it. */
+/* Where the piece first occurs in [p, end), or nullptr. *spent counts bytes
+ * compared at failed places; past `budget` it returns nullptr. */
 static const char *glob_piece_find(const glob_piece *m, const char *p, const char *end,
                                    size_t *spent, size_t budget)
 {
@@ -1663,10 +1569,9 @@ bool glob_plan_match_pieces(const glob_plan *g, const char *s, size_t n)
         !mem_eq(s + n - g->tail_len, g->tail, g->tail_len))
         return false;
 
-    /* Each piece at the first place it fits after the one before: text has
-     * one way to match, so the first place leaves the most for the rest.
-     * Spent like the backtracking is, and past that the pattern is matched
-     * the way one that costs is. */
+    /* Each piece at its first fit after the one before: plain text matches
+     * one way, so the earliest place leaves the most for the rest. Budgeted
+     * like glob_match_n's backtracking; over budget it goes there. */
     const char *p      = s + g->head_len;
     const char *end    = s + n - g->tail_len;
     size_t      spent  = 0;
@@ -1804,9 +1709,7 @@ bool token_file_read(const char *path, char *out, size_t cap)
 {
     if (cap < 2)
         return false;
-    /* Cleared first, so that whatever is read is terminated by the zeroes
-     * behind it -- the last byte is never read into -- and nothing indexes
-     * the buffer by a count that came out of the file. */
+    /* Zeroed first, and the last byte is never read into: always terminated. */
     memset(out, 0, cap);
     FILE *f = fopen(path, "re");
     if (!f)
@@ -1837,9 +1740,8 @@ size_t str_copy(char *dst, size_t dst_size, const char *src)
 
 /* ---------------------------------------------------------------- base64 -- */
 
-/* One lookup per digit. '-' and '_' map to the same values as '+' and '/':
- * the two alphabets differ only in those two characters, so accepting both
- * costs two entries and refuses nothing that either would have produced. */
+/* One lookup per digit. '-' and '_' decode like '+' and '/', the only
+ * characters where the standard and URL-safe alphabets differ. */
 static const unsigned char B64[256] = {
     ['A'] = 0,  ['B'] = 1,  ['C'] = 2,  ['D'] = 3,  ['E'] = 4,  ['F'] = 5,  ['G'] = 6,
     ['H'] = 7,  ['I'] = 8,  ['J'] = 9,  ['K'] = 10, ['L'] = 11, ['M'] = 12, ['N'] = 13,
@@ -1853,9 +1755,7 @@ static const unsigned char B64[256] = {
     ['/'] = 63, ['-'] = 62, ['_'] = 63,
 };
 
-/* Everything not in the table above reads as zero, which is also what 'A'
- * legitimately decodes to -- so the one character that means zero is named
- * here, and every other zero is a byte that is not base64 at all. */
+/* Bytes missing from the table read as 0, like 'A'; only 'A' is valid. */
 static bool b64_bad(unsigned char c)
 {
     return B64[c] == 0 && c != 'A';
@@ -1867,9 +1767,7 @@ ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len)
     while (src_len && src[src_len - 1] == '=')
         src_len--;
 
-    /* Four digits carry three bytes. A remainder of one digit is impossible:
-     * six bits is not a byte, and an encoder that produced it was not
-     * encoding. */
+    /* Four digits carry three bytes; one leftover digit is invalid. */
     if (src_len % 4 == 1)
         return -1;
 
@@ -1891,27 +1789,21 @@ ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len)
         }
     }
 
-    /* Whatever is left is the padding's worth of zero bits. If any of them are
-     * set, the last digit encoded bits that no byte claims -- which means the
-     * input was not produced by an encoder, and the bytes before it are not
-     * necessarily what was meant either. */
+    /* The leftover bits are padding and must be zero. */
     if (bits && (acc & ((1u << bits) - 1u)) != 0)
         return -1;
 
     return (ssize_t)out;
 }
 
-/* The alphabet in its canonical order: six bits index straight into it. Only
- * '+/' appears -- an encoder has to choose one spelling, and the URL-safe one
- * would be wrong in the header this builds. */
+/* The standard alphabet ('+/', as HTTP headers need), indexed by six bits. */
 static const char B64_DIGIT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                   "abcdefghijklmnopqrstuvwxyz"
                                   "0123456789+/";
 
 ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len)
 {
-    /* Three bytes become four digits, and a remainder still costs a whole
-     * quantum because it is padded out to one. Plus the terminator. */
+    /* Four digits per three bytes, a remainder padded to four, plus the NUL. */
     size_t need = (len + 2) / 3 * 4;
     if (cap < need + 1)
         return -1;
@@ -1927,8 +1819,7 @@ ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len)
         dst[out++] = B64_DIGIT[v & 0x3f];
     }
 
-    /* One or two bytes left over: pad the value out to a full quantum, emit
-     * the digits that carry real bits, and '=' for the ones that do not. */
+    /* One or two bytes left: the digits that carry bits, then '='. */
     if (i < len) {
         uint32_t v = (uint32_t)p[i] << 16;
         if (i + 1 < len)

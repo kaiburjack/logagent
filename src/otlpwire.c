@@ -8,13 +8,8 @@
 
 /* ------------------------------------------------------------ severity -- */
 
-/* The specification's own mapping appendix, in this agent's enum order.
- *
- * OTLP's scale has four steps per level -- INFO, INFO2, INFO3, INFO4 -- so
- * that systems with more levels than the usual six have somewhere to put
- * them. This agent has eight severities and needs two of the in-between
- * steps: NOTICE, which OTLP has no name for and the appendix maps syslog's to
- * INFO2. Everything else lands on a level's base step. */
+/* The specification's mapping appendix, in this agent's enum order. NOTICE,
+ * which OTLP lacks, goes to INFO2, where the appendix puts syslog's. */
 static const uint32_t SEVERITY[] = {
     [LOG_SEV_UNKNOWN] = OTLP_SEVERITY_UNSPECIFIED,
     [LOG_SEV_TRACE]   = OTLP_SEVERITY_TRACE,
@@ -28,8 +23,7 @@ static const uint32_t SEVERITY[] = {
 
 uint32_t otlp_severity_number(log_severity s)
 {
-    /* A severity from outside the enum is a bug elsewhere, and answering
-     * UNSPECIFIED is the honest reading of it: the agent does not know. */
+    /* Out of range is a bug elsewhere; UNSPECIFIED says "not known". */
     if ((unsigned)s >= _Countof(SEVERITY))
         return OTLP_SEVERITY_UNSPECIFIED;
     return SEVERITY[s];
@@ -39,11 +33,9 @@ uint32_t otlp_severity_number(log_severity s)
 
 bool otlp_http_retryable(int status)
 {
-    /* The four the specification names, and 408. Notably not 500: OTLP
-     * treats a plain Internal Server Error as permanent, on the grounds that a
-     * receiver which meant "come back later" has three codes to say it with.
-     * 408 is no receiver's: a proxy in front of one says it when the request
-     * came too slowly to be read, and nothing of it reached the receiver. */
+    /* The specification's four, and 408. Not 500: OTLP treats it as permanent,
+     * since a receiver has three codes for "come back later". 408 comes from a
+     * proxy when the request arrived too slowly, so none of it was received. */
     return status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
 }
 
@@ -58,14 +50,12 @@ bool otlp_grpc_retryable(int code, bool throttled)
     case GRPC_DATA_LOSS:
         return true;
     case GRPC_RESOURCE_EXHAUSTED:
-        /* Two different things wear this code. With a retry delay attached it
-         * is backpressure and will clear; without one it is "your request is
-         * larger than I accept", which the same bytes cannot fix. */
+        /* With a retry delay this is backpressure and clears; without one the
+         * request is too large, which the same bytes cannot fix. */
         return throttled;
     default:
         /* INVALID_ARGUMENT, UNIMPLEMENTED, UNAUTHENTICATED, PERMISSION_DENIED,
-         * INTERNAL, UNKNOWN: the specification lists none of them, and the
-         * batch would be refused the same way for as long as it was sent. */
+         * INTERNAL, UNKNOWN: not listed by the specification. */
         return false;
     }
 }
@@ -88,8 +78,7 @@ bool otlp_hex_id(const char *s, size_t len, uint8_t *out, size_t want)
     if (!s || len != want * 2)
         return false;
 
-    /* Every byte is OR-ed together on the way past, so that "was any of it
-     * non-zero" costs nothing over the decode it is already doing. */
+    /* OR-ing every byte detects an all-zero id at no extra cost. */
     unsigned char seen = 0;
     for (size_t i = 0; i < want; i++) {
         int hi = hex_nibble((unsigned char)s[i * 2]);
@@ -108,9 +97,7 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
 {
     memset(out, 0, sizeof(*out));
 
-    /* No body at all. A 204 has none by definition, and a receiver with
-     * nothing to report sends an empty message rather than an absent one --
-     * both mean the same thing and both arrive here. */
+    /* A 204, or an empty message from a receiver with nothing to report. */
     if (len == 0)
         return true;
 
@@ -132,9 +119,7 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
                 size_t n = g.len < sizeof(out->message) - 1 ? g.len : sizeof(out->message) - 1;
                 memcpy(out->message, g.data, n);
                 out->message[n] = '\0';
-                /* It goes into a log line, so it cannot carry the bytes that
-                 * would end one. A receiver is not expected to send these; a
-                 * receiver is not what we are defending against. */
+                /* It goes into a log line, so no control bytes. */
                 for (size_t i = 0; i < n; i++) {
                     unsigned char c = (unsigned char)out->message[i];
                     if (c < 0x20 || c == 0x7f)
@@ -150,18 +135,14 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
     return true;
 
 bad:
-    /* Nothing half-read: a caller that gets false must not act on a count that
-     * came out of bytes which stopped making sense part-way through. */
+    /* No partial result from bytes that stopped making sense part-way. */
     memset(out, 0, sizeof(*out));
     return false;
 }
 
 /* ------------------------------------------------------------- encoding -- */
 
-/* Every field written here is length-delimited, so a tag is the field number
- * shifted up three with the wire type in the low bits. All of OTLP's numbers
- * on this path are under 16, which is one byte -- but the size and the store
- * agree by construction rather than by that happening to be true. */
+/* Tags of length-delimited fields; size and store use the same varint code. */
 static size_t tag_size(uint32_t field)
 {
     return pb_varint_size(((uint64_t)field << 3) | PB_WIRE_LEN);
@@ -185,8 +166,7 @@ static char *put_header(char *p, uint32_t field, size_t body)
     return p;
 }
 
-/* memcpy(p, nullptr, 0) is undefined, and an empty run reaches here routinely --
- * a group whose resource resolved to nothing, a scope with no version. */
+/* memcpy(p, nullptr, 0) is undefined, and empty runs are routine. */
 static char *put_run(char *p, const char *src, size_t len)
 {
     mem_copy(p, src, len);
@@ -196,13 +176,10 @@ static char *put_run(char *p, const char *src, size_t len)
 int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char *val,
                 size_t vlen)
 {
-    /* An empty value is still written as a string. AnyValue is a oneof, so
-     * leaving it out would say "this attribute has no value at all", which is
-     * a different thing from an attribute whose value is the empty string. */
-    /* Nearly every pair is short enough that each of its four lengths is one
-     * byte -- the outer one, kv, is the largest, at the two names and six
-     * framing bytes -- and every tag here is one byte too: then it is stores,
-     * with nothing to size. */
+    /* An empty value is still written: AnyValue is a oneof, and leaving it out
+     * would mean "no value" rather than the empty string. */
+    /* Fast path: all four lengths (kv, the largest, is both strings plus six
+     * framing bytes) and every tag fit in one byte, so it is plain stores. */
     if (field < 16 && klen + vlen <= 127 - 6) {
         size_t any = 2 + vlen, kv = 2 + klen + 2 + any, all = 2 + kv;
         if (buf_reserve(b, all) != 0)
@@ -230,9 +207,7 @@ int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char
     if (buf_reserve(b, all) != 0)
         return -1;
 
-    /* The size above and the stores below go through the same two helpers, so
-     * the two cannot drift into disagreeing: there is no second expression of
-     * the arithmetic to get wrong. */
+    /* Sizes and stores use the same helpers, so they cannot disagree. */
     char *p = b->p + b->len;
     p       = put_header(p, field, kv);
     p       = put_header(p, OTLP_F_KEY, klen);
@@ -309,8 +284,7 @@ int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *re
     if (buf_reserve(out, z.all) != 0)
         return -1;
     char *p = put_group_head(out->p + out->len, &z, scope, scope_len, resource, resource_len);
-    /* The log records are already a run of OTLP_F_LOG_RECORDS fields, so they
-     * are the tail of the ScopeLogs body with nothing to wrap them in. */
+    /* The records are already OTLP_F_LOG_RECORDS fields: the body's tail. */
     put_run(p, records, records_len);
     out->len += z.all;
     return 0;

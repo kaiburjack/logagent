@@ -27,7 +27,7 @@ void docguard_free(docguard *g)
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms)
 {
     if (rv >= g->held || (rv == 0 && !g->unstamped_waits)) {
-        /* The latest word, and nothing held back outlives it. */
+        /* Newest yet: drop anything held back. */
         forget_older(g);
         return true;
     }
@@ -36,8 +36,7 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
         g->behind          = true;
         g->behind_since_ms = now_ms;
     }
-    /* The newest of the older ones is the one the patience would put in
-     * force. With no memory to keep it, the one kept before stays. */
+    /* Keep the newest older one; if the copy fails, the earlier one stays. */
     if (!g->older || rv >= g->older_rv) {
         char *copy = malloc(len + 1);
         if (copy) {

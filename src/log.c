@@ -88,8 +88,7 @@ static bool take_token(uint64_t now_ms)
     return true;
 }
 
-/* Writes the buffer out as one line. Short writes on a blocking stderr are
- * possible but rare; a partial log line is not worth retrying forever. */
+/* Writes the buffer as one line. A short write is rare and not retried. */
 static void emit(buf *b)
 {
     if (buf_putc(b, '\n') != 0)
@@ -133,8 +132,8 @@ void log_msg(log_level level, const char *fmt, ...)
 
     uint64_t now_real = now_real_ns();
 
-    /* Announce anything the limiter ate before the message that got through,
-     * so a flood leaves an honest trace rather than a silent gap. */
+    /* Report what the limiter dropped before this message, so a flood leaves
+     * a trace rather than a silent gap. */
     if (g_log.suppressed > 0) {
         uint64_t n = g_log.suppressed;
         if (start_line(&g_log.line, LOG_WARN, now_real) == 0) {
@@ -146,13 +145,9 @@ void log_msg(log_level level, const char *fmt, ...)
                 (void)buf_append_json_escaped(&g_log.line, note, (size_t)len);
             if (buf_puts(&g_log.line, "\"}") == 0) {
                 emit(&g_log.line);
-                /* A line in the log like any other the agent said. */
                 g_log.said[LOG_WARN]++;
-                /* Cleared here and not a line earlier: building the notice
-                 * can fail on a failed allocation, and a count zeroed for a
-                 * line that never reached stderr is the silent gap this
-                 * exists to prevent. What arrived while it was being built
-                 * stays counted for the next one. */
+                /* Cleared only once the notice is written: building it can
+                 * fail to allocate, and the count must not be lost. */
                 g_log.suppressed -= n;
             }
         }
@@ -175,7 +170,7 @@ void log_msg(log_level level, const char *fmt, ...)
         return;
     emit(&g_log.line);
 
-    /* Keep one long message from pinning memory for the process lifetime. */
+    /* Do not let one long message pin memory for the process lifetime. */
     if (g_log.line.cap > LOG_LINE_MAX * 2)
         buf_free(&g_log.line);
 }

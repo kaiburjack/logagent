@@ -10,12 +10,10 @@
 #include <emmintrin.h>
 #endif
 
-/* The parser's state is the scanner's: one struct, declared in json.h so
- * that a scan can live on a caller's stack. */
+/* The parser and the scanner share one state struct (json.h). */
 typedef json_scan jparser;
 
-/* A member and its value, adjacent, which is the whole point: the two are
- * always allocated together and always live and die together. */
+/* A member and its value, allocated together. */
 typedef struct {
     json_member m;
     json_value  v;
@@ -25,11 +23,8 @@ static json_value *parse_value(jparser *p, int depth);
 
 static json_value *value_new(jparser *p, json_kind kind)
 {
-    /* Not calloc: a node is allocated for every value of every line, and
-     * zeroing the whole union was a visible slice of the parse. The
-     * aggregate kinds start their arm empty here because their parsers
-     * append into it; every scalar parser writes its arm whole before the
-     * node is returned to anybody. */
+    /* Not zeroed, for speed: aggregates start empty here, and every scalar
+     * parser writes its whole arm before returning the node. */
     json_value *v = p->pending;
     if (v)
         p->pending = nullptr;
@@ -59,8 +54,7 @@ static json_value *value_new(jparser *p, json_kind kind)
 
 static inline void skip_ws(jparser *p)
 {
-    /* Compact JSON has none, and this is asked five times a member: one
-     * compare says so, where the loop would test for each of the four. */
+    /* Compact JSON has no blanks: one compare settles the common case. */
     if (p->i < p->len && (unsigned char)p->s[p->i] > ' ')
         return;
     while (p->i < p->len) {
@@ -137,15 +131,8 @@ static size_t utf8_encode(uint32_t cp, char *out)
     return 4;
 }
 
-/* Scans a string starting at the opening quote and copies it, unescaped, into
- * the arena. The scan happens twice -- once to size the copy, once to fill it
- * -- which costs a second pass but keeps the allocation exact, and exactness is
- * what makes an arena that is reset per line stay small. */
-/* Where the span starting at s[from] ends: the first quote, backslash or
- * control byte at or after it, or stop when the window holds none of them.
- * Words while there is a word left, then single bytes for the tail that
- * cannot fill one -- and the word that finds something has already said
- * where, so nothing is walked twice. */
+/* The first quote, backslash or control byte in s[from, stop), or stop.
+ * Eight bytes at a time, then single bytes for the tail. */
 static size_t span_scan(const char *s, size_t from, size_t stop)
 {
     while (stop - from >= sizeof(uint64_t)) {
@@ -153,12 +140,8 @@ static size_t span_scan(const char *s, size_t from, size_t stop)
         memcpy(&v, s + from, sizeof(v));
         uint64_t m = swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20);
         if (m) {
-            /* Straight to the lane that lit. A key or a short value closes
-             * inside its first word, and walking up to that quote a byte at
-             * a time is three tests for every character of every key. The
-             * byte loop below then has one byte to confirm -- or, on the
-             * byte order where a lit lane can sit before the real one, the
-             * few between them to walk. */
+            /* Jump to the first lit lane; the byte loop below confirms it
+             * (on some byte orders a false lane can come first). */
             from += swar_first(m);
             break;
         }
@@ -176,18 +159,15 @@ static size_t span_scan(const char *s, size_t from, size_t stop)
 static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pstop, bool windowed,
                               const char **out, size_t *out_len);
 
-/* A string, from its opening quote. The short clean one -- every key, a
- * level, most values -- is settled here, in whoever is asking, because there
- * are half a dozen to a line and the call would cost what the scan does.
- * Anything else is parse_string_rest's. */
+/* A string from its opening quote. Short strings without escapes (most
+ * keys and values) are handled inline; the rest by parse_string_rest. */
 static inline bool parse_string(jparser *p, const char **out, size_t *out_len)
 {
     if (p->i >= p->len || p->s[p->i] != '"')
         return false;
     size_t start = p->i + 1;
 
-    /* pstop is bounded by p->len, so the wide loads inside span_scan never
-     * reach a byte a plain walk would not have. */
+    /* pstop <= p->len, so span_scan's wide loads stay inside the text. */
     const bool windowed = start + 24 < p->len;
     size_t     pstop    = windowed ? start + 24 : p->len;
     size_t     probe    = span_scan(p->s, start, pstop);
@@ -203,18 +183,10 @@ static inline bool parse_string(jparser *p, const char **out, size_t *out_len)
 static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pstop, bool windowed,
                               const char **out, size_t *out_len)
 {
-    /* What the window in parse_string did not settle. If it held nothing at
-     * all -- no quote, no escape, no control byte -- the string is a long
-     * one, a stack trace shipped as a JSON string, and worth two mem_find
-     * sweeps and a one-compare range check instead of a byte-state machine;
-     * clean, it is borrowed like a short one and nothing is copied. Anything
-     * carrying a backslash falls through to the decoding walk, which then
-     * always copies, because every escape consumes at least two input bytes
-     * and produces at most one code point. */
+    /* A long string (the window held no special byte), such as a stack
+     * trace: find the quote with mem_find, and if no backslash comes before
+     * it, borrow the string after checking for control bytes. */
     if (probe == pstop && windowed) {
-        /* Long: the window held no quote, escape or control byte; hunt the
-         * quote from here with mem_find. A backslash before it would be the
-         * only thing able to escape it, so a second search settles that. */
         const char *close = mem_find(p->s + probe, '"', p->len - probe);
         if (!close)
             return false; /* unterminated */
@@ -275,7 +247,8 @@ static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pst
     if (k >= p->len)
         return false; /* unterminated */
 
-    /* Escapes, whose decoded bytes exist nowhere but here. */
+    /* Escapes: decode into the arena. The pass above measured the exact
+     * size, which keeps the per-line arena small. */
     char *dst = arena_alloc(p->a, need + 1);
     if (!dst) {
         p->failed = true;
@@ -301,12 +274,8 @@ static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pst
         case 't': dst[w++] = '\t'; break;
         case 'u': {
             uint32_t cp;
-            /* The measuring pass above rejected any \u not followed by four
-             * hex digits, so this cannot fail. Checking anyway, because "cannot
-             * fail" here means "two passes over the same bytes agree", and the
-             * cost of not relying on that is one branch on a path that has
-             * already read them. Unchecked, a disagreement is a read of an
-             * uninitialised cp rather than a rejected line. */
+            /* The measuring pass already checked the digits; checked again
+             * so cp is never read uninitialised. */
             if (hex4(p->s + j + 1, &cp) != 0)
                 return false;
             j += 4;
@@ -337,9 +306,7 @@ static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pst
 /* ---------------------------------------------------------------- number -- */
 
 /* The integer an all-digit span denotes, or false if it does not fit in an
- * int64_t. Read from the span rather than handed to strtoll on a copy: the
- * text is borrowed from the input and has no terminator, and a bounded digit
- * loop says exactly what "did not fit" means without going through errno. */
+ * int64_t. Not strtoll: the span has no terminator. */
 static bool int_from_span(const char *s, size_t n, int64_t *out)
 {
     size_t i   = 0;
@@ -375,8 +342,8 @@ static bool int_from_span(const char *s, size_t n, int64_t *out)
     return true;
 }
 
-/* The span of a number and what it denotes, without a node: the scanner's
- * half of parse_number, which then puts the same answers in a node. */
+/* A number's span and value, without a node; shared by parse_number and the
+ * scanner. */
 static bool scan_number(jparser *p, json_scalar *out)
 {
     size_t start = p->i;
@@ -388,10 +355,8 @@ static bool scan_number(jparser *p, json_scalar *out)
 
     if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
         return false;
-    /* The integer part is added up as it is walked. Eighteen digits cannot
-     * overflow and are a status, a duration, a count -- nearly every number
-     * a log line holds -- so those are done here; a longer run is handed to
-     * int_from_span below, which checks each step. */
+    /* Up to eighteen digits cannot overflow and are summed here; a longer
+     * run goes to int_from_span, which checks each step. */
     uint64_t whole  = 0;
     size_t   digits = p->i;
     if (p->s[p->i] == '0')
@@ -445,8 +410,7 @@ static json_value *parse_number(jparser *p)
         return nullptr;
     v->u.num.raw     = n.s;
     v->u.num.raw_len = n.len;
-    /* Written on every path: the node is no longer zeroed at birth, so a
-     * float leaving is_int untouched would leave it as garbage. */
+    /* Always written: value_new() does not zero the node. */
     v->u.num.is_int = n.is_int;
     v->u.num.i      = n.i;
     return v;
@@ -454,10 +418,8 @@ static json_value *parse_number(jparser *p)
 
 double json_number_text_double(const char *raw, size_t raw_len)
 {
-    /* strtod needs a terminator and the number's text is borrowed from the
-     * input, which has none. A double's text is short; anything longer than
-     * this is not a number a log line meant, and strtod stops reading long
-     * before the end of it anyway. */
+    /* strtod needs a terminator, so copy; longer text is cut, as no real
+     * double needs it. */
     char   text[64];
     size_t n = raw_len < sizeof(text) - 1 ? raw_len : sizeof(text) - 1;
     memcpy(text, raw, n);
@@ -551,10 +513,8 @@ static json_value *parse_object(jparser *p, int depth)
             return nullptr;
         }
 
-        /* Offered to the value about to be parsed. A scalar takes it; a nested
-         * object or array takes it too, for its own node, and allocates its
-         * children as it goes. Cleared here either way -- an arm that failed
-         * before value_new() must not leave it for somebody else. */
+        /* The value's node goes in the slot. Cleared after either way, in case
+         * parsing failed before value_new() took it. */
         p->pending        = &slot->v;
         json_value *val   = parse_value(p, depth + 1);
         p->pending        = nullptr;
@@ -651,8 +611,7 @@ json_value *json_parse(arena *a, const char *text, size_t len)
 
 json_value *json_parse_object(arena *a, const char *text, size_t len)
 {
-    /* Cheap rejection first: the overwhelming majority of log lines are not
-     * JSON at all, and it is not worth entering the parser to learn that. */
+    /* Most log lines are not JSON: reject them before the parser. */
     size_t i = 0;
     while (i < len && (text[i] == ' ' || text[i] == '\t'))
         i++;
@@ -665,31 +624,25 @@ json_value *json_parse_object(arena *a, const char *text, size_t len)
 
 /* ---------------------------------------------------------------- scan -- */
 
-/* The scan is the tree's grammar without the tree, and it reads every JSON
- * line the node writes, so it is written for that: one pass a member over
- * locals, a string found sixteen bytes at a time, and an integer -- most of
- * the numbers a log line holds -- added up where it is met. Anything rarer is
- * handed to the tree's own code from where it starts: a string carrying an
- * escape, a number with a fraction or an exponent or more digits than an
- * int64 is sure to hold, a nested value. So the scan agrees with the tree on
- * every input by construction where it borrows the tree's code, and the fuzz
- * target holds it to that everywhere else.
+/* The tree's grammar without the tree, tuned for every JSON log line: one
+ * pass per member over locals, strings searched sixteen bytes at a time,
+ * small integers summed inline. Escapes, non-integer or long numbers and
+ * nested values go to the tree's own code, so the two agree; the fuzz
+ * target checks the rest.
  *
- * The sixteen-byte loads never read past the text. Where fewer than sixteen
- * bytes are left they read the pad instead: the text's last sixteen bytes
- * and zeros after them, copied at json_scan_begin(). A zero is a control
- * byte to every search below, and one at or past the end means the string
- * ran out before it closed -- which is what reaching the end means anyway. */
+ * The sixteen-byte loads never read past the text: near the end they read
+ * the pad (json_scan_begin). Its zeros count as control bytes, so a string
+ * that runs into them is unterminated, as it should be. */
 
-/* The offset of the first quote, backslash or control byte among sixteen, or
- * sixteen when there is none. */
+/* The offset of the first quote, backslash or control byte in sixteen
+ * bytes, or 16. */
 #if defined(__aarch64__)
 static inline unsigned special16(const char *p)
 {
     uint8x16_t v = vld1q_u8((const uint8_t *)p);
     uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))),
                             vcltq_u8(v, vdupq_n_u8(0x20)));
-    /* Four bits a byte, narrowed out of the compare's lanes. */
+    /* Narrow the compare to four bits per byte. */
     uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
     return bits ? (unsigned)__builtin_ctzll(bits) >> 2 : 16u;
 }
@@ -716,13 +669,10 @@ static inline unsigned special16(const char *p)
 }
 #endif
 
-/* A string from its opening quote at s[at], and where the text goes on after
- * it. Borrowed when nothing in it needs decoding; one carrying an escape is
- * the tree's to decode. The byte that stopped the search is
- * read from the window that found it: a quote there is inside the text,
- * because the pad holds none past the text's end, and anything else that is
- * not a backslash ends the string with an error, the end of the text
- * included. */
+/* A string from its opening quote at s[at]; *next is the byte after it.
+ * Borrowed unless it has an escape, which the tree's code decodes. A quote
+ * found is inside the text (the pad has none past the end); any other stop
+ * byte but a backslash is an error, including the end of the text. */
 static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, size_t at,
                                                               const char **out, size_t *out_len,
                                                               size_t *next)
@@ -741,8 +691,7 @@ static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, siz
         }
         if (w[k] != '\\')
             return false; /* a raw control byte, or the end of the text */
-        /* The tree's decoding walk, which a backslash always comes to: from
-         * the start, as parse_string() would after a window that met it. */
+        /* A backslash: decode from the start with the tree's code. */
         if (!parse_string_rest(sc, start, pos + k, pos + k + 1, false, out, out_len))
             return false;
         *next = sc->i;
@@ -750,9 +699,8 @@ static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, siz
     }
 }
 
-/* A number from its first byte at s[at]. An integer of eighteen digits or
- * fewer is settled here; anything else is the tree's scan_number, from the
- * start, so that what it accepts and what it makes of it cannot differ. */
+/* A number from its first byte at s[at]. Integers of up to eighteen digits
+ * are handled here; anything else by scan_number, so both agree. */
 static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, size_t at,
                                                                  json_scalar *out, size_t *next)
 {
@@ -787,7 +735,7 @@ static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, 
     return true;
 }
 
-/* What follows a blank, as skip_ws() does it, over locals. */
+/* skip_ws() over locals: the index after any blanks. */
 static inline size_t blanks(const char *s, size_t len, size_t i)
 {
     if (i < len && (unsigned char)s[i] > ' ')
@@ -799,8 +747,7 @@ static inline size_t blanks(const char *s, size_t len, size_t i)
 
 bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
 {
-    /* Cheap rejection first, as json_parse_object makes it: the overwhelming
-     * majority of log lines are not JSON at all. */
+    /* Cheap rejection, as in json_parse_object. */
     size_t i = 0;
     while (i < len && (text[i] == ' ' || text[i] == '\t'))
         i++;
@@ -821,8 +768,7 @@ bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
     return true;
 }
 
-/* A member's value from its first byte at s[at], and where the text goes on
- * after it. */
+/* A member's value from its first byte at s[at]; *next is the byte after. */
 static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, size_t at,
                                                                 json_scalar *val, size_t *next)
 {
@@ -879,15 +825,13 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
     }
 }
 
-/* The byte at s[i], or zero past the end -- which is no byte the grammar
- * accepts anywhere, so every test below fails on it as it would on the end. */
+/* The byte at s[i], or zero past the end, which the grammar never accepts. */
 static inline unsigned char byte_at(const char *s, size_t len, size_t i)
 {
     return i < len ? (unsigned char)s[i] : 0;
 }
 
-/* The next byte that is not a blank, from s[*i]: one test when there is
- * none, which is every boundary of compact JSON. */
+/* The next non-blank byte from s[*i]; one test for compact JSON. */
 static inline __attribute__((always_inline)) unsigned char token(const char *s, size_t len,
                                                                  size_t *i)
 {
@@ -904,8 +848,7 @@ int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max,
     if (!sc->open)
         return -1;
 
-    /* The grammar parse_object walks: a member, then a comma and the next or
-     * the brace and the end -- over locals, for as many members as fit. */
+    /* parse_object's grammar over locals, for as many members as fit. */
     const char *s     = sc->s;
     size_t      len   = sc->len;
     size_t      i     = sc->i;
@@ -915,8 +858,7 @@ int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max,
     while (n < max) {
         unsigned char c = token(s, len, &i);
         if (c == '}') {
-            /* What follows the closing brace decides, as it does for
-             * json_parse, whether this was JSON at all. */
+            /* Only blanks may follow the closing brace, as in json_parse. */
             i        = blanks(s, len, i + 1);
             rc       = i == len ? 0 : -1;
             sc->open = false;

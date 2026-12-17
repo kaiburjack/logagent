@@ -9,15 +9,10 @@
 #include "util.h"
 
 /* What may appear in an index name: 1 anywhere, 2 anywhere but first, 0 never.
- *
- * Elasticsearch refuses \ / * ? " < > | , # : and space outright, refuses a
- * name that begins with -, _ or +, and requires the whole of it to be
- * lowercase. A leading '.' is legal but marks a hidden index, which is not
- * what anybody meant by it, so it joins the not-first group.
- *
- * Everything above 7-bit ASCII is refused too. An index name has to be
- * lowercase, and what "lowercase" means for a byte that is half a UTF-8
- * sequence is a question with no answer worth shipping. */
+ * Elasticsearch refuses \ / * ? " < > | , # : and space, a leading -, _ or +,
+ * and uppercase. A leading '.' is legal but makes a hidden index, so it is
+ * not-first too. Non-ASCII is refused: a byte of a UTF-8 sequence has no
+ * sensible lowercase. */
 static const unsigned char NAME_BYTE[256] = {
     ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1,
     ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1,
@@ -27,8 +22,7 @@ static const unsigned char NAME_BYTE[256] = {
     ['9'] = 1, ['-'] = 2, ['_'] = 2, ['+'] = 2, ['.'] = 2,
 };
 
-/* The value slot a SINK_LABEL_* bit addresses: its position, so that adding a
- * label to the vocabulary in config.h adds it here with no edit at all. */
+/* A SINK_LABEL_* bit's value slot: its position (see ES_INDEX_VALUES). */
 static uint32_t slot_of(uint32_t bit)
 {
     for (uint32_t i = 0; i < ES_INDEX_VALUES; i++)
@@ -71,10 +65,8 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
             p++;
             continue;
         }
-        /* A per cent introduces a placeholder and nothing else. A literal one
-         * has no business in an index name -- it would have to be
-         * percent-encoded in every URL the name ever appears in -- so this is
-         * a mistake worth naming rather than a byte to pass through. */
+        /* '%' only starts a placeholder. A literal one would need
+         * percent-encoding in every URL, so it is reported as a mistake. */
         if (p[1] != '{') {
             snprintf(err, errcap, "a per cent must begin a placeholder, as in %%{namespace}");
             goto fail;
@@ -112,17 +104,14 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         p   = close + 1;
         lit = p;
     }
-    /* Whatever follows the last placeholder -- or, when there was none, the
-     * whole template. There is always exactly one of these. */
+    /* The literal after the last placeholder, or the whole template. */
     ix->seg[ix->count].lit     = lit;
     ix->seg[ix->count].lit_len = (uint32_t)(p - lit);
     ix->seg[ix->count].value   = ES_INDEX_VALUES;
     ix->count++;
 
-    /* Literals are the operator's own bytes and are never folded. A value
-     * substituted from a pod label has to be made to fit, because nobody
-     * chose it with an index name in mind; a name somebody typed does not,
-     * and quietly correcting it would hide the typo rather than report it. */
+    /* Literals are the operator's own text and are never folded: quietly
+     * correcting them would hide a typo. Only values from pod labels are. */
     for (uint32_t i = 0; i < ix->count; i++) {
         for (uint32_t k = 0; k < ix->seg[i].lit_len; k++) {
             unsigned char c = (unsigned char)ix->seg[i].lit[k];
@@ -137,12 +126,8 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         goto fail;
     }
 
-    /* The name is rendered into a fixed budget, and a literal is never
-     * folded to fit -- so the operator's own text has to leave room for every
-     * placeholder to contribute at least one byte. Without this a template
-     * whose literals already fill the budget validates and then renders the
-     * same name for every record, which is the placeholder silently doing
-     * nothing: the one outcome this file exists to rule out. */
+    /* Literals are never cut to fit, so they must leave at least one byte for
+     * each placeholder; otherwise every record would get the same name. */
     size_t lits = 0;
     for (uint32_t i = 0; i < ix->count; i++)
         lits += ix->seg[i].lit_len;
@@ -151,8 +136,7 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         goto fail;
     }
 
-    /* No placeholders: render it once here and hand back the same bytes for
-     * every record, which is the common case. */
+    /* No placeholders: render it once, here. */
     if (ix->count == 1) {
         memcpy(ix->fixed, ix->seg[0].lit, ix->seg[0].lit_len);
         ix->fixed[ix->seg[0].lit_len] = '\0';
@@ -206,10 +190,6 @@ size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, s
 
         if (sg->value >= ES_INDEX_VALUES)
             break;
-        /* An absent value renders as a word rather than as nothing. A pod
-         * without an `app` label is ordinary, and "logs-" is not a name --
-         * the alternative is dropping the record, which is a great deal to
-         * charge for a label somebody did not set. */
         const char *v = values[sg->value];
         if (!v || !*v)
             v = "unknown";
@@ -224,9 +204,8 @@ size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, s
     }
     dst[out] = '\0';
 
-    /* A name may not begin with '-', '_' or '+', and a template that starts
-     * with a placeholder can render one. Trimmed rather than refused: the
-     * record exists, and this is the last chance to give it somewhere to go. */
+    /* A template starting with a placeholder can render a leading '-', '_' or
+     * '+', which is not allowed. Trim it rather than lose the record. */
     size_t lead = 0;
     while (lead < out && NAME_BYTE[(unsigned char)dst[lead]] != 1)
         lead++;
@@ -247,40 +226,32 @@ es_item es_item_verdict(int status, const char *type, size_t type_len)
 {
     if (status >= 200 && status < 300)
         return ES_ITEM_ACCEPTED;
-    /* create's answer to a document that is already there, which with an _id
-     * made from the record's place in its file is a document sent before:
-     * the request whose answer never arrived, the batch replayed after a
-     * restart. That is the outcome create was asked for. Any other conflict
-     * is not this document having arrived, and is not counted as if it
-     * were. */
+    /* create's response for a document that already exists. The _id comes
+     * from the record's place in its file, so this is a resend (a lost
+     * response, a replay after restart) and counts as delivered. Any other
+     * conflict does not. */
     if (status == 409) {
         static const char THERE[] = "version_conflict_engine_exception";
         return type && type_len == sizeof(THERE) - 1 && memcmp(type, THERE, type_len) == 0
                    ? ES_ITEM_ACCEPTED
                    : ES_ITEM_DROP;
     }
-    /* The write queue is full, or a shard is moving. Neither will still be
-     * true in a second, which is the whole reason a response is read document
-     * by document: these are the ordinary weather of a busy cluster and not a
-     * failure. */
+    /* Write queue full or a shard moving: transient on a busy cluster, and
+     * the reason responses are read per document. */
     if (status == 429 || status == 502 || status == 503 || status == 504)
         return ES_ITEM_RETRY;
-    /* Not allowed to write this document's index. The index a document lands
-     * in comes from its namespace, so this arrives per document -- 200 for
-     * the request, 403 for the ones the role does not cover. Whether that is
-     * a role about to be granted or one that never will be is not something
-     * one response says; see es_refusals_judge(). */
+    /* No permission for this document's index. The index comes from the
+     * namespace, so this arrives per document. Whether the role is about to be
+     * granted is decided over time; see es_refusals_judge(). */
     if (status == 401 || status == 403)
         return ES_ITEM_FORBIDDEN;
-    /* Any other 5xx is the cluster's own trouble far more often than the
-     * document's -- a node that left with the request in its hands answers
-     * 500 for the documents it held -- and the same status for the whole
-     * request would be sent again. But not for ever; see the same place. */
+    /* Other 5xx are usually the cluster's trouble (a node that left
+     * mid-request fails the documents it held), so retry, but not for ever;
+     * see es_refusals_judge(). */
     if (status >= 500 && status < 600)
         return ES_ITEM_FAULT;
-    /* Anything else is a mapping conflict or a malformed document, and it will
-     * be exactly as wrong next time. Retrying it forever would wedge a sink
-     * behind one bad line. */
+    /* A mapping conflict or a malformed document fails the same way next
+     * time; retrying would stall the sink behind one bad line. */
     return ES_ITEM_DROP;
 }
 
@@ -342,9 +313,7 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
 
     const json_value *errors = json_object_get(root, "errors");
     if (errors && errors->kind == JSON_BOOL && !errors->u.b) {
-        /* The overwhelmingly common answer, and the reason the request asks
-         * for this field at all: nothing was refused, so the items array is
-         * not walked and a thousand-document batch costs one comparison. */
+        /* The common case: nothing refused, so skip the items array. */
         for (uint32_t i = 0; i < expected; i++)
             verdict[i] = ES_ITEM_ACCEPTED;
         out->accepted = expected;
@@ -360,10 +329,8 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
         const json_value *item = items->u.arr.items[i];
         if (!item || item->kind != JSON_OBJECT || !item->u.obj.first)
             goto done;
-        /* One member, named after the action. Read by position rather than by
-         * name: the name is ours to choose and a proxy is free to rewrite it,
-         * whereas the position is what the API guarantees -- item i answers
-         * document i, which is the correspondence this all rests on. */
+        /* One member, named after the action. Read by position, not name: a
+         * proxy may rewrite the name, and the API guarantees the order. */
         const json_value *op = item->u.obj.first->value;
         if (!op || op->kind != JSON_OBJECT)
             goto done;
@@ -401,8 +368,7 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
 
 done:
     arena_free(&a);
-    /* Nothing half-settled: a caller that gets false must treat every document
-     * as unanswered, and the verdicts written so far say otherwise. */
+    /* On false, no document counts as settled. */
     if (!ok)
         memset(out, 0, sizeof(*out));
     return ok;
@@ -417,9 +383,7 @@ bool es_field_reserved(const char *name)
         "log", "kubernetes", "container", "host", "service", "labels", "http", "url",
         "user_agent", "event", "client", "orchestrator", "fields",
     };
-    /* Every name Elasticsearch keeps for itself begins this way: _id,
-     * _index, _routing, _source and their kin, which a document may not
-     * carry as fields. */
+    /* Elasticsearch's own names: _id, _index, _routing, _source... */
     if (name[0] == '_')
         return true;
     for (size_t i = 0; i < _Countof(RESERVED); i++)

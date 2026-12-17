@@ -1,14 +1,12 @@
-/* cond.c -- a rule's condition as the records of one file meet it: see
- * cond.h. */
+/* cond.c -- a rule's condition for the records of one file: see cond.h. */
 #include "cond.h"
 
 #include <string.h>
 
 /* ---------------------------------------------------------------- values -- */
 
-/* Most numbers in a log line are a status, a count, a duration: a few
- * digits, which are their own value without a call into the C library. The
- * rest are read the way the expression language reads them. */
+/* Short integers (statuses, counts, durations) skip the C library; the rest
+ * go to the expression language's parser. */
 bool cond_number(const char *s, size_t len, double *out)
 {
     static constexpr size_t EXACT_DIGITS = 15; /* 10^15 < 2^53 */
@@ -86,7 +84,7 @@ bool cond_match_make(cond_match *cm, arena *a, const match_rule *m)
             glob_plan *plan = arena_alloc(a, sizeof(*plan));
             if (!plan || !glob_plan_make(plan, a, m->field.value))
                 return false;
-            /* A pattern every value matches asks only whether there is one. */
+            /* A pattern every value matches only tests whether there is one. */
             if (plan->kind != GLOB_PLAN_ALL) {
                 cm->field.is     = COND_IS_GLOB;
                 cm->field.u.glob = plan;
@@ -128,8 +126,7 @@ static cond_ref node_new(cond_build *b, uint8_t kind)
     return b->count++;
 }
 
-/* The records whose stream and severity are among `bits`: all of them,
- * none, or a test. */
+/* Records whose cond_bit is in `bits`: all, none, or a test. */
 static cond_ref bits_node(cond_build *b, uint16_t bits)
 {
     if (bits == BITS_ALL)
@@ -150,8 +147,7 @@ cond_ref cond_test(cond_build *b, const cond_leaf *leaf, bool negated)
         b->full = true;
         return COND_FALSE;
     }
-    /* Every record has a message, so asking whether it has one asks
-     * nothing. */
+    /* Every record has a message. */
     if (leaf->on == COND_ON_MSG && leaf->is == COND_IS_PRESENT)
         return leaf->inverted == negated ? COND_TRUE : COND_FALSE;
 
@@ -160,9 +156,8 @@ cond_ref cond_test(cond_build *b, const cond_leaf *leaf, bool negated)
         return n;
     b->nodes[n].negated = negated;
     b->nodes[n].u.leaf  = leaf;
-    /* What a test costs beside the others, for the order they run in: a
-     * key is looked for among a record's fields, a value is a few bytes,
-     * and the message is the line. */
+    /* Relative cost, for run order: a key lookup, a few value bytes, or the
+     * whole line. */
     b->nodes[n].cost = leaf->on == COND_ON_MSG ? 8 : leaf->is == COND_IS_PRESENT ? 1 : 2;
     return n;
 }
@@ -225,9 +220,8 @@ cond_ref cond_rule(cond_build *b, const match_rule *m, const cond_match *cm,
 
 /* ------------------------------------------------------------------ emit -- */
 
-/* The steps are written last one first: where a test goes is then always a
- * step that is already there, or one of the two ways out. While they are
- * being written a step is named by how many were written before it. */
+/* Steps are written last first, so every target already exists or is one of
+ * the two exits. Until reversed, a step is named by its write index. */
 typedef struct {
     cond_build *b;
     cond_insn  *out;
@@ -236,8 +230,8 @@ typedef struct {
 
 static uint16_t gen(emitter *g, cond_ref r, uint16_t yes, uint16_t no);
 
-/* The members of the list of `kind` that `r` is the top of, onto the work
- * stack: a both of boths is one list. */
+/* Pushes the members of the `kind` list rooted at `r` onto the work stack;
+ * nested lists of the same kind flatten into one. */
 static void members(cond_build *b, cond_ref r, uint8_t kind)
 {
     const cond_node *n = &b->nodes[r];
@@ -281,10 +275,9 @@ static uint16_t gen_leaf(emitter *g, const cond_node *n, uint16_t yes, uint16_t 
     return g->n++;
 }
 
-/* A list: every member of a both has to hold, any member of an either. The
- * tests of stream and severity among them are one test, and it runs first;
- * the others run cheapest first, which no answer depends on -- a test reads
- * the record and changes nothing. */
+/* A list: all members of a both must hold, any of an either. The stream and
+ * severity tests merge into one that runs first; the rest run cheapest
+ * first, which is safe since tests have no side effects. */
 static uint16_t gen_list(emitter *g, cond_ref r, uint16_t yes, uint16_t no)
 {
     cond_build *b     = g->b;
@@ -292,7 +285,7 @@ static uint16_t gen_list(emitter *g, cond_ref r, uint16_t yes, uint16_t no)
     bool        both  = kind == N_BOTH;
     uint16_t    mark  = b->work_top;
     uint16_t    start = g->n;
-    /* What ends the list at once, and what goes on to its next member. */
+    /* The exit that ends the list at once. */
     uint16_t    out   = both ? no : yes;
 
     members(b, r, kind);
@@ -330,7 +323,7 @@ static uint16_t gen_list(emitter *g, cond_ref r, uint16_t yes, uint16_t no)
     for (uint16_t k = count; k-- > 0;) {
         next = both ? gen(g, m[k], next, no) : gen(g, m[k], yes, next);
         if (next == out) {
-            /* A member decided the list: nothing written for it stands. */
+            /* A member decided the list: drop what was written for it. */
             g->n        = start;
             b->work_top = mark;
             return out;
@@ -361,8 +354,7 @@ cond_ref cond_emit(cond_build *b, cond_ref root, cond_insn *out, uint16_t *len)
     if (entry == COND_GOES_PAST)
         return COND_FALSE;
 
-    /* Turned round into the order they run in -- the test written last is
-     * the first -- with each given its place in the program. */
+    /* Reverse into run order and turn targets into program positions. */
     uint16_t base = *len, n = g.n;
     for (uint16_t i = 0, j = (uint16_t)(n - 1); i < j; i++, j--) {
         cond_insn t = g.out[i];
@@ -411,7 +403,7 @@ void cond_settle(cond_insn *s, uint16_t key)
     s->yes   = inverted ? fails : holds;
     s->no    = inverted ? holds : fails;
     if (s->op == COND_FIELD_HAS) {
-        /* Two ways out: there is one, and there is none. */
+        /* Two exits only: present or missing. */
         s->no   = s->gone;
         s->gone = 0;
     }
@@ -472,7 +464,7 @@ bool cond_holds_of(const cond_insn *s, const char *val, size_t len)
     }
 }
 
-/* How the bytes at a compare with those at b, as cond_order_holds has it. */
+/* -1, 0 or 1, comparing bytes as cond_order_holds does. */
 static int bytes_cmp(const char *a, size_t a_len, const char *b, size_t b_len)
 {
     size_t n   = a_len < b_len ? a_len : b_len;
@@ -492,23 +484,21 @@ static bool order_closed(uint8_t op)
     return op == COND_LE || op == COND_GE;
 }
 
-/* Two orderings in one order of values, the first against a bound that
- * compares as `cmp` with the second's: 1 when the second holds of every
- * value the first holds of, -1 when of none of them, 0 when of some. */
+/* Two orderings whose bounds compare as `cmp`: 1 when b holds of every value
+ * a holds of, -1 when of none, 0 when of some. */
 static int order_rel(uint8_t a, uint8_t b, int cmp)
 {
-    /* How far a's bound is on the side of b's that a's values are on. */
+    /* > 0: a's bound lies past b's on the side a's values are on. */
     int in = order_below(a) ? -cmp : cmp;
     if (order_below(a) == order_below(b))
         return in > 0 || (in == 0 && !(order_closed(a) && !order_closed(b))) ? 1 : 0;
     return in > 0 || (in == 0 && !(order_closed(a) && order_closed(b))) ? -1 : 0;
 }
 
-/* A value is ordered by number against a number where it is one, and by
- * byte where it is not: what one ordering says of another has to be so in
- * both orders, since a field can hold either. Two bounds of as many digits
- * are in the same order both ways; "1000" and "500" are not, and nothing
- * follows from one about the other. */
+/* A value compares numerically when it is a number and bytewise when not,
+ * and a field can hold either, so an implication must hold in both orders.
+ * "1000" and "500" order differently by bytes and by number: nothing
+ * follows. */
 static int order_follows(const cond_order *a, bool held, const cond_order *b)
 {
     static const uint8_t NOT[] = {
@@ -524,9 +514,8 @@ static int order_follows(const cond_order *a, bool held, const cond_order *b)
     return number == bytes ? number : 0;
 }
 
-/* What every value a pattern matches has: the bytes it begins with, the
- * bytes it ends with, and no fewer bytes than `least`. `whole` when a
- * value that has them is matched. */
+/* What every value a pattern matches has: a prefix, a suffix and at least
+ * `least` bytes. `whole` when every value with these is matched. */
 typedef struct {
     const char *head, *tail;
     size_t      head_len, tail_len, least;
@@ -578,8 +567,7 @@ int cond_follows(const cond_insn *a, bool held, const cond_insn *b)
     if (cond_same_test(a, b))
         return held ? 1 : -1;
 
-    /* A value that is known, and a value that is ruled out: one that the
-     * first test would not have answered as it did. */
+    /* An exact test pins the value when it held, or rules one value out. */
     if (KIND[a->op] == EXACT)
         return !held ? 0 : cond_holds_of(b, a->arg, a->len) ? 1 : -1;
     if (KIND[b->op] == EXACT)
@@ -606,8 +594,7 @@ uint16_t cond_key(cond_keys *ck, const char *key, size_t key_len, bool *unfit)
         *unfit = true;
         return COND_NO_KEY;
     }
-    /* While the table is being made a key names the one of its length that
-     * was added before it. */
+    /* While building, `yes` links to the previous key of the same length. */
     for (uint16_t k = ck->first[key_len]; k != COND_NO_KEY; k = ck->keys[k].yes)
         if (mem_eq(ck->keys[k].key, key, key_len))
             return k;
@@ -619,7 +606,7 @@ uint16_t cond_key(cond_keys *ck, const char *key, size_t key_len, bool *unfit)
     ck->keys[k] = (cond_insn){
         .op = COND_ACTS, .n = (uint16_t)key_len, .key = key, .yes = ck->first[key_len],
         .no = COND_NO_KEY,
-        /* Its head with it, for the lookup (cond_key_head). */
+        /* The head, for cond_key_head. */
         .arg = (const void *)(uintptr_t)(key_len ? cond_head(key, (uint32_t)key_len) : 0),
     };
     ck->first[key_len] = k;
@@ -636,8 +623,7 @@ static uint32_t keys_of_length(const cond_keys *ck, unsigned len)
     return n;
 }
 
-/* A class in words, and the words the classes take: one each from no
- * length to the longest. */
+/* A class in words, and the words of all classes, length 0 to the longest. */
 static constexpr uint32_t CLASS_WORDS = sizeof(cond_class) / sizeof(uint16_t);
 
 static uint32_t length_words(const cond_keys *ck)
@@ -645,16 +631,14 @@ static uint32_t length_words(const cond_keys *ck)
     return CLASS_WORDS * ((uint32_t)ck->longest + 1);
 }
 
-/* How many keys of one length have their slots looked for by one byte or
- * two: past that the search is long, and all the bytes pick the slot. And
- * how many times the fewest slots a length is given are tried, each twice
- * the last. */
+/* Above CLASS_TRIED_MAX keys of one length the search for picking bytes is
+ * too long and a hash picks the slot. CLASS_SIZES table sizes are tried,
+ * each double the last. */
 static constexpr uint32_t CLASS_TRIED_MAX = 256;
 static constexpr unsigned CLASS_SIZES     = 3;
 
-/* The slots a length's keys are given at the least: twice as many as keys,
- * so that a field of the length that is none of them mostly picks an empty
- * one. */
+/* At least twice as many slots as keys, so a field that is none of them
+ * mostly lands in an empty slot. */
 static uint32_t class_slots(uint32_t keys)
 {
     uint32_t n = COND_CLASS_STEP;
@@ -663,12 +647,11 @@ static uint32_t class_slots(uint32_t keys)
     return n;
 }
 
-/* A class names its slots in sixteen bits, counted in COND_CLASS_STEP: with
- * every length of several keys at the most slots it is tried with -- fewer
- * than thirty-two a key -- that is within it. */
+/* A class's `at` is 16 bits in COND_CLASS_STEP units; even with every length
+ * at its largest size tried (under 32 slots a key) the slots fit. */
 static_assert(COND_CLASS_STEP + 32 * COND_KEYS_MAX <= COND_CLASS_STEP * COND_NO_KEY);
 
-/* The most slots the lengths take, behind the first, which no key is in. */
+/* The most slots the lengths can take, plus the first, empty ones. */
 static uint32_t slots_most(const cond_keys *ck)
 {
     uint32_t slots = COND_CLASS_STEP;
@@ -694,9 +677,8 @@ uint64_t cond_keys_lengths(const cond_keys *ck)
     return lengths;
 }
 
-/* The keys of one length put in `slots`, all of them free, by the byte at
- * `p` and `m` times the one at `q`: whether each has a slot to itself. Where
- * two come to one, the slots are free again. */
+/* Places the keys of one length in empty `slots` by the byte at `p` plus `m`
+ * times the byte at `q`. False, with the slots emptied again, on a clash. */
 static bool placed(const cond_keys *ck, unsigned len, uint16_t *slots, uint32_t mask, unsigned p,
                    unsigned q, unsigned m)
 {
@@ -716,8 +698,7 @@ static bool placed(const cond_keys *ck, unsigned len, uint16_t *slots, uint32_t 
     return true;
 }
 
-/* The bytes of a key of `len` that are tried: its first eight and its last
- * eight, which is all of a key of sixteen or fewer. */
+/* The key bytes tried: the first eight and the last eight. */
 static unsigned tried(unsigned len, uint8_t *at)
 {
     unsigned n = len < 16 ? len : 16;
@@ -726,9 +707,8 @@ static unsigned tried(unsigned len, uint8_t *at)
     return n;
 }
 
-/* The keys of one length in slots of their own, by one byte if one tells
- * them apart, else by two; in as few slots as that takes of the sizes
- * tried. How many slots, or 0 when nothing tried does it. */
+/* Gives each key of one length its own slot, by one byte if possible, else
+ * two, in the smallest size tried that works. The slot count, or 0. */
 static uint32_t place(const cond_keys *ck, unsigned len, uint32_t n, uint16_t *slots,
                       cond_class *c)
 {
@@ -759,7 +739,7 @@ static uint32_t place(const cond_keys *ck, unsigned len, uint32_t n, uint16_t *s
 uint32_t cond_keys_table(const cond_keys *ck, uint16_t *words)
 {
     uint16_t *slots = words + length_words(ck);
-    uint32_t  used  = COND_CLASS_STEP; /* the first slots are those of no key */
+    uint32_t  used  = COND_CLASS_STEP; /* the first slots stay empty */
 
     memset(words, 0, length_words(ck) * sizeof(*words));
     for (uint32_t i = 0; i < used; i++)

@@ -1,33 +1,16 @@
-/* json.h -- a JSON parser and writer sized for a log agent.
+/* json.h -- a JSON parser and writer for log lines and apiserver frames.
  *
- * Two jobs, both on the hot path:
+ * A DOM allocated from a caller's arena, reset between lines. Numbers keep
+ * their original text, so nanosecond timestamps and lifted fields reach the
+ * sink as written.
  *
- *   - lifting fields out of application log lines that happen to be JSON, at
- *     whatever rate the node produces them;
- *   - later, parsing apiserver watch frames and building Cloud Logging request
- *     bodies.
+ * Strings and number text are borrowed from the parsed bytes, which must
+ * outlive the value; only a string with escapes is decoded into the arena.
+ * **A string is not NUL-terminated**: `len` says where it ends, and a JSON
+ * string may contain a NUL.
  *
- * So: a DOM, but allocated entirely from a caller-supplied arena that is reset
- * between lines rather than freed piecewise. Numbers keep their original text
- * alongside the parsed value, because a nanosecond timestamp does not survive
- * a round trip through a double and a lifted field should reach the sink
- * looking the way the application wrote it.
- *
- * Strings and number text are *borrowed*: they point into the bytes that were
- * parsed, which must outlive the value. Nothing is copied for them, which on
- * the log-line path is an allocation and a memcpy per key and per value that
- * the caller was about to copy again anyway. The one exception is a string
- * that carried escapes, whose decoded bytes exist nowhere else and go into the
- * arena; a consumer cannot tell which it is holding and must not care.
- *
- * The consequence, and it is the whole contract: **a string is not
- * NUL-terminated**. `len` is the only thing that says where one ends -- a JSON
- * string may contain a NUL, which is why the length is there at all.
- *
- * The parser is strict RFC 8259 with one deliberate exception: a string's
- * bytes are not checked for being valid UTF-8, and validation is left to
- * whoever escapes the value on the way out. Everything else the RFC forbids
- * is still refused -- a raw control byte inside a string included.
+ * Strict RFC 8259, except that strings are not checked for valid UTF-8;
+ * whoever escapes the value on output validates it.
  */
 #ifndef LOGAGENT_JSON_H
 #define LOGAGENT_JSON_H
@@ -62,17 +45,15 @@ struct json_value {
     union {
         bool b;
         struct {
-            /* Exactly as it appeared in the input, and borrowed from it:
-             * not NUL-terminated either. */
+            /* As written in the input, borrowed; not NUL-terminated. */
             const char *raw;
             size_t      raw_len;
             int64_t     i;
             bool        is_int; /* no '.', 'e' or 'E', and it fit in int64_t */
         } num;
         struct {
-            /* Unescaped, and NOT NUL-terminated: borrowed from the parsed
-             * text, or in the arena if it had to be decoded. Either way `len`
-             * is what says where it ends. */
+            /* Unescaped; borrowed, or in the arena if decoded. Not
+             * NUL-terminated. */
             const char *s;
             size_t      len;
         } str;
@@ -89,68 +70,52 @@ struct json_value {
     } u;
 };
 
-/* The value as a double. Converted on demand rather than when the number was
- * parsed: a log line's numbers are status codes and durations, `is_int` and
- * `i` answer nearly every question asked of them, and the only caller that
- * needs a double is a timestamp that was written with a fractional part. The
- * conversion is not cheap and was being paid for every number on every line.
- *
- * Only meaningful for a JSON_NUMBER; returns 0 for anything else. */
+/* A JSON_NUMBER as a double, converted on demand (it is costly and rarely
+ * needed); 0 for any other kind. */
 double json_number_double(const json_value *v);
 
-/* Nesting deeper than this is refused rather than parsed: log lines are not a
- * place where 64 levels of nesting is anything but an attack or a bug. */
+/* Deeper nesting is refused. */
 static constexpr int JSON_MAX_DEPTH = 64;
 
-/* Parses one complete value. Returns nullptr on any malformed input, including
- * trailing bytes after the value. Nothing is allocated outside `a`. */
+/* Parses one complete value. nullptr on malformed input, including trailing
+ * bytes. Allocates only from `a`. */
 json_value *json_parse(arena *a, const char *text, size_t len);
 
-/* Convenience for the overwhelmingly common case: a log line is only
- * interesting when it is a JSON *object*. Returns nullptr otherwise. */
+/* As json_parse, but nullptr unless the value is an object. */
 json_value *json_parse_object(arena *a, const char *text, size_t len);
 
 const json_value *json_object_get(const json_value *v, const char *key);
 
 /* ------------------------------------------------------------ scanning --
  *
- * The log-line path does not need a tree. It walks an object's members once,
- * lifting each as it goes, and a tree built first is a node per value and a
- * slot per member allocated, linked, and read back in the order they were
- * written. The scanner hands over the same members in the same order with no
- * node at all: the key and a scalar value as spans, decoded into the arena
- * only when an escape made that necessary, exactly as the tree's would be.
- * A nested value is the one thing it parses as a tree -- that value alone --
- * so a consumer that renders it sees what it always saw.
+ * For the log-line path: an object's members in order, without building a
+ * tree. Keys and scalars are spans, decoded into the arena only for escapes,
+ * as in the tree. A nested value is parsed as a tree.
  *
- * Malformed input is reported where it is met, which can be after members
- * have been handed over; the consumer discards what it lifted, and treats
- * the line as it would have had the tree refused it. */
+ * Malformed input is reported when reached, possibly after members were
+ * handed over; the consumer then discards them. */
 typedef struct {
     arena      *a;
     const char *s;
     size_t      len;
     size_t      i;
     bool        failed;
-    /* Storage the next value_new() takes instead of allocating its own, so an
-     * object's member and that member's value come out of one arena_alloc
-     * rather than two. Set immediately before the parse_value() that should
-     * use it and cleared by whoever set it, so it can never be inherited by a
-     * recursive call that did not ask for it. */
+    /* Storage the next value_new() uses instead of allocating, so a member
+     * and its value share one allocation. Set just before parse_value() and
+     * cleared by the setter after it, so no other call inherits it. */
     json_value *pending;
     bool        open;  /* between the braces */
     bool        first; /* no member handed over yet */
-    /* The last sixteen bytes of the text, from pad_at, and zeros after them:
-     * what the scan's sixteen-byte loads read instead of the text where the
-     * text has fewer than sixteen left. See json_scan_begin(). */
+    /* The text's last sixteen bytes (from pad_at), then zeros: read by the
+     * 16-byte loads where fewer than sixteen bytes of text remain. */
     size_t pad_at;
     char   pad[32];
 } json_scan;
 
 typedef struct {
     json_kind   kind; /* JSON_OBJECT or JSON_ARRAY: `nested` holds the value */
-    /* The text: a string decoded, a number as written, "true", "false" or
-     * "null"; nullptr for a nested value. Not terminated. */
+    /* A decoded string, a number as written, "true", "false" or "null";
+     * nullptr for a nested value. Not terminated. */
     const char *s;
     size_t      len;
     bool        b;      /* JSON_BOOL */
@@ -159,47 +124,41 @@ typedef struct {
     const json_value *nested;
 } json_scalar;
 
-/* Opens a scan over an object. False when the text, after leading blanks, is
- * not an opening brace: the same cheap rejection json_parse_object makes. */
+/* Opens a scan over an object. False when the text, after leading blanks,
+ * does not start with '{'. */
 bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len);
 
 /* The next member: 1 with the key and value filled in; 0 at the closing brace
  * of a well-formed object with nothing after it; -1 for malformed input. */
 int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val);
 
-/* A member as a batch hands it over. */
+/* One member of a batch. */
 typedef struct {
     const char *key;
     size_t      key_len;
     json_scalar val;
 } json_scan_member;
 
-/* Up to `max` members at once, max at least one, and *count says how many:
- * one pass of the scan's loop for all of them, its place in the text held in
- * a register from member to member rather than stored and loaded again for
- * each, which is what the log-line path wants. 1 when the batch filled and
- * more may follow; 0 when the object closed with nothing after it; -1 for
- * malformed input, met after the *count members before it. */
+/* Up to `max` (at least one) members into `out`; *count says how many.
+ * Returns 1 when the batch filled and more may follow, 0 when the object
+ * closed with nothing after it, -1 on malformed input (after *count good
+ * members). */
 int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count);
 
 /* A number's text as a double; see json_number_double. */
 double json_number_text_double(const char *raw, size_t raw_len);
 
-/* Writes a value back out in compact form. Used to render a nested object or
- * array that was lifted out of a log line as a single field value. */
+/* Writes a value in compact form, such as a nested value lifted as one
+ * field. */
 int json_write(buf *b, const json_value *v);
 
-/* Appends "key":value pairs helpers used when building request bodies. */
+/* Writes s as a quoted, escaped JSON string. */
 int json_write_string(buf *b, const char *s, size_t len);
 
 /* ------------------------------------------------------------- borrowed -- */
 
-/* A string as the parser hands it over: borrowed from the parsed bytes and
- * *not* terminated, so the length is the only thing that says where it ends.
- * That is the contract at the top of this file, and these are the helpers that
- * let it survive contact with code that wants C strings -- so that a label or
- * a name carrying a NUL, which JSON permits and an apiserver will hand over
- * verbatim, cannot be silently cut at it either. */
+/* A borrowed, unterminated string, with helpers for code that wants C
+ * strings, so that a value containing a NUL is never cut short. */
 typedef struct {
     const char *s;
     size_t      len;
@@ -212,9 +171,8 @@ static inline jstr jstr_of(const json_value *v)
     return (jstr){ nullptr, 0 };
 }
 
-/* Copies into a fixed buffer and terminates it. False when there is nothing
- * there or it does not fit -- which for a UID or a resourceVersion means the
- * object is not one we can use. */
+/* Copies into a fixed buffer and terminates it. False when empty, absent or
+ * too long. */
 static inline bool jstr_copy(char *dst, size_t cap, jstr s)
 {
     if (!s.s || s.len == 0 || s.len >= cap)

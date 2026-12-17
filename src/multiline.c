@@ -31,12 +31,8 @@ static bool digits(const char *s, size_t len, size_t off, size_t n)
     return true;
 }
 
-/* Recognises the shapes a log line's leading timestamp actually takes:
- *
- *   2026-08-21T09:00:00   2026/08/21 09:00:00   09:00:00.123   Aug 21 09:00:00
- *
- * plus any of them wrapped in '[' or '<', which is how a good half of logging
- * libraries print them. */
+/* A leading timestamp, optionally after '[' or '<': 2026-08-21T09:00:00,
+ * 2026/08/21 09:00:00, 09:00:00.123 or Aug 21 09:00:00. */
 static bool looks_like_timestamp(const char *s, size_t len)
 {
     static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
@@ -56,7 +52,7 @@ static bool looks_like_timestamp(const char *s, size_t len)
         digits(s, len, off + 3, 2) && s[off + 5] == ':' && digits(s, len, off + 6, 2))
         return true;
 
-    /* Syslog's "Aug 21 ..." -- month name, space, day. */
+    /* Syslog's "Aug 21 ...": month name, space, day. */
     if (off + 6 <= len && s[off + 3] == ' ') {
         for (const char *m = months; *m; m += 3) {
             if (memcmp(s + off, m, 3) != 0)
@@ -77,47 +73,39 @@ static multiline_action classify_java(const char *first, size_t first_len, const
 {
     if (is_indented(line, len))
         return ML_CONTINUE;
-    /* These three appear at column zero in real stack traces. */
+    /* These appear at column zero in stack traces. */
     if (starts_with(line, len, "Caused by:") || starts_with(line, len, "Suppressed:") ||
         starts_with(line, len, "..."))
         return ML_CONTINUE;
-    /* So does the line a trace opens with -- "java.lang.IllegalStateException:
-     * boom", or "Exception in thread ..." -- which indentation alone therefore
-     * splits from the log line that reported it. Real output, from a stock
-     * Spring Boot application:
+    /* So does the exception line after the log line that reports it:
      *
      *   2026-08-22T10:24:14.660Z ERROR 1 --- [log-noise] LogNoise : order 110 failed
      *   java.lang.IllegalStateException: reservation failed for order 110
      *   	at dev.logagent.logdemo.LogNoise.reserve(LogNoise.java:56)
      *
-     * When the event we are assembling opened with a timestamp we can do
-     * better than indentation: Logback, Log4j and JUL all lead with one, and no
-     * line of a stack trace ever does, so a line without one continues what
-     * came before. When it did not -- a format with no leading timestamp, or a
-     * banner before logging is configured -- there is nothing to key on and the
-     * indentation rule stands. */
+     * Log lines start with a timestamp and trace lines never do, so in a
+     * group that opened with one, a line without one continues it. */
     if (looks_like_timestamp(first, first_len) && !looks_like_timestamp(line, len))
         return ML_CONTINUE;
     return ML_START;
 }
 
-/* The sentences that chain two tracebacks into one event. */
+/* The sentences that chain two tracebacks. */
 static bool python_chain_line(const char *s, size_t n)
 {
     return starts_with(s, n, "During handling of the above exception") ||
            starts_with(s, n, "The above exception was the direct cause");
 }
 
-/* The exception line that closes a trace: a CamelCase, possibly qualified
- * name, then a colon or the end of the line -- "ValueError: bad",
- * "requests.exceptions.ConnectionError: refused", "KeyboardInterrupt". */
+/* The exception line that ends a trace: a CamelCase, possibly qualified
+ * name, then a colon or the end of the line ("ValueError: bad",
+ * "requests.exceptions.ConnectionError: refused", "KeyboardInterrupt"). */
 static bool python_exception_line(const char *s, size_t n)
 {
     if (n == 0 || s[0] < 'A' || s[0] > 'Z')
         return false;
-    /* A lowercase letter somewhere in the name is what tells ValueError from
-     * "INFO:" and "WARNING:", the way logging.basicConfig and uvicorn open
-     * every line: exception classes are CamelCase, levels are capitals. */
+    /* A lowercase letter tells ValueError from the "INFO:" and "WARNING:"
+     * that logging.basicConfig and uvicorn lines start with. */
     bool   lower = false;
     size_t i = 0, stop = n < 64 ? n : 64;
     while (i < stop && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
@@ -137,17 +125,16 @@ static bool python_exception_line(const char *s, size_t n)
 static multiline_action classify_python(const char *first, size_t first_len, const char *line,
                                         size_t len)
 {
-    /* A script-level SyntaxError prints no Traceback header; the indented
-     * `File "..."` context line heads its group instead. */
+    /* A script-level SyntaxError has no Traceback header; its group starts
+     * with the indented `File "..."` line. */
     bool in_traceback = starts_with(first, first_len, "Traceback (most recent call last)") ||
                         starts_with(first, first_len, "  File \"");
 
     if (is_indented(line, len))
         return ML_CONTINUE;
     if (in_traceback) {
-        /* One chained exception is one event: the blank spacers, the chain
-         * sentence, the next Traceback header and the exception line itself
-         * all stay -- the next real log line is what starts a record. */
+        /* A chained exception is one record: blank lines, the chain
+         * sentence, the next header and the exception line continue it. */
         if (len == 0 || python_chain_line(line, len) ||
             starts_with(line, len, "Traceback (most recent call last)") ||
             python_exception_line(line, len))
@@ -159,8 +146,8 @@ static multiline_action classify_python(const char *first, size_t first_len, con
 /* The lines a Go runtime dump opens with. */
 static bool go_dump_header(const char *s, size_t len)
 {
-    /* By the first byte, since this is asked of every line of a file whose
-     * joining is not settled yet and nearly every line is none of them. */
+    /* Switch on the first byte: this runs on every line of an undecided
+     * file, and nearly none match. */
     switch (len ? s[0] : 0) {
     case 'p':
         return starts_with(s, len, "panic:");
@@ -177,9 +164,8 @@ static bool go_dump_header(const char *s, size_t len)
     }
 }
 
-/* A column-zero stack frame's function line -- "main.handler({0x1, 0x2})",
- * "net/http.(*conn).serve.func1()" -- names a callable and closes on the
- * parenthesis. */
+/* A column-zero frame function line: "main.handler({0x1, 0x2})",
+ * "net/http.(*conn).serve.func1()". */
 static bool go_frame_func(const char *s, size_t n)
 {
     if (n < 4 || s[n - 1] != ')')
@@ -195,15 +181,14 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
 {
     if (is_indented(line, len))
         return ML_CONTINUE;
-    /* `go run` prints this after the dump, and nothing that follows belongs to
-     * it -- so it closes the group rather than merely joining it. */
+    /* `go run` prints this after the dump; it ends the group. */
     if (starts_with(line, len, "exit status "))
         return ML_END;
     if (starts_with(line, len, "goroutine ") || starts_with(line, len, "created by ") ||
         starts_with(line, len, "[signal "))
         return ML_CONTINUE;
 
-    /* Indentation alone is not enough to hold a dump together. Real output is
+    /* Indentation alone does not hold a dump together:
      *
      *   panic: runtime error: index out of range [5] with length 3
      *                                  <- an empty line
@@ -211,16 +196,12 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
      *   main.main()                    <- column zero
      *   \t/app/main.go:12 +0x1d        <- indented
      *
-     * so a blank line and every second frame line would each open a record of
-     * their own, and one panic would arrive as four. Once a dump has been
-     * opened, keep going until another one starts. What ends it otherwise is
-     * "exit status", or max_lines, max_bytes and flush_timeout -- which in a
-     * container is what actually happens, because the process is now dead. */
+     * So every line continues an open dump until another dump starts,
+     * "exit status", or a limit (usually the flush timeout). */
     if (go_dump_header(first, first_len) && !go_dump_header(line, len))
         return ML_CONTINUE;
-    /* net/http recovers a panic and reports it after its own log line --
-     * "http: panic serving 127.0.0.1:52134: boom" -- so the head is no dump
-     * header, but the column-zero frame functions below still belong to it. */
+    /* net/http reports a recovered panic as "http: panic serving
+     * 127.0.0.1:52134: boom"; the frame function lines below belong to it. */
     if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != nullptr)
         return ML_CONTINUE;
     return ML_START;
@@ -235,9 +216,8 @@ static multiline_action classify_pattern(const multiline_rule *r, const char *li
     return ML_START;
 }
 
-/* pino-pretty heads a record with a bracketed console clock and an
- * upper-case level -- "[20:18:42.698] INFO (1): order accepted" -- and
- * prints the record's own fields indented beneath it. */
+/* A pino-pretty head, "[20:18:42.698] INFO (1): order accepted"; its fields
+ * follow indented. */
 static bool node_clock_head(const char *s, size_t n)
 {
     if (n < 16 || s[0] != '[' || s[13] != ']' || s[14] != ' ')
@@ -251,8 +231,8 @@ static bool node_clock_head(const char *s, size_t n)
     return s[15] >= 'A' && s[15] <= 'Z';
 }
 
-/* The column-zero brace that closes the object literal Node appends to a
- * stack when the error carries own properties. */
+/* The column-zero brace closing the object Node prints after a stack when
+ * the error has own properties. */
 static bool brace_close(const char *s, size_t n)
 {
     return n == 1 && s[0] == '}';
@@ -260,12 +240,8 @@ static bool brace_close(const char *s, size_t n)
 
 /* ------------------------------------------------------------------ api -- */
 
-/* A complete JSON object on one line: opens with `{` and closes with `}`.
- *
- * Both ends are required, and that is the whole precision of it. A logger
- * emits its object compact, on a single line; a pretty-printed one puts the
- * brace alone and its fields underneath, and that really is several lines
- * which should still join as they did. Only the compact form is claimed. */
+/* A complete JSON object on one line: starts with `{` and ends with `}`.
+ * A pretty-printed object has a lone brace and still joins. */
 static bool line_is_json_object(const char *s, size_t n)
 {
     size_t a = 0;
@@ -276,19 +252,13 @@ static bool line_is_json_object(const char *s, size_t n)
     size_t b = n;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r'))
         b--;
-    /* No length test: s[a] is already known to be '{', so a single-character
-     * run compares that same byte against '}' and fails on its own. */
+    /* No length test needed: if b - 1 == a, the byte is '{', not '}'. */
     return s[b - 1] == '}';
 }
 
-/* A line without the carriage return a CRLF writer leaves on it. The bytes
- * are shipped verbatim -- that is a promise this agent keeps, and the CRI
- * parser makes no exception for it -- but a classifier asking what shape a
- * line has must not see it: a blank spacer arrives as "\r" and is not empty,
- * a Node dump's closing brace arrives as "}\r" and is not one byte, and a Go
- * frame arrives ending in "\r" rather than ")". Each of those split one event
- * into several records, and the JSON test below already trimmed for the same
- * reason. Classification only; nothing here changes what is emitted. */
+/* The length without a trailing CR, for classification only; the shipped
+ * bytes keep it. Otherwise "\r" is not blank, "}\r" is not a lone brace and
+ * a Go frame does not end in ")". */
 static size_t without_cr(const char *s, size_t n)
 {
     return n && s[n - 1] == '\r' ? n - 1 : n;
@@ -303,21 +273,10 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
     len       = without_cr(line, len);
     first_len = without_cr(first, first_len);
 
-    /* A line that is a whole JSON object stands alone, whatever the mode would
-     * otherwise make of it.
-     *
-     * This is what a stream of mixed shapes does to auto. An Envoy sidecar
-     * writes timestamp-led operational lines and JSON access logs down one
-     * stream; auto locks on the first timestamp it sees, and every access log
-     * line after it -- opening with `{` rather than a date -- reads as a
-     * continuation. Nineteen of them arrived welded into a single record that
-     * was no longer JSON, so nothing was lifted from it and it had no
-     * severity. The alternative was naming the container in a rule, which
-     * works and is one more thing to know.
-     *
-     * ML_PATTERN is left alone. A start or continuation expression is the one
-     * case where somebody has said exactly what they meant, and a guess that
-     * overrides it is worse than no guess. */
+    /* A whole JSON object on one line always starts a record. An Envoy
+     * sidecar mixes timestamp-led lines and JSON access logs in one stream;
+     * after auto locks on a timestamp, the JSON lines would otherwise join.
+     * ML_PATTERN is exempt: the user said exactly what they meant. */
     if (r->mode != ML_PATTERN && line_is_json_object(line, len))
         return ML_START;
 
@@ -334,13 +293,10 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
         return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
 
     case ML_NODE:
-        /* Frames continue whatever they follow. A group headed by an Error
-         * line also owns the object literal Node appends when the error
-         * carries own properties -- the indented `code: 'ENOENT',` lines
-         * and the column-zero brace that closes both literal and record.
-         * A pino-pretty head owns its indented field lines the same way.
-         * Everything else -- the Error line that heads a stack included --
-         * starts its own record. */
+        /* A V8 frame continues any group. An Error-led group also takes the
+         * own-properties object (indented lines, then a closing brace that
+         * ends the record); a pino-pretty head takes its indented fields.
+         * Anything else starts a record. */
         if (line_v8_frame(line, len))
             return ML_CONTINUE;
         if (line_error_led(first, first_len)) {
@@ -354,11 +310,8 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
         return ML_START;
 
     case ML_POSTGRES: {
-        /* The parts of a message follow it on lines of their own, each
-         * with the prefix repeated and a tag naming the part; a message
-         * that spans lines continues them tab-led. A severity tag, or
-         * anything that is not the format, is a record of its own -- the
-         * initdb prose around a container's first start included. */
+        /* Part lines (DETAIL, HINT, ...) and tab-led lines continue the
+         * message. A severity tag, or any other line, starts a record. */
         if (is_indented(line, len))
             return ML_CONTINUE;
         bool part;
@@ -368,9 +321,8 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
     }
 
     case ML_AUTO:
-        /* The tailer resolves ML_AUTO to a concrete mode before classifying;
-         * reaching here means it did not, and starting a record is the
-         * behaviour that loses nothing. */
+        /* The tailer resolves ML_AUTO before classifying; if it did not,
+         * starting a record is safe. */
         return ML_START;
     case ML_PATTERN:
         return classify_pattern(r, line, len);

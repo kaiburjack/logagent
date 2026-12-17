@@ -20,14 +20,11 @@
 #include "metrics.h"
 #include "util.h"
 
-/* How many directories a scan remembers having failed to read; see
- * scan_missed(). */
+/* Directories a scan remembers failing to read; see scan_missed(). */
 enum { WATCHER_FAILED_DIRS = 8 };
 
-/* A compressed copy the last attempt could not decompress -- no room for
- * it beside the positions, say. Tried again once a minute, and counted
- * unreadable under why meanwhile: at every scan, each attempt would decode
- * it again up to the failure, and with no room fill the disk each time. */
+/* A copy that failed to decompress (no room beside the positions, say):
+ * retried once a minute, not at every scan, which could fill the disk. */
 typedef struct {
     dev_t      dev;
     ino_t      ino;
@@ -43,20 +40,16 @@ static constexpr uint32_t DIR_WATCH_MASK =
 /* A tracked file only needs to say "there are new bytes". */
 static constexpr uint32_t FILE_WATCH_MASK = IN_MODIFY;
 
-/* How soon a pass comes back for work that was turned away -- a multiline
- * group or a last entry a full sink would not take -- when nothing else will
- * bring it back. Everything else that is owed a pass at a time of its own is
- * owed it at that time: see arm_due(). */
+/* How soon a pass returns for work a full sink refused (a multiline group or
+ * a last entry) when nothing else brings it back. */
 static constexpr int WATCHER_TICK_MS = 250;
 
-/* How many looks at the kernel's queue in a row, each inside read_interval of
- * the one before, say that the tree is being written steadily rather than in
- * a burst: see on_inotify(). */
+/* This many reads of the inotify queue in a row, each within read_interval of
+ * the last, mean steady writing rather than a burst; see on_inotify(). */
 static constexpr unsigned WATCHER_HOLD_AFTER = 3;
 
-/* Why a file is read from its first byte on a node that had positions
- * (read_again_from_start), and where a rotated file nobody was reading is
- * read from: what two pairs of counters are labelled by. */
+/* Counter labels: why a file is reread from byte zero (read_again_from_start),
+ * and where an unread rotated file is read from. */
 typedef enum { REREAD_ANOTHER_FILE, REREAD_NO_POSITIONS, REREAD_WHYS } reread_why;
 typedef enum { ROTATED_PLAIN, ROTATED_COMPRESSED, ROTATED_FROMS } rotated_from;
 
@@ -69,67 +62,41 @@ typedef enum {
 typedef struct {
     int     wd;
     uint8_t kind; /* watch_kind */
-    /* WATCH_DIR: the latest scan watched it again. One that a scan of the
-     * whole tree did not is gone, and the kernel's word of it -- IN_IGNORED --
-     * was lost with a queue that overflowed. */
+    /* WATCH_DIR: the latest scan watched it again. One a full-tree scan did
+     * not is gone, its IN_IGNORED lost to a queue overflow. */
     bool    seen;
     source *src; /* WATCH_FILE: borrowed, never a reference */
 } watch_entry;
 
-/* A file we have found but cannot yet decide about, because a filter asks
- * about a pod label or annotation that the pod cache does not have.
- *
- * The offset is the point of the whole structure. Deferring costs nothing only
- * if adopting later starts where adopting now would have: a file that was
- * already on disk at startup must still begin at its end, and one that
- * appeared while we were running must still begin at byte zero -- even if the
- * decision to read it arrives minutes later. */
+/* A found file that cannot be decided yet: a filter needs a pod label or
+ * annotation the pod cache lacks. Its offset is where it would start now (end
+ * if present at startup, byte zero if new), so deferring loses nothing. */
 typedef struct {
     dev_t    dev;
     ino_t    ino;
-    /* Also the path, because (dev, ino) alone is not an identity for a file
-     * nobody has open. Every other table here is keyed on the pair and is safe
-     * with it: a source holds a descriptor, which pins the inode until the
-     * source is closed. A deferred file is deliberately *not* open -- that is
-     * what deferring means -- so the moment its pod goes away the inode is
-     * free to be handed to the next container's log, and a lookup on the pair
-     * alone would hand that new file the old one's starting offset. */
+    /* Also the path: a deferred file is not open, so its inode may pass to
+     * another container's log, which must not inherit this offset. Other
+     * tables key on (dev, ino) alone because a source's descriptor pins it. */
     char    *path;
     uint64_t offset;
     bool     seen;
-    /* `offset` is the position a run before this one recorded, as recorded:
-     * see tailer_resume. */
+    /* `offset` is a position an earlier run recorded; see tailer_resume. */
     bool     recorded;
-    /* Why it is being held back, which decides where it starts when it is
-     * finally adopted.
-     *
-     * Waiting for metadata is a decision nobody has made yet, so it must be
-     * lossless: the file starts where it would have started when it was first
-     * seen, and `offset` is that point.
-     *
-     * Being discarded by a rule -- unroutable, or turned off by a pushed
-     * collect rule -- is a decision that *was* made. Its lines were
-     * explicitly not wanted, so there is no position worth resuming to:
-     * `offset` means nothing for one of these, the recorded checkpoint is
-     * deleted, and adoption starts at the end of the file as it is then. */
+    /* false: waiting for metadata; adoption starts at `offset`. true: a rule
+     * discarded it (unroutable, or collect off); its checkpoint is deleted
+     * and adoption starts at the file's end as it is then. */
     bool     decided;
-    /* A container's rotated log, waiting as its live one would: what the
-     * rules make of the container decides it too (adopt_rotated). */
+    /* A rotated log, decided like its live one (adopt_rotated). */
     bool     rotated;
-    /* What the file held, when last seen, that its reading is owed: the
-     * count of what is let go unread if it is deleted while it waits. */
+    /* Unread bytes when last seen, counted as lost if deleted meanwhile. */
     uint64_t owed;
-    /* Waiting on a mark a run before this one wrote -- the rules discarded
-     * everything from it then. The mark stays where it is until the file is
-     * adopted, which lifts it, at `offset`; decided as discarded again, it
-     * was never lifted. */
+    /* Waiting on a skip mark an earlier run wrote; adoption lifts it at
+     * `offset`. */
     bool     marked;
 } deferred;
 
-/* A file closed with bytes past a read that failed, still on the node: a
- * later scan finds it and reads on through a descriptor of its own. Deleted
- * before that, no scan finds it, and what it held past the failure is
- * counted then with what was let go of deleted files unread. */
+/* A file closed with bytes past a failed read: a later scan reads on; if it
+ * is deleted first, those bytes are counted as let go unread. */
 typedef struct {
     dev_t    dev;
     ino_t    ino;
@@ -138,11 +105,9 @@ typedef struct {
     bool     seen;
 } unread_left;
 
-/* One of a container's files as a scan finds it, and where it falls in the
- * order the container wrote them: by instance, and within one its rotations
- * by their stamps before the live file. `at` is where its name starts in the
- * scan's name buffer, which keeps what nothing else tells apart in the order
- * the directory listed it. */
+/* A container's file as a scan finds it, for ordering: by instance, then
+ * rotations by stamp, then the live file. `at` is the name's offset in the
+ * scan's name buffer and breaks ties in directory order. */
 typedef struct {
     uint64_t instance;
     uint64_t when;
@@ -166,10 +131,8 @@ enum { WATCH_ERR_LIMIT, WATCH_ERR_MEMORY, WATCH_ERR_PERMISSION, WATCH_ERR_OTHER,
 struct watcher {
     evloop        *loop;
     watcher_config cfg;
-    /* cfg.pods_dir points into the configuration's YAML arena, and a reload
-     * frees that arena while this watcher lives on -- nothing re-points it.
-     * The watcher therefore owns its own copy and cfg.pods_dir is aimed at it,
-     * the same convention checkpoint_open() uses for its path. */
+    /* An owned copy, and cfg.pods_dir points at it: the original is in the
+     * configuration's YAML arena, which a reload frees. */
     char          *pods_dir;
     checkpoint    *cp;
     tailer         t;
@@ -179,31 +142,25 @@ struct watcher {
     size_t       watch_count;
     size_t       watch_cap;
 
-    /* A scan that could not read part of the tree. Nothing under that part
-     * is retired on its word: a file it did not see may well still be there.
-     * The parts are remembered by name, a handful of them; past that, or
-     * when it is the root that could not be read, it is the whole tree. */
+    /* Parts of the tree the scan could not read; nothing under them is
+     * retired. A few by name; past that, or if the root failed, all of it. */
     bool     scan_incomplete;
     bool     scan_failed_all;
     char    *scan_failed_dir[WATCHER_FAILED_DIRS];
     unsigned scan_failed_dirs;
-    /* Where the start's first look at the kubelet's compressed copies is
-     * still to be had: the directories no scan has listed since the start,
-     * of those the first one could not. The scan that lists one judges the
-     * copies in it as the first would have (checkpoint_copy_found()). A
-     * handful by name; past that, or when the tree itself was not listed,
-     * every directory the next scan lists. */
+    /* Directories the first scan could not list and none has since; the scan
+     * that lists one judges its compressed copies (checkpoint_copy_found()).
+     * Past a few, or when the root was not listed, all of them. */
     char    *unjudged[WATCHER_FAILED_DIRS];
     unsigned unjudged_count;
     bool     unjudged_all;
     copy_failure copy_failed[COPY_FAILURES_MAX];
     uint32_t     copy_failed_count;
-    /* Copies the last scan left compressed, for want of room beside the
-     * positions; said once while there are some. */
+    /* Copies the last scan left compressed for lack of room beside the
+     * positions; logged once while there are some. */
     uint32_t     scan_copies_waiting;
     bool         copies_waiting_said;
-    /* The directory scan_container_dir() is in is looked at for the first
-     * time since the start. */
+    /* scan_container_dir() sees its directory for the first time. */
     bool     scan_first_look;
 
     source **sources;
@@ -214,26 +171,22 @@ struct watcher {
     uint32_t  deferred_count;
     uint32_t  deferred_rotated; /* of deferred_count, the rotated logs */
     uint32_t  deferred_cap;
-    /* Files closed still on the node with bytes past a read that failed; see
-     * unread_note(). */
+    /* Closed files with bytes past a failed read; see unread_note(). */
     unread_left *unread_files;
     uint32_t     unread_count;
     uint32_t     unread_cap;
     uint32_t cursor; /* round-robin start, so no file can starve another */
 
     bool        rescan_pending;
-    /* The pod cache's generation when the files were last asked whether
-     * their container has ended (note_finished), with
-     * input.termination_records. */
+    /* Pod cache generation when files were last checked for an ended
+     * container (note_finished), with input.termination_records. */
     uint32_t    end_gen;
     bool        draining; /* see watcher_drain_begin() */
-    /* A source stopped mid-read because its in-flight ring or a sink queue was
-     * full. It has more to give the moment those records are released. */
+    /* A source stopped mid-read by a full in-flight ring or sink queue. */
     bool        blocked;
     bool        initial_scan_done;
-    /* Said once while it lasts: at the file limit, and with the table of
-     * files waiting on metadata full. Each is said again once a scan has met
-     * none of it -- the condition ended, and its coming back is news. */
+    /* Logged once while it lasts (at the file limit; deferred table full),
+     * and again after a scan that met none of it. */
     bool        limit_warned;
     bool        deferred_full_warned;
     bool        open_error_warned; /* an open() failure that is not a rotation race */
@@ -244,31 +197,25 @@ struct watcher {
     uint32_t    scan_deferred;
     uint32_t    scan_limit_hits;
     uint32_t    scan_deferred_full;
-    /* What a scan could not do, by cause: log files it could not open,
-     * directories of them it could not list, watches it could not set.
-     * Counted from one scan's start to the next, and said as gauges when
-     * the scan is done. */
+    /* By cause, what this scan could not do: open log files, list their
+     * directories, set watches. Published as gauges when the scan ends. */
     uint32_t    scan_unopened[FILE_ERR_CAUSES];
     uint32_t    scan_unlisted[FILE_ERR_CAUSES];
     uint32_t    scan_unwatched[WATCH_ERR_CAUSES];
-    /* While a scan walks a container's directory: the latest instance among
-     * its files, which every earlier one is superseded by. */
+    /* The latest instance in the container directory being scanned. */
     uint64_t    scan_latest;
     bool        scan_latest_known;
-    /* A container directory's files while a scan puts them in order; kept
-     * from one directory to the next. */
+    /* A container directory's files while a scan orders them; reused. */
     dir_file   *scan_files;
     uint32_t    scan_files_cap;
     buf         scan_names;
     loop_timer *scan_timer;
-    /* Armed for the soonest time a pass is owed that no event announces --
-     * see arm_due() -- and not armed at all while there is none. */
+    /* Armed for the soonest due pass no event announces (arm_due()). */
     loop_timer *due_timer;
 
-    /* cfg.read_interval_ms at work: when the kernel's queue of file events
-     * was last read, how many times running it has been read again inside
-     * the interval, and whether the agent has stopped listening to it --
-     * `holding` -- and reads it from hold_timer instead. See on_inotify(). */
+    /* For cfg.read_interval_ms (see on_inotify()): when the inotify queue was
+     * last read, how many reads in a row came within the interval, and
+     * whether it is read from hold_timer instead (`holding`). */
     uint64_t    events_read_ms;
     unsigned    quick_looks;
     bool        holding;
@@ -278,14 +225,12 @@ struct watcher {
     void (*stall)(void *ud);
     void *stall_ud;
 
-    /* How many files have been adopted, for source.adopted; and whether a
-     * container's files are ordered by name even where birth times would do
-     * (watcher_order_by_name()). */
+    /* Files adopted so far, for source.adopted; and whether files are ordered
+     * by name even where birth times would do (watcher_order_by_name()). */
     uint64_t adoptions;
     bool     order_by_name;
 
-    /* Resolved from cfg.self_fds at startup: the files the agent writes to
-     * itself, which must never be tailed no matter what the tree says. */
+    /* From cfg.self_fds: files the agent writes, never to be tailed. */
     struct {
         dev_t dev;
         ino_t ino;
@@ -332,14 +277,9 @@ struct watcher {
 
 /* ------------------------------------------------------------- watches -- */
 
-/* A sorted array, searched by bisection. The kernel hands out watch
- * descriptors cyclically for the life of the inotify instance -- every file
- * that appears on the node gets a higher number than the last -- so a table
- * indexed by descriptor would grow with the largest number ever issued rather
- * than with the watches alive: a few hundred kilobytes for every day of
- * rotations, never given back. This one is the size of what exists; an
- * insertion or removal is one memmove over a few thousand entries, at the
- * rate files come and go. */
+/* A sorted array, searched by bisection. Watch descriptors only grow, so a
+ * table indexed by them would grow a few hundred KB a day of rotations; this
+ * one holds only live watches. */
 static size_t watch_lower_bound(const watcher *w, int wd)
 {
     size_t lo = 0, hi = w->watch_count;
@@ -361,9 +301,8 @@ static watch_entry *watch_find(const watcher *w, int wd)
     return at < w->watch_count && w->watches[at].wd == wd ? &w->watches[at] : nullptr;
 }
 
-/* The entry for wd, made if there is none. inotify_add_watch() answers with
- * the same descriptor for an inode already watched, so this doubles as
- * "find". */
+/* The entry for wd, created if missing. inotify_add_watch() returns the same
+ * descriptor for an inode already watched, so this is also "find". */
 static watch_entry *watch_insert(watcher *w, int wd)
 {
     if (wd < 0)
@@ -379,8 +318,7 @@ static watch_entry *watch_insert(watcher *w, int wd)
         w->watches   = e;
         w->watch_cap = cap;
     }
-    /* A new descriptor is nearly always the highest there is, and then the
-     * entry goes at the end and nothing moves. */
+    /* A new descriptor is nearly always the highest, so nothing moves. */
     if (at < w->watch_count)
         memmove(&w->watches[at + 1], &w->watches[at],
                 (w->watch_count - at) * sizeof(*w->watches));
@@ -397,9 +335,8 @@ static void watch_erase(watcher *w, watch_entry *e)
     w->watch_count--;
 }
 
-/* Why the kernel refused a watch. Its ENOSPC is no disk: it is the user's
- * fs.inotify.max_user_watches used up, by every process of that user on the
- * node together. */
+/* Why the kernel refused a watch. ENOSPC is not disk: it is the user's
+ * fs.inotify.max_user_watches, shared by all their processes on the node. */
 static unsigned watch_error_of(int err)
 {
     switch (err) {
@@ -415,9 +352,8 @@ static unsigned watch_error_of(int err)
     }
 }
 
-/* A watch the kernel refused: counted for good under its cause, and among
- * those this scan could not set, which logagent_watches_unset says when the
- * scan is done. */
+/* A refused watch: counted under its cause, and among this scan's unset
+ * watches (logagent_watches_unset). */
 static void watch_refused(watcher *w, int err)
 {
     const unsigned cause = watch_error_of(err);
@@ -464,10 +400,8 @@ static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kin
     return wd;
 }
 
-/* The directory watches the scan just made did not renew: their directories
- * are gone. Only after a scan that saw the whole tree, which renews every one
- * that is not. The kernel let go of each when its directory went; the call
- * says so, and is made in case it did not. */
+/* After a full-tree scan, drops the directory watches it did not renew: their
+ * directories are gone, and the kernel has normally dropped them already. */
 static void sweep_dir_watches(watcher *w)
 {
     for (size_t i = 0; i < w->watch_count;) {
@@ -491,14 +425,10 @@ static void drop_watch(watcher *w, int wd)
     inotify_rm_watch(w->inotify_fd, wd);
 }
 
-/* A file is watched through the descriptor being read, not through its
- * path: the path can move on to the successor file between the open and
- * this call, and a mark taken by name then lands on that file. Two sources
- * would share one descriptor, and the first one's close would take away the
- * watch the second relies on -- the only thing that clears `eof` for a live
- * file -- leaving it unread past its first end until it rotates. The kernel
- * follows /proc/self/fd to the inode the descriptor holds, whatever its name
- * is now and whether it still has one. */
+/* Watched through the descriptor (/proc/self/fd), not the path: the path may
+ * already name the successor file, and two sources would share one watch.
+ * The first one's close would then leave the second unread until it
+ * rotates, as only the watch clears `eof`. */
 static int add_file_watch(watcher *w, source *src)
 {
     char via[48];
@@ -527,8 +457,7 @@ static int add_file_watch(watcher *w, source *src)
     return wd;
 }
 
-/* The counterpart: a descriptor that has since been handed to another
- * source is theirs to drop. */
+/* A watch since taken over by another source is left to it. */
 static void drop_file_watch(watcher *w, source *src)
 {
     if (src->wd < 0)
@@ -557,10 +486,8 @@ static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *pat
 static deferred *deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path,
                               uint64_t offset, bool recorded, bool decided, bool rotated)
 {
-    /* Bounded by the same limit as open files: a cluster where every pod is
-     * excluded must not be able to grow this without end. Live logs and
-     * rotated ones each to the limit, so that a node's rotations waiting do
-     * not turn away its live logs. */
+    /* Bounded like open files, live and rotated logs each to the limit: so
+     * excluded pods cannot grow it and rotations cannot crowd out live logs. */
     uint32_t of_kind = rotated ? w->deferred_rotated : w->deferred_count - w->deferred_rotated;
     if (of_kind >= w->cfg.max_open_files)
         return nullptr;
@@ -609,9 +536,8 @@ static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
     }
 }
 
-/* A file that waits to be decided and finds the table full: it is held
- * unread all the same, its start where it would be, but a deletion before
- * it is decided is not seen, and what it held then not counted. */
+/* A file waiting to be decided when the table is full: it is still held
+ * unread, but a deletion before the decision is not seen or counted. */
 static void note_deferred_full(watcher *w, const char *path)
 {
     w->scan_deferred_full++;
@@ -628,11 +554,9 @@ static bool scan_missed(const watcher *w, const char *path);
 static bool went_on_past_the_stop(const source *src);
 
 
-/* A line begun and not ended at what was read of a file whose copy holds
- * the rest, let go of: given back, so that the reading of the copy, from
- * where this one ends, has it whole -- and not shipped cut short as the
- * last line of a file going away is. The guard is had again where the
- * reading now ends, from the file, still open. */
+/* Gives back the unended last line of a file let go whose compressed copy
+ * holds the rest, so the copy's reading sends it whole. The guard is re-read
+ * at the new end. */
 static void give_back_unended(source *src)
 {
     const unsigned char *p = (const unsigned char *)src->pending.p;
@@ -652,17 +576,9 @@ static void give_back_unended(source *src)
 }
 static uint64_t deleted_held(const watcher *w);
 
-/* Drops entries that the latest scan did not see: the file is gone. Unless
- * the scan could not see where it is, which says nothing about the file --
- * and only that: one directory that cannot be read keeps its own entries,
- * and the rest go as they would. One that was waiting to be decided takes
- * what it was owed with it, unread, and that is said and counted; a live log
- * renamed by a rotation is not gone, but found under its new name and kept
- * (adopt_rotated). */
-/* A rotation waiting to be decided that the kubelet compressed and then
- * removed: what it is owed is in the copy, which is entered at the offset
- * the file would have started at, and read from there once the rules can
- * say what to do with it -- as a start reads a copy a position names. */
+/* A rotation waiting to be decided that the kubelet compressed and removed:
+ * the copy is entered at the file's start offset and read once the rules
+ * decide, like a copy a position names. */
 static bool owed_to_copy(watcher *w, const deferred *d)
 {
     char        gz[PATH_MAX];
@@ -678,6 +594,9 @@ static bool owed_to_copy(watcher *w, const deferred *d)
     return true;
 }
 
+/* Drops entries the latest scan did not see, unless it could not read their
+ * directory; an undecided file's unread bytes are logged and counted as lost.
+ * A rotated live log is found under its new name (adopt_rotated). */
 static void deferred_sweep(watcher *w)
 {
     for (uint32_t i = 0; i < w->deferred_count;) {
@@ -695,18 +614,16 @@ static void deferred_sweep(watcher *w)
                      "unread",
                      d->path, (unsigned long long)d->owed);
             metric_add(w->m.deleted_abandoned[ABANDONED_UNDECIDED], d->owed);
-            /* Counted, and not again by a start that meets its position
-             * before that is collected. */
+            /* So a later start does not count it again. */
             checkpoint_seen(w->cp, d->dev, d->ino, 0, 0);
         }
         deferred_drop_at(w, i);
     }
 }
 
-/* What of a file from `from` to `size` its reading was owed. All of it, but
- * for a file delivering what a stop owed (adopt_owing()): up to the stop --
- * what lies past it the rules discarded -- and from where they let it go
- * on, if they did. */
+/* The bytes from `from` to `size` still due to be read. All of them, except
+ * for a file being read up to a stop (adopt_owing()): up to the stop, and
+ * from where the rules let it continue, if they did. */
 static uint64_t owed_between(const source *src, uint64_t from, uint64_t size)
 {
     if (!src->forget_position)
@@ -767,8 +684,7 @@ static bool read_again(const watcher *w, const unread_left *u)
     return false;
 }
 
-/* After a scan: a file found again and opened is the reading's again; one no
- * scan finds, where the scan reached, was deleted. */
+/* After a scan: drops entries read again, and counts those deleted as lost. */
 static void unread_sweep(watcher *w)
 {
     for (uint32_t i = 0; i < w->unread_count;) {
@@ -791,23 +707,12 @@ static void unread_sweep(watcher *w)
 
 /* ------------------------------------------------------------- sources -- */
 
-/* The source that is the file a look found at `at`, by its number.
- *
- * Path-preferring where `path` is given: a retired source can outlive its
- * file while its records drain, and the kernel is free to hand the inode
- * number to a new file at another path in the meantime. When both are
- * tracked, the one whose path matches is the file being scanned; a
- * numbers-only match is returned only when no path agrees, which is what
- * inode reuse looks like.
- *
- * A closed source -- read, and kept for the lines a sink has not confirmed
- * -- does not hold its number at all: the kubelet removes the file, and the
- * next one made is handed the number, which at a log rotated every few
- * seconds is the container's next log at the same path. The file found is
- * the closed one's only where it was born when that was. Taken for it, the
- * new file would wait unread for the sink, be rotated and compressed in its
- * turn, and never be opened. A birth not known, on either side, leaves the
- * number to say it. */
+/* The source for the file found at `at`, by device and inode. A match on
+ * `path`, if given, wins: a retired source can outlive its file while its
+ * records drain, and its inode can go to a file at another path. A closed
+ * source matches only if birth times agree (or one is unknown): with fast
+ * rotation the next log at the same path can get its inode, and taken for
+ * the closed one it would never be opened. */
 static source *find_source(watcher *w, const struct stat *st, const char *at, const char *path)
 {
     source  *numeric = nullptr;
@@ -848,9 +753,8 @@ static bool push_source(watcher *w, source *src)
     return true;
 }
 
-/* Our own output files, by device and inode. Only regular files matter: in a
- * container, stdout is a pipe to the runtime and cannot collide with anything
- * on disk. */
+/* Our own output files, by device and inode. Only regular files: in a
+ * container, stdout is a pipe to the runtime. */
 static void resolve_self_files(watcher *w, const watcher_config *cfg)
 {
     w->self_file_count = 0;
@@ -884,19 +788,16 @@ static void remove_source_at(watcher *w, uint32_t idx)
     metric_inc(w->m.files_retired);
 }
 
-/* Picks the offset a newly discovered file should start from. *recorded is
- * set when that is the position a run before this one recorded, as it
- * recorded it. */
-/* A file read from its first byte where the node had positions: counted,
- * with what it holds, by why its own could not be used. What of it was
- * delivered before is delivered again -- all of it at most, and none of it
- * when the file is another one than the position was taken from. */
+/* Counts a file reread from byte zero on a node that had positions, by why
+ * its position was unusable; what it already delivered is sent again. */
 static void read_again_from_start(watcher *w, reread_why why, uint64_t bytes)
 {
     metric_inc(w->m.reread_files[why]);
     metric_add(w->m.reread_bytes[why], bytes);
 }
 
+/* The offset a newly found file starts from. *recorded is set when it is a
+ * position an earlier run recorded. */
 static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth,
                                const char *path, bool *recorded)
 {
@@ -904,43 +805,13 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
     *recorded = false;
     if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
         if (offset > (uint64_t)st->st_size) {
-            /* Shorter than the position taken from it, and it shrank while
-             * nothing was watching: a file truncated under a running agent is
-             * noticed by the tailer, which does start it over. Only a restart
-             * arrives here, and it asks the file what it is.
-             *
-             * The kubelet never truncates a container log in place -- it
-             * rotates by rename, and the renamed file keeps every byte it had
-             * -- so at this inode a shorter file is most often one whose tail
-             * never reached the disk. The position did: it is fsynced and
-             * renamed into place, which the appends it describes are not, so
-             * a machine that goes down uncleanly comes back with the file
-             * behind the offset taken from it. Nothing below that offset is
-             * owed to anybody -- an offset is only written once every sink
-             * has acknowledged it -- and the file is resumed at its end
-             * (checkpoint_cut puts the position there at once: a file read to
-             * its end and written no more is not opened, and nothing else
-             * would move it).
-             *
-             * The guard says which it is wherever it can: when the file is as
-             * long as the offset it was taken at, the bytes before that are
-             * the ones read there (the file lost its tail), or they are not
-             * (it was cut in place and written again, or it is another file
-             * handed the number at this name) and every byte of it is unread.
-             * Where the guard cannot say, the birth time does: with it on both
-             * sides this is the file, and it lost its tail. Without either,
-             * the number and the name are all that matched -- and the
-             * filesystem hands a freed number to the next file it makes,
-             * which a rotation while the agent was down does at this very
-             * name -- and the file is read from its first byte, the half of
-             * that trade that loses nothing.
-             *
-             * What remains is a file cut in place while the agent was down
-             * and written again to less than its guard's offset, with a birth
-             * that matches: resumed at its end, what it was written is not
-             * collected. That is bounded by one guard's offset, where a
-             * replay is bounded by nothing and lands on every sink at once;
-             * on the files the kubelet writes it does not arise. */
+            /* Shorter than its position after a restart: most often a tail
+             * lost in a crash (positions are fsynced, appends are not). All
+             * below a position was acknowledged, so it resumes at its end
+             * (checkpoint_cut moves the position there now). Unless the guard
+             * says the bytes before it differ, or with no guard birth times
+             * do not confirm the same file: then it may be a new file on the
+             * freed inode, read from byte zero. */
             uint64_t size   = (uint64_t)st->st_size;
             int      agrees = -1;
             int      fd     = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -971,47 +842,33 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
         return offset;
     }
 
-    /* A skip mark instead of a position: the rules were discarding everything
-     * from this file when it was last seen, so the same answer the in-memory
-     * deferral gives -- start at the end -- is the one that survived the
-     * restart. Without it this would fall through to byte zero below and
-     * deliver exactly the backlog the decision refused. */
+    /* A skip mark: the rules discarded this file when last seen, so it starts
+     * at its end, not at byte zero with the backlog they refused. */
     if (checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path)) {
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)st->st_size);
-        /* Where the lift found it is where it starts, followed now or not:
-         * written in place of the mark, a later look -- or start -- meets
-         * the position, and not the mark that would start it at its end as
-         * of then, past everything written in between. */
+        /* The position replaces the mark now, so a later scan or start
+         * resumes here, not at the file's end as of then. */
         checkpoint_place(w->cp, st->st_dev, st->st_ino, birth, (uint64_t)st->st_size, path);
         return (uint64_t)st->st_size;
     }
 
-    /* No checkpoint for this inode. On a genuinely first run, files already on
-     * the node are skipped so that installing the agent does not replay the
-     * whole rotation window.
-     *
-     * Once a position file exists, that reasoning no longer applies: an
-     * unknown inode is either a new container or a file we were reading when
-     * we were killed before checkpointing it. Both must be read from the
-     * start, or a crash would silently swallow everything written while the
-     * agent was down. */
+    /* No checkpoint for this inode. On a first run, files already present
+     * start at their end, so installing the agent does not replay them. With
+     * a position file, an unknown inode is a new container or a file read
+     * before a crash: both start at byte zero, or lines would be lost. */
     if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
         return (uint64_t)st->st_size;
-    /* With positions that could not be had, a file on the node at the start
-     * is one of those they named, as far as anyone can say. */
+    /* Positions unreadable: count a file present at the start as named. */
     if (!w->initial_scan_done && checkpoint_unknown(w->cp))
         read_again_from_start(w, REREAD_NO_POSITIONS, (uint64_t)st->st_size);
     return 0;
 }
 
-/* Where a file this look found and cannot follow yet is to start, written
- * down: the look that does follow it, or the next start, starts there too.
- * Kept only in memory, or nowhere, a file first seen at the end it is to
- * start from -- a first start with start_position: end -- is read from byte
- * zero when it is followed at last: the backlog that setting leaves alone,
- * read after all. */
+/* Records where a file not followed yet is to start, for a later scan or the
+ * next start. Otherwise a file first seen at its end (start_position: end)
+ * would later be read from byte zero. */
 static void hold_start(watcher *w, const struct stat *st, uint64_t birth, uint64_t offset,
                        const char *path)
 {
@@ -1035,13 +892,10 @@ static bool discarded(const watcher *w, const pod_identity *pod)
            (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, pod) == FILTER_SUPPRESS);
 }
 
-/* A file a rule stopped, still delivering what it read before the stop, met
- * again by a scan. If the rules can deliver from it again, what is written
- * from now on is wanted: where the file ends now is where its reading resumes
- * once the source has let go, not wherever it ends by then -- which would
- * skip everything written in between, all of a sink outage's worth. If they
- * stop it again first, it stays stopped. Either way the positions file says
- * so at once (see checkpoint_stopped()). */
+/* A scan meets a file a rule stopped that still delivers what it read before
+ * the stop. If the rules allow it again, reading resumes at the file's
+ * current end once the source lets go; if they stop it again, it stays
+ * stopped. Either is recorded at once (checkpoint_stopped()). */
 static void note_lift(watcher *w, source *src, const struct stat *st)
 {
     if (discarded(w, &src->pod)) {
@@ -1063,11 +917,8 @@ static void note_lift(watcher *w, source *src, const struct stat *st)
 
 static void adopt_identity_of_the_log_it_was(source *src, const char *path);
 
-/* What multiline auto had settled on for each stream of a file the positions
- * know, taken back where the line that settled it lies before `offset`: the
- * reading resumes past it, and would otherwise settle on the line it resumes
- * on. Where it lies at or past `offset`, the reading meets that line again
- * and settles as the run before did. */
+/* Restores multiline auto's choice per stream when the line that decided it
+ * lies before `offset`; a line at or past it is read again and decides. */
 static void recall_voices(watcher *w, source *src, uint64_t offset)
 {
     uint8_t  lock[2];
@@ -1083,10 +934,8 @@ static void recall_voices(watcher *w, source *src, uint64_t offset)
 }
 
 /* Where a file opened at a recorded position is read from: the position, or
- * its first byte when the position is another file's (checkpoint_disowns) --
- * the filesystem handed this one the number at the same name, which without
- * birth times nothing else tells apart, and a longer one would be resumed
- * part of the way through what nobody read. */
+ * byte zero when the position belongs to another file that got the same
+ * inode at the same name (checkpoint_disowns). */
 static uint64_t vouched_offset(watcher *w, const source *src, const struct stat *opened,
                                uint64_t offset, bool *recorded)
 {
@@ -1109,22 +958,17 @@ static uint64_t vouched_offset(watcher *w, const source *src, const struct stat 
     return 0;
 }
 
-/* Opens a file a scan found and starts a source on it at `offset`, pushed
- * and watched; one found under a rotated name, `rotated`, with the identity
- * of the log it was. Nullptr when it cannot be: a rotation between the
- * scan's stat and the open, no memory, or an open that failed -- *failed is
- * then set unless the file was simply gone, which is the rotation race. */
+/* Opens a found file and starts a pushed, watched source at `offset`; with
+ * `rotated`, under its log's identity. nullptr on failure; *failed is set
+ * unless the file was simply gone (the rotation race). */
 static source *start_source(watcher *w, const char *path, const struct stat *st, uint64_t offset,
                             bool recorded, bool rotated, bool *failed)
 {
     *failed = false;
     int fd  = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        /* ENOENT is the ordinary rotation race between the scan and here, as
-         * it is in adopt_rotated. The rest is said once per run of failures:
-         * a descriptor limit reached with hundreds of container logs is one
-         * warning per file per scan, which spends the log rate limit on the
-         * symptom instead of the diagnosis. */
+        /* ENOENT is the rotation race. Other errors are logged once per run
+         * of failures, so a descriptor limit does not flood the log. */
         int err = errno;
         if (err != ENOENT) {
             if (!w->open_error_warned) {
@@ -1139,11 +983,8 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     }
     w->open_error_warned = false;
 
-    /* A rotation between the scan's stat and this open puts the successor
-     * file behind the descriptor: a source labelled with one inode reading
-     * another, from an offset that belongs to the first -- and the next scan
-     * adopting the successor a second time. The next scan finds what is here
-     * now; this one steps back. */
+    /* A rotation between the scan's stat and this open put the successor
+     * behind the descriptor: step back; the next scan finds it. */
     struct stat opened;
     if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
         close(fd);
@@ -1179,8 +1020,7 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     return src;
 }
 
-/* Says once that the file limit holds files back, until a scan meets none
- * it does. */
+/* Logs once that the file limit holds files back, until a scan meets none. */
 static void note_limit(watcher *w, const char *path)
 {
     metric_inc(w->m.limit_hits);
@@ -1192,23 +1032,15 @@ static void note_limit(watcher *w, const char *path)
     }
 }
 
-/* A file whose entry is a stop that still owes (checkpoint_owed): read from
- * it before the rules stopped it, in a run before this one or in this one
- * before the source that read it let go, and never acknowledged. That much
- * is read again, whatever the rules now say of the file, and nothing past
- * it; and what is read is routed like any record read again after a
- * restart, by the routes in force -- a collection switched off holds none of
- * it back, a route that discards the container discards it, counted. Then
- * the file is what the rules make it: marked, or read on from where they let
- * it go on. A rotated file has no lift of its own to find: nothing is
- * written to it, and what it holds past the stop was written while the stop
- * was in force. */
+/* A file whose entry is a stop with bytes still due (checkpoint_owed): read
+ * before the stop, never acknowledged. Those bytes are read again and routed
+ * by the current rules; then the file is marked, or read on where the rules
+ * let it continue. A rotated file has no lift, as nothing more is written. */
 static void adopt_owing(watcher *w, const char *path, const struct stat *st, uint64_t birth,
                         checkpoint_owed owed, bool rotated)
 {
     uint64_t size = (uint64_t)st->st_size;
-    /* Shorter than the stop: what is there of what it owed is all there is
-     * -- the tail of a file a machine going down never wrote out. */
+    /* Shorter than the stop: a crash lost the file's tail. */
     if (owed.until > size)
         owed.until = size;
     if (owed.resume > size)
@@ -1227,11 +1059,10 @@ static void adopt_owing(watcher *w, const char *path, const struct stat *st, uin
                      path, (unsigned long long)size);
         }
     }
-    /* What the rules decided is on disk before anything is read under it,
-     * and a stop that turns out to owe nothing is what it comes to. */
+    /* The decision is on disk before anything is read under it. */
     checkpoint_stop(w->cp, st->st_dev, st->st_ino, birth, path, &owed);
     if (owed.from >= owed.until)
-        return; /* the next look adopts it from its position, or not at all */
+        return; /* the next scan adopts it from its position, or not at all */
 
     if (w->count >= w->cfg.max_open_files) {
         note_limit(w, path);
@@ -1274,22 +1105,15 @@ static bool log_instance(const char *name, uint64_t *out)
     return true;
 }
 
-/* The instance of its container that the file at `path` is the log of,
- * where its name says: "<instance>.log", the file the instance writes to
- * last. */
+/* The instance from a "<instance>.log" path. */
 static bool instance_of(const char *path, uint64_t *instance)
 {
     const char *slash = path ? strrchr(path, '/') : nullptr;
     return path && log_instance(slash ? slash + 1 : path, instance);
 }
 
-/* Whether the container writes no more, as far as the pod cache knows: its
- * pod has ended, or its instance has terminated. */
-/* Whether the instance of a container the file at `path` is written by --
- * "<instance>.log"; not known for a rotated one -- writes no more. */
-/* A file's stamp, and the time as the filesystem stamps files with it: the
- * kernel's coarse clock, so that a file made after it was read here is not
- * stamped before it. */
+/* A file's timestamp, and now on the filesystem's (coarse) clock, so a file
+ * made after this read is never stamped before it. */
 static uint64_t stamp_ns(const struct timespec *ts)
 {
     return (uint64_t)ts->tv_sec * 1000000000u + (uint64_t)ts->tv_nsec;
@@ -1302,6 +1126,8 @@ static uint64_t now_file_ns(void)
     return stamp_ns(&ts);
 }
 
+/* Whether the pod cache says the container writes to `path` no more: its pod
+ * ended, or the instance its "<n>.log" names terminated. */
 static bool container_finished(const watcher *w, const pod_identity *pod, const char *path)
 {
     if (!w->t.meta.finished || !pod->namespace_)
@@ -1340,13 +1166,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
     source *existing = find_source(w, st, path, path);
 
-    /* A device and inode pair identifies a file only while that file exists.
-     * The kubelet deletes rotated logs, and the filesystem is free to hand the
-     * number straight back to the next container's 0.log -- at which point a
-     * numeric match is a different file with a different pod, and adopting it
-     * as the old one would resume at an offset that means nothing here and
-     * attribute the lines to the wrong workload. The path is the other half of
-     * the identity. */
+    /* (dev, ino) identifies a file only while it exists; the path is the
+     * other half. A deleted rotation's inode can go to another 0.log. */
     if (existing && existing->path && strcmp(existing->path, path) != 0)
         existing = nullptr;
 
@@ -1355,31 +1176,15 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         existing->outlived |= outlived_at(w, path);
         if (existing->forget_position)
             note_lift(w, existing, st);
-        /* A retired source whose inode reappeared at a live path is simply
-         * still in use (the same file was seen again after a transient miss).
-         * One retired by the input filter is not: it was stopped, not missed.
-         * Nor is one that has already been closed: its reading is over and
-         * reap() is only waiting on its acknowledgements to let it go. Where
-         * no birth says otherwise the file at this path may be a new one
-         * that was handed the inode number -- which is only free because
-         * the old file was closed -- and reviving a source that cannot read
-         * it would leave it unread. It is left to finish, and the scan
-         * after that adopts the file afresh. */
+        /* A retired source seen again at a live path was a transient miss.
+         * Not if filtered or closed: the file may be new on the freed inode. */
         if (!existing->excluded && existing->fd >= 0) {
             existing->retired = false;
             existing->stamp   = 0;
         }
 
-        /* A file with no watch is invisible to inotify, and IN_MODIFY on its
-         * own watch is the only thing that ever clears `eof` for a live file --
-         * so without this it would be read once and then skipped forever. That
-         * happens whenever inotify_add_watch() failed, which on a busy node
-         * means max_user_watches, and whenever the watch was dropped
-         * underneath us. Re-arm it here, and let the scan interval be the
-         * polling fallback until it takes: comparing the fresh size against
-         * what has been read is exactly the question IN_MODIFY answers. It is
-         * the fallback, too, for a file whose last read failed, which may be
-         * readable again with nothing more written to it. */
+        /* Without a watch nothing clears `eof`: re-arm it and meanwhile poll
+         * size against read offset. Also after a failed read. */
         if (existing->fd >= 0 && (existing->wd < 0 || existing->read_failed)) {
             if (existing->wd < 0)
                 existing->wd = add_file_watch(w, existing);
@@ -1401,10 +1206,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
-    /* The filter runs before anything is opened. A file whose path does not
-     * parse is offered with empty identity fields, which no glob matches, so
-     * an include list excludes it -- deliberately: you cannot ask for
-     * "namespace: prod-*" and be handed files nobody can identify. */
+    /* Filtered before anything is opened. An unparsable path matches no
+     * glob, so an include list excludes it. */
     filter_result verdict   = FILTER_ACCEPT;
     bool          unroutable = false;
     uint64_t      birth      = path_birth_ns(path);
@@ -1412,9 +1215,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         pod_identity id = { 0 };
         source_parse_path(path, &id);
-        /* Asked first, because a file whose every record the rules throw away
-         * is uninteresting whatever the filter thinks of it -- and because the
-         * two answers are different things to say in a log line. */
+        /* Asked first: a file whose records are all discarded is skipped
+         * whatever the filter says, and the two get different log lines. */
         if (w->cfg.routes_nowhere)
             unroutable = w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
         if (!unroutable && w->cfg.accept)
@@ -1422,23 +1224,18 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         pod_identity_free(&id);
     }
 
-    /* A stop that still owes is read again before anything else is decided
-     * -- once the rules can be asked, as for any file, so that what is read
-     * is routed with what the pod's metadata says. Until then it waits, its
-     * stop standing where a position would. */
+    /* A stop with bytes due is read again first, once the rules can be asked,
+     * so its records get the pod's metadata; until then it waits. */
     checkpoint_owed owed;
     if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, false, &owed)) {
         if (verdict != FILTER_UNKNOWN) {
-            /* Its wait is over; where it starts is the stop's to say, and
-             * not the entry's, which a look that does not start it now
-             * would otherwise find next time. */
+            /* The stop decides its start, not the deferred entry. */
             deferred_remove(w, st->st_dev, st->st_ino);
             adopt_owing(w, path, st, birth, owed, false);
             return;
         }
-        /* Waiting as every file waiting is, in the table: what it owes is
-         * counted if it is deleted first, and the word on the rules looks at
-         * it at once (watcher_deferred_count). */
+        /* Waits in the table like any deferred file, so a deletion is counted
+         * and a decision reaches it at once (watcher_deferred_count). */
         w->scan_deferred++;
         uint64_t size  = (uint64_t)st->st_size;
         uint64_t to    = owed.until < size ? owed.until : size;
@@ -1463,9 +1260,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             w->scan_unrouted++;
         else
             w->scan_collect_off++;
-        /* Remembered rather than forgotten, and remembered as "skipped by a
-         * rule" -- so that if the rules change, this file is picked up at the
-         * end rather than replaying what the rule was discarding. */
+        /* Remembered as skipped by a rule, so if the rules change the file is
+         * picked up at its end rather than replaying what was discarded. */
         deferred *held = deferred_find(w, st->st_dev, st->st_ino, path);
         if (held) {
             held->seen    = true;
@@ -1480,13 +1276,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
                          "configuration",
                          path);
         }
-        /* And the position goes with it, replaced by a mark saying why.
-         * Keeping the position would mean that lifting the rule replayed the
-         * lines it had been discarding, which is the opposite of what asking
-         * for them to be discarded meant; keeping nothing at all would mean a
-         * restart reading the file from byte zero, which is that same replay
-         * arriving by the other door. The mark is the deferral above, written
-         * where it survives the process. */
+        /* A mark replaces the position: kept, the position would replay the
+         * discarded lines once the rule is lifted; dropped, a restart would
+         * replay them from byte zero. */
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;
     }
@@ -1494,38 +1286,30 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (verdict == FILTER_REJECT) {
         w->scan_filtered++;
         deferred_remove(w, st->st_dev, st->st_ino);
-        /* Turned away at a node's first start, the file starts where that
-         * start would have started it once the filter lets it in: past what
-         * was on the node before the agent (start_position: end), and not
-         * past what was written since. Without the position held here a
-         * later look would take it for a file that appeared after the first
-         * start, and read it from its first byte. */
+        /* Rejected at a node's first start: hold its start at its current end
+         * (start_position: end), or once the filter lets it in a later scan
+         * would read it from byte zero. */
         if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
             hold_start(w, st, birth, (uint64_t)st->st_size, path);
         log_debug("watcher: %s excluded by a filter", path);
         return;
     }
 
-    /* Where this file would start if it were adopted right now. Computed on
-     * first sight and then remembered, so a deferred decision does not turn a
-     * pre-existing file into a replay of its whole backlog. */
+    /* Where this file would start if adopted now: computed on first sight and
+     * remembered, so deferring does not replay a pre-existing backlog. */
     deferred *pending  = deferred_find(w, st->st_dev, st->st_ino, path);
     uint64_t  offset;
     bool      recorded = false;
     if (pending && pending->decided) {
-        /* Nothing from before this moment was wanted, so nothing from before
-         * this moment is read -- and everything from it is, whenever the
-         * file can be followed: a look that cannot open it now, at the file
-         * limit say, or a start that comes before one that can, starts it
-         * here and not at its end as of then. */
+        /* Wanted from now on only: a scan that cannot open it yet (file
+         * limit) or a restart still starts it here. */
         offset            = (uint64_t)st->st_size;
         pending->decided  = false;
         pending->offset   = offset;
         pending->recorded = false;
         pending->seen     = true;
         if (verdict == FILTER_UNKNOWN) {
-            /* Nothing is decided: it waits from here with its mark in place,
-             * as below, and the mark is lifted when the rules deliver. */
+            /* Still undecided: wait here with the mark in place. */
             pending->marked = true;
         } else {
             log_info("watcher: reading %s again: the rules can deliver from it now, starting at "
@@ -1539,11 +1323,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         recorded = pending->recorded;
     } else if (verdict == FILTER_UNKNOWN &&
                checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path)) {
-        /* A mark, met while nothing is decided: the file waits with it in
-         * place. Lifted now, a crash would leave a position where the
-         * rules were discarding -- and the lift would be said for a file
-         * that is not read. Where it starts once adopted is where the wait
-         * began, as for any file that waits. */
+        /* A mark met while undecided: the file waits with it in place, so a
+         * crash cannot leave a position where the rules discard. */
         offset = (uint64_t)st->st_size;
     } else {
         offset = initial_offset(w, st, birth, path, &recorded);
@@ -1555,8 +1336,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         w->scan_deferred++;
         uint64_t unread = (uint64_t)st->st_size > offset ? (uint64_t)st->st_size - offset : 0;
         if (pending) {
-            /* Where it is to start is already its own: what it was when it
-             * was first seen, or where the rules let it go on (above). */
+            /* Its start is already set (first sight, or the lift above). */
             pending->seen = true;
             pending->owed = unread;
         } else if ((pending = deferred_add(w, st->st_dev, st->st_ino, path, offset, recorded,
@@ -1566,9 +1346,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             log_debug("watcher: %s waits to be decided -- its pod's metadata, or the control "
                       "plane's word on the rules -- before being tailed",
                       path);
-            /* Where it is to start lives in this process only, and a file
-             * that is still waiting when the agent restarts is then one no
-             * position names on a node that has positions. */
+            /* Persisted, so a restart still finds its start. */
             hold_start(w, st, birth, offset, path);
         } else {
             hold_start(w, st, birth, offset, path);
@@ -1577,8 +1355,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
-    /* The mark it waited on, lifted now that the rules deliver from it: at
-     * where the wait began. */
+    /* The rules deliver now: lift its mark, at where the wait began. */
     if (pending && pending->marked) {
         log_info("watcher: reading %s again: the rules can deliver from it now, starting where it "
                  "was when it began to wait for them (%llu)",
@@ -1587,19 +1364,11 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         pending->marked = false;
     }
 
-    /* Read to its end, and nothing will be written to it again: not opened,
-     * as a rotated file read to its end is not. Held open it would take a
-     * descriptor, a watch and one of input.max_open_files for as long as the
-     * kubelet keeps it -- a finished Job's for days -- and a node's new
-     * containers would wait for those. Should it grow all the same, a later
-     * look finds it longer than where it was read to, and opens it. */
-    /* Unless it still owes the record of how its instance ended: read and
-     * acknowledged to its end by a run that stopped before that record was.
-     * It is opened for it, and closed once it is made or will not be. */
-    /* Or was never read and is as new as the setting: the empty log of an
-     * instance that could not be started, found when its status already
-     * says it ended. An older one is every silent init container the node
-     * has, of which turning the setting on says nothing. */
+    /* A finished file read to its end is not opened, or it would hold a slot
+     * as long as the kubelet keeps it (days, for a Job); a later scan opens it
+     * if it grows. Unless it still needs its termination record: left due by
+     * an earlier run, or never read and newer than the setting (an instance
+     * that could not start). */
     bool     owes_end = false;
     uint64_t instance;
     if (w->cfg.termination_records && instance_of(path, &instance))
@@ -1656,10 +1425,8 @@ static bool is_current_log(const char *name)
 }
 
 /* The name a rotated file had before the kubelet appended its timestamp,
- * written into `out`. False when the name does not carry one. The identity of
- * a rotated file is the identity of the log it was, and source_parse_path
- * refuses a rotated name on purpose -- so that nothing adopts one as a
- * current log -- which leaves this as the way to ask. */
+ * into `out`; false if it has none. A rotated file has the identity of the
+ * log it was; source_parse_path refuses rotated names on purpose. */
 static bool unrotated_name(const char *path, char *out, size_t cap)
 {
     /* In the file's own name, not anywhere in the path: a pod may be called
@@ -1676,10 +1443,8 @@ static bool unrotated_name(const char *path, char *out, size_t cap)
     return true;
 }
 
-/* The pod identity a rotated file inherits from the log it was. Without this
- * every record recovered from a rotated file shipped with no namespace, pod
- * or container: unroutable by any rule naming one, and dropped outright by a
- * Loki sink whose labels resolve to nothing. */
+/* A rotated file inherits its log's pod identity; without it no rule naming a
+ * namespace, pod or container routes its records, and Loki drops them. */
 static void adopt_identity_of_the_log_it_was(source *src, const char *path)
 {
     if (src->pod.namespace_)
@@ -1694,16 +1459,9 @@ static void adopt_identity_of_the_log_it_was(source *src, const char *path)
     src->pod = id;
 }
 
-/* A rotated log that is still plain text: "0.log.20260821-120000", the log's
- * name and the kubelet's timestamp, digits and a dash and nothing after them.
- * The shape is asked for rather than the exceptions listed, because the
- * directory holds more than rotations. The kubelet compresses the previous
- * one into "0.log.<timestamp>.tmp" and renames that to ".gz" when it is
- * done, and the temporary file is a new inode no position names, appearing
- * under a name that says ".log." -- read as a rotation nobody ever saw, it
- * is gzip shipped as log lines. Once compressed, a rotation is a different
- * file with a different inode, and nothing the position file says can be
- * about it. */
+/* A plain rotated log: "0.log.20260821-120000", only digits and dashes after
+ * ".log.". Matched by shape, so the kubelet's "0.log.<timestamp>.tmp" (gzip
+ * being written) is never shipped as log lines. */
 static bool is_rotated_log(const char *name)
 {
     const char *dot = strstr(name, ".log.");
@@ -1715,27 +1473,10 @@ static bool is_rotated_log(const char *name)
     return true;
 }
 
-/* A rotated file with bytes nobody has delivered: one the position file
- * names, with bytes past its position -- the agent was reading it when it
- * rotated and had not finished with it by the time it last wrote its
- * positions, because it was down for the rotation, or behind on the file, or
- * stopped with the tail still owed -- or one no entry names at all, written
- * and rotated away while nothing was watching. It is adopted as what it is,
- * a retired file: read from where it stands to its end, held for the linger,
- * and closed.
- *
- * What it is owed, it is owed as the container's log, so the container has
- * to be one that is read now. The filters and the rules are asked what they
- * are asked about a 0.log, and answer the same way: a container the input
- * filter excludes keeps its position and is left alone until the filter
- * lets it back in, and one whose records the rules discard trades its
- * position for a mark, because what the file holds was thrown away on
- * purpose and stays thrown away. */
 static uint64_t rotation_stamp(const char *path);
 
-/* What the rules make of a rotated file's container now, asked with the
- * name of the log it was: *unroutable when they discard all of it, and
- * otherwise what the input filter says. */
+/* The rules' verdict on a rotated file's container, by its log's name:
+ * *unroutable when they discard all of it, else the input filter's. */
 static filter_result rotated_verdict(watcher *w, const char *path, bool *unroutable)
 {
     char         base[PATH_MAX];
@@ -1750,17 +1491,15 @@ static filter_result rotated_verdict(watcher *w, const char *path, bool *unrouta
     return verdict;
 }
 
-/* What adopt_rotated decided: the file is read, or needs nothing, or waits
- * for the rules with *owed_bytes of it owed. */
+/* For adopt_rotated: false when the file is read or needs nothing, true when
+ * it waits for the rules with *owed_bytes due. */
 static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
                           uint64_t *owed_bytes)
 {
     source *held = find_source(w, st, path, nullptr);
     if (held) {
-        /* Being drained through the descriptor already held -- which is what
-         * makes the inode number this file's -- and this is the name it was
-         * rotated to: its place among its container's rotations, and the
-         * name its position is known by from here on. */
+        /* Already read through a held descriptor; this rotated name sets its
+         * place among the rotations and names its position from now on. */
         if (held->fd >= 0) {
             held->stamp = rotation_stamp(path);
             if (w->cp && !held->compressed)
@@ -1771,9 +1510,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
 
     uint64_t birth = path_birth_ns(path);
 
-    /* A stop that still owes: what was read before the rules stopped it is
-     * read again, as for a live file -- and as for one, once the rules can
-     * be asked. */
+    /* A stop with bytes due: as for a live file. */
     checkpoint_owed owed;
     if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed)) {
         bool unroutable;
@@ -1789,40 +1526,18 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
         return true;
     }
 
-    /* A mark stands where a position would: nothing in this file is owed. */
+    /* A mark in place of a position: nothing in this file is due. */
     if (checkpoint_skipped_rotated(w->cp, st->st_dev, st->st_ino, birth, path))
         return false;
 
     uint64_t offset;
     bool     named = checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset);
     if (!named) {
-        /* No entry for it at all. On a file written by a version that
-         * records a drained rotation, that means this file was never read:
-         * the agent was down across two rotations and this is the one in the
-         * middle, whole and owed. Read it from the start.
-         *
-         * Only then. Without such a file -- a fresh node, or one whose
-         * positions an older version wrote -- a missing entry also describes
-         * a file that was read to its end, or one that was on the node
-         * before anything collected here, and reading those would replay
-         * every retained rotation on the node. They are left alone, and
-         * marked: the positions file this start writes is one that makes a
-         * missing entry mean "never read", and without the mark the next
-         * start would find these files with no entry and take them for
-         * exactly that.
-         *
-         * And only at the first look. What the positions file was when it
-         * was loaded says nothing about a file that turns up afterwards:
-         * that one was written, and rotated, on this process's watch --
-         * its log was waiting on a pod's labels, or was one more than the
-         * agent may have open, or rotated twice between two looks -- and
-         * nobody has read a byte of it. Marked like the others, it would
-         * stay unread for as long as the file is there, on any node whose
-         * first agent is still its agent.
-         *
-         * Nor when the positions file was there and could not be used: it
-         * says the node was collected before and nothing about which files
-         * were read, and a replay is what that costs. */
+        /* No entry. If the positions record drained rotations, it was never
+         * read (the agent was down across two rotations): read it from the
+         * start. Otherwise (fresh node, older positions) reading would replay
+         * every rotation, so it is marked. Only at the first scan, and not
+         * when the positions were unusable (then a replay is the cost). */
         if (!w->initial_scan_done && !checkpoint_unknown(w->cp) &&
             (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp))) {
             checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
@@ -1832,7 +1547,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
     }
     bool no_positions = !named && !w->initial_scan_done && checkpoint_unknown(w->cp);
     if (offset >= (uint64_t)st->st_size)
-        return false; /* nothing owed; the collector drops the position with the file */
+        return false; /* nothing due; the collector drops the position with the file */
 
     bool          unroutable;
     filter_result verdict = rotated_verdict(w, path, &unroutable);
@@ -1906,10 +1621,8 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
     return false;
 }
 
-/* The waiting table's entry for a rotated log: its own, or its live log's
- * from before the rotation -- the same inode, under the name it rotated from.
- * Matched on the name as well as the inode, as the table always is: an inode
- * nobody holds open is free to be some other container's file. */
+/* The deferred entry for a rotated log: its own, or its live log's under the
+ * old name (same inode). Matched on name too, as the inode may be reused. */
 static deferred *deferred_find_rotated(watcher *w, const struct stat *st, const char *path)
 {
     char base[PATH_MAX];
@@ -1924,13 +1637,17 @@ static deferred *deferred_find_rotated(watcher *w, const struct stat *st, const 
     return nullptr;
 }
 
+/* A rotated file with undelivered bytes (or no entry) is adopted as a
+ * retired file: read to its end, held for the linger, closed. Filters and
+ * rules are asked as for its 0.log: an excluded one keeps its position; one
+ * the rules discard gets a mark. */
 static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 {
     uint64_t  owed = 0;
     bool      waits = rotated_waits(w, path, st, &owed);
     deferred *d     = deferred_find_rotated(w, st, path);
     if (!waits) {
-        /* Read, or owing nothing: nothing of it is let go if it goes. */
+        /* Read, or nothing due: nothing is lost if it goes. */
         if (d && !d->decided)
             deferred_drop_at(w, (uint32_t)(d - w->deferred_files));
         return;
@@ -1956,12 +1673,10 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 
 /* --------------------------------------- the kubelet's compressed copies -- */
 
-/* "0.log.20260821-120000.gz": a rotated log the kubelet compressed, at the
- * rotation after its own, deleting the plain file. Its own inode, and read
- * for what a position on it says is owed: one checkpoint_gc() moved onto it
- * from the file, or one the first look of a start gave it at its first byte
- * for having no entry at all (checkpoint_copy_found). A copy that was read,
- * or that nothing is wanted of, keeps a mark while it is on the node. */
+/* "0.log.20260821-120000.gz": the kubelet compresses a rotation at the next
+ * one and deletes the plain file. Read only for what a position on it says is
+ * due: moved there by checkpoint_gc(), or set at byte zero by a start's first
+ * scan (checkpoint_copy_found). A copy read or not wanted keeps a mark. */
 static bool is_compressed_rotation(const char *name)
 {
     size_t n = strlen(name);
@@ -2001,13 +1716,10 @@ static bool write_decompressed(void *ud, const unsigned char *p, size_t n)
     return d->at < DECOMPRESSED_MAX;
 }
 
-/* An unlinked file beside the positions -- the one directory nothing but
- * the agent writes, and on the node's disk -- holding what the gzip file
- * open at `gz` decodes to: a plain file again, read like any other, gone
- * when its descriptor is closed. -1 when it cannot be made, with `err` the
- * error that kept it from being made, or 0 for a copy there is nothing to
- * make of. A copy damaged part of the way -- a power cut while the kubelet
- * wrote it -- holds what it decodes to up to there. */
+/* An unlinked file beside the positions (on the node's disk, written only by
+ * the agent) holding what `gz` decodes to, read like a plain file. -1 on
+ * failure with *err set, or 0 when there is nothing to decode. A copy damaged
+ * part way yields what decodes up to there. */
 static int decompressed_copy(watcher *w, int gz, const struct stat *st, const char *path,
                              int *err)
 {
@@ -2015,8 +1727,7 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     const char *dir = w->cp ? checkpoint_dir(w->cp) : nullptr;
     if (!dir || st->st_size <= 0)
         return -1;
-    /* Where the filesystem cannot make a file with no name, one with a name
-     * unlinked at once. */
+    /* Without O_TMPFILE support, a named file unlinked at once. */
     int fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0o600);
     if (fd < 0) {
         char tmp[PATH_MAX];
@@ -2058,10 +1769,8 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     return fd;
 }
 
-/* What the gzip file open at `gz` decodes to, as its trailer says (the
- * length of its last member, which for the kubelet's one member is all of
- * it, modulo 4 GiB) -- and no less than the file: nothing decodes to less
- * than a tenth of it, and a trailer that says less is one past 4 GiB. */
+/* What `gz` decodes to, from its trailer (the one member's length mod 4 GiB),
+ * but never less than the file: a smaller trailer means past 4 GiB. */
 static uint64_t decoded_length(int gz, const struct stat *st)
 {
     unsigned char tail[4];
@@ -2095,8 +1804,7 @@ static copy_failure *copy_failure_of(watcher *w, const struct stat *st)
     return nullptr;
 }
 
-/* The attempt at the copy `st` failed with `err`: in place of the oldest
- * failure when there is no room for one more. */
+/* Records a failed attempt at `st`, replacing the oldest when full. */
 static void copy_failed(watcher *w, const struct stat *st, int err)
 {
     copy_failure *f = copy_failure_of(w, st);
@@ -2115,7 +1823,7 @@ static void copy_failed(watcher *w, const struct stat *st, int err)
     open_refused(w, err);
 }
 
-/* The copy `st` decompressed: no failure stands for it. */
+/* The copy `st` decompressed: clear its failure. */
 static void copy_decompressed(watcher *w, const struct stat *st)
 {
     copy_failure *f = copy_failure_of(w, st);
@@ -2123,19 +1831,15 @@ static void copy_decompressed(watcher *w, const struct stat *st)
         *f = w->copy_failed[--w->copy_failed_count];
 }
 
-/* A compressed rotation an entry names: what a position says is owed is
- * read from what it decodes to, as from the plain file it was -- and what a
- * stop does, read before the rules stopped the file and never acknowledged,
- * as from a plain rotation (adopt_owing()): that much whatever the rules say
- * of the file now, once they can be asked what to route it by, and then
- * from where they let the reading go on, if they did. */
+/* A compressed rotation an entry names: the bytes its position says are due
+ * are read from what it decodes to. A stop's due bytes are handled as for a
+ * plain rotation (adopt_owing()). */
 static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
 {
     if (!w->cp || find_source(w, st, path, nullptr))
         return;
     uint64_t birth = path_birth_ns(path);
-    /* What the positions of the run before do not name, they say at this
-     * look whether anybody read. */
+    /* At a directory's first scan, enter a copy the positions do not name. */
     if (w->scan_first_look)
         checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
     uint64_t        offset = 0;
@@ -2182,10 +1886,8 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         close(gz);
         return;
     }
-    /* What the copies being read decoded into, with the deleted files held
-     * open, is kept within input.max_deleted_bytes: past it, the copy waits
-     * on the node, compressed, for a scan after one of those is done with.
-     * One is read whatever its size, or none ever would be. */
+    /* Decoded copies plus held deleted files stay within max_deleted_bytes;
+     * past it the copy waits for a later scan. One is read whatever its size. */
     uint64_t in_use = decoded_held(w);
     if (w->cfg.max_deleted_bytes && in_use &&
         in_use + deleted_held(w) + decoded_length(gz, &opened) > w->cfg.max_deleted_bytes) {
@@ -2206,20 +1908,15 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     bool        decoded = fd >= 0 && fstat(fd, &plain) == 0;
     uint64_t    size    = decoded ? (uint64_t)plain.st_size : 0;
     if (stopped) {
-        /* Shorter than the stop: what is there of what it owed is all
-         * there is. */
+        /* Shorter than the stop: what is there is all that is due. */
         if (owed.until > size)
             owed.until = size;
         if (owed.resume > size)
             owed.resume = size;
     }
-    /* Nothing past the position: a copy that holds nothing, or one read to
-     * its end by a run that stopped while it still held it. Marked, as a
-     * copy read to its end is (checkpoint_source()) -- a position on a copy
-     * is what makes the looks list the copies, and this one would be
-     * decompressed at every one of them for as long as it is on the node.
-     * A stop with nothing left of what it owed is what it comes to: where
-     * the rules let the reading go on, or a mark. */
+    /* Nothing past the position (empty, or read to its end by an earlier
+     * run): mark it like a read copy (checkpoint_source()), or every scan
+     * would decompress it again. A stop with nothing due is just saved. */
     if (opened.st_size == 0 || (decoded && !stopped && size <= offset)) {
         if (fd >= 0)
             close(fd);
@@ -2287,38 +1984,17 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
 
 /* A container's files go out in the order they were written.
  *
- * One container writes several files over its life: each instance its own,
- * N.log after its restart count, and each of those rotated now and then to
- * N.log.<stamp>. They are all one stream to a destination that keys streams
- * on the workload -- Loki -- and Loki refuses for good an entry further
- * behind the newest of its stream than its out-of-order window, an hour by
- * default. Read side by side, what an earlier file still owes arrives behind
- * the first lines of the later one; that is harmless while the two are
- * seconds apart, and every line of the backlog lost once they are not: the
- * node was down, the agent was, and the container started again with its
- * old file still owing what it wrote before.
+ * Loki refuses for good an entry further behind a stream's newest than its
+ * out-of-order window (an hour by default), so after an outage an earlier
+ * file's backlog read beside a later file would be lost. So a file is not
+ * read while an earlier one has bytes unread, a group open, or records
+ * unacknowledged (batches complete out of order).
  *
- * So a file is not read while the one its container wrote before it still
- * owes anything: bytes not read, a multiline group not closed, records not
- * acknowledged. Read in order is not enough on its own -- batches in flight
- * at once can be answered out of it. The wait is short, the earlier file's
- * last batch in the common case, and a long one is a backlog that would be
- * lost without it.
- *
- * The order is the restart count each name begins with, and within an
- * instance when each file was created: its birth time, which a rename leaves
- * alone, so a file has the same place whatever name it is known by -- the
- * live one it was adopted at, the one it was rotated to, or none once the
- * kubelet has compressed it away. Where the filesystem keeps no birth times
- * the names have to do: the rotations by their stamps, then the live file.
- * The kubelet's compressed copies come first, by their stamps: it compresses
- * every rotation but the latest, and a copy is made when the next rotation
- * is, so its birth is later than that of the file written after it. A
- * file rotated while it was being read is known by the live name, and the
- * scan after the rotation finds it under the rotated one and keeps the
- * stamp; one whose rotated name no scan saw -- two rotations between two
- * looks -- goes after the stamped ones. What still ties goes in the order the
- * files were adopted. */
+ * Order: instance number (N in N.log), then birth time (kept across renames).
+ * Without birth times: rotations by stamp, then the live file. Compressed
+ * copies come first by stamp (a copy is born after the next file); a rotated
+ * file seen under no rotated name goes after the stamped ones. Ties go in
+ * adoption order. */
 
 /* Where a file stands among its container's files. */
 typedef struct {
@@ -2331,9 +2007,8 @@ typedef struct {
     uint64_t when;     /* its birth time, or by name the stamp it was rotated at */
 } file_place;
 
-/* The stamp of a rotated name -- 0.log.20260821-120000 -- as a number, its
- * digits in order: 20260821120000. The kubelet's stamps are all of one
- * width, so the numbers are in the order of the times. */
+/* The stamp of a rotated name (0.log.20260821-120000) as 20260821120000.
+ * The kubelet's stamps have a fixed width, so the numbers sort as times. */
 static uint64_t rotation_stamp(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -2381,9 +2056,8 @@ static bool same_container(const file_place *a, const file_place *b)
     return a->dir == b->dir && memcmp(a->src->path, b->src->path, a->dir) == 0;
 }
 
-/* Container by container, and each container's files oldest first. What
- * nothing else tells apart goes in the order it was adopted, so the order
- * is total: every file but the first of its container has one before it. */
+/* Container by container, each container's files oldest first. Ties go in
+ * adoption order, so the order is total. */
 static int place_cmp(const void *pa, const void *pb)
 {
     const file_place *a = pa, *b = pb;
@@ -2409,11 +2083,9 @@ static int place_cmp(const void *pa, const void *pb)
     return 0;
 }
 
-/* Nothing more will come out of it: read to its end, no multiline group
- * open, nothing waiting to be handed over. A finished file's last line
- * that has no end is waited on: it goes out at the file's end, whole
- * (tailer_flush_eof). Other unterminated last bytes are not waited on while
- * the file is open: they are let go when it is closed. */
+/* Nothing more will come out of it: read to its end, no group open, nothing
+ * left to hand over. A finished file's unended last line is waited for and
+ * sent at its end (tailer_flush_eof); other unended bytes go at close. */
 static bool spent(const source *src)
 {
     if (src->fd < 0 || src->excluded)
@@ -2439,8 +2111,8 @@ static void set_ahead(source *src, source *ahead)
     src->told_left = 0;
 }
 
-/* What will be written to no more. A file found finished is read once more
- * to whatever end it has, as one newly superseded is. */
+/* Marks files that will not be written again. A newly finished file is read
+ * once more to its end, as a newly superseded one is. */
 static void note_finished(watcher *w)
 {
     for (uint32_t i = 0; i < w->count; i++) {
@@ -2453,11 +2125,8 @@ static void note_finished(watcher *w)
     }
 }
 
-/* After a scan: each file's `ahead`, the latest file of its container written
- * before it that still owes anything, and whether a later instance has
- * started. A scan is where files are found, and a file found after a later
- * one of its container -- the directory listed them the other way round, or
- * its pod's labels came late -- still goes first. */
+/* After a scan: sets each file's `ahead` (the latest earlier file of its
+ * container with anything due) and whether a later instance has started. */
 static void order_containers(watcher *w)
 {
     if (w->count == 0)
@@ -2466,8 +2135,7 @@ static void order_containers(watcher *w)
     if (!by)
         return; /* the order is kept as it was until the next scan */
 
-    /* By birth time when every file with a place has one -- on a node that
-     * is all of them or none, being one filesystem. */
+    /* By birth time when every ranked file has one (all or none, per node). */
     bool by_birth = !w->order_by_name;
     for (uint32_t i = 0; i < w->count; i++) {
         place_of(w->sources[i], &by[i]);
@@ -2494,10 +2162,9 @@ static void order_containers(watcher *w)
                 src->superseded = false;
                 continue;
             }
-            /* Newly superseded, a file is read once more to whatever end it
-             * has: a last line inotify has not reported yet is part of what
-             * the next instance waits for, and a read that failed before
-             * fails again as the file's end. */
+            /* A newly superseded file is read once more to its end: a last
+             * line inotify has not reported yet is part of what the next
+             * instance waits for, and a failed read fails again as its end. */
             bool superseded = by[k].instance < latest;
             if (superseded && !src->superseded && !src->retired && src->fd >= 0)
                 src->maybe_more = true;
@@ -2511,9 +2178,8 @@ static void order_containers(watcher *w)
     note_finished(w);
 }
 
-/* Whether src waits for the file its container wrote before it. Lets go of
- * that one once it has been delivered, and of the one before it the same
- * way: a file that owes nothing holds nobody back. */
+/* Whether src waits for the file its container wrote before it. Delivered
+ * files are skipped: a file with nothing due holds nobody back. */
 static bool held_back(source *src)
 {
     while (src->ahead && delivered(src->ahead))
@@ -2521,9 +2187,8 @@ static bool held_back(source *src)
     return src->ahead != nullptr;
 }
 
-/* A directory the scan could not read for a reason other than its absence:
- * out of descriptors, out of memory, a permission somebody changed. The files
- * under it were not seen, which is not the same as gone. */
+/* A directory the scan could not read for a reason other than its absence
+ * (descriptors, memory, permissions). Its files were not seen, not gone. */
 static void scan_failed(watcher *w, const char *dir)
 {
     int err = errno;
@@ -2539,12 +2204,9 @@ static void scan_failed(watcher *w, const char *dir)
         w->scan_failed_all = true;
 }
 
-/* Whether the last scan could not see where this file is, so that not having
- * seen the file says nothing about it. One directory that cannot be read --
- * a permission somebody changed on one pod -- is that pod's files held on
- * to, and not every file on the node: with retirement stopped for all of
- * them, each rotation and each deleted pod left a descriptor open until the
- * agent had as many as it may have and took no new file at all. */
+/* Whether the last scan could not read where this file is. Only the
+ * unreadable directory's files are kept: stopping retirement node-wide would
+ * keep every gone file open until the file limit blocks new ones. */
 static bool scan_missed(const watcher *w, const char *path)
 {
     if (!w->scan_incomplete)
@@ -2589,16 +2251,15 @@ static bool keep_unjudged(char **next, unsigned *n, const char *dir)
     return true;
 }
 
-/* After a scan: of the directories whose first look was still to be had,
- * those it did not list -- at the first scan, the ones it could not. */
+/* After a scan: keeps, of the directories still awaiting a first look, those
+ * it did not list (at the first scan, those it could not). */
 static void note_unjudged(watcher *w)
 {
     bool every = !w->initial_scan_done || w->unjudged_all;
     if (!every && w->unjudged_count == 0)
         return;
     if (w->scan_failed_all) {
-        /* Not known what was listed: what was still to be looked at still
-         * is. */
+        /* What was listed is unknown, so all are still awaited. */
         if (!w->initial_scan_done)
             w->unjudged_all = true;
         return;
@@ -2612,8 +2273,7 @@ static void note_unjudged(watcher *w)
             kept = keep_unjudged(next, &n, failed);
             continue;
         }
-        /* One still to be looked at in what could not be read, or what
-         * could not be read in one still to be looked at. */
+        /* An awaited dir inside a failed one, or a failed one inside it. */
         for (unsigned u = 0; u < w->unjudged_count && kept; u++) {
             if (dir_within(w->unjudged[u], failed))
                 kept = keep_unjudged(next, &n, w->unjudged[u]);
@@ -2634,9 +2294,8 @@ static void note_unjudged(watcher *w)
     w->unjudged_count = n;
 }
 
-/* Where a file falls among its container's, by its name: "<n>.log" is
- * instance n's live file, "<n>.log.<stamp>" one of its rotations. A name
- * that says no instance goes after those that do. */
+/* A file's rank by name: "<n>.log" is instance n's live file,
+ * "<n>.log.<stamp>" a rotation. A name with no instance sorts last. */
 static dir_file rank_of(const char *name, bool current, size_t at)
 {
     dir_file f = {
@@ -2692,8 +2351,7 @@ static void adopt_named(watcher *w, const char *dir, const char *name, bool curr
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return;
-    /* Whatever name it is found under: a file closed with bytes unread is
-     * on the node still, renamed or not. */
+    /* Under any name: a file closed with bytes unread is still on the node. */
     unread_seen(w, &st);
     if (current)
         adopt_file(w, path, &st);
@@ -2703,9 +2361,8 @@ static void adopt_named(watcher *w, const char *dir, const char *name, bool curr
         adopt_rotated(w, path, &st);
 }
 
-/* After a directory's last entry: a read that failed part of the way through
- * left the rest of it unseen, which scan_failed() says. A directory removed
- * while it was read reads as ENOENT, and has nothing in it to miss. */
+/* After a directory's last entry: a read that failed part way left the rest
+ * unseen (scan_failed()). ENOENT is a directory removed while read. */
 static void scan_read_out(watcher *w, const char *dir, const dirread *d)
 {
     if (d->error && d->error != ENOENT) {
@@ -2725,19 +2382,14 @@ static void scan_container_dir(watcher *w, const char *dir)
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
-    /* The container's files are taken in the order it wrote them. At
-     * input.max_open_files the earliest with something owed is given the
-     * place there is, and the file after it is not read ahead of it: a later
-     * file waits for an earlier one it has a source for (order_containers),
-     * and is not opened before one it has none for. And the latest instance,
-     * so that an earlier one's file read to its end is known for one nobody
-     * will write to again (adopt_file). */
+    /* Files are taken in write order, so at input.max_open_files the earliest
+     * with bytes due gets the slot (order_containers). The latest instance is
+     * noted so earlier instances' files are known finished (adopt_file). */
     const char *name;
     uint32_t    count      = 0;
     bool        sorted     = true;
-    /* The copies are looked at while a position says one is to be read, and
-     * at the first look at the directory, which is when the ones no
-     * position names are judged. */
+    /* Copies are listed while a position names one to read, and at the first
+     * look at the directory, when copies with no position are judged. */
     w->scan_first_look     = first_look_at(w, dir);
     bool        compressed = w->cp && (w->scan_first_look ||
                                        checkpoint_names_compressed(w->cp));
@@ -2815,10 +2467,8 @@ static void scan_pod_dir(watcher *w, const char *dir)
     dirread_close(&d);
 }
 
-/* A rule now discards everything from a file being read: it stops where
- * the reading has got to. What was read before is on its way, and owed until
- * a sink has it -- on disk as a stop at once, so that a restart in between
- * reads that much again, and nothing the rule was there to stop. */
+/* A rule now discards everything from a file being read: stop where reading
+ * is, saved at once so a restart rereads only the unacknowledged part. */
 static void stop_by_rule(watcher *w, source *src)
 {
     src->retired         = true;
@@ -2830,11 +2480,9 @@ static void stop_by_rule(watcher *w, source *src)
     checkpoint_stopped(w, src);
 }
 
-/* A decision a restart has to find on disk -- a file stopped by the rules,
- * or let go on with again -- is written at once rather than at the next
- * interval: a restart in between would read the file under the decision
- * before it, and lose what that one did not want or replay what it threw
- * away. Decisions are rare, and a scan that makes many writes once. */
+/* Decisions a restart must find (a file stopped by the rules, or allowed
+ * again) are written at once, not at the next interval, or a restart would
+ * lose or replay lines. They are rare, and a scan writes once. */
 static void flush_decisions(watcher *w)
 {
     if (checkpoint_urgent(w->cp))
@@ -2874,8 +2522,8 @@ void watcher_scan(watcher *w)
 
     dirread d;
     if (!dirread_open(&d, w->cfg.pods_dir)) {
-        /* A pod's directory that is gone is a pod deleted. This one gone is
-         * every log on the node, and is counted as what it is. */
+        /* Unlike a missing pod directory, a missing root is every log on
+         * the node, and is counted as a failure. */
         int err = errno;
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(err));
         list_refused(w, err);
@@ -2892,8 +2540,7 @@ void watcher_scan(watcher *w)
             if (entry_is_dir(w->cfg.pods_dir, name, type, path, sizeof(path)))
                 scan_pod_dir(w, path);
         }
-        /* The tree itself, read only part of the way: every pod after the
-         * failure is unseen. */
+        /* The root read part way: every pod after the failure is unseen. */
         if (d.error) {
             log_warn("watcher: cannot read %s: %s; retiring nothing this scan", w->cfg.pods_dir,
                      strerror(d.error));
@@ -2906,12 +2553,9 @@ void watcher_scan(watcher *w)
     if (!w->scan_incomplete)
         sweep_dir_watches(w);
 
-    /* Anything the scan did not find has been renamed or deleted. Keep reading
-     * it -- the fd still refers to the original inode -- but stop expecting it
-     * to reappear. Unless the scan fell short where the file is, in which
-     * case not being found says nothing: a tree retired on one directory
-     * that could not be read is every file in it closed after the linger and
-     * reopened from its checkpoint. */
+    /* A file the scan did not find was renamed or deleted: retire it, reading
+     * on through its descriptor. Not where the scan fell short, or a whole
+     * unreadable directory would be closed and reopened from checkpoints. */
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
         if (src->seen || src->retired || scan_missed(w, src->path))
@@ -2925,18 +2569,10 @@ void watcher_scan(watcher *w)
                   src->path);
     }
 
-    /* A filter can start saying no about a file we are already reading: a pod
-     * annotation is edited, or the pod cache finally learns about it. Retire
-     * it rather than pretend the rule only applies to new files -- it drains
-     * what it already has and then closes.
-     *
-     * Asked of every file still being read: the live ones this scan found,
-     * and the rotated ones being read to their end, which are as much the
-     * container's -- read on, they would ship what the rule is there to
-     * stop, and a restart, asking the rules before it drains them, would
-     * not. Not of a file already stopped, nor of one delivering what a stop
-     * owed (it stops where that ends; note_lift() hears the rules for it),
-     * nor of one the scan could not see. */
+    /* A filter or rule can start refusing a file being read (annotation
+     * edited, pod cache caught up, pushed override): it is retired. Not asked
+     * of a stopped file, one delivering a stop's due bytes (note_lift()), or
+     * one the scan could not see. */
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         for (uint32_t i = 0; i < w->count; i++) {
             source *src = w->sources[i];
@@ -2944,11 +2580,6 @@ void watcher_scan(watcher *w)
                 (!src->seen && !src->retired))
                 continue;
 
-            /* The same two questions as at discovery, and for the same reason
-             * they are asked again: a rule can start discarding everything
-             * from a container while it is being read -- somebody pushes an
-             * override -- and pretending the rule only applies to files
-             * discovered later would leave the busiest ones running. */
             if (w->cfg.routes_nowhere &&
                 w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) {
                 log_info("watcher: every record from %s is discarded by the rules, stopping it",
@@ -2978,8 +2609,7 @@ void watcher_scan(watcher *w)
         }
     }
 
-    /* The same for a deferred file: dropping one the scan merely failed to
-     * reach loses the offset it was recorded at, and with it its place. */
+    /* Likewise deferred files, unless the scan merely missed them. */
     deferred_sweep(w);
     unread_sweep(w);
 
@@ -3004,18 +2634,12 @@ void watcher_scan(watcher *w)
     metric_set(w->m.filtered, w->scan_filtered);
     metric_set(w->m.unrouted, w->scan_unrouted);
     metric_set(w->m.collect_off, w->scan_collect_off);
-    /* Only the files actually waiting on pod metadata. The same table also
-     * holds the ones the rules discard, which are not waiting for anything --
-     * and this gauge is the one an operator watches to see whether a filter is
-     * stuck, so counting both in it makes it say something that is not true.
-     * scan_deferred is what the latest scan set aside for metadata; the
-     * unrouted ones have a gauge of their own. */
+    /* Only files waiting on pod metadata, which shows a stuck filter; files
+     * the rules discard have their own gauge. */
     metric_set(w->m.deferred, w->scan_deferred);
 
-    /* What this scan could not do, which is so until the next looks again.
-     * The counters of the attempts rise as often as the scans come: a
-     * window over one is empty between two scans far apart, with the files
-     * as unread as before. */
+    /* Gauges, valid until the next scan: a window over the counters would
+     * read empty between scans far apart while files stay unread. */
     metric_set(w->m.over_limit, w->scan_limit_hits);
     for (unsigned c = 0; c < FILE_ERR_CAUSES; c++) {
         metric_set(w->m.unopened[c], w->scan_unopened[c]);
@@ -3031,11 +2655,8 @@ static void handle_event(watcher *w, const struct inotify_event *e)
 {
     metric_inc(w->m.inotify_events);
 
-    /* The kernel dropped events because the queue filled, and does not say
-     * which. Any file may have grown without us being told, and any directory
-     * may have gained a file, so the only safe reading is that everything is
-     * stale. This arrives with wd == -1 and would otherwise fall out of the
-     * lookup below as an unknown watch. */
+    /* The queue overflowed and events were lost (wd == -1): any file may
+     * have grown and any directory changed, so treat everything as stale. */
     if (e->mask & IN_Q_OVERFLOW) {
         metric_inc(w->m.inotify_overflows);
         log_warn("inotify: the event queue overflowed; rescanning everything");
@@ -3077,8 +2698,7 @@ static void handle_event(watcher *w, const struct inotify_event *e)
  * whether there was anything. */
 static bool read_events(watcher *w)
 {
-    /* Aligned because the kernel hands back a packed stream of variable-length
-     * inotify_event structs that we walk in place. */
+    /* Aligned: the packed inotify_event structs are walked in place. */
     _Alignas(struct inotify_event) char buffer[8192];
     bool                                any = false;
 
@@ -3099,46 +2719,25 @@ static bool read_events(watcher *w)
             p += sizeof(*e) + e->len;
         }
 
-        /* The kernel fills the buffer with whole events for as long as the
-         * next one fits. A read that left room for the largest event there
-         * is found the queue empty, and reading again to be told so is a
-         * system call for every line a quiet node writes. Should one arrive
-         * in between, the descriptor is readable and the loop comes back. */
+        /* Whole events fill the buffer while the next fits, so a read that
+         * left room for the largest event emptied the queue; skip the extra
+         * read (a system call per line on a quiet node). */
         if ((size_t)n + sizeof(struct inotify_event) + NAME_MAX + 1 <= sizeof(buffer))
             return any;
     }
 }
 
-/* Something was written, or made, or renamed, under the tree.
+/* Something was written, created or renamed under the tree.
  *
- * It is acted on at once: the events are read, the files they name are
- * marked, and the work function reads them on its way round. A container
- * that logs now and then is read the moment it does, and so are the few
- * lines of a burst.
- *
- * But a look that comes inside read_interval of the one before, for the
- * WATCHER_HOLD_AFTER'th time running, is not a burst. The tree is being
- * written steadily, and reading each line as it lands is a wakeup, three
- * system calls and a change of file for every one of them. So after this
- * look the agent stops listening -- the descriptor stays open and the kernel
- * goes on queueing -- and hold_timer reads the queue instead, once an
- * interval, each time finding a run of lines per file where there would
- * have been one. An interval that ends with nothing queued is the end of
- * the steady writing, and the agent listens again.
- *
- * Not listening means the descriptor is taken out of the loop altogether,
- * not left in it with nothing asked of it. An inotify queue wakes whoever
- * waits on it without saying what for, so a descriptor that is merely asked
- * for no events still has the kernel wake the sleeping agent for every
- * write, look, find nothing it may report and put it back to sleep -- a
- * dozen times an interval, where the point was to sleep through it.
- *
- * So a line waits to be read for at most the interval, and only while lines
- * are arriving faster than that. What is held is the kernel's queue, not the
- * lines: they are in their files either way, and a position is only ever
- * moved past what was read. The queue is bounded by the kernel, and one
- * that overflows says so in an event of its own, which rescans everything --
- * which is why the interval is held to a second. */
+ * Events are read at once, so occasional lines and short bursts are read
+ * immediately. But the WATCHER_HOLD_AFTER'th read in a row within
+ * read_interval means steady writing, where each line costs a wakeup, three
+ * system calls and a file switch. The descriptor is then removed from the
+ * loop (left in it, inotify still wakes the agent on every write) and
+ * hold_timer reads the queue once an interval, finding runs of lines per
+ * file. An interval with nothing queued ends the hold. A line thus waits at
+ * most the interval; only the queue is held, not the lines. An overflow
+ * rescans everything, so the interval is capped at a second. */
 static void on_inotify(void *ud, uint32_t events)
 {
     watcher *w   = ud;
@@ -3159,7 +2758,7 @@ static void on_inotify(void *ud, uint32_t events)
     }
 }
 
-/* The interval is up: what was queued while the agent was not listening. */
+/* The interval is up: read what was queued meanwhile. */
 static void on_hold_timer(void *ud)
 {
     watcher *w = ud;
@@ -3170,9 +2769,8 @@ static void on_hold_timer(void *ud)
     uint64_t gap = w->cfg.read_interval_ms;
     w->events_read_ms = loop_now_ms(w->loop);
 
-    /* Still being written: the same again an interval from now. Also when
-     * listening cannot be resumed, which leaves this timer as the only way
-     * anything written is ever noticed. */
+    /* Still being written: again in an interval. Also when polling cannot be
+     * resumed, since this timer is then the only thing that notices writes. */
     if ((any && gap) ||
         loop_add_fd(w->loop, w->inotify_fd, EPOLLIN, on_inotify, w) != 0) {
         loop_timer_set(w->loop, w->hold_timer, gap ? gap : WATCHER_TICK_MS);
@@ -3191,25 +2789,19 @@ static void on_scan_timer(void *ud)
 
 /* ---------------------------------------------------------------- work -- */
 
-/* When the next pass is owed something no event will bring: a multiline
- * group's flush timeout, the end of a rotated file's linger, another try at a
- * last entry or a group that a full sink turned away. Everything else a pass
- * does -- reading, retiring, letting go of a drained file -- follows from a
- * write, a rename, an answer from a sink, each of which wakes the loop and
- * runs the pass anyway. So the timer is set for the soonest of these, and not
- * at all when there is none: a node with nothing joined and nothing rotating
- * sleeps until something happens. */
-/* Whether the file is one whose end is still to be said: its container's
- * live log, read as the rules have it. A rotated file is not its instance's
- * last, a stop reads only what it owed, and a file the filter keeps out is
- * not read at all. Its source is kept until it is said, or will not be; its
- * descriptor is not, and the file is closed when any finished file is. */
+/* Whether the file still needs its termination record: a live log, read as
+ * the rules have it. Its source is kept until the record is made or never
+ * will be; its descriptor closes like any finished file's. */
 static bool end_awaited(const source *src)
 {
     return src->end_owed && (src->end_gone || (src->finished && !src->retired)) &&
            !src->compressed && !src->excluded && !src->forget_position && !src->read_failed;
 }
 
+/* Arms the timer for the soonest thing no event will bring: a group's flush
+ * timeout, a rotated file's linger, a retry after a full sink, a status
+ * wait. Everything else follows a write, rename or sink response, which wake
+ * the loop anyway; with nothing due an idle node sleeps. */
 static void arm_due(watcher *w, uint64_t now)
 {
     uint64_t due = UINT64_MAX;
@@ -3222,8 +2814,8 @@ static void arm_due(watcher *w, uint64_t now)
             due = src->idle_since_ms + w->cfg.rotated_linger_ms;
         if (src->fd < 0 && tailer_has_buffered(src) && now + WATCHER_TICK_MS < due)
             due = now + WATCHER_TICK_MS;
-        /* A file whose end is still to be said: until the wait for the pod's
-         * status is over, or for another try at a sink that was full. */
+        /* Awaiting its termination record: until the status wait ends, or to
+         * retry a full sink. */
         if (end_awaited(src) && spent(src) && !tailer_has_buffered(src)) {
             uint64_t at = src->end_wait_ms ? src->end_wait_ms + w->cfg.end_wait_ms
                                            : now + WATCHER_TICK_MS;
@@ -3239,46 +2831,9 @@ static void arm_due(watcher *w, uint64_t now)
     loop_timer_set(w->loop, w->due_timer, due > now ? due - now : WATCHER_TICK_MS);
 }
 
-/* Retires sources that are drained, and frees the ones whose records have all
- * been acknowledged. */
-
-/* What a file's position means now, in the table the position file is written
- * from.
- *
- * A rotated file's position is kept while it still holds bytes nobody has
- * acknowledged, and follows the file: the source knows it by the name it was
- * adopted at, the table may already know it by the rotated one, and the
- * offset moves without the name. That is what lets a restart pick the file up
- * at 0.log.<timestamp> and drain what was owed from it, rather than lose the
- * tail of every file that rotated while the agent was down or behind. It is
- * kept once drained, too, because its absence from the table is what tells a
- * later start that a rotation was never read at all.
- *
- * A file that was deleted rather than rotated is the other case. While
- * anything of it is not delivered its position stays, at the last byte a
- * sink confirmed: the kubelet deletes a rotated log once it has compressed
- * it, and the position is what a start that finds the file gone goes by to
- * read the rest out of that copy (checkpoint_gc) -- or, where there is no
- * copy, to count what went with the file. Delivered, nothing can read from
- * it again, and its position is dropped at once. Left for the collector to
- * notice a minute later, a node with pod churn carries every pod that died
- * in that minute in its position file and rewrites and fsyncs all of it on
- * every flush. The link count tells the two apart while the descriptor is
- * still open.
- *
- * A compressed copy's position is the copy's, and what makes a start read
- * it: kept while the copy is read, and made a mark once all of it is
- * delivered -- a copy no entry names at all being one that nobody read,
- * which the next start reads whole.
- *
- * A decided stop takes its position with it, as a skip mark, once it owes
- * nothing (checkpoint_stopped()). A filter exclusion keeps it, because the
- * file is still there and a lifted filter resumes it. */
-/* How long the file is at this look, written down beside its position
- * (checkpoint_seen): what a start that finds it gone counts as not
- * delivered. A file read to its end and not written since is as long as
- * what was read of it, and is not asked. Nothing is known of one a filter
- * keeps out: what it holds past its position is left there on purpose. */
+/* Records the file's size beside its position (checkpoint_seen), counted as
+ * undelivered by a start that finds it gone. Skipped for a file read to its
+ * end and unwritten since; 0 for a filtered file, skipped on purpose. */
 static void note_size(watcher *w, const source *src)
 {
     uint64_t    size = 0;
@@ -3292,20 +2847,26 @@ static void note_size(watcher *w, const source *src)
     checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, size);
 }
 
+/* Updates the file's entry in the table the position file is written from.
+ * A rotated file's position follows it while it holds unacknowledged bytes,
+ * so a restart drains them from 0.log.<timestamp>; it is kept once drained
+ * too, as a missing entry tells a later start a rotation was never read.
+ * A deleted file's position stays at the last confirmed byte while anything
+ * is undelivered, so a start reads the rest from the compressed copy
+ * (checkpoint_gc) or counts the loss; once delivered it is dropped at once,
+ * or pod churn would make every flush rewrite and fsync dead entries. A
+ * copy's position becomes a mark once delivered. A decided stop becomes a
+ * skip mark once nothing is due (checkpoint_stopped()); a filter exclusion
+ * keeps its position, so lifting the filter resumes it. */
 static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
         checkpoint_stopped(w, src);
     } else if ((src->retired || src->finished) && !src->excluded && src->unlinked) {
         if (delivered(src)) {
-            /* Gone, and nothing owed of it: nothing for its position to be
-             * evidence about (below) -- but for the compressed copy the
-             * kubelet left of it, which it marks as read where there is
-             * one. Once: from then on the entry is the copy's, or there is
-             * none. With the guard the reading has by now, which is what
-             * tells the copy of a file never seen under its rotated name;
-             * and for a file that came and went between two writes of the
-             * positions, with an entry made for the purpose. */
+            /* Gone and delivered: the entry now only marks the compressed
+             * copy, if any, as read. Done once, with the current guard to find
+             * the copy; a file that came and went gets an entry for it. */
             if (!src->left_to_copy) {
                 src->left_to_copy = true;
                 if (!checkpoint_update_kept(w->cp, src))
@@ -3319,24 +2880,17 @@ static void checkpoint_source(watcher *w, source *src)
         }
     } else if (src->compressed && src->fd < 0 && !src->excluded && !src->read_failed &&
                delivered(src)) {
-        /* A copy read to its end and delivered: marked, for as long as it
-         * is on the node, as one no start has anything to read in. */
+        /* A copy read to its end and delivered: marked while it is on the
+         * node, so no start reads it again. */
         checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
     } else if (src->fd < 0) {
-        /* Closed, and written down as it closed (reap()): from here its
-         * entry is moved, and never made again. One that is not on the
-         * record any more was collected because its file is gone -- written
-         * back, under the name the file was read by and with the number it
-         * had, it would answer for the next file the filesystem hands that
-         * number to there, and start it where this one ended. */
+        /* Closed and recorded (reap()): only updated from now on. Recreated
+         * after collection, it would claim the next file given that inode at
+         * that name. */
         (void)checkpoint_update_kept(w->cp, src);
     } else if (src->retired && !src->excluded) {
-        /* Kept even when it is drained, at the end it was drained to: its
-         * absence is evidence. A rotated file with no entry is one nobody
-         * has seen, which adopt_rotated reads from its first byte -- the
-         * middle file of a container that rotated twice while the agent was
-         * down. An entry answering for the next file handed the same inode
-         * number is what the birth time in the identity settles. */
+        /* Kept when drained too: a rotated file with no entry is read from
+         * byte zero by adopt_rotated. Birth time tells a reused inode apart. */
         if (!checkpoint_update_kept(w->cp, src))
             checkpoint_update(w->cp, src);
         note_size(w, src);
@@ -3346,12 +2900,10 @@ static void checkpoint_source(watcher *w, source *src)
     }
 }
 
-/* What a file the rules stopped leaves on disk. While anything read before
- * the stop is not acknowledged -- in flight, still in the reader's hands, or
- * not yet read again after a restart -- a stop: from the position up to
- * where the reading stopped is owed, and where the reading goes on if the
- * rules have let it. Once nothing is, where it goes on, or a mark when it
- * does not. */
+/* What a file the rules stopped leaves on disk: while anything read before
+ * the stop is unacknowledged (in flight, buffered, or not yet reread), a
+ * stop with the bytes from the position to the stop due and where reading
+ * resumes if allowed; afterwards the resume point, or a mark. */
 static void checkpoint_stopped(watcher *w, source *src)
 {
     bool done = src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0;
@@ -3361,22 +2913,18 @@ static void checkpoint_stopped(watcher *w, source *src)
         .resume = src->revive ? src->revive_at : 0,
     };
     checkpoint_stop(w->cp, src->dev, src->ino, src->birth_ns, src->path, &owed);
-    /* What it owes may have to be found in a compressed copy, by a start
-     * that finds the file rotated away and gone. */
+    /* A start that finds the file rotated and gone may have to read the due
+     * bytes from a compressed copy. */
     checkpoint_take_guard(w->cp, src);
 }
 
-/* What became of a file a look did not find at its name. */
+/* What became of a file a scan did not find at its name. */
 typedef enum { GONE_NOT, GONE_ROTATED, GONE_DELETED } gone_how;
 
-/* A file a look did not find was renamed or deleted, and for the record of
- * how its instance ended the two differ: the kubelet rotates a log by
- * renaming it and the instance writes on in a new file of that name, where
- * a log that is deleted -- a pod's, with the pod, within a second of its
- * containers' end -- is the last its instance wrote. Deleted is no name and
- * no link left. A rotated file the kubelet removed has left its name to the
- * file the runtime opened before that; and one still at its name was missed
- * by the look, and is neither. */
+/* Renamed or deleted, for the termination record: a rotated log's instance
+ * writes on in a new file, while a deleted log (a pod's, removed with it) is
+ * the instance's last. Deleted means no name and no link left; a file still
+ * at its name was just missed by the scan. */
 static gone_how how_gone(source *src)
 {
     if (src->end_gone)
@@ -3392,14 +2940,10 @@ static gone_how how_gone(source *src)
     return GONE_DELETED;
 }
 
-/* At the end of a file nothing will be written to again, the record of how
- * its container's instance ended (input.termination_records), once: when
- * the file is read to its end with nothing of it left to hand over -- open
- * still, or closed with its last bytes let go -- and the pod's status says
- * how. A status that has not said yet is waited for, for end_wait_ms; one
- * that never will -- it has moved on to later instances, or the pod is gone
- * -- is not, and the file then has no such record. Nothing later in the
- * container's log waits for it. */
+/* Emits the termination record (input.termination_records) once, when a
+ * finished file is read to its end with nothing left to hand over and the
+ * pod's status says how the instance ended. An unknown status is waited for
+ * up to end_wait_ms; one that never will be known means no record. */
 static void say_end(watcher *w, source *src, uint64_t now)
 {
     if (!src->end_owed)
@@ -3415,8 +2959,8 @@ static void say_end(watcher *w, source *src, uint64_t now)
         if (how != GONE_DELETED)
             return;
     }
-    /* What the file holds past a read that failed is read by a later look,
-     * and the record follows that. A deleted file has no later look. */
+    /* Bytes past a failed read are read by a later scan, and the record
+     * follows them. A deleted file has no later scan. */
     if (src->read_failed) {
         if (src->end_gone) {
             src->end_owed = false;
@@ -3424,8 +2968,7 @@ static void say_end(watcher *w, source *src, uint64_t now)
         }
         return;
     }
-    /* A deleted log is written to no more, whatever its pod's status says
-     * by now. */
+    /* A deleted log gets no more writes, whatever the pod's status says. */
     if (!(src->finished || src->end_gone) || src->excluded || !spent(src) ||
         tailer_has_buffered(src))
         return;
@@ -3457,6 +3000,8 @@ static void say_end(watcher *w, source *src, uint64_t now)
     }
 }
 
+/* Retires drained sources, and frees those whose records are all
+ * acknowledged. */
 static void reap(watcher *w)
 {
     uint64_t now = now_mono_ms();
@@ -3464,22 +3009,16 @@ static void reap(watcher *w)
     for (uint32_t i = 0; i < w->count;) {
         source *src = w->sources[i];
 
-        /* Delivering what a stop owed, and read to where the stop was: it
-         * stops there, as it did then. */
+        /* Reading a stop's due bytes and read up to the stop: stop again. */
         if (src->forget_position && !src->excluded && src->read_offset >= src->stop_at) {
             src->retired       = true;
             src->excluded      = true;
             src->idle_since_ms = now;
         }
 
-        /* While the descriptor is still open, and so while the answer can
-         * still be had: a file with no links left was deleted, and one with
-         * links was renamed. After the close neither is knowable. A
-         * compressed copy is read through a file of the agent's own that
-         * never had a name, which says nothing about the copy. And what it
-         * holds past the position -- bytes written after the last read came
-         * back empty, whose event is not read yet, or the rest of a read the
-         * disk cut short -- is read before the file counts as drained. */
+        /* Deleted (no links) and renamed can only be told apart while the
+         * descriptor is open; a compressed copy's own file says nothing. Bytes
+         * past the read offset are read before the file counts as drained. */
         struct stat st;
         bool        stat_ok = false;
         if ((src->retired || src->finished) && src->fd >= 0 && fstat(src->fd, &st) == 0) {
@@ -3491,57 +3030,33 @@ static void reap(watcher *w)
             }
         }
 
-        /* A retired file drained to its end has no next entry: the line that
-         * would close its open multiline group starts the successor file
-         * instead. The group is closed the moment the drain ends rather than
-         * when the flush timeout expires -- its records are complete, so the
-         * timeout would be a wait for something that cannot happen, and its
-         * cut counter would claim a cut that never was. The linger below
-         * still holds the *file* open: a write racing the rename appends
-         * complete lines, which open a new group and are closed here again
-         * on a later pass. A refused flush is retried the same way.
-         *
-         * So is a file nothing will be written to again: an earlier
-         * instance's, once the next instance has one, or an ended pod's. A
-         * container that died in the middle of a stack trace writes no more
-         * of it, and the next instance's file waits for this one's end. */
+        /* A drained retired file has no next entry to close its multiline
+         * group (that line starts the successor), so the group closes now,
+         * not at the timeout, which would also count a false cut. A write
+         * racing the rename opens a new group, closed on a later pass. Same
+         * for a file nothing more will be written to: the next instance's
+         * file waits for it. */
         if ((src->retired || src->finished) && src->fd >= 0 && src->eof && !src->maybe_more &&
             (src->join_active || tailer_last_line_open(src)))
             tailer_flush_eof(&w->t, src);
         say_end(w, src, now);
 
-        /* `eof` means the last read came back empty, which is not the same as
-         * the file being finished: whoever holds the descriptor may write to
-         * it after the rename, and closing here drops the inotify watch along
-         * with the fd, so anything written afterwards is never seen.
-         *
-         * The sequence that loses records, and it takes a busy node to hit:
-         * read five lines, the kubelet renames the file, read zero because the
-         * writer has not flushed yet, close -- and then three lines land on an
-         * inode nothing is watching and no scan will find again.
-         *
-         * So a retired file is held until it has been quiet for a while.
-         * `maybe_more` on its own also stops it being closed in the same
-         * iteration it was retired in, which is the narrower version of the
-         * same race. */
-        /* An excluded file is not waited on: there is nothing to be gained
-         * by holding a descriptor open for records that must not be shipped. */
+        /* `eof` means the last read was empty, not that the file is done:
+         * the writer may still write after the rename, and closing drops the
+         * watch. So a retired file is held until quiet for the linger
+         * (`maybe_more` keeps it open in the pass that retired it). An
+         * excluded file is not held. */
         bool quiet = src->excluded || (src->eof && !src->maybe_more &&
                                        now - src->idle_since_ms >= w->cfg.rotated_linger_ms);
 
-        /* `pending` is deliberately not part of this condition. A file whose
-         * last bytes carry no newline would otherwise never be closed at all,
-         * leaking its descriptor, its watch and its slot for the life of the
-         * process; tailer_flush() emits that residue as a truncated record, and
-         * the retry below comes back for it if a sink queue refused it. */
-        /* So is a file nothing will be written to again, once quiet: held,
-         * it would keep its slot for as long as the kubelet keeps the file. */
+        /* `pending` is not part of this, or a file ending without a newline
+         * would never close; tailer_flush() emits those bytes as a truncated
+         * record. A finished file closes once quiet too, or it would hold its
+         * slot as long as the kubelet keeps it. */
         if ((src->retired || src->finished) && quiet && src->fd >= 0) {
-            /* A deleted file a read failed on: what it held past the failure
-             * goes with it, and is counted with what was let go of deleted
-             * files unread. One still on the node is found again by a later
-             * scan and read on from where it stopped -- or counted then, if
-             * it was deleted meanwhile. */
+            /* A deleted file loses its bytes past a failed read, counted as
+             * let go unread; one still on the node is read on by a later scan,
+             * or counted then if deleted meanwhile. */
             uint64_t unread = src->read_failed && stat_ok && !src->excluded
                                   ? owed_between(src, src->read_offset, (uint64_t)st.st_size)
                                   : 0;
@@ -3557,39 +3072,32 @@ static void reap(watcher *w)
                 }
             }
             tailer_flush(&w->t, src);
-            /* A decided stop takes its position with it once what it sent
-             * before is acknowledged (checkpoint_source()); a position
-             * recorded past that would hand the next adoption exactly the
-             * window the decision suppressed. */
+            /* A decided stop drops its position once acknowledged
+             * (checkpoint_source()), so no adoption replays the stopped part. */
             checkpoint_source(w, src);
             drop_file_watch(w, src);
             close(src->fd);
             src->fd = -1;
         }
 
-        /* The flush above can be refused when a sink queue is full. The file
-         * is closed by then, so nothing else will come back for it: retry here
-         * until the last entry has been handed over. */
+        /* A full sink queue can refuse the flush above; the file is closed,
+         * so retry here until the last entry is handed over. */
         if (src->fd < 0 && tailer_has_buffered(src))
             tailer_flush(&w->t, src);
 
-        /* Hold on until every record has been acknowledged, so the final
-         * checkpoint for this inode reflects what actually shipped. */
-        /* And until its end is said, or will not be (say_end). */
+        /* Kept until every record is acknowledged, so the last checkpoint is
+         * exact, and until its termination record is settled (say_end). */
         if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0 &&
             !end_awaited(src)) {
             if (src->forget_position && src->revive) {
-                /* The rules can deliver from it again, and have since
-                 * before its last records were acknowledged: reading
-                 * resumes where the file ended when that was seen. */
+                /* Allowed again before its last records were acknowledged:
+                 * reading resumes where the file ended then. */
                 checkpoint_stopped(w, src);
                 deferred_remove(w, src->dev, src->ino);
             } else if (src->forget_position) {
                 checkpoint_stopped(w, src);
-                /* The decided marker outlives the source, so revival starts
-                 * at the file's end however the scans happen to fall around
-                 * this removal. It outlives the process too, as the mark just
-                 * written; this one is what answers before the next flush. */
+                /* The decided entry outlives the source (and the mark, the
+                 * process), so a revival starts at the file's end. */
                 deferred *held = deferred_find(w, src->dev, src->ino, src->path);
                 if (held)
                     held->decided = true;
@@ -3617,9 +3125,8 @@ bool watcher_work(void *ud)
     if (w->count == 0)
         return false;
 
-    /* An instance that has ended is said at its file's end as soon as its
-     * pod's status says so, and not at the next scan: the files are asked
-     * whenever the pods changed. */
+    /* Files are checked whenever the pods change, so a termination record is
+     * made as soon as the status says so, not at the next scan. */
     if (w->cfg.termination_records && w->t.meta.generation) {
         uint32_t gen = w->t.meta.generation(w->t.meta.ud);
         if (gen != w->end_gen) {
@@ -3628,11 +3135,9 @@ bool watcher_work(void *ud)
         }
     }
 
-    /* A multiline group is normally closed by the next entry that starts one.
-     * A container that falls silent right after a stack trace would leave it
-     * buffered indefinitely, so a timeout closes it too -- but not at a stop
-     * on a file that went on past where the stop reads it to: what follows
-     * may be the group's next frames, and the next start reads it whole. */
+    /* A timeout closes a group when the container falls silent. Not during
+     * shutdown on a file written past the drain's end: what follows may be
+     * more of the group, and the next start reads it whole. */
     uint64_t now = now_mono_ms();
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
@@ -3654,8 +3159,7 @@ bool watcher_work(void *ud)
         waiting += !held && !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
     }
 
-    /* The first file this pass had anything to read from: the next pass
-     * starts after it. */
+    /* The first file read this pass; the next pass starts after it. */
     uint32_t first = UINT32_MAX;
 
     for (uint32_t i = 0; i < w->count; i++) {
@@ -3675,10 +3179,8 @@ bool watcher_work(void *ud)
         if (first == UINT32_MAX)
             first = at;
 
-        /* A per-source slice, so one very chatty container cannot consume the
-         * whole iteration budget while others wait -- and no more of the room
-         * downstream than this file's part of it, among the files still to
-         * come in this pass: see tailer_share(). */
+        /* A per-source slice, so one chatty container cannot use the whole
+         * budget, and no more than its share downstream (tailer_share()). */
         size_t slice = LA_MIN(budget, w->cfg.read_chunk * 4);
         size_t share = tailer_share(&w->t, src, waiting);
         if (waiting)
@@ -3692,10 +3194,8 @@ bool watcher_work(void *ud)
             src->idle_since_ms = now;
 
         if (blocked) {
-            /* Backpressure: a sink queue or the in-flight ring is full. Do not
-             * ask the loop to spin here -- the sinks are what will unblock us,
-             * and they have not run yet this turn. agent_work() asks again
-             * afterwards, once it knows whether they released anything. */
+            /* Backpressure: do not spin; the sinks, not run yet this turn,
+             * unblock it, and agent_work() asks again after them. */
             src->maybe_more = true;
             w->blocked      = true;
             continue;
@@ -3704,38 +3204,20 @@ bool watcher_work(void *ud)
             more = true;
     }
 
-    /* w->count cannot be zero here -- the guard at the top returns early and
-     * only reap(), below, ever shrinks it. The analyzer cannot see that:
-     * tailer_flush_expired() takes &w->t, a pointer into this struct, so from
-     * another translation unit it might have written anything. Checking costs
-     * a predictable branch and turns an invariant a comment asserts into one
-     * the compiler can see. */
-    /* On from the file that went first, not from the slot the pass began
-     * at: when there is room for a few files' shares and many files are
-     * waiting, the ones that get them are the first few after the cursor,
-     * and a cursor that steps a slot at a time spends most passes pointing
-     * at files with nothing to read -- so the same few waiting files come
-     * first again and again, and the ones behind them get what is left. */
+    /* w->count > 0 always holds here, but the analyzer cannot see it through
+     * &w->t. The cursor moves past the first file read, not one slot, or the
+     * same few files after it would get the room again and again. */
     if (w->count > 0)
         w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
     reap(w);
     flush_decisions(w);
 
-    /* The files that wait for the one their container wrote before them, as
-     * this pass leaves those. One whose wait has ended since it was passed
-     * over -- that file read to its end with nothing left in flight, or
-     * closed by reap() -- has nothing else coming to bring the pass that
-     * reads it. And once that file is spent, its last records may be sitting
-     * in a batch that waits to fill, and nothing more from this container
-     * will come to fill it: the sinks are told. Once for what they then
-     * hold of it -- and again if a write after the rename gave that file
-     * more, and again when part of what it gave has been confirmed and part
-     * has not: a sink takes being told as meant for the one request it then
-     * sends, and what it holds of the file can be more than a request
-     * carries. Told once, the rest would sit out batch_timeout in a batch
-     * of its own with this file standing still behind it. The release of
-     * those records is what brings the next pass, as it does for a full
-     * ring. */
+    /* Files waiting for an earlier file of their container. One whose wait
+     * ended after it was passed over needs another pass. Once the earlier
+     * file is spent, its last records may sit in a batch nothing will fill:
+     * tell the sinks, again whenever its read offset or in-flight count
+     * changes (a sink applies a notice to one request). Releasing those
+     * records brings the next pass. */
     bool tell = false;
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
@@ -3778,9 +3260,8 @@ void watcher_order_by_name(watcher *w)
     w->order_by_name = true;
 }
 
-/* The file with this device and inode born at `birth_ns`, where it is one
- * here: a birth of 0, on either side, is one not known, and then the number
- * is all there is to go by. */
+/* The source with this device and inode born at `birth_ns`; a birth of 0 on
+ * either side matches by number alone. */
 static const source *source_of(const watcher *w, dev_t dev, ino_t ino, uint64_t birth_ns)
 {
     for (uint32_t i = 0; i < w->count; i++) {
@@ -3792,13 +3273,10 @@ static const source *source_of(const watcher *w, dev_t dev, ino_t ino, uint64_t 
     return nullptr;
 }
 
-/* For checkpoint_gc(): whether a file gone by every name is this watcher's
- * still. Open, what is read through its descriptor is not gone. Closed and
- * kept for the lines a sink has not confirmed, its position is what a start
- * goes by to read those lines out of the kubelet's compressed copy: moved
- * to the copy by a collection meanwhile, the copy would be read from there
- * in this run too, and the lines sent twice. Either way it is the file born
- * when the entry's was: one that had the number before it is nothing here. */
+/* For checkpoint_gc(): whether a file gone by every name is still held here
+ * (same birth). A closed one kept for unconfirmed lines needs its position:
+ * moved to the compressed copy now, the copy would be read in this run too
+ * and the lines sent twice. */
 static bool holds(void *ud, dev_t dev, ino_t ino, uint64_t birth_ns)
 {
     return source_of(ud, dev, ino, birth_ns) != nullptr;
@@ -3814,7 +3292,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->loop = loop;
     w->cfg  = *cfg;
     w->cp   = cp;
-    /* What a run with the setting on left owed is not owed with it off. */
+    /* With the setting off, ends an earlier run still had to record are not. */
     if (!cfg->termination_records)
         checkpoint_owe_no_ends(cp);
     else
@@ -3983,8 +3461,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                        "Files skipped because the open-file limit was reached.", nullptr),
         nullptr);
 
-    /* What the last scan could not do: the state the counters above count
-     * the attempts at. */
+    /* Gauges of what the last scan could not do; the counters count tries. */
     w->m.over_limit = metrics_series(
         metrics_define("logagent_files_over_limit", METRIC_GAUGE,
                        "Log files the last scan left unopened because input.max_open_files "
@@ -4091,12 +3568,11 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->scan_timer =
         loop_timer_add(loop, cfg->scan_interval_ms, cfg->scan_interval_ms, on_scan_timer, w);
     w->due_timer = loop_timer_new(loop, nullptr, nullptr);
-    /* Without this one there is nothing to read the queue while the agent is
-     * not listening, and on_inotify() never stops listening. */
+    /* Reads the queue while it is not polled; without it, on_inotify() never
+     * stops polling. */
     w->hold_timer = loop_timer_new(loop, on_hold_timer, w);
-    /* A file read here, or closed with lines of it a sink has not confirmed,
-     * is not gone whatever became of its names: the positions' collection
-     * asks before it drops an entry or moves it to a compressed copy. */
+    /* A file read here, or closed with unconfirmed lines, is not gone: the
+     * positions' collection asks before dropping or moving its entry. */
     if (cp)
         checkpoint_set_held(cp, holds, w);
     return w;
@@ -4139,7 +3615,7 @@ void watcher_free(watcher *w)
         remove_source_at(w, w->count - 1);
 
     if (w->inotify_fd >= 0) {
-        if (!w->holding) /* while holding it is not in the loop to be taken out */
+        if (!w->holding) /* while holding it is not in the loop */
             loop_del_fd(w->loop, w->inotify_fd);
         close(w->inotify_fd);
     }
@@ -4158,9 +3634,8 @@ void watcher_free(watcher *w)
     free(w);
 }
 
-/* input.termination_records as it is now set: off, no file owes a record
- * any more, in this run or on disk; on, every container's live log that is
- * being read does from here. */
+/* Applies a changed input.termination_records: off, no file needs a record
+ * any more, here or on disk; on, every live log being read needs one. */
 static void set_termination_records(watcher *w, bool on)
 {
     w->cfg.termination_records = on;
@@ -4173,7 +3648,7 @@ static void set_termination_records(watcher *w, bool on)
         uint64_t instance;
         src->end_owed = on && src->fd >= 0 && !src->retired && !src->compressed &&
                         !src->end_sent && instance_of(src->path, &instance);
-        src->end_sent &= on; /* off, one that is on its way is not owed either */
+        src->end_sent &= on; /* off, one on its way is not due either */
         src->end_wait_ms = 0;
     }
 }
@@ -4203,8 +3678,7 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
 
     if (cfg->read_interval_ms != w->cfg.read_interval_ms) {
         w->cfg.read_interval_ms = cfg->read_interval_ms;
-        /* A queue being held under the interval that was: read now, and
-         * the timer decides what happens next under the one that is. */
+        /* Holding: read now; the timer then uses the new interval. */
         if (w->holding)
             loop_timer_set(w->loop, w->hold_timer, 0);
     }
@@ -4212,9 +3686,8 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
     /* A reload can add a sink that writes to a file, or take one away. */
     resolve_self_files(w, cfg);
 
-    /* What follows from the sinks' batches when the file does not say, so a
-     * reload that changes a sink can move it: every file is held to the
-     * new allowance from its next record. */
+    /* Derived from the sinks' batches unless configured, so a reload that
+     * changes a sink can change it; each file uses it from its next record. */
     if (cfg->inflight_per_file != w->cfg.inflight_per_file) {
         w->cfg.inflight_per_file = cfg->inflight_per_file;
         for (uint32_t i = 0; i < w->count; i++)
@@ -4231,13 +3704,12 @@ static void deleted_within_budget(watcher *w);
 
 void watcher_checkpoint(watcher *w)
 {
-    /* First, so that a file let go has its position settled by the same
-     * pass (see checkpoint_source()). */
+    /* First, so a file let go has its position settled in the same pass
+     * (checkpoint_source()). */
     deleted_within_budget(w);
     for (uint32_t i = 0; i < w->count; i++) {
         checkpoint_source(w, w->sources[i]);
-        /* The one place every file is visited on a timer, so it is also
-         * where a file that has gone quiet hands back its ring. */
+        /* Every file is visited here on a timer: a quiet one returns its ring. */
         source_rest(w->sources[i]);
     }
     tailer_rest(&w->t);
@@ -4261,7 +3733,7 @@ void watcher_drain_begin(watcher *w)
     }
 }
 
-/* Whether a file the stop reads has grown since the stop began. */
+/* Whether a file drained for shutdown has grown since the drain began. */
 static bool went_on_past_the_stop(const source *src)
 {
     struct stat st;
@@ -4270,10 +3742,9 @@ static bool went_on_past_the_stop(const source *src)
 
 bool watcher_drain_groups(const watcher *w, uint64_t until)
 {
-    /* A group read whole -- its file read to where the stop reads it, and no
-     * further written -- is the container's last record, and its timeout
-     * closes it as it would have; one whose timeout falls past the reading's
-     * share of the stop is kept, and the next start reads it again. */
+    /* A group read whole (its file read to the drain's end, nothing written
+     * since) is the container's last record, closed by its timeout as usual;
+     * one whose timeout falls after `until` is kept for the next start. */
     for (uint32_t i = 0; i < w->count; i++) {
         const source *src = w->sources[i];
         if (src->join_active && src->drain_capped && src->fd >= 0 && !src->excluded &&
@@ -4300,12 +3771,11 @@ void watcher_drain_end(watcher *w)
 {
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
-        /* A filter's exclusion owes nothing past its stop, and is read on by
-         * the next start where the file is still there; a rule's stop owes
-         * what it read before it (owed_between). */
+        /* A filter's exclusion has nothing due (the next start reads on); a
+         * rule's stop has its bytes before the stop due (owed_between). */
         if (src->excluded && !src->forget_position)
             continue;
-        /* A compressed copy's are in the copy still, for the next start. */
+        /* A compressed copy's bytes stay in the copy for the next start. */
         if (src->compressed)
             continue;
         uint64_t end = 0;
@@ -4314,15 +3784,13 @@ void watcher_drain_end(watcher *w)
             if (fstat(src->fd, &st) != 0 || st.st_nlink != 0)
                 continue;
             end = (uint64_t)st.st_size;
-            /* Deleted, whether or not a look has said so yet: its position
-             * is settled here, and the positions written after this do not
-             * make it again (checkpoint_source()). */
+            /* Deleted, noticed by a scan or not: its position is settled
+             * here, and later writes do not recreate it (checkpoint_source()). */
             src->retired  = true;
             src->unlinked = true;
         } else if (src->unlinked) {
-            /* Closed when it was found deleted: what it holds is what was
-             * read of it -- what was past that is counted where it was let
-             * go of. */
+            /* Closed when found deleted: it ends at what was read; the rest
+             * was counted when it was let go. */
             end = src->read_offset;
         } else {
             continue;
@@ -4330,10 +3798,9 @@ void watcher_drain_end(watcher *w)
         uint64_t lost = owed_between(src, src->safe_offset, end);
         if (!lost)
             continue;
-        /* The kubelet deletes a rotated log once it has compressed it, and
-         * what was not sent of such a file is in the copy: its position is
-         * left on the copy, and the next start reads from there. One with
-         * no copy takes its position with it, counted here and not again. */
+        /* A rotated log is deleted once compressed: the position moves to the
+         * copy and the next start reads the rest from there. Without a copy
+         * the position goes, and the loss is counted here once. */
         if (w->cp && checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
                                                 src->safe_offset) &&
             checkpoint_leave_to_copy(w->cp, src->dev, src->ino, src->birth_ns))
@@ -4373,9 +3840,8 @@ uint64_t watcher_unread_bytes(const watcher *w)
         /* The files the work loop passes over, for the reasons it does. */
         if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
             continue;
-        /* What has been fetched and not handed on is as unread as what is
-         * still in the file: a tail that is stopped mid-chunk has the rest
-         * of the chunk here. */
+        /* Bytes fetched but not handed on count too: a stopped tail holds
+         * the rest of its chunk. */
         unread += src->pending.len;
         struct stat st;
         if (fstat(src->fd, &st) == 0 && (uint64_t)st.st_size > src->read_offset)
@@ -4384,11 +3850,9 @@ uint64_t watcher_unread_bytes(const watcher *w)
     return unread;
 }
 
-/* The size of a file this agent holds open after the kubelet deleted it, or
- * zero for any other: one the scans retired, or one nothing will be written
- * to again, deleted before a scan looked (reap() asks it too). What a
- * compressed copy decodes into is a file of the agent's own, not a log the
- * kubelet deleted, and the copy is on the node still. */
+/* The size of a retired or finished file held open after the kubelet deleted
+ * it, else 0 (reap() notices deletion too). A compressed copy's decoded file
+ * is our own, not a deleted log, and the copy is still on the node. */
 static uint64_t deleted_size(const source *src)
 {
     struct stat st;
@@ -4398,19 +3862,16 @@ static uint64_t deleted_size(const source *src)
     return (uint64_t)st.st_size;
 }
 
-/* Closes a deleted file with what was not read of it: the bytes go back to
- * the disk now rather than when a sink comes back. What it gave already is
- * left to be delivered; its position stays until that is, written down as a
- * file no longer than what was read of it -- the rest is counted here, and
- * not again by a start that finds the position (see checkpoint_source()) --
- * and the reaper takes it once what it gave is done. */
+/* Closes a deleted file with its unread bytes, freeing the disk now rather
+ * than when a sink comes back. What was read is still delivered; its
+ * position records a file no longer than what was read (the rest is counted
+ * here only), and reap() frees it once done. */
 static void let_go(watcher *w, source *src, uint64_t size)
 {
     uint64_t unread = owed_between(src, src->read_offset, size);
     char     who[SOURCE_DESCRIBE_MAX];
     if (w->cp && checkpoint_copy_holds_rest(w->cp, src->dev, src->ino, src->birth_ns)) {
-        /* What was not read is in the copy, read from there once what was
-         * is delivered. */
+        /* The copy holds the unread bytes, read once the rest is delivered. */
         give_back_unended(src);
         log_info("watcher: letting go of %s, deleted with %llu byte(s) unread, which its "
                  "compressed copy holds: the deleted files held open came to more than "
@@ -4441,11 +3902,9 @@ static uint64_t deleted_held(const watcher *w)
     return held;
 }
 
-/* Lets go of the oldest deleted files past the budget -- the earliest born,
- * whose lines are furthest behind -- until what is held fits. On the
- * checkpoint's timer rather than on a reading of the gauge: what the budget
- * guards is the node's disk, which fills whether or not anything scrapes,
- * and an outage long enough to need it can take the scraper down too. */
+/* Lets go of the oldest deleted files until what is held fits the budget.
+ * Run on the checkpoint timer, not on a gauge read: the disk fills whether
+ * or not anything scrapes. */
 static void deleted_within_budget(watcher *w)
 {
     uint64_t held = deleted_held(w);
@@ -4473,8 +3932,8 @@ void watcher_sample_gauges(watcher *w)
     metric_set(w->m.inotify_watches, w->watch_count);
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
     metric_set(w->m.deleted_held, deleted_held(w));
-    /* And the files that are open and whose last read failed: a read fails
-     * and works again between two scans, so this is looked at here. */
+    /* Open files whose last read failed: a read can fail and recover between
+     * scans, so this is sampled here. */
     uint32_t held = 0, unread = 0;
     for (uint32_t i = 0; i < w->count; i++) {
         held   += w->sources[i]->retired && w->sources[i]->fd >= 0;
@@ -4490,8 +3949,8 @@ static constexpr unsigned SERIES_GRACE_SWEEPS = 5;
 
 void watcher_sweep_series(watcher *w)
 {
-    /* With the workload dimension off nothing is named, and whatever series
-     * it made while it was on are retired. */
+    /* With the workload dimension off nothing is kept, so the series made
+     * while it was on are retired. */
     if (w->cfg.workload_metrics)
         for (uint32_t i = 0; i < w->count; i++) {
             const char *values[SOURCE_LABEL_COUNT];
@@ -4510,9 +3969,8 @@ uint32_t watcher_watches(const watcher *w)
 
 uint32_t watcher_deferred_count(const watcher *w)
 {
-    /* The files waiting on pod metadata. The table also holds the ones the
-     * rules discard, which wait for nothing: the scan that asks the rules
-     * again is the periodic one. */
+    /* Only files waiting on pod metadata. Files the rules discard wait for
+     * nothing; the periodic scan asks the rules again. */
     uint32_t n = 0;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         n += !w->deferred_files[i].decided;

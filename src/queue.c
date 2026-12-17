@@ -17,10 +17,8 @@ static uint32_t round_up_pow2(uint32_t v)
 
 bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
 {
-    /* Everything but the allocation first, so that a failure cannot leave a
-     * live capacity standing over a null items array with indices nobody
-     * set. No caller touches a queue whose init failed, and this is what
-     * keeps that from being the only thing that saves it. */
+    /* Fields first, so a failed allocation leaves cap 0 and set indices, not
+     * a capacity over a null array. */
     uint32_t want  = round_up_pow2(cap);
     q->cap         = 0;
     q->head        = 0;
@@ -37,9 +35,8 @@ bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
 
 void rqueue_free(rqueue *q)
 {
-    /* Abandoned, not settled: a queue is freed when its sink is torn down
-     * with records still in it, and those reached nothing. Acknowledging them
-     * would let the position move past bytes counted as dropped. */
+    /* Abandoned, not acknowledged: these records reached no destination, and
+     * acknowledging them would move the read position past them. */
     for (record *r = rqueue_pop(q); r; r = rqueue_pop(q))
         record_abandon(r);
     free(q->items);
@@ -67,8 +64,7 @@ uint32_t rqueue_room(const rqueue *q)
     if (q->bytes >= q->max_bytes || q->cap == 0)
         return 0;
     uint32_t used = rqueue_len(q);
-    /* One slot is always left empty -- see rqueue_init -- so the last usable
-     * slot is cap - 1. */
+    /* One slot stays empty (see rqueue_init). */
     return used + 1 >= q->cap ? 0 : q->cap - 1 - used;
 }
 

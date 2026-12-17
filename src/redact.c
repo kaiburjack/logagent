@@ -1,28 +1,16 @@
 /* redact.c -- the scanners behind redact.h.
  *
- * One pass, index always moving forward. Every detector sits behind a
- * first-byte gate and a word boundary, so the common line -- one with no
- * secrets on it -- costs a walk and nothing else: no allocation, no copy,
- * no touched output buffer. Only a hit pays for a rebuild.
+ * One forward pass. Detectors sit behind a first-byte gate and a word
+ * boundary, so a clean line costs a walk and no allocation, copy or output.
+ * The walk stops only where something can begin: a pair at a key token, a
+ * shape at a gate byte with no word byte before it (a token's start, or just
+ * after a separator inside it). Bytes in between are skipped a class lookup
+ * at a time (token_next, and the skip at the end of scan_all), however long
+ * the token. Most lines are cleared by redact_may_mask() without a walk.
  *
- * The walk stops where something can begin and nowhere else. A pair can only
- * begin where a key token does. A shape can only begin at a gate byte with no
- * word byte in front of it, which is a token's first byte or the one behind a
- * separator inside it. Everything between those places is stepped over a
- * class lookup at a time (token_next, and the skip at the foot of
- * scan_all), and every such place is visited: there is no length of token
- * past which the scanner stops looking inside it.
- *
- * And most lines are not walked at all. Each of those places is the first
- * byte of a key or of a shape's opening, so a text that holds none of them
- * holds nothing to mask; redact_may_mask() looks for them sixteen bytes at a
- * time before the walk is begun.
- *
- * And it is linear in the line, whatever the line says. A detector that
- * gives up after reading a long run either cannot be asked again about the
- * same run (scan_jwt) or never reads further than its own fixed length
- * (everything else): a container that writes a quarter of a megabyte of
- * near-misses costs a walk too.
+ * The cost is linear in the line whatever it holds: a detector that gives up
+ * after a long run never rescans that run (scan_jwt) or reads
+ * no further than its fixed length.
  */
 #include <string.h>
 
@@ -36,12 +24,11 @@
 #include "redact.h"
 
 #if defined(__aarch64__) || defined(__x86_64__)
-/* A text of one to fifteen bytes as the sixteen places of one step, without
- * reading past it and without a copy: its first and its last w bytes -- eight,
- * four, two or one, the widest that fit, the two overlapping unless the length
- * is twice that -- in the low and high halves of a vector, and for each place
- * the lane its byte is in, or X past the end, which the byte shuffle turns
- * into a zero and the fold into a blank. */
+/* A text of 1..15 bytes as one 16-byte step, with no copy and no read past
+ * the end: its first and last w bytes (8, 4, 2 or 1, the widest that fit,
+ * overlapping unless len is 2w) in the low and high halves. SHORT_PLACE
+ * gives each place its lane, or X past the end, which the shuffle turns into
+ * zero and the fold into a blank. */
 static inline void short_halves(const char *s, size_t len, uint64_t *lo, uint64_t *hi)
 {
     *hi = 0;
@@ -83,10 +70,9 @@ alignas(16) static const uint8_t SHORT_PLACE[16][16] = {
     { 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, X }, /* 15 */
 };
 
-/* The last step of a longer text, whose sixteen places begin at i and whose
- * next sixteen hold the r = len - i - 16 bytes left after them: those are the
- * last r of the sixteen that end the text, moved down to the front, and
- * blanks after them. */
+/* The last step of a longer text: the r = len - i - 16 bytes after the step
+ * at i are the last r of the text's final sixteen, moved to the front, with
+ * blanks after. */
 alignas(16) static const uint8_t TAIL_PLACE[16][16] = {
     { X, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 0 */
     { 15, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 1 */
@@ -109,20 +95,17 @@ alignas(16) static const uint8_t TAIL_PLACE[16][16] = {
 #endif
 
 
-/* Every character class the scanner asks about, as bits in one table, so the
- * hot loops classify a byte with one load instead of a chain of range
- * compares -- this runs on every byte of every line the fleet writes. Filled
- * once; the agent is single-threaded by design (util.h). */
+/* The scanner's character classes as bits in one table: one load per byte
+ * instead of range compares. Filled once; the agent is single-threaded
+ * (util.h). */
 enum {
     C_KEY  = 1u << 0, /* [A-Za-z0-9_.-]: what a key token is made of (text.c's key_char) */
     C_WORD = 1u << 1, /* [A-Za-z0-9]: the boundary class shapes respect */
     C_B64  = 1u << 2, /* base64url */
-    C_BEAR = 1u << 3, /* RFC 6750 token68. '[' is deliberately absent, which is
-                       * what makes "Bearer [REDACTED]" scan to nothing on a
-                       * second pass. */
-    C_VEND = 1u << 4, /* ends an unquoted value. ']' is not here on purpose:
-                       * the mask ends in one, and cutting "[REDACTED]" short
-                       * would make the idempotence check miss it. */
+    C_BEAR = 1u << 3, /* RFC 6750 token68. No '[', so "Bearer [REDACTED]"
+                       * does not match again. */
+    C_VEND = 1u << 4, /* ends an unquoted value. Not ']': the mask ends in
+                       * one, and the idempotence check must see it whole. */
     C_SEG  = 1u << 5, /* '.', '-', '_': a sub-boundary inside a key token */
     C_GATE = 1u << 6, /* a shape detector's first byte */
     C_QK   = 1u << 7, /* '"': may open a quoted key */
@@ -182,18 +165,15 @@ static bool bearer_char(char c)
     return class_of(c) & C_BEAR;
 }
 
-/* One byte of a key, canonicalised: case folded, and '-' folded onto '_' so
- * that a configured "api_key" covers X-Api-Key -- the header spelling and
- * the logfmt spelling are the same name in different dialects. Exact over
- * the key alphabet: no two distinct bytes of [A-Za-z0-9_.] land together. */
+/* A key byte folded: lower case, and '-' as '_', so "api_key" covers
+ * X-Api-Key. No two distinct bytes of [A-Za-z0-9_.] fold together. */
 static char key_fold(char c)
 {
     return (char)((c == '-' ? '_' : c) | 0x20);
 }
 
-/* Whether tok[p..] equals `key`, folded, in place -- the key_rank()
- * discipline from parse.c: no strlen on the candidate, the first byte
- * settles nearly every comparison. */
+/* Whether tok[p..] equals `key`, folded. No strlen; the first byte settles
+ * most comparisons. */
 static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
 {
     if (key_fold(tok[p]) != key_fold(key[0]))
@@ -204,12 +184,11 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
     return p + j == tok_len && key[j] == '\0';
 }
 
-/* One opening of a masked span into the tables redact_may_mask() reads:
- * four of its bytes, or as many as it has, in a group. The text is read with
- * every byte's 0x20 bit set, so an opening's bytes are entered the same way:
- * that is case folded for the letters, and a false alarm or two among the
- * rest, which the comparison behind the tables settles. Past an opening
- * shorter than four bytes, anything at all will do. */
+/* An opening enters the redact_may_mask() tables by four of its bytes (or
+ * all, if fewer) in a group. The text is read with each byte's 0x20 bit set,
+ * so openings are entered the same way: letters fold case, other bytes may
+ * give false alarms that the full comparison rejects. After a short
+ * opening's last byte, any byte passes. */
 enum { OPEN_KEY, OPEN_CASELESS, OPEN_EXACT };
 
 static void open_byte(redact_plan *pl, unsigned k, uint8_t bit, unsigned char c)
@@ -233,9 +212,8 @@ static void open_put(redact_plan *pl, unsigned group, const unsigned char *b, si
     }
 }
 
-/* How often a byte turns up in what a node writes, very roughly: English
- * letter frequencies, and the punctuation of logs. Only for choosing which
- * four bytes of an opening to look for, so only the order matters. */
+/* A rough frequency of a byte in logs (English letters, log punctuation), to
+ * pick an opening's four rarest bytes; only the order matters. */
 static unsigned commonness(unsigned char c)
 {
     static const uint8_t LETTER[26] = {
@@ -252,18 +230,14 @@ static unsigned commonness(unsigned char c)
     return 1;
 }
 
-/* Two halves standing for a byte let a group take what none of its openings
- * has, wherever two of them, or two spellings of one, differ in both halves
- * at the same place -- the comparison behind the tables is what makes that
- * only a false alarm. Every spelling of a key's '-' and '_' is entered, since
- * the scanner takes either for either; an opening shorter than four bytes,
- * which takes anything at all after it and would lend that to every opening
- * in its group, goes in the last group with the other short ones, and the
+/* Nibble tables let a group pass a mix of two openings' halves; open_found()
+ * rejects those. A key is entered with every '-'/'_' spelling, since the
+ * scanner treats them alike. Openings under four bytes pass any byte after
+ * their end, so they share the last group rather than loosen the others; the
  * rest take turns in the first seven. */
 static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n, unsigned how)
 {
-    /* An opening left out would have the proof clear a text that holds it:
-     * without room for it there is no proof. */
+    /* A missing opening could clear a text that holds it: no room, no proof. */
     if (pl->open_count >= _Countof(pl->open)) {
         pl->unproven = true;
         return;
@@ -308,9 +282,8 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
     }
 }
 
-/* Whether opening `o` stands in `s` with its four looked-for bytes at `pos`,
- * compared as the scanner compares it: a key folded by key_fold(), a scheme
- * by lit_ci()'s rule, the rest byte for byte. */
+/* Whether opening `o` is in `s` with its four bytes at `pos`, compared as the
+ * scanner does: keys by key_fold(), schemes as lit_ci(), the rest exactly. */
 static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len, size_t pos)
 {
     size_t at = pl->open[o].at, n = pl->open[o].len;
@@ -334,8 +307,7 @@ static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len
     }
 }
 
-/* A place the tables passed, with the groups that passed it: whether any of
- * those groups' openings is really there. */
+/* Whether an opening of the passing `groups` is really at `pos`. */
 static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t pos,
                        unsigned groups)
 {
@@ -348,11 +320,9 @@ static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t 
     return false;
 }
 
-/* The configured keys by the byte they open with, and how long each is, so
- * that a place a key could begin is settled by one lookup when no key opens
- * with that letter, and by a comparison with only the keys that do -- and of
- * those, only the ones as long as what is left of the token. And what every
- * span can begin with, for redact_may_mask(). */
+/* The keys by their folded last byte, with their lengths, so a token is
+ * compared only with keys that end in its last byte and fit in it. And every
+ * opening a span can start with, for redact_may_mask(). */
 void redact_plan_init(redact_plan *plan, const redact_rule *r)
 {
     if (!g_class_ready)
@@ -377,8 +347,8 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
         if (n && n <= REDACT_MAX_KEY_LEN)
             open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
     }
-    /* Each shape by what its scanner compares first: lit_ci for the two
-     * schemes, memcmp for the rest. */
+    /* Each shape as its scanner compares it: lit_ci for the schemes, memcmp
+     * for the rest. */
     if (r->shapes & REDACT_SHAPE_BEARER) {
         open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
         open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
@@ -400,14 +370,12 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
 
 /* ----------------------------------------------------------------- proof -- */
 
-/* Which groups' openings may have their four looked-for bytes in each of
- * the sixteen places of `a`, the byte at each place and the three after it
- * read on into `b`, the next sixteen. The tables split every byte in two, so
- * a group says yes where each of its four bytes has one of its openings' low
- * halves and one of their high halves -- every opening that is there, and
- * some pairings of halves that are none, for open_found() to turn away. Each
- * argument is a text's bytes with 0x20 set, split: `al` its low halves, `ah`
- * its high ones. (Geoff Langdale's "Teddy", as Hyperscan names it.) */
+/* For each of the 16 places of `a`, the groups whose four bytes may start
+ * there (the three after a place read on into `b`, the next 16). Bytes are
+ * split into nibbles, so a group passes where each byte has the low nibble
+ * of one of its openings and the high nibble of one; open_found() rejects
+ * the mixes. Arguments are text bytes with 0x20 set: `al`/`bl` the low
+ * nibbles, `ah`/`bh` the high. (Geoff Langdale's "Teddy", from Hyperscan.) */
 #if defined(__aarch64__)
 static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, uint8x16_t ah,
                                         uint8x16_t bl, uint8x16_t bh)
@@ -422,11 +390,10 @@ static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, ui
     return m;
 }
 
-/* The places of a step the tables passed, each compared whole. `base` is
- * where in `s` the step's first place is; a place at or past `len` is one of
- * the blanks a tail is read from. Out of line and asked only when some place
- * passed, which in clean text is seldom: a call on every step makes the
- * caller keep its tables and halves in memory across it. */
+/* Compares each place of a step that the tables passed. `base` is the step's
+ * offset in `s`; places at or past `len` are tail blanks. Out of line and
+ * called only when a place passed, which is rare in clean text, so the
+ * caller keeps its tables and nibbles in registers. */
 [[gnu::noinline]] static bool step_verify_neon(const redact_plan *pl, const char *s, size_t len,
                                                size_t base, uint8x16_t m)
 {
@@ -482,16 +449,13 @@ static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
         ah = bh;
     }
 
-    /* The last sixteen to thirty-one places: the sixteen at i, already split,
-     * and after them what is left, taken from the sixteen bytes that end the
-     * text, with blanks past its end. An opening in the text is in the text's
-     * own bytes, and the comparison reads those, so the blanks can hide none,
-     * and no byte past the text is read. */
+    /* The last 16 to 31 places: the 16 at i, already split, then the rest,
+     * taken from the text's last 16 bytes with blanks after. No byte past the
+     * text is read, and matches are verified against the text itself. */
     x = vqtbl1q_u8(vld1q_u8(u + (len - 16)), vld1q_u8(TAIL_PLACE[len - i - 16]));
     x = vorrq_u8(x, fold);
     uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
-    /* Both steps before either is looked into, so that nothing but their
-     * masks is live across a call that is seldom made. */
+    /* Both masks first, so only they are live across the rare call. */
     uint8x16_t m0 = open_mask_neon(t, al, ah, bl, bh);
     uint8x16_t m1 = open_mask_neon(t, bl, bh, vdupq_n_u8(0x20 & 0x0f), vdupq_n_u8(0x20 >> 4));
     if (__builtin_expect(vmaxvq_u8(vorrq_u8(m0, m1)) == 0, 1))
@@ -500,9 +464,8 @@ static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
 }
 #undef TABLES_NEON
 #elif defined(__x86_64__)
-/* The same with SSSE3's byte shuffle, which is a lookup in a sixteen-byte
- * table by the low four bits of each index -- in every x86-64 processor
- * since 2006, and asked after rather than assumed. */
+/* The same with SSSE3's byte shuffle (a 16-byte table lookup by each index's
+ * low nibble), checked for at run time rather than assumed. */
 __attribute__((target("ssse3"))) static inline __m128i open_mask_ssse3(const __m128i t[8],
                                                                      __m128i al, __m128i ah,
                                                                      __m128i bl, __m128i bh)
@@ -607,8 +570,8 @@ static bool cpu_shuffles_bytes(void)
 }
 #endif
 
-/* The same tables a place at a time, for a processor with neither: what the
- * vector ways compute, said plainly, and what the tests hold them to. */
+/* The same tables one place at a time, for processors with neither; the
+ * reference the tests hold the vector versions to. */
 static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -623,11 +586,9 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
     return false;
 }
 
-/* A text of sixteen bytes or more is stepped through; a shorter one is one
- * step, from its halves. Short texts are most field values -- a status, a
- * duration, a thread's name -- and they are proven too, not passed straight
- * to the scanner, which spends on one what the proof spends on a step. One
- * shorter than every opening holds none and is not looked at. */
+/* Texts of 16 bytes or more are stepped through. Shorter ones, most field
+ * values, are one step from their halves, cheaper than the scanner. A text
+ * shorter than every opening holds none. */
 static constexpr size_t PROOF_MIN = 16;
 
 bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
@@ -674,33 +635,25 @@ bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s,
     return false;
 }
 
-/* Whether a key token names a secret: the whole token, or its tail after a
- * '-', '_' or '.'. The separator rule is what lets "password" cover
- * DB_PASSWORD, X-Api-Key's "key", and user.password without a pattern
- * language -- a separator is a word boundary the application chose, where
- * "oauth" containing "auth" is just spelling. A token of any length: a
- * lifted field's name is a key however long it is, and what a long one
- * names is in its tail; whether a token in text is a key at all is
- * match_pair's to say. */
+/* Whether a key token names a secret: the whole token, or its tail after
+ * '-', '_' or '.' (see redact.h). Any length: a long field name's tail still
+ * counts. Whether a token in text is a key at all is match_pair's decision. */
 static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
 {
     if (tok_len == 0)
         return false;
-    /* A form body's name in brackets, user[password] or a[b][api_key], as a
-     * JSON key or a lifted field's name: the last bracket's inside is the
-     * key. (A token read from text holds no bracket; match_pair reads that
-     * spelling itself.) */
+    /* A bracketed form name, user[password] or a[b][api_key], as a JSON key
+     * or field name: the last bracket's inside is the key. Tokens from text
+     * have no brackets; match_pair handles that spelling. */
     if (tok[tok_len - 1] == ']') {
         size_t lb = tok_len - 1;
         while (lb > 0 && tok[lb - 1] != '[')
             lb--;
         return lb > 0 && key_names_secret(pl, tok + lb, tok_len - 1 - lb);
     }
-    /* A key that is the token or its tail ends where the token ends, so the
-     * token's last byte says which keys it can be at all -- for nearly every
-     * token, none, and that is the answer. This is asked of the name of
-     * every lifted field of every record, and of every word a line has
-     * standing in front of a colon. */
+    /* A matching key ends where the token does, so the last byte picks the
+     * candidates; for nearly every token there are none. This runs for every
+     * field name and every word before a colon. */
     for (unsigned ks = pl->by_last[(uint8_t)key_fold(tok[tok_len - 1]) & 31u]; ks; ks &= ks - 1) {
         unsigned k    = (unsigned)__builtin_ctz(ks);
         size_t   klen = pl->key_len[k];
@@ -733,16 +686,12 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
     return true;
 }
 
-/* "Bearer <token>" / "Basic <token>". The scheme word survives -- it is how a
- * reader knows what was masked -- only the token span is returned. A token
- * shorter than 16 bytes declines: prose writes "Basic auth failed" and
- * "Bearer of bad news". A pair whose *key* names a secret is masked by the
- * key detector regardless of length, where the context is evidence enough.
- *
- * Basic's credential can be shorter than that and still be one -- base64 of
- * root:root is twelve characters -- and what tells it from "settings" and
- * "checksum", which are base64 too, is what it decodes to: a user, a colon
- * and a password, in printable characters. */
+/* "Bearer <token>" / "Basic <token>". Only the token is masked; the scheme
+ * word stays so a reader knows what was masked. Tokens under 16 bytes are
+ * skipped, for prose like "Basic auth failed" and "Bearer of bad news"; a
+ * pair whose key names a secret is masked by the key detector anyway. A
+ * shorter Basic credential (root:root is 12 characters of base64) counts
+ * when it decodes to printable user:password, which "settings" does not. */
 static constexpr int BEARER_MIN_TOKEN = 16;
 static constexpr int BASIC_MIN_TOKEN  = 8;
 
@@ -763,8 +712,7 @@ static bool basic_is_user_and_password(const char *tok, size_t n)
     return colon;
 }
 
-/* The blanks between a scheme and its token: one space is what a client
- * writes, and a header may carry more, or a tab. */
+/* Spaces or tabs between a scheme and its token. */
 static size_t skip_scheme_gap(const char *s, size_t len, size_t j)
 {
     while (j < len && (s[j] == ' ' || s[j] == '\t'))
@@ -772,10 +720,9 @@ static size_t skip_scheme_gap(const char *s, size_t len, size_t j)
     return j;
 }
 
-/* Where a token of a scheme's that begins at j ends. In a string that was
- * serialised its '/' may come escaped as "\/" (PHP's encoder) and its '+',
- * '/' or '=' as "\u002B", "\u002F", "\u003D" (.NET's): part of the token,
- * as the characters they stand for are. */
+/* The end of a scheme's token starting at j. Escapes from serialised
+ * strings, "\/" (PHP) and "\u002B", "\u002F", "\u003D" (.NET), are part of
+ * the token. */
 static size_t bearer_token_end(const char *s, size_t len, size_t j)
 {
     while (j < len) {
@@ -816,18 +763,15 @@ static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, 
     return true;
 }
 
-/* A JWT in compact serialisation: eyJ + base64url, '.', eyJ + base64url,
- * optionally '.' + signature. Requiring *both* leading segments to open with
- * eyJ -- the base64 of '{"' -- and to carry at least eight payload bytes is
- * what keeps ordinary base64 from matching; a token cut after two segments
- * (a truncated line) still does, which is the failing-closed direction.
+/* A compact JWT: eyJ + base64url, '.', eyJ + base64url, optionally '.' +
+ * signature. Requiring both leading segments to start with eyJ (base64 of
+ * '{"') and hold at least eight more bytes keeps ordinary base64 out; a
+ * token cut after two segments still matches, failing closed.
  *
- * *none_before is moved up when a first segment was read and came to nothing.
- * That segment is a whole run of base64url, so a token beginning anywhere
- * further along the same run ends where this one did, is no longer than this
- * one, and meets the same dot and the same second segment: it comes to
- * nothing too, and the caller need not ask. Without it, a line of "eyJ"s
- * strung on dashes is read to its end once for each of them. */
+ * *none_before moves up when a first segment led nowhere. That segment is a
+ * whole base64url run, so a token starting later in it would end at the
+ * same place and fail too; the caller skips those. Otherwise a line of
+ * "eyJ"s joined by dashes would be read to its end once per "eyJ". */
 static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end, size_t *none_before)
 {
     if (len - i < 11 + 1 + 11) /* two minimum segments and their dot */
@@ -837,7 +781,7 @@ static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end, size_t *n
     size_t j = i + 3;
     while (j < len && b64url_char(s[j]))
         j++;
-    *none_before = j; /* taken back below, if this one is a token after all */
+    *none_before = j; /* reset below if this is a token */
     if (j - i < 11 || j >= len || s[j] != '.')
         return false;
     size_t seg2 = j + 1;
@@ -858,9 +802,8 @@ static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end, size_t *n
     return true;
 }
 
-/* An AWS access key ID: AKIA then exactly sixteen of [A-Z0-9], with a
- * non-alphanumeric byte (or the end) on both flanks. Fifteen or seventeen is
- * some other token that happens to start the same way. */
+/* An AWS access key ID: AKIA and exactly sixteen of [A-Z0-9], with no word
+ * byte on either side. */
 static bool scan_aws(const char *s, size_t len, size_t i, size_t *end)
 {
     if (len - i < 20)
@@ -876,13 +819,11 @@ static bool scan_aws(const char *s, size_t len, size_t i, size_t *end)
     return true;
 }
 
-/* GCP-issued credentials that carry their own prefix: an API key ("AIza" +
- * exactly 35 of base64url), an OAuth access token ("ya29." + a long run),
- * and a GCS HMAC access ID for the S3-interoperable API ("GOOG1" + 20 or
- * more of [A-Z0-9]). A service account's JSON key needs no shape of its own:
- * its private_key value is a PEM block, which the pem shape masks wherever
- * it appears -- and the matching HMAC *secret* is 40 bytes of unmarked
- * base64, which only a key name can identify. */
+/* GCP credentials with their own prefix: an API key ("AIza" + exactly 35 of
+ * base64url), an OAuth access token ("ya29." + a long run), and a GCS HMAC
+ * access ID ("GOOG1" + 20 or more of [A-Z0-9]). A service account's JSON key
+ * holds a PEM block, which the pem shape masks; the HMAC secret is unmarked
+ * base64 that only a key name can identify. */
 static bool scan_gcp(const char *s, size_t len, size_t i, size_t *end)
 {
     size_t j;
@@ -890,9 +831,7 @@ static bool scan_gcp(const char *s, size_t len, size_t i, size_t *end)
     case 'A': /* AIza + 35, exact: longer is some other token */
         if (len - i < 39 || memcmp(s + i, "AIza", 4) != 0)
             return false;
-        /* Thirty-five and then a look at the thirty-sixth, not a walk to
-         * wherever the run ends: a key that is too long is known to be at
-         * its fortieth byte, however much longer it goes on. */
+        /* The 35, then one more byte; never the rest of a long run. */
         for (j = i + 4; j < i + 39; j++)
             if (!b64url_char(s[j]))
                 return false;
@@ -936,17 +875,15 @@ static size_t find_past(const char *s, size_t from, size_t stop, const char *lit
     return 0;
 }
 
-/* A PEM private-key block: "-----BEGIN <label> PRIVATE KEY-----" through the
- * matching END armor. The label search is capped at 48 bytes past BEGIN,
- * which covers the labels openssl and openssh write (RSA, EC, DSA,
- * ENCRYPTED, OPENSSH, or nothing). No END armor -- a block cut by a size
- * limit -- masks through to the end of the text. A certificate's armor never
- * says PRIVATE KEY and is left alone: certificates are handed out, not
- * leaked. Newlines are just bytes here, which is what lets one detector
- * cover a block the joiner reassembled into a single record.
+/* A PEM private key: "-----BEGIN <label> PRIVATE KEY-----" through the
+ * matching END line. The label search stops 48 bytes past BEGIN, enough for
+ * what openssl and openssh write (RSA, EC, DSA, ENCRYPTED, OPENSSH or
+ * nothing). With no END line (a block cut short) it masks to the end of the
+ * text. Certificates never say PRIVATE KEY and are left alone. Newlines are
+ * ordinary bytes, so a block the joiner made into one record is covered.
  *
- * A PGP private key says "PRIVATE KEY BLOCK-----", so the words are what is
- * looked for and either ending is taken after them. */
+ * A PGP private key says "PRIVATE KEY BLOCK-----", so the words are searched
+ * for and either ending accepted. */
 static size_t find_private_key(const char *s, size_t from, size_t stop)
 {
     static const char PK[]    = "PRIVATE KEY";
@@ -979,16 +916,12 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
     if (!hdr_end)
         return false;
 
-    /* The search for the END armor stops where the next block begins. A PEM
-     * body is base64 and never holds "-----BEGIN ", so anything past that
-     * point belongs to another block -- and the terminator this is looking
-     * for, "PRIVATE KEY-----", is exactly what that block's own header ends
-     * with. Without the stop, an END that never completes takes the next
-     * header's dashes as its own, swallows the "-----BEGIN " that would have
-     * been recognised on its own, and leaves the key underneath it in the
-     * clear. "-----END CERTIFICATE-----" in front of a private key is enough
-     * to do it. A block with no armor of its own before the next one starts
-     * is a truncated block, and masks through to the end as one. */
+    /* Look for END only up to the next "-----BEGIN ": a PEM body is base64
+     * and never holds one, and that next header also ends in "PRIVATE
+     * KEY-----". Without the stop, an END that does not complete (such as
+     * "-----END CERTIFICATE-----" before a private key) would take the next
+     * header as its own and leave that key in the clear. A block with no END
+     * before the next begins is truncated and masks to the end. */
     size_t next_begin = find_past(s, hdr_end, len, BEGIN, sizeof(BEGIN) - 1);
     size_t stop_at    = next_begin ? next_begin - (sizeof(BEGIN) - 1) : len;
 
@@ -1011,20 +944,17 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
 
 /* ------------------------------------------------------------- key pairs -- */
 
-/* How many backslashes a quote wears when the text around it is a string
- * that was serialised: one round of JSON escaping writes \", a second
- * \\\", a third seven of them. A document logged inside a document is
- * the ordinary case -- a request body as a member of a JSON line, a line
- * that is itself the message of another -- and its pairs are still pairs.
- * Zero for any other count: a bare quote, or one behind literal backslashes
- * that say nothing about nesting. */
+/* How many backslashes a quote has inside a serialised string: one round of
+ * JSON escaping writes \", two write \\\", three write seven. A document
+ * logged inside another is common, and its pairs are still pairs. 0 for any
+ * other count: a bare quote, or literal backslashes. */
 static size_t quote_depth(size_t backslashes)
 {
     return backslashes == 1 || backslashes == 3 || backslashes == 7 ? backslashes : 0;
 }
 
-/* The backslashes straight before s[i], counted no further than a quote's
- * escaping can reach. */
+/* The backslashes right before s[i], counted up to 8, past the deepest
+ * quote escaping. */
 static size_t backslashes_before(const char *s, size_t i)
 {
     size_t run = 0;
@@ -1033,12 +963,10 @@ static size_t backslashes_before(const char *s, size_t i)
     return run;
 }
 
-/* From i, which is inside a key token -- the byte before it is one of the
- * token's -- to the next place in s[..stop) where anything can begin: the
- * first byte that is not the token's, or, when shapes are being looked for,
- * a gate byte behind one of the token's own separators. A pair cannot begin
- * inside a token, and a shape begins only where no word byte precedes it, so
- * nothing in between is of interest to anybody. */
+/* From i, inside a key token, to the next place in s[..stop) where anything
+ * can begin: the first byte not in the token or, when shapes are wanted, a
+ * gate byte after one of the token's separators. Pairs never begin inside a
+ * token, and shapes only where no word byte precedes. */
 static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
 {
     while (i < stop) {
@@ -1048,8 +976,7 @@ static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
         if (gates && (c & C_GATE) && !(class_of(s[i - 1]) & C_WORD))
             break;
         i++;
-        /* That was a letter or a digit, and nothing begins at the letters
-         * and digits that follow one: on to the end of the run. */
+        /* Nothing begins inside a run of letters and digits: skip it. */
         if (c & C_WORD)
             while (i < stop && (class_of(s[i]) & C_WORD))
                 i++;
@@ -1064,13 +991,11 @@ static size_t skip_blanks(const char *s, size_t len, size_t j)
     return j;
 }
 
-/* Where the terminal control sequence that begins at s[i] ends -- ESC '[',
- * parameter bytes and a final byte: a colour, or a cursor's move -- or 0
- * when none begins there. Loggers colour what they write when it is piped
- * as well, and the codes are no part of a word: what stands behind one
- * stands at a boundary. The grammar's intermediate bytes, which no colour
- * has, are not taken: one is the space, and a space and the letter behind
- * it are text. */
+/* The end of the terminal control sequence at s[i] (ESC '[', parameter
+ * bytes, a final byte: a colour or cursor move), or 0. Loggers colour piped
+ * output too, and what follows a code stands at a word boundary.
+ * Intermediate bytes, which no colour uses, are not accepted: one of them is
+ * the space, and a space and a letter are text. */
 static size_t csi_end(const char *s, size_t len, size_t i)
 {
     if (i + 2 >= len || s[i] != '\x1b' || s[i + 1] != '[')
@@ -1081,7 +1006,7 @@ static size_t csi_end(const char *s, size_t len, size_t i)
     return j < len && (unsigned char)(s[j] - 0x40) <= 0x3e ? j + 1 : 0;
 }
 
-/* Past whatever control sequences stand at s[j]. */
+/* Skips the control sequences at s[j]. */
 static size_t skip_csi(const char *s, size_t len, size_t j)
 {
     while (j < len && s[j] == '\x1b') {
@@ -1098,16 +1023,15 @@ static bool hex_digit(char c)
     return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'f');
 }
 
-/* Whether s[i] follows a JSON \uXXXX escape: the character it stands for is
- * what stands before, and Go's encoder writes '&', '<' and '>' so. */
+/* Whether s[i] follows a JSON \uXXXX escape, as Go writes '&', '<' and '>';
+ * the escaped character is what precedes s[i]. */
 static bool behind_unicode_escape(const char *s, size_t i)
 {
     return i >= 6 && s[i - 6] == '\\' && s[i - 5] == 'u' && hex_digit(s[i - 4]) &&
            hex_digit(s[i - 3]) && hex_digit(s[i - 2]) && hex_digit(s[i - 1]);
 }
 
-/* The line break at s[j] -- "\n" or "\r\n", or in a string that was
- * serialised the same escaped -- and how long it is, or 0. */
+/* The length of the line break at s[j] ("\n" or "\r\n", raw or escaped), or 0. */
 static size_t line_break_at(const char *s, size_t len, size_t j)
 {
     if (j >= len)
@@ -1123,26 +1047,24 @@ static size_t line_break_at(const char *s, size_t len, size_t j)
     return j + 3 < len && s[j + 1] == 'r' && s[j + 2] == '\\' && s[j + 3] == 'n' ? 4 : 0;
 }
 
-/* A YAML block scalar's header at s[j] -- '|' or '>', its chomping and
- * indentation indicators, then the end of the line -- and where the line
- * after it begins, or 0. */
+/* A YAML block scalar header at s[j] ('|' or '>', indicators, end of line):
+ * where the next line begins, or 0. */
 static size_t block_header_end(const char *s, size_t len, size_t j)
 {
     if (j >= len || (s[j] != '|' && s[j] != '>'))
         return 0;
     size_t k = j + 1;
-    for (int n = 0; n < 2 && k < len && (s[k] == '-' || s[k] == '+' || (s[k] >= '1' && s[k] <= '9'));
-         n++)
+    for (int n = 0;
+         n < 2 && k < len && (s[k] == '-' || s[k] == '+' || (s[k] >= '1' && s[k] <= '9')); n++)
         k++;
     k        = skip_blanks(s, len, k);
     size_t b = line_break_at(s, len, k);
     return b ? k + b : 0;
 }
 
-/* The block scalar whose first line begins at s[from]: every line indented
- * as far as that one, blank lines among them. *v0 is where its text begins
- * and the return where it ends, before the break that ends its last line;
- * 0 when the first line is not indented, which makes it no block. */
+/* The block scalar from s[from]: every line indented as far as the first,
+ * and blank lines. Sets *v0 to where its text starts and returns where it
+ * ends, before the last line break; 0 when the first line is not indented. */
 static size_t block_scalar_end(const char *s, size_t len, size_t from, size_t *v0)
 {
     size_t ind = skip_blanks(s, len, from) - from;
@@ -1168,13 +1090,10 @@ static size_t block_scalar_end(const char *s, size_t len, size_t from, size_t *v
     return end;
 }
 
-/* Whether the blank at s[j] has a separator behind it, more blanks or none
- * between: 0 when it has not, and otherwise where the separator is. Asked
- * of nearly every word and every token of a line, since a blank is what
- * most of them are followed by -- so the first question is the one nearly
- * all of them answer no to. The byte behind the blank is the next word's
- * letter, and a letter is past '=' in the alphabet; the few that are not
- * are looked up in a word of bits. */
+/* Where the '=' or ':' after the blank at s[j] is (more blanks between), or
+ * 0. Asked after nearly every word, so the first test rejects most: the
+ * next byte is usually a letter, above '=' in ASCII; the rest go through a
+ * bitmask. */
 static inline size_t separator_behind_blank(const char *s, size_t len, size_t j)
 {
     static constexpr uint64_t BEHIND = (UINT64_C(1) << '=') | (UINT64_C(1) << ':') |
@@ -1188,10 +1107,9 @@ static inline size_t separator_behind_blank(const char *s, size_t len, size_t j)
     return j < len && (s[j] == '=' || s[j] == ':') ? j : 0;
 }
 
-/* Where the quoted run that opens at s[q] ends: just past the quote that
- * closes it, or len when nothing does. A quote that was serialised closes
- * at one wearing the same escaping -- see quote_depth() -- and a bare one at
- * the next that no backslash stands in front of. */
+/* Just past the quote closing the run opened at s[q], or len. An escaped
+ * quote closes at one with the same escaping (quote_depth()); a bare one at
+ * the next unescaped quote. */
 static size_t quoted_end(const char *s, size_t len, size_t q)
 {
     char   qc   = s[q];
@@ -1218,9 +1136,8 @@ static size_t quoted_end(const char *s, size_t len, size_t q)
     return len;
 }
 
-/* Where what the opener at s[at] wraps ends: just past the closer that
- * balances it, quoted runs stepped over whole, or len when it is never
- * closed -- which masks to the end, the direction to fail in. */
+/* Just past the closer that balances the opener at s[at], skipping quoted
+ * runs; len when unclosed, which masks to the end. */
 static size_t wrapped_end(const char *s, size_t len, size_t at)
 {
     char   open  = s[at];
@@ -1255,8 +1172,8 @@ static bool string_prefix(const char *s, size_t from, size_t to)
     return true;
 }
 
-/* Whether a pair begins at s[at]: a run of key bytes -- a form body's
- * brackets among them, user[name] -- and then `sep`. */
+/* Whether a pair begins at s[at]: key bytes (form brackets allowed,
+ * user[name]), then `sep`. */
 static bool pair_begins(const char *s, size_t len, size_t at, char sep)
 {
     size_t n = at;
@@ -1285,27 +1202,22 @@ static bool parameter_begins(const char *s, size_t len, size_t at)
     return n > at && (n == len || s[n] == '=' || s[n] == ';');
 }
 
-/* Where an unquoted value that begins at s[from] ends.
+/* Where an unquoted value starting at s[from] ends.
  *
- * At white space, at a quote, at a closing brace or parenthesis -- and at a
- * comma, a semicolon or an ampersand when it is one that separates: with
- * white space, a quote, a closer or the next pair behind it. One with
- * anything else behind it is part of the value, which for a password is
- * where such a character is. In a header (`colon`) the pairs that follow a
- * semicolon or a comma are the header's own parameters -- a Cookie's other
- * cookies, a Digest's fields, their values quoted or not -- and the value
- * goes on through them; the next header, which is a name and a colon, is
- * where it ends.
+ * At white space, a quote, a closing brace or parenthesis, and at a comma,
+ * semicolon or ampersand followed by white space, a quote, a closer or the
+ * next pair; otherwise such a character is part of the value, as in many
+ * passwords. In a header (`colon`) the pairs after a semicolon or comma are
+ * the header's own parameters (a Cookie's other cookies, Digest fields) and
+ * the value runs through them, up to the next header's name and colon.
  *
- * What comes wrapped is taken whole: from an opener that begins the value
- * or has a quote straight behind it -- ["a","b"], Some("x"), {"k":"v"} -- to
- * the closer that balances it, and a string with a prefix on it -- b'x' --
- * to its closing quote. The walk goes on after either, because what follows
- * may still be the value: {bcrypt}$2a$10$...
+ * Wrapped values are taken whole: from an opener that starts the value or is
+ * followed by a quote (["a","b"], Some("x"), {"k":"v"}) to its balancing
+ * closer, and a prefixed string (b'x') to its closing quote. The walk goes
+ * on after either, since more may follow: {bcrypt}$2a$10$...
  *
- * In a string that was serialised (`esc`) a backslash ends the value: what
- * follows a bare number or word there is the next escaped quote, or the
- * line break before the next pair. */
+ * In a serialised string (`esc`) a backslash ends the value: it starts the
+ * next escaped quote or line break. */
 static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, bool esc)
 {
     size_t j = from;
@@ -1317,7 +1229,8 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, b
                     break;
             } else if ((c == '(' || c == '[' || c == '{') &&
                        (j == from ||
-                        (j + 1 < len && (s[j + 1] == '"' || s[j + 1] == '\'' || s[j + 1] == '\\')))) {
+                        (j + 1 < len &&
+                         (s[j + 1] == '"' || s[j + 1] == '\'' || s[j + 1] == '\\')))) {
                 j = wrapped_end(s, len, j);
                 continue;
             }
@@ -1325,9 +1238,9 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, b
             continue;
         }
         if (c == '"' || c == '\'') {
-            /* A string with a prefix on it, or a header parameter's quoted
-             * value: realm="x". Not a quoted string with a separator behind
-             * it, which is the key of the next pair. */
+            /* A prefixed string, or a header parameter's quoted value
+             * (realm="x"); not a quoted string followed by a separator,
+             * which is the next pair's key. */
             bool param = colon && j > from && s[j - 1] == '=';
             if (!param && !string_prefix(s, from, j))
                 break;
@@ -1371,46 +1284,34 @@ static bool scheme_word(const char *s, size_t from, size_t to)
     return true;
 }
 
-/* Attempts to read a `key=value`, `key: value` or `"key":"value"` pair whose
- * key token starts at i -- the last also in its serialised spelling,
- * `\"key\":\"value\"`, at any depth quote_depth() knows. True only for a
- * configured key with a non-empty value that is not already the mask; *v0
- * and *v1 then bound the value bytes.
+/* Tries to read a `key=value`, `key: value` or `"key":"value"` pair whose
+ * key token starts at i, the last also serialised (`\"key\":\"value\"`) at
+ * any depth quote_depth() knows. True only for a configured key with a
+ * non-empty value that is not already the mask; *v0 and *v1 then bound the
+ * value, and *quoted says it was quoted (it ends at its quote).
  *
- * *resume is where scanning continues, and is the same place whether the
- * pair came to something or to nothing: just inside a quoted key's quote,
- * and for a bare token the first place inside it a shape could begin -- a
- * gate byte behind a '.', '-' or '_' -- or its end. A match hides nothing:
- * what is inside the value, or glued on behind it, is scanned like any
- * other text and found as what it is -- the next pair, whose key this value
- * took with it; a scheme and its token; a PEM block -- and a credential
- * glued into the key itself is still seen at its own boundary.
+ * *resume is where scanning continues, match or not: just inside a quoted
+ * key's quote; for a bare token, the first gate byte after a '.', '-' or '_'
+ * inside it, or its end. A match hides nothing: the value and what is glued
+ * to it are scanned like other text, so a following pair, a scheme and
+ * token, or a PEM block is still found.
  *
- * A pair is not always written tight. Blanks may stand on either side of
- * the separator ("key" : "value", key = value); the separator may be a
- * rocket (=>); and a key may wear what its dialect puts round one -- an
- * apostrophe ('key': ...), a form body's brackets (user[key]=...).
- *
- * *quoted says the value was a quoted one, which ends where its quote does
- * whatever is in it. */
+ * Accepted spacing and dialects: blanks around the separator ("key" :
+ * "value", key = value), a rocket (=>), a key in apostrophes ('key': ...) or
+ * form brackets (user[key]=...). */
 static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *v0,
                        size_t *v1, size_t *resume, bool *quoted)
 {
     const redact_rule *r = pl->rule;
     size_t k0  = i + (s[i] == '"' ? 1 : 0);
     bool   quoted_key = s[i] == '"';
-    /* The escaping the key's own quote wears, which its closing quote has
-     * to wear too. */
+    /* The key's opening-quote escaping, which its closing quote must match. */
     size_t esc = quoted_key ? quote_depth(backslashes_before(s, i)) : 0;
 
-    /* The token, read once. `gate` is the first place inside it a shape
-     * could begin, which is where the caller goes next; with no shapes
-     * configured there is no such place and the token is stepped over
-     * whole.
-     *
-     * The walk is capped at one byte more than a key may be. A token that
-     * is still going there is a payload, not a key -- unless it is a name
-     * in segments, the last of which is one; see below. */
+    /* Read the token once. `gate` is the first place inside it a shape could
+     * begin, where the caller resumes; with no shapes the token is skipped
+     * whole. The walk stops one byte past the longest key: a longer token is
+     * a payload, unless it is a segmented name ending in a key (below). */
     size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
     size_t j    = k0;
     size_t gate = 0;
@@ -1427,12 +1328,11 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     *resume     = quoted_key ? i + 1 : gate ? gate : j;
 
     if (j < len && key_char(s[j])) {
-        /* Longer than a key may be. A property name is, quoted or not: its
-         * segments add up -- spring.security.oauth2.client.registration.x.
-         * client-secret -- and its last one is the key. Read on to the
-         * token's end, no further than a name goes, and take the tail that
-         * begins at a segment and fits. Anything longer still is a payload,
-         * and the caller's to step through. */
+        /* Too long for a key, but a property name can be:
+         * spring.security.oauth2.client.registration.x.client-secret ends in
+         * the key. Read to the token's end (at most four key lengths) and
+         * take the tail that starts at a segment and fits. Longer still is a
+         * payload, for the caller to step through. */
         size_t end = j, far = LA_MIN(len, k0 + 4 * (size_t)REDACT_MAX_KEY_LEN);
         while (end < far && key_char(s[end]))
             end++;
@@ -1461,8 +1361,7 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     if (j < len && s[j] == '\x1b')
         j = skip_csi(s, len, j);
 
-    /* The separator, which nearly always touches the key or is not there
-     * at all: that is asked first, and the rest only of what is neither. */
+    /* The separator nearly always touches the key or is absent: test first. */
     if (j >= len)
         return false;
     if (s[j] != '=' && s[j] != ':') {
@@ -1473,10 +1372,9 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
                 return false;
         } else if (!quoted_key && i > 0 &&
                    ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['))) {
-            /* The quote or bracket a dialect puts round a key, closing the
-             * one that stands in front of it; then blanks. A bracketed name
-             * may be a JSON key's, user[password], and then its closing
-             * quote is next, escaped as the string it is in is. */
+            /* A quote or bracket closing the one before the key, then
+             * blanks. A bracketed JSON key, user[password], has its closing
+             * quote next, escaped like its string. */
             j++;
             if (n == ']') {
                 size_t q = j;
@@ -1506,12 +1404,9 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     if (j < len && s[j] == '\x1b')
         j = skip_csi(s, len, j);
 
-    /* A value on the line after its key's, past its indentation -- the line
-     * broken for real, or escaped in a string that was serialised, where
-     * only indentation behind the escape says it is a break and not a
-     * value that begins with a backslash. A pair there is the next pair, and
-     * the key's own value was empty. A block scalar's header is followed by
-     * the block, which is the value however many lines it has. */
+    /* A value may sit on the next line, indented, after a real or escaped
+     * break. A pair there is the next pair, and this value was empty. After
+     * a block scalar header the whole block is the value. */
     size_t block_end = 0;
     bool   block     = j < len && (s[j] == '|' || s[j] == '>');
     size_t nl        = block ? 0 : line_break_at(s, len, j);
@@ -1523,8 +1418,8 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             j = from;
     } else if (nl) {
         size_t at = skip_blanks(s, len, j + nl);
-        /* An escape with nothing indented behind it is no break: the value
-         * begins with the backslash, and is read from there. */
+        /* An escape with no indentation after it is no break: the value
+         * starts with the backslash. */
         if (s[j] != '\\' || at != j + nl) {
             if (at >= len || line_break_at(s, len, at) || pair_begins(s, len, at, '=') ||
                 pair_begins(s, len, at, ':'))
@@ -1533,13 +1428,12 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         }
     }
 
-    /* Whether the text is a string that was serialised: the key's quote was
-     * escaped, or -- below -- the key had an escape's letter against it. */
+    /* Whether this is a serialised string: the key's quote was escaped, a
+     * \uXXXX escape precedes the key, or (below) an escape letter does. */
     bool serialised = esc != 0 || behind_unicode_escape(s, k0);
     if (!key_names_secret(pl, s + k0, klen)) {
-        /* An escape letter in front of the key: in a string that was
-         * serialised, "\nPASSWORD=" is a line break and then the key, and
-         * the token read from its 'n'. */
+        /* In a serialised string "\nPASSWORD=" is a line break and then the
+         * key; the token was read from the 'n'. */
         if (k0 == 0 || s[k0 - 1] != '\\' || quoted_key || klen < 2 ||
             (s[k0] != 'n' && s[k0] != 'r' && s[k0] != 't') ||
             !key_names_secret(pl, s + k0 + 1, klen - 1))
@@ -1555,20 +1449,18 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         return !is_mask(s + *v0, *v1 - *v0);
     }
 
-    /* A value quoted under escaping, whatever the key wore: a logfmt pair
-     * inside a serialised string writes password=\"...\" with a bare key. */
+    /* An escaped quoted value, whatever the key had: logfmt inside a
+     * serialised string writes password=\"...\" with a bare key. */
     size_t vrun = 0;
     while (vrun < 8 && j + vrun < len && s[j + vrun] == '\\')
         vrun++;
     size_t vesc = j + vrun < len && s[j + vrun] == '"' ? quote_depth(vrun) : 0;
 
     if (vesc) {
-        /* The value ends at the next quote wearing exactly this escaping.
-         * Each round of serialisation doubles the backslashes in front of
-         * a quote and adds one, so a quote that belongs to the value -- one
-         * the string itself contains -- wears more, and a count's low bits
-         * tell the two apart: at one backslash the closing quote has 1, 5,
-         * 9, and a quote inside the value 3, 7, 11. */
+        /* The value ends at the next quote with exactly this escaping. Each
+         * round doubles a quote's backslashes and adds one, so a quote inside
+         * the value has more, and the low bits tell them apart: at depth one
+         * the closing quote has 1, 5, 9, an inner quote 3, 7, 11. */
         size_t low = 2 * vesc + 1, run = 0;
         j += vesc + 1;
         *v0 = j;
@@ -1582,8 +1474,8 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             }
             j++;
         }
-        /* The closing quote's own backslashes are its, not the value's.
-         * Unterminated: through to the end -- fail closed. */
+        /* Leave out the closing quote's backslashes. Unterminated: to the
+         * end, failing closed. */
         *v1     = j < len ? j - vesc : j;
         *quoted = true;
     } else if (s[j] == '"' || s[j] == '\'') {
@@ -1601,20 +1493,14 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         *quoted = false;
         *v0     = j;
         *v1 = unquoted_end(s, len, j, colon, serialised);
-        /* An unquoted value spelled Bearer or Basic is a scheme, not a
-         * secret; the secret is the token after it. Here the key is the
-         * evidence, so unlike the standalone shape there is no length floor.
+        /* An unquoted Bearer or Basic is a scheme; the secret is the token
+         * after it. The key is evidence enough, so there is no length floor.
+         * Repeated, for "Bearer Bearer <token>".
          *
-         * Repeated, because a client that prepends a scheme to a value that
-         * already carries one writes "Bearer Bearer <token>", and the token
-         * is behind the second.
-         *
-         * In a header those two are not the only schemes -- Token, ApiKey,
-         * Negotiate, NTLM, SSWS, Digest -- and a value that is one word of
-         * letters with something behind it is read as one: "is not set"
-         * after "password:" loses two words and no more. What the scheme
-         * carries is a token, or a Digest's fields, which are parameters
-         * like a Cookie's. */
+         * Headers have other schemes (Token, ApiKey, Negotiate, NTLM, SSWS,
+         * Digest), so there a first word of letters with more after it is
+         * taken as one: "is not set" after "password:" loses only two words.
+         * A scheme carries a token, or Digest's parameters. */
         size_t tok = *v0;
         while (*v1 < len && (s[*v1] == ' ' || s[*v1] == '\t')) {
             bool known = (*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
@@ -1631,17 +1517,11 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             *v1 = t;
         }
 
-        /* A value that opens a PEM block runs to its END armor, which is
-         * several spaces and newlines past where the token walk above
-         * stopped -- inside the header line. The key already said this
-         * value is a secret; the block is what says where it ends.
-         *
-         * Looked for at `tok` and not at *v0, because the scheme walk above
-         * may have moved on: in "api_key: Basic -----BEGIN ..." the value is
-         * the scheme and the marker is the token after it. Not gated on the
-         * PEM shape being configured, for the same reason the scheme walk is
-         * not: this is how far a value a configured key named reaches, not a
-         * detector the operator declined. */
+        /* A value that opens a PEM block runs to its END line, past the
+         * spaces and newlines the token walk stops at. Checked at `tok`, not
+         * *v0, since the scheme walk may have moved on ("api_key: Basic
+         * -----BEGIN ..."). Not gated on the PEM shape: the key already marks
+         * the value secret, and the block only says where it ends. */
         size_t pem_end;
         if (scan_pem(s, len, tok, &pem_end) && pem_end > *v1)
             *v1 = pem_end;
@@ -1650,30 +1530,24 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     if (*v1 == *v0)
         return false; /* "password=" carries nothing to hide */
     if (is_mask(s + *v0, *v1 - *v0))
-        return false; /* already masked; counting it again would lie */
+        return false; /* already masked; do not count it again */
     return true;
 }
 
 /* ------------------------------------------------------------------ scan -- */
 
-/* Adds [start, end) to the spans, which stay sorted and disjoint: a range
- * that touches or overlaps ones already there is merged into them. Ranges
- * do not arrive in order -- a shape inside a key is found after the value
- * behind that key, an inner pair's value inside the outer one's -- but
- * never far out of it, so the place is looked for from the end.
- *
- * False means the table overflowed: the last span now runs to the end, from
- * wherever this range would have begun if that is earlier, and the caller
- * stops scanning. Whatever the unscanned tail held, it is masked. */
+/* Adds [start, end) to the spans, keeping them sorted and disjoint; touching
+ * or overlapping ranges merge. Ranges arrive nearly in order, so the place is
+ * searched from the end. False on overflow: the last span then runs to the
+ * end (from this range's start if earlier) and the caller stops scanning. */
 static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t start, size_t end,
                       size_t len)
 {
     uint32_t at = *n;
     while (at > 0 && spans[at - 1].start > start)
         at--;
-    /* `at` is where the range goes by its start. It is merged with the one
-     * before it when that one reaches it, and swallows the ones after it
-     * that it reaches. */
+    /* `at` is the range's place by start. Merge with the previous span if it
+     * reaches this one, then absorb the following spans this one reaches. */
     if (at > 0 && spans[at - 1].end >= start) {
         at--;
         if (spans[at].end >= end)
@@ -1685,7 +1559,7 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
                 if (spans[cap - 1].start > start)
                     spans[cap - 1].start = (uint32_t)start;
                 spans[cap - 1].end = (uint32_t)len;
-                /* And nothing before it may now overlap it. */
+                /* Merge earlier spans it now overlaps. */
                 uint32_t k = cap - 1;
                 while (k > 0 && spans[k - 1].end >= spans[cap - 1].start) {
                     if (spans[k - 1].start < spans[cap - 1].start)
@@ -1717,9 +1591,8 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
     return true;
 }
 
-/* A pair read from a key at i, its value masked: *resume is where to look
- * next, and a quoted value is remembered as the region no shape opens in.
- * *paired says whether there was one. False when the span table overflowed,
+/* Reads a pair at i and masks its value; sets *resume and *paired. A quoted
+ * value becomes the region where no shape opens. False on span overflow,
  * which masked to the end. */
 static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
                      redact_span *spans, uint32_t cap, uint32_t *n, size_t *resume,
@@ -1732,8 +1605,8 @@ static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
         return true;
     if (!push_span(spans, cap, n, v0, v1, len))
         return false;
-    /* A quoted value inside the one before it changes nothing; one that
-     * begins in it and ends behind it makes it longer. */
+    /* A quoted value inside the previous one changes nothing; one that
+     * overlaps its end extends it. */
     if (quoted && v0 >= *quoted_hi) {
         *quoted_lo = v0;
         *quoted_hi = v1;
@@ -1743,9 +1616,9 @@ static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
     return true;
 }
 
-/* Whether the word s[i..j), which is followed by neither a token byte nor a
- * separator, can still be a key: with blanks before its separator, or
- * wearing the apostrophes or brackets some dialect puts round one. */
+/* Whether the word s[i..j), followed by neither a token byte nor a
+ * separator, can still be a key: blanks before the separator, or
+ * apostrophes or brackets around it. */
 static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j)
 {
     char n = s[j];
@@ -1762,16 +1635,12 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
     size_t   i = 0;
     /* No JWT begins before this: see scan_jwt. */
     size_t   jwt_from = 0;
-    /* The quoted value of the pair matched last, s[quoted_lo..quoted_hi).
-     * No shape is looked for in there: a quoted value ends at its quote,
-     * and a PEM header inside one that never reaches its END armor does
-     * not get to run on past it to the end of the text. Pairs are looked
-     * for in there all the same -- they are how a key the value took with
-     * it is found -- and shapes in front of it are, the key of the pair
-     * included. */
+    /* The last matched pair's quoted value, s[quoted_lo..quoted_hi). No shape
+     * is looked for inside: a quoted value ends at its quote, and an
+     * unterminated PEM header inside must not mask past it. Pairs are still
+     * looked for there, to find a key the value swallowed. */
     size_t   quoted_lo = 0, quoted_hi = 0;
-    /* Where the last control sequence ended: whatever stands there stands at
-     * a boundary, whatever the sequence's own last byte is. */
+    /* End of the last control sequence: a boundary, whatever its last byte. */
     size_t   bound = 0;
 
     while (i < len) {
@@ -1785,19 +1654,16 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         }
         uint8_t c_cls = class_of(c);
         uint8_t p_cls = i && i != bound ? class_of(s[i - 1]) : 0;
-        /* A JSON \uXXXX escape: the character it stands for -- an '&', a
-         * '<', as Go's encoder writes them -- is what stands before what
-         * follows it, which is at a boundary as a key or a credential. */
+        /* What follows a JSON \uXXXX escape (Go writes '&' and '<' so) is at
+         * a boundary. */
         if (c == 'u' && !p_cls && i > 0 && s[i - 1] == '\\' && i + 5 <= len &&
             behind_unicode_escape(s, i + 5)) {
             i = bound = i + 5;
             continue;
         }
-        /* The letter of an escaped line break or tab -- \n, \r, \t in a
-         * string that was serialised -- stands for white space, and what
-         * follows it is at a boundary: a PEM block after another one, a
-         * token on the next line. The letter may open a key all the same
-         * ("\token=" in a Windows path is one), so that is tried first. */
+        /* An escaped \n, \r or \t in a serialised string stands for white
+         * space, so what follows is at a boundary. The letter may also start
+         * a key ("\token=" in a Windows path), so that is tried first. */
         if ((c == 'n' || c == 'r' || c == 't') && !p_cls && i > 0 && s[i - 1] == '\\') {
             size_t resume = i;
             bool   paired = false;
@@ -1812,15 +1678,12 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
             continue;
         }
 
-        /* A detector fires only at a boundary: half a token is nobody's key
-         * and nobody's credential. Bytes >= 0x80 are in no class at all, so
-         * a span can neither open nor close inside a UTF-8 sequence.
-         *
-         * A hit does not end the looking. What a shape covers is scanned
-         * on, from the byte after its first, and so is the value of a pair
-         * that matched, from just behind its key: a key glued to the end of
-         * a credential -- "Basic cm9v...-x-api-key: ..." -- is a key, and
-         * its value is what would otherwise be left standing. */
+        /* Detectors fire only at a boundary: half a token is no key and no
+         * credential. Bytes >= 0x80 have no class, so no span opens or
+         * closes inside a UTF-8 sequence. A hit does not stop the scan: a
+         * shape is scanned on from its second byte and a matched value from
+         * after its key, so a key glued to a credential ("Basic
+         * cm9v...-x-api-key: ...") is still found. */
         if (r->shapes && (c_cls & C_GATE) && !(p_cls & C_WORD) &&
             !(i >= quoted_lo && i < quoted_hi)) {
             size_t sp0 = i, sp1 = 0;
@@ -1833,28 +1696,24 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
                 hit = scan_aws(s, len, i, &sp1);
             else if (c == '-' && (r->shapes & REDACT_SHAPE_PEM))
                 hit = scan_pem(s, len, i, &sp1);
-            /* 'A' opens both AKIA and AIza, so the GCP scanner is a second
-             * chance rather than an else-if branch of its own. */
+            /* 'A' opens both AKIA and AIza, so GCP gets a second try. */
             if (!hit && (c == 'A' || c == 'y' || c == 'G') && (r->shapes & REDACT_SHAPE_GCP_KEY))
                 hit = scan_gcp(s, len, i, &sp1);
             if (hit && !push_span(spans, cap, &n, sp0, sp1, len))
                 return n;
         }
 
-        /* A key begins where no key byte stands in front of it. A quoted
-         * one begins at its quote whatever stands there -- the letter of an
-         * escape does, in a string that was serialised: \t"password" -- as
-         * long as a key byte follows the quote, which is what tells an
-         * opening quote from the closing one of the value before it. */
+        /* A key begins where no key byte precedes it. A quoted key begins at
+         * its quote whatever precedes it (\t"password" when serialised), if a
+         * key byte follows the quote: that tells it from the closing quote of
+         * the value before. */
         if (r->key_count &&
             (c_cls & (C_KEY | C_QK)) &&
             (!(p_cls & C_KEY) ||
              ((c_cls & C_QK) && i + 1 < len && (class_of(s[i + 1]) & C_KEY)))) {
-            /* Most of every line is plain words: letters and digits, and
-             * then a byte that neither continues the token nor could make
-             * a pair of it. Such a word is nobody's key, and has no
-             * separator for a shape to hide behind, so it is stepped over
-             * here without being read as a pair that it cannot be. */
+            /* Most of a line is plain words followed by a byte that neither
+             * continues the token nor makes a pair. Such a word is no key
+             * and hides no shape: skip it. */
             if (c_cls & C_WORD) {
                 size_t j = i + 1;
                 while (j < len && (class_of(s[j]) & C_WORD))
@@ -1864,14 +1723,11 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
                     i = j;
                     continue;
                 }
-                /* And a word with its separator right behind it -- the
-                 * "http:" of every URL, the "host:" of every address with a
-                 * port -- is a pair only if the word names a secret, which
-                 * is one look at its last letter. What is not one is left
-                 * as match_pair would leave it, at the separator, without
-                 * being read as the pair it is not. A word behind a
-                 * backslash is the exception: its first letter may be an
-                 * escape's, and match_pair is what knows. */
+                /* A word right before its separator ("http:", "host:") is a
+                 * pair only if it names a secret, one look at its last
+                 * letter; otherwise skip to the separator, as match_pair
+                 * would. After a backslash the first letter may be an
+                 * escape's, so match_pair decides. */
                 if ((s[j] == '=' || s[j] == ':') && (i == 0 || s[i - 1] != '\\') &&
                     j - i <= REDACT_MAX_KEY_LEN && !key_names_secret(pl, s + i, j - i)) {
                     i = j;
@@ -1887,10 +1743,10 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
             continue;
         }
 
-        /* Nothing began here. On to the next place something can: inside a
-         * token that is its next gate or its end, and between tokens it is
-         * the next byte a token or a quoted key could open with. Every gate
-         * byte is a token byte, so no shape begins in what is skipped. */
+        /* Nothing began here. Skip to the next possible start: inside a
+         * token, its next gate or its end; between tokens, the next key byte,
+         * quote or ESC. Every gate byte is a key byte, so no shape is
+         * skipped. */
         i++;
         if (c_cls & C_KEY)
             i = token_next(s, len, i, r->shapes != 0);
@@ -1901,8 +1757,7 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
     return n;
 }
 
-/* What the agent scans with: the proof first, and the walk only for a text
- * the proof cannot clear. Nearly every line a node writes is cleared by it. */
+/* redact_may_mask() first; the walk only for the rare text it cannot clear. */
 static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
                             uint32_t cap)
 {

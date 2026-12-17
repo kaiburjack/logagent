@@ -17,39 +17,26 @@
 #include "h2limits.h"
 
 static constexpr int H2_ERR_MAX = 256;
-/* Long enough for conn's own host ceiling plus ":65535". conn keeps that
- * ceiling to itself, so this is a separate number that has to be at least as
- * large -- an authority is only ever built from a host conn already accepted. */
+/* conn's host ceiling plus ":65535"; must stay at least that large. */
 static constexpr int H2_AUTHORITY_MAX         = 288;
 static constexpr int H2_MAX_HEADERS           = 64; /* response headers and trailers together */
-/* Of those, the slots kept back for the headers that carry the call's answer;
- * see header_is_the_verdict. One per name, so they cannot crowd each other
- * out either. */
+/* Of those, reserved for the result's headers (header_is_the_verdict). */
 static constexpr int H2_VERDICT_SLOTS         = 4;
-/* The most a request may carry: what grpc.c builds at its fullest -- eight of
- * its own plus GRPC_MAX_METADATA -- and the two pseudo-headers added here. */
+/* grpc.c's fullest request (8 + GRPC_MAX_METADATA) plus two pseudo-headers. */
 static constexpr int H2_MAX_REQ_HEADERS       = 32;
 static constexpr int H2_MAX_BODY_SEGS         = 4;
-/* The CONTINUATION frames one header block may take: enough for a field of
- * H2_MAX_FIELD_BYTES in frames of 16 KiB -- the frame size this client
- * leaves at its default -- and the rest of the block beside it. nghttp2's own
- * is 8, a block of 144 KiB. */
+/* Enough for one H2_MAX_FIELD_BYTES field in 16 KiB frames; nghttp2's is 8. */
 static constexpr size_t H2_MAX_CONTINUATIONS = H2_MAX_FIELD_BYTES / 16384 + 16;
 static constexpr int H2_READ_CHUNK            = 8192;
 static constexpr int H2_DEFAULT_TIMEOUT       = 30000;
 static constexpr unsigned H2_DEFAULT_MAX_RESP = 256u * 1024u;
-/* Buffers are trimmed back to this while idle, so a single large batch does
- * not keep its working set for the life of the process. */
+/* Idle buffers are trimmed to this, so one large batch does not hold memory. */
 static constexpr unsigned H2_KEEP_BYTES = 16u * 1024u;
 
-/* Offered by ALPN and required. Static, because mbedTLS keeps the array by
- * pointer for the life of the TLS configuration -- conn_config says so. */
+/* Offered by ALPN and required. Static: mbedTLS keeps the pointer. */
 static const char *const H2_ALPN[] = { "h2", nullptr };
 
-/* A header held as offsets rather than pointers: the text they name lives in a
- * buf that moves as it grows, and a pointer taken before the next append would
- * be a use-after-realloc. They become pointers once, at completion, when
- * nothing more will be appended. */
+/* Offsets into a buf that moves as it grows; see materialize(). */
 typedef struct {
     uint32_t name_off;
     uint32_t value_off;
@@ -78,33 +65,24 @@ struct h2_client {
     uint64_t deadline_ms;
     bool     late_look; /* the deadline was put off once (conn_has_news) */
 
-    /* Bumped by every request and by h2_disconnect(). A done callback is
-     * allowed to start the next request, so every frame that unwinds after
-     * one compares this before touching anything. Same device as http.c. */
+    /* Bumped by every request and by h2_disconnect(). A done callback may
+     * start the next request, so code that unwinds after one checks this. */
     uint32_t seq;
 
-    /* Outbound: nghttp2's own serialized bytes, written straight to the
-     * conn. The library says the block it hands back stays valid until the
-     * next mem_send2, and nothing here calls that again until this one has
-     * been written in full -- so there is no second copy of a batch, and the
-     * pointer conn_write pins after a CONN_AGAIN (conn.h, note 1) is the same
-     * one on every retry because it is not ours to move. */
+    /* Outbound: nghttp2's serialized block, written straight to the conn.
+     * Valid until the next mem_send2, which waits until it is fully written,
+     * so a write pinned after CONN_AGAIN (conn.h) sees the same pointer. */
     const uint8_t *out;
     size_t         out_len;
     size_t         out_sent;
-    /* Whether that block carries the request's body. Only its bytes taken
-     * by the server move the deadline: the rest is the connection's own
-     * upkeep -- acknowledgements of the server's PINGs and SETTINGS, window
-     * updates for what it sends -- which a server can make the client write
-     * as often as it likes without ever answering the call. body_read sets
-     * `body_served` while nghttp2 builds the block it is about to hand back. */
+    /* Whether that block carries request body. Only body bytes move the
+     * deadline: a server can make the client send acks forever without
+     * responding. body_read sets body_served. */
     bool out_is_body;
     bool body_served;
 
-    /* The request: headers copied (submission may be deferred until the
-     * connection is up, and the caller's array is a stack local), body
-     * borrowed (it is a whole encoded batch, and copying it would undo the
-     * point of the sink's retry). */
+    /* The request: headers copied (submission may wait for the connection,
+     * and the caller's array is a stack local); body borrowed. */
     buf      req_text;
     hdr_slot req_hdr[H2_MAX_REQ_HEADERS];
     uint32_t req_hdr_count;
@@ -122,27 +100,21 @@ struct h2_client {
     h2_header view[H2_MAX_HEADERS];
     int       status;
     bool      overflowed;
-    /* The stream ended inside an nghttp2 callback; settled once the library
-     * call that ran it has returned -- see settle_if_closed(). */
+    /* Ended in a callback; settle_if_closed() delivers it afterwards. */
     bool      closed;
     uint32_t  close_code;
-    /* The error the agent's own RST_STREAM or GOAWAY carried, sent by nghttp2
-     * because of something the server sent: the client never ends a stream
-     * or a connection for any other reason. Whatever the transport says
-     * after it -- the server hanging up, mostly -- is the consequence. */
+    /* Error code of the RST_STREAM or GOAWAY nghttp2 sent over something the
+     * server sent; later transport errors are its consequence. */
     uint32_t  refused_code;
-    /* The server's half of the stream has ended: its answer is all here,
-     * though the stream stays open while the request is still going out. */
+    /* The server's half has ended: its response is complete. */
     bool      answered;
 
     h2_done_fn done;
     void      *ud;
     char       err[H2_ERR_MAX];
 
-    /* Ends a session that has had no stream for idle_timeout_ms: the client
-     * is always the side that ends one (CONN_IDLE_TIMEOUT_MS says why).
-     * Armed when a request leaves the session up, disarmed by the next
-     * request and by every disconnect. Absent for a client with no loop. */
+    /* Ends a session with no stream for idle_timeout_ms; the client always
+     * ends it (CONN_IDLE_TIMEOUT_MS). Null without a loop. */
     loop_timer *idle_timer;
     uint32_t    idle_timeout_ms;
 };
@@ -157,8 +129,7 @@ static void materialize(h2_client *hc)
     }
 }
 
-/* Hands the caller one verdict and forgets the request. Called exactly once
- * per accepted request, from wherever the stream ends. */
+/* Hands over the result; exactly once per accepted request. */
 static void finish(h2_client *hc, bool ok, const char *error, net_failure why)
 {
     if (hc->phase == HP_IDLE)
@@ -216,18 +187,15 @@ static void finish_error(h2_client *hc, net_failure why, const char *fmt, ...)
     if (hc->refused_code != NGHTTP2_NO_ERROR)
         why = NET_FAIL_ANSWER;
 
-    /* Whatever ended the connection, an answer that was already whole is the
-     * verdict. A server may answer before it has the whole request and hang
-     * up without reading the rest; taken for no answer, a request it took
-     * would go again and be stored twice, and one it refused go for ever. */
+    /* A complete response is the result however the connection ended (a
+     * server may respond, then hang up without reading the rest). Else an
+     * accepted batch is stored twice and a rejected one resent forever. */
     bool answered = hc->answered && hc->phase == HP_ACTIVE;
     if (answered)
         log_debug("h2: %s after the whole answer", hc->err);
 
-    /* The session's state is unknown after a transport failure and a half-read
-     * frame stream cannot be resumed, so the connection goes with the request.
-     * Dropped before the callback, so a request started from inside it opens a
-     * fresh one rather than inheriting this. */
+    /* A half-read frame stream cannot be resumed, so the connection goes too,
+     * before the callback, so a request started from it opens a new one. */
     h2_disconnect(hc);
     finish(hc, answered, answered ? nullptr : hc->err, answered ? NET_FAIL_NONE : why);
 }
@@ -239,18 +207,12 @@ static void finish_conn_error(h2_client *hc)
     finish_error(hc, why != NET_FAIL_NONE ? why : NET_FAIL_CONNECTION, "%s", conn_error(hc->c));
 }
 
-/* The verdict a closed stream reached, delivered once nghttp2 is not on the
- * stack. on_stream_close() only records it: it runs inside mem_recv2 or
- * mem_send2, and the library goes on using the session after the callback
- * returns -- closing the stream's bookkeeping, walking the stream list on a
- * GOAWAY. Tearing the session down from in there -- which finish_error()
- * does -- would be a use-after-free on every RST_STREAM and every GOAWAY that
- * refuses the active stream. Deferring it also makes true what the done callback is
- * promised: that it may start the next request, which would otherwise re-enter
- * mem_recv2 from inside its own callback.
- *
- * True when a verdict was delivered; the caller re-checks seq and the session
- * before touching either. */
+/* Delivers a closed stream's result once nghttp2 is off the stack:
+ * on_stream_close() only records it, since tearing the session down inside a
+ * callback would be a use-after-free on every RST_STREAM and refusing GOAWAY.
+ * It also lets the done callback start a request without re-entering
+ * mem_recv2. True when a result was delivered; the caller then re-checks seq
+ * and the session. */
 static bool settle_if_closed(h2_client *hc)
 {
     if (!hc->closed)
@@ -260,16 +222,14 @@ static bool settle_if_closed(h2_client *hc)
         return false;
 
     if (hc->close_code != NGHTTP2_NO_ERROR) {
-        /* REFUSED_STREAM in particular means the server never looked at it --
-         * a GOAWAY landed first -- which is exactly the case the caller may
-         * safely resend, and false here is how that is said. */
+        /* REFUSED_STREAM means the server never looked at it (a GOAWAY came
+         * first): exactly what the caller may safely resend, so ok is false. */
         finish_error(hc, NET_FAIL_CONNECTION, "stream reset by %s",
                      nghttp2_http2_strerror(hc->close_code));
         return true;
     }
-    /* NO_ERROR ends a stream whose answer is whole. Before any of it, the
-     * server answered nothing and may never have read the request: no
-     * verdict, as for any other reset. */
+    /* NO_ERROR before any response: the server may never have read the
+     * request, so no result, as for a reset. */
     if (!hc->status) {
         finish_error(hc, NET_FAIL_CONNECTION, "the server ended the stream without an answer");
         return true;
@@ -280,11 +240,9 @@ static bool settle_if_closed(h2_client *hc)
 
 /* ------------------------------------------------------------- callbacks -- */
 
-/* Whether dropping this one would throw away the answer rather than a detail.
- * Trailers arrive last, so a peer or proxy that sends enough headers pushes
- * grpc-status off the end -- and a call with no grpc-status is reported
- * INTERNAL, which the OTLP sink treats as permanent. A batch the server
- * accepted is then dropped for a header count. */
+/* Whether this header carries the call's result. Trailers arrive last, so
+ * other headers could push grpc-status out, and without it the call is
+ * INTERNAL, permanent to the OTLP sink: an accepted batch would be dropped. */
 static bool header_is_the_verdict(const uint8_t *name, size_t namelen)
 {
     static const char *const KEEP[] = { "grpc-status", "grpc-message", "grpc-status-details-bin",
@@ -298,10 +256,7 @@ static bool header_is_the_verdict(const uint8_t *name, size_t namelen)
 static int store_header(h2_client *hc, const uint8_t *name, size_t namelen, const uint8_t *value,
                         size_t valuelen)
 {
-    /* The last few slots are the verdict's. Everything else stops short of
-     * them, so a peer that fills the table with its own headers cannot push
-     * grpc-status and its companions off the end -- there are exactly as many
-     * reserved slots as there are names that carry an answer. */
+    /* The last H2_VERDICT_SLOTS slots are reserved for those names. */
     size_t cap = header_is_the_verdict(name, namelen) ? (size_t)H2_MAX_HEADERS
                                                       : (size_t)H2_MAX_HEADERS - H2_VERDICT_SLOTS;
     if (hc->hdr_count >= cap)
@@ -353,19 +308,16 @@ static int on_data_chunk(nghttp2_session *s, uint8_t flags, int32_t stream_id,
         return 0;
 
     if (hc->overflowed || hc->in.len + len > hc->max_response_bytes) {
-        /* Longer than this client keeps. The rest is let go, not the stream:
-         * what decides a gRPC call is in the trailers behind the message,
-         * and a stream reset here leaves a verdict that was given unheard --
-         * a refusal sent again for ever, an acceptance stored twice. What is
-         * let go is bounded all the same: the deadline counts from the last
-         * byte the server took, not the last it sent. */
+        /* Over the limit: drop the data, not the stream, since the gRPC
+         * result is in the trailers after it. Bounded: the deadline counts
+         * from the last byte the server took. */
         hc->overflowed = true;
         return 0;
     }
     return buf_append(&hc->in, data, len) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
 }
 
-/* What nghttp2 said for the agent about what the server sent (refused_code). */
+/* Records the code of the agent's own RST_STREAM or GOAWAY (refused_code). */
 static int on_frame_send(nghttp2_session *s, const nghttp2_frame *frame, void *ud)
 {
     (void)s;
@@ -380,7 +332,7 @@ static int on_frame_send(nghttp2_session *s, const nghttp2_frame *frame, void *u
     return 0;
 }
 
-/* The end of the server's half of the stream (finish_error). */
+/* Marks the end of the server's half of the stream (answered). */
 static int on_frame_recv(nghttp2_session *s, const nghttp2_frame *frame, void *ud)
 {
     (void)s;
@@ -415,9 +367,7 @@ static nghttp2_ssize body_read(nghttp2_session *s, int32_t stream_id, uint8_t *o
     h2_client *hc   = ud;
     hc->body_served = true;
 
-    /* Fills as much of nghttp2's frame buffer as the pieces have left. The
-     * copy is into the frame it is about to send, so it happens once per
-     * 16 KB of batch and never duplicates the batch itself. */
+    /* Copies into the frame being built; the batch is never duplicated. */
     size_t written = 0;
     while (written < length && hc->body_seg < hc->body_segs) {
         const h2_slice *seg  = &hc->body[hc->body_seg];
@@ -473,11 +423,8 @@ static bool session_start(h2_client *hc)
         return false;
     }
 
-    /* One stream at a time is the whole design, and saying so lets the server
-     * size its own bookkeeping accordingly. The window is raised from the
-     * 64 KB default because a verdict arrives in one burst and a client that
-     * has to WINDOW_UPDATE its way through it pays a round trip to say so;
-     * push is refused because there is nothing here to push to. */
+    /* One stream at a time; a 1 MiB window so a response needs no
+     * WINDOW_UPDATE round trip; no push. */
     const nghttp2_settings_entry iv[] = {
         { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1 },
         { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20 },
@@ -501,13 +448,13 @@ static void session_stop(h2_client *hc)
 
 /* ------------------------------------------------------------------ pump -- */
 
-/* Returns false when the request has been settled and the caller must not
- * touch this client again on this pass. */
+/* False when the request was settled and the caller must not touch this
+ * client again on this pass. */
 static bool pump_send(h2_client *hc, uint32_t seq)
 {
     for (;;) {
-        /* Only ask for the next block once this one is gone: asking earlier
-         * would invalidate the bytes a blocked write is still pointing at. */
+        /* Ask for the next block only once this one is written: asking
+         * invalidates the bytes a blocked write still points at. */
         if (hc->out_sent == hc->out_len) {
             hc->body_served     = false;
             const uint8_t *data = nullptr;
@@ -516,14 +463,10 @@ static bool pump_send(h2_client *hc, uint32_t seq)
                 finish_error(hc, NET_FAIL_LOCAL, "http/2: %s", nghttp2_strerror((int)n));
                 return false;
             }
-            /* Taken before settling: nghttp2 counts the block as sent, and
-             * a done callback that starts the next request from inside the
-             * settle would otherwise leave it -- a PING or SETTINGS
-             * acknowledgement, a WINDOW_UPDATE -- unwritten for good. A
-             * nested pump finds out_sent short of out_len and writes it
-             * first. Serialising our own RST_STREAM closes the stream from
-             * inside this call, and the block may then belong to a session
-             * the verdict tore down, which h2_disconnect() forgets. */
+            /* Stored before settling (our RST_STREAM closes the stream in
+             * this call): nghttp2 counts the block as sent, and a request
+             * started from the done callback runs a nested pump that must
+             * write it first. h2_disconnect() forgets it with the session. */
             hc->out         = data;
             hc->out_len     = (size_t)n;
             hc->out_sent    = 0;
@@ -552,10 +495,8 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             return false;
         }
         hc->out_sent += (size_t)w;
-        /* The deadline counts from the last byte of the body the server
-         * took, as the HTTP/1.1 client's does: a timeout on the server's
-         * silence rather than on the whole exchange, so a large batch over a
-         * slow link is not cut off mid-upload on every attempt. */
+        /* The deadline counts from the last body byte the server took: it
+         * times the server's silence, not a slow upload. */
         if (hc->out_is_body) {
             hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
             hc->late_look   = false;
@@ -584,27 +525,22 @@ static bool pump_recv(h2_client *hc, uint32_t seq)
 
         nghttp2_ssize rv = nghttp2_session_mem_recv2(hc->sess, chunk, (size_t)n);
         if (rv < 0) {
-            /* Frames that are not HTTP/2, or more of them than a peer may
-             * send: not an answer. */
+            /* Not HTTP/2, or more frames than a peer may send. */
             finish_error(hc, (int)rv == NGHTTP2_ERR_NOMEM ? NET_FAIL_LOCAL : NET_FAIL_ANSWER,
                          "http/2: %s", nghttp2_strerror((int)rv));
             return false;
         }
-        /* The stream may have ended in there. Settling it may hand the done
-         * callback a new request, after which nothing here is ours. */
+        /* The stream may have ended in there. Settling it may start a new
+         * request from the done callback, after which nothing here is ours. */
         if (settle_if_closed(hc) && (hc->seq != seq || !hc->sess))
             return false;
-        /* An idle session keeps reading: what arrived may have been a PING
-         * or a SETTINGS, whose acknowledgement pump_send() then writes. Left
-         * unread until the next request, a server that pings its idle
-         * connections and expects an answer closes them. */
+        /* An idle session keeps reading, so PINGs and SETTINGS get their
+         * acks; servers close idle connections whose pings go unanswered. */
     }
 }
 
-/* Both ways, then whether the session is over: one the server broke the
- * protocol on, nghttp2 ends with a GOAWAY of its own and then neither reads
- * nor writes, and the call on it will never be answered -- failed now, not
- * at its deadline. */
+/* Reads, writes, then fails the active call at once if nghttp2 ended the
+ * session after a protocol error. */
 static void pump(h2_client *hc, uint32_t seq)
 {
     if (!pump_recv(hc, seq) || !pump_send(hc, seq) || hc->seq != seq || !hc->sess)
@@ -628,10 +564,8 @@ static bool submit(h2_client *hc)
         nva[i].value = (uint8_t *)value;
         nva[i].namelen  = strlen(name);
         nva[i].valuelen = strlen(value);
-        /* A credential is exactly what HPACK's never-indexed flag is for:
-         * without it the credential is copied into a compression table that
-         * outlives the request and is shared with every later one. The name
-         * as the caller spelled it: nghttp2 lower-cases it after this. */
+        /* Credentials go never-indexed, so HPACK's table keeps no copy.
+         * Matched as the caller spelled it; nghttp2 lower-cases later. */
         nva[i].flags = (hc->req_hdr[i].sensitive || strcasecmp(name, "authorization") == 0)
                            ? NGHTTP2_NV_FLAG_NO_INDEX
                            : NGHTTP2_NV_FLAG_NONE;
@@ -675,8 +609,7 @@ static void on_conn_event(void *ud)
     pump(hc, seq);
 }
 
-/* A GOAWAY first, so the server reads the end as one rather than as a lost
- * connection, then the connection goes whether or not it got out. */
+/* A GOAWAY first, so the server sees a clean end. */
 static void end_session(h2_client *hc)
 {
     if (nghttp2_session_terminate_session(hc->sess, NGHTTP2_NO_ERROR) == 0)
@@ -715,13 +648,8 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
     hc->idle_timeout_ms    = cfg->idle_timeout_ms ? cfg->idle_timeout_ms : CONN_IDLE_TIMEOUT_MS;
 
     str_copy(hc->scheme, sizeof(hc->scheme), cfg->tls ? "https" : "http");
-    /* The port is left out when it is the scheme's own, which is what RFC 9113
-     * says an authority should look like and, more to the point, what servers
-     * route on: Google's gRPC frontend answers 404 to a request whose
-     * :authority says "logging.googleapis.com:443", because that is a
-     * different name than the one its services are registered under. The
-     * HTTP/1.1 client's Host header has always carried the port and has always
-     * been accepted, which is why this only shows up here. */
+    /* The port is left out when it is the scheme's default (RFC 9113). Google's
+     * gRPC frontend responds 404 to "logging.googleapis.com:443". */
     bool        default_port = cfg->port == (cfg->tls ? 443 : 80);
     const char *host         = cfg->host ? cfg->host : "";
     /* An IPv6 literal goes back into the brackets the URL parser took off. */
@@ -771,8 +699,7 @@ void h2_free(h2_client *hc)
 
 void h2_disconnect(h2_client *hc)
 {
-    /* Order matters: the pending block belongs to the session, so it stops
-     * being a valid pointer the moment the session is gone. */
+    /* The pending block belongs to the session: drop both together. */
     session_stop(hc);
     hc->out      = nullptr;
     hc->out_len  = 0;
@@ -787,9 +714,8 @@ static bool add_req_header(h2_client *hc, const char *name, const char *value, b
 {
     if (hc->req_hdr_count >= H2_MAX_REQ_HEADERS)
         return false;
-    /* Nothing here may contain a NUL or a newline: nghttp2 rejects malformed
-     * names and values itself, but the copy below is NUL-terminated and a name
-     * carrying one would be silently truncated rather than refused. */
+    /* Callers must not pass a NUL or a newline: nghttp2 refuses malformed
+     * fields, but this copy is NUL-terminated, so a NUL truncates silently. */
     size_t name_off = hc->req_text.len;
     if (buf_append(&hc->req_text, name, strlen(name)) != 0 || buf_putc(&hc->req_text, '\0') != 0)
         return false;
@@ -834,8 +760,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     buf_reset(&hc->hdr_text);
     buf_reset(&hc->req_text);
 
-    /* Pseudo-headers must precede the rest, which is why the two the caller
-     * usually leaves to us are added first and the caller's own follow. */
+    /* Pseudo-headers must come first: the two added here, then the caller's. */
     if (!has_header(headers, nh, ":scheme") && !add_req_header(hc, ":scheme", hc->scheme, false))
         return false;
     if (!has_header(headers, nh, ":authority") &&
@@ -854,8 +779,8 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
             return false;
     }
 
-    /* Only now: a request refused above leaves an idle connection idle, and
-     * its timer is what closes it before the server does. */
+    /* Only now: a refused request leaves an idle connection idle, and its
+     * timer still closes it before the server does. */
     if (hc->idle_timer)
         loop_timer_disarm(hc->loop, hc->idle_timer);
 
@@ -872,16 +797,11 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
     hc->late_look   = false;
 
-    /* A peer that sent GOAWAY will refuse the next stream, and nghttp2 knows
-     * it before we ask. Without this the batch is submitted, refused, reported
-     * as a failure and retried on a fresh connection -- which works, and costs
-     * an error line and a round trip for something that was never in doubt.
-     * Google closes long-lived connections on its own schedule, so this is a
-     * routine event rather than a rare one. */
+    /* After a GOAWAY the peer refuses new streams: reconnect now rather than
+     * fail and retry. Google closes long-lived connections routinely. */
     if (hc->sess && !nghttp2_session_check_request_allowed(hc->sess))
         h2_disconnect(hc);
-    /* And one that has carried enough goes before its peer asks for new
-     * keys (conn_worn). */
+    /* A worn session ends before the peer asks for new keys (conn_worn). */
     if (hc->sess && conn_state_of(hc->c) == CONN_READY && conn_worn(hc->c)) {
         log_debug("h2: ending the session with %s, which has carried enough", hc->authority);
         end_session(hc);
@@ -909,8 +829,8 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
     conn_tick(hc->c, now_ms);
 
     if (hc->phase == HP_IDLE) {
-        /* Trimmed here rather than at the start of the next request, because
-         * the caller may still be reading the response these hold. */
+        /* Trimmed here, not at the next request: the caller may still be
+         * reading the response these hold. */
         buf_reset(&hc->in);
         buf_reset(&hc->hdr_text);
         buf_shrink(&hc->in, H2_KEEP_BYTES);
@@ -919,15 +839,14 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
     }
 
     if (now_ms >= hc->deadline_ms && !hc->late_look && conn_has_news(hc->c)) {
-        /* What came while the process was not running is read after this
-         * is judged: put off once, for the loop to read it (conn.h). */
+        /* Data that arrived while the process was stopped is read after this
+         * check: put the deadline off once so the loop reads it (conn.h). */
         hc->late_look   = true;
         hc->deadline_ms = now_ms + hc->request_timeout_ms;
     }
     if (now_ms >= hc->deadline_ms) {
-        /* Still connecting, or in the handshake: the address's failure, as
-         * the connection's own deadline would have made it, so that the
-         * next attempt starts at the name's next address (conn.h). */
+        /* Still connecting or in the handshake: fail the address as conn's
+         * own deadline would, so the next attempt uses the next address. */
         if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
             finish_conn_error(hc);
             return 60000;

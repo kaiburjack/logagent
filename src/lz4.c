@@ -6,28 +6,25 @@
 
 #include "util.h"
 
-/* The block format's own limits (lz4_Block_format.md). A match is four bytes
- * at the least and reaches back at most 65535; the last five bytes of a block
- * are always literals, and no match starts in its last twelve -- which is
- * what lets a decoder copy in wide strides without checking each one. */
+/* The block format's limits (lz4_Block_format.md): a match is at least four
+ * bytes and reaches back at most 65535; a block's last five bytes are always
+ * literals and no match starts in its last twelve, so a decoder can copy in
+ * wide strides unchecked. */
 static constexpr unsigned LZ_MIN_MATCH     = 4u;
 static constexpr unsigned LZ_LAST_LITERALS = 5u;
 static constexpr unsigned LZ_MF_LIMIT      = 12u;
 static constexpr size_t   LZ_MAX_DISTANCE  = 65535u;
 
-/* Blocks of up to 4 MB, the largest the descriptor can name: an OTLP request
- * is held under 3 MB, so a request is one block, and the match finder sees all
- * of it. Independent, so that no block names bytes of another. */
+/* Blocks of up to 4 MB, the most the descriptor can name: an OTLP request is
+ * under 3 MB, so it is one block and the finder sees all of it. */
 static constexpr size_t  LZ_BLOCK    = (size_t)4 << 20;
 static constexpr uint8_t LZ_FLG      = 0x60; /* version 01, independent blocks */
 static constexpr uint8_t LZ_BD       = 0x70; /* blocks of up to 4 MB */
 static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31; /* a block size: kept as it was */
 
-/* The match table's size: eight thousand places, 32 KB. Measured on the
- * captured OTLP requests, sixteen thousand (64 KB) was 3% slower for 0.5%
- * fewer bytes, four thousand 6% slower for 1.5% more, and two-byte entries
- * kept modulo 64 KB -- the same entries in half the room -- 4% slower than
- * these for the arithmetic of turning them back into places. */
+/* The match table: 8192 entries, 32 KB. On captured OTLP requests 64 KB was
+ * 3% slower for 0.5% fewer bytes, 16 KB 6% slower for 1.5% more, and two-byte
+ * entries 4% slower. */
 static constexpr unsigned LZ_MAX_HASH_BITS = 13u;
 static constexpr unsigned LZ_MIN_HASH_BITS = 8u;
 
@@ -53,9 +50,8 @@ static void put32le(char *p, uint32_t v)
     p[3] = (char)(v >> 24);
 }
 
-/* xxHash32, seed 0, of fewer than four bytes -- its byte-at-a-time tail is
- * the whole of it then -- which is all the frame asks of it here: the
- * descriptor's checksum is the second byte of the hash of its two bytes. */
+/* xxHash32 (seed 0) of under four bytes, where its byte-wise tail is all of
+ * it: the descriptor checksum is bits 8-15 of the hash of its two bytes. */
 static uint32_t xxh32_under4(const unsigned char *p, size_t n)
 {
     static constexpr uint32_t P1 = 2654435761u;
@@ -82,10 +78,9 @@ static uint32_t hash4(uint32_t bytes, uint32_t shift)
     return (bytes * 2654435761u) >> shift;
 }
 
-/* How many bytes match from a and b onward, without reading a past `limit`;
- * b is earlier in the same block and needs no limit of its own. The same
- * extension snappy.c makes: matches in a request of records run to hundreds
- * of bytes, and thirty-two at a step is one question for all of them. */
+/* How many bytes match from a and b on, not reading a past `limit`; b is
+ * earlier in the same block. 32 bytes a step, as in snappy.c: matches in a
+ * request of records run to hundreds of bytes. */
 static size_t match_len(const char *a, const char *b, const char *limit)
 {
     size_t m = 0;
@@ -167,14 +162,10 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-/* The block of n bytes at `base`, which sits in `win`: win[i] is stream
- * position win_base + i, and the table holds stream positions. A match may
- * name any byte from `lo` on -- the block itself when blocks are independent,
- * the stream's last 64 KB when they are linked -- and goes back at most
- * LZ_MAX_DISTANCE. The end rules are the block's own.
- *
- * Inlined into both callers, so that an independent block -- the window its
- * own start, at position nothing -- pays nothing for the stream's arithmetic. */
+/* Compresses n bytes at `base` in `win` (win[i] is stream position
+ * win_base + i, as the table holds). Matches start from `lo` on (the block
+ * when independent, the last 64 KB when linked), at most LZ_MAX_DISTANCE
+ * back. Always inlined, so an independent block pays nothing for streaming. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
                                                           uint64_t win_base, const char *base,
                                                           size_t n, const char *lo,
@@ -195,9 +186,9 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     const uint32_t lo_pos = POS(lo);
 
     for (;;) {
-        /* The next match: every position while they come, and further apart
-         * the longer nothing does, so that incompressible input is little more
-         * than a copy (LZ4's own acceleration, at its default). */
+        /* The next position to try: each one while matches come, further apart
+         * the longer none does, so incompressible input costs little more than
+         * a copy (LZ4's default acceleration). */
         const char *cand;
         unsigned    tries = 1u << 6;
         for (;;) {
@@ -215,8 +206,8 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
             ip += tries++ >> 6;
         }
 
-        /* Back over the literals as far as the two still agree: the hash found
-         * the match where it found it, not where it begins. */
+        /* Extend back over the literals while both sides agree: the hash finds
+         * a match, not where it begins. */
         while (ip > anchor && cand > lo && ip[-1] == cand[-1]) {
             ip--;
             cand--;
@@ -232,9 +223,8 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
             if (ip > mflimit)
                 return emit_last(op, anchor, (size_t)(iend - anchor));
 
-            /* Two back from here goes in too, and the next position is asked at
-             * once: a record's structure repeats a field at a time, and a match
-             * that follows a match needs no literals between them. */
+            /* Insert two back, and try the next position at once: records
+             * repeat field by field, so a match often follows a match. */
             table[hash4(load32(ip - 2), shift)] = POS(ip - 2);
             uint32_t h                          = hash4(load32(ip), shift);
             uint32_t t                          = table[h];
@@ -255,9 +245,9 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
 size_t lz4_max_compressed_len(size_t n)
 {
     size_t blocks = n / LZ_BLOCK + 1;
-    /* The descriptor and the end mark, and per block its size and the worst
-     * of storing it as it is and of what compress_block can write: a token
-     * and a length's extension per 255 literals. */
+    /* The descriptor, the end mark, and per block its size and the larger of
+     * storing it raw and compress_block's worst case (a token and a length
+     * byte per 255 literals). */
     return 7 + 4 + n + n / 255 + blocks * (4 + 16);
 }
 
@@ -265,8 +255,8 @@ int lz4_compress(buf *out, const char *in, size_t n)
 {
     uint32_t table[1u << LZ_MAX_HASH_BITS];
 
-    /* The whole frame, once: everything below writes through `op` unchecked,
-     * which is sound because of this bound. */
+    /* Reserve the whole frame once: everything below writes through `op`
+     * unchecked, relying on this bound. */
     if (buf_reserve(out, lz4_max_compressed_len(n)) != 0)
         return -1;
 
@@ -282,8 +272,8 @@ int lz4_compress(buf *out, const char *in, size_t n)
     for (size_t off = 0; off < n; off += LZ_BLOCK) {
         size_t len = n - off < LZ_BLOCK ? n - off : LZ_BLOCK;
 
-        /* Sized to the block, as snappy.c's is: a request of a few kilobytes
-         * neither clears nor spreads over the table a megabyte needs. */
+        /* Sized to the block, as in snappy.c: a request of a few KB neither
+         * clears nor spreads over the table a megabyte needs. */
         uint32_t bits = LZ_MIN_HASH_BITS;
         while (bits < LZ_MAX_HASH_BITS && ((size_t)1 << bits) < len)
             bits++;
@@ -313,20 +303,12 @@ int lz4_compress(buf *out, const char *in, size_t n)
 
 /* -------------------------------------------------------------- stream -- */
 
-/* A stream's blocks: linked, so a match may name the 64 KB before the block
- * it is in, and 64 KB each, the most a linked block's descriptor here allows.
- * Against blocks of half the size, measured on the captured requests: a
- * twentieth fewer instructions spent in the stream and half a per cent fewer
- * bytes.
- *
- * The input is written into the window -- copied there by lz4_stream_feed(),
- * or encoded there in the first place by a caller of lz4_stream_room() -- and
- * each block made from it where it lies, as soon as a whole one has been
- * taken. The window keeps the 64 KB before the next block, a match's reach;
- * once it is LZ_SLIDE_AT long, what is before that is dropped. A slide moves
- * about as much as it makes room for, and the window holds a slide's length
- * and what one take adds -- inside LZ_SWIN while a take is under a block,
- * which is what lz4_stream_feed() keeps it to. */
+/* A stream's blocks are linked (a match may reach the 64 KB before its block)
+ * and 64 KB each, the most this descriptor allows: 5% fewer instructions and
+ * 0.5% fewer bytes than 32 KB. Input is written into the window (by
+ * lz4_stream_feed() or a caller of lz4_stream_room()) and blocks are made in
+ * place. The window keeps the 64 KB before the next block, slides at
+ * LZ_SLIDE_AT, and stays inside LZ_SWIN while each take is under a block. */
 static constexpr size_t  LZ_SBLOCK   = (size_t)64 << 10;
 static constexpr size_t  LZ_HISTORY  = (size_t)64 << 10;
 static constexpr size_t  LZ_SLIDE_AT = LZ_HISTORY + 2 * LZ_SBLOCK;
@@ -391,8 +373,8 @@ int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
 {
     if (!ctx)
         return -1;
-    /* Made at its working size once. One a piece larger than that grew is
-     * given back here, rather than kept for a size it may not see again. */
+    /* A window grown past its working size by a large piece is freed here,
+     * not kept. */
     buf_reset(ctx->win);
     if (ctx->win->cap > STREAM_WINDOW_KEEP)
         buf_free(ctx->win);

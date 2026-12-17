@@ -1,25 +1,17 @@
 /* resolver.h -- getaddrinfo off the event loop.
  *
- * getaddrinfo blocks, and a resolver that does not answer blocks it for its
- * whole timeout across every search domain: ten seconds a name in a
- * Kubernetes pod. On the loop that is ten seconds of nothing read, nothing
- * sent and no probe answered, per name -- which is what a node coming back
- * up looks like, with the cluster's DNS not reachable yet and four or five
- * names to ask, and what the kubelet's probes take for a dead agent.
+ * With DNS unreachable, getaddrinfo blocks ten seconds per name in a pod (its
+ * timeout for every search domain). On the loop nothing would be read or
+ * sent and probes would go unanswered, so the kubelet would take the agent
+ * for dead, as on a node coming back up before cluster DNS.
  *
- * So the lookups are made on a thread of their own. It is started once,
- * before the seccomp filter forbids starting one (sandbox_apply's
- * on_confined) and after the Landlock rules are in force, which it inherits;
- * the filter then covers it too. It blocks every signal, writes no log and
- * touches nothing of the loop's: it takes a name, asks the C library, copies
- * the addresses out, frees what the library returned, and hands the answer
- * back through a pipe the loop watches. Everything else -- the cache, the
- * connections waiting, what a failure means -- stays on the loop's thread
- * (conn.c).
- *
- * Without the thread -- a check run, a test that does not start it, a start
- * that could not make it -- conn.c asks on the loop as it always did.
- */
+ * Lookups run on one thread, started after Landlock applies (it inherits the
+ * rules) and before seccomp forbids new threads (sandbox_apply's
+ * on_confined); the filter then covers it too. It blocks all signals, logs
+ * nothing and shares no loop state: it calls the C library, copies the
+ * addresses out and sends the result through a pipe the loop watches.
+ * Caching and failure handling stay in conn.c, which resolves on the loop
+ * when the thread is not running. */
 #ifndef LOGAGENT_RESOLVER_H
 #define LOGAGENT_RESOLVER_H
 
@@ -31,8 +23,8 @@
 
 static constexpr int RESOLVER_HOST_MAX  = 256;
 static constexpr int RESOLVER_ADDRS_MAX = 8;
-/* Lookups asked and not yet answered, at most: a name each, and there are
- * only as many names as destinations. */
+/* At most this many lookups outstanding: one per name, and there are only
+ * as many names as destinations. */
 static constexpr int RESOLVER_PENDING_MAX = 16;
 
 typedef int  resolver_fn(const char *host, const char *service, const struct addrinfo *hints,
@@ -56,10 +48,10 @@ typedef struct {
     uint64_t      spent_ms;
 } resolver_answer;
 
-/* Called on the loop's thread with each answer, in the order they come. */
+/* Called on the loop's thread with each result, in the order they come. */
 typedef void resolver_done_fn(const resolver_answer *a);
 
-/* Starts the thread, answers to `done` through `loop`. False, with errno,
+/* Starts the thread, reporting to `done` through `loop`. False, with errno,
  * when it cannot be started; lookups then stay on the loop. */
 bool resolver_start(evloop *loop, resolver_done_fn *done);
 

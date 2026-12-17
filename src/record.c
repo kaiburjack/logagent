@@ -25,41 +25,26 @@ const size_t WORKLOAD_KEY_LENS[WL_COUNT] = { sizeof("app") - 1, sizeof("instance
 static uint64_t g_live_bytes;
 static uint64_t g_live_count;
 
-/* Released records are kept for the records that follow, rather than handed
- * back to malloc at once -- where malloc is musl's, which the shipping image
- * links.
+/* With musl (the shipped image), released records' blocks are kept for the
+ * next records instead of freed. Records are released in waves (a sink's
+ * completed push drops a whole batch), and musl unmaps a group of slots once
+ * all are free, so each wave would return its pages and the next lines would
+ * fault them in again. glibc's bins already reuse such chunks, so under glibc
+ * the cache is off.
  *
- * A record is the one allocation a line costs, and records are released in
- * waves: each push a sink completes drops the last reference to all of its
- * batch at once. musl's allocator unmaps a group of slots as soon as all of
- * them are free while another group of their size has room, so each wave
- * handed its pages back to the kernel and the lines after it mapped and
- * faulted them in again. Kept here by size, a released record's block is the
- * block of the next record of about its length.
- *
- * glibc keeps freed chunks of this size in its own bins and hands them out
- * again as fast as this would, so beside it a cache only holds memory those
- * bins could have reused for anything else: under glibc it is off.
- *
- * What is kept is bounded twice. Kept and live together stay under the most
- * live records held in this checkpoint interval and the one before, so the
- * cache never takes the records past what they took lately, and once nothing
- * has been held for two intervals nothing is kept. And kept alone stay under
- * CACHE_KEEP: on a node of 110 containers, three of them writing 3,000 lines
- * a second to Cloud Logging, a wave is about a quarter of a megabyte, and
- * keeping that much is what takes the page faults from 186 a second to 36 and
- * the agent's processor time down by a quarter, for 6% more memory at its
- * peak. Keeping as much as the first bound allows -- every wave whole --
- * saves little more processor time for twice the memory; keeping a quarter
- * of it saves a twentieth (tools/perf/drills/abprod.sh). */
+ * Two bounds. Kept plus live blocks stay under the most held in this
+ * checkpoint interval or the last, so nothing is kept after two idle
+ * intervals. Kept blocks alone stay under CACHE_KEEP, about one wave on a
+ * busy node: that cuts page faults from 186/s to 36/s and CPU by a quarter
+ * for 6% more peak memory; more saves little (tools/perf/drills/abprod.sh). */
 
-/* The sizes kept are musl's own size classes, so that a block rounded up to
- * its class is the slot malloc would give that record anyway, and keeping one
- * costs nothing a live record of the class does not. musl's classes are units
- * of sixteen bytes, holding the block and a four-byte header; up to four
- * kilobytes, these. */
-static const uint16_t CLASS_UNITS[] = { 1,  2,  3,  4,  5,  6,  7,  8,   9,   10,  12,  15,  18,  20,
-                                        25, 31, 36, 42, 50, 63, 72, 84, 102, 127, 146, 170, 204, 255 };
+/* Kept sizes are musl's size classes, so a kept block is the slot malloc
+ * would give anyway. Classes are in units of 16 bytes including a 4-byte
+ * header; these are the ones up to 4 KB. */
+static const uint16_t CLASS_UNITS[] = {
+    1,  2,  3,  4,  5,  6,  7,  8,  9,   10,  12,  15,  18,  20,
+    25, 31, 36, 42, 50, 63, 72, 84, 102, 127, 146, 170, 204, 255
+};
 static constexpr size_t   CACHE_CLASSES = sizeof(CLASS_UNITS) / sizeof(CLASS_UNITS[0]);
 static constexpr size_t   CACHE_MAX     = 16u * 255u - 4u;
 static constexpr uint64_t CACHE_KEEP    = 256u * 1024u;
@@ -85,8 +70,7 @@ static size_t class_size(size_t cls)
     return 16u * CLASS_UNITS[cls] - 4u;
 }
 
-/* The class of an n-byte block, n at most CACHE_MAX, reckoned as musl's
- * allocator reckons it. */
+/* The class of an n-byte block (n <= CACHE_MAX), computed as musl does. */
 static size_t class_of(size_t n)
 {
     size_t units = (n + 3) >> 4;
@@ -123,7 +107,7 @@ static void *class_pop(size_t cls)
     return p;
 }
 
-/* Lets kept blocks go, round the classes, until what is kept fits `room`. */
+/* Frees kept blocks, round-robin over classes, until the cache fits `room`. */
 static void cache_fit(uint64_t room)
 {
     for (size_t tried = 0; g_cached > room && tried < CACHE_CLASSES;) {
@@ -138,8 +122,8 @@ static void cache_fit(uint64_t room)
     }
 }
 
-/* A block for a record of n bytes: a kept one of its class if there is one,
- * else malloc's, of the class's size so that it can be kept in turn. */
+/* A block for an n-byte record: a kept one of its class if any, else a new
+ * one of the class's size, so it can be kept later. */
 static void *block_take(size_t n)
 {
     bool   kept = g_cache_on && n <= CACHE_MAX;
@@ -151,8 +135,7 @@ static void *block_take(size_t n)
     g_held += size;
     if (g_held > g_most[0])
         g_most[0] = g_held;
-    /* A block from malloc raised what is held, and the kept ones may now be
-     * more than what the records took lately leaves room for. */
+    /* More is held now, so the cache may exceed its room. */
     cache_fit(cache_room());
     return p;
 }
@@ -173,8 +156,7 @@ static void block_give(void *p, size_t n)
     c->count++;
     g_cached += size;
 #if defined(RECORD_ASAN)
-    /* A record used after its release reads or writes a block nothing owns,
-     * and the sanitizer says so as it would for freed memory. */
+    /* Use after release then trips the sanitizer as freed memory would. */
     ASAN_POISON_MEMORY_REGION(p, size);
 #endif
 }
@@ -202,8 +184,8 @@ bool record_cache_use(bool on)
     return true;
 }
 
-/* Two lengths, then the two strings. Written and read with memcpy so the blob
- * needs no alignment of its own. */
+/* Each field: two lengths, then the two strings. Accessed with memcpy, so the
+ * blob needs no alignment. */
 static constexpr size_t FIELD_HEADER = 2 * sizeof(uint32_t);
 
 size_t record_footprint(const record *r)
@@ -285,9 +267,7 @@ void record_release(record *r)
     if (!r || --r->refs > 0)
         return;
 
-    /* The last reference is the acknowledgement: whether the record was
-     * delivered, dropped by a rule or discarded, the source may now count
-     * those bytes as settled. */
+    /* The last reference acknowledges the record, however it ended. */
     record_drop(r, true);
 }
 
@@ -296,11 +276,8 @@ void record_abandon(record *r)
     if (!r || --r->refs > 0)
         return;
 
-    /* Freed without settling: these bytes reached no destination and were not
-     * decided about, so the position must not move past them. A restart reads
-     * them again, which is the direction this agent errs in -- settling them
-     * would checkpoint as delivered what was counted as dropped, which is the
-     * one outcome the whole ring exists to prevent. */
+    /* Not acknowledged: acknowledging would checkpoint as delivered bytes that
+     * reached no destination. A restart reads them again instead. */
     record_drop(r, false);
 }
 
@@ -355,12 +332,9 @@ const char *log_severity_name(log_severity s)
     return "DEFAULT";
 }
 
-/* Compares len bytes case-insensitively against want, whose length the caller
- * has already established. */
-/* Whether s is `want` in any case. Every name it is asked about is lower case
- * letters only, and for those folding is setting one bit: a byte with bit 5
- * set is a lower-case letter exactly when the byte was that letter in either
- * case, and no other byte comes out as one. */
+/* Whether the len bytes at s spell `want` (len bytes of lower-case letters)
+ * in any case. Setting bit 5 folds a letter to lower case and turns no other
+ * byte into one. */
 static bool ieq(const char *s, size_t len, const char *want)
 {
     for (size_t i = 0; i < len; i++)
@@ -371,13 +345,8 @@ static bool ieq(const char *s, size_t len, const char *want)
 
 bool log_severity_parse(const char *s, size_t len, log_severity *out)
 {
-    /* Grouped by first letter, which is what SEV_BY_FIRST indexes. Every
-     * severity field of every record comes through here, and a linear walk of
-     * twenty-four entries -- each one a pointer chased to read its first
-     * character, and a strlen to compare against -- was near the top of the
-     * profile for what is one word of input. Order inside a run does not
-     * matter: the length settles all but "error" and "emerg", and the compare
-     * settles those. */
+    /* Grouped by first letter for SEV_BY_FIRST, as every record's severity
+     * passes through here. Order within a group does not matter. */
     static const struct {
         const char  *name; /* must be lower case */
         uint8_t      len;
@@ -402,13 +371,9 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         /* w */ { "warn", 4, LOG_SEV_WARN },          { "warning", 7, LOG_SEV_WARN },
     };
 
-    /* First letter -> the run of NAMES that can match it. Only the lower case
-     * half is filled because the letter is folded before the lookup; every
-     * other byte lands on a zero-length run and matches nothing, which is the
-     * answer for a value that is not a severity word at all.
-     *
-     * test_record.c walks NAMES and asserts this agrees with it, so the two
-     * cannot drift apart unnoticed. */
+    /* First letter -> its run in NAMES. Only lower case is filled, since the
+     * letter is folded first; any other byte gets an empty run. The unit test
+     * test_severity_vocabulary (test_source.c) parses every word in NAMES. */
     static const struct {
         uint8_t at, n;
     } SEV_BY_FIRST[256] = {
@@ -427,8 +392,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     if (!len)
         return false;
 
-    /* The table is lower case, so folding the first byte and indexing by it
-     * narrows twenty-four candidates to at most five. */
+    /* Folding the first byte narrows 24 candidates to at most five. */
     unsigned char c0 = (unsigned char)(*s | 0x20);
     for (size_t i = SEV_BY_FIRST[c0].at, e = i + SEV_BY_FIRST[c0].n; i < e; i++) {
         if (NAMES[i].len == len && ieq(s, len, NAMES[i].name)) {
@@ -451,10 +415,8 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         break;
     }
 
-    /* Numeric levels. Three conventions are common enough to be worth
-     * handling, and their ranges happen not to overlap: syslog's 0-7 (where 0
-     * is the *most* severe), bunyan/pino's 10-60, and Cloud Logging's
-     * hundreds. */
+    /* Numeric levels, three conventions that do not overlap: syslog's 0-7
+     * (0 most severe), bunyan/pino's 10-60, Cloud Logging's hundreds. */
     uint64_t n = 0;
     for (size_t i = 0; i < len; i++) {
         if (s[i] < '0' || s[i] > '9')

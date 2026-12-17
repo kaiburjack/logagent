@@ -4,14 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Deep enough for any configuration a human writes, shallow enough that a
- * malformed file cannot exhaust the stack through the flow parser. */
+/* Deep enough for any real config; shallow enough that a malformed file
+ * cannot exhaust the stack through the flow parser. */
 static constexpr int YAML_MAX_DEPTH = 32;
 
-/* A physical line, reduced to indentation plus content with comments and
- * trailing space already removed. Sequence entries are rewritten in place --
- * "- key: value" becomes a line at the column of "key" -- so that a map nested
- * in a sequence item parses through exactly the same code as any other map. */
+/* A physical line: indentation plus content, without comments or trailing
+ * space. "- key: value" is rewritten in place to a line at the column of
+ * "key", so a map in a sequence item parses like any other map. */
 typedef struct {
     const char *text;
     size_t      len;
@@ -119,8 +118,8 @@ static bool seq_push(yparser *p, yaml_node *seq, yaml_node *item, int line)
 
 /* -------------------------------------------------------- line scanner -- */
 
-/* Splits the document into lines, strips comments, and records indentation.
- * Comment stripping has to know about quotes: a '#' inside "a#b" is data. */
+/* Splits the document into lines, strips comments and records indentation.
+ * A '#' inside quotes, as in "a#b", is data. */
 static bool split_lines(yparser *p, const char *text, size_t len)
 {
     size_t cap = 16;
@@ -142,12 +141,11 @@ static bool split_lines(yparser *p, const char *text, size_t len)
             i++;
         size_t end = i;
         if (end > start && text[end - 1] == '\r')
-            end--; /* tolerate CRLF: config files travel through Windows */
+            end--; /* accept CRLF line ends */
         lineno++;
 
-        /* Indentation. A tab here is always a mistake, and guessing its width
-         * would produce a file that means something different from what its
-         * author is looking at. */
+        /* Indentation. A tab is refused: any width guessed for it could make
+         * the file mean something other than what its author sees. */
         size_t c = start;
         while (c < end && text[c] == ' ')
             c++;
@@ -157,8 +155,7 @@ static bool split_lines(yparser *p, const char *text, size_t len)
         }
         int indent = (int)(c - start);
 
-        /* Find the end of the content: an unquoted '#' at the start or after a
-         * space begins a comment. */
+        /* An unquoted '#' at the start or after a space begins a comment. */
         size_t stop   = end;
         bool   in_sq  = false;
         bool   in_dq  = false;
@@ -176,11 +173,8 @@ static bool split_lines(yparser *p, const char *text, size_t len)
                 else if (ch == '\'')
                     in_sq = false;
             } else {
-                /* A quoted scalar only starts where a scalar can start:
-                 * after structure or space. An apostrophe inside a plain
-                 * scalar (don't) is a literal character, and reading it as
-                 * an opener would swallow the rest of the line, trailing
-                 * comment and all. */
+                /* A quote opens a scalar only after structure or space. An
+                 * apostrophe inside a plain scalar (don't) is literal. */
                 char prev     = k == c ? '\0' : text[k - 1];
                 bool at_start = k == c || is_space(prev) || prev == ':' || prev == ',' ||
                                 prev == '[' || prev == '{' || prev == '-';
@@ -231,8 +225,7 @@ static void flow_skip_space(flow *f)
 }
 
 /* Copies a double-quoted scalar, decoding the escapes YAML shares with JSON.
- * \uXXXX is not supported: a config file has no need for it and a half-correct
- * surrogate implementation would be worse than a clear error. */
+ * \uXXXX is not supported; a config file does not need it. */
 static yaml_node *flow_dquote(flow *f)
 {
     yparser *p     = f->p;
@@ -268,13 +261,8 @@ static yaml_node *flow_dquote(flow *f)
                 case '\\': out[w++] = '\\'; break;
                 case '/': out[w++] = '/'; break;
                 case '0':
-                    /* A valid YAML escape that this parser cannot represent:
-                     * scalars are handed out as C strings, so a NUL in the
-                     * middle of one makes its recorded length and its
-                     * terminator describe different strings -- the same split
-                     * that makes a literal NUL in the document a refusal.
-                     * Found by fuzzing, which reached it through the escape
-                     * after the literal byte was closed off. */
+                    /* Valid YAML, but scalars are C strings: a NUL inside one
+                     * would make its length and its terminator disagree. */
                     fail(p, f->line, "\"\\0\" is not usable here: a scalar cannot contain a NUL");
                     return nullptr;
                 default:
@@ -497,8 +485,7 @@ static yaml_node *flow_value(flow *f, int depth)
     }
 }
 
-/* Parses one line's worth of value text: a flow collection, a quoted scalar or
- * a plain scalar running to the end of the line. */
+/* Parses a value on one line: a flow collection, quoted or plain scalar. */
 static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, int depth)
 {
     flow f = { .p = p, .s = s, .len = len, .i = 0, .line = line };
@@ -515,13 +502,13 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
     case '"': n = flow_dquote(&f); break;
     case '\'': n = flow_squote(&f); break;
     default: {
-        /* A plain scalar owns the rest of the line, commas and all, so that
-         * "message: hello, world" behaves the way it reads. */
+        /* A plain scalar runs to the end of the line, commas included:
+         * "message: hello, world". */
         size_t end = f.len;
         while (end > f.i && is_space(f.s[end - 1]))
             end--;
-        /* Read as text these would be a URL of "*loki" that -t accepts and
-         * the sink refuses to start with. */
+        /* Read as text, an alias would give a URL like "*loki" that -t
+         * accepts and the sink then refuses at startup. */
         if (end > f.i && (f.s[f.i] == '&' || f.s[f.i] == '*' || f.s[f.i] == '!')) {
             fail(p, line,
                  "anchors, aliases and tags are not supported; quote the value if it is literal");
@@ -548,9 +535,8 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
 
 /* -------------------------------------------------------- block parser -- */
 
-/* Finds the ':' that separates a key from its value: the first one that is
- * followed by a space or ends the line, skipping quoted regions and anything
- * inside a flow collection. Returns SIZE_MAX when the line is not a map entry. */
+/* Finds the ':' after a key: the first one followed by a space or the line's
+ * end, outside quotes and flow collections. SIZE_MAX if not a map entry. */
 static size_t key_colon(const char *s, size_t len)
 {
     bool in_sq = false, in_dq = false;
@@ -595,8 +581,8 @@ static bool is_seq_line(const yline *l)
 
 static yaml_node *parse_block(yparser *p, int indent, int depth);
 
-/* Reads the value that belongs to a key or a sequence dash: either the rest of
- * the current line, or the indented block that follows it. */
+/* Reads the value of a key or sequence dash: the rest of the line, or the
+ * indented block below it. */
 static yaml_node *parse_value_after(yparser *p, const char *rest, size_t rest_len, int line,
                                     int indent, int depth)
 {
@@ -691,9 +677,7 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
         if (!is_seq_line(l))
             break;
 
-        /* Skip the dash and the space after it. What remains is treated as a
-         * line starting at that column, so "- key: value" with more keys
-         * aligned under "key" parses as an ordinary nested map. */
+        /* Skip the dash and spaces; the rest is a line at that column. */
         size_t off = 1;
         while (off < l->len && is_space(l->text[off]))
             off++;
@@ -714,7 +698,7 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
 
         yaml_node *item;
         if (key_colon(rest, rest_len) != SIZE_MAX || is_seq_text(rest, rest_len)) {
-            /* Rewrite the line in place and let the block parsers handle it. */
+            /* Rewrite the line in place for the block parsers. */
             l->text   = rest;
             l->len    = rest_len;
             l->indent = col;
@@ -753,26 +737,16 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
     err->msg[0] = '\0';
     err->line   = 0;
 
-    /* A NUL anywhere in the document is a corrupt file, and one that is let
-     * through stops being harmless immediately: every scalar records both a
-     * length and a terminator, and from the NUL onwards those two disagree.
-     * map_put compares keys with strcmp while the binder reports unknown ones
-     * by length, so two keys differing only after a NUL are one key to the
-     * duplicate check and two to everything else -- which is a way to put a
-     * setting into a config that nothing will report as unrecognised.
-     *
-     * Found by fuzzing, which is the only way anybody was ever going to type
-     * this. */
-    /* A byte-order mark, which Windows editors add and which is invisible
-     * afterwards. Left in place it becomes part of the first key, so the whole
-     * first section is reported as an unrecognised setting whose name renders
-     * perfectly in the error message. The same concession the CRLF handling
-     * below makes, for the same journey. */
+    /* Skip a byte-order mark, which some editors add invisibly; left in, it
+     * would become part of the first key. */
     if (len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) {
         text += 3;
         len -= 3;
     }
 
+    /* Refuse a NUL: a scalar's length and terminator would disagree after it.
+     * map_put compares keys with strcmp while the binder reports unknown keys
+     * by length, so a setting could hide from the unknown-key check. */
     const char *nul = memchr(text, '\0', len);
     if (nul) {
         int line = 1;
@@ -793,8 +767,7 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
         return p.failed ? nullptr : empty;
     }
 
-    /* A leading "---" is common enough in Kubernetes manifests to accept, even
-     * though multiple documents are not supported. */
+    /* Accept a leading "---", common in Kubernetes manifests. */
     if (p.lines[0].len == 3 && memcmp(p.lines[0].text, "---", 3) == 0)
         p.pos = 1;
 

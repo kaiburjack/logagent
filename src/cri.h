@@ -7,21 +7,16 @@
  *                                   stream tag message
  *
  * The tag is F for a complete line and P for a partial one: the kubelet splits
- * anything longer than 16 KiB into several P records followed by a final F,
- * and reassembling those is not optional -- a stack trace or a long JSON line
- * arrives in pieces otherwise.
- *
- * The tag field is formally a comma-separated list whose first element is the
- * P/F indicator, so "F,foo" parses as a full line.
- */
+ * entries over 16 KiB into P records and a final F, which must be joined
+ * again. The tag is a comma-separated list whose first element is P or F, so
+ * "F,foo" is a full line. */
 #ifndef LOGAGENT_CRI_H
 #define LOGAGENT_CRI_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-/* A byte wide: this sits in `record`, whose size is the agent's memory
- * budget in miniature. See log_severity in record.h. */
+/* One byte: it sits in `record`. See log_severity in record.h. */
 typedef enum : uint8_t {
     LOG_STREAM_STDOUT = 0,
     LOG_STREAM_STDERR = 1,
@@ -37,10 +32,8 @@ typedef struct {
     size_t      msg_len;
 } cri_line;
 
-/* Parses one line with the trailing newline already removed. Returns false if
- * the line does not match the format, in which case *out is untouched; the
- * caller decides what to do with unparseable bytes (logagent ships them as-is
- * rather than dropping log data). */
+/* Parses one line without its newline. False, *out untouched, when the line
+ * is not in this format; the caller then ships it as it is. */
 bool cri_parse(const char *line, size_t len, cri_line *out);
 
 #endif /* LOGAGENT_CRI_H */

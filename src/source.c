@@ -24,10 +24,8 @@ static bool prev_slash(const char *path, size_t from, size_t *out)
 
 void pod_identity_free(pod_identity *id)
 {
-    /* The four strings live in one block that namespace_ heads -- see
-     * source_parse_path, the only producer of an identity this is called
-     * on. Everything else builds identities out of borrowed strings and
-     * never frees them. */
+    /* One block headed by namespace_, from source_parse_path; identities of
+     * borrowed strings never come here. */
     free(id->namespace_);
     id->namespace_ = nullptr;
     id->pod        = nullptr;
@@ -65,9 +63,8 @@ bool source_parse_path(const char *path, pod_identity *out)
     if (poddir_start >= container_slash)
         return false;
 
-    /* Namespaces and pod names are DNS labels and cannot contain '_', while
-     * the UID is a UUID, so the first and last underscores delimit the pod
-     * name unambiguously even though the pod name may not. */
+    /* Namespaces and pod names are DNS labels without '_', and the UID is a
+     * UUID, so the first and last underscores delimit the pod name. */
     size_t first_us = 0, last_us = 0;
     bool   have_first = false, have_last = false;
     for (size_t i = poddir_start; i < container_slash; i++) {
@@ -89,10 +86,8 @@ bool source_parse_path(const char *path, pod_identity *out)
     if (last_us <= first_us + 1)                 /* empty pod name */
         return false;
 
-    /* One block for all four: they are born together from one path and die
-     * together in pod_identity_free, and separate blocks per tracked file
-     * add up to a real share of what the agent keeps live at rest.
-     * namespace_ heads the block; the other three point into it. */
+    /* One block for all four, headed by namespace_: separate blocks per file
+     * add up at rest. */
     size_t ns_n  = first_us - poddir_start;
     size_t pod_n = last_us - (first_us + 1);
     size_t uid_n = container_slash - (last_us + 1);
@@ -149,8 +144,7 @@ static uint32_t next_serial(void)
 
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
 {
-    /* The path rides in the struct's own block: it is set once here and
-     * lives exactly as long as the source. */
+    /* The path lives in the struct's own block, as long as the source. */
     size_t  path_n = strlen(path) + 1;
     source *src    = calloc(1, sizeof(*src) + path_n);
     if (!src)
@@ -158,15 +152,13 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
     src->path = (char *)(src + 1);
     memcpy(src->path, path, path_n);
 
-    /* No ring yet: source_track makes one for the first record. Most of the
-     * containers on a node say nothing for minutes at a time, and a file that
-     * has nothing in flight has nothing to keep a ring for. */
+    /* No ring until source_track's first record: most containers are quiet
+     * for minutes at a time. */
     src->ring_max = round_up_pow2(ring_cap);
 
-    /* A path that says no pod is still tracked: shipping a log without pod
-     * metadata beats dropping it. Not said here: a rotated file's name says
-     * none, and the caller gives it the identity of the log it was before
-     * deciding whether there is anything to say (watcher.c). */
+    /* A path naming no pod is still tracked: a log without pod metadata beats
+     * none. Not logged here: a rotated file's name names no pod, and the
+     * caller first gives it its log's identity (watcher.c). */
     (void)source_parse_path(path, &src->pod);
 
     src->dev    = dev;
@@ -192,15 +184,9 @@ void source_label_values(const source *src, const char *out[SOURCE_LABEL_COUNT])
     out[0] = src->pod.namespace_;
     out[1] = src->pod.pod;
     out[2] = src->pod.container;
-    /* "unknown" rather than an absent label: a pod with no application label
-     * and a pod the cache has not seen are the same thing to a dashboard, and
-     * a series that sometimes has the label and sometimes does not is worse
-     * than one that always says so. */
-    /* Content, not just the pointer. A label that is present but empty is
-     * deliberately treated as carried when it is resolved -- a workload that
-     * set app="" said something -- but app="" is not a value Prometheus keeps:
-     * it drops the label, and the series silently changes shape. The Loki sink
-     * guards the same hazard the same way. */
+    /* "unknown" rather than no label, so a series keeps its shape. An empty
+     * value too: Prometheus drops an empty label (the Loki sink does the
+     * same). */
     out[3] = (src->workload[WL_APP] && src->workload[WL_APP][0]) ? src->workload[WL_APP]
                                                                  : "unknown";
 }
@@ -220,8 +206,7 @@ metric *source_metric(source *src, unsigned slot, metric_family *family, const c
     uint32_t epoch = metrics_epoch();
 
     if (!src->series) {
-        /* Without the table every call looks its series up, which is slower
-         * and no less right. */
+        /* Without the table each call looks up its series: slower, correct. */
         src->series = calloc(SOURCE_SERIES, sizeof(*src->series));
     } else if (src->series_serial != src->serial || src->series_epoch != epoch) {
         memset(src->series, 0, SOURCE_SERIES * sizeof(*src->series));
@@ -254,8 +239,7 @@ metric *source_metric(source *src, unsigned slot, metric_family *family, const c
 
 bool source_series_claim(source *src, unsigned who)
 {
-    /* A serial is never zero, which is what a file that has claimed nothing
-     * holds. */
+    /* A serial is never 0, which a file that claimed nothing holds. */
     uint32_t epoch = metrics_epoch();
     if (src->series_claimed[who] == src->serial && src->series_claimed_epoch[who] == epoch)
         return false;
@@ -303,17 +287,10 @@ void source_set_ring_max(source *src, uint32_t ring_cap)
     src->ring_max = round_up_pow2(ring_cap);
 }
 
-/* Doubles the ring, rehoming what is in flight -- or makes the first one, of
- * SOURCE_RING_MIN slots, for a file that has none.
- *
- * The index is `seq & (cap - 1)`, so changing the capacity changes where every
- * live entry belongs: they have to be copied to their new slots rather than
- * the block merely reallocated. There are exactly ring_cap of them when this
- * runs, which is what makes it a straight walk from head to tail.
- *
- * False when the ceiling is reached or memory is not there. Both mean the same
- * thing to the caller -- wait -- and waiting is free: the entry has not been
- * consumed and the tailer will present the same bytes again. */
+/* Doubles the ring, or makes the first (SOURCE_RING_MIN slots). Slots are
+ * `seq & (cap - 1)`, so live entries are copied to their new slots, not
+ * realloc'd. False at the ceiling or without memory: the caller waits, which
+ * is free, as the tailer presents the same bytes again. */
 static bool grow_ring(source *src)
 {
     if (src->ring_cap >= src->ring_max)
@@ -340,10 +317,7 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     if (source_ring_full(src))
         return false;
 
-    /* Full, but not at the ceiling yet: take the growth rather than the
-     * pause. Reading stops when a file has ring_max records unacknowledged,
-     * which is what the setting means; it should not stop because the ring
-     * started small. */
+    /* Full below the ceiling: grow. Reading stops only at ring_max. */
     if (source_inflight(src) >= src->ring_cap && !grow_ring(src))
         return false;
 
@@ -412,23 +386,15 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
     if (!meta || !meta->label || !fallbacks)
         return;
 
-    /* All three dimensions share one generation: they come from the same pod's
-     * labels in the same cache, so there is no state in which one of them is
-     * stale and the others are not. The configuration generation is part of
-     * the key as well, because which labels to look at is a setting -- and a
-     * reload that changes enrich.workload has to reach files already open. */
+    /* One generation for all dimensions (same pod, same cache), plus the
+     * config generation, so a reload of enrich.workload reaches open files. */
     uint32_t gen = meta->generation ? meta->generation(meta->ud) : 1;
     if (src->workload_gen == gen && src->workload_cfg_gen == cfg_gen)
         return;
 
-    /* "The cache cannot answer" is not "the pod carries no such label". A pod
-     * that has been deleted -- a rollout, an eviction, a cache that has been
-     * trimmed -- returns nullptr for every name, and overwriting a resolved
-     * identity with that would strip the labels from records this file has
-     * already produced and that are still queued: a record holds a pointer to
-     * its source, not a copy of what it was called. A log file belongs to one
-     * pod for its whole life, so the last identity the cache gave is still the
-     * right one after the pod object is gone. */
+    /* A pod the cache does not know (deleted, or trimmed) is not one
+     * without the label: clearing would strip queued records, which point at
+     * their source. A file has one pod for life, so the last result holds. */
     if (meta->known && !meta->known(meta->ud, &src->pod))
         return;
 
@@ -439,29 +405,21 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
         const label_fallbacks *f = &fallbacks[d];
         const char            *v = nullptr;
 
-        /* First label this pod actually carries. A label present but empty
-         * counts as carried: a workload that set app="" said something, even
-         * if what it said is not useful, and falling through to the next name
-         * would report a different application than its own manifest names. */
+        /* First label the pod carries. An empty one counts: the next name
+         * would report an application the manifest does not name. */
         for (uint32_t i = 0; i < f->count && !v; i++)
             v = meta->label(meta->ud, &src->pod, f->labels[i]);
 
-        /* A failed copy leaves this dimension holding what it had, and the
-         * generation above is already stamped, so nothing asks again until
-         * the pod's labels change. One dimension of one file reads stale
-         * rather than empty, which is the better of the two on a node that
-         * has just run out of memory. */
+        /* A failed copy keeps the old value until the labels change: stale
+         * beats empty when memory runs out. */
         (void)source_set_workload(src, (workload_dim)d, v);
     }
 }
 
-/* A value as it travels, written at `out` with its terminator: no more than
- * POD_FIELD_VALUE_MAX bytes of it, cut between characters, and every byte
- * that is not UTF-8, every control character and every U+FFFD an
- * underscore. A label's value has none of those; an annotation's is
- * whatever somebody wrote, and a sink that sends one of them as a Loki
- * label has the whole push refused. Returns its length, which is never
- * more than the bytes read. */
+/* Writes `v` cleaned and terminated at `out`: at most POD_FIELD_VALUE_MAX
+ * bytes, cut between characters, with invalid UTF-8, control characters and
+ * U+FFFD as '_'. An annotation can hold anything, and one bad Loki label
+ * fails a whole push. Returns the length, never more than strlen(v). */
 static size_t clean_value(char *out, const char *v)
 {
     size_t len      = strlen(v);
@@ -486,9 +444,8 @@ static size_t clean_value(char *out, const char *v)
     return (size_t)(out - to);
 }
 
-/* A file's fields as they are being put together: the pairs, and where each
- * is. As large as they can be, and on the stack -- nearly every time they
- * come out as what the file has already, and then nothing is allocated. */
+/* A file's fields being built, at full size on the stack: they nearly always
+ * equal what the file has, and then nothing is allocated. */
 typedef struct {
     char     pairs[POD_FIELDS_MAX * (RECORD_PLAIN_MAX + 1 + POD_FIELD_VALUE_MAX + 1)];
     size_t   len;
@@ -498,9 +455,8 @@ typedef struct {
     uint8_t  nlen[POD_FIELDS_MAX];
 } field_set;
 
-/* One more pair, its value cleaned on the way in when it is not one a file
- * already carries. A name longer than a field's may be is no field: the
- * configuration takes none, so there is none to leave out. */
+/* Adds a pair, cleaning the value unless the file already has it. Names too
+ * long for a field are skipped; the configuration accepts none. */
 static void field_set_add(field_set *fs, const char *name, const char *value, bool clean)
 {
     size_t nl = strlen(name);
@@ -522,8 +478,7 @@ static void field_set_add(field_set *fs, const char *name, const char *value, bo
     fs->count++;
 }
 
-/* Makes them the file's. False when they differ from what it has and there
- * is no memory for them: the file then says what it said. */
+/* Installs them. False if they differ and memory is short: the old stay. */
 static bool field_set_install(source *src, const field_set *fs)
 {
     if (fs->count == src->field_count && fs->len == src->fields_len &&
@@ -552,8 +507,7 @@ static bool field_set_install(source *src, const field_set *fs)
 void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_field *fields,
                            uint32_t count, uint32_t cfg_gen)
 {
-    /* Nearly every agent, and every record of it: no fields are configured
-     * and the file has none. */
+    /* The common case: no fields configured, none on the file. */
     if (count == 0 && !src->fields)
         return;
     if (count && (!meta || !meta->label))
@@ -567,11 +521,9 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
     fs.len   = 0;
     fs.count = 0;
 
-    /* As for the workload: a pod the cache cannot answer for is not a pod
-     * with no such label, and the file keeps what it was last told -- of
-     * the fields there still are. One a reload took out of the
-     * configuration is not the file's any more, whoever can be asked: a
-     * name given to something else since would be on its records twice. */
+    /* As for the workload, a pod the cache does not know keeps its
+     * fields, but only those still configured: a removed name may since have
+     * been given to something else, and would appear twice. */
     if (count && meta->known && !meta->known(meta->ud, &src->pod)) {
         if (!src->fields || src->fields_cfg_gen == cfg_gen)
             return;
@@ -583,8 +535,7 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
                     field_set_add(&fs, name, value, false);
                     break;
                 }
-        /* The pod is asked again at the next record; the configuration has
-         * been heard. */
+        /* The pod is asked again next record; the config change is applied. */
         if (field_set_install(src, &fs))
             src->fields_cfg_gen = cfg_gen;
         return;
@@ -604,23 +555,17 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
         if (v && *v)
             field_set_add(&fs, f->name, v, true);
     }
-    /* Not stamped when there was no memory for them: the next record asks
-     * again, and until one is answered the file says what it said. */
+    /* Not stamped without memory: the next record tries again. */
     if (!field_set_install(src, &fs))
         return;
     src->fields_gen     = gen;
     src->fields_cfg_gen = cfg_gen;
 }
 
-/* The ring grows to what a sink outage needs and would otherwise keep that
- * capacity for the life of the file: after one deep queue, every busy file
- * holds an inflight_per_file-sized ring, allocated at the heap's worst
- * moment and pinning its pages against malloc_trim long after the queue has
- * drained. So an empty ring decays -- to twice the deepest it actually ran
- * since it last drained dry, never below where a ring starts. Steady flow
- * pays nothing: the ring is already no larger than twice its need, and the
- * decay right after the drain itself is a no-op because that cycle's
- * high-water is the outage's. The shrink lands one quiet cycle later. */
+/* A ring grown for a sink outage would keep that size for the file's life,
+ * pinning pages against malloc_trim. So an empty ring shrinks to twice the
+ * deepest it ran since it last drained, at least SOURCE_RING_MIN. Steady flow
+ * pays nothing; after an outage the shrink comes one quiet cycle later. */
 static void ring_decay(source *src)
 {
     uint32_t want = round_up_pow2(2 * src->ring_hw);
@@ -642,9 +587,8 @@ static void ring_decay(source *src)
 
 void source_ack(source *src, uint64_t seq)
 {
-    /* Sequences below the head belong to a window that was already reaped, or
-     * discarded by a seek after truncation. Ignoring them keeps late
-     * acknowledgements harmless. */
+    /* Outside the window (reaped, or discarded by a seek): a harmless late
+     * acknowledgement. */
     if (seq < src->ring_head || seq >= src->ring_tail)
         return;
 
@@ -678,11 +622,8 @@ void source_rest(source *src)
         src->ring_rested = true;
         return;
     }
-    /* Nothing in flight and nothing new for a whole interval: the file is at
-     * rest, and gives back what it holds only for records -- the ring, the
-     * table of series its lines are counted in, and whichever of its buffers
-     * are empty. A line begun and not yet ended, or a group still open, is in
-     * a buffer that is not empty and stays. */
+    /* At rest for a whole interval: free the ring, the series table and the
+     * empty buffers. A buffer holding an open line or group stays. */
     free(src->ring);
     src->ring     = nullptr;
     src->ring_cap = 0;
@@ -700,8 +641,7 @@ void source_rest(source *src)
 
 void source_seek(source *src, uint64_t offset)
 {
-    /* Reads say where they read from: the descriptor's own position is
-     * not used. */
+    /* Reads give their offset; the descriptor's position is unused. */
     src->read_offset = offset;
     src->guard_len   = 0;
     src->safe_offset = offset;
@@ -709,9 +649,7 @@ void source_seek(source *src, uint64_t offset)
     src->maybe_more  = true;
 
     buf_reset(&src->pending);
-    /* And the memory of an over-long line whose tail was being thrown away:
-     * after a truncation there is no such line any more, and leaving this set
-     * discards the first real line of the new content instead. */
+    /* Left set, this would discard the first line of the new content. */
     src->skipping = false;
     for (int pi = 0; pi < 2; pi++) {
         buf_reset(&src->partial[pi]);
@@ -720,13 +658,11 @@ void source_seek(source *src, uint64_t offset)
     }
     src->settle_owed = 0;
 
-    /* A multiline group spans offsets that no longer mean anything after a
-     * seek, so it goes too. */
+    /* A group's offsets mean nothing after a seek. */
     buf_reset(&src->joined);
     src->join_active = false;
     src->join_lines  = 0;
 
-    /* Everything still in flight refers to offsets in the pre-seek file, so
-     * retire the whole window; those acknowledgements become no-ops. */
+    /* Retire the window: its acknowledgements refer to old offsets. */
     src->ring_head = src->ring_tail;
 }

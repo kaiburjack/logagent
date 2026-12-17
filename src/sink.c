@@ -15,8 +15,7 @@ static metric *series(const char *family_name, metric_kind kind, const char *hel
     return metrics_series(metrics_define(family_name, kind, help, "sink"), sink_name);
 }
 
-/* The submitted counter's severity spellings; the pipeline's record counters
- * use the same ones, so the two families sum against each other. */
+/* Level labels, the same as the pipeline's record counters use. */
 static const char *level_of(log_severity sev)
 {
     switch (sev) {
@@ -32,7 +31,7 @@ static const char *level_of(log_severity sev)
     return "unknown";
 }
 
-/* The drop counter's reason spellings, in enum order. */
+/* Kind labels of the error counter, in enum order. */
 static const char *kind_of(sink_error_kind kind)
 {
     switch (kind) {
@@ -52,7 +51,7 @@ static const char *kind_of(sink_error_kind kind)
     return "unknown";
 }
 
-/* The wait counter's cause spellings: its own three, then the kinds. */
+/* Cause labels of the wait counter: its own three, then the error kinds. */
 static const char *cause_of(unsigned waits)
 {
     switch (waits) {
@@ -87,7 +86,7 @@ sink_error_kind sink_error_of_status(int http_status)
         return SINK_ERR_THROTTLED;
     if (http_status >= 500)
         return SINK_ERR_SERVER;
-    /* A success counted as a failure is one whose body was the trouble. */
+    /* A 2xx counted as a failure had an unusable body. */
     if (http_status >= 200 && http_status < 300)
         return SINK_ERR_ANSWER;
     return SINK_ERR_REJECTED;
@@ -110,8 +109,7 @@ sink_error_kind sink_error_of_grpc(int code)
     case GRPC_DATA_LOSS:
         return SINK_ERR_SERVER;
     case GRPC_OK:
-        /* A success counted as a failure is one whose message was the
-         * trouble. */
+        /* OK counted as a failure had an unusable message. */
         return SINK_ERR_ANSWER;
     default:
         return SINK_ERR_REJECTED;
@@ -142,10 +140,8 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     if (!rqueue_init(&s->q, cap, max_bytes))
         return false;
 
-    /* Every level resolved now, like the drop reasons below: a series
-     * resolved on first use is one the table may be full for by then --
-     * workload metrics under pod churn fill it -- and a slot left null is a
-     * count that never starts and a lookup that runs on every record. */
+    /* Every level resolved now: by first use the table may be full (pod
+     * churn), leaving a count that never starts. */
     metric_family *submitted = metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
                                                "Records accepted into a sink queue.",
                                                (const char *[]){ "sink", "level" }, 2);
@@ -162,10 +158,8 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                "unknown.",
                s->name);
 
-    /* Every reason resolved now rather than on first use, so a sink exposes
-     * all of its zeroes from its first scrape: a rate() or increase() over a
-     * series that appears only when something is lost begins with the loss
-     * itself rather than with the rise to it. */
+    /* Every reason resolved now, so all show zero from the first scrape: a
+     * series that first appears with a loss hides that loss from rate(). */
     metric_family *dropped = metrics_definev("logagent_sink_dropped_total", METRIC_COUNTER,
                                              "Records discarded without delivery.",
                                              (const char *[]){ "sink", "reason" }, 2);
@@ -220,7 +214,7 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                             "Requests refused as too large, by the destination or by something "
                             "on the way to it, whose records went again in smaller requests.",
                             s->name);
-    /* Every cause from the start, at zero, as the kinds above are. */
+    /* Every cause from the start, at zero, as above. */
     metric_family *wait = metrics_definev(
         "logagent_sink_wait_ms_total", METRIC_COUNTER,
         "Milliseconds a sink held undelivered records, by what it waited for. batch: a batch to "
@@ -262,7 +256,7 @@ bool sink_submit(sink *s, record *r)
     return true;
 }
 
-/* How often a refusal is said in full: see sink_refused(). */
+/* How often a refusal is logged in full: see sink_refused(). */
 static constexpr uint64_t SINK_REFUSALS_EVERY_MS = 60000;
 
 static void refusals_told(sink *s)
@@ -297,17 +291,14 @@ unsigned sink_waits(const sink *s)
     unsigned on = s->vt->waits ? s->vt->waits(s) : (unsigned)SINK_WAIT_NOTHING;
     if (on >= SINK_WAITS)
         on = (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_LOCAL;
-    /* What is queued and not in hand yet is waiting for its batch. */
+    /* Queued records not yet in hand wait for their batch. */
     if (on == SINK_WAIT_NOTHING && !rqueue_empty(&s->q))
         on = SINK_WAIT_BATCH;
     return on;
 }
 
-/* Counts the time since the sink was last looked at: under what it was
- * waiting for then, and as time its queue was full if it was full then or is
- * now. A queue found full was filled since the last look, by a reading that
- * stopped there; under load the two are a loop's turn apart, and at rest a
- * second, which is how far off this can be. */
+/* Counts the time since the last look under the cause then found, and as
+ * full time if the queue was full then or is now. */
 static void wait_count(sink *s, uint64_t now_ms)
 {
     if (s->wait.lane || s->wait.kin)
@@ -317,7 +308,7 @@ static void wait_count(sink *s, uint64_t now_ms)
         s->wait.at_ms  = now_ms;
         return;
     }
-    /* The loop's time is a turn old where the sampler's is the clock's. */
+    /* The loop's now_ms can be a turn older than the sampler's. */
     if (now_ms <= s->wait.at_ms)
         return;
     uint64_t took = now_ms - s->wait.at_ms;
@@ -328,7 +319,7 @@ static void wait_count(sink *s, uint64_t now_ms)
     s->wait.at_ms = now_ms;
 }
 
-/* What is found now, for the next count. */
+/* Records the current state for the next count. */
 static void wait_look(sink *s)
 {
     if (s->wait.lane || s->wait.kin)
@@ -341,8 +332,7 @@ static void wait_look(sink *s)
 
 bool sink_tick(sink *s, uint64_t now_ms)
 {
-    /* The count of a spell that has ended, which no full line is coming to
-     * carry. */
+    /* A run of refusals ended: no full line will come to log its count. */
     if (s->refused.pushes && now_ms - s->refused.said_ms >= SINK_REFUSALS_EVERY_MS)
         refusals_told(s);
     wait_count(s, now_ms);
@@ -440,7 +430,7 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
     }
     uint32_t held;
     if (s->vt->oldest && s->vt->oldest(s, &held)) {
-        /* By difference: the stamps are milliseconds cut to 32 bits. */
+        /* By difference: the stamps are milliseconds truncated to 32 bits. */
         if (!any || (int32_t)(held - *read_ms) < 0)
             *read_ms = held;
         any = true;
@@ -450,8 +440,7 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
 
 void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
 {
-    /* A sink waiting out a long retry is not ticked for as long: its time
-     * is counted here, once a second, and not in one step when it ends. */
+    /* A sink in a long retry is not ticked: count its time here, per second. */
     wait_count(s, now_ms);
     wait_look(s);
 
@@ -462,9 +451,8 @@ void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
     g->records += records;
     g->bytes += bytes;
 
-    /* What an alert about late logs reads: a destination that is down, or
-     * slow, or refusing a batch it keeps being sent, holds what it was given,
-     * and this is how long the oldest of it has been held. */
+    /* What a late-logs alert reads: how long the oldest record has been held
+     * by a destination that is down, slow or refusing. */
     uint32_t oldest;
     uint32_t waited = sink_oldest(s, &oldest) ? (uint32_t)now_ms - oldest : 0;
     if (waited > g->waited_ms)
@@ -491,10 +479,8 @@ void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t
     if (!counts)
         return;
 
-    /* The others' state, which the one that counts takes with its own until
-     * the next sample: a second, as far off as a look ever is. One the
-     * others' time was counted by until now counts from here, its own time
-     * having been the one in force's. */
+    /* The others' state, which the counting sink adds to its own until the
+     * next sample. A sink that was kin until now restarts its count here. */
     unsigned on   = SINK_WAIT_NOTHING;
     bool     full = false;
     for (unsigned i = 0; i < n; i++) {
@@ -525,10 +511,10 @@ void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t
 uint32_t sink_pass_queue(sink *from, sink *to)
 {
     uint32_t moved = 0;
-    /* Pushed before it is popped: a push that does not fit leaves the
-     * record where it was, with its reference. Not through sink_submit: it
-     * was counted as submitted under this name already. */
-    for (record *r = rqueue_peek(&from->q); r && rqueue_push(&to->q, r); r = rqueue_peek(&from->q)) {
+    /* Push before pop: a push that does not fit leaves the record in place.
+     * Not sink_submit: it was counted as submitted already. */
+    for (record *r = rqueue_peek(&from->q); r && rqueue_push(&to->q, r);
+         r = rqueue_peek(&from->q)) {
         (void)rqueue_pop(&from->q);
         moved++;
     }
@@ -556,23 +542,20 @@ typedef struct {
 
 static void put_down_one(sink *s, record *r, put_down_tally *t)
 {
-    /* Straight into the queue rather than through sink_submit: it was
-     * counted as submitted under this name when the pipeline gave it to
-     * this sink, and it is the same submission still. */
+    /* Not sink_submit: it was counted as submitted under this name already. */
     if (s->leaving.to && rqueue_push(&s->leaving.to->q, r)) {
         t->handed++;
         return;
     }
     if (s->leaving.settle) {
-        /* Settled, not abandoned: abandoned, the record's position would
-         * never move again while the agent runs, and nor would its file's. */
+        /* Settled, not abandoned: an abandoned record's position, and its
+         * file's, would never move again while the agent runs. */
         record_release(r);
         t->settled++;
         return;
     }
-    /* Abandoned, not released: these reached nothing, and releasing a
-     * record is acknowledging it -- the position would move past lines
-     * nobody has. */
+    /* Abandoned, not released: releasing acknowledges, and the position
+     * would move past lines nobody received. */
     record_abandon(r);
     t->abandoned++;
 }
@@ -602,7 +585,7 @@ void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where)
 
 void sink_put_down_all(sink *s)
 {
-    /* What is in hand first: it was read before anything still queued. */
+    /* In hand first: it was read before anything queued. */
     if (s->vt->put_down)
         s->vt->put_down(s);
     put_down_tally t = { 0 };

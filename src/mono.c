@@ -14,7 +14,7 @@ static uint64_t kernel_ms(void)
 
 static bool     g_stopped; /* reads g_at until moved */
 static uint64_t g_at;
-static uint64_t g_ahead; /* running: how far ahead of the kernel's it is */
+static uint64_t g_ahead; /* offset over the kernel's clock while running */
 
 uint64_t now_mono_ms(void)
 {

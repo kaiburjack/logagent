@@ -38,9 +38,9 @@ static bool              g_running;
 static int               g_wake[2] = { -1, -1 };
 static unsigned          g_pending; /* asked and not yet handed to g_done */
 
-/* The thread's stack: getaddrinfo and the C library's DNS code under it keep
- * a few kilobytes of buffers there; a sanitizer's frames are larger. Only
- * what is touched is resident. */
+/* The thread's stack: getaddrinfo and the C library's DNS code keep a few KB
+ * of buffers there, and sanitizer frames are larger. Only touched pages are
+ * resident. */
 static constexpr size_t STACK = 512u * 1024u;
 
 static void lookup(const request *rq, resolver_answer *out)
@@ -98,16 +98,16 @@ static void *run(void *arg)
 
         pthread_mutex_lock(&g_mu);
         g_busy = false;
-        /* There is room: an answer is made only for a request taken, and the
-         * loop has no more than RESOLVER_PENDING_MAX of those out. */
+        /* There is room: a result exists only for a request taken, and
+         * the loop has at most RESOLVER_PENDING_MAX of those out. */
         g_ans[(g_ans_head + g_ans_count) % RESOLVER_PENDING_MAX] = a;
         g_ans_count++;
         bool stop = g_stop;
         pthread_mutex_unlock(&g_mu);
         if (stop)
             return nullptr;
-        /* A full pipe has bytes in it already, and the loop takes every
-         * answer there is each time it reads. */
+        /* A full pipe already has bytes in it, and the loop takes every
+         * result each time it reads. */
         unsigned char one = 1;
         ssize_t       n;
         do
@@ -220,9 +220,9 @@ void resolver_stop(void)
     bool busy = g_busy;
     pthread_cond_signal(&g_work);
     pthread_mutex_unlock(&g_mu);
-    /* Inside getaddrinfo it stays for as long as the resolver takes, and is
-     * left to end with the process; it finds the stop when it comes out, and
-     * writes nothing more. Otherwise it is on its way out now. */
+    /* A thread inside getaddrinfo stays there as long as the resolver takes
+     * and is left to end with the process; it sees the stop when it returns
+     * and writes nothing more. Otherwise it is exiting now. */
     if (busy)
         pthread_detach(g_thread);
     else

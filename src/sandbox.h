@@ -1,31 +1,28 @@
 /* sandbox.h -- what the process may still do once it has started.
  *
- * Applied once, after everything the process sets up at startup exists --
- * the configuration read, the position file open, every sink built, every
- * listener bound, the files under the pods directory adopted -- and before
- * the event loop runs. Neither layer can be undone, and both cover the whole
- * process: it is single-threaded and never starts another.
+ * Applied once, after startup set everything up (configuration read,
+ * position file open, sinks built, listeners bound, files under the pods
+ * directory adopted) and before the event loop runs. Neither layer can be
+ * undone. Both cover every thread: the one started later
+ * (sandbox_on_confined) inherits Landlock, and the seccomp filter is synced
+ * to all threads.
  *
- *   - **Landlock** (best effort: what the kernel's ABI offers). Every file
- *     system right is handled, so anything no rule grants is refused: the
- *     pods directory is read-only, the checkpoint's directory is the one
- *     place files are written, the files read again at run time (the
- *     configuration, secrets and trust anchors, the resolver's files) are
- *     readable where they live, and nothing anywhere may be executed. TCP
- *     bind is handled with no port granted (ABI >= 4): every listener is
- *     bound before. Abstract unix sockets and signals are scoped to the
- *     process (ABI >= 6).
- *   - **seccomp**: a filter that refuses, with EPERM, the calls the agent
- *     never makes once it runs -- starting a program, a process or a thread,
- *     listening, ptrace and its relatives, new namespaces, io_uring, BPF,
- *     perf events, userfaultfd, the kernel keyring, MPTCP sockets -- and any
- *     call made through another architecture's calling convention.
+ *   - Landlock (as far as the kernel's ABI goes). Every file system right is
+ *     handled, so only what a rule grants is allowed: the pods directory is
+ *     read-only, the checkpoint's directory is the only place written, files
+ *     read again at run time (configuration, secrets, trust anchors, resolver
+ *     files) are readable, and nothing may be executed. TCP bind is handled
+ *     with no port granted (ABI >= 4): listeners are bound before. Abstract
+ *     unix sockets and signals are scoped to the process (ABI >= 6).
+ *   - seccomp: refuses with EPERM what the agent never calls once running
+ *     (starting a program, process or thread, listen, ptrace and relatives,
+ *     new namespaces, io_uring, BPF, perf events, userfaultfd, the keyring,
+ *     MPTCP sockets) and any call through another architecture's convention.
  *
- * A layer the kernel or the container runtime does not offer is skipped with
- * a warning; anything else that goes wrong stops the process before it runs.
- * docs/config.md, "Sandbox", lists the rules. When the agent starts opening a
- * new kind of file after startup, add it to sandbox_policy_from_config and to
- * that list.
+ * A layer the kernel or runtime does not offer is skipped with a warning;
+ * any other failure stops the process. docs/config.md, "Sandbox", lists the
+ * rules. A new kind of file opened after startup needs a rule in
+ * sandbox_policy_from_config and a line in that list.
  */
 #ifndef LOGAGENT_SANDBOX_H
 #define LOGAGENT_SANDBOX_H
@@ -64,34 +61,28 @@ typedef struct {
  * path is taken from the working directory. */
 void sandbox_policy_add(sandbox_policy *p, const char *path, uint32_t access, bool required);
 
-/* The directory reading `file` again at any later time goes through that
- * outlasts a mounted Secret's or ConfigMap's updates. Kubelet replaces their
- * files by swapping a "..data" symlink to a new directory beside them, so
- * this is the directory the file is named in -- or, for an item with a path
- * of its own (es/password, named through es -> ..data/es), the mount the
- * link is in. A relative path is taken from the working directory; false if
- * it does not fit. */
+/* The directory on `file`'s path that survives updates of a mounted Secret
+ * or ConfigMap. Kubelet updates them by swapping a "..data" symlink to a new
+ * directory, so this is the file's directory, or for an item with its own
+ * path (es/password via es -> ..data/es) the mount holding the link. A
+ * relative path is taken from the working directory; false if too long. */
 bool sandbox_lasting_dir(const char *file, char out[PATH_MAX]);
 
-/* Adds what reading `file` again at any later time needs: a rule on its
- * lasting directory, and also on the one its current target is in when that
- * is somewhere else. */
+/* Adds what rereading `file` later needs: a rule on its lasting directory,
+ * and on its current target's directory when that is elsewhere. */
 void sandbox_policy_add_file(sandbox_policy *p, const char *file);
 
-/* The policy the effective configuration needs: the agent's, or the control
- * plane's. config_path is the file read on a reload. */
+/* The policy for the configuration, agent or control plane. config_path is
+ * the file reread on a reload. */
 void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *config_path,
                                 bool control_plane);
 
 void sandbox_policy_free(sandbox_policy *p);
 
-/* Whether a policy already grants what using `file` needs: reading it again
- * at any later time (SANDBOX_READ, as sandbox_policy_add_file would add it),
- * or creating and writing it (SANDBOX_WRITE, on the directory it is named
- * in). For a reload, which can only use what the policy in force allows:
- * Landlock rules narrow and never widen. Judged by the names, the way the
- * rules were made; a rule whose path did not exist when the policy was
- * applied grants nothing. */
+/* Whether the policy already grants rereading `file` (SANDBOX_READ, as
+ * sandbox_policy_add_file would) or creating and writing it (SANDBOX_WRITE,
+ * on its directory). For a reload: Landlock rules never widen. Judged by
+ * path names; a rule whose path was missing at apply time grants nothing. */
 bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t access);
 
 typedef struct {
@@ -100,23 +91,22 @@ typedef struct {
     bool seccomp;
 } sandbox_result;
 
-/* What sandbox_apply runs once the file system rules are in force and before
- * the seccomp filter, which forbids starting a thread: where a thread the
- * agent needs is started, held to both -- Landlock's rules go to the threads
- * a restricted one starts, and the filter is put on every thread there is.
- * Run whatever is applied, nothing included. */
+/* What sandbox_apply runs after Landlock and before seccomp, which forbids
+ * new threads: the place to start a needed thread. The thread inherits
+ * Landlock, and the filter is synced to it. Runs whatever is applied, even
+ * nothing. */
 void sandbox_on_confined(void (*fn)(void *ud), void *ud);
 
-/* Puts p in force on this process. False, with a message in err, when a layer
- * the kernel offers could not be applied: the caller must not run. */
+/* Applies p to this process. False, with a message in err, when a layer the
+ * kernel offers could not be applied: the caller must not run. */
 [[nodiscard]] bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err,
                                  size_t errcap);
 
 /* "landlock:v6+seccomp", "landlock:v6", "seccomp" or "off". */
 void sandbox_describe(const sandbox_result *r, char *out, size_t cap);
 
-/* True in a sanitizer build, where the sandbox leaves the sanitizer what its
- * reports need: reading anything, and starting the symbolizer. */
+/* True in a sanitizer build, where the sandbox lets the sanitizer read
+ * anything and start the symbolizer for its reports. */
 bool sandbox_relaxed(void);
 
 /* ------------------------------------------------------------ the filter --

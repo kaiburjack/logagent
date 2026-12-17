@@ -1,13 +1,10 @@
 /* inflate.c -- see inflate.h.
  *
- * A DEFLATE decoder after RFC 1951 and the shape of Mark Adler's puff: codes
- * are canonical, so a table of how many codes have each length and the
- * symbols in code order is the whole of a Huffman code. Decoding one bit at a
- * time from those is what puff does; here the next FASTBITS bits look a code
- * of up to that length up at once, which is nearly every code in a log, and
- * the bit-at-a-time walk is kept for the rest and for a code the input ends
- * inside of.
- */
+ * A DEFLATE decoder after RFC 1951 and Mark Adler's puff: a canonical Huffman
+ * code is fully given by the count of codes per length and the symbols in
+ * code order. Where puff decodes a bit at a time, here the next FASTBITS bits
+ * look up any code that short at once (nearly every code in a log); the bit
+ * walk handles longer codes and a code cut off by the end of input. */
 #include "inflate.h"
 
 #include <stdlib.h>
@@ -26,9 +23,8 @@ enum {
 };
 
 typedef struct {
-    /* By the next FASTBITS bits of input: (length << 9) | symbol for a code
-     * of at most FASTBITS bits that they start with; 0 when they start a
-     * longer code, or none. */
+    /* Indexed by the next FASTBITS input bits: (length << 9) | symbol for a
+     * code of at most FASTBITS bits; 0 for a longer code or none. */
     uint16_t fast[1u << FASTBITS];
     uint16_t count[MAXBITS + 1]; /* how many codes have each length */
     uint16_t symbol[FIXLCODES];  /* the symbols, in code order */
@@ -121,10 +117,9 @@ static bool room(inf *s)
     return true;
 }
 
-/* `len` bytes from `dist` back, which the caller has checked is no farther
- * than the member's output so far. Until the first slide wpos is all the
- * output there has been, and after one it is never under WSIZE: either way
- * at least `dist`. */
+/* Copies `len` bytes from `dist` back; the caller has checked `dist` against
+ * the member's output so far. wpos is at least `dist`: before the first slide
+ * it is all the output, after one it is never under WSIZE. */
 static bool copy(inf *s, unsigned dist, unsigned len)
 {
     while (len) {
@@ -158,10 +153,9 @@ static unsigned reverse(unsigned code, unsigned len)
     return r;
 }
 
-/* Builds `h` from the code lengths of `n` symbols. 0 for a complete code;
- * more for one that leaves codes unused -- which only a code of a single
- * symbol may do, for the caller to check; less for one with more codes than
- * there is room for. */
+/* Builds `h` from the code lengths of `n` symbols. Returns 0 for a complete
+ * code, > 0 for an incomplete one (allowed only for a single-symbol code; the
+ * caller checks), < 0 for an oversubscribed one. */
 static int build(huff *h, const unsigned char *length, unsigned n)
 {
     memset(h->count, 0, sizeof(h->count));
@@ -187,9 +181,9 @@ static int build(huff *h, const unsigned char *length, unsigned n)
         if (length[sym])
             h->symbol[offs[length[sym]]++] = (uint16_t)sym;
 
-    /* Canonical codes: each length's codes follow on from the last code of
-     * the length before, doubled, in symbol order. The input holds a code
-     * high bit first, so its table index is the code reversed. */
+    /* Canonical codes: a length's first code is one past the previous
+     * length's last, doubled; codes go in symbol order. The input holds
+     * codes high bit first, so the table index is the code reversed. */
     unsigned code = 0, index = 0;
     for (unsigned len = 1; len <= FASTBITS; len++) {
         for (unsigned i = 0; i < h->count[len]; i++, index++, code++) {
@@ -371,7 +365,7 @@ static gunzip_status dynamic(inf *s)
     if (s->short_input)
         return GUNZIP_TRUNCATED;
     if (build(&s->lit, lengths, 19) != 0)
-        return GUNZIP_CORRUPT; /* the code lengths' own code is complete */
+        return GUNZIP_CORRUPT; /* the code-length code must be complete */
 
     index = 0;
     while (index < nlen + ndist) {
@@ -474,8 +468,7 @@ static gunzip_status body(inf *s)
 
 static gunzip_status trailer(inf *s)
 {
-    /* To the byte boundary, and the whole bytes the bit reader took back
-     * into the input. */
+    /* To the byte boundary, returning whole buffered bytes to the input. */
     bits(s, s->bitcnt & 7u);
     s->pos -= s->bitcnt / 8;
     s->bitbuf = 0;
@@ -511,8 +504,7 @@ gunzip_status gunzip(const void *in, size_t n, gunzip_out *out, void *ud, uint64
 
     gunzip_status st = GUNZIP_TRUNCATED; /* nothing at all */
     for (bool first = true; s->pos < s->n; first = false) {
-        /* After a whole member, anything that does not start another is
-         * not a member, and is ignored. */
+        /* After a whole member, anything not starting another is ignored. */
         if (!first && !(s->n - s->pos >= 2 && s->in[s->pos] == 0x1f && s->in[s->pos + 1] == 0x8b))
             break;
         s->crc    = 0;

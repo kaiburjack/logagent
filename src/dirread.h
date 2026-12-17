@@ -1,21 +1,17 @@
 /* dirread.h -- reading a directory without an allocation.
  *
- * open(2), and getdents64(2) into a buffer the reader holds, which lives
- * where the reader does -- on the caller's stack. opendir() has libc
- * allocate that buffer instead and closedir() free it, and the watcher's
- * scan opens every directory of the pod log tree: two hundred of them a scan
- * on a node of a hundred containers, each a two-kilobyte block that musl's
- * allocator may hand back to the kernel at once and fault in again for the
- * next. */
+ * getdents64(2) into a buffer inside the reader, on the caller's stack.
+ * opendir() allocates one per directory, and each scan opens every directory
+ * of the pod log tree (about 200 on a node of 100 containers); musl may give
+ * each block back to the kernel and fault it in again. */
 #ifndef LOGAGENT_DIRREAD_H
 #define LOGAGENT_DIRREAD_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-/* As large as musl's own directory buffer: a container's directory and a
- * pod's fit in one read, the tree's root takes a read for every twenty pods
- * or so. */
+/* musl's directory buffer size: a pod or container directory fits in one
+ * read; the root needs one read per twenty pods or so. */
 enum { DIRREAD_BUF = 2048 };
 
 typedef struct {
@@ -26,18 +22,16 @@ typedef struct {
     alignas(8) unsigned char buf[DIRREAD_BUF];
 } dirread;
 
-/* Opens the directory at `path`. False, errno set as open(2) set it, when it
- * cannot -- ENOENT for one that is gone, ENOTDIR for a file. */
+/* Opens the directory at `path`. False on failure, errno from open(2):
+ * ENOENT when gone, ENOTDIR for a file. */
 bool dirread_open(dirread *d, const char *path);
 
-/* The next entry's name, and its type as getdents64 gives it (DT_DIR, DT_REG,
- * DT_UNKNOWN where the filesystem does not say...) in *type unless that is
- * null. "." and ".." are entries like any other. nullptr at the end, and
- * from a read that failed: d->error tells the two apart, and stays set. */
+/* The next entry's name; its getdents64 type (DT_DIR, DT_REG, DT_UNKNOWN...)
+ * goes to *type unless type is null. "." and ".." are returned too. nullptr
+ * at the end and on a failed read; d->error tells which, and stays set. */
 const char *dirread_next(dirread *d, unsigned char *type);
 
-/* Back to the first entry. False, errno set, when the directory cannot be
- * sought. */
+/* Back to the first entry. False, errno set, when the seek fails. */
 bool dirread_rewind(dirread *d);
 
 void dirread_close(dirread *d);

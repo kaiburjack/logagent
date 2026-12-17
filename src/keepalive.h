@@ -1,13 +1,10 @@
-/* keepalive.h -- TCP keepalive, the same on every connection the agent makes
- * and every one its listeners accept.
+/* keepalive.h -- the same TCP keepalive on every connection the agent makes
+ * or accepts.
  *
- * A NAT or a load balancer forgets a connection that has been quiet for some
- * minutes, and tells neither end: the next request goes to nothing and waits
- * out its timeout. The kernel's own keepalive starts probing after two
- * hours, long after; probed from half a minute of quiet, a connection stays
- * in their tables, and one whose other end is gone is found dead within a
- * minute.
- */
+ * NATs and load balancers silently forget a connection idle for some
+ * minutes; the next request then waits out its timeout. The kernel's default
+ * probes only after two hours. Probing from 30 s of quiet keeps the entry
+ * alive and finds a dead peer within a minute. */
 #ifndef LOGAGENT_KEEPALIVE_H
 #define LOGAGENT_KEEPALIVE_H
 
@@ -15,9 +12,8 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 
-/* The first probe after this many seconds of quiet, then one every
- * KEEPALIVE_EVERY_S, and dead after KEEPALIVE_PROBES unanswered: a minute
- * in all, KEEPALIVE_DEAD_S. */
+/* The first probe after this long idle, then one every KEEPALIVE_EVERY_S;
+ * dead after KEEPALIVE_PROBES unanswered: KEEPALIVE_DEAD_S, a minute. */
 static constexpr int KEEPALIVE_IDLE_S  = 30;
 static constexpr int KEEPALIVE_EVERY_S = 10;
 static constexpr int KEEPALIVE_PROBES  = 3;

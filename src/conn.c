@@ -23,9 +23,8 @@
 
 #if LOGAGENT_HAVE_TLS
 #  include <mbedtls/error.h>
-/* Only for the MBEDTLS_ERR_NET_* constants: MBEDTLS_NET_C is switched off in
- * our configuration precisely so that nobody can reach for mbedTLS's own
- * blocking socket layer by accident. The callbacks below are the transport. */
+/* Only for MBEDTLS_ERR_NET_*: MBEDTLS_NET_C is off, so nothing can use
+ * mbedTLS's blocking sockets. The callbacks below are the transport. */
 #  include <mbedtls/net_sockets.h>
 #  include <mbedtls/ssl.h>
 #  include <mbedtls/x509_crt.h>
@@ -40,37 +39,18 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
 
 /* ------------------------------------------------------------------ DNS --
  *
- * getaddrinfo() blocks, so it is asked only when a connection is actually
- * being established, and its answer is remembered for a minute. A resolver's
- * failure is remembered too, for less long, because a failure is the
- * expensive answer: a resolver that is down is a lookup that blocks for its
- * full timeout across every search domain -- ten seconds a name in a pod --
- * and a sink reconnecting on its backoff would otherwise pay that on every
- * attempt. A kube-dns outage then costs one lookup per host per ten seconds
- * rather than one per reconnect, and a name that starts resolving is picked
- * up within the same ten seconds.
+ * Lookups happen only when connecting. Results are cached for a minute,
+ * failures for ten seconds: with DNS down a lookup takes its full timeout
+ * (ten seconds per name in a pod), which a reconnecting sink would otherwise
+ * pay every attempt. They run on the resolver's thread (resolver.h), with
+ * the waiting connections CONN_CONNECTING until dns_answered(); without the
+ * thread they block the loop (logagent_dns_block_ms_total).
  *
- * Once the agent runs, the lookups are not made on the loop at all: the
- * resolver's thread (resolver.h) makes them, and a connection whose name is
- * being looked up is connecting, against its connect timeout, until the
- * answer comes back through the loop (dns_answered). Every connection
- * waiting on one name waits on the one lookup. They are made on the loop
- * only where the thread is not running: a configuration check, a test, a
- * start that could not start it. logagent_dns_block_ms_total counts what
- * those cost the loop: a lookup the cluster's DNS does not answer -- a node
- * that comes up before it is reachable -- holds the loop ten seconds a name,
- * with nothing read or sent and the kubelet's probes unanswered.
- *
- * A name keeps every address it was given, in the resolver's order, and a
- * connection goes through them: refused at one, it goes straight on to the
- * next. localhost is ::1 and then 127.0.0.1 wherever IPv6 is configured, and
- * a server bound to 0.0.0.0 refuses the first; a load balancer's name has
- * several, and one of them may be down. The address a connection was last
- * established to is the one tried first; one that failed sends the next
- * connection to the one after it -- a connect that times out has used the
- * attempt up, and the next attempt starts there. A name every address of
- * which has failed in a row is asked again soon, since its answer is then
- * what is most likely wrong.
+ * A name keeps all its addresses, in the resolver's order. A connection
+ * refused at one tries the next (localhost is ::1 then 127.0.0.1; one of a
+ * load balancer's addresses may be down). The address last connected to is
+ * tried first, a failure moves the next connection on, and a name whose
+ * addresses all failed in a row is looked up again soon.
  */
 
 static constexpr int DNS_CACHE_SIZE            = 8;
@@ -102,15 +82,11 @@ typedef struct {
     char     err[CONN_ERR_MAX];
     uint64_t expires_ms;
     bool     used;
-    /* Connections established to this address right now. While there is one
-     * the address is known to be good, whatever its age: asking again would
-     * stop the loop to be told what a working connection already says --
-     * and the connections opened beside a working one are opened when the
-     * load is rising, which is the worst moment to stop it. */
+    /* Connections established to this address now. While there is one the
+     * address is known good, whatever the entry's age. */
     unsigned                live;
     /* Every address has failed in turn since a connection was last
-     * established. The live ones say only that an address took them once:
-     * a server that drains, and a name that moved on to another. */
+     * established; live connections no longer keep the entry fresh. */
     bool                    doubted;
 } dns_entry;
 
@@ -129,7 +105,7 @@ static struct {
     metric *hit;
     metric *miss;
     metric *error;
-    metric *negative; /* answered from a remembered failure */
+    metric *negative; /* served from a cached failure */
     metric *block_ms;
 } g_dns_metrics;
 
@@ -165,9 +141,8 @@ static uint32_t dns_addrs_of(const dns_entry *e, dns_addr *out)
     return e->count;
 }
 
-/* What the cache says about host:port: 1 with its addresses in out, 0 with
- * the failure it remembers in err, -1 when it has nothing to say and the
- * name has to be asked. */
+/* What the cache knows of host:port: 1 with its addresses in out, 0 with the
+ * cached failure in err, -1 if the name must be looked up. */
 static int dns_cached(const char *host, uint16_t port, dns_addr *out, uint32_t *out_count,
                       char *err, size_t errcap)
 {
@@ -192,18 +167,16 @@ static int dns_cached(const char *host, uint16_t port, dns_addr *out, uint32_t *
     return -1;
 }
 
-/* What a lookup of host:port came to -- getaddrinfo's return code and the
- * addresses it gave -- into the cache, and what a connection is to make of
- * it: true with the addresses to try in out, false with why not in err. */
+/* Stores a lookup's result (getaddrinfo's code and addresses) for host:port.
+ * True with the addresses to try in out, false with the reason in err. */
 static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *got,
                       uint32_t got_count, dns_addr *out, uint32_t *out_count, char *err,
                       size_t errcap)
 {
     dns_metrics_init();
 
-    /* The entry for this name if there is one, so that a name has one entry
-     * and the connections counted on it are counted in one place; otherwise
-     * the next in turn that no connection is counted on. */
+    /* This name's entry if any, so a name has one entry and one live count;
+     * else the next in turn with no live connections. */
     dns_entry *e = nullptr;
     for (unsigned i = 0; i < DNS_CACHE_SIZE && !e; i++)
         if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
@@ -215,8 +188,7 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
     }
     if (!e)
         e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
-    /* What a connection tries first, carried over when the name is asked
-     * again and the address is still among its answers. */
+    /* The address tried first is kept if the new result still has it. */
     dns_addr was_first = { 0 };
     if (!e->used || e->port != port || strcmp(e->host, host) != 0) {
         str_copy(e->host, sizeof(e->host), host);
@@ -231,14 +203,10 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
     if (rc != 0) {
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: %s", host, gai_strerror(rc));
-        /* The resolver failing is not the name going away. Connections are
-         * standing on these addresses, and while that is so they are what
-         * the next one is given -- asked about again once the window a
-         * failed lookup is remembered for has passed. Refusing every new
-         * connection to a destination that is serving, for as long as the
-         * cluster's DNS is down, and asking it again on every attempt with
-         * the event loop blocked, was the alternative. A name that does not
-         * exist any more is told as it is. */
+        /* A failing resolver does not mean the name is gone: while
+         * connections stand on these addresses, new ones get them too
+         * until the failure window passes, so a DNS outage does not
+         * stop a working destination. A name that no longer exists fails. */
         bool gone = rc == EAI_NONAME;
 #ifdef EAI_NODATA
         gone = gone || rc == EAI_NODATA;
@@ -253,11 +221,9 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
         e->first   = 0;
         e->failed  = 0;
         e->doubted = false;
-        /* Remembered with the words it failed with, so the next attempt
-         * inside the window is told the same thing without asking again --
-         * when the words are a resolver's. A lookup that failed before it
-         * reached one, for memory or a descriptor, cost nothing and says
-         * nothing about the name, so the next attempt asks again. */
+        /* Cached with its message for the window, unless it failed before
+         * reaching a resolver (memory, descriptors): that says nothing
+         * about the name, so the next attempt looks it up again. */
         bool local = rc == EAI_MEMORY || rc == EAI_SYSTEM;
         str_copy(e->err, sizeof(e->err), err);
         e->count      = 0;
@@ -289,7 +255,7 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
     return true;
 }
 
-/* The TCP addresses of a getaddrinfo answer, in its order. */
+/* The TCP addresses of a getaddrinfo result, in its order. */
 static uint32_t dns_addrs_from(const struct addrinfo *res, dns_addr *out)
 {
     uint32_t n = 0;
@@ -354,9 +320,8 @@ static void dns_failed(const char *host, uint16_t port, const dns_addr *a)
     e->first = (e->first + 1) % e->count;
     if (++e->failed < e->count)
         return;
-    /* Every address in turn, and nothing established since: asked again
-     * within the time a failed lookup is remembered for -- whatever the
-     * connections still established to one of them say. */
+    /* Every address failed in turn with nothing established: look the
+     * name up again soon, whatever its live connections say. */
     e->failed      = 0;
     e->doubted     = true;
     uint64_t sooner = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
@@ -397,17 +362,16 @@ static void at_address(const dns_addr *a, uint32_t i, uint32_t n, char *out, siz
 
 /* --------------------------------------------------- lookups, threaded -- */
 
-/* The names out to the resolver's thread, and the connections waiting on
- * them. A connection is on the list from conn_open until the answer, its
- * deadline, or conn_close. */
+/* The names out to the resolver's thread; the connections waiting on them
+ * are on g_waiting. */
 static struct {
     char     host[CONN_HOST_MAX];
     uint16_t port;
 } g_asked[RESOLVER_PENDING_MAX];
 static unsigned g_asked_count;
 
-/* Asks the thread for host:port unless it is being asked already. False
- * when it cannot be asked: the connection then asks on the loop. */
+/* Asks the thread for host:port unless already asked. False if it cannot
+ * take it; the name is then resolved on the loop. */
 static bool dns_ask(const char *host, uint16_t port)
 {
     for (unsigned i = 0; i < g_asked_count; i++)
@@ -425,9 +389,8 @@ static void dns_unask(const char *host, uint16_t port)
 {
     for (unsigned i = 0; i < g_asked_count; i++)
         if (g_asked[i].port == port && strcmp(g_asked[i].host, host) == 0) {
-            /* The last one moves into its place, but not onto itself: the
-             * copy is a memcpy, and valgrind reports one whose source is
-             * its destination. */
+            /* Move the last into its place, but not onto itself:
+             * valgrind reports a memcpy onto itself. */
             if (i != --g_asked_count)
                 g_asked[i] = g_asked[g_asked_count];
             return;
@@ -448,8 +411,7 @@ struct conn {
     bool     insecure;
     char    *ca_file;
     char    *ca_pem;
-    /* Borrowed, not copied: conn_config documents that the list outlives the
-     * conn, because mbedTLS holds it by pointer for the life of ssl_conf. */
+    /* Borrowed: conn_config requires it to outlive the conn. */
     const char *const *alpn;
     uint32_t connect_timeout_ms;
 
@@ -458,8 +420,7 @@ struct conn {
     char       err[CONN_ERR_MAX];
     net_failure failure; /* of a failed one: where it stopped */
     uint64_t   deadline_ms;
-    /* The deadline was put off once already for what the socket had to say
-     * when it passed (conn_has_news). */
+    /* The deadline was put off once already (conn_has_news). */
     bool       late_look;
 
     bool     want_write;    /* the owner has something to send */
@@ -474,22 +435,19 @@ struct conn {
 
     /* Counted on its address's cache entry: see dns_entry.live. */
     bool dns_held;
-    /* Connecting, with its name out to the resolver's thread: on the list
-     * of those waiting, g_waiting, until the answer or its deadline. */
+    /* On g_waiting, for the resolver thread's response. */
     bool  resolving;
     conn *wait_next;
 
-    /* The addresses of host in the order this connection tries them, and the
-     * one it is at. A copy: the cache entry may be given to another name
-     * while a connect is still out. */
+    /* host's addresses in this connection's order, and the current one. A
+     * copy: the cache entry may be reused while a connect is out. */
     dns_addr addrs[DNS_ADDRS_MAX];
     uint32_t addr_count;
     uint32_t addr_at;
 
-    /* An attempt conn_open() began that has neither opened the connection
-     * nor failed: when it began and, over TLS, when the handshake at the
-     * address it is at did. Counted when it ends, under the peer: see
-     * attempt_metrics(). */
+    /* An attempt conn_open() began that has neither connected nor failed:
+     * its start and, over TLS, the handshake's start at the current address.
+     * Counted per peer when it ends (attempt_metrics()). */
     bool     attempting;
     uint64_t attempt_ms;
     uint64_t handshake_ms;
@@ -511,11 +469,8 @@ struct conn {
 
 static conn *g_waiting;
 
-/* At the end: the connections waiting on a name connect in the order they
- * asked, the first to want it first, as they would had it been known. A
- * sink's lanes send their batches in the order they were made, and the
- * destination is asked in that order -- woken the other way round, the
- * newest batch went first. */
+/* Appends, so connections waiting on a name connect in the order they asked
+ * and a sink's batches reach the destination in the order they were made. */
 static void wait_add(conn *c)
 {
     c->resolving = true;
@@ -542,12 +497,10 @@ static void wait_remove(conn *c)
 LA_PRINTF(3, 4) static void fail(conn *c, net_failure where, const char *fmt, ...);
 static void now_ready(conn *c);
 
-/* The address this attempt reached failed it after the connect: out of time,
- * or a TLS handshake the peer closed, refused or never answered. That is the
- * address's failure as much as a refused connect is, and the next attempt
- * starts at the one after it -- a name whose first address takes TCP and
- * fails TLS would otherwise have every attempt start and end there, its
- * other addresses never dialled. `at` says which address it was. */
+/* The address this attempt reached failed after the connect (timeout, or TLS
+ * handshake closed, refused or unanswered). It counts against the address
+ * like a refused connect, so a name whose first address accepts TCP but
+ * fails TLS still gets its others tried. `at` names the address. */
 static void attempt_failed_here(conn *c, char *at, size_t cap)
 {
     at[0] = '\0';
@@ -557,10 +510,9 @@ static void attempt_failed_here(conn *c, char *at, size_t cap)
     at_address(&c->addrs[c->addr_at], c->addr_at, c->addr_count, at, cap);
 }
 
-/* The attempt has come to its end without a connection, if it has: counted,
- * once. Asked wherever the connection is handed back to its owner and not in
- * fail(), which is also how one address of several is given up -- the
- * attempt then goes on to the next -- and how an open connection ends. */
+/* Counts a finished attempt that failed, once. Called wherever the
+ * connection goes back to its owner, not in fail(), which also gives up one
+ * of several addresses (the attempt goes on) and ends open connections. */
 static void attempt_settle(conn *c)
 {
     if (!c->attempting || c->state != CONN_FAILED)
@@ -627,11 +579,8 @@ static const char *tls_strerror(int ret)
     return msg;
 }
 
-/* The library's cryptography is one piece of process-wide state: its key
- * store, and the random generator it seeds from the kernel and hands to
- * everything that needs one. It has to exist before a certificate is parsed
- * or a handshake begins, and nothing here holds an entropy source or a
- * generator of its own. Once, on the first TLS connection. */
+/* The TLS library's process-wide crypto state (key store, random generator),
+ * needed before any certificate parse or handshake; set up once, on demand. */
 static bool crypto_init(char *err, size_t errcap)
 {
     if (g_crypto_ready)
@@ -648,19 +597,14 @@ static bool crypto_init(char *err, size_t errcap)
 }
 
 #if defined(LOGAGENT_WRAP_AEAD)
-/* Every record the agent sends is sealed here first. The link puts this in
- * front of the library's own AEAD driver (see AEAD_WRAP in the Makefile):
- * psa_aead_encrypt() calls the driver from another object, so --wrap reaches
- * the call, and __real_ is the library's own. What aesgcm.c can seal -- AES
- * with GCM's full tag and a 96-bit nonce, which is every GCM record of TLS
- * 1.2 and 1.3, on a processor with the instructions -- it seals, in place or
- * into another buffer as asked, and writes the tag behind the text where the
- * driver would; anything else, including a request that would make it write
- * ahead of what it has read, goes on to the library untouched. */
+/* Every record the agent sends passes here first: --wrap (AEAD_WRAP in the
+ * Makefile) puts this before the library's AEAD driver, and __real_ is the
+ * original. What aesgcm.c can seal (AES-GCM, 96-bit nonce, full tag, on a
+ * processor with the instructions) it seals, with the tag after the text;
+ * anything else, including output starting inside the input, goes on. */
 /* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
- * The linker's names, which these have to be: --wrap redirects a call to
- * mbedtls_psa_aead_encrypt to __wrap_ and names the original __real_, and the
- * wrapper is external because the link is what calls it. */
+ * --wrap requires these reserved names, and the wrapper is external because
+ * the linker redirects calls to it. */
 psa_status_t __real_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attributes,
                                              const uint8_t *key_buffer, size_t key_buffer_size,
                                              psa_algorithm_t alg, const uint8_t *nonce,
@@ -704,17 +648,13 @@ psa_status_t __wrap_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attribu
 /* NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage) */
 #endif /* LOGAGENT_WRAP_AEAD */
 
-/* A bundle mbedTLS could read some certificates of and not others -- a
- * system bundle holding one in a form or an algorithm this build does not
- * take. What it read is trusted, as every TLS library treats such a bundle;
- * turned down whole, it was a sink that could not connect for as long as the
- * file said what it said. Said once for each bundle, since every connection
- * reads it again. */
+/* mbedTLS read only some certificates of a bundle (a form or algorithm this
+ * build lacks): the rest are trusted, as other TLS libraries do. Warned once
+ * per bundle, since every connection reads it again. */
 static void ca_partly_read(const conn *c, unsigned failed)
 {
-    /* Remembered by a hash of the name rather than a copy, so that there is
-     * nothing to free at exit; two names that collide cost the second its
-     * warning, and nothing else. */
+    /* Remembered by a hash of the name, so nothing needs freeing at exit; a
+     * collision only costs the second name its warning. */
     static uint64_t said[16];
     static unsigned said_n;
     const char     *what = c->ca_file ? c->ca_file : "the built-in trust anchors";
@@ -734,9 +674,8 @@ static void ca_partly_read(const conn *c, unsigned failed)
              failed, what, read);
 }
 
-/* mbedTLS calls these instead of touching the socket, which is the whole
- * trick: a would-block from the kernel becomes WANT_READ/WANT_WRITE, and the
- * TLS state machine suspends itself instead of spinning. */
+/* mbedTLS's transport: a would-block from the kernel becomes WANT_READ or
+ * WANT_WRITE, and the TLS state machine suspends instead of spinning. */
 static int bio_send(void *ctx, const unsigned char *b, size_t len)
 {
     conn   *c = ctx;
@@ -757,9 +696,8 @@ static int bio_recv(void *ctx, unsigned char *b, size_t len)
     if (n > 0)
         return (int)n;
     if (n == 0) {
-        /* A FIN. mbedTLS turns a zero here into MBEDTLS_ERR_SSL_CONN_EOF,
-         * which it keeps distinct from a proper close_notify -- so the two
-         * can be told apart in conn_read() rather than guessed at. */
+        /* A FIN. mbedTLS turns a zero into MBEDTLS_ERR_SSL_CONN_EOF, distinct
+         * from a close_notify, so conn_read() can tell the two apart. */
         return 0;
     }
     if (errno_would_block(errno) || errno == EINTR)
@@ -790,10 +728,8 @@ static bool tls_start(conn *c)
     }
 
     if (c->insecure) {
-        /* Said out loud, every time. Turning verification off makes the
-         * connection unauthenticated -- anything on the path can read and
-         * rewrite what is on it, including the service-account token -- and
-         * that is not a thing to discover by reading the configuration. */
+        /* Warned every time: without verification anything on the path can
+         * read and rewrite the traffic, service-account token included. */
         log_warn("conn: certificate verification is DISABLED for %s:%u; the connection is "
                  "encrypted but not authenticated",
                  c->host, (unsigned)c->port);
@@ -821,9 +757,8 @@ static bool tls_start(conn *c)
         mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, nullptr);
     }
 
-    /* Before ssl_setup, which is when the configuration is read. The cast
-     * drops one const: mbedTLS wants `const char **` and never writes through
-     * it, and the caller's list is const all the way down. */
+    /* Before ssl_setup, which reads the configuration. The cast drops one
+     * const: mbedTLS takes `const char **` but never writes through it. */
     if (c->alpn && *c->alpn &&
         (ret = mbedtls_ssl_conf_alpn_protocols(&c->ssl_conf, (const char **)(uintptr_t)c->alpn)) !=
             0) {
@@ -870,10 +805,8 @@ static void tls_pump_handshake(conn *c)
         if (c->alpn && *c->alpn) {
             const char *agreed = mbedtls_ssl_get_alpn_protocol(&c->ssl);
             if (!agreed) {
-                /* Offered and refused. The server will speak something, and
-                 * whatever it is, it is not what the caller is about to
-                 * write -- so say so here rather than let a framing error
-                 * arrive as a puzzle three layers up. */
+                /* Offered and refused: fail here rather than with a
+                 * framing error three layers up. */
                 attempt_failed_here(c, at, sizeof(at));
                 fail(c, NET_FAIL_TLS, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0],
                      at);
@@ -968,12 +901,9 @@ void conn_crypto_free(void) {}
 
 static void on_io(void *ud, uint32_t events);
 
-/* The series of a connection's peer, by its host and port as they were
- * configured: a destination, the control plane, the API server. What the
- * sinks count is requests and their failures by kind; this is the
- * connections under them, for every client there is, and it is what says
- * that a peer is closing each one after a request, or that most of a
- * request's time is a handshake. */
+/* Every connection, for per-peer metrics by configured host:port. They show
+ * what request counts cannot, e.g. a peer that closes after each request,
+ * or requests that are mostly handshake. */
 static conn *g_live;
 
 static void peer_of(const conn *c, char *out, size_t cap)
@@ -1076,8 +1006,7 @@ static void now_ready(conn *c)
     c->state     = CONN_READY;
     c->err[0]    = '\0'; /* what an address before this one said */
     if (c->attempting) {
-        /* Where the handshake began is where connecting ended; in the clear
-         * that is now. */
+        /* Connecting ended where the handshake began (now, in the clear). */
         uint64_t now       = now_mono_ms();
         uint64_t connected = c->tls ? c->handshake_ms : now;
         c->attempting      = false;
@@ -1141,14 +1070,13 @@ static bool set_socket_options(conn *c)
     int on = 1;
     /* Requests are written whole, so waiting to coalesce only adds latency. */
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    /* Probed when quiet (keepalive.h): one whose other end is gone is found
-     * dead within a minute and dropped before a request is put on it. */
+    /* Keepalive finds a dead peer within a minute (keepalive.h). */
     keepalive_on(c->fd);
     return true;
 }
 
-/* The connect to the address the connection is at failed with errno err:
- * said, with the address when the name has more than one, and the cache told. */
+/* The connect to the current address failed with errno `err`: records the
+ * error (with the address, if the name has several) and tells the cache. */
 static void addr_failed(conn *c, int err)
 {
     const dns_addr *a = &c->addrs[c->addr_at];
@@ -1165,9 +1093,8 @@ static void addr_failed(conn *c, int err)
          (unsigned)c->addr_count);
 }
 
-/* Connects to the addresses from the i-th on, moving past any that refuses
- * outright, until one is under way: 0, and EPOLLOUT says how it went. -1 when
- * none is left, or the failure is this machine's rather than an address's. */
+/* Connects to the addresses from the i-th on, skipping any that refuse at
+ * once. 0 when one is under way; -1 when none is left or the fault is local. */
 static int connect_from(conn *c, uint32_t i)
 {
     for (; i < c->addr_count; i++) {
@@ -1203,10 +1130,8 @@ static int connect_from(conn *c, uint32_t i)
         }
         c->in_loop    = true;
         c->registered = EPOLLOUT;
-        /* A loopback connect finishes immediately. Do not report readiness
-         * from inside conn_open() -- the caller has not returned from it
-         * yet -- so let the EPOLLOUT that is already pending drive the
-         * transition. */
+        /* A loopback connect may finish at once; the pending EPOLLOUT reports
+         * it, not conn_open() before returning to its caller. */
         return 0;
     }
     return -1;
@@ -1248,8 +1173,7 @@ int conn_open(conn *c)
     c->late_look   = false;
     int known = dns_cached(c->host, c->port, c->addrs, &c->addr_count, c->err, sizeof(c->err));
     if (known < 0 && resolver_running() && dns_ask(c->host, c->port)) {
-        /* Connecting from here on, the deadline running; the answer comes
-         * back through the loop. */
+        /* Connecting; the lookup's result arrives through the loop. */
         c->state = CONN_CONNECTING;
         wait_add(c);
         return 0;
@@ -1270,10 +1194,9 @@ int conn_open(conn *c)
     return rc;
 }
 
-/* The resolver's thread has an answer for a name: into the cache, and every
- * connection waiting on it goes on -- to its addresses, with the whole
- * connect timeout before it, or to its failure. One at a time and the list
- * read again after each, since a connection's callback may close others. */
+/* The resolver's thread has a result for a name: store it, then start each
+ * waiting connection on its addresses (fresh connect timeout) or fail it. The
+ * list is rescanned after each, since a callback may close others. */
 static void dns_answered(const resolver_answer *a)
 {
     dns_unask(a->host, a->port);
@@ -1290,9 +1213,7 @@ static void dns_answered(const resolver_answer *a)
         got[n].len = a->addr[i].len;
         n++;
     }
-    /* What the answer comes to, as a connection is to take it; the cache
-     * may hold it for a minute, or -- a failure of this machine's rather
-     * than the resolver's -- not at all. */
+    /* dns_store() decides what is cached, and for how long. */
     dns_addr addrs[DNS_ADDRS_MAX];
     uint32_t addr_count = 0;
     char     err[CONN_ERR_MAX];
@@ -1408,8 +1329,8 @@ void conn_tick(conn *c, uint64_t now_ms)
         return;
     if (now_ms < c->deadline_ms)
         return;
-    /* What came while the process was not running is read after this is
-     * judged: put off once, for the loop to read it. */
+    /* Data that arrived while the process was not running is read after
+     * this check: put the deadline off once so the loop can read it. */
     if (!c->late_look && conn_has_news(c)) {
         c->late_look   = true;
         c->deadline_ms = now_ms + c->connect_timeout_ms;
@@ -1417,7 +1338,7 @@ void conn_tick(conn *c, uint64_t now_ms)
     }
 
     if (c->resolving) {
-        /* The lookup goes on, and its answer is kept for the next attempt. */
+        /* The lookup goes on, and its result is kept for the next attempt. */
         wait_remove(c);
         fail(c, NET_FAIL_RESOLVE, "resolving %s timed out after %ums", c->host,
              c->connect_timeout_ms);
@@ -1427,8 +1348,7 @@ void conn_tick(conn *c, uint64_t now_ms)
         return;
     }
 
-    /* Out of time at this address, connecting or in the handshake: the next
-     * attempt starts at the one after. */
+    /* Out of time at this address: the next attempt starts at the next one. */
     bool connecting = c->state == CONN_CONNECTING;
     char at[96];
     attempt_failed_here(c, at, sizeof(at));
@@ -1499,9 +1419,9 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
     if (n == 0)
         return 0;
 
-    /* See the note in conn.h: after CONN_AGAIN the arguments are pinned. This
-     * only actually matters for TLS, but it is checked in both modes so that a
-     * caller cannot pass the plaintext tests and then corrupt a TLS stream. */
+    /* The arguments are pinned after CONN_AGAIN (see conn.h). Plain
+     * connections check it too, so plaintext tests catch a caller that
+     * breaks it. */
     if (c->pending_ptr && (c->pending_ptr != p || c->pending_len != n)) {
         fail(c, NET_FAIL_LOCAL, "internal error: a write that returned CONN_AGAIN was retried with "
                 "different arguments");
@@ -1574,9 +1494,8 @@ ssize_t conn_read(conn *c, void *p, size_t n)
         if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
             return CONN_EOF;
         if (ret == MBEDTLS_ERR_SSL_CONN_EOF) {
-            /* The peer went away without a close_notify. Every response we
-             * wait for is length-delimited, so whoever is reading knows
-             * whether this arrived too early; it is not conn's call. */
+            /* No close_notify. Responses are length-delimited, so the
+             * reader knows whether this was too early. */
             log_debug("conn: %s closed the connection without a close_notify", c->host);
             return CONN_EOF;
         }
@@ -1639,8 +1558,7 @@ api_error api_error_of_status(int status)
     }
     if (status >= 500)
         return API_ERR_SERVER;
-    /* A success that is counted as a failure is one whose body was not what
-     * was asked for. */
+    /* A 2xx counted as a failure is one whose body was unusable. */
     if (status >= 200 && status < 300)
         return API_ERR_ANSWER;
     return API_ERR_REJECTED;

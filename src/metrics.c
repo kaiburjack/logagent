@@ -5,21 +5,20 @@
 
 #include "log.h"
 
-/* Every family the source defines, the agent's and the control plane's
- * together, with room over: scripts/metrics-doc.py counts them and fails
- * when they no longer fit. */
+/* All families of agent and control plane, with room to spare;
+ * scripts/metrics-doc.py fails when they no longer fit. */
 static constexpr int METRICS_MAX_FAMILIES = 256;
 
-/* Enough for the fixed metric set several times over, which is what the
- * workload dimension needs: a node running fifty containers multiplies a dozen
- * families by fifty. Past this the affected counters stop moving rather than
- * the agent stopping, and it says so. */
+/* The fixed set several times over, for workload series: fifty containers
+ * times a dozen families. When full, new counters stop moving (logged), not
+ * the agent. */
 static constexpr int METRICS_MAX_SERIES = 4096;
 
-/* What a slot a sweep has given back holds in place of a family's position;
- * a slot past g_series_count has never been used. */
+/* The family value of a slot freed by a sweep; slots past g_series_count
+ * were never used. */
 static constexpr uint16_t SERIES_FREE = UINT16_MAX;
-static_assert(METRICS_MAX_FAMILIES < SERIES_FREE, "a family's position must never read as a free slot");
+static_assert(METRICS_MAX_FAMILIES < SERIES_FREE,
+              "a family's position must never read as a free slot");
 
 static metric_family g_families[METRICS_MAX_FAMILIES];
 static size_t        g_family_count;
@@ -27,23 +26,19 @@ static metric        g_series[METRICS_MAX_SERIES];
 static size_t        g_series_count;
 static bool          g_series_full_reported;
 static bool          g_intern_full_reported;
-/* Series there are, and those that could not be made: see
- * metrics_series_held(). */
+/* See metrics_series_held(). */
 static size_t        g_series_held;
 static uint64_t      g_series_refused;
-/* And those refused since room was last given back that are not in the
- * table below, and the label whose series leave the last places free: see
- * metrics.h. */
+/* Refusals not tracked in g_refused, since room was last freed, and the
+ * unbounded label: see metrics.h. */
 static uint64_t      g_series_refused_now;
 static const char   *g_unbounded_key;
 
-/* A series refused that its workload may still ask for: which it would
- * have been, and the value of its unbounded label, by which the sweep of
- * the workloads tells that the workload is still here. One goes when the
- * series is made after all, or when its workload has gone unnamed for a
- * sweep's grace. A refusal of a series with no such label, or past the
- * table, is counted in g_series_refused_now instead, until room is next
- * given back. */
+/* A refused series its workload may still request: which series, and a
+ * hash of its unbounded label value, by which the workload sweep sees the
+ * workload is still present. Removed when the series is made or its
+ * workload stays unnamed for the grace. Refusals without that label, or past
+ * this table, count in g_series_refused_now until room is next freed. */
 typedef struct {
     uint32_t hash;
     uint16_t family;
@@ -65,8 +60,8 @@ static uint64_t owner_of(const char *value)
     return h;
 }
 
-/* A refusal: of a family that has no place (`family` null), or of the
- * series `want` of `family`, whose hash is `hash`. */
+/* Records a refusal: of a family that found no slot (`family` nullptr), or
+ * of series `want` of `family`, with hash `hash`. */
 static void refused_one(const metric_family *family, const char *const *want, uint32_t hash)
 {
     g_series_refused++;
@@ -83,7 +78,7 @@ static void refused_one(const metric_family *family, const char *const *want, ui
     uint16_t fam = (uint16_t)(family - g_families);
     for (unsigned i = 0; i < g_refused_count; i++)
         if (g_refused[i].hash == hash && g_refused[i].family == fam) {
-            g_refused[i].idle = 0; /* asked again: its workload is here */
+            g_refused[i].idle = 0; /* requested again: its workload is here */
             return;
         }
     if (g_refused_count == REFUSED_KEPT) {
@@ -94,7 +89,7 @@ static void refused_one(const metric_family *family, const char *const *want, ui
         (refused_series){ .hash = hash, .family = fam, .owner = owner_of(owner) };
 }
 
-/* The series `hash` of family `fam` was made: it is not missing. */
+/* Series `hash` of family `fam` was made: no longer missing. */
 static void refused_given(uint16_t fam, uint32_t hash)
 {
     for (unsigned i = 0; i < g_refused_count; i++)
@@ -104,24 +99,20 @@ static void refused_given(uint16_t fam, uint32_t hash)
         }
 }
 
-/* Series are found through an index on their family and label values: open
- * addressing over twice the series table, so it is never more than half
- * full. Nothing is deleted from it in place: a sweep that retires series
- * builds it again from those that are left. Each family also keeps its list,
- * in the order its series appeared, for the exposition; a lookup does not walk
- * it, which for the fixed set would be a dozen label compares and on a node
- * with hundreds of containers thousands, on every switch between files. */
+/* Index on family and label values: open addressing over twice the series
+ * table, so at most half full. Nothing is deleted in place; a sweep that
+ * retires series rebuilds it. Each family's list (creation order) is for
+ * the exposition only; walking it per lookup would cost thousands of label
+ * compares on a busy node. */
 static constexpr int METRICS_INDEX_SIZE = METRICS_MAX_SERIES * 2;
-/* A slot holds the series' number in g_series plus one, zero being empty:
- * sixteen bits, so the index is four pages. The hash spreads series over
- * every page of the index once there are a few hundred, and it is the pages
- * touched that are resident. */
+/* A slot holds the series number plus one, 0 for empty: 16 bits keep the
+ * index at four pages, all of which become resident once series spread. */
 static uint16_t g_index[METRICS_INDEX_SIZE];
 static_assert(METRICS_MAX_SERIES < 65535, "a series number plus one must fit the index's slot");
 
-/* FNV-1a over the family's position and each label value. A byte no value
- * carries ends each value and another stands for an absent one, so a tuple
- * is told from every other tuple its bytes could also spell. */
+/* FNV-1a over the family's position and each label value. Each value ends
+ * with a zero byte and an absent one hashes as 0xff, so different tuples
+ * with the same concatenated bytes differ. */
 static uint32_t series_hash(const metric_family *family, const char *const *want)
 {
     uint32_t h   = 2166136261u;
@@ -145,13 +136,10 @@ static uint32_t series_hash(const metric_family *family, const char *const *want
     return h;
 }
 
-/* Label values are interned, because they repeat: every family a file feeds
- * carries the same namespace, pod, container and application strings. One
- * copy of each value, in slabs, holds the whole population; the alternative
- * is one heap block per label per series, which on a busy node is a large
- * share of everything the agent keeps live at rest. A value lives while a
- * series carries it: a sweep that retires series gives back the numbers of
- * the values no series is left with, and packs the rest into fresh slabs. */
+/* Label values repeat across families, so each is stored once, in slabs;
+ * a heap block per label per series would be a large share of the agent's
+ * memory at rest. A value lives while a series carries it: a sweep that
+ * retires series frees unused numbers and packs the rest into fresh slabs. */
 static constexpr int INTERN_MAX  = 4096; /* distinct values; matches the series table's scale */
 static constexpr int INTERN_SLAB = 4096; /* bytes per slab; label values are pod-name sized */
 
@@ -163,7 +151,7 @@ static size_t      g_intern_slab_used; /* into the newest slab */
 
 static_assert(INTERN_MAX < 65535, "a value's number plus one must fit a series' label slot");
 
-/* The number of a value already interned, plus one; zero when it is not. */
+/* An interned value's number plus one; 0 when not interned. */
 static uint16_t intern_find(const char *s)
 {
     for (size_t i = 0; i < g_interned_count; i++) {
@@ -173,16 +161,14 @@ static uint16_t intern_find(const char *s)
     return 0;
 }
 
-/* The value's number among the interned ones plus one, which is how a series
- * names it; zero when there is no room left for a value not seen before. */
+/* Interns s; returns its number plus one, as series store it, or 0 when
+ * there is no room for a new value. */
 static uint16_t intern(const char *s)
 {
     uint16_t known = intern_find(s);
     if (known)
         return known;
-    /* A series names its values by number, so a value with no number cannot
-     * be one: the table of them fills, and that is the end of new values --
-     * until a sweep gives some back, which leaves holes below the top. */
+    /* When the table is full, reuse a hole a sweep left below the top. */
     size_t at = g_interned_count;
     if (at == INTERN_MAX) {
         for (at = 0; at < INTERN_MAX && g_interned[at]; at++)
@@ -192,7 +178,7 @@ static uint16_t intern(const char *s)
     }
     size_t n = strlen(s) + 1;
     if (n > INTERN_SLAB)
-        return 0; /* longer than a slab has no business being a label */
+        return 0; /* too long to be a label */
     if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
         if (g_intern_slab_count == _Countof(g_intern_slabs))
             return 0;
@@ -211,7 +197,7 @@ static uint16_t intern(const char *s)
     return (uint16_t)(at + 1);
 }
 
-/* A series' i-th label value, or nullptr where it has none. */
+/* A series' i-th label value, or nullptr. */
 static const char *label_of(const metric *m, unsigned i)
 {
     return m->label[i] ? g_interned[m->label[i] - 1] : nullptr;
@@ -311,10 +297,10 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             return m;
     }
 
-    /* Past the slots ever used, or one a sweep gave back once those ran out
-     * -- and for a series there can be any number of, neither of them once
-     * only the places kept for the others are left. */
-    bool kept_out = g_unbounded_key && g_series_held + METRICS_SERIES_KEPT_FREE >= METRICS_MAX_SERIES;
+    /* A never-used slot, else one a sweep freed; for an unbounded series,
+     * neither once only the reserved places are left. */
+    bool kept_out =
+        g_unbounded_key && g_series_held + METRICS_SERIES_KEPT_FREE >= METRICS_MAX_SERIES;
     for (unsigned i = 0; kept_out && i <= family->label_count; i++)
         if (i == family->label_count)
             kept_out = false;
@@ -331,8 +317,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
 
     if (!m) {
         refused_one(family, want, hash);
-        /* Once, not per call: the caller is on a hot path and the log has a
-         * rate limiter it would otherwise spend its whole budget on. */
+        /* Once: a hot-path caller would use up the log's rate limit. */
         if (!g_series_full_reported) {
             g_series_full_reported = true;
             log_error("metrics: series table full at %d; %s and anything else new will not be "
@@ -347,14 +332,10 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     for (unsigned i = 0; i < METRIC_MAX_LABELS; i++) {
         if (!want[i])
             continue;
-        /* Values already interned stay interned on failure -- the next
-         * series to want them finds them for free. */
+        /* On failure, values already interned stay interned. */
         if (!(m->label[i] = intern(want[i]))) {
-            /* Once, like the series table: past this point a series with
-             * label values not seen before cannot be created, and the
-             * counters behind it stop moving rather than the agent. The
-             * series table fills first on any realistic node; this exists
-             * so that the other order does not fail silently. */
+            /* Once, as for the series table, which normally fills first;
+             * this covers the other order. */
             if (!g_intern_full_reported) {
                 g_intern_full_reported = true;
                 log_error("metrics: label value pool full; %s and anything else "
@@ -377,12 +358,11 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     m->value      = 0;
     m->hash       = hash;
     m->next       = 0;
-    g_index[slot] = self; /* the empty slot the probe above stopped on */
+    g_index[slot] = self; /* the empty slot the probe stopped on */
     if (g_refused_count)
         refused_given(fam, hash);
 
-    /* Append rather than prepend so the exposition order matches the order in
-     * which series appeared, which makes diffing two scrapes easier. */
+    /* Append, so the exposition is in creation order; scrapes diff well. */
     if (!family->series) {
         family->series = m;
     } else {
@@ -394,9 +374,8 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     return m;
 }
 
-/* The page is UTF-8 whatever a value holds: a byte that is part of no
- * sequence is written as U+FFFD. Prometheus refuses a scrape in which one
- * label value is not UTF-8, and with it every series of the process. */
+/* Invalid UTF-8 bytes become U+FFFD: Prometheus rejects the whole scrape
+ * when any label value is not UTF-8. */
 static int append_escaped(buf *out, const char *s, bool escape_quote)
 {
     const char *end = s + strlen(s);
@@ -491,11 +470,8 @@ int metrics_render(buf *out)
                 return -1;
             if (render_labels(out, f, m) != 0)
                 return -1;
-            /* Folded here rather than at every increment: the accounting is
-             * exact and only what leaves the process is bounded, so nothing
-             * inside has to reason about a counter that goes backwards. A
-             * gauge is an absolute quantity and is never folded -- resident
-             * bytes wrapping to zero would be a lie about the machine. */
+            /* Folded on output only, so internal counters never go
+             * backwards. Gauges are absolute and never folded. */
             uint64_t v = m->value;
             if (f->kind == METRIC_COUNTER)
                 v &= METRIC_COUNTER_WRAP - 1;
@@ -508,8 +484,8 @@ int metrics_render(buf *out)
 
 /* --- retiring ----------------------------------------------------------- */
 
-/* The workloads metrics_keep() has named since the last sweep, each as its
- * values' numbers, sixteen bits apiece: four keys fill the word. */
+/* Workloads named by metrics_keep() since the last sweep, as their values'
+ * 16-bit numbers packed in one word: four keys at most. */
 static constexpr unsigned SWEEP_MAX_KEYS = 4;
 static uint64_t          *g_kept;
 static size_t             g_kept_count, g_kept_cap;
@@ -519,8 +495,8 @@ void metrics_keep(const char *const *values, unsigned count)
 {
     if (count == 0 || count > SWEEP_MAX_KEYS)
         return;
-    /* A workload whose series were refused carries values no series does:
-     * it is told by them before anything else. */
+    /* A workload whose series were refused has values no series carries:
+     * match it against the refusals first. */
     for (unsigned i = 0; g_refused_count && i < count; i++) {
         if (!values[i])
             continue;
@@ -558,8 +534,8 @@ static int cmp_u64(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* Where each of `keys` is among the family's label keys; false when one is
- * not, and the family's series belong to no workload. */
+/* The position of each of `keys` among the family's label keys; false when
+ * one is missing, so its series belong to no workload. */
 static bool key_positions(const metric_family *f, const char *const *keys, unsigned count,
                           unsigned *pos)
 {
@@ -592,16 +568,12 @@ static bool interned_in(const char *v, const char *slab)
     return (uintptr_t)v - (uintptr_t)slab < INTERN_SLAB;
 }
 
-/* Gives back the numbers of the values no series carries any more, and packs
- * the rest into as few slabs as they fit, slab by slab: whatever is left of
- * a slab fits one slab, so packed that way they never need more slabs than
- * they are in now. In the order of their numbers they could need twice as
- * many: a value given a number a sweep freed lies in a later slab than the
- * values numbered either side of it.
- *
- * The new slabs are all had before anything moves: without them, the
- * numbers are still given back, and the bytes behind them wait for a sweep
- * that can pack. */
+/* Frees the numbers of values no series carries, and packs the rest slab by
+ * slab into fresh slabs. What is left of a slab fits one slab, so this never
+ * needs more slabs than now; packing in number order could need twice as
+ * many, since a reused number points into a later slab. All new slabs are
+ * allocated before anything moves; if that fails, the numbers are still
+ * freed and the bytes wait for a later sweep. */
 static void interned_reclaim(void)
 {
     bool used[INTERN_MAX] = { false };
@@ -686,10 +658,9 @@ void metrics_unbounded_by(const char *label_key)
     g_unbounded_key = label_key;
 }
 
-/* A sweep of the workloads -- one whose keys have the unbounded label --
- * lets go of the refusals of workloads it found gone for `grace` sweeps;
- * `aged` false only forgets which were named, as a sweep that could not
- * hold them all does. */
+/* A workload sweep (its keys include the unbounded label) drops refusals
+ * of workloads gone for `grace` sweeps. With `aged` false it only clears
+ * the named marks, for a sweep that could not record every workload. */
 static void refused_sweep(const char *const *keys, unsigned count, unsigned grace, bool aged)
 {
     bool workloads = false;
@@ -739,8 +710,8 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
                 owned = m->label[pos[k]] != 0;
                 t |= (uint64_t)m->label[pos[k]] << (16 * k);
             }
-            bool named =
-                owned && g_kept_count && bsearch(&t, g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
+            bool named = owned && g_kept_count &&
+                         bsearch(&t, g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
             if (named)
                 m->idle = 0;
             if (owned && !named && ++m->idle >= grace) {

@@ -2,14 +2,11 @@
 
 #include <string.h>
 
-/* Both wide arms are entered only with v >= 0x80; the inline callers in
- * proto.h have already dealt with everything smaller. */
+/* The wide arms: called only with v >= 0x80 (proto.h inlines the rest). */
 size_t pb_varint_size_wide(uint64_t v)
 {
-    /* Seven bits a byte: a value whose highest set bit is bit k takes
-     * k / 7 + 1 bytes, and (9k + 73) / 64 is that for every k from 0 to 63
-     * without a loop or a division. Every record's timestamp and lengths
-     * are measured here before they are written. */
+    /* 7 bits a byte: with highest set bit k a value takes k / 7 + 1 bytes,
+     * which is (9k + 73) / 64 for k in 0..63, without a loop or a division. */
     unsigned k = 63u - (unsigned)__builtin_clzll(v);
     return (k * 9u + 73u) >> 6;
 }
@@ -53,9 +50,7 @@ int pb_uint64(buf *b, uint32_t field, uint64_t v)
     return pb_varint(b, v);
 }
 
-/* proto3 sign-extends a negative int32/int64 to 64 bits, so both go through
- * the same cast. Timestamps before 1970 are the only way we would ever see
- * one, and they cost ten bytes rather than being wrong. */
+/* proto3 sign-extends a negative int32/int64 to 64 bits (ten bytes). */
 int pb_int64(buf *b, uint32_t field, int64_t v)
 {
     return pb_uint64(b, field, (uint64_t)v);
@@ -82,9 +77,8 @@ int pb_begin(buf *b, uint32_t field, size_t *marker)
 {
     if (pb_tag(b, field, PB_WIRE_LEN) != 0)
         return -1;
-    /* One byte held back for the length. It covers any body under 128 bytes,
-     * which is every structured-metadata pair and most entries, and pb_end()
-     * can then fill it in place instead of shifting the child along. */
+    /* One byte reserved for the length covers bodies under 128 bytes, which
+     * pb_end() then fills in place without shifting the child. */
     if (buf_reserve(b, 1) != 0)
         return -1;
     *marker = b->len;
@@ -102,11 +96,7 @@ int pb_end(buf *b, size_t marker)
         return 0;
     }
 
-    /* The body outgrew the byte reserved for its length. The child is the tail
-     * of the buffer, so this shifts only its own bytes, and the cost over a
-     * whole message is its size times the nesting depth -- three, for a push
-     * request -- which is what the reservation above avoids paying at all in
-     * the common case. */
+    /* The body outgrew its length byte; only the child (the tail) shifts. */
     if (buf_reserve(b, n - 1) != 0)
         return -1;
     mem_shift_up(b->p + marker + 1, body, n - 1);
@@ -128,9 +118,7 @@ int pb_fixed64(buf *b, uint32_t field, uint64_t v)
 
 int pb_double(buf *b, uint32_t field, double v)
 {
-    /* Through memcpy rather than a union or a cast: it is the one spelling
-     * that is not an aliasing violation, and every compiler folds it to a
-     * register move. */
+    /* memcpy: the type pun without an aliasing violation; a register move. */
     uint64_t bits;
     memcpy(&bits, &v, sizeof bits);
     return pb_fixed64(b, field, bits);
@@ -188,11 +176,9 @@ bool pb_read(pb_reader *r, pb_field *f)
         return false;
 
     memset(f, 0, sizeof *f);
-    /* Field number zero does not exist, and accepting it would let a run of
-     * zero bytes read as an endless message of empty fields. The ceiling is
-     * the format's: 29 bits. Taken from the tag with a cast instead, a number
-     * above 2^32 wraps and answers for whatever small field it lands on --
-     * a status code, or an entry in a partial-failure list. */
+    /* Field 0 does not exist (zero bytes would read as endless empty fields),
+     * and the format caps numbers at 29 bits. A plain cast would wrap a
+     * larger number onto a small field, such as a status code. */
     uint64_t field = tag >> 3;
     if (field == 0 || field > 536870911u) {
         r->bad = true;
@@ -216,8 +202,7 @@ bool pb_read(pb_reader *r, pb_field *f)
         uint64_t n;
         if (!read_varint(r, &n))
             return false;
-        /* The one check the whole reader exists for: a length is a claim made
-         * by the sender, and this is where it stops being taken on trust. */
+        /* A length is the sender's claim: check it against what is left. */
         if (n > (uint64_t)(r->end - r->p))
             break;
         f->data = r->p;
@@ -234,8 +219,7 @@ bool pb_read(pb_reader *r, pb_field *f)
         return true;
 
     default:
-        /* 3 and 4 are the group markers, removed from the language before
-         * proto3; 6 and 7 have never meant anything. */
+        /* 3 and 4 are the obsolete group markers; 6 and 7 are unused. */
         break;
     }
 
@@ -258,22 +242,19 @@ int pb_end_big(buf *b, size_t marker)
     size_t n    = pb_varint_size(body);
 
     if (n == 2) {
-        /* What the reservation was for: 128 through 16383 bytes, written where
-         * it stands with nothing moved. */
+        /* 128 through 16383 bytes: written in place, nothing moves. */
         b->p[marker]     = (char)(0x80 | (body & 0x7f));
         b->p[marker + 1] = (char)(body >> 7);
         return 0;
     }
     if (n == 1) {
-        /* Smaller than expected. Close the gap -- one byte of the child moves,
-         * which is the same shift pb_end() would have paid in reverse. */
+        /* Smaller than expected: the child moves back one byte. */
         memmove(b->p + marker + 1, b->p + marker + 2, body);
         b->p[marker] = (char)body;
         b->len -= 1;
         return 0;
     }
-    /* Larger than two bytes can say. Same argument as pb_end(): the child is
-     * the tail of the buffer, so only its own bytes move. */
+    /* Larger than two bytes can hold; as in pb_end(), only the child moves. */
     if (buf_reserve(b, n - 2) != 0)
         return -1;
     mem_shift_up(b->p + marker + 2, body, n - 2);

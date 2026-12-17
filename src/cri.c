@@ -13,24 +13,15 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
 {
     const char *end = line + len;
 
-    /* The shape the runtime writes is fixed: a nanosecond timestamp in UTC,
-     * thirty bytes, then " stdout F " or one of its three siblings, then the
-     * message. That is every line of every file this reads, so it is settled
-     * by a few compares at known offsets and one word compare for the stream
-     * and tag together, ahead of the general parse below, which stands for
-     * the rest: an offset zone, a tag carrying attributes, a hand-written
-     * line. A space at byte thirty is not taken on trust -- the timestamp is
-     * parsed in full, and a refusal falls through to the general parse, which
-     * gives its own answer.
+    /* Fast path for the fixed shape the runtime writes: a 30-byte UTC
+     * timestamp, " stdout F " or a sibling, then the message. The general
+     * parse below handles the rest (offset zones, tags with attributes,
+     * hand-written lines). The timestamp is still parsed in full, and a
+     * failure falls through to the general parse.
      *
-     * The 'T' is checked because rfc3339_parse also accepts a space between
-     * the date and the time, which is a separator the JSON payloads want and
-     * this format cannot have: with a space there the first thirty bytes
-     * still parse as a timestamp, so the fast path accepted a line whose
-     * fields the general parse splits at the earlier space and refuses. Two
-     * answers for one line, decided by whether the rest of it happened to sit
-     * at these offsets. Anything but 'T' goes to the general parse, which
-     * settles it either way. */
+     * 'T' is required because rfc3339_parse also accepts a space there, where
+     * the general parse would split the fields and refuse the line; both
+     * paths must decide every line the same way. */
     if (len >= 39 && line[10] == 'T' && line[19] == '.' && line[30] == ' ' &&
         line[37] == ' ' && (len == 39 || line[39] == ' ')) {
         const char *st = line + 31;
@@ -73,8 +64,7 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
     else
         return false;
 
-    /* The message may be empty, in which case there is no space after the tag
-     * and the tag runs to the end of the line. */
+    /* An empty message has no space after the tag. */
     const char *tag_start = sp2 + 1;
     const char *sp3       = mem_find(tag_start, ' ', (size_t)(end - tag_start));
     const char *tag_end   = sp3 ? sp3 : end;
@@ -89,8 +79,7 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
     else
         return false;
 
-    /* The tag is a comma-separated list whose first element is the indicator,
-     * so "F" and "F,attr" are both valid but "Fx" is not. */
+    /* "F" and "F,attr" are valid, "Fx" is not. */
     if (tag_end - tag_start > 1 && tag_start[1] != ',')
         return false;
 

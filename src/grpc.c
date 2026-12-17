@@ -10,25 +10,18 @@
 #include "proto.h"
 #include "util.h"
 
-/* The frame header in front of every message: one byte saying whether the
- * message is compressed, then its length as a big-endian 32-bit number. */
+/* Before each message: a compressed-flag byte, a big-endian 32-bit length. */
 static constexpr int GRPC_PREFIX_LEN = 5;
 
 static constexpr int GRPC_MSG_MAX     = 512; /* of grpc-message we keep */
-/* Of decoded status details we keep: what the longest header value the
- * HTTP/2 layer hands over decodes to -- H2_MAX_FIELD_BYTES on the wire, up to
- * 8/5 of that once its Huffman coding is undone, and three bytes for every
- * four of base64. All of it, that is: a Cloud Logging write that refuses some
- * of a thousand entries names each one here, and a list that is not read
- * counts the entries it does not name as refused too. */
+/* Decoded status details we keep: the longest header value h2 delivers,
+ * base64-decoded. A Cloud Logging response that rejects some of a thousand
+ * entries names each here, and an unreadable list counts all as rejected. */
 static constexpr size_t GRPC_DETAILS_MAX = (size_t)H2_MAX_FIELD_BYTES * 8 / 5 / 4 * 3 + 3;
 static constexpr int GRPC_AUTH_MAX    = 2304; /* "Bearer " plus a Google access token */
 
-/* The longest a server may park us, whatever it said: the ceiling http.c puts
- * on Retry-After. A delay past an hour is not advice, and one near 2^64 --
- * the header is parsed to its full width -- would wrap the deadline
- * arithmetic in the sinks into an immediate retry, a tight loop against the
- * server that asked for patience. */
+/* The longest delay a server may ask for, as http.c caps Retry-After. A value
+ * near 2^64 would wrap the sinks' deadline arithmetic into a tight loop. */
 static constexpr uint64_t GRPC_PUSHBACK_MAX_MS = 3600u * 1000u;
 
 /* google.rpc.Status, Any, RetryInfo and Duration, by field number. */
@@ -46,16 +39,14 @@ struct grpc_client {
     char prefix[GRPC_PREFIX_LEN];
 
     char message[GRPC_MSG_MAX];
-    /* Made when a response carries details and given back before the next
-     * call: most never do, and a client at rest holds none. */
+    /* Allocated only for a response with details; freed by the next call. */
     unsigned char *details;
     size_t         details_len;
 
     grpc_done_fn done;
     void        *ud;
 
-    /* What the caller says its messages are already compressed with, or empty
-     * for the identity encoding every call used before this existed. */
+    /* What the caller's messages are compressed with; empty for identity. */
     char encoding[32];
 
     /* Borrowed; see grpc_set_metadata(). */
@@ -71,14 +62,8 @@ static bool type_url_is(const void *p, size_t n, const char *suffix)
     return n >= w && memcmp((const char *)p + n - w, suffix, w) == 0;
 }
 
-/* google.rpc.RetryInfo's retry_delay out of a google.rpc.Status, in
- * milliseconds, or 0 when the status carries none.
- *
- * This is the other way a server says when to come back, and for OTLP it is
- * the one that matters: the specification makes RESOURCE_EXHAUSTED retryable
- * exactly when RetryInfo is attached, and permanent otherwise. A delay of
- * zero is still an answer -- "now" -- so it is reported as one millisecond
- * rather than as silence, which the sinks would read as "never". */
+/* RetryInfo's retry_delay from a google.rpc.Status, in ms; 0 when absent, so
+ * a zero delay is returned as 1. */
 static uint64_t retry_info_ms(const void *details, size_t len)
 {
     pb_reader st;
@@ -114,9 +99,7 @@ static uint64_t retry_info_ms(const void *details, size_t len)
                         else if (df.field == PB_DURATION_NANOS)
                             nanos = df.varint;
                     }
-                    /* Both are signed on the wire; a negative one arrives as
-                     * a huge unsigned value and means the same as too large:
-                     * the ceiling. */
+                    /* Signed: a negative one arrives huge, so is capped. */
                     if (secs >= GRPC_PUSHBACK_MAX_MS / 1000 || nanos > 999999999u)
                         return GRPC_PUSHBACK_MAX_MS;
                     uint64_t ms = secs * 1000 + nanos / 1000000;
@@ -128,10 +111,6 @@ static uint64_t retry_info_ms(const void *details, size_t len)
     return 0;
 }
 
-/* grpc-message is percent-encoded, but only just: the spec escapes bytes
- * outside a small printable range, and everything else is itself. Anything
- * that is not a valid escape is kept literally, because this is a message for
- * a human in a log line and refusing to show it would help nobody. */
 bool grpc_status_parse(const char *text, int *code)
 {
     int         n = 0;
@@ -147,14 +126,15 @@ bool grpc_status_parse(const char *text, int *code)
     return true;
 }
 
+/* grpc-message is percent-encoded; anything that is not a valid escape is
+ * kept literally, since the text only goes to a log line. */
 static void percent_decode(char *dst, size_t cap, const char *src)
 {
     static const char HEX[] = "0123456789abcdefABCDEF";
     size_t            out   = 0;
 
     for (const char *p = src; *p && out + 1 < cap; p++) {
-        /* Each nibble looked up once. strchr finds the terminator too, which
-         * is why the two bytes are checked for being there first. */
+        /* strchr also finds the terminator, hence the check for both bytes. */
         const char *hi = p[0] == '%' && p[1] && p[2] ? strchr(HEX, p[1]) : nullptr;
         const char *lo = hi ? strchr(HEX, p[2]) : nullptr;
         if (hi && lo) {
@@ -170,9 +150,7 @@ static void percent_decode(char *dst, size_t cap, const char *src)
     dst[out] = '\0';
 }
 
-/* The gRPC status a non-200 HTTP status stands for. The protocol says a client
- * must synthesize one rather than pass the HTTP status up, because the
- * application above only speaks gRPC codes. */
+/* The gRPC status a non-200 HTTP status maps to, as the protocol requires. */
 static int status_from_http(int http)
 {
     switch (http) {
@@ -184,8 +162,8 @@ static int status_from_http(int http)
         return GRPC_PERMISSION_DENIED;
     case 404:
         return GRPC_UNIMPLEMENTED;
-    /* Not in gRPC's table: a proxy's, for a request that came too slowly
-     * to be read, which reached nothing behind it. */
+    /* 408 is not in gRPC's table: a proxy timing out a slow request, which
+     * reached nothing behind it. */
     case 408:
     case 429:
     case 502:
@@ -219,9 +197,7 @@ const char *grpc_code_name(int code)
     case GRPC_UNAUTHENTICATED:     return "UNAUTHENTICATED";
     default:                       break;
     }
-    /* Not a code this build knows. Returned rather than nullptr so a log line
-     * still says something specific, and static because the caller prints it
-     * before doing anything else. */
+    /* Unknown code. Static, since the caller prints it at once. */
     static char other[16];
     snprintf(other, sizeof(other), "CODE_%d", code);
     return other;
@@ -242,8 +218,7 @@ bool grpc_code_retryable(int code)
         return true;
     default:
         /* INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION, OUT_OF_RANGE,
-         * UNIMPLEMENTED: the same bytes would be refused the same way forever,
-         * so retrying is a loop that never ends and never delivers. */
+         * UNIMPLEMENTED: the same bytes would be rejected forever. */
         return false;
     }
 }
@@ -301,22 +276,15 @@ static void on_h2_done(void *ud, const h2_response *hr)
 
     const char *status = h2_header_last(hr, "grpc-status");
     if (hr->status != 200) {
-        /* A non-200 means the request never reached the service -- a proxy, a
-         * load balancer, an auth layer in front. Whatever grpc-status says (it
-         * usually says nothing), the HTTP status is the more informative half. */
+        /* Something in front of the service responded (a proxy, a load
+         * balancer, an auth layer); the HTTP status says more. */
         r.code = status_from_http(hr->status);
         snprintf(gc->message, sizeof(gc->message), "HTTP %d", hr->status);
         r.message = gc->message;
     } else if (!status || !grpc_status_parse(status, &r.code)) {
-        /* 200 and no grpc-status, or one that is not a status: empty, or
-         * words. The protocol requires one even for success, so this is no
-         * answer -- a peer that is not speaking gRPC, or a stream something
-         * in between ended before its trailers. Read as success (zero is
-         * what nothing parses to, and zero is OK) it is every record in the
-         * batch counted as delivered on the word of a peer that said nothing
-         * anybody can read. Read as a refusal it is every record dropped by
-         * a caller whose list of statuses says one it does not know is
-         * final. It is a call that got no verdict, and may be sent again. */
+        /* 200 without a valid grpc-status, which the protocol requires: not
+         * gRPC, or a stream cut before its trailers. Neither success nor
+         * rejection: no result, so it may be resent. */
         if (status)
             snprintf(gc->message, sizeof(gc->message), "the server sent grpc-status \"%.40s\"",
                      status);
@@ -365,18 +333,15 @@ static void on_h2_done(void *ud, const h2_response *hr)
             if (r.retry_after_ms == 0)
                 r.retry_after_ms = retry_info_ms(r.details, r.details_len);
         } else {
-            /* Not fatal: the status itself is the verdict and the details are
-             * an elaboration -- but the caller is told they were there. Said
-             * at debug because a server that sends details nobody can read
-             * is worth knowing about eventually. */
+            /* Not fatal: the status is the result and the details only add
+             * to it, but the caller is told they were lost. */
             r.details_lost = true;
             log_debug("grpc: could not keep grpc-status-details-bin (%zu bytes)", text);
         }
     }
 
-    /* The response message, with its frame header removed. An empty body is
-     * normal -- WriteLogEntriesResponse has no fields, and a failed call sends
-     * no message at all. */
+    /* An empty body is normal: WriteLogEntriesResponse has no fields, and a
+     * failed call sends no message. */
     r.oversize = hr->oversize;
     if (hr->body_len >= GRPC_PREFIX_LEN) {
         const unsigned char *p   = (const unsigned char *)hr->body;
@@ -386,10 +351,8 @@ static void on_h2_done(void *ud, const h2_response *hr)
             r.body     = hr->body + GRPC_PREFIX_LEN;
             r.body_len = len;
         }
-        /* p[0] == 1 would mean the message is compressed, which cannot happen:
-         * the request says grpc-accept-encoding: identity. A server that did
-         * it anyway is answering a question nobody asked, and the body is left
-         * empty rather than handed over as if it were protobuf. */
+        /* p[0] == 1 (compressed) is invalid: the request accepts identity
+         * only. Such a body is left empty rather than passed on as protobuf. */
     }
 
     if (done)
@@ -463,60 +426,42 @@ uint64_t grpc_tick(grpc_client *gc, uint64_t now_ms)
 bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const char *msg,
                size_t msg_len, grpc_done_fn done, void *ud)
 {
-    /* Four gigabytes is the format's ceiling; nothing here comes close, and a
-     * caller that did would otherwise write a truncated length. */
+    /* 4 GiB is the format's limit; past it the length would be truncated. */
     if (msg_len > 0xffffffffu)
         return false;
 
-    /* Refused before anything here is touched: a call in flight borrows the
-     * prefix and the callback below, and a second call must not overwrite
-     * either under it. */
+    /* A call in flight borrows the prefix and callback: refuse first. */
     if (!h2_idle(gc->h2))
         return false;
 
-    /* The last response's details were its caller's for as long as the
-     * callback ran. */
+    /* The last response's details were valid only during its callback. */
     free(gc->details);
     gc->details     = nullptr;
     gc->details_len = 0;
 
-    /* The frame's first byte says whether this message is compressed and the
-     * header below says with what. Both come from the caller's declaration,
-     * because the caller is the one holding the buffer and the one that
-     * compressed it. */
+    /* The caller compressed the buffer (grpc_set_encoding()). */
     gc->prefix[0] = gc->encoding[0] ? 1 : 0;
     gc->prefix[1] = (char)((msg_len >> 24) & 0xff);
     gc->prefix[2] = (char)((msg_len >> 16) & 0xff);
     gc->prefix[3] = (char)((msg_len >> 8) & 0xff);
     gc->prefix[4] = (char)(msg_len & 0xff);
 
-    /* method, path, content-type, te, grpc-accept-encoding, user-agent, and
-     * optionally authorization and grpc-encoding -- then whatever metadata the
-     * caller added. */
+    /* At most eight headers of our own, plus the caller's metadata. */
     h2_header hdrs[8 + GRPC_MAX_METADATA];
     uint32_t  nh = 0;
 
     hdrs[nh++] = (h2_header){ .name = ":method", .value = "POST" };
     hdrs[nh++] = (h2_header){ .name = ":path", .value = method };
-    /* The bare form, not "application/grpc+proto". The protocol allows the
-     * suffix and it is the more precise of the two, but Google's API frontend
-     * routes on the exact string and answers 404 to the suffixed one -- an
-     * HTTP 404 rather than a gRPC status, because it never recognised the
-     * request as gRPC at all. Verified against logging.googleapis.com: the
-     * same request differs only here and gets 200 with grpc-status 0. */
+    /* Not "application/grpc+proto": Google's API frontend routes on the exact
+     * string and responds HTTP 404 to the suffixed one. */
     hdrs[nh++] = (h2_header){ .name = "content-type", .value = "application/grpc" };
-    /* Required by the protocol, and the point of it is proxies: a hop that
-     * cannot carry trailers must refuse the request rather than deliver a call
-     * whose status can never arrive. */
+    /* Required: a proxy that cannot carry trailers must refuse the request
+     * rather than lose its status. */
     hdrs[nh++] = (h2_header){ .name = "te", .value = "trailers" };
-    /* Identity, because compressing on our side would mean carrying a
-     * compressor for a saving that TLS record compression does not give and
-     * that the batch's own encoding already got most of. */
+    /* Responses must come uncompressed: nothing here decompresses them. */
     hdrs[nh++] = (h2_header){ .name = "grpc-accept-encoding", .value = "identity" };
     if (gc->encoding[0])
         hdrs[nh++] = (h2_header){ .name = "grpc-encoding", .value = gc->encoding };
-    /* The caller's metadata is what an operator configured, which is where a
-     * vendor's key goes: every one of it is sent as a credential. */
     for (size_t i = 0; i < gc->md_count; i++)
         hdrs[nh++] = (h2_header){ .name      = gc->md[i].name,
                                   .value     = gc->md[i].value,
@@ -525,7 +470,7 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
                               .value = "logagent/" LOGAGENT_VERSION " grpc-c/0" };
 
     if (bearer) {
-        /* Cut short it would be another credential, and refused as one. */
+        /* A truncated token must not be sent. */
         int an = snprintf(gc->auth, sizeof(gc->auth), "Bearer %s", bearer);
         if (an < 0 || (size_t)an >= sizeof(gc->auth))
             return false;

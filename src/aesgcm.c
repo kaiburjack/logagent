@@ -2,8 +2,7 @@
 
 #include <string.h>
 
-/* Defined either way, so that a test of one with #if cannot quietly take
- * the wrong branch for a name nobody defined. */
+/* Both defined either way, so #if never tests an undefined name. */
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #if defined(__linux__)
@@ -21,11 +20,11 @@
 #define AESGCM_X86 0
 #endif
 
-/* How many records have been sealed here: what tells a test that the link
- * sent a record this way and not to the library, whose bytes are the same. */
+/* Records sealed here: how a test tells this path from the library's, which
+ * produces the same bytes. */
 static uint64_t g_sealed;
 
-/* GCM, as NIST SP 800-38D has it, for a 96-bit nonce:
+/* GCM (NIST SP 800-38D) with a 96-bit nonce:
  *
  *   J0      = nonce || 0x00000001
  *   C       = P xor AES(J0 + 1), AES(J0 + 2), ...   the counter in the last
@@ -33,31 +32,23 @@ static uint64_t g_sealed;
  *   S       = GHASH_H(A padded || C padded || len(A) || len(C)), H = AES(0)
  *   tag     = S xor AES(J0)
  *
- * GHASH is multiplication in GF(2^128) by H, and the field's bits run the
- * opposite way to a processor's: the first bit of a block is the lowest
- * coefficient. The arithmetic below follows Gueron and Kounavis, "Intel
- * Carry-Less Multiplication Instruction and its Usage for Computing the GCM
- * Mode" (Intel, rev. 2.02): each block's bytes are reversed, so that a
- * carry-less product of two of them is the field product shifted down by one
- * bit; the 256-bit product is shifted back up and reduced modulo
- * x^128 + x^7 + x^2 + x + 1 with shifts and exclusive ors. A product's
- * reduction distributes over addition, so four products are added first and
- * reduced once -- X = (X + C1)H^4 + C2 H^3 + C3 H^2 + C4 H -- which is the
- * other half of doing four blocks at a time.
+ * GHASH multiplies by H in GF(2^128), bit-reflected. As in Gueron and
+ * Kounavis, "Intel Carry-Less Multiplication Instruction and its Usage for
+ * Computing the GCM Mode" (Intel, rev. 2.02), blocks are byte-reversed, so a
+ * carry-less product is the field product shifted down a bit; it is shifted
+ * back and reduced modulo x^128 + x^7 + x^2 + x + 1. Four products are
+ * summed and reduced once: X = (X + C1)H^4 + C2 H^3 + C3 H^2 + C4 H.
  *
- * Constant time throughout: the instructions do the S-box and the
- * multiplications, nothing indexes a table by a secret, and no branch looks
- * at one. */
+ * Constant time: no table index or branch depends on a secret. */
 
 #if AESGCM_ARM || AESGCM_X86
 /* The round keys and how many rounds: 10 for a 128-bit key, 14 for 256. */
 enum { AESGCM_MAX_ROUND_KEYS = 15 };
 
-/* FIPS-197's expansion, with SubWord done by the processor's AES round: a
- * word repeated across a state has every row constant, so ShiftRows leaves
- * it as it is and what comes out of one round with a zero key is the S-box
- * applied to each byte. The words are little-endian, as the key's bytes lie:
- * RotWord is a rotation right by eight, and Rcon goes into the low byte. */
+/* FIPS-197 key expansion, with SubWord done by the processor's AES round: a
+ * word repeated across the state makes ShiftRows a no-op, so a round with a
+ * zero key applies the S-box to each byte. Words are little-endian, as the
+ * key's bytes lie, so RotWord rotates right by 8 and Rcon is the low byte. */
 static bool expand_key(const uint8_t *key, size_t key_len, uint32_t (*sub_word)(uint32_t),
                        uint8_t rk[AESGCM_MAX_ROUND_KEYS][16], int *rounds)
 {
@@ -299,9 +290,8 @@ __attribute__((target("+aes"))) static void arm_seal(const uint8_t rk[][16], int
     wipe(&k, sizeof(k));
 }
 
-/* AES and PMULL are in nearly every arm64 core and required of none, so they
- * are asked after: of the kernel on Linux, by the bits' numbers, which have
- * been those since the port; an Apple processor has both. */
+/* AES and PMULL are in nearly every arm64 core but not required, so they
+ * are detected: from hwcap on Linux; Apple processors have both. */
 static bool arm_can(void)
 {
     static int known; /* 0 not asked yet, 1 it can, -1 it cannot */
@@ -498,9 +488,8 @@ x86_seal(const uint8_t rk[][16], int nr, const uint8_t nonce[12], const uint8_t 
 #undef X86_LOAD
 #undef X86_STORE
 
-/* Leaf 1, ECX: bit 25 AES-NI, bit 1 PCLMULQDQ, bit 9 SSSE3, bit 19 SSE4.1 --
- * all of them in every x86-64 processor sold in the last ten years, and
- * asked after once. */
+/* Leaf 1, ECX: bit 25 AES-NI, bit 1 PCLMULQDQ, bit 9 SSSE3, bit 19 SSE4.1;
+ * every x86-64 of the last ten years has them. Checked once. */
 static bool x86_can(void)
 {
     static int known; /* 0 not asked yet, 1 it can, -1 it cannot */

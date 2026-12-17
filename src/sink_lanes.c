@@ -1,49 +1,23 @@
-/* sink_lanes.c -- several of one sink, so that several batches are in flight.
+/* sink_lanes.c -- several copies of one sink, for several batches in flight.
  *
- * A sink sends a batch and waits for the answer before it sends the next,
- * which is what makes "delivered" and "safe to forget" one event and is also
- * its ceiling: a batch for every round trip, however fast the lines arrive.
- * batches_in_flight above one lifts that the way Google's own logging client
- * does, with more senders: up to that many of the configured sink -- lanes --
+ * A sink waits for one batch's response before sending the next, so
+ * "delivered" and "safe to forget" are one event, at one batch per round
+ * trip. batches_in_flight above one puts up to that many copies (lanes)
  * behind the one queue the pipeline submits to.
  *
- * The setting is a ceiling and the load decides what is under it. The first
- * lane is made with the sink. Another is made when a batch is ready and every
- * lane there is has one out, and is closed again when it has had nothing to
- * send for LANE_REST_MS; so a node that is not in a hurry has one connection
- * and one lane's memory whatever the ceiling, a node that is has as many as
- * its lines need, and when the hurry is over it is back to one.
+ * Load decides the count: the first lane is made with the sink, another when
+ * a batch is ready and every lane has one out. Extra lanes close after
+ * LANE_REST_MS idle.
  *
- * The queue is where records wait, and the only place. A lane is handed a
- * batch out of it when the lane has nothing in hand, and sends it at once.
- * What makes a batch is what makes one for a sink on its own:
+ * A lane with nothing in hand is handed a batch from the queue and sends it
+ * at once. A batch is ready, as for a single sink, when it is full, when it
+ * has waited batch_timeout, or when reading has stopped and no lane has a
+ * batch out. While any lane retries, nothing is handed out and no lane is
+ * made, so at most the queue plus one batch per lane is held.
  *
- *   - batch_entries records are waiting, or batch_bytes of them, or the
- *     queue is as full as it gets;
- *   - or what is waiting has waited batch_timeout;
- *   - or the pipeline has said that reading has stopped, and no lane has a
- *     batch out: nothing more is coming until something is sent. While a
- *     lane does have one out, its answer is what lets more be read, and what
- *     is waiting is the start of the batch that reading fills.
- *
- * A destination that is refusing batches gets no more of them. While any
- * lane is trying a batch again nothing is handed out and no lane is made:
- * what the lanes already hold they keep and retry, the queue fills behind
- * them, and the pipeline stops reading, as it does behind one sink. The most
- * that is ever held is therefore the queue and one batch for each lane,
- * however long the outage; the files hold the rest. When a retry goes
- * through, handing out resumes, to every lane at once.
- *
- * Nothing here knows what kind of sink a lane is. Each has its own
- * connection and its own retries -- what it can share with the first, it is
- * given the chance to take from it when it is opened -- and each
- * acknowledges its own records: a record's place in its file is settled record by record,
- * so batches answered out of order are nothing the checkpoint can see. What a
- * destination makes of entries that arrive out of order is its own affair.
- *
- * The lanes share the sink's name, and so its metric series: what each one
- * sends, drops and retries is counted where it always was.
- */
+ * Each lane has its own connection and retries and acknowledges its own
+ * records; checkpoints settle record by record, so order does not matter.
+ * Lanes share the sink's name and metric series. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,12 +25,11 @@
 #include "log.h"
 #include "sink.h"
 
-/* How long a lane other than the first is kept with nothing to send. Long
- * enough that traffic which comes in waves does not pay a connection, a
- * handshake and a set of credentials for every wave. */
+/* How long an extra lane stays idle, so bursty traffic does not pay a
+ * connection, handshake and credentials per burst. */
 static constexpr uint64_t LANE_REST_MS = 30000;
 
-/* How long a lane that could not be made is left before it is tried again. */
+/* How long after a failed make before trying again. */
 static constexpr uint64_t LANE_RETRY_MS = 5000;
 
 typedef struct {
@@ -78,21 +51,16 @@ typedef struct {
     uint64_t batch_bytes;
     uint64_t batch_timeout_ms;
 
-    /* Since when the queue has had something in it that is not a batch yet;
-     * `gathering` says whether that is the case at all. */
+    /* Since when the queue has held less than a batch, if `gathering`. */
     bool     gathering;
     uint64_t since_ms;
-    /* The pipeline has stopped reading. Stays set until the queue is empty,
-     * like the flag of the same name in every sink. */
+    /* The pipeline stopped reading; set until the queue is empty. */
     bool flush_now;
 
     bool     make_failed;
     uint64_t make_failed_ms;
 
-    /* The most lanes that had a batch out at once since the gauge was last
-     * sampled. */
-    /* The most batches out at once, and when that was: a peak a second old
-     * gives way to whatever comes next. */
+    /* The most batches out at once, and when; it lasts a second. */
     uint32_t most_out;
     uint64_t most_out_ms;
     metric  *m_in_flight;
@@ -100,10 +68,9 @@ typedef struct {
 
 sink_config sink_lane_config(const sink_config *sc)
 {
-    /* The sink as configured, with a queue that holds the one batch a lane
-     * is handed and no more: the last record of a batch may be the one that
-     * takes it past batch_bytes, and a queue stops taking records only once
-     * it is past its own. */
+    /* The sink as configured, with a queue for the one batch a lane is
+     * handed: a queue stops taking records only once past its byte limit, so
+     * a batch's last record may take it past batch_bytes. */
     sink_config one       = *sc;
     uint32_t batch        = sink_batch_entries(sc);
     one.batches_in_flight = 1;
@@ -120,9 +87,8 @@ static bool whole_batch(const lanes_sink *ls)
            rqueue_full(q);
 }
 
-/* Whether the destination is refusing batches: some lane is trying its own
- * again for the destination's sake. One that holds aside records refused
- * for something about them alone is not: see sink_holds_aside(). */
+/* Whether the destination is refusing batches: some lane is retrying, other
+ * than for records held aside (sink_holds_aside()). */
 static bool any_retrying(const lanes_sink *ls)
 {
     for (uint32_t i = 0; i < ls->cap; i++)
@@ -131,9 +97,8 @@ static bool any_retrying(const lanes_sink *ls)
     return false;
 }
 
-/* A lane that holds records aside and has been handed nothing since: what it
- * is handed goes out beside them. `now` asks for one whose next attempt is
- * not waiting out a backoff. */
+/* A lane holding records aside with nothing handed since; a batch handed to
+ * it goes out with them. `now`: one not waiting out a backoff. */
 static sink *aside_lane(const lanes_sink *ls, bool now)
 {
     for (uint32_t i = 0; i < ls->cap; i++) {
@@ -157,9 +122,7 @@ static sink *open_lane(lanes_sink *ls, uint64_t now_ms)
     if (ls->make_failed && now_ms - ls->make_failed_ms < LANE_RETRY_MS)
         return nullptr;
 
-    /* What a sink has to say at info when it is made -- where it writes,
-     * what it lowered to the destination's limits -- the first lane said
-     * when the agent started. */
+    /* Quiet a new sink's info lines: the first lane logged them at start. */
     log_level was = log_get_level();
     if (was == LOG_INFO)
         log_set_level(LOG_WARN);
@@ -173,20 +136,16 @@ static sink *open_lane(lanes_sink *ls, uint64_t now_ms)
                  ls->base.name);
         return nullptr;
     }
-    /* What the first lane has that this one would otherwise have to get for
-     * itself, with its first batch waiting on it. */
+    /* Share what the first lane already fetched, so no batch waits for it. */
     if (s->vt->adopt)
         s->vt->adopt(s, ls->lane[0].s);
     s->wait.lane = true; /* this sink counts the time for all of them */
     return s;
 }
 
-/* A lane to hand a batch to. One that holds records aside first, and sends
- * them with it -- as a sink on its own sends what it holds with whatever it
- * takes next, rather than alone to be refused alone. Then one with nothing
- * in hand, or one more if there may be one more. Last, one that holds
- * records aside while it waits out a backoff: the batch goes when that is
- * over, rather than waiting for as long as those records are held. */
+/* A lane to hand a batch to: first one holding records aside, so they do not
+ * go alone to be refused alone; then an idle or new one; last, one holding
+ * records aside during a backoff. */
 static sink *free_lane(lanes_sink *ls, uint64_t now_ms)
 {
     sink *aside = aside_lane(ls, true);
@@ -238,17 +197,15 @@ static uint64_t close_rested(lanes_sink *ls, uint64_t now_ms)
     return next;
 }
 
-/* A batch from the head of the queue into a lane that has nothing, which
- * sends it on its next tick: see tick_lanes(). */
+/* Moves a batch from the queue head into an idle lane, which sends it on its
+ * next tick: see tick_lanes(). */
 static void hand(lanes_sink *ls, sink *to, uint64_t now_ms)
 {
     rqueue  *q     = &ls->base.q;
     uint64_t bytes = 0;
     for (uint32_t n = 0; n < ls->batch_entries && bytes < ls->batch_bytes; n++) {
         record *r = rqueue_peek(q);
-        /* Straight into the lane's queue rather than through sink_submit: it
-         * was counted as submitted when the pipeline gave it to this sink,
-         * and is the same submission still. */
+        /* Not sink_submit: it was counted as submitted already. */
         if (!r || !rqueue_push(&to->q, r))
             break;
         bytes += record_footprint(r);
@@ -265,18 +222,10 @@ static bool tick_lanes(lanes_sink *ls, uint64_t now_ms)
         sink *s = ls->lane[i].s;
         if (!s)
             continue;
-        /* A lane only ever holds what it was handed, and what it was handed
-         * is to go: it is told so on every tick it has anything, because a
-         * sink takes being told as meant for the one request it then sends.
-         * A destination that takes less in a request than it was handed --
-         * a limit of its own, a push that closes at a byte ceiling, entries
-         * carried over for size -- leaves the rest in the lane's hand, and
-         * told once that rest would sit out batch_timeout, the lane counted
-         * as busy for all of it. */
-        /* Except what a lane holds aside, with nothing handed to go beside
-         * it: told to go, it would go alone, be refused alone, and the lane
-         * back off with a batch's worth of room in it. Left, it goes beside
-         * the next batch, or alone when its own wait is over. */
+        /* Flush a lane on every tick it holds anything: a sink takes a flush
+         * as meant for its next request only, so leftovers would wait out
+         * batch_timeout. Except records held aside with nothing handed: they
+         * would be refused alone, so they wait for the next batch. */
         if (!sink_quiet(s) && !(sink_holds_aside(s) && rqueue_empty(&s->q)))
             sink_request_flush(s);
         if (sink_tick(s, now_ms))
@@ -291,8 +240,7 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
     rqueue     *q      = &s->q;
     uint32_t    wholes = 0;
 
-    /* The lanes first: an answer that has arrived is settled here, and the
-     * lane it came back to has nothing in hand again. */
+    /* Lanes first: responses that arrived are settled, freeing their lanes. */
     bool more = tick_lanes(ls, now_ms);
 
     if (!rqueue_empty(q) && !ls->gathering) {
@@ -303,12 +251,9 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
         for (sink *to; whole_batch(ls) && (to = free_lane(ls, now_ms)) != nullptr; wholes++)
             hand(ls, to, now_ms);
 
-        /* Less than a batch. It goes when it has waited its time, or when
-         * nothing more is coming until it does: reading has stopped and no
-         * lane is out with a batch whose answer would start it again. A file
-         * whose allowance is not a whole number of batches would otherwise
-         * send the odd lines on a spare lane every round trip -- a request
-         * for forty-eight entries beside each one for a thousand. */
+        /* Less than a batch goes after batch_timeout, or when reading has
+         * stopped and no lane's response would restart it; else odd lines
+         * would take a spare lane every round trip. */
         bool part = false;
         if (!rqueue_empty(q) && !whole_batch(ls)) {
             bool timed_out = now_ms - ls->since_ms >= ls->batch_timeout_ms;
@@ -319,7 +264,7 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
                 part = true;
             }
         }
-        /* Sent in this tick, not in whichever comes next. */
+        /* Sent in this tick, not the next. */
         if ((wholes || part) && tick_lanes(ls, now_ms))
             more = true;
     }
@@ -330,17 +275,16 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
         ls->most_out_ms = now_ms;
     }
 
-    /* Read before it is cleared: a hand that took everything there was has
-     * still made room in a queue that reading had stopped for. */
+    /* Read before it is cleared: a hand that emptied the queue still made
+     * room for reading that had stopped. */
     bool     stopped = ls->flush_now;
     uint64_t wake    = close_rested(ls, now_ms);
     if (rqueue_empty(q)) {
         ls->gathering = false;
         ls->flush_now = false;
     } else if (!whole_batch(ls)) {
-        /* Woken when the wait is over. Not when it already is: then what is
-         * waiting is waiting for a lane, and a lane coming free is an answer
-         * arriving, which wakes the loop by itself. */
+        /* Wake when the wait is over; if it is, a lane freed by a response
+         * (which wakes the loop) is what it waits for. */
         uint64_t waited = now_ms - ls->since_ms;
         if (waited < ls->batch_timeout_ms && ls->batch_timeout_ms - waited < wake)
             wake = ls->batch_timeout_ms - waited;
@@ -348,8 +292,7 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
     if (wake != UINT64_MAX)
         loop_timer_set(ls->loop, ls->timer, wake);
 
-    /* Reading had stopped and there is room again: go round at once rather
-     * than when something else wakes the loop. */
+    /* Reading had stopped and there is room again: go round at once. */
     return more || (wholes && stopped);
 }
 
@@ -368,10 +311,8 @@ static bool lanes_retrying(const sink *s)
     return any_retrying((const lanes_sink *)s);
 }
 
-/* What the lane furthest from delivering waits for, in sink_wait's order: a
- * batch one of them is trying again before a request another has out, and
- * that before a batch not sent yet. One lane's refused batch is what holds
- * every lane, and a request out is what the queue behind it waits for. */
+/* The worst wait among the lanes, by sink_wait's order: a retried batch (it
+ * holds every lane), then a request out, then a batch not yet sent. */
 static unsigned lanes_waits(const sink *s)
 {
     const lanes_sink *ls = (const lanes_sink *)s;
@@ -384,11 +325,8 @@ static unsigned lanes_waits(const sink *s)
     return on;
 }
 
-/* Whether some lane holds records aside, refused for something about them
- * alone. Not asked by the lanes themselves -- aside_lane() is -- but by
- * whoever has to know whether this sink can still deliver what it holds: a
- * removed one that only holds such records is let go after
- * shutdown.drain_timeout, as one that is retrying is. */
+/* Whether some lane holds records aside: a removed sink holding only such
+ * records is let go after shutdown.drain_timeout, as a retrying one is. */
 static bool lanes_holds_aside(const sink *s)
 {
     const lanes_sink *ls = (const lanes_sink *)s;
@@ -398,10 +336,7 @@ static bool lanes_holds_aside(const sink *s)
     return false;
 }
 
-/* Every lane's queue and batch: the lanes are sinks of their own behind this
- * one's queue, which sink_oldest() has already looked at. */
-/* Each lane counts what its own requests delivered, and a lane that closes
- * leaves its count to this sink's own, so the sum only grows. */
+/* A closing lane adds its count to this sink's own, so the sum only grows. */
 static uint64_t lanes_taken(const sink *s)
 {
     const lanes_sink *ls = (const lanes_sink *)s;
@@ -412,6 +347,7 @@ static uint64_t lanes_taken(const sink *s)
     return n;
 }
 
+/* Over the lanes' queues and batches; sink_oldest() has seen this queue. */
 static bool lanes_oldest(const sink *s, uint32_t *read_ms)
 {
     const lanes_sink *ls  = (const lanes_sink *)s;
@@ -450,8 +386,7 @@ static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *
         *records += rqueue_len(&ls->lane[i].s->q);
         *bytes += rqueue_bytes(&ls->lane[i].s->q);
     }
-    /* Sampled when it is read, so the peak is the last second's by its age
-     * rather than by a sampler resetting it. */
+    /* The last second's peak, judged by its age, not reset by the sampler. */
     uint32_t out = busy_lanes(ls);
     if (now_ms - ls->most_out_ms < 1000 && ls->most_out > out)
         out = ls->most_out;
@@ -463,8 +398,8 @@ static void lanes_zero(sink *s)
     metric_set(((lanes_sink *)s)->m_in_flight, 0);
 }
 
-/* What the lanes hold, each as the sink they are lanes of was told to: it
- * was all read before what that sink still has queued. */
+/* Each lane's records go as this sink's `leaving` says; all were read before
+ * this sink's queue. */
 static void lanes_put_down(sink *s)
 {
     lanes_sink *ls = (lanes_sink *)s;
@@ -478,8 +413,8 @@ static void lanes_put_down(sink *s)
 static void lanes_destroy(sink *s)
 {
     lanes_sink *ls = (lanes_sink *)s;
-    /* The first last: the others may be using what is its. Each puts down
-     * what it still holds as the sink they are lanes of was told to. */
+    /* The first lane last: the others may use what is its. Each puts down
+     * what it holds as this sink's `leaving` says. */
     for (uint32_t i = ls->cap; i-- > 0;)
         if (ls->lane[i].s) {
             ls->lane[i].s->leaving = s->leaving;
@@ -537,8 +472,7 @@ sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *
                        "sink"),
         sc->name);
 
-    /* The first lane now, so that a sink that cannot be made is a start that
-     * fails and says why. */
+    /* The first lane now, so a sink that cannot be made fails the start. */
     ls->lane[0].s = make(ud);
     if (!ls->lane[0].s) {
         sink_destroy(&ls->base);

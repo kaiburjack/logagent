@@ -5,15 +5,10 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Snappy compresses in independent 64 KB blocks. That is not an arbitrary
- * choice on our part -- it is what makes every back-reference offset fit in
- * sixteen bits, so the four-byte-offset copy form can never occur and is not
- * implemented below. */
+/* Snappy works in independent 64 KB blocks, so every back-reference offset
+ * fits in 16 bits; the four-byte-offset copy form is not implemented. */
 static constexpr unsigned SN_BLOCK_LOG = 16u;
 static constexpr unsigned SN_BLOCK     = 1u << SN_BLOCK_LOG;
-/* The paragraph above is a claim about the emitter, so let the build hold it:
- * past sixteen bits an offset needs the four-byte copy form, and the encoder
- * below would silently emit a two-byte one for a distance that does not fit. */
 static_assert(SN_BLOCK_LOG <= 16u,
               "a block over 64 KB needs the four-byte-offset copy form, which "
               "this encoder does not implement");
@@ -21,11 +16,9 @@ static_assert(SN_BLOCK_LOG <= 16u,
 static constexpr unsigned SN_MAX_HASH_BITS = 14u;
 static constexpr unsigned SN_MIN_HASH_BITS = 8u;
 
-/* Bytes of lookahead the matcher assumes it can read past the current
- * position without checking. Below this, a block is emitted as one literal.
- * The wide literal in emit_literal reads sixteen bytes from a literal that
- * ends at most this far before the block's end, which is what the bound on
- * it below holds. */
+/* Bytes the matcher reads past the current position without checking. A
+ * shorter block is emitted as one literal. emit_literal's wide copy reads 16
+ * bytes from a literal that ends at least this far before the block's end. */
 static constexpr unsigned SN_INPUT_MARGIN = 15u;
 static_assert(SN_INPUT_MARGIN >= 15u, "the wide literal reads sixteen bytes from its start");
 
@@ -41,18 +34,14 @@ static uint32_t load32(const char *p)
     return v;
 }
 
-/* Only ever compared against itself, so the byte order of load32 does not
- * matter: on a big-endian machine this is a different hash, not a wrong one. */
+/* Only compared with itself, so load32's byte order does not matter. */
 static uint32_t hash4(uint32_t bytes, uint32_t shift)
 {
     return (bytes * 0x1e35a7bdu) >> shift;
 }
 
-/* Everything below writes through a raw cursor rather than through buf_putc.
- * snappy_compress() reserves the worst case for the whole output up front --
- * the bound is exactly what snappy_max_compressed_len() is for -- so the inner
- * loop needs no capacity check and no call per byte. A three-byte copy tag was
- * three function calls before, and copies are what log data is made of. */
+/* Output goes through a raw cursor, not buf_putc: the caller reserves
+ * snappy_max_compressed_len() up front, so the loop has no capacity checks. */
 
 static uint64_t load64(const char *p)
 {
@@ -68,16 +57,10 @@ static size_t match_len(const char *a, const char *b, const char *limit)
     size_t m = 0;
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    /* Sixteen bytes a step, then eight. Log lines repeat long runs -- a
-     * timestamp, a level, a path prefix, the whole of the previous entry's
-     * metadata -- so matches run to hundreds of bytes and the extension is
-     * the matcher's main cost; two words a step is one loop branch per
-     * sixteen bytes. The XOR's lowest set bit is in the first byte that
-     * differs, which is only true little-endian; elsewhere the plain loop
-     * below runs. */
-    /* And before either, thirty-two: two blocks from each side, and one
-     * question of all four -- is anything different. This loop only says
-     * yes or no; the steps below find where. */
+    /* 32 bytes a step, then 16, then 8: log lines repeat long runs, so match
+     * extension is the main cost. The 32-byte step only detects a difference;
+     * the later steps locate it. Little-endian only, where the XOR's lowest
+     * set bit is in the first differing byte. */
     while (a + m + 32 <= limit) {
         block16 a0, a1, b0, b1, diff;
         memcpy(a0.b, a + m, sizeof(a0.b));
@@ -121,18 +104,12 @@ static char *put_varint(char *op, size_t v)
     return op;
 }
 
-/* Tag byte 0b......00. Lengths up to 60 ride in the tag; longer ones put
- * len-1 in one to four little-endian bytes after it.
- *
- * With `wide`, a literal of up to sixteen bytes is written as one
- * sixteen-byte copy and the cursor moved by its length: two word stores
- * where a call to memcpy would be a call. That reads past the literal's end
- * and writes past the cursor, so it is allowed only from the main loop,
- * where at least SN_INPUT_MARGIN bytes of input follow the literal -- the
- * read stays inside the block -- and the output's reservation, the worst
- * case for all of the input plus thirty-two, is further off than sixteen
- * bytes because those input bytes are still to be written. The block's
- * tail, which has neither guarantee, takes the exact copy. */
+/* Tag byte 0b......00. Lengths up to 60 go in the tag; longer ones put len-1
+ * in one to four little-endian bytes after it. With `wide`, a literal of up
+ * to 16 bytes is written as one 16-byte copy, reading past the literal and
+ * writing past the cursor. Only the main loop uses it: at least
+ * SN_INPUT_MARGIN input bytes follow the literal, and the output reservation
+ * has room for them. The block's tail takes the exact copy. */
 static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
 {
     size_t n = len - 1;
@@ -143,9 +120,8 @@ static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
         return op + len;
     }
 
-    /* The length less one follows the tag, little-endian, in as few bytes as
-     * hold it. A literal is never longer than its block, so that is one byte
-     * or two, and they are written in place. */
+    /* len-1 follows the tag, little-endian. A literal is never longer than
+     * its block, so that is one or two bytes. */
     static_assert(SN_BLOCK <= 0x10000, "a literal's length less one must fit in two bytes");
     if (n < 60) {
         *op++ = (char)(n << 2);
@@ -195,20 +171,17 @@ static char *emit_copy(char *op, size_t offset, size_t len)
     return emit_copy64(op, offset, len);
 }
 
-/* The farthest back a copy reaches: its two-byte form's offset. Also the
- * mask a position is kept to in the table, below. */
+/* The farthest back a copy reaches (a two-byte offset). Also the mask for
+ * positions in the hash table. */
 static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
 
 /* `far` is for a region longer than a block, which a stream compresses whole
- * (see SN_RUN_AT). The table holds positions modulo 65536 either way, and
- * `far` reads a candidate as that far back, modulo 65536 -- never further than
- * a two-byte offset reaches. In a block it is the position the table names;
- * past one, an entry older than that is read as some position within reach
- * instead, which the four bytes compared next either bear out, as a match as
- * good as any, or not. Only a distance of nothing is no candidate at all.
- * Inlined into both callers, so a block of the one-shot pays nothing for
- * it. */
+ * (see SN_RUN_AT). The table holds positions modulo 65536; with `far` a
+ * candidate is that distance back, modulo 65536, so always within a two-byte
+ * offset. A stale entry then names some other position in reach, which the
+ * four-byte compare checks like any candidate; a distance of zero is none.
+ * Always inlined, so the one-shot pays nothing for `far`. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
                                                           uint16_t *table, uint32_t shift,
                                                           bool far)
@@ -227,9 +200,8 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
 
         next_hash = hash4(load32(++ip), shift);
         for (;;) {
-            /* Nothing matched recently, so step further between probes: on
-             * incompressible input this degrades to a memcpy rather than
-             * hashing every byte. */
+            /* No recent match: probe further apart, so incompressible input
+             * costs about a memcpy rather than a hash per byte. */
             uint32_t    skip    = 32;
             const char *next_ip = ip;
             do {
@@ -248,9 +220,8 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
-            /* A match. Extend it, emit it, and keep going as long as the very
-             * next position also matches -- runs of repeated structure are the
-             * common case in log lines. */
+            /* A match: extend and emit it, and repeat while the next position
+             * also matches, as repeated structure is common in log lines. */
             do {
                 const char *match_start = ip;
                 size_t      matched     = 4 + match_len(ip + 4, candidate + 4, ip_end);
@@ -282,11 +253,9 @@ int snappy_compress(buf *out, const char *in, size_t n)
 {
     uint16_t table[1u << SN_MAX_HASH_BITS];
 
-    /* The whole output, once. Everything below writes through `op` with no
-     * bounds check, which is only sound because this bound holds: a copy is
-     * at most three bytes for four or more input bytes, so literals are the
-     * worst case, and 32 + n + n/6 covers every block's framing on top of the
-     * input itself. */
+    /* Reserve the whole output once; `op` then writes with no bounds checks.
+     * A copy is at most 3 bytes for 4 or more input bytes, so all-literal is
+     * the worst case, and 32 + n + n/6 covers each block's framing. */
     if (buf_reserve(out, snappy_max_compressed_len(n)) != 0)
         return -1;
 
@@ -296,8 +265,8 @@ int snappy_compress(buf *out, const char *in, size_t n)
     for (size_t off = 0; off < n; off += SN_BLOCK) {
         size_t len = n - off < SN_BLOCK ? n - off : SN_BLOCK;
 
-        /* Size the table to the block: a 200-byte block does not need 16384
-         * slots, and zeroing them would cost more than the search saves. */
+        /* Size the table to the block: zeroing 16384 slots for a 200-byte
+         * block costs more than the search saves. */
         uint32_t bits = SN_MIN_HASH_BITS;
         while (bits < SN_MAX_HASH_BITS && ((size_t)1 << bits) < len)
             bits++;
@@ -312,15 +281,10 @@ int snappy_compress(buf *out, const char *in, size_t n)
 
 /* -------------------------------------------------------------- stream -- */
 
-/* A stream compresses from the caller's own buffer, once a block's worth has
- * been written to it, and empties it; nothing of one run is named by the
- * next, so a stream keeps no history and owns no buffer.
- *
- * What is there goes as one region, a block and up to a piece -- the
- * format's blocks are only an encoder's, and what a decoder holds a copy to
- * is its offset, which `far` keeps inside sixteen bits. A run is never
- * shorter than one of the one-shot's blocks, and given a quarter-block at a
- * time it is exactly one, which makes the stream the one-shot byte for byte. */
+/* A stream compresses from the caller's buffer once a block's worth is there,
+ * then empties it; runs never refer to each other, so it keeps no history. A
+ * run is one region, a block plus up to one piece, kept within 16-bit offsets
+ * by `far`. Fed quarter blocks, it matches snappy_compress() byte for byte. */
 static constexpr size_t SN_RUN_AT = SN_BLOCK;
 
 static unsigned varint_width(uint64_t v)
@@ -335,9 +299,8 @@ static unsigned varint_width(uint64_t v)
 
 int snappy_stream_begin(snappy_stream *ss, buf *out, size_t hint)
 {
-    /* The length the format begins with, which is the whole input's: room
-     * for as many bytes as `hint` takes, settled at the end, where a guess
-     * of the wrong width moves what was written by the difference. */
+    /* Reserve the leading length varint at the width `hint` needs.
+     * snappy_stream_end() fills it in, moving the output if the width differs. */
     ss->width = varint_width(hint);
     ss->at    = out->len;
     ss->total = 0;
@@ -395,10 +358,9 @@ int snappy_stream_end(snappy_stream *ss, buf *out, buf *in)
 
 size_t snappy_stream_slack(size_t n, size_t between)
 {
-    /* stream_run's reserve, past what it writes: the worst case of the most
-     * it compresses at once -- a take runs once a block is waiting, so a
-     * block less a byte and what was written after it -- and the length's
-     * widening. */
+    /* stream_run's reservation: the worst case for the most it compresses at
+     * once (a take runs once a block is waiting, so a block less one byte plus
+     * what came after), plus 5 for widening the length varint. */
     size_t run = between < SIZE_MAX - SN_RUN_AT ? SN_RUN_AT - 1 + between : SIZE_MAX;
     size_t m   = n < run ? n : run;
     return snappy_max_compressed_len(m) + 5;

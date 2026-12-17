@@ -1,8 +1,6 @@
-/* yaml.h -- the YAML subset logagent configures itself from.
+/* yaml.h -- the YAML subset logagent reads its config from.
  *
- * Full YAML is a large specification with a number of famously surprising
- * corners. A log agent needs a config file, not a data-interchange format, so
- * this parser implements the part people actually write:
+ * It implements the part of YAML people write in config files:
  *
  *   key: value                 maps, by indentation
  *   - item                     sequences, by indentation
@@ -11,18 +9,15 @@
  *   "quoted"  'quoted'         quoted scalars, with \-escapes in double quotes
  *   # comment                  to end of line, outside quotes
  *
- * A quoted scalar is read exactly as the same text unquoted would be: quoting
- * lets a scalar hold what a plain one cannot (a ` #`, a `: `, a leading quote,
- * `{` or `[`), and nothing more. "true" is true where a boolean is asked for.
+ * A quoted scalar means the same as the text unquoted; quoting only lets it
+ * hold what a plain one cannot (` #`, `: `, a leading quote, `{` or `[`).
+ * "true" is true where a boolean is expected.
  *
- * Deliberately absent: anchors and aliases, tags, multiple documents, block
- * scalars (| and >), complex keys, and multi-line flow collections. Tabs are
- * rejected outright rather than guessed at, because a tab-indented file that
- * parses "successfully" but differently from what the author saw is worse than
- * an error.
+ * Not supported: anchors and aliases, tags, multiple documents, block scalars
+ * (| and >), complex keys, multi-line flow collections. Tabs are an error, so
+ * a tab-indented file cannot parse differently from how it looks.
  *
- * Everything is allocated from a caller-supplied arena and lives exactly as
- * long as that arena. Nothing here frees.
+ * Everything is allocated from the caller's arena; nothing here frees.
  */
 #ifndef LOGAGENT_YAML_H
 #define LOGAGENT_YAML_H
@@ -77,19 +72,17 @@ typedef struct {
     int  line; /* 1-based; 0 when the problem is not tied to a line */
 } yaml_error;
 
-/* Parses a whole document. Returns nullptr and fills err on failure. An empty or
- * comment-only document yields an empty map rather than nullptr, so callers can
- * treat "no config" and "empty config" identically. */
+/* Parses a whole document. Returns nullptr and fills err on failure. An empty
+ * or comment-only document gives an empty map. */
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err);
 
-/* Map lookup. Marks the pair used; yaml_unused_key() then reports anything the
- * config binder never asked for, which is how typos become startup errors
- * instead of silently ignored settings. */
+/* Map lookup; marks the pair used. yaml_unused_key() then finds keys the
+ * config never asked for, so a typo fails at startup. */
 yaml_node *yaml_map_get(yaml_node *n, const char *key);
 bool       yaml_unused_key(const yaml_node *n, const char **out_key, int *out_line);
 
-/* Scalar conversions. Each returns false if the node is the wrong kind or the
- * text does not convert; *out is untouched in that case. */
+/* Scalar conversions. Each returns false, leaving *out alone, if the node is
+ * the wrong kind or the text does not convert. */
 bool yaml_as_string(const yaml_node *n, const char **out);
 bool yaml_as_bool(const yaml_node *n, bool *out);
 bool yaml_as_u64(const yaml_node *n, uint64_t *out);

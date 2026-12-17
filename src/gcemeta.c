@@ -1,9 +1,7 @@
 /* gcemeta.c -- see gcemeta.h.
  *
  * A small state machine over one HTTP client: fetch each fact in turn, then
- * the token, then sit still until the token needs replacing. The facts are
- * fetched once because they cannot change; a node does not move between
- * clusters while it is running.
+ * the token, then wait until the token needs replacing.
  */
 #include "gcemeta.h"
 
@@ -17,9 +15,8 @@
 #include "log.h"
 #include "util.h"
 
-/* The link-local metadata service. Plain HTTP by design: it is not reachable
- * off the host, and TLS to 169.254.169.254 would be a certificate nobody can
- * issue. */
+/* Plain HTTP by design: the service is link-local, and no certificate can be
+ * issued for 169.254.169.254. */
 #define GM_HOST "metadata.google.internal"
 static constexpr int GM_PORT = 80;
 
@@ -30,13 +27,11 @@ static constexpr int GM_MAX_RESPONSE       = 16384;
 static constexpr unsigned GM_BACKOFF_BASE = 500u;
 static constexpr unsigned GM_BACKOFF_MAX  = 60000u;
 
-/* How much of a token's lifetime to use before replacing it. The remaining
- * fifth is the margin for a metadata server that is briefly unavailable: at an
- * hourly expiry that is twelve minutes of retries before anything is at risk. */
+/* Percent of a token's lifetime used before replacing it; the last fifth
+ * (twelve minutes an hour) covers a briefly unavailable server. */
 static constexpr int GM_REFRESH_FRACTION = 80;
 
-/* A token without an expiry, or with an absurd one, is treated as good for
- * this long rather than trusted or discarded. */
+/* A token with no expiry, or an absurd one, is taken as good for this long. */
 static constexpr int GM_DEFAULT_LIFETIME_S = 3600;
 static constexpr int GM_MAX_LIFETIME_S     = 24 * 3600;
 
@@ -48,13 +43,11 @@ typedef struct {
 
 enum { GM_PROJECT, GM_CLUSTER, GM_LOCATION, GM_INSTANCE, GM_ZONE, GM_FACT_COUNT };
 
-/* Order matters only for the log line on failure: the project is asked for
- * first so that a metadata server that is not there at all says so before
- * anything GKE-specific is attempted. */
+/* The project comes first, so a missing metadata server is reported before
+ * anything GKE-specific is tried. */
 static const fact_spec FACTS[GM_FACT_COUNT] = {
     [GM_PROJECT]  = { "/computeMetadata/v1/project/project-id", GM_PROJECT, true },
-    /* GKE sets these two as instance attributes; a plain Compute Engine VM has
-     * neither, and 404 is the normal answer there rather than a failure. */
+    /* GKE-only instance attributes: a 404 is normal on a plain VM. */
     [GM_CLUSTER]  = { "/computeMetadata/v1/instance/attributes/cluster-name", GM_CLUSTER, false },
     [GM_LOCATION] = { "/computeMetadata/v1/instance/attributes/cluster-location", GM_LOCATION,
                       false },
@@ -113,8 +106,8 @@ static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...)
     g->attempt++;
     g->next_ms = now_ms + delay;
 
-    /* Loud once, then quiet: a metadata server that is missing will be missing
-     * for a while, and the sink already reports that it cannot send. */
+    /* Warn once, then debug: a missing metadata server stays missing a while,
+     * and the sink already reports that it cannot send. */
     if (first)
         log_warn("gce metadata: %s (retrying, in %llums)", g->err, (unsigned long long)delay);
     else
@@ -128,8 +121,7 @@ static void succeeded(gcemeta *g)
     g->err[0]   = '\0';
 }
 
-/* "projects/123456789/zones/europe-west3-a" -> "europe-west3-a". The full path
- * is what the metadata server returns and what nothing else wants. */
+/* "projects/123456789/zones/europe-west3-a" -> "europe-west3-a". */
 static const char *zone_tail(const char *s)
 {
     const char *slash = strrchr(s, '/');
@@ -153,8 +145,7 @@ static void publish_facts(gcemeta *g)
              g->facts.instance_name ? g->facts.instance_name : "?");
 }
 
-/* The metadata server answers facts as bare text with no trailing newline, but
- * nothing in its contract promises that, so trim. */
+/* Facts come as bare text; nothing promises no trailing newline, so trim. */
 static char *trimmed_copy(const char *s, size_t len)
 {
     while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' '))
@@ -194,9 +185,8 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
         return false;
     }
 
-    /* An expiry that is missing, zero, negative or implausibly far away is
-     * replaced rather than trusted: the cost of refreshing too often is one
-     * request an hour, and the cost of trusting a wrong one is silent 401s. */
+    /* A missing, non-positive or implausible expiry is replaced: refreshing
+     * too often costs a request an hour, trusting a wrong one silent 401s. */
     int64_t secs = GM_DEFAULT_LIFETIME_S;
     if (exp && exp->kind == JSON_NUMBER && exp->u.num.is_int) {
         secs = exp->u.num.i;
@@ -204,8 +194,7 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
         double d = json_number_double(exp);
         secs     = d > 0 && d < (double)GM_MAX_LIFETIME_S ? (int64_t)d : 0;
     } else if (exp && exp->kind == JSON_STRING) {
-        /* A proxy or a stub that quotes it. The digits are the number; a
-         * lifetime spelled any other way is not trusted. */
+        /* Quoted by a proxy or stub: only plain digits are trusted. */
         jstr    js  = jstr_of(exp);
         int64_t num = 0;
         secs        = 0;
@@ -247,8 +236,7 @@ static void done(void *ud, const http_response *r)
         return;
     }
 
-    /* A 404 on an optional fact is an answer, not a failure: this is a Compute
-     * Engine instance that is not part of a GKE cluster. */
+    /* A 404 on an optional fact is not a failure: a VM outside GKE. */
     if (r->status == 404 && !token_request && !FACTS[step].required) {
         log_debug("gce metadata: no %s on this instance", FACTS[step].path);
         succeeded(g);
@@ -286,9 +274,8 @@ static void start(gcemeta *g, uint64_t now_ms)
     bool        token_request = g->facts_done;
     const char *path          = token_request ? GM_TOKEN_PATH : FACTS[g->step].path;
 
-    /* Without this header the metadata server refuses to answer, which is what
-     * keeps a browser or a request-forgery bug from reading credentials out of
-     * it. */
+    /* The server refuses requests without this header, which keeps a browser
+     * or a request-forgery bug from reading credentials out of it. */
     http_header hdrs[1] = { { "Metadata-Flavor", "Google" } };
 
     g->state = GM_INFLIGHT;
@@ -356,9 +343,8 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
 {
     http_tick(g->http, now_ms);
 
-    /* An expired token is worse than no token: it produces 401s that look like
-     * a permissions problem. Drop it the moment it is stale, whatever the
-     * refresh is doing. */
+    /* An expired token is worse than none: its 401s look like a permissions
+     * problem. Drop it once stale, whatever the refresh is doing. */
     if (g->token && now_ms >= g->token_expires_ms) {
         log_warn("gce metadata: the access token expired before it could be replaced");
         free(g->token);
@@ -409,7 +395,7 @@ void gcemeta_invalidate_token(gcemeta *g, uint64_t serial)
     g->token            = nullptr;
     g->token_expires_ms = 0;
     g->token_refresh_ms = 0;
-    /* Clear the backoff as well: this is not the metadata server failing. */
+    /* Clear the backoff too: the metadata server did not fail. */
     g->next_ms = 0;
 }
 

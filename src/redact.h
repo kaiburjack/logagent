@@ -1,28 +1,23 @@
-/* redact.h -- masking secrets out of records before any sink sees them.
+/* redact.h -- masking secrets in records before any sink sees them.
  *
- * The agent is the last chokepoint on the node: after pipeline_emit builds a
- * record, the bytes are shared, immutable, and on their way off the machine.
- * So masking happens once, here, on the parsed-but-not-yet-copied message and
- * fields -- never per sink, and never by mutating anything a refused emit
- * would re-present.
+ * Once pipeline_emit builds a record its bytes are shared and immutable, so
+ * masking runs once, before that, on the parsed message and fields: never
+ * per sink, and never by changing anything a refused emit would present
+ * again.
  *
- * There is no regex engine here, for the reason text.h and multiline.h give:
- * a pattern language anybody with ConfigMap access can point at a hot loop is
- * a liability. Detection is two fixed mechanisms instead. A configured key
+ * No regex engine: anyone with ConfigMap access could point a pattern at a
+ * hot loop (see text.h and multiline.h). Two fixed mechanisms instead. A key
  * list masks the value of any `key=value`, `key: value` or `"key":"value"`
- * pair whose key names a secret, the quotes bare or wearing the backslashes
- * of a string that was serialised -- matched case-insensitively, as the whole
- * key or as its tail after a '-', '_' or '.', so "password" covers
- * DB_PASSWORD and user.password while "auth" does not fire inside "oauth".
- * And four shape detectors recognise credentials that carry their own
- * evidence with no key in sight: bearer tokens, JWTs, AWS-style access key
- * IDs, and PEM private-key blocks. Each is a literal prefix behind a
- * first-byte gate and a bounded walk, in the house style.
+ * pair whose key names a secret, with bare or backslash-escaped quotes. Keys
+ * match case-insensitively, whole or as the tail after '-', '_' or '.':
+ * "password" covers DB_PASSWORD and user.password, and "auth" does not fire
+ * inside "oauth". Five shape detectors find credentials with no key: bearer
+ * tokens, JWTs, AWS access key IDs, PEM private keys and GCP credentials,
+ * each a literal prefix and a bounded walk.
  *
- * Every ambiguity resolves toward masking: an unterminated quote, a PEM block
- * whose END armor was truncated away, more hits than the span table holds,
- * an allocation failure mid-rewrite -- all mask through to the end rather
- * than let a maybe-secret slip out half-covered.
+ * Every doubt masks: an unterminated quote, a PEM block cut before its END
+ * line, more hits than the span table holds, an allocation failure
+ * mid-rewrite -- all mask to the end rather than leave a secret half covered.
  */
 #ifndef LOGAGENT_REDACT_H
 #define LOGAGENT_REDACT_H
@@ -36,20 +31,20 @@
 #define REDACT_MASK     "[REDACTED]"
 static constexpr size_t REDACT_MASK_LEN = sizeof(REDACT_MASK) - 1;
 
-static constexpr int REDACT_MAX_KEYS    = 16; /* the same ceiling json parsing gives its key lists */
+static constexpr int REDACT_MAX_KEYS    = 16; /* as for json key lists */
 static constexpr int REDACT_MAX_KEY_LEN = 64; /* a longer token is a payload, not a key */
 static constexpr int REDACT_MAX_SPANS   = 64; /* per scanned text; overflow masks to the end */
 
-/* Shape detectors, as bits so a rule is two words and an override is a copy. */
+/* Shape detectors, as bits so a rule stays small and copyable. */
 static constexpr unsigned REDACT_SHAPE_BEARER  = 1u << 0; /* "Bearer <token>" and "Basic <token>" */
 static constexpr unsigned REDACT_SHAPE_JWT     = 1u << 1; /* eyJ... . eyJ... [. signature] */
 static constexpr unsigned REDACT_SHAPE_AWS_KEY = 1u << 2; /* AKIA + 16 of [A-Z0-9], word-bounded */
-static constexpr unsigned REDACT_SHAPE_PEM     = 1u << 3; /* -----BEGIN ... PRIVATE KEY----- block */
-static constexpr unsigned REDACT_SHAPE_GCP_KEY = 1u << 4; /* AIza API key, ya29. token, GOOG1 HMAC id */
+static constexpr unsigned REDACT_SHAPE_PEM     = 1u << 3; /* PEM private key block */
+static constexpr unsigned REDACT_SHAPE_GCP_KEY = 1u << 4; /* AIza key, ya29. token, GOOG1 id */
 
 typedef struct {
-    /* NUL-terminated, in any case the operator wrote them; 2..64 bytes of
-     * [A-Za-z0-9_.-], which config validation enforces. */
+    /* NUL-terminated, any case; 2..64 bytes of [A-Za-z0-9_.-], enforced by
+     * config validation. */
     const char *keys[REDACT_MAX_KEYS];
     uint32_t    key_count;
     uint32_t    shapes; /* REDACT_SHAPE_* */
@@ -60,39 +55,33 @@ static inline bool redact_rule_active(const redact_rule *r)
     return r->key_count != 0 || r->shapes != 0;
 }
 
-/* A rule made ready to scan with. Of every token that could be a key the
- * scanner asks which of the configured keys end in the byte it ends in, and
- * this is that answer worked out once: by the pipeline when it resolves a
- * file's rule, rather than by the scanner for every record of the file. It
- * borrows the rule and the rule's keys -- good for as long as they are, and
- * to be made again when either changes. */
+/* A rule prepared for scanning, once per file's rule rather than per record.
+ * It borrows the rule and its keys: valid while they are, rebuilt when either
+ * changes. */
 typedef struct {
     const redact_rule *rule;
-    /* For each value the low five bits of a folded last byte can take: the
-     * keys that end in such a byte, as bits of their numbers. A filter, like
-     * the bytes it folds together; the comparison that follows is exact. */
+    /* By the low five bits of a token's folded last byte: the keys ending in
+     * such a byte, a bit each. A filter; an exact comparison follows. */
     uint16_t by_last[32];
-    /* Each key's length, 255 for one too long ever to be a token's. */
+    /* Each key's length; 255 when too long to be any token. */
     uint8_t  key_len[REDACT_MAX_KEYS];
-    /* What redact_may_mask() looks for: everything a masked span can begin
-     * with -- each key the rule names, each opening of a shape it asks for.
-     * Each is found by four of its bytes, the ones least like common text,
-     * in eight groups: tables of which groups take each value of a byte's
-     * low and of its high four bits, one pair of tables a byte. A place the
-     * tables pass is then compared with each opening of its groups whole,
-     * the way the scanner compares it. */
+    /* For redact_may_mask(): every opening a masked span can start with (each
+     * key, each shape prefix). Each is found by four of its least common
+     * bytes, in eight groups; per byte, tables for its low and high nibble say
+     * which groups accept it. Where the tables pass, the openings of those
+     * groups are compared whole, as the scanner does. */
     uint8_t open_lo[4][16];
     uint8_t open_hi[4][16];
     struct {
         const char *lit;
         uint8_t     len;
-        uint8_t     at;  /* where in it the four bytes are */
+        uint8_t     at;  /* offset of the four bytes */
         uint8_t     how; /* compared as a key, case-blind, or exactly */
     } open[REDACT_MAX_KEYS + 10]; /* every key, and the shapes' ten */
     uint8_t  open_count;
     uint8_t  open_min;      /* the shortest opening's length: a shorter text holds none */
     bool     unproven;      /* an opening did not fit: every text is scanned */
-    uint32_t group_open[8]; /* each group's openings, as bits of their numbers */
+    uint32_t group_open[8]; /* each group's openings, a bit each */
 } redact_plan;
 
 static_assert(REDACT_MAX_KEYS <= 16, "redact_plan numbers a rule's keys in sixteen bits");
@@ -103,58 +92,48 @@ typedef struct {
     uint32_t start, end; /* [start, end) byte range to mask */
 } redact_span;
 
-/* One left-to-right pass over `s`; writes the ranges to mask, sorted and
- * disjoint by construction. Returns the span count. When more than `cap`
- * values match, the last span is extended to `len` and the scan stops --
- * fail closed, never leak for want of bookkeeping. Exposed (rather than
- * static) for the unit suite and the fuzz target's invariants. */
+/* One pass over `s`; writes the ranges to mask, sorted and disjoint, and
+ * returns their count. When more than `cap` values match, the last span runs
+ * to `len` and the scan stops (fail closed). Public for the unit and fuzz
+ * tests. */
 uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                      uint32_t cap);
 
-/* Whether `s` holds anything the plan's rule could mask. Everything a span
- * is found from -- a key, folded as keys are; "bearer " or "basic "; eyJ,
- * AKIA, AIza, ya29., GOOG1; -----BEGIN -- is a run of bytes in the text, and
- * the text is searched for all of them at once, sixteen places at a time, and
- * each place that might hold one compared with it. So false is a proof that
- * nothing in `s` is masked and the scan need not be made; true says that one
- * of them is there, which is no more than "look". Text too short for a step
- * to pay is always true. Exposed for the tests, which hold the proof to the
- * scanner. */
+/* Whether `s` may hold anything the plan's rule could mask: a key (folded as
+ * keys are), "bearer ", "basic ", eyJ, AKIA, AIza, ya29., GOOG1 or
+ * -----BEGIN. All are searched for at once, sixteen bytes at a time. False
+ * proves nothing would be masked, so the scan can be skipped; true only means
+ * "look". Text too short to pay off is always true. Public for the tests. */
 bool redact_may_mask(const redact_plan *plan, const char *s, size_t len);
 
-/* The proof by the way named -- "scalar", which every machine has, "neon" on
- * arm64, "ssse3" on an x86-64 that has it -- at every length, for the tests
- * to hold each way to the others: false, and nothing written, for a way this
- * machine does not have. */
+/* redact_may_mask by the named method ("scalar" everywhere, "neon" on arm64,
+ * "ssse3" on x86-64 that has it), so tests can compare them. False, writing
+ * nothing, for a method this machine lacks. */
 bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s, size_t len,
                         bool *out);
 
-/* redact_scan() without the proof in front of it: every byte walked. For
- * the tests and the fuzz target, which compare the two. */
+/* redact_scan() without the redact_may_mask() shortcut, for tests that
+ * compare the two. */
 uint32_t redact_scan_all(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                          uint32_t cap);
 
-/* Masks one record's message and lifted fields. Never modifies input bytes.
+/* Masks one record's message and lifted fields; never modifies input bytes.
  *
- *   msg/msg_len  in/out. On a hit the masked message is rebuilt in `out`
- *                (reset here; owned by the caller, reused per line) and *msg
- *                is repointed at it. Pointer-untouched when the message is
- *                clean. *msg must not already point into `out`: the rebuild
- *                reads the message while writing the buffer.
+ *   msg/msg_len  in/out. On a hit the message is rebuilt in `out` (reset
+ *                here, owned by the caller, reused per line) and *msg points
+ *                at it; untouched when clean. *msg must not point into `out`,
+ *                which the rebuild writes while reading the message.
  *   fields       masked by repointing val/val_len: a value whose key names a
- *                secret becomes REDACT_MASK whole; any other value is scanned
- *                like the message (it may be a rendered nested object) and a
- *                hit rebuilds it in `scratch`, whose pointers are stable while
- *                `out` may reallocate under later fields.
+ *                secret becomes REDACT_MASK; any other is scanned like the
+ *                message, and a hit is rebuilt in `scratch`, whose pointers
+ *                stay valid while `out` may reallocate.
  *
- * On allocation failure the affected value becomes REDACT_MASK whole: out of
- * memory must degrade to over-masking, never to a leak.
- *
- * Returns the number of values masked; 0 means nothing was touched. */
+ * On allocation failure the value becomes REDACT_MASK whole: over-mask,
+ * never leak. Returns the number of values masked; 0 means none changed. */
 uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char **msg,
                       size_t *msg_len, log_field *fields, uint32_t field_count);
 
-/* The same, with a rule already made ready. */
+/* The same, with a prepared plan. */
 uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
                            size_t *msg_len, log_field *fields, uint32_t field_count);
 

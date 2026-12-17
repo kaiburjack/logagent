@@ -1,14 +1,12 @@
 /* cacerts.c -- trust anchors for Google's API endpoints, embedded.
  *
- * The bytes are src/cacerts.pem, as scripts/mkcacerts.sh writes it from the
- * build host's Mozilla bundle; the file's own preamble names the certificates
- * it holds. #embed puts it here unchanged, and the suffix makes it the C
- * string cacerts.h promises: mbedTLS wants the terminator counted in, and
- * reads past the preamble to the first certificate. The terminator is a
- * parameter of the directive rather than an element after it because a
- * preprocessor that does not know #embed -- cppcheck's -- drops the directive
- * whole, and an initializer that then begins with a comma is a syntax error.
- */
+ * #embed includes src/cacerts.pem unchanged; scripts/mkcacerts.sh writes it
+ * from the build host's Mozilla bundle, and its preamble lists what it holds.
+ * The suffix makes it the C string cacerts.h promises: mbedTLS wants the
+ * terminator counted, and skips the preamble. The terminator is a directive
+ * parameter, not an element after it, because cppcheck's preprocessor drops
+ * an unknown #embed whole, and an initializer starting with a comma does not
+ * parse. */
 #include "cacerts.h"
 
 const char LOGAGENT_GOOGLE_CA_PEM[] = {

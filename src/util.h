@@ -1,7 +1,7 @@
 /* util.h -- arena allocator, growable buffers, time and string helpers.
  *
- * Everything here is single-threaded by design: logagent runs one event loop
- * on one thread, so none of these types carry locks.
+ * Single-threaded: logagent runs one event loop on one thread, so nothing
+ * here locks.
  */
 #ifndef LOGAGENT_UTIL_H
 #define LOGAGENT_UTIL_H
@@ -15,27 +15,12 @@
 
 #include "mono.h" /* now_mono_ms */
 
-/* printf format checking, which C23 has no standard spelling for: there is no
- * [[format]], so this is a vendor attribute and stays one. The bracket syntax
- * is still what it is written in, because that is the form needing no #if
- * around it -- a C23 compiler that does not recognise the gnu:: namespace is
- * required to ignore the attribute, where __attribute__ is a syntax error
- * anywhere but GCC and clang.
- *
- * In front of the declaration, never after it. Trailing, clang reads the
- * attribute as appertaining to the function *type* rather than the function,
- * cannot apply gnu::format to a type, and drops it -- so the format checking
- * stops happening. GCC honours both positions, which is exactly what makes
- * the trailing form look fine right up until clang is the compiler.
- *
- * The standard attributes need no macro at all and are written at the site:
- * [[nodiscard]] on everything below whose answer is the whole point of the
- * call, [[fallthrough]] on a case that means to fall through. */
+/* printf format checking. C23 has no standard attribute for it; the [[gnu::]]
+ * form needs no #if, as a compiler that does not know it must ignore it.
+ * Put it before the declaration: after it, clang applies it to the function
+ * type and silently drops it. */
 #define LA_PRINTF(fmt_idx, arg_idx) [[gnu::format(printf, fmt_idx, arg_idx)]]
-/* The va_list form. An argument index of zero means "this is a printf format
- * string, but there are no varargs here to check it against" -- which both
- * checks the callers and tells the compiler the format reaching vsnprintf
- * inside is a format, not an attacker-supplied string. */
+/* The va_list form: argument index 0 checks the format with no varargs. */
 #define LA_VPRINTF(fmt_idx)         [[gnu::format(printf, fmt_idx, 0)]]
 
 #define LA_MIN(a, b)    ((a) < (b) ? (a) : (b))
@@ -43,9 +28,8 @@
 
 /* ---------------------------------------------------------------- arena --
  *
- * Bump allocator. Individual allocations are never freed; the whole arena is
- * reset or destroyed at once. Used for per-batch and per-config allocations
- * where the lifetime is obvious and malloc churn is not worth paying for.
+ * Bump allocator: allocations are never freed one by one; the arena is reset
+ * or destroyed as a whole. For per-batch and per-config data.
  */
 typedef struct arena_block arena_block;
 
@@ -68,8 +52,7 @@ size_t arena_bytes(const arena *a);
 
 /* ------------------------------------------------------------------ buf --
  *
- * Growable byte buffer. Every mutator returns 0 on success and -1 if the
- * allocation failed; a daemon with a memory budget must be able to see that.
+ * Growable byte buffer. Mutators return 0, or -1 if allocation failed.
  */
 typedef struct {
     char  *p;
@@ -79,10 +62,8 @@ typedef struct {
 
 #define BUF_INIT ((buf){ nullptr, 0, 0 })
 
-/* Grows the buffer so that `extra` more bytes fit. The check is inline and
- * the growth is not: every append in the agent goes through here, and on the
- * hot path the answer is almost always "there is already room", which is a
- * subtraction and a branch rather than a call. */
+/* Grows the buffer so `extra` more bytes fit. buf_reserve() does the check
+ * inline, since there is almost always room already. */
 [[nodiscard]] int buf_grow(buf *b, size_t extra);
 
 [[nodiscard]] static inline int buf_reserve(buf *b, size_t extra)
@@ -90,24 +71,14 @@ typedef struct {
     return b->cap - b->len >= extra ? 0 : buf_grow(b, extra);
 }
 
-/* The append that has to grow the buffer first. Out of line, and the only
- * place the inline appends below hand a buffer to: it grows, copies and
- * returns, so the inline code never touches p after a growth it cannot see
- * -- which is also what keeps GCC's analyzer, reading a caller, from taking
- * an empty buffer's null p for a null dereference. */
+/* The append that grows first: the inline appends' only call, so they never
+ * touch p after a growth they cannot see. */
 [[nodiscard]] int buf_append_slow(buf *b, const void *data, size_t n);
 
-/* Inline, both of them: the encoders are made of appends of a few bytes,
- * and even under LTO sixty call sites were calling out for a subtraction,
- * a branch and a memcpy the compiler can turn into a store or two when it
- * sees the length. The fast path is the one with room already.
- *
- * Not for GCC's analyzer, which the Makefile tells apart with
- * LOGAGENT_GCC_ANALYZER: reading a caller with the append inlined into it,
- * it keeps an empty buffer's null p across the growth in buf_append_slow --
- * another module, which it cannot see into -- and reports the store after
- * it as a null dereference. For that pass the two are the functions in
- * util.c, where the growth is in view and the same code analyses clean. */
+/* Inline: the encoders are built from small appends, and with the length in
+ * view the copy becomes a store or two. Under LOGAGENT_GCC_ANALYZER they are
+ * the out-of-line versions in util.c: inlined, the analyzer cannot see the
+ * growth in buf_append_slow and reports a null dereference. */
 #ifdef LOGAGENT_GCC_ANALYZER
 [[nodiscard]] int buf_append(buf *b, const void *data, size_t n);
 [[nodiscard]] int buf_putc(buf *b, char c);
@@ -118,10 +89,7 @@ typedef struct {
         return 0;
     if (b->cap - b->len < n)
         return buf_append_slow(b, data, n);
-    /* The length first, then the bytes: with nothing left to do after the
-     * copy but return, nothing has to be kept in a saved register across it,
-     * here or in a caller this is inlined into -- and where it is not
-     * inlined, this is called ten times for a Cloud Logging entry. */
+    /* Length first, then copy, so nothing must be kept across the memcpy. */
     size_t at = b->len;
     b->len    = at + n;
     memcpy(b->p + at, data, n);
@@ -138,49 +106,36 @@ typedef struct {
 #endif
 
 [[nodiscard]] int buf_puts(buf *b, const char *s);
-/* buf_puts for a string literal, whose length the compiler already knows. The
- * JSON and Cloud Logging writers are made of these, and measuring a constant
- * per call was showing up as strlen in the profile. The `"" s` is what makes
- * anything other than a literal a compile error. */
+/* buf_puts for a string literal, with its length known at compile time. The
+ * `"" s` makes anything but a literal a compile error. */
 #define buf_puts_lit(b, s) buf_append((b), "" s, sizeof(s) - 1)
 [[nodiscard]] LA_PRINTF(2, 3) int buf_printf(buf *b, const char *fmt, ...);
 [[nodiscard]] LA_VPRINTF(2) int buf_vprintf(buf *b, const char *fmt, va_list ap);
 /* Appends s as the *contents* of a JSON string (no surrounding quotes),
  * escaping per RFC 8259. Invalid UTF-8 bytes become U+FFFD. */
 [[nodiscard]] int buf_append_json_escaped(buf *b, const char *s, size_t n);
-/* Cuts `len` bytes down to at most `cap`, on a UTF-8 boundary, so a sink never
- * has to deal with half a code point. Returns the length to use. */
+/* Cuts `len` bytes to at most `cap`, on a UTF-8 boundary. Returns the length
+ * to use. */
 [[nodiscard]] size_t utf8_cut(const char *s, size_t len, size_t cap);
 
-/* The byte length of the UTF-8 sequence starting at p, or 0 when it is not
- * a valid sequence (bad lead, truncated, overlong, surrogate, past the
- * plane ceiling). */
+/* The length of the UTF-8 sequence at p, or 0 if invalid (bad lead,
+ * truncated, overlong, surrogate, above U+10FFFF). */
 [[nodiscard]] size_t utf8_seq_len(const unsigned char *p, size_t avail);
 
 void buf_reset(buf *b); /* keeps capacity */
 void buf_free(buf *b);
 
-/* Releases an empty buffer's capacity when it has grown past `keep`. Keeping
- * capacity is the right default -- it is what stops a hot loop reallocating --
- * but a buffer that had to hold one pathological line should not hold that
- * much for the rest of the process. A no-op unless the buffer is empty. */
+/* Frees an empty buffer's capacity if it grew past `keep`, so one huge line
+ * does not pin memory for the process lifetime. No-op unless empty. */
 void buf_shrink(buf *b, size_t keep);
 
-/* The same idea for a buffer that is never empty. A stream's receive buffer
- * always holds the tail of a message that has not arrived in full, so
- * buf_shrink can never touch it -- and if one earlier message on that
- * connection was megabytes, the capacity it needed stays for the life of the
- * process. This reallocates down to what is in it, or `keep`, whichever is
- * larger, and only when the capacity is more than twice that: a buffer within
- * a factor of two of its contents is not worth a realloc. */
+/* buf_shrink for a buffer that is never empty, such as a stream's receive
+ * buffer holding a partial message. Reallocates down to max(len, keep), and
+ * only when the capacity is more than twice that. */
 void buf_compact(buf *b, size_t keep);
 
-/* The room a buffer that is filled and emptied once a push keeps between
- * pushes: twice the most it held in any of the last four, which is what the
- * next push is likely to need again. A push smaller than the one before it --
- * a quiet pod's lone line between two of the busy pod's batches -- does not
- * take that room away from the push after it, and a one-off spike is
- * forgotten four pushes later. */
+/* The sizes of the last four pushes, to size the room a buffer filled once per
+ * push keeps between pushes; a spike is forgotten four pushes later. */
 typedef struct {
     size_t  held[4];
     uint8_t at;
@@ -189,46 +144,33 @@ typedef struct {
 /* Records `len` as the latest push's and returns the most of the last four. */
 size_t buf_recent_most(buf_recent *r, size_t len);
 
-/* The window the sinks' streams take their input in -- gzip's and lz4's, and
- * the buffer the Loki sink encodes into for snappy -- one for the process. A
- * request is encoded and compressed in one go, on the one thread, so no two
- * ever have it at once, and one window serves them all where one each would
- * be a window for every sink and every lane of one. */
+/* The input window shared by the sinks' compression streams (gzip, lz4,
+ * Loki's snappy buffer). One thread compresses one request at a time. */
 buf *stream_window(void);
 
-/* Gives the window back, on the way out (after gzip_shared_free() and
- * lz4_shared_free(), whose streams point at it). */
+/* Frees the window at exit, after gzip_shared_free() and lz4_shared_free(),
+ * whose streams point at it. */
 void stream_window_free(void);
 
-/* The most it is kept at between requests: one a large record grew past that
- * is given back when a stream next begins with it, rather than kept for a
- * size it may not see again. */
+/* The most the window keeps between requests; a larger one is freed when the
+ * next stream starts. */
 static constexpr size_t STREAM_WINDOW_KEEP = (size_t)256 << 10;
 
 /* Drops the first n bytes, shifting the remainder down. */
 void buf_consume(buf *b, size_t n);
 
-/* ----------------------------------------------------------------- time -- */
+/* ---------------------------------------------------------- url, base64 -- */
 
-/* Percent-encodes a query-string value. Returns false if it does not fit.
- *
- * Needed for the apiserver's `continue` token, which is base64 and therefore
- * contains '+', '/' and '=' -- and in a query string a literal '+' means a
- * space, so passing one through unencoded silently corrupts the token and the
- * next page is refused. */
+/* Percent-encodes a query-string value; false if it does not fit. Needed for
+ * the apiserver's base64 `continue` token, whose '+' would mean a space. */
 [[nodiscard]] bool url_escape_query(char *dst, size_t cap, const char *src);
 
-/* A TCP port as text: digits only, 1..65535. False for anything else, which
- * strtoul would have folded into some other port. */
+/* A TCP port as text: digits only, 1..65535. False for anything else. */
 [[nodiscard]] bool parse_port(const char *s, uint16_t *out);
 
-/* The inverse, over a borrowed and unterminated span -- which is what a query
- * string is once it has been split on '&' and '='. Writes a NUL-terminated
- * result and returns false if it does not fit, or if an escape is malformed.
- *
- * A bad escape is a refusal rather than a pass-through: the callers here use
- * the result to decide something, and "%zz" quietly becoming "%zz" is how a
- * value that was rejected on one side arrives intact on the other. */
+/* Percent-decodes an unterminated span (a query value) into a NUL-terminated
+ * string. False if it does not fit or an escape is malformed: callers act on
+ * the result, so a bad escape must not pass through. */
 [[nodiscard]] bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len);
 
 /* Finds one parameter in a borrowed query string ("a=1&b=2"), unescaped.
@@ -236,73 +178,41 @@ void buf_consume(buf *b, size_t n);
 [[nodiscard]] bool url_query_get(const char *query, size_t query_len, const char *name,
                                  char *dst, size_t cap);
 
-/* Decodes base64 into `dst`, returning the number of bytes written, or -1 if
- * the input is not base64 or the result does not fit.
- *
- * Padding is optional, because the thing this decodes -- gRPC's binary
- * metadata, where a `-bin` header carries bytes -- is allowed to omit it, and
- * a decoder that insisted would refuse half the servers in the world. Both
- * alphabets are accepted for the same reason: '+/' is what the standard says
- * and '-_' is what a URL-safe encoder emits, and no byte means one thing in
- * one and something else in the other.
- *
- * Whitespace is not skipped. This decodes a header value, not a PEM file. */
+/* Decodes base64 into `dst`; returns the bytes written, or -1 if invalid or
+ * too long. For gRPC `-bin` metadata: padding optional, standard and URL-safe
+ * alphabets both accepted, no whitespace. */
 [[nodiscard]] ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
 
-/* Encodes `len` bytes into `dst` as padded base64, NUL-terminates it, and
- * returns the number of digits written -- or -1 if the result does not fit.
- * `cap` must have room for the terminator too.
- *
- * The standard '+/' alphabet, and always padded: this builds an HTTP
- * Authorization header, which is the one spelling every server is obliged to
- * understand. The decoder above is deliberately the more forgiving of the
- * two, because it reads what other people wrote and this writes what they
- * read. */
+/* Encodes `len` bytes as padded standard base64, NUL-terminated (`cap` counts
+ * the NUL). Returns the digits written, or -1 if it does not fit. */
 [[nodiscard]] ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len);
 
-/* Spreads a repeating delay over [0.75x, 1.25x).
- *
- * Every agent in a DaemonSet starts within a second of its neighbours and then
- * keeps the same schedule for ever, so a bare interval turns N nodes into one
- * synchronised wave arriving at whatever it is they all talk to. That is the
- * difference between a load an apiserver barely notices and a spike every
- * resync period. Not cryptographic and does not need to be -- it only has to
- * stop everyone agreeing. */
+/* ----------------------------------------------------------------- time -- */
+
+/* Spreads a repeating delay over [0.75x, 1.25x), so a DaemonSet's agents do
+ * not hit a server in waves. Not cryptographic. */
 uint64_t jitter_ms(uint64_t ms);
 
 uint64_t now_real_ns(void); /* CLOCK_REALTIME nanoseconds since the epoch */
 
-/* Parses RFC 3339 with 0..9 fractional digits and a 'Z' or +/-HH:MM offset,
- * which covers what the CRI writes and what applications tend to log.
- * Returns false (leaving *out_ns untouched) if the input is malformed. */
+/* Parses RFC 3339 with 0..9 fractional digits and a 'Z' or +/-HH:MM offset.
+ * Returns false, leaving *out_ns alone, if the input is malformed. */
 bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
 
-/* How many times rfc3339_parse() has worked a date out of its digits rather
- * than recognised the front of the timestamp from a call before. It is what
- * a line of text costs twice over when the remembering does not work, and
- * nothing else shows it: the answers are the same either way. For the tests. */
+/* How many times rfc3339_parse() computed a date rather than reusing a
+ * remembered one. For the tests: the results are the same either way. */
 extern uint64_t rfc3339_dates_worked_out;
 
 /* "00" to "99", end to end: two digits for one division. */
 extern const char DIGIT_PAIRS[201];
 
-/* The decimal digits of v at p, and how many there are: up to twenty, so p
- * needs room for twenty. Nothing past the digits is written, and no
- * terminator.
- *
- * Written out rather than left to snprintf: a sink writes a number or three
- * on every record, and parsing a format string to learn that it says "%llu"
- * was three per cent of the agent on a drill. And here rather than in
- * util.c, because it is short and the call is a tenth of it. */
+/* Writes the decimal digits of v at p (room for 20, no terminator) and
+ * returns their count. Not snprintf: sinks write numbers on every record, and
+ * format parsing cost 3% of the agent in a drill. */
 static inline size_t u64_decimal(char *p, uint64_t v)
 {
-    /* How many digits first, from the number's bit length and one comparison
-     * -- a number of b bits has floor(b log10 2) digits or one more, and
-     * 1233/4096 is log10 2 closely enough for every b up to 64 -- and then
-     * two digits a division, written from the right straight into place. A
-     * digit at a time and then reversed is fifteen instructions a digit, on
-     * numbers every record carries: its offset in the file, a status, a
-     * size. */
+    /* Digit count from the bit length (1233/4096 ~ log10 2) and one compare,
+     * then two digits per division, right to left. */
     static const uint64_t POW10[20] = {
         1u,
         10u,
@@ -348,22 +258,15 @@ static inline size_t u64_decimal(char *p, uint64_t v)
     return n;
 }
 
-/* The date and the time of day down to the second -- "2026-08-21T09:15:42."
- * -- of the second rfc3339_format() was last asked about, and that second.
- * rfc3339_second() makes them so for another. */
+/* rfc3339_format()'s memo: the last second formatted and its text up to the
+ * fraction ("2026-08-21T09:15:42."). rfc3339_second() sets it. */
 extern uint64_t rfc3339_memo_secs;
 extern char     rfc3339_memo[21];
 void            rfc3339_second(uint64_t secs);
 
-/* Formats as YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ. Needs a 31-byte buffer;
- * returns the number of bytes written, or 0 if cap is too small.
- *
- * A sink that writes timestamps as text writes one for every record, and
- * records come many to a second: the calendar and the six numbers of a date
- * are worked out when the second is not the one before, and copied while it
- * is. What is left for each record is here rather than in util.c -- a
- * division, a comparison, twenty bytes copied and nine digits. rfc3339_parse
- * keeps the same memo for the way in. One thread, so one of these. */
+/* Formats as YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ. Needs a 31-byte buffer; returns
+ * the bytes written, or 0 if cap is too small. Records come many per second,
+ * so the date part is computed only when the second changes. */
 static inline size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
 {
     if (cap < 31)
@@ -385,53 +288,36 @@ static inline size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
     return 30;
 }
 
-/* The same instant as local wall-clock time with a numeric offset suffix,
- * honouring TZ the way every other workload's logger does. Renders the plain
- * UTC form when TZ is unset or UTC. Needs cap >= 36. Used for the agent's own
- * diagnostics only -- record timestamps stay epoch or UTC on the wire. */
+/* The same instant as local time with a numeric offset, following TZ; the UTC
+ * form when TZ is unset or UTC. Needs cap >= 36. Only for the agent's own log;
+ * record timestamps stay epoch or UTC. */
 size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap);
 
 /* --------------------------------------------------------------- string -- */
 
-/* Shell-style glob supporting '*', '?', bracket expressions ("[a-z]", "[!0-9]")
- * and '\' escapes. Iterative: no recursion, so a hostile pattern cannot blow
- * the stack. Nor spend the agent's time -- a LogConfig is written by whoever
- * owns a namespace: a pattern that would cost more than a few times reading
- * the line to backtrack through is matched as an automaton instead, at a few
- * operations a byte for every sixty-four positions of the pattern, and the
- * automaton is kept for the pattern's next line. Bracket expressions are what
- * let multiline rules recognise a "[0-9][0-9][0-9][0-9]-" line prefix without
- * dragging in a regex engine.
- *
- * The _n form matches a subject that is not NUL-terminated, which is every log
- * line the tailer produces. */
+/* Shell-style glob: '*', '?', bracket expressions ("[a-z]", "[!0-9]") and '\'
+ * escapes. No recursion. Any namespace owner can write a LogConfig, so a
+ * pattern too costly to backtrack is matched by an automaton instead, kept
+ * for the pattern's next line. */
 bool glob_match(const char *pattern, const char *s);
 
-/* Two shapes a Node runtime prints that several layers need to agree on: a
- * V8 stack frame ("    at f (file:1:2)"), and the line that heads one --
- * "Error: ...", "TypeError: ...", anything whose first token ends in Error.
- * Shared here because the joiner uses them to keep a stack one record and
- * the text parser uses them to give that record its severity, and two
- * hand-rolled copies of "what does a frame look like" is how the two would
- * eventually disagree. */
+/* Node runtime shapes: a V8 stack frame ("    at f (file:1:2)") and the line
+ * heading one ("TypeError: ...", any first token ending in Error). Shared so
+ * the joiner and the text parser agree on them. */
 bool line_v8_frame(const char *s, size_t len);
 bool line_error_led(const char *s, size_t len);
+/* glob_match for a subject that is not NUL-terminated, such as a log line. */
 bool glob_match_n(const char *pattern, const char *s, size_t n);
-/* The same answer, always from the automaton: what glob_match_n turns to when
- * backtracking would cost more than a few pattern bytes a subject byte.
- * Exposed so that tests can hold the two to the same answers. */
+/* glob_match_n, always by the automaton it uses when backtracking costs too
+ * much. Exposed so tests can compare the two. */
 bool glob_match_linear(const char *pattern, const char *s, size_t n);
 /* Frees the automata glob_match_n keeps, on the way out. */
 void glob_cache_free(void);
 
-/* A pattern read once, for one that is matched on every record. Most of the
- * patterns people write are text between stars -- "kube-*", "*timeout*",
- * "exact" -- and such a pattern is a comparison at either end and a search
- * for each piece between: the line is passed sixteen bytes a step where
- * glob_match_n reads the pattern again for each of its bytes. A pattern
- * with a '?' or a bracket expression is matched by glob_match_n; the answer
- * is glob_match_n's for every pattern and every subject, and no pattern
- * costs more here than it does there. */
+/* A pattern prepared once, for matching every record. Text between stars
+ * ("kube-*", "*timeout*", "exact") is a compare at each end and a fast search
+ * for each middle piece; patterns with '?' or brackets use glob_match_n.
+ * Results always equal glob_match_n's. */
 typedef struct {
     const char *s;
     uint32_t    len;
@@ -458,8 +344,8 @@ typedef struct {
     uint8_t           kind;
 } glob_plan;
 
-/* Reads `pattern`, which the plan borrows, with what it keeps of it in `a`.
- * False when that could not be had. */
+/* Prepares `pattern`, which the plan borrows, allocating from `a`. False if
+ * allocation fails. */
 [[nodiscard]] bool glob_plan_make(glob_plan *g, arena *a, const char *pattern);
 bool               glob_plan_match_pieces(const glob_plan *g, const char *s, size_t n);
 
@@ -471,21 +357,15 @@ bool parse_duration(const char *s, uint64_t *out_ms);
 /* strlcpy semantics: always NUL-terminates, returns strlen(src). */
 size_t str_copy(char *dst, size_t dst_size, const char *src);
 
-/* The first line of a token file -- a projected service-account token, a
- * mounted secret -- into `out`. Nothing after a line break: it would ride into
- * an Authorization header, which the HTTP client refuses as header injection,
- * and every request made with it would fail without reaching the server.
- * False when the file cannot be read, when its first line is empty, and when
- * the file holds more than fits: a token cut short is a wrong token, not a
- * shorter one. Read afresh on every call, because a projected token is
- * rotated in place. */
+/* Reads the first line of a token file into `out` (a line break would make
+ * the HTTP client refuse the header). False if unreadable, empty, or too long
+ * (a cut token is wrong). Read on every call: projected tokens rotate. */
 bool token_file_read(const char *path, char *out, size_t cap);
 
 /* ---------------------------------------------------------------- errno -- */
 
-/* Why an operation on a file failed, as the `cause` label of whatever counts
- * such failures: the answers that each have a remedy of their own, and
- * `other` for the rest, which the log line beside the count spells out. */
+/* Why a file operation failed, as a metric's `cause` label: one value per
+ * distinct remedy, `other` for the rest (the log line has the details). */
 typedef enum {
     FILE_ERR_PERMISSION,  /* EACCES, EPERM: the mode, the owner, a security profile */
     FILE_ERR_MISSING,     /* ENOENT, ENOTDIR: it, or a directory on the way, is gone */
@@ -501,11 +381,8 @@ typedef enum {
 file_error  file_error_of(int err);
 const char *file_error_name(file_error cause);
 
-/* POSIX permits EAGAIN and EWOULDBLOCK to be the same value, and on Linux they
- * are. Spelled out at each call site that is `e == 11 || e == 11`, which is
- * both pointless and, to -Wlogical-op, indistinguishable from the copy-paste
- * bug that flag exists to catch. Written once, the portability is kept and the
- * warning stays useful everywhere else. */
+/* EAGAIN and EWOULDBLOCK may be equal (they are on Linux); testing both at
+ * each call site would trip -Wlogical-op. */
 static inline bool errno_would_block(int e)
 {
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
@@ -517,24 +394,11 @@ static inline bool errno_would_block(int e)
 
 /* ----------------------------------------------------- eight bytes at once --
  *
- * Scanning for a byte class -- a quote, a backslash, a control character --
- * is what the JSON parser does to find the end of a string and what the
- * JSON escaper does to find the run that needs no escaping, and a byte loop
- * tests every class per byte. These test a whole word for a class at once,
- * in the usual way: a lane whose value is what we are hunting borrows into
- * its own high bit, and nothing else does.
- *
- * The one wrinkle is that a borrow can cross into the next lane, so a lane
- * can light up because the lane *below* it matched. That can only ever add a
- * bit above a real one, never below, so the arithmetically lowest set lane is
- * always a true match.
- *
- * Which lane that is in the *string* is a different question, and the two
- * answers agree only on a little-endian load. On the other order the lane
- * swar_first() names can lie before the true one, never after it. So a
- * scanner takes that lane as where to resume, not as the answer, and the
- * byte loop it ends with confirms it: one test where the orders agree, a few
- * where they do not. swar_is_byte's mask is exact and can be read directly. */
+ * Tests a word for a byte class (quote, backslash, control byte) at once: a
+ * matching lane borrows into its high bit. A borrow can also set the lane
+ * above a match, never below, so the lowest set lane is a true match. On
+ * big-endian swar_first() may name a lane before the first match, so scanners
+ * resume a byte loop there. swar_is_byte's mask is exact. */
 static constexpr unsigned long long SWAR_ONES  = 0x0101010101010101ull;
 static constexpr unsigned long long SWAR_HIGHS = 0x8080808080808080ull;
 
@@ -549,10 +413,8 @@ static inline uint64_t swar_has_less(uint64_t v, unsigned char n)
     return (v - SWAR_ONES * n) & ~v & SWAR_HIGHS;
 }
 
-/* The lowercase hex digits of v at p, with no zeros in front and "0" for
- * zero. Returns how many there are; sixteen is the most. The count comes
- * first, from where the top bit is, so that each digit is written where it
- * goes. */
+/* Writes v in lowercase hex at p, without leading zeros ("0" for zero).
+ * Returns the digit count, at most 16. */
 static inline size_t hex64_put(char *p, uint64_t v)
 {
     static const char HEX[] = "0123456789abcdef";
@@ -573,19 +435,16 @@ static inline size_t swar_first(uint64_t mask)
 #endif
 }
 
-/* An exact mask of the lanes holding byte c: a lane lights only for its own
- * byte, so the whole mask can be read, not just its lowest lane. Two
- * operations dearer than swar_has_byte, which is why the scanners that only
- * ever ask where the first hit is keep the cheaper one. */
+/* An exact mask of the lanes holding byte c. Two operations dearer than
+ * swar_has_byte, which suffices for finding the first hit. */
 static inline uint64_t swar_is_byte(uint64_t v, unsigned char c)
 {
     uint64_t x = v ^ (SWAR_ONES * c);
     return ~(((x & ~SWAR_HIGHS) + ~SWAR_HIGHS) | x | ~SWAR_HIGHS);
 }
 
-/* The index of the first byte at or past i that is not c, or len. A run of
- * padding -- the columns a log format aligns -- is skipped a word at a time
- * while a whole word remains, then a byte at a time. */
+/* The index of the first byte at or after i that is not c, or len. Skips
+ * padding (aligned log columns) a word at a time. */
 static inline size_t swar_skip_byte(const char *s, size_t i, size_t len, unsigned char c)
 {
     while (len - i >= sizeof(uint64_t)) {
@@ -601,16 +460,14 @@ static inline size_t swar_skip_byte(const char *s, size_t i, size_t len, unsigne
     return i;
 }
 
-/* The index of the first byte c at or past i, or len. memchr answers the
- * same question and wins past a few dozen bytes; below that its setup is the
- * cost, and a token ends within a word or two. */
+/* The index of the first byte c at or after i, or len. For short distances
+ * such as a token, where memchr's setup costs more. */
 static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigned char c)
 {
     while (len - i >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + i, sizeof(v));
-        /* The lane that lit is where the loop below resumes, and on the
-         * usual byte order where it stops at once. */
+        /* Resume the byte loop at the lit lane (exact on little-endian). */
         uint64_t m = swar_has_byte(v, c);
         if (m) {
             i += swar_first(m);
@@ -623,11 +480,9 @@ static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigne
     return i;
 }
 
-/* Whether two ranges of n bytes hold the same bytes: memcmp's answer for a
- * caller that only wants to know if a key is the key it is looking for.
- * Inline and by the word, the last word read from the end, because the names
- * compared are a dozen bytes and musl's memcmp is a call and a byte loop:
- * seven instructions for each of them. */
+/* Whether n bytes at a and b are equal. Inline and a word at a time, the last
+ * word read from the end: compared names are about a dozen bytes, and musl's
+ * memcmp is a call plus a byte loop. */
 static inline bool mem_eq(const char *a, const char *b, size_t n)
 {
     if (n >= sizeof(uint64_t)) {
@@ -659,11 +514,9 @@ static inline bool mem_eq(const char *a, const char *b, size_t n)
     return true;
 }
 
-/* memcpy for the short runs a record is made of -- a field's name, a status,
- * a thread -- which are under sixteen bytes nearly always: the first and last
- * eight, or four, overlapping when n is not twice that, and up to three a
- * byte at a time. musl's memcpy is a call, and for a dozen bytes the call is
- * most of the cost. Longer runs are handed to it. */
+/* memcpy for short runs (field names, statuses), where musl's call is most of
+ * the cost: overlapping first and last 8 or 4 bytes, or up to three single
+ * bytes. Runs over 16 bytes go to memcpy. */
 static inline void mem_copy(char *dst, const char *src, size_t n)
 {
     if (n >= 8) {
@@ -689,18 +542,11 @@ static inline void mem_copy(char *dst, const char *src, size_t n)
     }
 }
 
-/* Moves the n bytes at p by k: up to p + k, or down to p - k. What a length
- * written ahead of a body at a guessed width does to the body when the
- * guess was wrong, which is by a byte or two. Not memmove: a C library may
- * move a byte at a time whenever source and destination are not aligned
- * alike, which a shift by less than a word never is, and musl -- what the
- * release binary is linked against -- then spends four instructions on
- * every byte of the body.
- *
- * A block at a time, each read whole before any of it is written. Up, top
- * down: what is written lands k above where it was read, above everything
- * not yet read. Down, bottom up: it lands k below, below everything not yet
- * read. So nothing is overwritten before its turn. */
+/* Moves the n bytes at p up to p + k or down to p - k, as when a length
+ * prefix written at a guessed width was off by a byte or two. Not memmove:
+ * musl copies a byte at a time when source and destination differ in
+ * alignment. Each block is read whole before it is written; up goes top
+ * down, down goes bottom up, so nothing is overwritten before it moves. */
 static inline void mem_shift_up(char *p, size_t n, size_t k)
 {
     char *top = p + n; /* one past what is still to be moved */
@@ -741,13 +587,9 @@ static inline void mem_shift_down(char *p, size_t n, size_t k)
         p[-(ptrdiff_t)k] = p[0];
 }
 
-/* Sixteen bytes as one value, for the scanners that want to ask something
- * of sixteen at once. Compared or combined lane by lane the answer is exact
- * in every lane, and read back as two words it is a bit count away from a
- * position. The union is how the bytes get in and the words get out: the
- * same sixteen bytes under three names, with the size written where every
- * tool that reads this can see it, including the ones that do not know what
- * a vector type is. */
+/* Sixteen bytes as one vector, for scanners that test 16 at once. Lane-wise
+ * results are exact; read back as two words, a bit count gives a position.
+ * The union also states the size for tools that do not know vector types. */
 typedef unsigned char lanes16 [[gnu::vector_size(16)]];
 typedef union {
     unsigned char b[16];
@@ -755,11 +597,9 @@ typedef union {
     lanes16       v;
 } block16;
 
-/* One to seven bytes as a word, for a test whose answer is yes or no about
- * all of them. Halves that overlap rather than a loop, and the lanes no byte
- * reaches hold the digit '0', which is as plain as a byte gets: clean in a
- * JSON string, legal in a label name. Which lane holds which byte is not
- * something the result says. */
+/* One to seven bytes as a word, for a yes/no test over all of them, built
+ * from overlapping halves. Unused lanes hold '0', which is clean in JSON and
+ * legal in a label name. Lane order is not preserved. */
 static inline uint64_t swar_load_short(const unsigned char *p, size_t n)
 {
     if (n >= 4) {
@@ -777,8 +617,7 @@ static inline uint64_t swar_load_short(const unsigned char *p, size_t n)
     return 0x3030303030303000u | p[0];
 }
 
-/* A plan against a subject. A name and a name with a star after it are
- * most of what is written, and are a comparison here. */
+/* Matches a plan; "name" and "name*", the common cases, are one compare. */
 static inline bool glob_plan_match(const glob_plan *g, const char *s, size_t n)
 {
     switch (g->kind) {
@@ -793,35 +632,22 @@ static inline bool glob_plan_match(const glob_plan *g, const char *s, size_t n)
     }
 }
 
-/* The byte every subject the plan matches begins with, or -1 where there
- * is no one such byte to name. */
+/* The byte every match of the plan begins with, or -1 if there is none. */
 static inline int glob_plan_first(const glob_plan *g)
 {
     return g->kind != GLOB_PLAN_GENERAL && g->head_len ? (unsigned char)g->head[0] : -1;
 }
 
-/* The first byte c in the n bytes at s, or nullptr: memchr's question and
- * memchr's answer, from here rather than from the C library.
- *
- * The release binary is linked against musl, whose memchr is a word at a time
- * behind a byte loop that first walks to an aligned address: two instructions
- * a byte on a log line, for the search that finds the newline ending every
- * line there is. This reads sixteen bytes a step with one compare, wherever
- * they start, and finishes on the last sixteen instead of on a byte loop;
- * glibc's own is no slower than this, so the development build is where it
- * would be without it. Nothing outside s[0..n) is read. */
+/* memchr: the first c in s[0..n), or nullptr. Faster than musl's for finding
+ * every line's newline: 16 bytes a step from any start, ending on the last 16
+ * rather than a byte loop. Reads nothing outside s[0..n). */
 const char *mem_find(const char *s, int c, size_t n);
 
-/* Eight ASCII digits as the number they spell, or false if any of the eight
- * bytes is not a digit. The digit test is lane-wise: adding 0x46 lifts any
- * byte past '9' into its high bit, subtracting '0' borrows any byte below it
- * into its high bit. A carry out of a lane can only push the lane above it
- * over, never rescue it, so a non-digit is always refused and a digit beside
- * a high byte occasionally is; the caller's byte loop then gives the same
- * answer for those. The fold to a number pairs lanes three times: digits to
- * pairs, pairs to quads, quads to the whole. That reads the first digit from
- * the lowest lane, which is the little-endian order; on the other order the
- * fold is not attempted and the byte loop stands. */
+/* Eight ASCII digits as a number, or false if any byte is not a digit. Adding
+ * 0x46 sets the high bit of a byte above '9'; subtracting '0' sets it for one
+ * below. A carry can only make a digit next to a bad byte fail, never let a
+ * non-digit pass, and the caller's byte loop handles those. The fold reads
+ * the first digit from the lowest lane, so big-endian always returns false. */
 static inline bool swar_digits8(const char *s, uint32_t *out)
 {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
@@ -843,13 +669,11 @@ static inline bool swar_digits8(const char *s, uint32_t *out)
 #endif
 }
 
-/* Whether every byte of the word is a letter, a digit or an underscore: the
- * bytes a Prometheus or Loki label name may carry past its first. The three
- * ranges are tested with the lane's own high bit as a guard, so a borrow
- * cannot leave its lane: after ORing 0x80 into a lane below 0x80, taking lo
- * away leaves the high bit set exactly when the byte was at least lo, and
- * taking hi + 1 away leaves it set exactly when the byte was past hi. Case is
- * folded first for the letters, which maps nothing else into their range. */
+/* Whether every byte is a letter, digit or underscore (what a Prometheus or
+ * Loki label name may hold after its first byte). Each lane gets 0x80 ORed in
+ * so a borrow cannot leave it: subtracting lo leaves the high bit set iff the
+ * byte >= lo, subtracting hi + 1 iff byte > hi. Letters are case-folded first,
+ * which maps nothing else into their range. */
 static inline bool swar_all_label_bytes(uint64_t v)
 {
     if (v & SWAR_HIGHS)
@@ -862,20 +686,16 @@ static inline bool swar_all_label_bytes(uint64_t v)
     return ((digit | alpha | under) & SWAR_HIGHS) == SWAR_HIGHS;
 }
 
-/* When a file was created, in nanoseconds since the epoch, or 0 when the
- * filesystem does not say. With the device and inode it makes an identity
- * that survives the inode number being handed to the next file: two files
- * cannot be created at the same nanosecond with the same number. A 0 on
- * either side of a comparison matches, so a filesystem without birth times
- * loses nothing over the pair alone. */
-/* FNV-1a over `len` bytes, 64 bits: a number for what a text is, to be told
- * from another text by. Not for anything an adversary chooses the input of. */
+/* FNV-1a, 64 bits, to tell texts apart. Not for adversary-chosen input. */
 uint64_t fnv1a64(const void *data, size_t len);
 
-/* Days in a month of a year, Gregorian. Shared so that every clock in the
- * tree refuses an impossible date rather than folding it into a real one. */
+/* Days in a month (Gregorian). Shared so every parser refuses impossible
+ * dates rather than folding them into real ones. */
 int days_in_month(int y, int m);
 
+/* When a file was created, in ns since the epoch, or 0 if the filesystem does
+ * not say. With device and inode it identifies a file even after its inode
+ * number is reused. A 0 on either side of a comparison matches. */
 uint64_t file_birth_ns(int fd);
 uint64_t path_birth_ns(const char *path);
 

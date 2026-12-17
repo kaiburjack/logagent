@@ -5,39 +5,16 @@
  *                     |                  +-- Resource: k8s.*, service.*
  *                     +-- one group per (file, workload generation)
  *
- * One sink, many destinations. OTLP is what a collector speaks and what every
- * vendor behind one accepts, so this is the sink that reaches Grafana Cloud,
- * Honeycomb, Datadog, Splunk and the rest without one of them being named
- * anywhere in this file.
+ * OTLP reaches collectors and most vendors. Both transports carry the same
+ * ExportLogsServiceRequest (HTTP: POST /v1/logs; gRPC: LogsService/Export).
+ * HTTP is the default as every build has it; gRPC needs nghttp2 (config.c).
  *
- * TWO TRANSPORTS, ONE MESSAGE. OTLP/HTTP posts an ExportLogsServiceRequest to
- * /v1/logs as application/x-protobuf; OTLP/gRPC sends the identical bytes to
- * LogsService/Export. So the encoder is written once and only the send and
- * the answer differ. HTTP is the default because it is the one every build
- * can speak: gRPC needs nghttp2, and config.c refuses `transport: grpc`
- * without it rather than quietly downgrading.
- *
- * WHAT MAKES THIS SINK DIFFERENT from the other three:
- *
- * 1. The request is *grouped*. ResourceLogs carries one Resource and the
- *    records that share it, so a batch spanning two containers is two groups
- *    -- and the pod identity is written once per group rather than once per
- *    record. That is the Loki sink's problem exactly, and this is the Loki
- *    sink's answer: recs[] in arrival order, next[] threading each group, and
- *    the group resolved *before* the record leaves the queue.
- *
- * 2. Nothing is settled per record. A partial success names how many records
- *    were refused and never which, and the specification says not to retry it
- *    -- so a batch is delivered, dropped, or tried again whole. That is
- *    Loki's shape, not the Elasticsearch sink's.
- *
- * 3. The request has a hard ceiling. A collector's OTLP receiver takes 4 MiB
- *    by default, and it is *its* setting, not ours. So admission stops on an
- *    estimate of the encoded size rather than on the record footprint alone,
- *    which is what keeps a request under a limit we cannot see.
- *
- * Everything else -- the state machine, the backoff, the flush, the ownership
- * rules -- is the Loki sink's shape, deliberately.
+ * As in the Loki sink, records are grouped (here by Resource: recs[] in
+ * arrival order, next[] linking each group, resolved before the pop), and the
+ * state machine, backoff and flush are the same. A batch is settled whole: a
+ * partial success gives only a count and must not be retried. The receiver
+ * limits request size (4 MiB by default), so admission stops on an estimate
+ * of the encoded size.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -60,48 +37,36 @@
 #include "util.h"
 #include "workload.h"
 
-/* Groups held in one batch. Beyond this the batch goes early rather than
- * growing: a group costs its whole Resource block on the wire, and a node
- * rarely has more than a few dozen live containers. */
+/* Groups per batch (each costs a Resource on the wire); then it goes early. */
 static constexpr int OTLP_MAX_GROUPS = 64;
 
-/* The receiver's limit is 4 MiB by default and belongs to the receiver, so
- * this sits under it with room for the estimate below to be wrong. A record
- * heavier than this on its own goes alone, with as much of its body as fits
- * (body_that_fits). */
+/* Under the receiver's default 4 MiB, with room for estimate error. A record
+ * heavier than this goes alone, its body cut to fit (body_that_fits). */
 static constexpr unsigned OTLP_MAX_REQUEST = 3u * 1024 * 1024;
 
-/* A response is a count and a sentence. Anything larger is a receiver that has
- * misunderstood us, and reading it would not help. */
+/* A response is a count and a sentence; anything larger is not worth it. */
 static constexpr unsigned OTLP_MAX_RESPONSE = 64u * 1024;
 
 static constexpr unsigned OTLP_BACKOFF_BASE = 500u;
 static constexpr unsigned OTLP_BACKOFF_MAX  = 30000u;
 static constexpr int OTLP_COMPLAIN_EVERY    = 10;
 
-/* The longest line a header file may hold. A bearer token from an identity
- * provider runs to a few kilobytes; past sixteen no receiver takes the
- * header it would make. */
+/* Longest header file line; no receiver takes a header past 16 KB. */
 static constexpr size_t OTLP_HEADER_LINE_MAX = 16u * 1024u;
 
-/* An attribute value past this is cut on a UTF-8 boundary. Same reasoning as
- * the Elasticsearch sink's: a runaway field should cost its own value and not
- * the batch it travels in. */
+/* Attribute values are cut to this, on a UTF-8 boundary. */
 static constexpr int OTLP_ATTR_MAX = 1024;
 
 /* The Resource attributes are workload.h's OTLP_RES_*. */
 
-/* Record attributes. log.file.path and log.iostream are *record* attributes
- * and not resource ones -- the conventions say so, and they are right: two
- * streams of one container share a Resource and differ by these. */
+/* Record attributes. log.file.path and log.iostream are record attributes per
+ * the conventions: two streams of one container share a Resource. */
 #define A_LOG_FILE    "log.file.path"
 #define A_LOG_STREAM  "log.iostream"
 #define A_LOG_RECORD_ "log.record."
 
-/* The names a lifted field is read as a trace or span id under. Both spellings
- * because Istio writes one and the W3C header writes the other. */
-/* A name and its length, so that neither is measured for every field of
- * every record. */
+/* The field names read as trace and span ids: Istio writes one spelling, the
+ * W3C header the other. Stored with lengths so none is measured per field. */
 typedef struct {
     const char *name;
     size_t      len;
@@ -112,18 +77,14 @@ static const key_name SPAN_KEYS[]  = { KEY_NAME("span_id"), KEY_NAME("spanId") }
 
 typedef enum {
     OTLP_IDLE = 0, /* accumulating */
-    OTLP_INFLIGHT, /* an export is waiting for its verdict */
+    OTLP_INFLIGHT, /* an export is waiting for its result */
     OTLP_BACKOFF,  /* an export failed; the same payload goes again later */
 } otlp_state;
 
 typedef struct {
-    /* What makes two records share a Resource. The serial is process-unique
-     * and moves whenever what the source encodes to changes, so it tells a
-     * source struct reused at the same address for a different file from the
-     * one before it, and a pod relabelled under a running batch -- which
-     * changes service.name -- from itself before the relabel. The Resource is
-     * built from the source when the batch is encoded, so a group that
-     * outlives such a change carries the labels current at that moment. */
+    /* What makes records share a Resource. The serial is process-unique and
+     * changes when what the source encodes to changes (a reused source
+     * struct, a pod relabelled mid-batch). */
     const source *src;
     uint32_t      serial;
     int           head, tail; /* indices into recs[], linked through next[] */
@@ -141,8 +102,7 @@ typedef struct {
     char *cluster;
     bool  use_grpc;
 
-    /* Headers, owned: these point into the configuration's YAML arena, and a
-     * reload frees that arena underneath a sink that is never rebuilt. */
+    /* Owned copies: a reload frees the config's YAML arena. */
     char    *header_names[SINK_MAX_HEADERS];
     char    *header_values[SINK_MAX_HEADERS];
     uint32_t header_count;
@@ -154,11 +114,10 @@ typedef struct {
     uint32_t secret_count;
     bool     secret_complained;
     bool     auth_complained; /* the credential warning is once per outage */
-    bool     unreadable_said; /* an answer that could not be read, until one can */
+    bool     unreadable_said; /* a response could not be read, until one can */
 
-    /* The literal headers and the Secret's, as one borrowed list for the gRPC
-     * client. Rebuilt whenever either half changes, because grpc_set_metadata
-     * keeps the pointer rather than a copy. */
+    /* Literal and Secret headers as one list for the gRPC client, rebuilt
+     * when either changes: grpc_set_metadata keeps the pointer. */
     grpc_md  grpc_meta[2 * SINK_MAX_HEADERS];
     uint32_t grpc_meta_count;
 
@@ -176,24 +135,17 @@ typedef struct {
 
     record   **recs;
     int       *next;
-    /* Whether each record's text needs repairing before it is a proto3
-     * string: asked once, by the estimate that admitted it, and read by the
-     * encoder, rather than walked again there. */
+    /* Whether each record's text needs repair; decided at admission. */
     bool      *repair;
-    /* How much of each record's body goes: all of it, SIZE_MAX, but for a
-     * record heavier on its own than a request may be (body_that_fits). */
+    /* How much of each record's body goes; SIZE_MAX: all (body_that_fits). */
     size_t    *keep;
-    /* What each record had cut short to fit (fields_cut) the last time the
-     * batch was encoded: counted when the batch is answered for good, as
-     * halving and retries encode a record again. `enc_cuts` is the tally
-     * the encoder keeps for the record in hand, its group's resource first. */
+    /* Fields each record had cut at the last encode, counted when the batch
+     * is settled; `enc_cuts` is the encoder's running tally. */
     uint8_t   *fcut;
     uint32_t   enc_cuts;
     uint32_t   rec_count;
     uint64_t   rec_bytes;
-    /* What the encoded request is expected to weigh. Admission stops on this
-     * rather than on rec_bytes, because the receiver's limit is on the wire
-     * and rec_bytes is not. */
+    /* The expected encoded size; admission stops on this, not rec_bytes. */
     uint64_t   est_bytes;
     uint64_t   first_added_ms;
     otlp_group groups[OTLP_MAX_GROUPS];
@@ -201,59 +153,44 @@ typedef struct {
     bool       groups_full;
     /* The request-size estimate said the next record would not fit. */
     bool       est_full;
-    /* The group the record before went into. Records come a file at a time,
-     * so it is the first place to look for the next one's. */
+    /* The previous record's group: records come a file at a time. */
     uint32_t   last_group;
-    /* What a request may be expected to weigh: OTLP_MAX_REQUEST, or less
-     * while the receiver, or something in front of it, refuses requests that
-     * large; see sink_ceiling. */
+    /* The limit on a request's expected size: OTLP_MAX_REQUEST, or less while
+     * something in the path rejects requests that large (sink_ceiling). */
     sink_ceiling ceiling;
-    /* The records of a batch that was called too large, in the order they
-     * were taken: [back_at, back_count) wait to go in the requests after the
-     * one in hand, ahead of anything in the queue. Made when first needed. */
+    /* Records of a too-large batch, in order: [back_at, back_count) go next,
+     * ahead of the queue. Allocated on first use. */
     record   **back;
     uint32_t   back_at, back_count;
     bool       flush_now;
 
-    /* The InstrumentationScope block, built once: it is the same bytes in
-     * every group of every batch for the life of the process. */
+    /* The InstrumentationScope block: the same bytes for the process's life. */
     buf scope;
-    /* log.iostream and log.file.path as attributes, for the file and stream
-     * of the record encoded last; see file_attrs(). */
+    /* log.iostream and log.file.path of the last record's file (file_attrs). */
     buf           attrs;
     const source *attrs_src;
     uint32_t      attrs_serial;
     log_stream    attrs_stream;
-    /* The Resource of the group being written, reused across groups within
-     * a batch. */
+    /* The Resource of the group being written. */
     buf resource;
-    /* An attribute's key and value, when either had to be repaired before it
-     * could go into a proto3 string. Two buffers because one attribute can
-     * need both at once, and the second would otherwise overwrite the first. */
+    /* Repaired key and value: one attribute can need both. */
     buf fixup_key;
     buf fixup_val;
 
-    /* The request as it goes on the wire: compressed into `packed` as it is
-     * encoded, so that it is never held whole uncompressed, or, sent as it
-     * is, written whole into `body`. Either is kept across a retry because
-     * the retry path re-sends the same bytes rather than encoding again -- a
-     * buffer freed underneath one would be sending freed memory. */
+    /* The request as sent: compressed into `packed` while encoding, or whole
+     * in `body`. Kept for retries, which resend the same bytes. */
     buf        body;
     buf        packed;
     size_t     raw_len;  /* the request's length uncompressed */
     buf_recent exported; /* the wire's length in the last exports */
     buf_recent raw_recent; /* raw_len in the last exports */
-    /* What the request goes out as: gzip, lz4 (OTLP/HTTP only, which the
-     * config holds it to) or as it is. */
+    /* gzip, lz4 (OTLP/HTTP only, enforced by config) or none. */
     sink_compression codec;
     size_t           piece; /* see OTLP_PIECE_LZ4 */
-    /* What the last request came to against what its records were admitted
-     * at, in 1024ths: how much to make of an estimate when guessing how long
-     * a piece will be (see piece_open). */
+    /* The last request's encoded size against its admitted estimate, in
+     * 1024ths, to scale estimates when sizing a piece (piece_open). */
     uint32_t         fit;
-    /* The compressor: the process's, which every sink and lane shares (see
-     * gzip_shared() and lz4_shared()), so its tables and window are made once
-     * for all of them. */
+    /* The process-wide compressor (gzip_shared(), lz4_shared()). */
     gzip_ctx *gz;
     lz4_ctx  *lz;
 
@@ -280,24 +217,13 @@ static void free_headers(char **names, char **values, uint32_t count)
     }
 }
 
-/* Defined with the rest of the transport plumbing; declared here because a
- * re-read of the Secret has to tell the gRPC client about it. */
+/* Declared early: a Secret re-read must update the gRPC client. */
 static void refresh_grpc_metadata(otlp_sink *os);
 
-/* The headers that came from a Secret, re-read.
- *
- * One "Name: value" per line, which is what a header is written as everywhere
- * else, so a Secret holding them reads as a header block and not as a format
- * this file invented. Blank lines and lines beginning with '#' are skipped.
- *
- * A read that fails keeps the headers already in hand rather than clearing
- * them: a mounted Secret is a symlink swap, and a read racing one must not
- * turn an authenticated sink into an unauthenticated one for as long as the
- * next rejection takes. Nothing in here is ever logged -- the file's *name*
- * is, because that is what an operator has to go and look at.
- *
- * Returns false when nothing could be read; the caller decides whether that
- * matters yet. */
+/* Re-reads the headers from the Secret file: "Name: value" lines; blank and
+ * '#' lines are skipped. A failed read keeps the current headers, since a
+ * read racing the Secret's symlink swap must not drop authentication. Values
+ * are never logged. False when nothing could be read. */
 static bool load_headers(otlp_sink *os)
 {
     if (!os->header_file)
@@ -316,11 +242,8 @@ static bool load_headers(otlp_sink *os)
     char    *names[SINK_MAX_HEADERS]  = { 0 };
     char    *values[SINK_MAX_HEADERS] = { 0 };
     uint32_t count                    = 0;
-    /* Read whole, whatever its length: a bearer token from an identity
-     * provider runs to kilobytes, and a line taken in pieces is a
-     * credential cut short and its remainder read as a line of its own --
-     * a 401 on every push, and a complaint about a malformed line that the
-     * file does not contain. */
+    /* Whole lines of any length: a token runs to kilobytes, and a split line
+     * would send a cut credential and read its rest as a bad line. */
     char  *line     = nullptr;
     size_t line_cap = 0;
     bool   ok       = true;
@@ -328,8 +251,7 @@ static bool load_headers(otlp_sink *os)
     while (count < SINK_MAX_HEADERS && getline(&line, &line_cap, f) >= 0) {
         size_t n = strlen(line);
         if (n > OTLP_HEADER_LINE_MAX) {
-            /* Past what any receiver takes in one header. Sent, it would be
-             * refused; cut, it would be a different credential. */
+            /* Too long for any receiver; cut, it is another credential. */
             log_warn("sink %s: %s has a line longer than %zu bytes; keeping the headers in hand",
                      os->base.name, os->header_file, OTLP_HEADER_LINE_MAX);
             ok = false;
@@ -358,16 +280,14 @@ static bool load_headers(otlp_sink *os)
         count++;
     }
 
-    /* A header past the limit would otherwise be a credential that is simply
-     * not sent, which looks exactly like one that is wrong. Say so. */
+    /* Say so: a header not sent looks like a wrong credential. */
     if (ok && count == SINK_MAX_HEADERS && getline(&line, &line_cap, f) >= 0)
         log_warn("sink %s: %s has more than %d headers; the rest are not being sent",
                  os->base.name, os->header_file, SINK_MAX_HEADERS);
     free(line);
     fclose(f);
 
-    /* Built whole and swapped in, so a failure part-way leaves the previous
-     * set intact rather than half of a new one. */
+    /* Built whole and swapped in: a failure part-way keeps the previous set. */
     if (!ok || count == 0) {
         free_headers(names, values, SINK_MAX_HEADERS);
         if (!os->secret_complained) {
@@ -391,12 +311,8 @@ static bool load_headers(otlp_sink *os)
     return true;
 }
 
-/* Hands the gRPC client the headers the HTTP path puts on every request.
- *
- * gRPC metadata is HTTP/2 headers, so there is no reason for the two
- * transports to differ here -- and every reason not to, since a sink that
- * ignored `headers` on one of them would send a vendor no credential and get
- * a 401 back from a configuration that looks right. */
+/* Gives the gRPC client the same headers the HTTP path sends, so credentials
+ * in `headers` work on both transports. */
 static void refresh_grpc_metadata(otlp_sink *os)
 {
     if (!os->grpc)
@@ -418,17 +334,9 @@ static void refresh_grpc_metadata(otlp_sink *os)
 
 /* --------------------------------------------------------------- encoder -- */
 
-/* Whether a run of bytes can go into a proto3 string as it stands.
- *
- * It has to be asked, and it has to be asked about every field: one invalid
- * byte in one line makes a strict parser reject the entire request, so a
- * single bad log line would take a thousand good ones with it. */
-/* Whether s is ASCII from end to end, which nearly everything in a log is:
- * none of its bytes has the top bit set. Every body is asked this twice, for
- * its size and for its bytes, and every attribute twice, for its name and
- * its value -- and those are a dozen bytes or fewer. So there is no loop for
- * them: a string of any length up to sixteen is two loads that between them
- * cover all of it, overlapping where it is not a whole number of words. */
+/* Whether text can be a proto3 string as it stands: one invalid byte makes a
+ * strict parser reject the whole request. ASCII is checked first; up to 16
+ * bytes takes two overlapping loads and no loop. */
 static inline bool text_is_ascii(const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
@@ -479,8 +387,7 @@ static inline bool text_is_utf8(const char *s, size_t n)
     return text_is_ascii(s, n) || text_is_utf8_walk(s, n);
 }
 
-/* The same bytes with every invalid sequence replaced by U+FFFD. Only reached
- * for a line that needs it, which is why the check above is separate. */
+/* The bytes with each invalid sequence replaced by U+FFFD. */
 static bool text_repair(buf *out, const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
@@ -516,9 +423,8 @@ static void field_cut(otlp_sink *os)
     os->enc_cuts++;
 }
 
-/* An attribute the agent names: only its value came from outside, and only
- * the value is made safe for a proto3 string -- repaired into a buffer of its
- * own, because one bad byte makes a strict parser reject the whole request. */
+/* An attribute with an agent-chosen key: only the value came from outside, so
+ * only it is cut and repaired (into its own buffer). */
 static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
                           const char *val, size_t vlen)
 {
@@ -535,12 +441,8 @@ static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key
     return otlp_put_kv(b, field, key, klen, val, vlen);
 }
 
-/* One attribute, with both halves made safe for a proto3 string first.
- *
- * The key gets a buffer rather than being dropped for the reason the rest of
- * this agent drops nothing quietly: a lifted key comes from a log line, a log
- * line can hold any byte, and an attribute that vanished is one nobody will
- * go looking for. It arrives with the bad bytes marked instead. */
+/* An attribute with both halves made safe. A bad key from a log line is
+ * repaired, not dropped: an attribute that vanished is one nobody looks for. */
 static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
                     const char *val, size_t vlen)
 {
@@ -557,17 +459,13 @@ static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size
     return put_named_attr(os, b, field, key, klen, val, vlen);
 }
 
-/* Shorthand for an attribute whose key is a literal and whose value is a C
- * string. Empty values are left out: an absent attribute and one set to ""
- * are different claims, and "" is almost never the one meant. */
+/* Literal key, C-string value; empty values are left out. */
 #define PUT_LIT(os, b, field, key, val)                                                        \
     (((val) && *(val)) ? put_named_attr((os), (b), (field), "" key, sizeof(key) - 1, (val),     \
                                         strlen(val))                                           \
                        : 0)
 
-/* The Resource for one group: everything true of the file rather than of the
- * line. Built once per group per batch -- there are at most a few dozen groups
- * against a thousand records, so this is already the memo it needs to be. */
+/* One group's Resource: what is true of the file, not the line. */
 static bool build_resource(otlp_sink *os, const record *r)
 {
     const source *src = r->src;
@@ -584,10 +482,8 @@ static bool build_resource(otlp_sink *os, const record *r)
         PUT_LIT(os, b, F, OTLP_RES_K8S_CLUSTER, os->cluster) != 0)
         return false;
 
-    /* service.name is what an OTLP backend indexes by, and a record without
-     * one lands under "unknown_service" wherever it goes. The app label is
-     * the right answer when there is one; the container name is the closest
-     * thing to it when there is not, and is always present. */
+    /* Backends index by service.name (else "unknown_service"): the app label,
+     * else the container name, which is always present. */
     const char *service = src->workload[WL_APP];
     if (!service || !*service)
         service = src->pod.container;
@@ -596,13 +492,11 @@ static bool build_resource(otlp_sink *os, const record *r)
         PUT_LIT(os, b, F, OTLP_RES_SERVICE_INST, src->workload[WL_INSTANCE]) != 0)
         return false;
 
-    /* The remaining two workload dimensions travel under their own names --
-     * app is already service.name, and instance is service.instance.id. */
+    /* app and instance are already service.name and service.instance.id. */
     if (PUT_LIT(os, b, F, OTLP_RES_COMPONENT, src->workload[WL_COMPONENT]) != 0)
         return false;
 
-    /* The pod's own fields (enrich.fields), where the conventions have a
-     * pod's labels: true of the file, as everything here is. */
+    /* The pod's enrich.fields, where the conventions put pod labels. */
     const char *fname, *fval;
     size_t      nlen, vlen;
     for (uint32_t n = 0; source_field_at(src, n, &fname, &nlen, &fval, &vlen); n++) {
@@ -634,9 +528,7 @@ static bool name_in(const key_name *names, size_t count, const char *key, size_t
     return false;
 }
 
-/* The marks are pairs the agent writes itself -- its own names, "true" and a
- * count in decimal -- ASCII by construction, so they go straight into the
- * request with nothing to repair or cut. */
+/* The marks are agent-written ASCII: nothing to repair or cut. */
 static bool put_marks(buf *b, const record *r, bool cut)
 {
     const uint32_t F = OTLP_F_ATTRIBUTES;
@@ -660,25 +552,18 @@ static bool put_marks(buf *b, const record *r, bool cut)
     return true;
 }
 
-/* The two attributes every record carries that are not the line's own: which
- * stream it was written to and which file it was read from. They are the
- * same bytes for every record of one file's stream, and the path is a hundred
- * of them to check and to copy -- so they are encoded when the file or the
- * stream changes and appended as they are after that. Keyed as a group is,
- * by the source and its serial, which a source struct reused at the same
- * address does not share. */
+/* log.iostream and log.file.path, encoded when the file or stream changes and
+ * copied after. Keyed like a group, by source and serial. */
 static bool file_attrs(otlp_sink *os, const record *r)
 {
     const source *src = r->src;
     if (os->attrs_src == src && os->attrs_serial == src->serial && os->attrs_stream == r->stream)
         return true;
 
-    /* Poisoned before it is rebuilt, so that a failure part-way through
-     * cannot leave half a memo looking valid. */
+    /* Cleared first, so a failure part-way cannot leave a half-built memo. */
     os->attrs_src = nullptr;
     buf_reset(&os->attrs);
-    /* The stream's name is the agent's own, and so is the attribute's; the
-     * path is the filesystem's, and is made safe like a line's text. */
+    /* The stream name is the agent's own; the path is made safe like a line. */
     const char *stream = log_stream_name(r->stream);
     if (otlp_put_kv(&os->attrs, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1, stream,
                     strlen(stream)) != 0)
@@ -691,20 +576,10 @@ static bool file_attrs(otlp_sink *os, const record *r)
     return true;
 }
 
-/* Whether a record's body goes in the request.
- *
- * `line` always sends the record's text; `message` sends it only when a
- * parser named one, so an access log lifted entirely into fields does not
- * also travel as the text of those same fields. `message` drops the body
- * only when keeping it would say the same thing twice: a line whose fields
- * were lifted and whose message no parser named *is* those fields written
- * out again -- when they hold all of it. A value cut at the cap, a member
- * past the last field, a repeated key: the line is then the only place the
- * rest is, and it stays.
- *
- * A line nobody parsed is the other case entirely -- its text is the only
- * thing it has, and leaving it out would turn "send less" into "lose the
- * record". A record with no fields keeps its body whatever the mode. */
+/* Whether a record's body goes in the request. `line`: always. `message`:
+ * unless it repeats the lifted fields, i.e. fields were lifted, no parser
+ * named a message, and the fields hold the whole line. A record without
+ * fields always keeps its body. */
 static bool body_sent(const otlp_sink *os, const record *r)
 {
     bool redundant = r->field_count > 0 && !r->msg_parsed && !r->lift_incomplete;
@@ -712,11 +587,9 @@ static bool body_sent(const otlp_sink *os, const record *r)
                           (os->body_mode == SINK_BODY_MESSAGE && !redundant));
 }
 
-/* What a record weighs in a request without its body, as encoded: each
- * attribute's key and value cut to OTLP_ATTR_MAX and, repaired, three bytes
- * for one at most; the two of its file the same; the marks, the ids and the
- * framing, generously. PARSE_MAX_FIELDS attributes keep it under a
- * megabyte. */
+/* A record's encoded weight without its body, generously: attributes capped
+ * at OTLP_ATTR_MAX and tripled for repair, plus the file attributes, marks,
+ * ids and framing. Under a megabyte at PARSE_MAX_FIELDS. */
 static uint64_t weight_without_body(const record *r)
 {
     uint64_t          w = 1024 + 2 * (24 + 6 * (uint64_t)OTLP_ATTR_MAX);
@@ -731,13 +604,9 @@ static uint64_t weight_without_body(const record *r)
     return w;
 }
 
-/* How much of the body of a record heavier on its own than a request may be
- * goes with it: a line or a joined record longer than the input's default
- * caps let through, or one of bytes a repair writes three for. All of it,
- * SIZE_MAX, when the estimate that said so was only generous, or the body
- * does not go at all; otherwise as much as fits beside the rest of the
- * record, cut where a character starts, and the record goes marked as cut
- * rather than not at all. */
+/* How much body goes for a record too heavy for a request on its own:
+ * SIZE_MAX (all) when it fits or no body is sent, otherwise what fits beside
+ * the rest, cut at a character boundary. */
 static size_t body_that_fits(const otlp_sink *os, const record *r, bool repair)
 {
     if (!body_sent(os, r))
@@ -749,12 +618,8 @@ static size_t body_that_fits(const otlp_sink *os, const record *r, bool repair)
     return utf8_cut(r->msg, r->msg_len, (size_t)room);
 }
 
-/* One LogRecord, appended to `b` as an OTLP_F_LOG_RECORDS field.
- *
- * pb_begin_big is right here and nowhere else in this file: a record is a few
- * hundred bytes to a few kilobytes, so two length bytes covers almost all of
- * them and the rare long one costs one memmove of itself. What it must not be
- * used for is the groups above it, whose bodies are the whole batch. */
+/* One LogRecord as an OTLP_F_LOG_RECORDS field. pb_begin_big suits a record;
+ * never use it for a group, whose body is the whole batch. */
 static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, size_t keep)
 {
     size_t m;
@@ -800,15 +665,12 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, s
     while (record_field_next(&it, &f)) {
         if (f.key_len == 0)
             continue;
-        /* A null the line stated is an absent attribute, not the four letters
-         * of one. With lifting off it can only be a genuine string. */
+        /* A stated null is an absent attribute (without lift_nulls, text). */
         if (os->lift_nulls && log_field_is_null(f.val, f.val_len))
             continue;
 
-        /* A trace id belongs in the typed field, which is what makes a log
-         * line clickable from a trace. One that is not a trace id -- wrong
-         * length, not hex, all zeroes -- stays an ordinary attribute rather
-         * than being dropped or written as a broken link. */
+        /* A valid trace id goes in the typed field, linking log and trace;
+         * an invalid one stays an ordinary attribute. */
         if (!have_trace && name_in(TRACE_KEYS, _Countof(TRACE_KEYS), f.key, f.key_len) &&
             otlp_hex_id(f.val, f.val_len, trace, sizeof(trace))) {
             have_trace = true;
@@ -820,8 +682,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, s
             continue;
         }
 
-        /* A plain name (record.keys_plain) is ASCII and short, and needs
-         * nothing done to it. */
+        /* A plain name (record.keys_plain) is short ASCII; no repair needed. */
         int rc = plain
                      ? put_named_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len)
                      : put_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len);
@@ -837,27 +698,17 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, s
     return pb_end_big(b, m) == 0;
 }
 
-/* How much of a group's records go out as one ResourceLogs of their own
- * (otlp_sink.piece). A request may hold any number of ResourceLogs with the
- * same Resource -- a receiver reads them as it would one -- so a group of
- * thousands of records goes as several, and neither it nor the request is
- * ever held whole. Each piece repeats the Resource and breaks the
- * compressor's run of matches, so a piece is as large as it can be with the
- * Resource before it still in the compressor's reach: 64 KB back for lz4, 32
- * KB for gzip. On the captured requests, against one ResourceLogs a group,
- * that comes to 0.8 per cent more bytes for lz4 and none for gzip -- gzip at
- * 48 KB would be 3 per cent, the Resource then out of reach. Uncompressed, a
- * piece costs its Resource and nothing else. */
+/* Bytes of records per ResourceLogs piece. A large group goes as several
+ * ResourceLogs with the same Resource, so it is never held whole. Each piece
+ * is as large as can be with its Resource still in the compressor's window
+ * (64 KB lz4, 32 KB gzip): 0.8% more bytes for lz4, none for gzip. */
 static constexpr size_t OTLP_PIECE_LZ4  = (size_t)48 << 10;
 static constexpr size_t OTLP_PIECE_GZIP = (size_t)24 << 10;
 static constexpr size_t OTLP_PIECE_NONE = (size_t)48 << 10;
 
-/* The records are encoded where the request is being written -- the
- * compressor's own window, or the body -- after room left for what a
- * ResourceLogs has before them, whose two lengths are not known until they
- * are written. The room is a guess, from `expect`, what the group's records
- * still to come are expected to come to: no more than a piece, which a piece
- * that closes on its size is at least. piece_close() settles it. */
+/* Records are encoded straight into the request (compressor window or body)
+ * after room for the ResourceLogs head, whose lengths come later. The room is
+ * a guess from `expect`; piece_close() corrects it. */
 static size_t piece_open(otlp_sink *os, buf *w, uint64_t expect)
 {
     size_t records = expect < os->piece ? (size_t)expect : os->piece;
@@ -868,10 +719,8 @@ static size_t piece_open(otlp_sink *os, buf *w, uint64_t expect)
     return head;
 }
 
-/* The ResourceLogs' head written into its room, and the piece given to the
- * compressor. A guess a byte off -- a group that comes to just under a length's
- * boundary, 128 bytes or 16 KB -- moves the records by it: the one copy this
- * path makes. */
+/* Writes the head into its room and hands the piece to the compressor. A
+ * wrong guess moves the records: the only copy on this path. */
 static bool piece_close(otlp_sink *os, buf *w, size_t start, size_t room)
 {
     size_t records = w->len - start - room;
@@ -890,16 +739,13 @@ static bool piece_close(otlp_sink *os, buf *w, size_t start, size_t room)
                                              : true;
 }
 
-/* Compressed once, here, rather than in send_batch: a retry re-sends the same
- * bytes without re-encoding, and compressing on every attempt would pay for
- * the same result each time an outage lasted. */
+/* Compressed once here, not in send_batch: retries resend the same bytes. */
 static bool encode_batch(otlp_sink *os)
 {
     buf_reset(&os->body);
     buf_reset(&os->packed);
     os->raw_len = 0;
-    /* The estimate is about what the request comes to, which sizes how much
-     * of its match table a compressor clears and uses. */
+    /* The estimate sizes how much of its match table a compressor clears. */
     size_t hint = (size_t)os->est_bytes;
     buf   *w    = &os->body;
     if (os->codec == SINK_COMPRESS_LZ4) {
@@ -922,8 +768,7 @@ static bool encode_batch(otlp_sink *os)
             return false;
         uint32_t resource_cuts = os->enc_cuts;
 
-        /* What the group comes to, from what it was admitted at and how the
-         * last request came out against its own. */
+        /* The admitted estimate, scaled by how the last request came out. */
         uint64_t expect = g->est * os->fit / 1024;
         size_t   start  = w->len;
         size_t   room   = piece_open(os, w, expect);
@@ -962,10 +807,8 @@ static bool encode_batch(otlp_sink *os)
 
 static constexpr int GROUP_BATCH_FULL = -1;
 
-/* Which group a record belongs to, or GROUP_BATCH_FULL when this batch has no
- * room for another. There is no third answer: unlike a Loki stream label, a
- * Resource has no size limit and no requirement to be non-empty, so there is
- * no record this sink cannot place. */
+/* The group for a record, or GROUP_BATCH_FULL. A Resource has no size limit
+ * and may be empty, so every record can be placed. */
 static int group_index_for(otlp_sink *os, const record *r)
 {
     if (os->last_group < os->group_count && os->groups[os->last_group].src == r->src &&
@@ -1008,28 +851,19 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
     g->tail = (int)i;
 }
 
-/* What this record is expected to weigh once encoded.
- *
- * Deliberately generous. Under-estimating means a request over the receiver's
- * limit, which is refused whole; over-estimating means a slightly smaller
- * batch, which costs nothing but a round trip. The field term is the per-
- * attribute framing -- four nested messages and their lengths. */
+/* A record's expected encoded size, generous on purpose: an underestimate
+ * makes a request the receiver rejects whole. The field term is framing. */
 static uint64_t record_estimate(const record *r, bool *repair)
 {
     uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
-    /* Bytes that are not UTF-8 are repaired on the way out, and a repair
-     * writes three for one: a line of binary encodes to three times its
-     * footprint. An estimate that ignores that lets a batch through to the
-     * receiver's request limit, which refuses it whole -- good records and
-     * all. Attribute values are cut to OTLP_ATTR_MAX before repair, so the
-     * body is where the difference lives. */
+    /* Repair writes three bytes for each invalid one. */
     *repair = !text_is_utf8(r->msg, r->msg_len);
     if (*repair)
         est += 2 * (uint64_t)r->msg_len;
     return est;
 }
 
-/* The batch is answered for good: what its records had cut is counted. */
+/* The batch is settled: count what its records had cut. */
 static void cuts_settled(otlp_sink *os)
 {
     for (uint32_t i = 0; i < os->rec_count; i++)
@@ -1052,8 +886,7 @@ static void batch_release(otlp_sink *os)
 
 /* ------------------------------------------------------------------ send -- */
 
-/* The timer has no callback; its only job is to give the event loop a deadline
- * so a batch waiting on its timeout is not slept through. */
+/* No callback: the timer only gives the loop a deadline. */
 static void arm_timer(otlp_sink *os, uint64_t delay_ms)
 {
     loop_timer_set(os->loop, os->timer, delay_ms);
@@ -1077,8 +910,7 @@ static void send_batch(otlp_sink *os)
     size_t      wire_len = packed ? os->packed.len : os->body.len;
     log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->base.name,
               os->rec_count, os->group_count, wire_len, codec_said(os->codec));
-    /* Wake while the request is outstanding so the transport's tick can
-     * enforce its own deadline against a server that never answers. */
+    /* Wake while the request is out, so the transport enforces its deadline. */
     arm_timer(os, 1000);
 
     if (os->use_grpc) {
@@ -1130,8 +962,7 @@ static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_
         delay          = (uint64_t)OTLP_BACKOFF_BASE << shift;
         if (delay > OTLP_BACKOFF_MAX)
             delay = OTLP_BACKOFF_MAX;
-        /* Jitter, so a cluster of agents does not come back at one instant and
-         * knock over a collector that is only just recovering. */
+        /* Jitter, so agents do not all return at once. */
         uint64_t spread = delay / 2;
         delay           = delay - spread / 2 + (now_ms % (spread + 1));
     }
@@ -1150,15 +981,9 @@ static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_
                   os->base.name, os->attempt, os->rec_count, why, delay);
 }
 
-/* A refused credential is held and retried, on both transports and whichever
- * setting the headers came from. The specification calls 401 and 403
- * permanent, and for a request that is wrong it is right -- but the request
- * is not what is wrong here, the header is, and a header is fixed by a Secret
- * rotation or a configuration change, after either of which these records
- * should still be here. Dropping them would be the trade the Elasticsearch
- * and Cloud Logging sinks refuse to make: logs lost over a credential that
- * has since been fixed do not come back. Said once per outage; the retry line
- * carries the status on its own schedule. */
+/* A rejected credential is held and retried, though the specification calls
+ * 401 and 403 permanent: the header is wrong, not the records, and a Secret
+ * rotation or config change fixes it. Logged once per outage. */
 static void credentials_refused(otlp_sink *os, const char *what)
 {
     if (!os->auth_complained) {
@@ -1179,25 +1004,15 @@ static void credentials_refused(otlp_sink *os, const char *what)
 
 /* -------------------------------------------------------------- response -- */
 
-/* Splits the batch between delivered and refused, from whatever the receiver
- * said about it, and settles the whole thing either way.
- *
- * A partial success is final: the specification says not to retry one, and the
- * response names a count and never which records it counted -- so there is
- * nothing to hold back even if retrying were allowed. The refused records are
- * counted as dropped, not sent, because a sink whose own metrics claim a
- * delivery that did not happen is worse than one that reports a loss. */
+/* Settles the whole batch: a partial success is final. Rejected records count
+ * as dropped, never as sent. */
 static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 {
     otlp_result res;
 
     if (!otlp_response_read(body, body_len, &res)) {
-        /* The status already said the receiver took it. An unreadable body
-         * only means we cannot tell whether part of it was refused, and
-         * sending it again would duplicate what the receiver has: a delivery
-         * whose verdict was not seen, as one not read in full is
-         * (settle_unread), and no failed attempt. A receiver that answers
-         * every export this way is said once, until one can be read. */
+        /* The status said it was taken; resending would duplicate. Count it
+         * delivered, unverified. Warned once until a response can be read. */
         log_msg(os->unreadable_said ? LOG_DEBUG : LOG_WARN,
                 "sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
                 "counting them as delivered",
@@ -1211,8 +1026,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 
     uint64_t rejected = res.rejected;
     if (rejected > os->rec_count) {
-        /* More than were sent. Nothing to do but believe the smaller number:
-         * the batch is the only thing whose size we actually know. */
+        /* More than were sent: trust the batch size, the one number we know. */
         log_warn("sink %s: the receiver refused %" PRIu64 " record(s) out of %u sent",
                  os->base.name, rejected, os->rec_count);
         rejected = os->rec_count;
@@ -1227,18 +1041,15 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
                  os->base.name, rejected, os->rec_count, res.message[0] ? ": " : "",
                  res.message);
     } else if (res.message[0]) {
-        /* A message with nothing refused is a warning about the batch, which
-         * is worth saying once rather than every second. */
+        /* A message with nothing rejected is only a note. */
         log_debug("sink %s: the receiver accepted %u record(s) with a note: %s", os->base.name,
                   os->rec_count, res.message);
     }
 }
 
-/* A batch the receiver took with an answer not read in full. What is lost is
- * whether it refused some of it and why; what is known is that it took the
- * request, and sending it again would store the rest twice. A delivery, then,
- * not a failed attempt: counted as one would hold up the sink's failing
- * alert while every batch went in. */
+/* The receiver took the batch but the response was not read in full, so any
+ * rejections are unknown. Resending would duplicate: count it delivered,
+ * unverified, not as a failure. */
 static void settle_unread(otlp_sink *os, const char *how)
 {
     metric_add(os->base.m.unverified, os->rec_count);
@@ -1268,15 +1079,9 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
         log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
                  os->base.name, os->attempt, os->rec_count);
 
-    /* Read before the release, which resets the buffer: read after, it is
-     * zero, and buf_shrink with a keep of zero frees outright. Each keeps the
-     * room the recent exports needed (see buf_recent) -- twice it, because a
-     * buffer grows by doubling to the first power of two that holds what was
-     * asked of it. What the buffer the request went out from was asked for is
-     * what went out, and for a compressed one the room its stream asks for
-     * past that as well (*_stream_slack): leave that out and the buffer is
-     * freed after every export and made again for the next. The other of the
-     * two was never written, and there is nothing to keep. */
+    /* Measured before batch_release resets the buffer. Keep twice the room
+     * recent exports needed (buffers grow by doubling), plus the stream's
+     * slack when compressed, or the buffer is remade every export. */
     bool   packed   = os->codec != SINK_COMPRESS_NONE;
     size_t most     = buf_recent_most(&os->exported, packed ? os->packed.len : os->body.len);
     size_t raw_most = buf_recent_most(&os->raw_recent, os->raw_len);
@@ -1295,13 +1100,10 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     (void)now_ms;
 }
 
-/* A request called too large is not its records' fault as long as there is
- * more than one of them: the receiver, or a proxy or an ingress in front of
- * it, takes less than this sink sends. The records go back to wait, in the
- * order they were taken and ahead of the queue, and go again in requests of
- * half the weight -- which is remembered. False when that cannot be done:
- * the request was one record, which is then the one thing too large, or
- * there is no memory to set the rest aside in. */
+/* A too-large request of several records is not their fault: something in
+ * the path takes less. They go back, in order, ahead of the queue, and are
+ * resent in requests of half the size, which is remembered. False for a
+ * single record or when there is no memory to set them aside. */
 static bool batch_halved(otlp_sink *os, const char *why)
 {
     if (os->rec_count < 2)
@@ -1326,8 +1128,7 @@ static bool batch_halved(otlp_sink *os, const char *why)
              os->base.name, n, (unsigned long long)was, why,
              (unsigned long long)os->ceiling.bytes);
 
-    /* The batch is emptied without a record being released: they are all
-     * in `back` now. */
+    /* Emptied without releasing: every record is in `back` now. */
     os->rec_count   = 0;
     os->rec_bytes   = 0;
     os->est_bytes   = 0;
@@ -1358,10 +1159,8 @@ static void record_too_large(otlp_sink *os, const char *why)
     arm_timer(os, 1);
 }
 
-/* A request called too large: sent again in halves, or, one record on its
- * own, dropped as too large. A batch of more than one that cannot be set
- * aside to be halved -- memory, in practice -- is dropped as one that could
- * not be sent, which is what it is: none of its records was shown too large. */
+/* Resent in halves, or dropped if one record. A batch that cannot be set
+ * aside (out of memory) is dropped as unsendable, not as too large. */
 static void request_too_large(otlp_sink *os, const char *why)
 {
     if (os->rec_count < 2) {
@@ -1399,22 +1198,15 @@ static void otlp_http_done(void *ud, const http_response *r)
     uint64_t   now = now_mono_ms();
     sink_attempt_done(&os->base, now);
 
-    /* An answer not read in full is an answer (http.h), and its status the
-     * verdict. What is lost is what it said: of a 2xx, which records, if
-     * any, were refused (settle_unread). */
+    /* A response not read in full still has its status (http.h); what is
+     * lost, for a 2xx, is which records were rejected (settle_unread). */
     bool          unread = !r->ok && r->unread;
     http_response heard;
     char          heard_text[192];
     r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
 
-    /* Any 2xx, not just the 200 the specification requires.
-     *
-     * Loki's own OTLP endpoint answers 204 No Content, and it is not wrong to
-     * -- there is nothing to send back. Insisting on 200 counted a delivered
-     * batch as refused and dropped it, which is the worst of both: the records
-     * were in Loki and the agent said they were lost. A 2xx with no body
-     * simply has no partial_success to read, which is the same as one that
-     * reports nothing refused. */
+    /* Any 2xx, not just the specification's 200: Loki's OTLP endpoint
+     * responds 204. No body means no partial_success: nothing rejected. */
     if (r->ok && r->status >= 200 && r->status < 300) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
                   os->rec_count, (unsigned long long)(now - os->sent_at));
@@ -1441,20 +1233,15 @@ static void otlp_http_done(void *ud, const http_response *r)
         return;
     }
 
-    /* A redirect is not on the specification's list either, and is not a
-     * verdict on the batch at all: it is about the url. Held like an outage,
-     * with the retry line naming where the receiver pointed. Dropped, an
-     * ingress that answers http with "go to https" would have thrown away
-     * every batch for as long as the url stayed wrong. */
+    /* A redirect concerns the url, not the batch: held like an outage, the
+     * retry line naming the target, so a wrong http:// url loses nothing. */
     bool redirect = r->ok && r->status >= 300 && r->status < 400;
     if (r->ok && r->status == 413) {
         request_too_large(os, why);
         return;
     }
     if (r->ok && !redirect && !otlp_http_retryable(r->status)) {
-        /* The specification names four retryable codes and calls everything
-         * else permanent -- 400 in particular means the request will not
-         * become parseable by being sent again. */
+        /* Everything else the specification calls permanent. */
         char what[512];
         int  n = (int)(r->body_len > 300 ? 300 : r->body_len);
         snprintf(what, sizeof(what), "HTTP %d: %.*s", r->status, n, r->body ? r->body : "");
@@ -1523,9 +1310,8 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     }
     if (os->state == OTLP_BACKOFF) {
         if (now_ms < os->next_try_ms) {
-            /* The timer runs on the loop's clock and this on its own: woken
-             * a few milliseconds early, ask again for the rest, or the retry
-             * waits for whatever wakes the loop next. */
+            /* The timer runs on the loop's clock and this on its own: if
+             * woken a few ms early, re-arm for the rest. */
             arm_timer(os, os->next_try_ms - now_ms);
             return false;
         }
@@ -1534,8 +1320,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     }
 
     while (os->rec_count < os->batch_entries && os->rec_bytes < os->batch_bytes) {
-        /* What a request called too large left waiting goes before anything
-         * in the queue: it was taken first. */
+        /* Records set aside by a too-large request go first: taken first. */
         bool    waited = os->back_at < os->back_count;
         record *r      = waited ? os->back[os->back_at] : rqueue_peek(&s->q);
         if (!r)
@@ -1545,21 +1330,15 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         uint64_t est  = record_estimate(r, &repair);
         size_t   keep = SIZE_MAX;
         if (est > OTLP_MAX_REQUEST) {
-            /* Heavier on its own than a request may be: it goes alone -- as
-             * heavy as one, it starts a batch and ends it -- and with as much
-             * of its body as fits. Left at the head of the queue it would
-             * stop the sink for good, and dropped, the record would be gone
-             * where part of it can go. */
+            /* Too heavy for any request: it goes alone with as much body as
+             * fits, rather than block the queue or be dropped. */
             keep = body_that_fits(os, r, repair);
             est  = OTLP_MAX_REQUEST;
         }
-        /* The request has a ceiling the receiver owns, so stop before it
-         * rather than finding out from a rejection. Resolved before the pop,
-         * so a record that does not fit stays in the queue for the next
-         * batch. */
+        /* Stop before the ceiling rather than learn it from a rejection; the
+         * record stays queued for the next batch. */
         if (os->rec_count && os->est_bytes + est > os->ceiling.bytes) {
-            /* And say so: a batch that cannot take another record has no
-             * business waiting out its timeout. */
+            /* and mark the batch full, so it does not wait out its timeout. */
             os->est_full = true;
             break;
         }
@@ -1693,8 +1472,7 @@ static unsigned otlp_waits(const sink *s)
     return os->state == OTLP_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
 }
 
-/* The batch in hand, in the order its records left the queue, and what a
- * request cut in two set aside for the next: the oldest of either. */
+/* The oldest of the batch in hand and the records set aside. */
 static bool otlp_oldest(const sink *s, uint32_t *read_ms)
 {
     const otlp_sink *os  = (const otlp_sink *)s;
@@ -1765,8 +1543,7 @@ static bool otlp_check(const sink *s, char *why, size_t why_len)
     return true;
 }
 
-/* One of several: what the first has learned of the ceiling. A lane that
- * started from the top would be refused to learn it again. */
+/* A further lane starts from the ceiling the first has learned. */
 static void otlp_adopt(sink *s, sink *first)
 {
     ((otlp_sink *)s)->ceiling = ((otlp_sink *)first)->ceiling;
@@ -1795,10 +1572,7 @@ static bool dup_pairs(char **names, char **values, uint32_t *count, const sink_k
     for (uint32_t i = 0; i < n; i++) {
         names[i]  = strdup(src[i].name);
         values[i] = strdup(src[i].value);
-        /* Counted before the check, not after: a pair whose name was
-         * allocated and whose value was not is still a pair the caller has to
-         * free, and a count that stopped short of it would leak the half that
-         * did succeed. free_headers takes nullptr. */
+        /* Counted first: a half-allocated pair must still be freed. */
         (*count)++;
         if (!names[i] || !values[i])
             return false;
@@ -1829,11 +1603,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->loop            = l;
     os->use_grpc        = sc->grpc;
     sink_ceiling_init(&os->ceiling, OTLP_MAX_REQUEST);
-    /* On unless it was turned off. An OTLP request repeats every attribute key
-     * on every record, and not compressing it costs between three times and
-     * twenty -- the spread is how full the batches are, not how good the
-     * compressor is; see docs/config.md. A default that has to be discovered
-     * is a default that is wrong. */
+    /* gzip unless turned off: a request repeats every attribute key on every
+     * record, and uncompressed is 3 to 20 times larger (docs/config.md). */
     os->codec = sc->compression == SINK_COMPRESS_DEFAULT ? SINK_COMPRESS_GZIP : sc->compression;
     if (os->codec == SINK_COMPRESS_GZIP && !(os->gz = gzip_shared()))
         goto fail;
@@ -1850,9 +1621,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->batch_timeout_ms = sc->batch_timeout_ms;
     str_copy(os->node, sizeof(os->node), node ? node : "");
 
-    /* The default OTLP/HTTP path, when the url named only the endpoint. Both
-     * spellings are common in the wild -- ".../v1/logs" written out, and the
-     * bare "host:4318" a collector's own documentation gives. */
+    /* The default path when the url names only the endpoint: both
+     * ".../v1/logs" and a bare "host:4318" are common. */
     if (os->use_grpc)
         str_copy(os->path, sizeof(os->path), OTLP_GRPC_METHOD);
     else if (strcmp(path, "/") == 0)
@@ -1899,9 +1669,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
             log_error("sink %s: this build cannot speak gRPC", sc->name);
             goto fail;
         }
-        /* gRPC carries the same gzip, but says so in its own frame rather than
-         * in a Content-Encoding header. The message is compressed here either
-         * way; this only tells the client to declare it. */
+        /* gRPC declares gzip in its own frame, not Content-Encoding; the
+         * message is compressed here either way. */
         if (os->codec == SINK_COMPRESS_GZIP)
             grpc_set_encoding(os->grpc, "gzip");
     } else {
@@ -1928,9 +1697,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     if (!sink_init(&os->base, sc->name, &OTLP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
-    /* After sink_init, which is what gives the warnings inside a name. A file
-     * that is not there yet is not fatal: the Secret may still be mounting,
-     * and the first rejection re-reads it. */
+    /* After sink_init, which names the sink in warnings. A missing file is not
+     * fatal: the Secret may still be mounting, and a rejection re-reads it. */
     (void)load_headers(os);
     refresh_grpc_metadata(os);
 

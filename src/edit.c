@@ -7,51 +7,37 @@
 
 #include "parse.h"
 
-/* A step is named in sixteen bits, two of whose values say where a test
- * goes while it is laid out, and 0 is the head. */
+/* Steps are 16-bit; the top two are placeholders (COND_GOES_*), 0 the head. */
 static constexpr uint32_t STEPS_MAX = COND_GOES_PAST;
 
-/* Where a field is among a record's is said in a byte, one value of which
- * says it is not there. */
+/* A field's index fits a byte, with COND_NO_FIELD for none. */
 static_assert(PARSE_MAX_FIELDS < COND_NO_FIELD, "a record can hold more fields than a byte names");
 
-/* A field taken out while the rest are still being worked on: left where it
- * is, under a key of a length no key has, and closed up at the end. */
+/* key_len of a field removed mid-run; no key has it. Gaps close at the end. */
 static constexpr uint32_t GONE = UINT32_MAX;
 
-/* A key of the program's table whose field is left out of every record.
- * The rest are for while the program is made: a removal names the key for
- * that, and not only a pattern; a step before the one looked at asks about
- * its field or changes it; a step gives a field the key; and no record has
- * a field under it at any step. */
-static constexpr uint8_t EDIT_K_DROP    = 1u << 0;
-static constexpr uint8_t EDIT_K_NAMED   = 1u << 1;
-static constexpr uint8_t EDIT_K_ASKED   = 1u << 2;
-static constexpr uint8_t EDIT_K_WRITTEN = 1u << 3;
-static constexpr uint8_t EDIT_K_NEVER   = 1u << 4;
-/* A removal, while the program is made: its rule is for every record of
- * the file; and it is done as the fields are read, so that the step is
- * passed over. */
-static constexpr uint8_t EDIT_F_ALWAYS = 1u << 1;
-static constexpr uint8_t EDIT_F_SKIP   = 1u << 2;
-/* A test, while a routing program is made: the one its rule is found by
- * (picks), which every record that comes to it passes. */
+/* Key flags; all but DROP are used only while a program is made. */
+static constexpr uint8_t EDIT_K_DROP    = 1u << 0; /* left out of every record */
+static constexpr uint8_t EDIT_K_NAMED   = 1u << 1; /* named by a removal itself */
+static constexpr uint8_t EDIT_K_ASKED   = 1u << 2; /* tested or changed earlier */
+static constexpr uint8_t EDIT_K_WRITTEN = 1u << 3; /* a step gives a field this key */
+static constexpr uint8_t EDIT_K_NEVER   = 1u << 4; /* no record has it at any step */
+/* Removal flags while a program is made. */
+static constexpr uint8_t EDIT_F_ALWAYS = 1u << 1; /* its rule covers every record */
+static constexpr uint8_t EDIT_F_SKIP   = 1u << 2; /* done while finding fields */
+/* A routing test its rule is found by (picks): every record reaching it
+ * passes. */
 static constexpr uint8_t EDIT_F_INDEX = 1u << 4;
-/* The head: the program leaves fields out of every record. */
-/* A pattern of the pass that is a beginning and a star: `key` is the
- * beginning and `n` its length, and a field's key is put to them and not to
- * the plan. */
+/* A pass pattern "prefix*": `key`/`n` are the prefix, compared directly. */
 static constexpr uint8_t EDIT_P_BEGINS = 1u << 0;
 
+/* Head flags: the program leaves fields out of every record, */
 static constexpr uint8_t EDIT_H_DROPS    = 1u << 0;
 static constexpr uint8_t EDIT_H_PATTERNS = 1u << 1; /* and by a pattern */
 static constexpr uint8_t EDIT_H_PLANS    = 1u << 2; /* one of them not EDIT_P_BEGINS */
 
-/* A test of a field that a record can come to before any other field of it
- * is asked about, and from which the tests of that one field can take it to
- * the end: the field is looked for alone. */
+/* Look up alone: a first field test whose field alone can settle the record. */
 static constexpr uint8_t EDIT_F_FIRST = 1u << 3;
-/* The bytes a key can begin with, a bit each. */
 
 bool edit_rule_ready(edit_rule *r, arena *a)
 {
@@ -60,15 +46,9 @@ bool edit_rule_ready(edit_rule *r, arena *a)
 
 void edit_table_ready(edit_table *t)
 {
-    /* The fields the rules can add to one record: a set adds one where the
-     * record has none of its name. The names in `set` are those a field
-     * that was set may still go by, so that a second set of one is not a
-     * second field -- until a rename takes the first away under another
-     * name, and the next set of the old one adds again. A removal frees no
-     * room that the set before it did not take. Whether a rule applies to
-     * a record is not known here, so each step is one that may or may not
-     * have been taken. Counted no further than tells the configuration
-     * that a record cannot hold them. */
+    /* Count the fields the rules can add to one record, assuming any rule
+     * may apply. `set` holds names a set field may still have, so a name set
+     * twice counts once unless renamed away between. Removals free no room. */
     const cond_insn *set[PARSE_MAX_FIELDS + 1];
     uint32_t         sets = 0, adds = 0;
 
@@ -94,8 +74,8 @@ void edit_table_ready(edit_table *t)
                 }
                 continue;
             }
-            /* Renamed to a name a set field goes by already, it takes that
-             * one's place and the count is what it was. */
+            /* Renamed to a set field's name: it takes that field's place and
+             * the count stays. */
             const edit_text *to   = s->arg;
             bool             held = false;
             for (uint32_t j = 0; j < sets && !held; j++)
@@ -107,17 +87,16 @@ void edit_table_ready(edit_table *t)
     t->adds = adds;
 }
 
-/* What is known of a record at a step (see "knowledge" below): one thing
- * of the few that are kept, and all of them. */
+/* Facts known of a record at a step (see "knowledge" below). */
 enum : uint8_t {
-    F_ABSENT,  /* no field is under the key */
-    F_PRESENT, /* one is, and no more is known of it */
-    F_IS,      /* one is, of the value the step `step` has */
-    F_YES,     /* one is, of which the test at `step` holds */
-    F_NO,      /* one is, of which it does not */
+    F_ABSENT,  /* no field has the key */
+    F_PRESENT, /* one has, nothing more known */
+    F_IS,      /* one has, with the value of step `step` */
+    F_YES,     /* one has, and the test at `step` holds for it */
+    F_NO,      /* one has, and that test fails */
 };
 
-/* The message, among the keys: it is there in every record. */
+/* The message as a key; every record has one. */
 static constexpr uint16_t THE_MESSAGE = COND_NO_KEY;
 static constexpr unsigned FACTS       = 8;
 
@@ -128,7 +107,7 @@ typedef struct {
 
 typedef struct {
     fact     f[FACTS];
-    uint16_t bits; /* the streams and severities the record can be of */
+    uint16_t bits; /* the cond_bit()s the record can still have */
     uint8_t  count;
 } known;
 
@@ -149,8 +128,7 @@ void edit_work_free(edit_work *w)
     *w = (edit_work){ 0 };
 }
 
-/* `p`, with room for `need` things of `size`: where it is now, or nullptr
- * and `p` as it was. */
+/* Grows `p` to `need` items of `size`; nullptr leaves `p` unchanged. */
 static void *roomy(void *p, uint32_t *room, uint32_t need, size_t size)
 {
     if (need <= *room)
@@ -199,22 +177,12 @@ static uint16_t key_number(edit_work *w, cond_keys *ck, const char *key, size_t 
 
 /* ------------------------------------------------------------- knowledge --
  *
- * What is known of a record at a step, whichever way it came there: which
- * streams and severities it can still be of, and a few things about its
- * fields and its message. A test that this answers is not a step a record
- * needs to take, and each way into it goes on to where it would have sent
- * the record instead; a rule's changes are followed too, so that what a
- * rule set, removed or found is known to the rules after it.
- *
- * A test is answered by more than the same test before it: by whatever its
- * answer follows from (cond_follows). A rule for paths under "/api/v1/"
- * and one after it for paths under "/api/" ask once of a record the first
- * is for, and a record that is under neither is asked nothing by a third
- * for "/api/v1/orders".
- *
- * Only what is certain is kept, and little of it: eight things, one given
- * up for a newer -- a test that failed first, which says least. Knowing
- * less is never wrong here: it leaves a test in that could have gone.
+ * What is known of a record at a step on every path to it: its possible
+ * streams and severities, and up to eight facts about its fields and
+ * message, including what earlier rules set or removed. A test these decide
+ * (directly or via cond_follows: a match on "/api/v1/" decides "/api/") is
+ * skipped. When full, a failed-test fact goes first, as it says least.
+ * Knowing less is never wrong; it only keeps a test that could have gone.
  */
 
 static const fact *known_of(const known *k, uint16_t key)
@@ -236,7 +204,7 @@ static void forget(known *k, uint16_t key)
 
 static void value_of(const cond_insn *s, const char **val, uint32_t *len);
 
-/* Whether one thing that is known says another. */
+/* Whether fact `a` implies fact `b`. */
 static bool gives(const cond_insn *prog, const fact *a, const fact *b)
 {
     if (a->key != b->key)
@@ -266,7 +234,7 @@ static bool gives(const cond_insn *prog, const fact *a, const fact *b)
            (b->kind == F_YES ? 1 : -1);
 }
 
-/* One more thing is known. What it says already is not kept beside it. */
+/* Adds a fact, dropping those it implies. */
 static void learn(const cond_insn *prog, known *k, uint16_t key, uint8_t kind, uint16_t step)
 {
     const fact f = { .key = key, .step = step, .kind = kind };
@@ -287,7 +255,7 @@ static void learn(const cond_insn *prog, known *k, uint16_t key, uint8_t kind, u
     k->count = (uint8_t)(n + 1);
 }
 
-/* All there is to know of the key. */
+/* Replaces everything known of the key with one fact. */
 static void settle(known *k, uint16_t key, uint8_t kind, uint16_t step)
 {
     forget(k, key);
@@ -298,7 +266,7 @@ static void settle(known *k, uint16_t key, uint8_t kind, uint16_t step)
     k->f[k->count++] = (fact){ .key = key, .step = step, .kind = kind };
 }
 
-/* The value a step has: the one a test compares with, the one a rule sets. */
+/* A test's comparison value, or the value an EDIT_SET sets. */
 static void value_of(const cond_insn *s, const char **val, uint32_t *len)
 {
     if (s->op == EDIT_SET) {
@@ -311,9 +279,8 @@ static void value_of(const cond_insn *s, const char **val, uint32_t *len)
     }
 }
 
-/* The streams and severities a record can be of after the EDIT_SEVERITY
- * `s`, from those it could be of before: of each stream, the severities the
- * step replaces become the one it sets. */
+/* The cond_bit()s a record can have after EDIT_SEVERITY `s`: per stream, the
+ * severities it replaces become the one it sets. */
 static uint16_t severity_bits(uint16_t bits, const cond_insn *s)
 {
     uint16_t out = bits;
@@ -333,9 +300,8 @@ static uint16_t key_of(const cond_insn *s)
     return cond_asks_fields(s->op) ? s->n : THE_MESSAGE;
 }
 
-/* Where a record goes from the step when what is known settles that, or 0:
- * a test it answers, a removal or a renaming of a field that is not there,
- * a removal that was done as the fields were read. */
+/* Where a record goes from the step if `k` decides it, else 0: a decided
+ * test, a no-op removal, rename or severity, or a hoisted removal. */
 static uint16_t way(const cond_insn *prog, const cond_insn *keys, const cond_insn *s,
                     const known *k)
 {
@@ -347,7 +313,7 @@ static uint16_t way(const cond_insn *prog, const cond_insn *keys, const cond_ins
     if (s->op >= COND_ACTS) {
         if (s->op == EDIT_REMOVE_GLOB)
             return (s->flags & EDIT_F_SKIP) ? s->no : 0;
-        /* A severity every record that comes here has already. */
+        /* Every record here has this severity already. */
         if (s->op == EDIT_SEVERITY)
             return severity_bits(k->bits, s) == k->bits ? s->no : 0;
         if (s->op != EDIT_REMOVE && s->op != EDIT_RENAME)
@@ -385,7 +351,7 @@ static uint16_t way(const cond_insn *prog, const cond_insn *keys, const cond_ins
     return 0;
 }
 
-/* The step a record that leaves for `at` knowing `k` comes to rest at. */
+/* The step where a record sent to `at` with facts `k` comes to rest. */
 static uint16_t land(const cond_insn *prog, const cond_insn *keys, uint16_t at, const known *k)
 {
     for (uint16_t to; (to = way(prog, keys, &prog[at], k)) != 0;)
@@ -395,8 +361,7 @@ static uint16_t land(const cond_insn *prog, const cond_insn *keys, uint16_t at, 
 
 enum { OUT_YES, OUT_NO, OUT_GONE };
 
-/* What is known after the test at `at` sent a record that way. False when
- * it sends none. */
+/* Updates `k` for a record sent to `out` by test `at`; false if none can be. */
 static bool after_test(const cond_insn *prog, known *k, const cond_insn *s, uint16_t at, int out)
 {
     if (s->op == COND_BITS) {
@@ -413,8 +378,7 @@ static bool after_test(const cond_insn *prog, known *k, const cond_insn *s, uint
         return true;
     }
     if (out == OUT_GONE) {
-        /* Whatever is known of the key says there is a field: one that is
-         * known not to be has settled the test. */
+        /* Any fact here means the field exists (absence decides the test). */
         if (f)
             return false;
         settle(k, key, F_ABSENT, 0);
@@ -427,8 +391,7 @@ static bool after_test(const cond_insn *prog, known *k, const cond_insn *s, uint
     return true;
 }
 
-/* And after the change at `at` was made. `keys` is the table the steps'
- * numbers are of. */
+/* Updates `k` after the change at `at`. `keys` is the steps' key table. */
 static void after_act(known *k, const cond_insn *s, uint16_t at, const cond_insn *keys)
 {
     switch (s->op) {
@@ -452,8 +415,7 @@ static void after_act(known *k, const cond_insn *s, uint16_t at, const cond_insn
         const fact *f = known_of(k, s->n);
         if (f && f->kind == F_ABSENT)
             break;
-        /* The field is under the new key if it was under the old one, and
-         * with the value it had. */
+        /* The new key gets what was known of the old one. */
         const fact *is = nullptr;
         for (unsigned i = 0; i < k->count; i++)
             if (k->f[i].key == s->n && k->f[i].kind == F_IS)
@@ -487,7 +449,7 @@ static bool given(const cond_insn *prog, const fact *f, unsigned count, const fa
     return false;
 }
 
-/* Whether the two know the same of the fields and the message. */
+/* Whether a and b hold the same facts about fields and message. */
 static bool same_known(const cond_insn *prog, const known *a, const known *b)
 {
     for (unsigned i = 0; i < a->count; i++)
@@ -499,8 +461,7 @@ static bool same_known(const cond_insn *prog, const known *a, const known *b)
     return true;
 }
 
-/* What two ways to a step both know, in `into`: of two things known on two
- * ways, the one the other says. */
+/* Keeps in `into` only facts of either side that the other side implies. */
 static void join(const cond_insn *prog, known *into, const known *k)
 {
     fact     both[FACTS];
@@ -523,25 +484,20 @@ static bool has_gone(uint8_t op)
 
 /* ---------------------------------------------------------------- shorten --
  *
- * The program is made again, a step at a time from the first, as the steps
- * a record comes to and what it knows there. Where two ways to a step know
- * different things that matter further on, the step is made twice: a
- * record that was found to be under "/api/v1/" then goes on through the
- * rules that follow as one known to be, past every test that settles, and
- * a record that was not goes through its own. A step is made again only
- * for what settles a later step, and only so often: the program grows by
- * no more than a quarter and a few steps, and past that the ways to a step
- * share one, knowing what they all know.
+ * Rebuilds the program as (step, knowledge) pairs. A step reached with
+ * different facts that decide a later step is copied, so later tests those
+ * facts decide are skipped. Growth is capped at a quarter plus a few steps;
+ * past that, paths share one copy that keeps only common facts.
  */
 
-/* A step as records come to it one way, knowing `k`. */
+/* A copy of a step, for records that reach it knowing `k`. */
 typedef struct variant {
     known    k;
     uint16_t step;   /* of the program as laid out */
-    uint16_t next;   /* the next of that step, or 0 */
-    uint16_t at;     /* where it is in the program made of them */
-    uint16_t out[3]; /* the variants its ways out go to */
-    uint8_t  never;  /* the ways out no record takes, a bit each */
+    uint16_t next;   /* the next variant of that step, or 0 */
+    uint16_t at;     /* its place in the rebuilt program */
+    uint16_t out[3]; /* the variants its exits go to */
+    uint8_t  never;  /* the exits no record takes, a bit each */
 } variant;
 
 typedef struct {
@@ -550,23 +506,21 @@ typedef struct {
     const cond_insn *keys;
     uint16_t        *first; /* of a step: its first variant, or 0 */
     uint16_t        *link;  /* of a step: the next that names its key, or 0 */
-    uint16_t        *until; /* of a test, for each answer: the last step that settles, see useful() */
+    uint16_t        *until; /* of a test, per result: the last step it decides (useful()) */
     uint16_t        *bound; /* of a step: the first EDIT_PICK after it, or the end */
-    /* Of a key, the message being the last of them: the last step that
-     * names it and is no EDIT_SET; that tests it or renames its field; that
-     * asks whether there is one, or renames it. */
+    /* Per key, message last: the last step naming it (not EDIT_SET), testing
+     * or renaming it, and testing its presence or renaming it. */
     uint16_t *last_named, *last_read, *last_had;
     uint16_t  key_count;
-    uint16_t  count;  /* variants there are, the first of them 1 */
-    uint32_t  clones; /* how many more can be made of steps that have one */
+    uint16_t  count;  /* variants made; the first is 1 */
+    uint32_t  clones; /* how many more copies may be made */
 } shortening;
 
 static constexpr uint16_t NOT_ASKED = 0xFFFF;
 
 static constexpr uint8_t MARK_REACHED = 1u << 7;
 
-/* Everything shorten works in, for a program of `len` steps that grows to
- * `cap`, with `slots` keys and the message. */
+/* shorten() space: `len` steps up to `cap`; `slots` keys incl. the message. */
 static bool shorten_room(edit_work *w, uint32_t len, uint32_t cap, uint32_t slots)
 {
     variant *vars = roomy(w->vars, &w->vars_room, cap + 1, sizeof(*vars));
@@ -596,16 +550,12 @@ static bool shorten_room(edit_work *w, uint32_t len, uint32_t cap, uint32_t slot
     return true;
 }
 
-/* How many of the steps after a test that name its key are asked whether
- * its answer settles them: a table of a thousand rules for one field is
- * not asked a million times, and what a test says of a step that far on is
- * given up. */
+/* At most this many later steps on a test's key are checked for whether its
+ * result decides them, so a thousand rules on one field stay cheap. */
 static constexpr unsigned USEFUL_LOOKS = 64;
 
-/* Whether what is known can settle a step from `v` on: only then is it
- * worth a step of its own. For what a test answered that is asked once, of
- * the steps after the test that name its key, and kept. Nothing is known
- * past an EDIT_PICK (reach), so no further than the next of those. */
+/* Whether fact `f` can decide a step from `v` on, so a copy is worth it.
+ * Cached per test result; stops at the next EDIT_PICK (see reach()). */
 static bool useful(const shortening *sh, const fact *f, uint16_t v)
 {
     uint16_t slot = f->key == THE_MESSAGE ? sh->key_count : f->key;
@@ -622,9 +572,7 @@ static bool useful(const shortening *sh, const fact *f, uint16_t v)
     uint16_t *until = &sh->until[2 * (size_t)f->step + (f->kind == F_YES)];
     if (*until == NOT_ASKED) {
         const cond_insn *a = &sh->prog[f->step];
-        /* That a value is not one certain value says only that, of a test
-         * for the same value: most of what a long table of rules for one
-         * field's values has to ask here. */
+        /* "Not this exact value" decides only an exact test of that value. */
         const bool only_same = a->op == COND_FIELD_IS || a->op == COND_MSG_IS;
         *until               = 0;
         const uint16_t bound = sh->bound[f->step];
@@ -643,18 +591,14 @@ static bool useful(const shortening *sh, const fact *f, uint16_t v)
     return *until >= v;
 }
 
-/* A record leaves for the step at `to` knowing `k`: the variant it comes to
- * rest at. */
+/* The variant where a record sent to step `to` with facts `k` comes to rest. */
 static uint16_t reach(shortening *sh, uint16_t to, known *k)
 {
     variant *vars = sh->w->vars;
     to            = land(sh->prog, sh->keys, to, k);
 
-    /* A rule that takes the record ends the program: every way to it is
-     * one, whatever is known on it. And a step that goes on to the first
-     * rule the record can be of is one step for every way to it: the rules
-     * it goes to are come to from every such step before them, knowing
-     * nothing. */
+    /* An EDIT_TAKE ends the program and an EDIT_PICK's rules are reached
+     * knowing nothing, so all paths to either share one copy. */
     const uint8_t op = sh->prog[to].op;
     unsigned      n  = 0;
     for (unsigned i = 0; i < k->count && op != EDIT_TAKE && op != EDIT_PICK; i++)
@@ -684,10 +628,8 @@ static uint16_t reach(shortening *sh, uint16_t to, known *k)
     return x;
 }
 
-/* The steps at prog[1, len), the last an EDIT_END, made again with every
- * way out of a step sent on past what is settled by then, and without the
- * steps no record comes to. Returns how many there are then, the head
- * counted. w->prog is another array after it. */
+/* Rebuilds prog[1, len) with exits sent past decided steps and unreachable
+ * steps dropped. Returns the new count, head included; w->prog is swapped. */
 static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_insn *keys,
                         uint16_t key_count)
 {
@@ -711,7 +653,7 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
               .clones     = cap - len,
     };
 
-    /* The steps that name each key, one after another. */
+    /* Link the steps naming each key, in order. */
     uint16_t *tail = w->aux + 4 * len + 3 * slots;
     memset(w->aux, 0, (4 * (size_t)len + 4 * slots) * sizeof(*w->aux));
     memset(sh.until, 0xFF, 2 * (size_t)len * sizeof(*sh.until));
@@ -743,8 +685,7 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
     }
     uint16_t entry = reach(&sh, 1, &k);
 
-    /* The rules the EDIT_PICK steps go to, as a record comes to them from
-     * those: knowing nothing. `gone` of each is that step of it. */
+    /* Picked rules are reached knowing nothing; `gone` holds that variant. */
     for (uint32_t i = 0; i < w->picked_count; i++) {
         known none      = { .bits = 0xFFFF };
         w->picked[i].gone = reach(&sh, w->picked[i].yes, &none);
@@ -763,8 +704,7 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
             for (int out = OUT_YES; out <= OUT_GONE; out++) {
                 if (!ways[out])
                     continue;
-                /* The test a rule is found by: no record that comes to it
-                 * fails it. */
+                /* A test the rule was found by: no record reaching it fails. */
                 if ((s->flags & EDIT_F_INDEX) && out != OUT_YES) {
                     vars[x].never |= (uint8_t)(1u << out);
                     continue;
@@ -778,8 +718,7 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
         }
     }
 
-    /* The program of them, in the order of the steps they are of: a step
-     * goes on to a later one still. */
+    /* Emit the variants in step order, so every jump still goes forward. */
     cond_insn *made = w->next;
     uint8_t   *mark = w->mark;
     uint16_t  *map  = w->map;
@@ -812,9 +751,8 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
     w->next_room       = w->prog_room;
     w->prog_room       = room;
 
-    /* Last step first: a test all of whose ways out come to one step is no
-     * test, and whatever went to it goes there. map[] is where a step's
-     * records go instead of to it. */
+    /* From the last step: a test whose exits all lead to one step is bypassed;
+     * map[] is where each step's records go instead. */
     for (uint16_t u = end; u >= entry; u--) {
         map[u] = u;
         if (u == end)
@@ -846,11 +784,9 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
             map[u] = one;
             continue;
         }
-        /* Whether there is a field, asked before a test of its value: the
-         * second asks both, when it sends a record with no such field where
-         * the first would have -- or sent it nowhere, every record that
-         * came to it having the field. Only forwards: a step goes on to a
-         * later one, always. */
+        /* Fold a presence test into the next value test on its field when
+         * that test's `gone` leads (or, being unused, can lead) to the same
+         * place as the presence test's `no`, and jumps stay forward. */
         cond_insn *v = &made[s->yes];
         if (s->op == COND_FIELD_HAS && has_gone(v->op) && v->n == s->n && s->no > s->yes) {
             if (mark[s->yes] >> OUT_GONE & 1u) {
@@ -865,9 +801,8 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
     for (uint32_t i = 0; i < w->picked_count; i++)
         w->picked[i].yes = map[w->picked[i].yes];
 
-    /* What is still come to, from the first step on: an EDIT_PICK goes to
-     * every rule of its row that is behind it. They are in the order of
-     * the steps, and `rule` is the first not come to yet. */
+    /* Mark what is reachable. An EDIT_PICK reaches every rule of its row;
+     * rules are in step order and `rule` is the first not reached yet. */
     for (uint16_t u = 1; u <= end; u++)
         mark[u] &= (uint8_t)~MARK_REACHED;
     mark[entry] |= MARK_REACHED;
@@ -912,11 +847,9 @@ static uint32_t shorten(edit_work *w, uint32_t len, uint32_t cap, const cond_ins
     return n;
 }
 
-/* A field compared with one value, then if it is not that with another,
- * and another: four of them or more are made one step (cond_among). The
- * first test of the row becomes that step where it stands, and a copy of it
- * past the end of the steps keeps its value for the lookup. *len is the
- * steps, and *words the words in w->words, before and after. */
+/* Turns a chain of ROW_MIN or more equality tests on one field into one
+ * COND_FIELD_AMONG step in place of the first; a copy of that test past the
+ * end keeps its value. Updates *len (steps) and *words (used in w->words). */
 static bool rows(edit_work *w, uint32_t *len, uint32_t *words)
 {
     static constexpr uint32_t ROW_MIN = 4;
@@ -964,96 +897,65 @@ static bool rows(edit_work *w, uint32_t *len, uint32_t *words)
 
 /* ---------------------------------------------------------------- picks --
  *
- * A routing table of many rules is, for most of them, a field or the
- * message compared with some text: a rule a tenant, a rule a logger, a rule
- * a path's beginning, a rule a phrase in the message -- and whatever else
- * the rule tests beside that. A record is not put to such rules one after
- * another. A step before a row of them, EDIT_PICK, looks the record's
- * values up among the texts the rules name and goes to the first rule in
- * the table's order that the record can be of -- to where the rule's tests
- * begin, and from their failing on to the next such step -- or past the row
- * when there is none. Rules for different fields are in one row: the first
- * of them all is where the record goes.
+ * In a large routing table most rules compare a field or the message with
+ * some text (per tenant, logger, path prefix or phrase). Instead of trying
+ * them one by one, an EDIT_PICK before a row of rules looks the record's
+ * values up among the rules' texts and jumps to the first rule it can
+ * match, in table order, or past the row. A rule whose tests fail goes on to
+ * the next pick. Rules on different fields share a row.
  *
- * What a rule is found by is something a record must have to be the
- * rule's: a field's whole value, its beginning, its end, or a piece of text
- * that it holds (and the message's likewise). The first two are tests as
- * they stand, and a rule found by one has that test marked: no record comes
- * to it that fails it, and shorten() makes of it what it makes of any test
- * whose answer is known. The others are what a pattern of text between
- * stars says of its subject -- how it begins, how it ends, the longest of
- * the pieces between -- and the pattern is still put to the record the
- * step sends. Of the things a rule could be found by it is found by the
- * one whose kind the table names the most texts for, which tells its rules
- * apart best.
+ * A rule is found by something a matching record must have: a field's (or
+ * the message's) whole value, prefix, suffix, or a contained piece. Whole
+ * value and prefix tests are marked as passed (shorten() skips them); a
+ * suffix or piece comes from a star pattern, which still runs. Each rule
+ * uses the option whose kind has the most texts, to tell rules apart best.
  *
- * A kind is a key and how its value is compared: whole, by how it begins,
- * by how it ends, or for a piece it holds. The rules of a kind are in a
- * table of slots by their text, and a record's value is looked up there
- * once, when the record first comes to a step that could send it to a rule
- * of the kind: a record the first row takes is never asked what a later
- * row's rules are found by. The beginnings the rules of a field are for are
- * of any lengths, and one reading of the value finds those it has: what a
- * slot is picked by is made of the value's bytes, eight at a time, as the
- * reading goes on, and a slot is asked for at each length some rule's
- * beginning has, shortest first. Its ends likewise, read from the end. For
- * a piece held the subject is read once, a place at a time, for some bytes
- * of every rule's piece at once -- as many bytes as the shortest piece has,
- * to GRAM_MAX, and of each piece those that the fewest other pieces have,
- * so that "connection refused" and "connection reset" are not both found
- * by "connecti". Most places of a subject are no piece's, and a bit says
- * so before a slot is asked for: GRAM_BITS of them a slot, one set for the
- * bytes of each rule, by chance, so that a place whose bit is not set is
- * no rule's and one whose bit is set is looked up.
+ * A kind is a key plus a comparison. Its rules sit in a slot table by text;
+ * a value is looked up once, when the record first reaches a step that can
+ * lead to the kind. Prefixes: one pass hashes the value eight bytes at a
+ * time and probes each prefix length in use, shortest first; suffixes the
+ * same from the end. Pieces: one scan of the value for up to GRAM_MAX bytes
+ * of each piece, taken where fewest other pieces share them (so "connection
+ * refused" and "connection reset" are not both found by "connecti"); a
+ * per-slot filter (GRAM_BITS) rejects most places before the probe.
  *
- * What a record is at is kept as it goes: the rules its values were found
- * to be of, each the first of those of one text that it has not passed,
- * PICK_CURSORS of them at most. A step that finds a rule moves each on past
- * itself and takes the first of them all, having looked up the kinds whose
- * first rule comes before that one: the kinds are in the order of their
- * first rules. A value of more texts than a kind has room for -- a message
- * that holds more pieces than PICK_HITS, a path under more paths than are
- * kept -- is put to every rule of the kind in its turn, and asked there for
- * the rule's text: a rule found by all that its test says has no test left
- * of its own.
+ * Progress is kept as cursors, one per matched text: its next rule not yet
+ * passed, at most PICK_CURSORS. A pick advances them, looks up the kinds
+ * whose first rule comes earlier, and jumps to the earliest. A value with
+ * more matches than room (over PICK_HITS pieces, say) instead checks every
+ * rule of the kind in turn by its text.
  *
- * PICK_KINDS kinds are kept; a rule that would need a kind beyond them is
- * tried in its turn, as a rule is that can be found by nothing, and the
- * rules of a row of fewer than PICK_MIN. Reading a subject for pieces pays
- * from PICK_HELD_MIN rules on.
- *
- * While the steps are laid out the step before every rule of a routing
- * table is an EDIT_PICK, to be made one here or nothing: a test of the
- * stream and severity that every record passes, which is no step once the
- * program is shortened.
+ * At most PICK_KINDS kinds; rules past that, rules nothing finds and rows
+ * under PICK_MIN rules are tried in turn. Piece search pays from
+ * PICK_HELD_MIN rules. Each routing rule is laid out after an EDIT_PICK
+ * placeholder, which picks() makes a real pick or a no-op test that
+ * shorten() removes.
  */
 
 static constexpr uint32_t PICK_KINDS    = 64;
-static constexpr uint32_t PICK_CURSORS  = 64; /* no fewer than PICK_KINDS: a kind has one */
+static constexpr uint32_t PICK_CURSORS  = 64; /* at least PICK_KINDS: one per kind */
 static constexpr uint32_t PICK_HITS     = 8;
 static constexpr uint32_t PICK_MIN      = 4;
 static constexpr uint32_t PICK_HELD_MIN = 8;
 static constexpr uint32_t PICK_TESTS    = 4; /* things one rule can be found by */
 static constexpr uint32_t GRAM_MIN      = 3;
 static constexpr uint32_t GRAM_MAX      = 8;
-/* The places of a piece that it can be found by the bytes at, and the
- * counts kept, at most, of how many pieces have some bytes. */
+/* Offsets tried per piece for its bytes; size of the shared-bytes counts. */
 static constexpr uint32_t GRAM_PLACES = 24;
 static constexpr uint32_t GRAM_COUNTS = 1u << 14;
-/* The bits a slot of a kind of pieces held, and so sixteen and more a
- * rule: a place that is no rule's has its bit set one time in sixteen. */
+/* Filter bits per slot of a piece kind, sixteen or more per rule: a place
+ * that is no rule's passes one time in sixteen. */
 static constexpr uint32_t GRAM_BITS = 8;
 
-/* A rule as the EDIT_PICK steps find it is laid out as edit.h says. While
- * the program is made its `gone` is, in turn, the step it is come to at
- * and the kind it is of. */
+/* A picked rule is laid out as edit.h says. While the program is made its
+ * `gone` holds first the variant it is reached at, then its kind. */
 
 typedef struct {
     uint16_t key;  /* THE_MESSAGE: the message */
     uint16_t len;  /* of the shortest piece held, to GRAM_MAX */
     uint8_t  how;
     uint32_t rules;
-    uint64_t seen; /* the texts the rules name, a bit each by chance */
+    uint64_t seen; /* the rules' texts, one hashed bit each */
 } pick_kind;
 
 typedef struct {
@@ -1061,8 +963,7 @@ typedef struct {
     uint32_t  count;
 } pick_kinds;
 
-/* The kind of a text of `len` bytes compared so, added when there is none
- * and room for one. */
+/* The kind for this key and comparison; added if `add` and there is room. */
 static pick_kind *kind_of(pick_kinds *ks, uint16_t key, uint8_t how, uint32_t len, bool add)
 {
     const uint16_t bytes = how == PICK_HOLDS ? (uint16_t)(len < GRAM_MAX ? len : GRAM_MAX) : 0;
@@ -1080,9 +981,8 @@ static pick_kind *kind_of(pick_kinds *ks, uint16_t key, uint8_t how, uint32_t le
     return &ks->kind[ks->count++];
 }
 
-/* Something a rule can be found by: the text, how a record's value is
- * compared with it, the test that says so, and whether the test says no
- * more than that. */
+/* One way a rule can be found: the text, how a value is compared with it,
+ * the test it comes from, and whether that test says no more (`sure`). */
 typedef struct {
     const char *bytes;
     uint32_t    len;
@@ -1092,8 +992,8 @@ typedef struct {
     bool        sure;
 } pick_by;
 
-/* The first `w` bytes at `s`, eight at most, of the `left` there are, as a
- * number: the same for the same bytes wherever they are read. */
+/* The first `w` (at most 8) of the `left` bytes at `s` as a number, the same
+ * for the same bytes wherever they are read. */
 [[gnu::always_inline]] static inline uint64_t gram_at(const char *s, size_t left, unsigned w)
 {
     uint64_t g = 0;
@@ -1116,15 +1016,14 @@ typedef struct {
     return (unsigned)((g * 0x9E3779B97F4A7C15u) >> 40);
 }
 
-/* The bit of the bytes that hash so, among those of `slots` slots. */
+/* The filter bit for this hash among those of `slots` slots. */
 [[gnu::always_inline]] static inline unsigned gram_bit(unsigned hash, unsigned slots)
 {
     return (hash >> 6) & (GRAM_BITS * slots - 1);
 }
 
-/* The `left` bytes that end at `end`, fewer than eight, as gram_at has
- * them from their first: read with the eight bytes that end there, where
- * `had` says there are that many. */
+/* The `left` (< 8) bytes ending at `end`, as gram_at reads them from their
+ * start; read as the eight bytes ending there when `had` says there are. */
 [[gnu::always_inline]] static inline uint64_t tail_at(const char *end, size_t had, unsigned left)
 {
     if (!left)
@@ -1141,12 +1040,9 @@ typedef struct {
 #endif
 }
 
-/* What the slot of a beginning is picked by is made as the bytes are read:
- * of the whole eights of them, one after another from SIZED_SEED, and then
- * of the bytes left, fewer than eight, as gram_at has them. An end's is
- * made from its end: of the eights before it, last first, and then of the
- * bytes it begins with. So a value's beginnings of every length, and its
- * ends, are had in one reading of it. */
+/* A prefix's hash folds each whole eight bytes into a state from SIZED_SEED,
+ * then the rest as gram_at reads them; a suffix's runs from its end. So one
+ * pass yields the hash of every prefix (or suffix) length. */
 static constexpr uint64_t SIZED_SEED = 0x9E3779B97F4A7C15u;
 
 [[gnu::always_inline]] static inline uint64_t eight_at(const char *s)
@@ -1166,7 +1062,7 @@ static constexpr uint64_t SIZED_SEED = 0x9E3779B97F4A7C15u;
     return (unsigned)(((state ^ tail) * 0x9E3779B97F4A7C15u) >> 40);
 }
 
-/* That, of the `len` bytes at `text`. */
+/* That hash for the `len` bytes at `text`. */
 static unsigned sized_hash_of(const char *text, uint32_t len, bool ends)
 {
     uint64_t state = SIZED_SEED;
@@ -1177,8 +1073,8 @@ static unsigned sized_hash_of(const char *text, uint32_t len, bool ends)
     return sized_hash(state, gram_at(ends ? text : text + done, left, left));
 }
 
-/* Where, among `mask` + 1 counts, the pieces that have the `w` bytes at
- * `s` for the key are counted: by chance, so that a count is that or more. */
+/* The counter, among `mask` + 1, for the key's pieces with the `w` bytes at
+ * `s`. Hashed, so a count may be too high. */
 static uint32_t gram_count_at(uint16_t key, const char *s, unsigned w, uint32_t mask)
 {
     return (gram_hash(gram_at(s, w, w)) ^ key * 0x9E5u) & mask;
@@ -1195,8 +1091,7 @@ static uint32_t gram_rarest(const pick_by *f, unsigned w, const uint16_t *counts
     return best;
 }
 
-/* Where the rule ends whose tests begin behind the step at `slot`: its
- * EDIT_TAKE. */
+/* The EDIT_TAKE ending the rule whose tests follow the step at `slot`. */
 static uint32_t rule_end(const cond_insn *prog, uint32_t slot)
 {
     uint32_t take = slot + 1;
@@ -1205,9 +1100,8 @@ static uint32_t rule_end(const cond_insn *prog, uint32_t slot)
     return take;
 }
 
-/* What the rule at [from, take) can be found by, PICK_TESTS things at
- * most: from each test a record must pass to come to the rule's end that
- * has nothing before it but tests that are the same. */
+/* What the rule at [from, take) can be found by, at most PICK_TESTS: from
+ * the tests every record must pass on the single path to the rule's end. */
 static uint32_t pick_tests(const cond_insn *prog, uint32_t from, uint32_t take, pick_by *by)
 {
     const uint16_t past = (uint16_t)(take + 1);
@@ -1263,10 +1157,9 @@ static uint32_t pick_tests(const cond_insn *prog, uint32_t from, uint32_t take, 
     return n;
 }
 
-/* Makes the step before each rule of a routing program what it is, and
- * marks the tests the rules are found by; w->picked is those rules. The
- * steps are settled, the last of the `len` the end. False when memory
- * could not be had. */
+/* Makes each routing rule's placeholder an EDIT_PICK or a no-op test, marks
+ * the tests rules are found by, and fills w->picked. The `len` steps are
+ * settled, the last the end. False on allocation failure. */
 static bool picks(edit_work *w, uint32_t len)
 {
     cond_insn     *prog = w->prog;
@@ -1275,7 +1168,7 @@ static bool picks(edit_work *w, uint32_t len)
     pick_kinds     ks;
     ks.count = 0;
 
-    /* The texts the table names, by kind. */
+    /* Count the table's texts by kind. */
     for (uint32_t slot = 1, take; slot < end; slot = take + 1) {
         take       = rule_end(prog, slot);
         uint32_t n = pick_tests(prog, slot + 1, take, by);
@@ -1288,9 +1181,8 @@ static bool picks(edit_work *w, uint32_t len)
         }
     }
 
-    /* What each rule is found by, in `yes` of the step before it: its
-     * place among the things the rule can be found by, from 1, or 0; and
-     * in `n` the kind that is. */
+    /* Choose what each rule is found by: in the preceding step's `yes`, its
+     * index in pick_tests() from 1, or 0; in `n`, its kind. */
     uint32_t held = 0;
     for (uint32_t slot = 1, take; slot < end; slot = take + 1) {
         take          = rule_end(prog, slot);
@@ -1330,9 +1222,7 @@ static bool picks(edit_work *w, uint32_t len)
             break;
     }
 
-    /* How many of the pieces held that rules are found by have the bytes
-     * at each of their places, counted in the words, which nothing is in
-     * yet. */
+    /* Count, in the still empty w->words, pieces with each offset's bytes. */
     uint32_t counts = 256;
     while (counts < 2 * GRAM_PLACES * held && counts < GRAM_COUNTS)
         counts *= 2;
@@ -1367,10 +1257,8 @@ static bool picks(edit_work *w, uint32_t len)
             past = (uint16_t)u;
     }
 
-    /* A record comes to a rule that is found from a step that finds it:
-     * the one before the row, and the one after a rule of the row that a
-     * record sent to it can fail. A rule that is one test, and found by
-     * all that test says, takes every record that comes to it. */
+    /* A found rule is reached from a pick: the row's, or one after a row rule
+     * that can fail. A one-test rule found by that whole test cannot fail. */
     bool found = false, fails = false;
     for (uint32_t slot = 1, take; slot < end; slot = take + 1) {
         take                = rule_end(prog, slot);
@@ -1395,7 +1283,7 @@ static bool picks(edit_work *w, uint32_t len)
         w->picked = q;
         if (f->sure)
             prog[f->test].flags |= EDIT_F_INDEX;
-        /* Of a piece held, the bytes it is found by. */
+        /* For a piece, the rare bytes it is found by. */
         const char *text  = f->bytes;
         uint32_t    bytes = f->len;
         if (f->how == PICK_HOLDS) {
@@ -1415,15 +1303,10 @@ static bool picks(edit_work *w, uint32_t len)
     return true;
 }
 
-/* The rules the EDIT_PICK steps go to are put behind the steps, as the
- * values of a COND_FIELD_AMONG are, and what they are found by in the
- * words: PICK_WORDS for each kind, in the order of the kinds' first rules;
- * then, for each kind of beginnings or ends, the lengths they have; and
- * then each kind's slots, with the bits of a kind of pieces held behind
- * them. A slot is the place among the steps of the first rule found by a
- * text. Every EDIT_PICK is told where the kinds are, in
- * `yes`, and how many, in `n`. *len is the steps and *words the words,
- * before and after. */
+/* Appends the picked rules after the steps and their tables to the words
+ * (layout in edit.h): kinds, then prefix/suffix lengths, then each kind's
+ * slots and a piece kind's filter bits. Sets each EDIT_PICK's `yes` (where
+ * the kinds are) and `n` (how many). Updates *len (steps) and *words. */
 static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
 {
     const uint32_t steps = *len;
@@ -1439,9 +1322,8 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         return false;
     cond_insn *prog = w->prog;
 
-    /* The rules, each told its kind in `gone`, and the kinds counted: a
-     * kind is come to when its first rule is, so they are in the order of
-     * those. */
+    /* Copy the rules, each with its kind in `gone`. A kind is reached with
+     * its first rule, so kinds are in that order. */
     pick_kinds ks;
     ks.count       = 0;
     uint32_t sized = 0;
@@ -1459,8 +1341,7 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         sized += m->flags == PICK_BEGINS || m->flags == PICK_ENDS;
     }
 
-    /* The rules of each kind one after another: last rule first, a rule
-     * is put before those of its kind that are there. */
+    /* Chain each kind's rules in order through `more`, from the last. */
     uint16_t first[PICK_KINDS] = { 0 }, high[PICK_KINDS] = { 0 };
     for (uint32_t u = *len; u-- > steps;) {
         cond_insn     *m = &prog[u];
@@ -1471,8 +1352,7 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         first[d] = (uint16_t)u;
     }
 
-    /* The lengths the beginnings of a kind have, or its ends, shortest
-     * first: no more of them than there are such rules. */
+    /* Prefix/suffix kinds' lengths, shortest first; at most one per rule. */
     uint32_t at = *words + PICK_WORDS * ks.count, lens_at[PICK_KINDS], lens[PICK_KINDS];
     if (!words_room(w, at + sized))
         return false;
@@ -1498,9 +1378,8 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         at += n;
     }
 
-    /* And its slots. A subject is read a place at a time for the pieces
-     * it holds, and most places are no piece's: slots enough that such a
-     * place is told by the one slot it picks. */
+    /* And the slots. Most places of a subject are no piece's, so there are
+     * enough slots that one probe tells such a place. */
     const uint32_t slots_from = at;
     uint32_t       slots_at[PICK_KINDS], masks[PICK_KINDS];
     for (uint32_t d = 0; d < ks.count; d++) {
@@ -1517,8 +1396,7 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         return false;
     memset(w->words + slots_from, 0, (size_t)(at - slots_from) * sizeof(*w->words));
 
-    /* Last rule first again: a rule is put before those of its text that
-     * are there. */
+    /* Fill from the last rule, so each text's rules chain in order via `no`. */
     for (uint32_t u = *len; u-- > steps;) {
         cond_insn       *m     = &prog[u];
         const uint32_t   d     = m->gone;
@@ -1560,8 +1438,7 @@ static bool pick_tables(edit_work *w, uint32_t *len, uint32_t *words)
         kind[PICK_W_LENS]     = (uint16_t)lens_at[d];
         one                   = one && k->key == ks.kind[0].key;
     }
-    /* One field asked about is looked for alone first, as the first field
-     * of any program is. */
+    /* All kinds on one field: look it up alone first, like a first field. */
     for (uint32_t u = 1; u < steps; u++) {
         if (prog[u].op != EDIT_PICK)
             continue;
@@ -1584,13 +1461,10 @@ static bool pattern_takes(const cond_insn *pats, uint32_t pat_count, const cond_
     return false;
 }
 
-/* What the rules remove from every record of the file is not a step: the
- * pass that finds a record's fields leaves those out. A removal is that
- * when its rule is for every record and no step before it asks about the
- * field or changes it -- the field can as well go first. The keys are
- * marked for it, the patterns put at w->pats, and the steps to be passed
- * over. Returns how many patterns, or UINT32_MAX when memory could not be
- * had. */
+/* A removal for every record, with no earlier step testing or changing the
+ * field, is done by the pass that finds fields instead of a step. Marks the
+ * keys, puts the patterns at w->pats and flags the steps to skip. Returns
+ * the pattern count, or UINT32_MAX on allocation failure. */
 static uint32_t hoist(edit_work *w, uint32_t len, cond_insn *keys, uint16_t key_count)
 {
     uint32_t pats = 0;
@@ -1648,22 +1522,13 @@ static uint32_t hoist(edit_work *w, uint32_t len, cond_insn *keys, uint16_t key_
     return pats;
 }
 
-/* The keys are given the numbers the program has them by, and the steps
- * told them: first the keys that go from every record, which the pass
- * knows by their being first; then those the steps remove; then the rest,
- * as the steps come to them.
- *
- * A field removed after a field removed, with no way to the second but from
- * the first -- a rule's list of names, or a rule after a rule under one
- * condition -- is one step for as long as the keys' numbers follow one
- * another (EDIT_REMOVE_KEYS): a record that has none of those fields, which
- * is most records, is then past eight of them in one comparison. The keys
- * are numbered here so that they do follow one another, where no step
- * before has numbered them otherwise.
- *
- * `order` is given the keys in the order of their numbers, `*named` how
- * many of them go from every record, `*len` the steps there are before and
- * after. Returns how many keys are numbered. */
+/* Numbers the keys and rewrites the steps with them: first the keys removed
+ * from every record (the pass knows them by being first), then those the
+ * steps remove, then the rest in step order. A chain of removals, each
+ * reachable only from the one before, becomes one EDIT_REMOVE_KEYS step over
+ * consecutive key numbers, so a record with none of them passes eight per
+ * comparison. Fills `order` with the keys in number order, sets *named to
+ * the count removed from every record, updates *len, returns the key count. */
 static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint16_t *order,
                          uint16_t *named)
 {
@@ -1692,7 +1557,7 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
             (void)NUMBER(k);
     *named = count;
 
-    /* How many ways there are to each step: one, or more. */
+    /* Count the ways into each step: one, or more. */
     memset(into, 0, steps);
     into[1] = 1;
     for (uint32_t u = 1; u < steps; u++) {
@@ -1707,7 +1572,7 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
         }
     }
 
-    /* The removals, and those that follow one another as one step. */
+    /* Number the removals and merge chains of them into one step. */
     for (uint32_t u = 1; u < steps; u++) {
         cond_insn *s = &prog[u];
         if (s->op != EDIT_REMOVE || (into[u] & (SEEN | DEAD)))
@@ -1718,8 +1583,8 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
             const cond_insn *t = &prog[next];
             if (t->op != EDIT_REMOVE || into[next] != 1 || keys == COND_KEYS_MAX)
                 break;
-            /* The next number, which a key that has none yet is given only
-             * when it is the next there is. */
+            /* The key needs the next number: it has it, or is unnumbered and
+             * that number is the next free one. */
             if (num[t->n] == COND_NO_KEY ? count != first + keys : num[t->n] != first + keys)
                 break;
             (void)NUMBER(t->n);
@@ -1735,7 +1600,7 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
         }
     }
 
-    /* The rest of the keys, and the steps that are left. */
+    /* Number the other keys and compact the remaining steps. */
     uint16_t *map = w->map;
     uint16_t  n   = 1;
     map[0]        = 0;
@@ -1763,9 +1628,8 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
             s->n = NUMBER(s->n);
         }
     }
-    /* A rule an EDIT_PICK goes to is found by a field no step may ask
-     * about any more. Its steps are where they were: only removals are
-     * made one step here, and a routing table has none. */
+    /* A picked rule's key may appear in no step, so number it here. Its step
+     * needs no remap: only removals merge, and routing tables have none. */
     for (uint32_t i = 0; i < w->picked_count; i++) {
         cond_insn *m = &w->picked[i];
         if (m->yes && cond_asks_fields(m->op))
@@ -1777,8 +1641,8 @@ static uint16_t numbered(edit_work *w, uint32_t *len, const cond_keys *ck, uint1
     return count;
 }
 
-/* The bytes a key one of the patterns takes can begin with, a bit each by
- * the byte's low six bits: all of them where a pattern does not say. */
+/* The first bytes of keys the patterns can take, a bit each by the low six
+ * bits; all bits when a pattern has no fixed first byte. */
 static uint64_t firsts_of(const cond_insn *pats, uint32_t pat_count)
 {
     uint64_t firsts = 0;
@@ -1791,9 +1655,7 @@ static uint64_t firsts_of(const cond_insn *pats, uint32_t pat_count)
     return firsts;
 }
 
-/* The steps looked at in marking the tests a field is looked for alone at:
- * more than these and the test is not marked, which costs a record nothing
- * it did not cost before. */
+/* Most steps examined when marking EDIT_F_FIRST; past that, none is marked. */
 static constexpr uint32_t FIRST_STEPS = 32;
 
 typedef struct {
@@ -1802,7 +1664,7 @@ typedef struct {
     uint32_t   count;
 } looking;
 
-/* Whether the step was looked at before, or no more are. */
+/* Whether the step was seen already, or the limit is reached. */
 static bool looked_at(looking *l, uint32_t u)
 {
     for (uint32_t i = 0; i < l->count; i++)
@@ -1814,11 +1676,8 @@ static bool looked_at(looking *l, uint32_t u)
     return false;
 }
 
-/* Whether a record can come from the step `u` to the end -- or to a rule
- * that takes it, which is one -- with nothing asked of it on the way but
- * its stream, its severity, its message and its field under `key`, and
- * nothing done to it but its severity set. The values of a
- * COND_FIELD_AMONG are not followed: a value that is none of them is. */
+/* Whether a record can reach the end (or an EDIT_TAKE) from `u` testing only
+ * stream, severity, message and field `key`, and changing only severity. */
 static bool ends_on(looking *l, uint32_t u, unsigned key)
 {
     const cond_insn *s = &l->prog[u];
@@ -1833,9 +1692,8 @@ static bool ends_on(looking *l, uint32_t u, unsigned key)
     return ends_on(l, s->no, key) || (has_gone(s->op) && ends_on(l, s->gone, key));
 }
 
-/* The tests of a field a record can come to first, from `u` on, are marked
- * where the field's own tests can end the program. A severity set on the
- * way is set before any field is looked for (run()). */
+/* From `u`, marks EDIT_F_FIRST on each first field test whose field's tests
+ * alone can end the program. Severity steps on the way run first (run()). */
 static void first_marked(looking *l, uint32_t u)
 {
     cond_insn *s = &l->prog[u];
@@ -1858,8 +1716,7 @@ static void first_marked(looking *l, uint32_t u)
     first_marked(l, s->no);
 }
 
-/* The pod cache as the making of a program asks it: through here, so that
- * a program made without asking is known to be one. */
+/* Wraps the pod cache while a program is made, to record whether it is used. */
 typedef struct {
     const pod_meta *of;
     bool            asked;
@@ -1907,17 +1764,14 @@ static const char *ask_namespace_label(void *ud, const pod_identity *id, const c
     return a->of->namespace_label(a->of->ud, id, key);
 }
 
-/* A program is made of one table or the other: the edit rules, each with
- * what it does to the fields; or the routing rules, each of which does one
- * thing, and takes the record. */
+/* Makes a program from edit rules or routing rules (each takes the record). */
 static uint16_t program(const edit_table *t, const route_table *routes, const pod_identity *id,
                         const pod_meta *meta, edit_work *w);
 
 static uint16_t program_asking(const edit_table *t, const route_table *routes,
                                const pod_identity *id, const pod_meta *meta, edit_work *w)
 {
-    /* What the rules ask of a pod, and nothing else of a cache: a member it
-     * does not have is one the program is not given either. */
+    /* Pass on only the callbacks the cache has. */
     asking   a   = { .of = meta };
     pod_meta via = { .ud = &a };
     if (meta) {
@@ -1952,13 +1806,13 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
     uint32_t       len   = 1;
     const uint32_t count = routes ? routes->count : t->count;
 
-    /* The rules that can apply, a rule's tests and then what it does. A
-     * rule of a routing table has a step before it: see picks(). */
+    /* Lay out each rule that can apply: its tests, then its actions. A
+     * routing rule is preceded by a placeholder step (picks()). */
     w->picked_count = 0;
     if (!steps_room(w, 3))
         return 0;
     for (uint32_t i = 0; i < count; i++) {
-        /* What a rule of a routing table does: a list of the one act. */
+        /* A routing rule's only action. */
         const cond_insn   take[1] = { { .op = EDIT_TAKE, .len = i } };
         const match_rule *m;
         const cond_match *cm;
@@ -2002,12 +1856,12 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
         }
         cond_resolve(w->prog, tests, at, at);
         len = at;
-        /* The first rule a record meets is its rule: behind one that every
-         * record of the file meets there is nothing. */
+        /* A record takes the first route it meets, so nothing follows a
+         * route every record of the file meets. */
         if (routes && always)
             break;
     }
-    /* And a rule that took the record has nothing behind it either. */
+    /* An EDIT_TAKE ends the program too. */
     for (uint32_t i = 1; routes && i < len; i++)
         if (w->prog[i].op == EDIT_TAKE)
             w->prog[i].no = (uint16_t)len;
@@ -2017,7 +1871,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
         return 1;
     }
 
-    /* The keys numbered, and the steps made what is run. */
+    /* Number the keys and settle the steps into their run form. */
     cond_keys ck;
     cond_keys_reset(&ck, w->keys,
                     (uint16_t)(w->keys_room < COND_KEYS_MAX ? w->keys_room : COND_KEYS_MAX));
@@ -2050,8 +1904,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
     if (routes && !picks(w, len))
         return 0;
 
-    /* What goes from every record, and with that the keys no record has a
-     * field under at any step. */
+    /* Hoist removals from every record; mark keys no record has at any step. */
     uint32_t pats = hoist(w, len, ck.keys, ck.count);
     if (pats == UINT32_MAX)
         return 0;
@@ -2067,7 +1920,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
             k->flags |= EDIT_K_NEVER;
     }
 
-    /* What is settled before a step is not asked at it. */
+    /* Skip the tests that earlier steps decide. */
     uint32_t cap = len + len / 4 + 16;
     if (cap > STEPS_MAX)
         cap = STEPS_MAX;
@@ -2078,8 +1931,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
         w->prog[0] = w->prog[1];
         return 1;
     }
-    /* The keys that are still asked about are numbered, the removals that
-     * follow one another made one step. */
+    /* Number the keys still in use and merge chains of removals. */
     uint16_t *order = w->aux;
     uint16_t  named;
     uint16_t  keys  = numbered(w, &len, &ck, order, &named);
@@ -2087,8 +1939,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
     if (!rows(w, &len, &slots) || !pick_tables(w, &len, &slots))
         return 0;
 
-    /* The keys in a table of their own behind the steps; the patterns; the
-     * words. */
+    /* After the steps: the key table, the patterns, the words. */
     if (len + keys + pats > STEPS_MAX || !steps_room(w, len + keys + pats))
         return 0;
     cond_insn *prog = w->prog;
@@ -2101,8 +1952,8 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
         if (key < named || pattern_takes(w->pats, pats, &fin.keys[key]))
             fin.keys[key].flags |= EDIT_K_DROP;
 
-    /* A record that needs no pass for what goes from every one of them has
-     * its first field looked for alone, where that can be all it is asked. */
+    /* When no field is dropped from every record, the first field is looked
+     * up alone where it can be the only one tested. */
     if (!drops) {
         looking from = { .prog = prog };
         first_marked(&from, 1);
@@ -2115,8 +1966,7 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
         prog[at++] = w->pats[d];
     }
 
-    /* The words: the slots of the value steps, what a pass holds at hand,
-     * the lookup of the keys. */
+    /* The words: the value steps' slots, the pass's masks, the key lookup. */
     static constexpr uint32_t MASKS = 2 * sizeof(uint64_t) / sizeof(uint16_t);
     if (!words_room(w, slots + MASKS + cond_keys_words(&fin)))
         return 0;
@@ -2151,16 +2001,14 @@ static uint16_t program(const edit_table *t, const route_table *routes, const po
 
 /* ------------------------------------------------------------------ run -- */
 
-/* What a pass over a record's fields has at hand: the lookup of the
- * program's keys; the lengths they have, a bit each by the length's low six
- * bits, which is all that is asked of most fields; and for the patterns the
- * bytes a key they take can begin with, likewise. */
+/* What a pass over a record's fields keeps at hand: the key lookup, the key
+ * length mask (which settles most fields) and the patterns' first-byte mask. */
 typedef struct {
     cond_lookup      l;
     uint64_t         lengths, firsts;
     const cond_insn *pats;
     uint32_t         pat_n;
-    bool             plans; /* some pattern is not a beginning and a star */
+    bool             plans; /* some pattern is not a prefix and a star */
 } passing;
 
 [[gnu::always_inline]] static inline passing passing_of(const cond_insn *prog)
@@ -2178,8 +2026,7 @@ typedef struct {
     return p;
 }
 
-/* The number of the program's key a field has, or COND_NO_KEY: a field of a
- * length no key has is told by its length alone. */
+/* The program's key number for a field, or COND_NO_KEY; most fail on length. */
 [[gnu::always_inline]] static inline unsigned field_key(const passing *p, const log_field *f)
 {
     uint32_t len = f->key_len;
@@ -2188,8 +2035,8 @@ typedef struct {
     return cond_key_find(&p->l, f->key, len);
 }
 
-/* No field is found yet: `at` has a byte a key, in eights. Sixteen keys is
- * more than most programs have. */
+/* Marks every key's field as not found, eight bytes at a time; the first
+ * sixteen always, as most programs have fewer keys. */
 [[gnu::always_inline]] static inline void nowhere(uint8_t *at, uint32_t keys)
 {
     static_assert(COND_NO_FIELD == 0xFF && COND_KEYS_MAX % sizeof(uint64_t) == 0);
@@ -2200,10 +2047,8 @@ typedef struct {
         memcpy(&at[k], &none, sizeof(none));
 }
 
-/* One pass over the record's fields: where the field under each of the
- * program's keys is. A function of its own, as those below are: a field
- * that has no key's length -- most of them -- is passed in a few
- * instructions, with everything they need at hand. */
+/* One pass recording where each key's field is. Out of line, like those
+ * below, so most fields pass in a few instructions on the length mask. */
 [[gnu::noinline]] static void find(const cond_insn *prog, const log_field *f, uint32_t n,
                                    uint8_t *at)
 {
@@ -2215,9 +2060,7 @@ typedef struct {
     }
 }
 
-/* Whether a key begins as one of the patterns that are a beginning and a
- * star says. Nothing is called from here, so that being called costs
- * little: most patterns are these. */
+/* Whether a key matches a prefix* pattern (the usual kind); a cheap leaf. */
 [[gnu::noinline]] static bool pattern_begins(const cond_insn *pats, uint32_t pat_n,
                                              const char *key, uint32_t key_len)
 {
@@ -2238,8 +2081,8 @@ typedef struct {
     return false;
 }
 
-/* Whether one of the patterns takes a field that has none of the program's
- * keys: only a key that begins as one of them can is put to them. */
+/* Whether a pattern drops a field with none of the program's keys; only keys
+ * with a possible first byte are tested. */
 [[gnu::always_inline]] static inline bool taken(const passing *p, const log_field *f)
 {
     if (f->key_len && !(p->firsts >> ((unsigned char)f->key[0] & 63) & 1u))
@@ -2249,10 +2092,9 @@ typedef struct {
     return p->plans && pattern_plans(p->pats, p->pat_n, f->key, f->key_len);
 }
 
-/* The pass for a program that leaves fields out of every record: they are
- * left out here, the rest closing up behind them, and with `places` the
- * fields that stay are found as above. `patterned` is whether patterns say
- * what goes as well as keys. Returns how many fields are left. */
+/* Drops the fields removed from every record, closing gaps; with `places`
+ * also records where kept fields are. `patterned`: patterns drop too.
+ * Returns the fields left. */
 [[gnu::always_inline]] static inline uint32_t dropping(const cond_insn *prog, log_field *f,
                                                        uint32_t n, uint8_t *at, const bool places,
                                                        const bool patterned)
@@ -2260,7 +2102,7 @@ typedef struct {
     const passing p = passing_of(prog);
     uint32_t      i = 0;
 
-    /* Up to the first that goes, a field stays where it is. */
+    /* Until the first drop, fields stay in place. */
     for (; i < n; i++) {
         unsigned k = field_key(&p, &f[i]);
         if (k != COND_NO_KEY) {
@@ -2300,7 +2142,7 @@ typedef struct {
     return dropping(prog, f, n, at, true, true);
 }
 
-/* All a program does that has no step. */
+/* The whole run of a program that has no steps, only drops. */
 [[gnu::noinline]] static uint32_t drop_keys(const cond_insn *prog, route_input *in, log_field *f)
 {
     uint32_t n      = in->field_count;
@@ -2318,8 +2160,7 @@ typedef struct {
     return n - left;
 }
 
-/* The fields that are left, in the order they were in, from the first that
- * was taken out: how many. */
+/* Closes up removed fields from `first_gone` on; returns the count left. */
 [[gnu::noinline]] static uint32_t close_up(log_field *f, uint32_t count, uint32_t first_gone)
 {
     uint32_t n = first_gone;
@@ -2329,8 +2170,7 @@ typedef struct {
     return n;
 }
 
-/* Room for one more field in a record that is full of fields taken out:
- * they are closed up, and the fields found where they are now. */
+/* Full record: close up removed fields and find the fields again. */
 [[gnu::noinline]] static uint32_t make_room(const cond_insn *prog, log_field *f, uint32_t count,
                                             uint32_t first_gone, uint8_t *at)
 {
@@ -2340,8 +2180,7 @@ typedef struct {
     return count;
 }
 
-/* Every field whose key matches is taken out: how many, and above that the
- * first of them. */
+/* Removes fields whose key matches; returns first index << 32 | count. */
 [[gnu::noinline]] static uint64_t remove_matching(const cond_insn *prog, const glob_plan *g,
                                                   log_field *f, uint32_t count, uint8_t *at)
 {
@@ -2361,19 +2200,15 @@ typedef struct {
     return (uint64_t)first << 32 | n;
 }
 
-/* Looking for the first field alone pays for a record it settles, and for
- * one it does not the field was looked for twice. What a file's records
- * have shown is kept with the file, in sixteen bits: below, how it has gone
- * -- up one for a record the look did not settle, down two for one it did
- * -- and above, how many records the look has been left out of since it
- * went to TRIAL_LOST. After TRIAL_REST of those it is tried again, once
- * more if that one is lost too. A file whose records it settles less than
- * one time in three is so read as if there were no such look, but for one
- * record in TRIAL_REST. */
+/* A lone first-field lookup pays only when it settles the record. Per file,
+ * 16 bits: the low byte goes up one per miss and down two per hit; at
+ * TRIAL_LOST the lookup is skipped, the high byte counting skips, and after
+ * TRIAL_REST it is tried again. So a file settled under one time in three
+ * pays for it on one record in TRIAL_REST. */
 static constexpr unsigned TRIAL_LOST = 8;
 static constexpr unsigned TRIAL_REST = 64;
 
-/* Whether the first field is looked for alone in this record. */
+/* Whether to look up the first field alone in this record. */
 [[gnu::always_inline]] static inline bool tries(uint16_t *trial)
 {
     unsigned t = *trial;
@@ -2387,15 +2222,14 @@ static constexpr unsigned TRIAL_REST = 64;
     return true;
 }
 
-/* It was, and that settled the record or did not. */
+/* Records whether that lookup settled the record. */
 [[gnu::always_inline]] static inline void tried(uint16_t *trial, bool settled)
 {
     unsigned lost = *trial & 0xFFu;
     *trial        = (uint16_t)(settled ? (lost > 2 ? lost - 2 : 0) : lost + 1);
 }
 
-/* The record's field under one of the program's keys, looked for alone:
- * its place, or COND_NO_FIELD. */
+/* Looks up one key's field alone: its index, or COND_NO_FIELD. */
 [[gnu::always_inline]] static inline unsigned field_under(const cond_insn *prog, unsigned key,
                                                           const log_field *f, uint32_t n)
 {
@@ -2411,12 +2245,12 @@ static constexpr unsigned TRIAL_REST = 64;
     return COND_NO_FIELD;
 }
 
-/* The steps from `s` on. */
+/* Runs the steps from `s` on. */
 [[gnu::noinline]] static uint32_t run(const cond_insn *prog, const cond_insn *s, route_input *in,
                                       log_field *fields, uint32_t cap, bool *keys_plain,
                                       uint16_t *trial)
 {
-    /* Where a step of each kind is run, once the record's fields are found. */
+    /* Dispatch by step kind, once the record's fields are found. */
     static const void *const OPS[] = {
         [COND_BITS] = &&bits,           [COND_MSG_GLOB] = &&msg_glob,
         [COND_MSG_ORDER] = &&msg_order, [COND_MSG_IS] = &&msg_is,
@@ -2431,21 +2265,20 @@ static constexpr unsigned TRIAL_REST = 64;
         [EDIT_HEAD] = &&end,
     };
 
-    unsigned       bit     = cond_bit(in->stream, in->severity); /* as a step leaves it */
+    unsigned       bit     = cond_bit(in->stream, in->severity); /* kept current */
     const unsigned head    = prog[0].flags;
     uint32_t       count   = in->field_count;
     uint32_t       changes = 0;
-    uint32_t       gone = 0, first_gone = 0; /* fields taken out, not closed up yet */
+    uint32_t       gone = 0, first_gone = 0; /* removed fields not yet closed up */
     unsigned       plain = EDIT_F_PLAIN;
-    /* The field whose value was last read for the number it spells, whether
-     * it spells one, and the number: an ordering after an ordering of one
-     * field reads it once. */
+    /* The last field parsed as a number, whether it is one, and its value,
+     * so consecutive comparisons on one field parse it once. */
     unsigned num_at = COND_NO_FIELD;
     bool     num_is = false;
     double   num    = 0;
     uint8_t  at[COND_KEYS_MAX];
 
-/* The severity the step `s` sets, where it does. */
+/* Applies the severity step `s`, unless it only fills an unset one. */
 #define SEVERITY()                                                        \
     do {                                                                  \
         if (!(s->flags & EDIT_F_UNSET) || in->severity == LOG_SEV_UNKNOWN) { \
@@ -2453,14 +2286,14 @@ static constexpr unsigned TRIAL_REST = 64;
             bit          = cond_bit(in->stream, in->severity);            \
         }                                                                 \
     } while (0)
-/* On to the step `to`; and to the one a test names for its answer. */
+/* Jump to step `to`; or to a test's `yes` or `no` by its result. */
 #define GO(to)            \
     do {                  \
         s = &prog[to];    \
         goto *OPS[s->op]; \
     } while (0)
 #define WAY(holds) GO((holds) ? s->yes : s->no)
-/* The field at `i` is taken out. */
+/* Removes the field at `i`. */
 #define TAKE_OUT(i)                      \
     do {                                 \
         fields[i].key_len = GONE;        \
@@ -2477,13 +2310,11 @@ static constexpr unsigned TRIAL_REST = 64;
         goto *OPS[s->op];
     }
 
-    /* Before the record's fields are found: the tests its stream, its
-     * severity and its message answer, and those of the first field asked
-     * about where that one is looked for alone (EDIT_F_FIRST). A record
-     * they send to the end is read no further. */
+    /* Before finding fields, run the stream, severity and message tests, and
+     * a lone first field's (EDIT_F_FIRST); a record they end is not read. */
     {
-        unsigned alone = COND_NO_KEY; /* the key of the field looked for alone, */
-        unsigned i     = COND_NO_FIELD; /* and where the field is */
+        unsigned alone = COND_NO_KEY; /* the key looked up alone, */
+        unsigned i     = COND_NO_FIELD; /* and its field's index */
         for (;;) {
             bool yes;
             switch (s->op) {
@@ -2547,7 +2378,7 @@ static constexpr unsigned TRIAL_REST = 64;
                 }
                 break;
             case EDIT_SEVERITY:
-                /* No field is read for it. */
+                /* Needs no field. */
                 SEVERITY();
                 s = &prog[s->no];
                 continue;
@@ -2650,7 +2481,7 @@ remove_glob : {
     GO(s->no);
 }
 remove_keys : {
-    /* Eight keys at a time, which a record mostly has no field under. */
+    /* Eight keys at a time; a record mostly has none of them. */
     static constexpr uint32_t EIGHT = sizeof(uint64_t);
     uint8_t                  *a     = &at[s->n];
     uint32_t                  left  = s->len;
@@ -2701,10 +2532,10 @@ set : {
         if (count == cap && gone) {
             count  = make_room(prog, fields, count, first_gone, at);
             gone   = 0;
-            num_at = COND_NO_FIELD; /* and the fields are where they were not */
+            num_at = COND_NO_FIELD; /* fields have moved */
         }
-        /* The configuration leaves room for every field its rules can add
-         * (config.c); a record that has none is left as it is. */
+        /* config.c reserves room for every field the rules can add; a record
+         * without that room is left unchanged. */
         if (count == cap)
             GO(s->no);
         const cond_insn *key = (const cond_insn *)(const void *)((const uint8_t *)prog +
@@ -2716,7 +2547,7 @@ set : {
         at[s->n]             = (uint8_t)i;
         plain &= s->flags;
     } else if (i == num_at) {
-        num_at = COND_NO_FIELD; /* its value is another from here on */
+        num_at = COND_NO_FIELD; /* its value changes */
     }
     fields[i].val     = v->s;
     fields[i].val_len = v->len;
@@ -2749,8 +2580,7 @@ uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uin
             return (head & EDIT_H_PATTERNS) ? drop_patterns(prog, in, fields)
                                             : drop_keys(prog, in, fields);
     } else if (s->op == COND_BITS) {
-        /* A record its stream and its severity send to the end is not read,
-         * and nothing is called for it. */
+        /* A record that stream and severity send to the end costs no call. */
         const unsigned bit = cond_bit(in->stream, in->severity);
         do
             s = &prog[(s->n >> bit) & 1u ? s->yes : s->no];
@@ -2763,21 +2593,14 @@ uint32_t edit_run(const cond_insn *prog, route_input *in, log_field *fields, uin
 
 /* --------------------------------------------------------------- routes --
  *
- * A routing program has tests and the rules that take a record, and
- * changes nothing: it is run by a walk of its own, which reads the record
- * and no more. The fields are looked for as late as they are for an edit
- * program -- not at all for a record its stream, its severity and its
- * message settle, the first field asked about alone where its tests can
- * settle the record, and all the program's keys in one pass once a second
- * field is asked about. */
+ * A routing program changes nothing, so it has a read-only walk of its own.
+ * Fields are looked up as late as in run(): not at all, the first one alone,
+ * or all keys in one pass once a second field is tested. */
 
-/* Where a record is among the rules the EDIT_PICK steps go to: the kinds
- * before `next` are looked up, and `count` rules are kept that its values
- * were found to be of -- each the place among the steps of the first rule
- * of one text that the record has not passed. One with CUR_ALL goes on from
- * there through every rule of its kind, whose number is above that bit, and
- * not through those of one text. There is always room for one of each kind
- * not looked up yet. */
+/* A record's progress through the picked rules: kinds before `next` are
+ * looked up; `count` cursors, each the next rule of one matched text. A
+ * CUR_ALL cursor walks every rule of its kind (stored above that bit). There
+ * is always room for one cursor per kind not yet looked up. */
 typedef struct {
     uint32_t next, count;
     uint32_t at[PICK_CURSORS];
@@ -2786,9 +2609,8 @@ typedef struct {
 static constexpr uint32_t CUR_ALL  = 1u << 16;
 static constexpr unsigned CUR_KIND = 17;
 
-/* What a step that finds a rule reads: the program, its words and in them
- * its kinds; the record, and where its fields are -- or nullptr, when the
- * one field the kinds are of was looked for alone and is at `alone_at`. */
+/* What an EDIT_PICK reads. `at` is nullptr when the kinds' one field was
+ * looked up alone and is at `alone_at`. */
 typedef struct {
     const cond_insn   *prog;
     const uint8_t     *words, *kinds;
@@ -2797,8 +2619,7 @@ typedef struct {
     unsigned           alone_at;
 } picker;
 
-/* The value a kind's rules are found by: false when the record has no
- * such field. */
+/* The value a kind's rules are found by; false if the record lacks it. */
 [[gnu::always_inline]] static inline bool picked_value(const picker *x, const uint8_t *kind,
                                                        const char **val, size_t *len)
 {
@@ -2815,10 +2636,8 @@ typedef struct {
     return true;
 }
 
-/* Whether the record begins, or ends, with the text the rule `m` of the
- * kind `d` is found by: asked where every rule of a kind is gone through,
- * and never of a whole value, which is of one text. A piece held is for
- * the rule's own pattern to say. */
+/* For a CUR_ALL walk: whether the value has rule `m`'s prefix or suffix in
+ * kind `d`. Pieces return true; the rule's own pattern decides. */
 [[gnu::noinline]] static bool of_text(const picker *x, unsigned d, const cond_insn *m)
 {
     const uint8_t *kind = x->kinds + 2 * (size_t)PICK_WORDS * d;
@@ -2832,9 +2651,8 @@ typedef struct {
     return mem_eq(m->arg, how == PICK_ENDS ? val + len - m->len : val, m->len);
 }
 
-/* The subject is read for the pieces the rules of the kind `d` are found
- * by: the rules it holds the bytes of, the first rule of each text, are
- * kept, `room` of them at most and no more than PICK_HITS. */
+/* Scans the value for kind `d`'s pieces and keeps the first rule of each
+ * piece found, at most `room` and PICK_HITS. */
 [[gnu::noinline]] static void held(const picker *x, unsigned d, const char *val, size_t len,
                                    picking *p, unsigned room)
 {
@@ -2851,7 +2669,7 @@ typedef struct {
     for (size_t i = 0; i + w <= len; i++) {
         unsigned       h   = gram_hash(gram_at(val + i, len - i, w));
         const unsigned bit = gram_bit(h, mask + 1);
-        /* No rule's bytes. */
+        /* No piece here. */
         if (!(cond_word(bits, bit / 16) >> bit % 16 & 1u))
             continue;
         for (;; h++) {
@@ -2866,7 +2684,7 @@ typedef struct {
             if (c < hits)
                 break;
             if (hits == room) {
-                /* More than are kept: every rule of the kind, in its turn. */
+                /* Too many: walk every rule of the kind instead. */
                 at[0] = cond_word(kind, PICK_W_FIRST) | CUR_ALL | d << CUR_KIND;
                 p->count++;
                 return;
@@ -2878,10 +2696,8 @@ typedef struct {
     p->count += hits;
 }
 
-/* The value is read once for the beginnings the rules of the kind `d` are
- * for, or from its end for the ends: at each length one of them has,
- * shortest first, the rules for the value's bytes of that length are kept,
- * the first rule of the text, `room` of them at most. */
+/* One pass over the value for prefix or suffix kind `d`: at each length,
+ * shortest first, keeps the first rule matching; at most `room`. */
 [[gnu::noinline]] static void sized(const picker *x, unsigned d, const char *val, size_t len,
                                     picking *p, unsigned room)
 {
@@ -2912,7 +2728,7 @@ typedef struct {
             if (prog[m].len != l || !mem_eq(prog[m].arg, from, l))
                 continue;
             if (hits == room) {
-                /* More than are kept: every rule of the kind, in its turn. */
+                /* Too many: walk every rule of the kind instead. */
                 at[0] = cond_word(kind, PICK_W_FIRST) | CUR_ALL | d << CUR_KIND;
                 p->count++;
                 return;
@@ -2924,9 +2740,8 @@ typedef struct {
     p->count += hits;
 }
 
-/* The rules kept from `from` on are each moved on past the step `u`, and
- * those with no rule left behind it are kept no more. The first of them,
- * where it is before `best`, or `best`. */
+/* Moves the cursors from `from` on past step `u`, dropping those with no
+ * rule left. Returns the earliest rule's step if before `best`, else `best`. */
 [[gnu::always_inline]] static inline unsigned moved_on(const picker *x, picking *p,
                                                        unsigned from, unsigned u, unsigned best)
 {
@@ -2947,10 +2762,8 @@ typedef struct {
     return best;
 }
 
-/* Where the EDIT_PICK step `s` sends the record: to the first rule behind
- * it that the record can be of, before the end of its row, or to that end.
- * `at` is where the record's fields are, or nullptr when the one field the
- * kinds are of was looked for alone and is at `alone_at`. */
+/* Where EDIT_PICK `s` sends the record: the first later rule it may match in
+ * its row, else past the row. `at`, `alone_at`: as in `picker`. */
 [[gnu::noinline]] static unsigned picked_at(const cond_insn *prog, const cond_insn *s,
                                             const route_input *in, const uint8_t *at,
                                             unsigned alone_at, picking *p)
@@ -2960,9 +2773,8 @@ typedef struct {
     const unsigned u     = (unsigned)(s - prog);
     unsigned       best  = moved_on(&x, p, 0, u, s->no);
 
-    /* The kinds not looked up yet that have a rule before where the record
-     * goes as it is: in the order of their first rules, so no further than
-     * the first that has none. */
+    /* Look up the next kinds with a rule before the current target. They are
+     * in order of first rule, so stop at the first that has none. */
     while (p->next < s->n) {
         const unsigned d    = p->next;
         const uint8_t *kind = x.kinds + 2 * (size_t)PICK_WORDS * d;
@@ -2971,7 +2783,7 @@ typedef struct {
         p->next++;
         const char *val;
         size_t      len;
-        /* Its rules are all passed; or the record has no such field. */
+        /* All its rules are passed, or the record lacks the field. */
         if (cond_word(kind, PICK_W_HIGH) <= u || !picked_value(&x, kind, &val, &len))
             continue;
         const unsigned how  = cond_word(kind, PICK_W_HOW) >> 14;
@@ -2999,24 +2811,22 @@ typedef struct {
     return best;
 }
 
-/* From the step `s` on, which is not a test of the stream and severity. */
+/* Runs a routing program from `s`, past its stream and severity tests. */
 [[gnu::noinline]] static uint32_t routed(const cond_insn *prog, const cond_insn *s,
                                          const route_input *in, const unsigned bit,
                                          uint16_t *trial)
 {
     const log_field *fields = in->fields;
     const uint32_t   count  = in->field_count;
-    unsigned         alone    = COND_NO_KEY;   /* the key of the field looked for alone, */
-    unsigned         alone_at = COND_NO_FIELD; /* and where the field is */
+    unsigned         alone    = COND_NO_KEY;   /* the key looked up alone, */
+    unsigned         alone_at = COND_NO_FIELD; /* and its field's index */
     bool             found    = false;         /* every key's field is in at[] */
-    /* The field whose value was last read for the number it spells: see
-     * run(). */
+    /* The last number parsed: see run(). */
     unsigned num_at = COND_NO_FIELD;
     bool     num_is = false;
     double   num    = 0;
-    /* Where the record is among the rules the EDIT_PICK steps go to, from
-     * the first of those it comes to; and whether the one field they are
-     * found by was looked for alone. */
+    /* Progress through the picked rules, from the first EDIT_PICK; and
+     * whether their one field was looked up alone. */
     bool    picked = false, pick_one = false;
     picking pick;
     uint8_t at[COND_KEYS_MAX];
@@ -3032,8 +2842,7 @@ typedef struct {
                 picked     = true;
                 pick.next  = 0;
                 pick.count = 0;
-                /* The one field its rules are found by, alone, or every
-                 * key's. */
+                /* Look up the rules' one field alone, or all keys. */
                 if (!found) {
                     const unsigned key =
                         (s->flags & EDIT_F_FIRST)
@@ -3083,8 +2892,7 @@ typedef struct {
                 alone = s->n;
                 i = alone_at = field_under(prog, alone, fields, count);
             } else {
-                /* A second field is asked about: the look at the first
-                 * alone did not settle the record. */
+                /* A second field: the lone lookup did not settle it. */
                 if (alone != COND_NO_KEY)
                     tried(trial, false);
                 nowhere(at, edit_head_of(prog).keys);
@@ -3125,7 +2933,7 @@ typedef struct {
             break;
         }
         default:
-            /* A rule that takes the record, or the end with none. */
+            /* An EDIT_TAKE, or the end with no rule. */
             if (alone != COND_NO_KEY && !found)
                 tried(trial, true);
             return s->op == EDIT_TAKE ? s->len : ROUTE_NO_RULE;
@@ -3136,8 +2944,7 @@ typedef struct {
 
 uint32_t route_run(const cond_insn *prog, const route_input *in, uint16_t *trial)
 {
-    /* A record its stream and its severity send to a rule is not read, and
-     * nothing is called for it. */
+    /* A record that stream and severity settle costs no call. */
     const cond_insn *s   = &prog[1];
     const unsigned   bit = cond_bit(in->stream, in->severity);
     while (s->op == COND_BITS)
@@ -3151,9 +2958,9 @@ uint32_t route_run(const cond_insn *prog, const route_input *in, uint16_t *trial
 
 /* ------------------------------------------------------- as it is written --
  *
- * A rule after a rule, a field looked for when an act names it: what the
- * program above is held to, and what a file is given whose program could
- * not be made. */
+ * The plain interpreter: rule after rule, each field looked up when an
+ * action names it. The programs above must agree with it; a file whose
+ * program could not be made uses it. */
 
 typedef struct {
     route_input *in;
