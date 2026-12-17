@@ -1,10 +1,10 @@
-/* queue.h -- a bounded FIFO of records, one per sink.
+/* queue.h -- a bounded FIFO queue of records. Each sink has one.
  *
- * Bounded by slot count and by total bytes: record sizes vary a thousandfold,
- * so only a byte bound caps memory.
+ * The queue is bounded by slot count and by total bytes. Record sizes vary by
+ * a factor of a thousand, so only a byte bound limits memory.
  *
- * rqueue_push() takes over the caller's reference and rqueue_pop() hands it
- * back. A failed push leaves the caller's reference alone. */
+ * rqueue_push() takes over the caller's reference, and rqueue_pop() returns
+ * it to the caller. A failed push leaves the reference with the caller. */
 #ifndef LOGAGENT_QUEUE_H
 #define LOGAGENT_QUEUE_H
 
@@ -37,19 +37,20 @@ typedef struct {
 } rqueue;
 
 bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes);
-/* Abandons the records still held (see record_abandon): their source is not
- * settled, so a restart reads those bytes again. */
+/* Frees the queue. Records still in it are abandoned (see record_abandon), not
+ * acknowledged. Their read position does not advance, so a restart reads those
+ * bytes again. */
 void rqueue_free(rqueue *q);
 
-bool    rqueue_push(rqueue *q, record *r); /* false when full: no ref taken */
-record *rqueue_pop(rqueue *q);             /* nullptr when empty */
+bool    rqueue_push(rqueue *q, record *r); /* false if full (takes no ref) */
+record *rqueue_pop(rqueue *q);             /* nullptr if empty */
 record *rqueue_peek(const rqueue *q);
 
 uint32_t rqueue_len(const rqueue *q);
 bool     rqueue_empty(const rqueue *q);
 bool     rqueue_full(const rqueue *q);
-/* Free slots, for a producer sizing its next read. Zero once the byte cap is
- * reached. */
+/* Returns the number of free slots, so that a producer can size its next
+ * read. Returns 0 once the byte limit is reached. */
 uint32_t rqueue_room(const rqueue *q);
 uint64_t rqueue_bytes(const rqueue *q);
 

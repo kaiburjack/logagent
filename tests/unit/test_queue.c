@@ -63,7 +63,7 @@ static void test_full_by_slots(void)
 {
     setup();
     rqueue q;
-    CHECK(rqueue_init(&q, 4, 1u << 20)); /* 4 slots, one reserved as the gap */
+    CHECK(rqueue_init(&q, 4, 1u << 20)); /* 4 slots, one always kept empty */
 
     unsigned pushed = 0;
     for (int i = 0; i < 10; i++) {
@@ -71,7 +71,7 @@ static void test_full_by_slots(void)
         if (rqueue_push(&q, r)) {
             pushed++;
         } else {
-            /* A refused push leaves the caller's reference untouched. */
+            /* A failed push leaves the reference with the caller. */
             record_release(r);
             break;
         }
@@ -87,7 +87,9 @@ static void test_full_by_bytes(void)
 {
     setup();
     rqueue q;
-    /* Plenty of slots, but a byte budget that only two records fit in. */
+    /* Many slots, but a byte limit just above two records. A push is accepted
+     * while the queue holds fewer bytes than the limit, so the third record is
+     * accepted and the fourth is refused. */
     CHECK(rqueue_init(&q, 1024, 2 * (sizeof(record) + 100) + 1));
 
     char payload[100];
@@ -103,7 +105,7 @@ static void test_full_by_bytes(void)
             break;
         }
     }
-    /* The bound is on bytes, not slots: far fewer than 1024 records fit. */
+    /* The byte limit fills the queue long before its 1024 slots are used. */
     CHECK_U64(pushed, 3);
     CHECK(rqueue_bytes(&q) > 2 * (sizeof(record) + 100));
 
@@ -121,10 +123,11 @@ static void test_free_releases_records(void)
         CHECK(rqueue_push(&q, make_record("y", 1, (uint64_t)(i + 1))));
     CHECK_U64(record_live_count(), 5);
 
-    /* Abandoning a queue must not leak -- and must not settle, either. These
-     * records reached nothing, so the position stays behind them and a
-     * restart reads those bytes again. Settling them here would checkpoint as
-     * delivered what a sink counts as dropped at teardown. */
+    /* Checks that freeing a queue releases its records without acknowledging
+     * them. The records reached no destination, so the read position stays
+     * before them and a restart reads those bytes again. Acknowledging them
+     * here would save as delivered the records that a sink counts as dropped
+     * at teardown. */
     rqueue_free(&q);
     CHECK_U64(record_live_count(), 0);
     CHECK_U64(g_src->safe_offset, 0);
@@ -138,7 +141,8 @@ static void test_wraps_around(void)
     rqueue q;
     CHECK(rqueue_init(&q, 4, 1u << 20));
 
-    /* Push/pop far more than the capacity to exercise the index wrap. */
+    /* Push and pop many more records than the capacity, so that the indices
+     * wrap around. */
     for (int i = 0; i < 50; i++) {
         CHECK(rqueue_push(&q, make_record("z", 1, (uint64_t)(i + 1))));
         record *r = rqueue_pop(&q);

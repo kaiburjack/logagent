@@ -1,13 +1,13 @@
-/* Where a file starts being read from, driven through a real watcher over a
- * real tree.
+/* Tests where the agent starts reading a file, with a real watcher on a real
+ * directory tree.
  *
- * The interesting half is the disagreement: a recorded position that is not
- * inside the file it names. A position is only written once every sink has
- * acknowledged it, so everything below it has been delivered -- which is what
- * makes "the file is shorter than its position" answerable at all. The cases
- * below pin each answer, and the two that bracket the rule -- an in-place
- * truncation under a running agent, which does start over, and a first run
- * with no position file at all -- live in test_tailer.c and here respectively.
+ * The main subject is a saved position that is not inside the file it names.
+ * A position is saved only after every sink has acknowledged it, so every byte
+ * before it was delivered. This is why the agent can decide what to do when a
+ * file is shorter than its position. The tests below check each case. Two
+ * related cases are tested elsewhere. A file truncated in place while the
+ * agent runs is read again from the start, and test_tailer.c checks that. A
+ * first run with no positions file is tested in this file.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -48,15 +48,16 @@
 #  include <sanitizer/lsan_interface.h>
 #endif
 
-/* A watch the kernel refuses cannot be had for the asking: its limit is the
- * user's, over every process on the node, and its permission is a security
- * policy's. So the suite stands before the C library's inotify_add_watch
- * and refuses with what a test names; otherwise it is the library's and
- * nothing else. The linker puts it there (--wrap, see the Makefile): a
- * definition under the library's own name is a second one in a static
- * link, where the library has the call in one object with the rest of
- * inotify. Nothing in the sources calls it by this name, which is what
- * maybe_unused says. */
+/* Lets a test make inotify_add_watch fail. A test cannot make the kernel
+ * refuse a watch on demand, because the watch limit is per user and covers
+ * every process on the node, and the permission comes from a security policy.
+ * So the suite wraps the C library's inotify_add_watch. If
+ * watches_refused_with is not zero, the wrapper fails with that errno.
+ * Otherwise it calls the library. The linker installs the wrapper (--wrap, see
+ * the Makefile). A definition under the library's own name would be a
+ * duplicate in a static link, because the library defines the call in one
+ * object with the rest of inotify. No source calls the wrapper by this name,
+ * so it is marked maybe_unused. */
 static int watches_refused_with;
 
 int                  __real_inotify_add_watch(int fd, const char *name, uint32_t mask);
@@ -87,55 +88,59 @@ typedef struct {
     watcher    *w;
 
     char msg[SINK_MAX][SINK_MSG];
-    /* Who each record said it came from, which is what a routing rule and a
-     * Loki stream label are made of. */
+    /* The namespace and container of each record's source. Routing rules and
+     * Loki stream labels are built from these. */
     char ns[SINK_MAX][64];
     char ctr[SINK_MAX][64];
     int  n;
 
-    /* Off, an entry is captured and never acknowledged, which leaves every
-     * position where the file was adopted -- what most of these cases want,
-     * since they are about where reading starts. On, each entry takes an
-     * in-flight slot the way the pipeline's does and is acknowledged at
-     * once, or held until ack_held() when `hold` is set: a sink that has
-     * the record but has not confirmed it yet. */
+    /* If false, entries are captured and never acknowledged, so every
+     * position stays where the watcher started the file. Most tests want
+     * this, because they check where reading starts. If true, each entry takes
+     * an in-flight slot as in the pipeline and is acknowledged at once. If
+     * `hold` is also set, the entry stays unacknowledged until ack_held(),
+     * like a sink that has the record but has not acknowledged it yet. */
     bool track;
     bool hold;
-    /* How long a retired file is held open after its last byte; the
-     * watcher's default of a minute when zero. */
+    /* How long a retired file stays open after its last byte. Zero means the
+     * watcher's default of one minute. */
     uint64_t linger_ms;
-    /* input.read_interval for the watcher; zero, the default here, reads
-     * every line as it is written. */
+    /* input.read_interval for the watcher. Zero, the default here, reads
+     * every line as soon as it is written. */
     uint64_t read_interval_ms;
-    /* Whether the watcher is given an input filter and a routing check to
-     * ask: the two below, which answer for the one container there is. */
+    /* Whether the watcher gets an input filter and a routing check. These
+     * are verdict_now() and unroutable_now() below, which return one result
+     * for the single container. */
     bool filtered;
     /* enrich.workload_metrics. */
     bool workload;
-    /* input.max_deleted_bytes; zero, the default here, keeps them all. */
+    /* input.max_deleted_bytes. Zero, the default here, keeps all deleted
+     * files open. */
     uint64_t max_deleted_bytes;
-    /* input.max_open_files; zero is the 32 used here otherwise. */
+    /* input.max_open_files. Zero means 32. */
     uint32_t max_open_files;
-    /* How many entries there is room for downstream, all told; what
-     * room_left() answers from, and past which collect() refuses. */
+    /* Total number of entries the downstream side can take. room_left()
+     * reports from it, and collect() refuses entries past it. Zero means no
+     * limit. */
     int room;
-    /* Count what arrives and keep only the first SINK_MAX of it, for a case
-     * that reads thousands of lines and cares how, not what. */
+    /* Only count the entries and store none of them, for a test that reads
+     * thousands of lines and checks how they are read, not their content. */
     bool uncounted;
-    /* input.termination_records, and how long a status is waited for (a
-     * minute when zero); `meta`: the watcher is given the pods all the same. */
+    /* input.termination_records, and the time limit for a pod status to
+     * arrive (one minute if zero). If `meta` is set, the watcher gets the pod
+     * cache even without termination records. */
     bool     ends;
     bool     meta;
     uint64_t end_wait_ms;
-    /* How many entries the watcher made of its own (entry.made), and the
-     * last of them. */
+    /* Number of entries the watcher created itself (entry.made), and the
+     * fields of the last one. */
     int          made;
     log_severity made_severity;
     log_stream   made_stream;
     uint64_t     made_ts, made_end, made_safe;
     char         made_fields[256];
-    bool         made_src_live; /* its file was known by a live log's name */
-    /* The file the last entry came from. */
+    bool         made_src_live; /* its source path ends in .log */
+    /* Source of the last entry. */
     source *last_src;
     struct {
         source  *src;
@@ -198,9 +203,9 @@ static bool collect(void *ud, const entry *e)
     return true;
 }
 
-/* What the input filter and the rules say about the container right now,
- * for the cases where they change their mind about one whose log has
- * rotated. */
+/* Current results of the input filter and the routing check for the
+ * container. Tests change them to cover a filter or a rule that changes after
+ * the container's log has rotated. */
 static filter_result g_verdict;
 static bool          g_unroutable;
 
@@ -218,7 +223,7 @@ static bool unroutable_now(void *ud, const pod_identity *id)
     return g_unroutable;
 }
 
-/* The sinks catch up: everything held is acknowledged. */
+/* Acknowledges every held entry, as when the sinks catch up. */
 static void ack_held(env *v)
 {
     for (int i = 0; i < v->nheld; i++)
@@ -226,8 +231,8 @@ static void ack_held(env *v)
     v->nheld = 0;
 }
 
-/* The sink confirms the first `n` records it holds, and keeps the rest: a
- * request that carried less than the sink had. */
+/* Acknowledges the first `n` held records and keeps the rest, as when a
+ * sink's request carried only part of the records the sink held. */
 static void ack_first(env *v, int n)
 {
     if (n > v->nheld)
@@ -260,7 +265,8 @@ static void rmtree(const char *path)
     unlink(path);
 }
 
-/* The tree the watcher expects: <pods>/<ns>_<pod>_<uid>/<container>/0.log. */
+/* Creates the directories for <pods>/default_web-1_<uid>/<container>/0.log,
+ * the layout the watcher expects, and writes the log's path to `out`. */
 static void make_log(const env *v, const char *container, char *out, size_t cap)
 {
     char dir[288];
@@ -284,8 +290,8 @@ static void env_init(env *v)
     make_log(v, "app", v->log, sizeof(v->log));
 }
 
-/* Appends `count` CRI lines reading "<prefix>-<n>". Returns the file's size
- * afterwards, which is what a position is expressed in. */
+/* Appends CRI lines with the messages "<prefix>-<from>" to "<prefix>-<to>".
+ * Returns the file's size afterwards, because a position is a byte offset. */
 static uint64_t append_lines(const char *path, const char *prefix, int from, int to)
 {
     FILE *f = fopen(path, "ae");
@@ -300,8 +306,9 @@ static uint64_t append_lines(const char *path, const char *prefix, int from, int
     return (uint64_t)st.st_size;
 }
 
-/* append_lines(), each line stamped with the moment it is written, as a
- * runtime stamps it: what tells a compressed copy by the lines it holds. */
+/* Same as append_lines(), but stamps each line with the current time, as a
+ * runtime does. The agent identifies a compressed copy by the timestamps of
+ * its lines. */
 static uint64_t append_lines_now(const char *path, const char *prefix, int from, int to)
 {
     FILE *f = fopen(path, "ae");
@@ -323,8 +330,9 @@ static uint64_t append_lines_now(const char *path, const char *prefix, int from,
     return (uint64_t)st.st_size;
 }
 
-/* Writes a position file by hand: it is the only way to express a position
- * that disagrees with the file, which is the whole subject here. */
+/* Adds an entry to the positions file by hand, in format version 1. This is
+ * the only way to create a position that does not match the file, which is
+ * what these tests need. */
 static void record_position(const env *v, const char *log, uint64_t offset)
 {
     struct stat st;
@@ -344,8 +352,9 @@ static void record_position(const env *v, const char *log, uint64_t offset)
     fclose(f);
 }
 
-/* The same, as this version writes it: with the file's birth beside its
- * inode, which is what tells the file from a later one handed the number. */
+/* Same as record_position(), in the format this version writes. The entry
+ * stores the file's birth time next to its inode, so that the agent can tell
+ * the file from a later file that reuses the inode number. */
 static void record_born_position(const env *v, const char *log, uint64_t offset)
 {
     struct stat st;
@@ -366,9 +375,8 @@ static void record_born_position(const env *v, const char *log, uint64_t offset)
     fclose(f);
 }
 
-/* A position file with nothing in it about this node's files: enough to say
- * "this node has been collected before", which is the thing start_position
- * turns on. */
+/* Writes a positions file with no entries. The file shows that the agent has
+ * run on this node before, which is what start_position depends on. */
 static void record_nothing(const env *v)
 {
     FILE *f = fopen(v->positions, "we");
@@ -379,9 +387,9 @@ static void record_nothing(const env *v)
     }
 }
 
-/* The same, in the format this version writes: one that records a rotated
- * file after it has been drained, so a rotated file with no entry is one
- * nobody ever read. */
+/* Same as record_nothing(), in the format this version writes. That format
+ * keeps an entry for a rotated file after the file is read to its end, so a
+ * rotated file without an entry was never read. */
 static void record_nothing_v2(const env *v)
 {
     FILE *f = fopen(v->positions, "we");
@@ -392,7 +400,8 @@ static void record_nothing_v2(const env *v)
     }
 }
 
-/* The pods of the cases about how an instance ended: defined with them. */
+/* The pod cache for the termination record tests. Defined with those
+ * tests. */
 static const pod_meta *pods_meta(void);
 
 static watcher_config env_cfg(const env *v, bool start_at_end)
@@ -434,8 +443,8 @@ static void env_open(env *v, bool start_at_end)
     CHECK(v->w != nullptr);
 }
 
-/* The agent stops and comes back: the positions as it last wrote them, and a
- * new watcher over the same tree. */
+/* Simulates a clean restart of the agent. Writes the positions, then starts a
+ * new watcher on the same tree. */
 static void env_restart(env *v, bool start_at_end)
 {
     watcher_checkpoint(v->w);
@@ -444,9 +453,9 @@ static void env_restart(env *v, bool start_at_end)
     env_open(v, start_at_end);
 }
 
-/* The agent is killed: what it had not yet written to its positions file is
- * gone with it, and a new watcher starts over the same tree with the
- * positions as they were last written. */
+/* Simulates a kill of the agent. Positions not yet written to the positions
+ * file are lost. A new watcher starts on the same tree with the positions as
+ * they were last written. */
 static void env_crash(env *v, bool start_at_end)
 {
     watcher_free(v->w);
@@ -454,11 +463,12 @@ static void env_crash(env *v, bool start_at_end)
     env_open(v, start_at_end);
 }
 
-/* The agent is killed and started: the positions as they were last written,
- * collected as a start collects them before it has a watcher -- the entries
- * of files that are gone dropped, or moved to the kubelet's compressed
- * copies where those hold what was not delivered -- and a new watcher over
- * the same tree. What a sink held went with the process. */
+/* Simulates a kill and a new start of the agent. The positions file is
+ * reopened as last written and cleaned up as a start does before it creates a
+ * watcher. Entries of files that are gone are dropped, or moved to the
+ * kubelet's compressed copies if those hold bytes not yet delivered. Then a
+ * new watcher starts on the same tree. Records that a sink held are lost with
+ * the process. */
 static void env_crash_and_start(env *v)
 {
     watcher_free(v->w);
@@ -473,8 +483,8 @@ static void env_crash_and_start(env *v)
     CHECK(v->w != nullptr);
 }
 
-/* What the kubelet does with a rotated log at the rotation after its own:
- * "<path>.gz" written beside it, and the file removed. */
+/* Does what the kubelet does to a rotated log at the next rotation. Writes
+ * "<path>.gz" next to it and removes the file. */
 static void compress_away(const char *path)
 {
     char gz[512];
@@ -506,9 +516,9 @@ static void compress_away(const char *path)
     CHECK(unlink(path) == 0);
 }
 
-/* A new, empty file at `path` that the filesystem gave the inode number
- * `want`, which a file just deleted had: false where it hands that number to
- * none of the next few thousand files made. */
+/* Creates an empty file at `path` with the inode number `want`, the number of
+ * a file just deleted. Returns false if the filesystem does not reuse that
+ * number within the next 4096 files created. */
 static bool make_with_number(const char *path, ino_t want)
 {
     for (int tries = 0; tries < 4096; tries++) {
@@ -525,7 +535,7 @@ static bool make_with_number(const char *path, ino_t want)
     return false;
 }
 
-/* input.max_open_files for the running watcher, as a reload sets it. */
+/* Sets input.max_open_files on the running watcher, as a reload does. */
 static void set_max_open_files(env *v, uint32_t n)
 {
     watcher_config cfg = env_cfg(v, false);
@@ -533,11 +543,12 @@ static void set_max_open_files(env *v, uint32_t n)
     watcher_reconfigure(v->w, &cfg);
 }
 
-/* What there is room for downstream, from env.room: defined below. */
+/* Returns the room left downstream, from env.room. Defined below. */
 static uint32_t room_left(void *ud);
 static uint64_t gauge_now(const char *name);
 
-/* Appends `text` as it is: a line the runtime has not finished, say. */
+/* Appends `text` unchanged, for example a line the runtime has not
+ * finished. */
 static void append_raw(const char *path, const char *text)
 {
     FILE *f = fopen(path, "ae");
@@ -548,9 +559,9 @@ static void append_raw(const char *path, const char *text)
     }
 }
 
-/* One turn of what the agent does: let inotify report whatever was written,
- * then read until nothing is left. The loop wait is what makes an append
- * after the watcher started visible, exactly as it is in the agent. */
+/* Runs the event loop eight times and reads until nothing is left after each
+ * run. The loop wait lets inotify report the writes, so an append made after
+ * the watcher started is seen, as in the agent. */
 static void pump(env *v)
 {
     for (int round = 0; round < 8; round++) {
@@ -560,8 +571,8 @@ static void pump(env *v)
     }
 }
 
-/* One pass of the loop that waits for nothing, and whatever reading that
- * leaves to be done: the smallest step the agent takes. */
+/* Runs one loop iteration without waiting, then reads until nothing is
+ * left. This is the smallest step the agent takes. */
 static void pass(env *v)
 {
     loop_run_once(v->loop, 0);
@@ -569,7 +580,8 @@ static void pass(env *v)
         ;
 }
 
-/* Passes for as long as `ms`, or until `want` entries have been read. */
+/* Runs loop iterations until `want` entries have been read or `ms` has
+ * passed. Returns the time taken in milliseconds. */
 static uint64_t passes_until(env *v, int want, uint64_t ms)
 {
     uint64_t start = now_mono_ms();
@@ -603,7 +615,8 @@ static bool has_message(const env *v, const char *msg)
     return count_message(v, msg) > 0;
 }
 
-/* Where among what was read `msg` first is, or -1. */
+/* Returns the index of the first entry read with the message `msg`, or
+ * -1. */
 static int position_of(const env *v, const char *msg)
 {
     for (int i = 0; i < v->n; i++)
@@ -612,12 +625,13 @@ static int position_of(const env *v, const char *msg)
     return -1;
 }
 
-/* A counter's total, read out of the rendered exposition rather than looked
- * up: looking a family up is what creates it, and one created from here would
- * carry this file's help text into the agent's /metrics. Reading what is
- * exported also says the counter reaches an operator at all, which is the only
- * form of it anybody sees. Taken as a delta -- the registry is global and
- * outlives a case. */
+/* Returns a counter's total, parsed from the rendered /metrics text instead
+ * of looked up in the registry. A lookup creates the family if it is missing,
+ * and a family created here would put this file's help text into the agent's
+ * /metrics. Reading the rendered text also checks that the counter is
+ * exported, which is the only way an operator sees it. Tests compare two
+ * readings, because the registry is global and keeps its values between
+ * tests. */
 static uint64_t rendered_total(const char *name)
 {
     const size_t n = strlen(name);
@@ -632,8 +646,8 @@ static uint64_t rendered_total(const char *name)
     uint64_t v = 0;
     for (const char *p = out.p; p && *p;) {
         const char *eol = strchr(p, '\n');
-        /* The HELP and TYPE lines carry the name too and start with '#', so
-         * matching at the start of the line is enough to skip them. */
+        /* The HELP and TYPE lines also contain the name, but they start with
+         * '#'. Matching the name at the start of the line skips them. */
         if (eol && strncmp(p, name, n) == 0 && (p[n] == ' ' || p[n] == '{')) {
             const char *val = eol;
             while (val > p && val[-1] != ' ')
@@ -646,9 +660,10 @@ static uint64_t rendered_total(const char *name)
     return v;
 }
 
-/* What was let go unread, by cause, as it stands; and what has been since
- * then, when all of it went under `cause` -- and something no test expects
- * when any of it went under another. */
+/* A snapshot of logagent_deleted_bytes_abandoned_total by cause.
+ * abandoned_since() returns how much the count under `cause` grew since the
+ * snapshot. It returns UINT64_MAX if the count under any other cause also
+ * grew, which no test expects. */
 static const char *const ABANDONED_CAUSE[] = { "budget", "read_failed", "undecided", "shutdown" };
 typedef struct {
     uint64_t by[sizeof(ABANDONED_CAUSE) / sizeof(ABANDONED_CAUSE[0])];
@@ -683,8 +698,8 @@ static uint64_t shrinks(void)
     return rendered_total("logagent_file_shrinks_total");
 }
 
-/* Files read from their first byte because their position was another
- * file's, and what they held then. */
+/* The number of files read from their first byte because their saved
+ * position belonged to another file, and the bytes those files held. */
 static uint64_t reread_files(void)
 {
     return rendered_total("logagent_files_reread_total{why=\"another_file\"}");
@@ -695,7 +710,7 @@ static uint64_t reread_bytes(void)
     return rendered_total("logagent_reread_bytes_total{why=\"another_file\"}");
 }
 
-/* ---------------------------------------------------- agreeing positions -- */
+/* --------------------------------------- positions that match the file -- */
 
 static void test_position_inside_the_file_reads_the_rest(void)
 {
@@ -709,7 +724,8 @@ static void test_position_inside_the_file_reads_the_rest(void)
     env_open(&v, true);
     pump(&v);
 
-    /* Six lines are past the position and none of the first four are. */
+    /* The six lines after the position are read, and none of the first
+     * four. */
     CHECK_U64((uint64_t)v.n, 6);
     CHECK(!has_message(&v, "old-4"));
     CHECK(has_message(&v, "old-5"));
@@ -731,8 +747,8 @@ static void test_position_at_the_end_replays_nothing(void)
 
     CHECK_U64((uint64_t)v.n, 0);
 
-    /* And what is written next still arrives: resuming at the end is a
-     * starting point, not a decision to stop reading. */
+    /* Lines written later are still read. Starting at the end does not stop
+     * reading. */
     append_lines(v.log, "fresh", 1, 2);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
@@ -741,12 +757,12 @@ static void test_position_at_the_end_replays_nothing(void)
     env_done(&v);
 }
 
-/* --------------------------------------------------- disagreeing positions -- */
+/* -------------------------------- positions that do not match the file -- */
 
-/* A position past the end with no birth on record says nothing about whether
- * it is this file's: the number and the name are all that matched, and a
- * rotation while the agent was down hands both to a new 0.log. Its lines are
- * read from the first. */
+/* Checks that a position past the end of the file, saved without a birth
+ * time, makes the agent read the file from the start. Only the inode number
+ * and the name match, and a rotation while the agent was down can give both
+ * to a new 0.log. So the position may belong to another file. */
 static void test_a_position_past_the_end_without_a_birth_reads_from_the_start(void)
 {
     env v;
@@ -771,10 +787,10 @@ static void test_position_past_the_end_replays_nothing(void)
     env_init(&v);
 
     uint64_t size = append_lines(v.log, "old", 1, 10);
-    /* What an unclean shutdown leaves behind: the position outlived the bytes
-     * it describes, because it was fsynced and they were not. All ten lines
-     * were delivered before the position was written, so none of them is owed
-     * to anybody. */
+    /* An unclean shutdown can leave this state. The position survived but the
+     * bytes it covers did not, because the position was fsynced and the log
+     * was not. All ten lines were delivered before the position was written,
+     * so none of them is pending. */
     record_born_position(&v, v.log, size + 4096);
 
     env_open(&v, true);
@@ -787,12 +803,12 @@ static void test_position_past_the_end_replays_nothing(void)
     env_done(&v);
 }
 
-/* input.read_interval. A line after a pause is read at once, and so are
- * the next few: a burst is not steady writing. The fourth look in a row
- * that comes inside the interval is, and from then on what is written waits
- * for the interval to be up, however many lines that is, and is read in one
- * go. An interval in which nothing is written ends it, and the line after
- * that is read at once again. */
+/* Checks input.read_interval. A line written after a pause is read at once,
+ * and so are the next few, because a short burst is not steady writing. The
+ * fourth read in a row within one interval marks the file as steadily
+ * written. From then on, new lines are delayed until the interval ends, and
+ * then all of them are read together. An interval with no writes ends this,
+ * and the next line is read at once again. */
 static void test_steady_writing_is_read_once_an_interval(void)
 {
     env v;
@@ -802,8 +818,8 @@ static void test_steady_writing_is_read_once_an_interval(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 0);
 
-    /* Four lines, a look after each, all inside one interval: each is read
-     * by the pass that follows it. */
+    /* Four lines within one interval, with a pass after each. Each line is
+     * read by the pass after it. */
     for (int i = 1; i <= 4; i++) {
         append_lines(v.log, "burst", i, i);
         CHECK_U64(passes_until(&v, i, 300) < 300, 1);
@@ -811,8 +827,8 @@ static void test_steady_writing_is_read_once_an_interval(void)
     }
     uint64_t held_at = now_mono_ms();
 
-    /* Now the agent is not listening. What is written is not read by the
-     * passes that follow, as many as fit in a quarter of the interval... */
+    /* Now the agent reads the file only on its timer. New lines are not read
+     * by the passes in the next quarter of the interval... */
     append_lines(v.log, "steady", 1, 3);
     (void)passes_until(&v, 5, 100);
     CHECK_U64((uint64_t)v.n, 4);
@@ -820,14 +836,15 @@ static void test_steady_writing_is_read_once_an_interval(void)
     pass(&v);
     CHECK_U64((uint64_t)v.n, 4);
 
-    /* ...and all of it is read when the interval is up, not before. */
+    /* ...and all of them are read when the interval ends, not before. */
     (void)passes_until(&v, 10, 2000);
     CHECK_U64((uint64_t)v.n, 10);
     CHECK(now_mono_ms() - held_at >= 350);
     CHECK_U64((uint64_t)count_message(&v, "steady-1"), 1);
     CHECK_U64((uint64_t)count_message(&v, "steady-6"), 1);
 
-    /* It found something, so it goes on not listening for another interval. */
+    /* The timer read found new lines, so the agent reads only on the timer
+     * for another interval. */
     uint64_t again_at = now_mono_ms();
     append_lines(v.log, "more", 1, 1);
     (void)passes_until(&v, 11, 100);
@@ -836,11 +853,12 @@ static void test_steady_writing_is_read_once_an_interval(void)
     CHECK_U64((uint64_t)v.n, 11);
     CHECK(now_mono_ms() - again_at >= 250);
 
-    /* An interval with nothing written, and one more for the look that
-     * finds that out: the agent listens again. A line is read as it is
-     * written, and so is the one written the moment that one has been read
-     * -- which is the one a watcher still reading on its timer would leave
-     * for a whole interval, having just looked. */
+    /* One interval with no writes, and one more for the timer read that finds
+     * no new lines. Then the agent reads on each write again. A line is read
+     * as soon as it is written. The next line, written right after the first
+     * one is read, is also read at once. A watcher that still read on its
+     * timer would leave that line unread for a whole interval, because it
+     * has just read the file. */
     (void)passes_until(&v, 99, 1000);
     CHECK_U64((uint64_t)v.n, 11);
     append_lines(v.log, "after", 1, 1);
@@ -853,8 +871,8 @@ static void test_steady_writing_is_read_once_an_interval(void)
     env_done(&v);
 }
 
-/* With the interval off there is no steady writing to speak of: every line
- * is read by the pass after it, however quickly they come. */
+/* Checks that with no read interval, every line is read by the pass after
+ * it, however quickly the lines are written. */
 static void test_without_an_interval_every_line_is_read_at_once(void)
 {
     env v;
@@ -870,9 +888,10 @@ static void test_without_an_interval_every_line_is_read_at_once(void)
     env_done(&v);
 }
 
-/* The watcher is freed while it is not listening: the descriptor is not in
- * the loop to be taken out of it, and the timer that would have read it is
- * not left to fire into a watcher that is gone. */
+/* Checks that a watcher can be freed while it reads a file only on its
+ * timer. The file's descriptor is not in the loop then, so freeing must not
+ * try to remove it. The timer that would have read the file must not fire
+ * after the watcher is gone. */
 static void test_freed_while_not_listening(void)
 {
     env v;
@@ -887,10 +906,11 @@ static void test_freed_while_not_listening(void)
     CHECK_U64((uint64_t)v.n, 4);
     append_lines(v.log, "unread", 1, 1);
     pass(&v);
-    CHECK_U64((uint64_t)v.n, 4); /* held */
+    CHECK_U64((uint64_t)v.n, 4); /* delayed */
 
     watcher_free(v.w);
-    /* The loop outlives the watcher in the agent too, for the drain. */
+    /* In the agent, too, the loop runs after the watcher is freed, for the
+     * drain. */
     uint64_t until = now_mono_ms() + 500;
     while (now_mono_ms() < until)
         loop_run_once(v.loop, 20);
@@ -934,8 +954,8 @@ static void test_a_file_shrunk_to_nothing_replays_nothing(void)
     env_open(&v, true);
     pump(&v);
 
-    /* Zero is both the end of what survived and the start of the file, so the
-     * two readings agree here and there is nothing to get wrong. */
+    /* Offset zero is both the end of the surviving bytes and the start of the
+     * file, so both choices give the same result here. */
     CHECK_U64((uint64_t)v.n, 0);
 
     append_lines(v.log, "fresh", 1, 2);
@@ -962,12 +982,14 @@ static void test_a_shrink_is_counted(void)
     env_done(&v);
 }
 
-/* More happened under the pods directory than the kernel's queue of events
- * holds: it drops what does not fit and says only that it did. That is
- * counted, everything is looked at again, and a line whose own event was
- * among the dropped is read all the same -- now, not at the next scan a
- * minute on. And the watches held are said: here the pods directory, the
- * pod's, the container's and the file, and two more for a second container. */
+/* Checks the case where more events happen under the pods directory than the
+ * kernel's inotify queue holds. The kernel drops the events that do not fit
+ * and reports only an overflow. The agent counts the overflow and rescans
+ * everything. A line whose event was dropped is read at once, not at the next
+ * scan a minute later. The test also checks logagent_inotify_watches. There
+ * are four watches here (the pods directory, the pod's directory, the
+ * container's directory and the file), and two more for a second
+ * container. */
 static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
 {
     unsigned long queue = 0;
@@ -993,8 +1015,9 @@ static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
     uint64_t watches = rendered_total("logagent_inotify_watches");
     CHECK_U64(watches, 4);
 
-    /* Two events a turn, a create and a delete, and no two in a row alike
-     * for the kernel to make one of; nothing reads them meanwhile. */
+    /* Each iteration makes two events, a create and a delete. No two events
+     * in a row are equal, so the kernel cannot merge them. Nothing reads the
+     * events meanwhile. */
     char churn[320];
     snprintf(churn, sizeof(churn), "%s/churn", v.pods);
     for (unsigned long i = 0; i < queue / 2 + 64; i++) {
@@ -1003,7 +1026,7 @@ static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
             close(fd);
         unlink(churn);
     }
-    /* The queue is full: this line's event is not in it. */
+    /* The queue is full, so the event for this write is dropped. */
     append_lines(v.log, "new", 1, 3);
 
     pump(&v);
@@ -1017,18 +1040,20 @@ static void test_a_full_event_queue_is_counted_and_all_is_looked_at_again(void)
     CHECK_U64((uint64_t)v.n, 6);
     watcher_sample_gauges(v.w);
     CHECK_U64(rendered_total("logagent_inotify_watches"), watches + 2);
-    /* Nothing dropped since: the one overflow is still the only one. */
+    /* No events were dropped since, so the overflow count is still 1. */
     CHECK_U64(rendered_total("logagent_inotify_overflows_total") - before, 1);
     env_done(&v);
 }
 
-/* What is tailed is a file, and its number is not it: the number is freed
- * with the file and handed to the next one made, which at a log rotated
- * every few seconds is the next one read. The positions' collection asks the
- * watcher whether a file gone by every name is still read, and a file that
- * had the number of one being read is not: kept for the number, one such
- * entry stays at every collection that finds the number being read. The file
- * that is read is kept, its last name gone or not. */
+/* Checks that the watcher identifies a tailed file by its inode number and
+ * its birth time. The filesystem frees an inode number with its file and
+ * gives it to the next file created. With a log rotated every few seconds,
+ * that next file is the next one read. The positions cleanup (checkpoint_gc)
+ * calls watcher_tails() for a file that has no name left. A file that only
+ * had the same number as a file being read is not being read. If the number
+ * alone counted, each cleanup would keep one such stale entry for as long as
+ * the number is in use. The file being read keeps its entry, whether its last
+ * name is gone or not. */
 static void test_a_file_is_tailed_by_its_number_and_its_birth(void)
 {
     env v;
@@ -1043,7 +1068,7 @@ static void test_a_file_is_tailed_by_its_number_and_its_birth(void)
     CHECK(stat(v.log, &st) == 0);
     uint64_t born = path_birth_ns(v.log);
     CHECK(watcher_tails(v.w, st.st_dev, st.st_ino, born));
-    /* A birth nobody knows says nothing against the number. */
+    /* A birth time of 0 (unknown) matches by inode number alone. */
     CHECK(watcher_tails(v.w, st.st_dev, st.st_ino, 0));
     CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino + 1, born));
 
@@ -1053,7 +1078,7 @@ static void test_a_file_is_tailed_by_its_number_and_its_birth(void)
         CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino, born - MINUTE));
         CHECK(!watcher_tails(v.w, st.st_dev, st.st_ino, born + 1));
 
-        /* Three files had the number before this one, each read and gone. */
+        /* Three earlier files had this number. Each was read and is gone. */
         for (unsigned i = 1; i <= 3; i++)
             checkpoint_place(v.cp, st.st_dev, st.st_ino, born - i * MINUTE, 4096 * i, v.log);
         checkpoint_gc(v.cp, nullptr);
@@ -1064,13 +1089,14 @@ static void test_a_file_is_tailed_by_its_number_and_its_birth(void)
     }
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
 
-    /* Its name goes, and nothing has been read since to notice: the entry
-     * is the reading's, not the collection's. */
+    /* The file's name is removed, and nothing has been read since. The
+     * cleanup keeps the entry because the watcher still reads the file. */
     CHECK(unlink(v.log) == 0);
     checkpoint_gc(v.cp, nullptr);
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
 
-    /* With the watcher gone nothing reads it, and nothing is asked. */
+    /* With the watcher freed, nothing reads the file, so the cleanup drops
+     * the entry. */
     watcher_free(v.w);
     v.w = nullptr;
     checkpoint_gc(v.cp, nullptr);
@@ -1094,9 +1120,10 @@ static void test_an_agreeing_position_is_not_counted(void)
     env_done(&v);
 }
 
-/* A shrink is noticed once. The position written after it is the end of what
- * survived, so a second restart on the same tree has nothing to decide -- and
- * the first restart's answer does not have to be reached twice to hold. */
+/* Checks that a shrink is detected only once. The position saved after it is
+ * the end of the surviving bytes, so at a second restart on the same tree the
+ * position matches the file. The first restart's decision does not have to be
+ * made again. */
 static void test_the_resumed_position_is_written_back(void)
 {
     env v;
@@ -1117,23 +1144,24 @@ static void test_the_resumed_position_is_written_back(void)
     pump(&v);
 
     CHECK_U64((uint64_t)v.n, 0);
-    CHECK_U64(shrinks() - first, 0); /* the position and the file now agree */
+    CHECK_U64(shrinks() - first, 0); /* the position now matches the file */
 
     env_done(&v);
 }
 
 static void next_instance(const env *v, char *out, size_t cap);
 
-/* A finished file found shorter than its position -- an earlier instance's,
- * whose tail a node that went down uncleanly never wrote to the disk -- is not
- * opened, being read to the end it has and written no more. Its position is
- * put at that end all the same: a scan after it, and a restart, have nothing
- * to decide. Left past the end, every scan said the shrink again and counted
- * it, every ten seconds for as long as the kubelet kept the file -- for a
- * DaemonSet's pod, for ever -- and the count operators read as the node
- * losing writes rose with it. And should the file grow after all, what it
- * grows by is read: the position it is checked against is its end, not a
- * point past it that the new lines stay below. */
+/* Checks a finished file that is shorter than its position. This is the file
+ * of an earlier container instance, and its tail never reached the disk
+ * because the node went down uncleanly. The file is not opened, because it is
+ * read to its end and gets no more writes. Its position is still moved to its
+ * end, so a later scan or a restart finds nothing to decide. A position left
+ * past the end would make every scan detect and count the shrink again, every
+ * ten seconds for as long as the kubelet keeps the file. For a DaemonSet's
+ * pod that is forever, and operators read that count as the node losing
+ * writes. If the file grows after all, the new bytes are read, because the
+ * position is its end and not a point past it that the new lines stay
+ * below. */
 static void test_a_finished_file_found_short_is_put_at_its_end(void)
 {
     env v;
@@ -1155,7 +1183,7 @@ static void test_a_finished_file_found_short_is_put_at_its_end(void)
     CHECK_U64((uint64_t)count_message(&v, "new-2"), 1);
     CHECK(!has_message(&v, "old-10"));
 
-    /* Written down, and a restart finds nothing to say. */
+    /* After the positions are saved, a restart detects no shrink. */
     watcher_checkpoint(v.w);
     watcher_free(v.w);
     checkpoint_close(v.cp);
@@ -1167,7 +1195,7 @@ static void test_a_finished_file_found_short_is_put_at_its_end(void)
     pump(&v);
     CHECK_U64(shrinks() - before, 0);
 
-    /* Lines it gains after all, fewer bytes than were lost: read. */
+    /* Lines added later, fewer bytes than were lost, are read. */
     append_lines(v.log, "late", 1, 2);
     watcher_scan(v.w);
     pump(&v);
@@ -1176,12 +1204,12 @@ static void test_a_finished_file_found_short_is_put_at_its_end(void)
     env_done(&v);
 }
 
-/* A file found shorter than its position, and written on past where it was
- * before: what it holds is read once. Its guard -- the bytes the run before
- * read just before the position it took -- was taken from the tail that
- * never reached the disk, and the file holds other bytes there once it is
- * that long again. Kept, the guard said at the next restart that the file
- * was another one, and every byte of it was read and sent again. */
+/* Checks that a file found shorter than its position, and then written past
+ * its old end, is read once. The file's guard is the bytes that the previous
+ * run read just before the saved position. That guard came from the tail that
+ * never reached the disk, and once the file is that long again it holds other
+ * bytes there. If the guard were kept, the next restart would decide that the
+ * file is a different one, and would read and send every byte again. */
 static void test_a_short_file_written_past_its_old_end_is_read_once(void)
 {
     env v;
@@ -1197,7 +1225,8 @@ static void test_a_short_file_written_past_its_old_end_is_read_once(void)
     watcher_free(v.w);
     checkpoint_close(v.cp);
 
-    /* The node went down: its last two lines were in the page cache only. */
+    /* The node went down while the last two lines were only in the page
+     * cache. */
     CHECK(truncate(v.log, (off_t)kept) == 0);
     v.n = 0;
     env_open(&v, true);
@@ -1218,12 +1247,13 @@ static void test_a_short_file_written_past_its_old_end_is_read_once(void)
     env_done(&v);
 }
 
-/* A file cut in place while the agent is down and written again, to more
- * than where its guard was taken and less than its position: what it holds
- * is all new. Its length says only that it is short, which a file that lost
- * its tail is too; the guard tells them apart, and this one is read from its
- * first byte -- once: its stale guard does not survive to disown it at the
- * next start and have it read again. */
+/* Checks a file truncated in place while the agent is down and then written
+ * again, past the point where its guard was taken but short of its position.
+ * All its content is new. Its length only shows that it is short, which is
+ * also true of a file that lost its tail. The guard distinguishes the two,
+ * and this file is read from its first byte. It is read only once, because the
+ * stale guard is dropped and does not make the next start treat the file as
+ * another file. */
 static void test_a_file_rewritten_short_of_its_position_is_read_from_the_start(void)
 {
     env v;
@@ -1233,7 +1263,7 @@ static void test_a_file_rewritten_short_of_its_position_is_read_from_the_start(v
     append_lines(v.log, "old", 1, 8);
     env_open(&v, false);
     pump(&v);
-    watcher_checkpoint(v.w); /* the guard: at the end of the eighth line */
+    watcher_checkpoint(v.w); /* guard at the end of the eighth line */
     append_lines(v.log, "old", 9, 10);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 10);
@@ -1259,8 +1289,9 @@ static void test_a_file_rewritten_short_of_its_position_is_read_from_the_start(v
     env_done(&v);
 }
 
-/* The shrunken file must not drag its neighbours back to the start with it:
- * the decision is per source, and a scan settles several at once. */
+/* Checks that a shrunken file does not make other files restart from the
+ * beginning. The decision is made per source, and one scan makes it for
+ * several files at once. */
 static void test_a_shrink_leaves_other_files_alone(void)
 {
     env v;
@@ -1288,27 +1319,28 @@ static void test_a_shrink_leaves_other_files_alone(void)
     env_done(&v);
 }
 
-/* A rotated file nobody has a position for is one nobody read -- the middle
- * file of a two-rotation outage -- and it is read from the start. Its records
- * carry the identity of the log it was: source_parse_path refuses a rotated
- * name on purpose, so that nothing adopts one as a current log, and nothing
- * used to put the identity back. Those records shipped with no namespace, pod
- * or container: unroutable by any rule naming one, and dropped by a Loki sink
- * whose labels then resolve to nothing. */
+/* Checks that a rotated file without a position is read from the start, and
+ * that its records keep the identity of the original log. A rotated file
+ * without a position was never read, for example the middle file of an
+ * outage that spanned two rotations. source_parse_path rejects a rotated name
+ * on purpose, so that nothing treats it as a current log. So the watcher must
+ * restore the namespace, pod and container. Without them, no rule that names
+ * one would route the records, and a Loki sink would drop them because their
+ * labels are empty. */
 static void test_a_rotated_file_keeps_its_identity(void)
 {
     env v;
     env_init(&v);
 
-    /* A file written and rotated away entirely while nothing was watching,
-     * and a position file this version wrote, which is what makes a missing
-     * entry mean "never read". */
+    /* A file written and rotated entirely while the agent was not running,
+     * and a positions file in this version's format. In this format a missing
+     * entry means that the file was never read. */
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
     append_lines(rotated, "missed", 1, 3);
     record_nothing_v2(&v);
 
-    env_open(&v, true); /* start_at_end, which a rotated file is not subject to */
+    env_open(&v, true); /* start_at_end does not apply to rotated files */
     pump(&v);
 
     CHECK_U64((uint64_t)v.n, 3);
@@ -1322,12 +1354,13 @@ static void test_a_rotated_file_keeps_its_identity(void)
     env_done(&v);
 }
 
-/* A positions file this start cannot use -- a newer format after a roll
- * back, one that is not a positions file, one it cannot read -- says the
- * node was collected before and nothing about which rotated files were
- * read. Every file is read from its start then, the rotated ones too: a
- * replay, where marking them would skip what they hold past where they were
- * read to. */
+/* Checks a positions file that the agent cannot use: a newer format after a
+ * rollback, a file that is not a positions file, or a file the agent cannot
+ * read. Such a file shows that the agent ran on this node before, but not
+ * which rotated files were read. So every file is read from its start,
+ * including rotated files. This replays some lines, but marking the rotated
+ * files as read would skip the lines they hold after the point where they
+ * were read. */
 static void test_a_positions_file_that_cannot_be_used_reads_rotated_files(void)
 {
     static const char *const contents[] = { "logagent-positions 3\n1 2 3 4 5 /x/0.log\n",
@@ -1346,7 +1379,7 @@ static void test_a_positions_file_that_cannot_be_used_reads_rotated_files(void)
                 fclose(f);
             }
         } else {
-            CHECK(symlink(v.positions, v.positions) == 0); /* ELOOP: there, unreadable */
+            CHECK(symlink(v.positions, v.positions) == 0); /* ELOOP: present but unreadable */
         }
 
         env_open(&v, true);
@@ -1357,10 +1390,11 @@ static void test_a_positions_file_that_cannot_be_used_reads_rotated_files(void)
     }
 }
 
-/* The kubelet compresses the rotation before last into "<name>.tmp" and
- * renames that to ".gz" when it is done. Neither is a log: the temporary
- * file is a new inode no position names, under a name that says ".log.",
- * and read as a rotation nobody ever saw it is gzip shipped as log lines. */
+/* Checks that the kubelet's other files are not read as rotations. The
+ * kubelet compresses an older rotated file into "<name>.tmp" and renames that
+ * to ".gz" when done. Neither is a log. The temporary file is a new inode
+ * that no position names, and its name contains ".log.". If it were read as
+ * an unread rotation, its gzip data would be sent as log lines. */
 static void test_the_kubelets_other_files_are_not_rotations(void)
 {
     env v;
@@ -1370,7 +1404,8 @@ static void test_the_kubelets_other_files_are_not_rotations(void)
     snprintf(tmp, sizeof(tmp), "%s.20260821-120000.tmp", v.log);
     snprintf(gz, sizeof(gz), "%s.20260820-120000.gz", v.log);
     snprintf(odd, sizeof(odd), "%s.20260819-120000.bak", v.log);
-    /* Lines the tailer would read happily, so a file that is adopted shows. */
+    /* Valid CRI lines, so that any file the watcher starts reading shows up
+     * in the output. */
     append_lines(tmp, "tmp", 1, 3);
     append_lines(gz, "gz", 1, 3);
     append_lines(odd, "odd", 1, 3);
@@ -1380,7 +1415,8 @@ static void test_the_kubelets_other_files_are_not_rotations(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 0);
 
-    /* The temporary file grows while the kubelet writes it, and is renamed. */
+    /* The temporary file grows while the kubelet writes it. A scan still does
+     * not read it. */
     append_lines(tmp, "tmp", 4, 6);
     watcher_scan(v.w);
     pump(&v);
@@ -1398,10 +1434,10 @@ static bool rendered_has(const char *needle)
     return has;
 }
 
-/* The series of a container whose file is gone are retired by the sweeps, and
- * those of one still here are not -- though it has gone quiet and given its
- * table of them back: what keeps a workload's series is that a file of it is
- * still followed. */
+/* Checks that the sweeps retire the metric series of a container whose file
+ * is gone, and keep those of a container whose file is still there. This
+ * holds even after that file is idle and its table of series is freed. A
+ * workload keeps its series as long as one of its files is still followed. */
 static void test_a_gone_containers_series_are_retired(void)
 {
     metrics_reset();
@@ -1426,7 +1462,7 @@ static void test_a_gone_containers_series_are_retired(void)
     }
     CHECK_U64(watcher_source_count(v.w), 1);
 
-    watcher_checkpoint(v.w); /* the app's file rests */
+    watcher_checkpoint(v.w); /* the app's file is now idle */
     for (int i = 0; i < 5; i++)
         watcher_sweep_series(v.w);
     CHECK(!rendered_has("container=\"sidecar\""));
@@ -1436,8 +1472,8 @@ static void test_a_gone_containers_series_are_retired(void)
     metrics_reset();
 }
 
-/* The positions file as a filesystem without birth times writes it: 0 in
- * every birth column. */
+/* Rewrites the positions file as it is on a filesystem without birth times,
+ * with 0 in every birth column. */
 static void forget_births(const env *v)
 {
     FILE *f = fopen(v->positions, "re");
@@ -1469,7 +1505,8 @@ static void forget_births(const env *v)
     }
 }
 
-/* What the file at `path` holds is replaced, in place: the same inode. */
+/* Replaces the content of the file at `path` in place, keeping its inode,
+ * with `lines` new lines. */
 static void write_over(const char *path, const char *prefix, int lines)
 {
     int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
@@ -1479,11 +1516,12 @@ static void write_over(const char *path, const char *prefix, int lines)
     append_lines(path, prefix, 1, lines);
 }
 
-/* A file cut short in place and written again while it is read -- `: >`,
- * copytruncate -- is read from its first byte again, and its entry's guard
- * is taken again from what is there now. Kept from the content before the
- * cut, the guard disowned the file at the next start, and everything read
- * of it since the cut was read and sent again. */
+/* Checks a file truncated in place and written again while it is read, as
+ * with `: >` or copytruncate. The file is read again from its first byte, and
+ * its entry's guard is taken again from the new content. A guard kept from
+ * the content before the truncation would make the next start treat the file
+ * as another file, and every line read since the truncation would be read
+ * and sent again. */
 static void test_a_file_cut_while_read_keeps_its_own_guard(void)
 {
     for (int births = 0; births < 2; births++) {
@@ -1514,14 +1552,15 @@ static void test_a_file_cut_while_read_keeps_its_own_guard(void)
     }
 }
 
-/* A position is the file's it was taken from, and what the file held where
- * it was read says which one that is. A file at the same name with the same
- * number and longer than the position -- handed both while the agent was
- * down, which without birth times nothing else tells apart, or the same
- * file cut and written again in place -- is read from its first byte:
- * resumed at the position, everything before it was never read by anyone.
- * And a file that is shorter than where its guard was taken says nothing:
- * that is the one whose tail an unclean stop lost, resumed where it ends. */
+/* Checks that a position applies only to the file it was taken from. The
+ * bytes the file held just before the position identify that file. A file
+ * with the same name and number that is longer than the position is read
+ * from its first byte. It is either a new file that got both while the agent
+ * was down (without birth times nothing else distinguishes them), or the same
+ * file truncated and written again in place. If it were resumed at the
+ * position, the bytes before the position would never be read. A file shorter
+ * than the point where its guard was taken cannot be checked. That is the
+ * file whose tail an unclean stop lost, and it is resumed at its end. */
 static void test_a_position_is_its_own_files(void)
 {
     for (int births = 0; births < 2; births++) {
@@ -1538,8 +1577,9 @@ static void test_a_position_is_its_own_files(void)
         if (!births)
             forget_births(&v);
 
-        /* Counted as what it is, with what the file holds: not a file
-         * shorter than its position, which this one is not. */
+        /* Counted as a reread caused by another file's position, with the
+         * file's size in bytes. It is not counted as a shrink, because the
+         * file is not shorter than its position. */
         uint64_t before = shrinks(), files = reread_files(), bytes = reread_bytes();
         write_over(v.log, "second", 5);
         struct stat written;
@@ -1553,7 +1593,8 @@ static void test_a_position_is_its_own_files(void)
         CHECK_U64(reread_files() - files, 1);
         CHECK_U64(reread_bytes() - bytes, (uint64_t)written.st_size);
 
-        /* Restarted again, it is this file's position now, and its guard. */
+        /* After another restart, the position and its guard belong to this
+         * file. */
         env_restart(&v, false);
         pump(&v);
         CHECK_U64((uint64_t)v.n, 3 + 5);
@@ -1565,7 +1606,7 @@ static void test_a_position_is_its_own_files(void)
         env_done(&v);
     }
 
-    /* Shorter than its guard: what an unclean stop leaves. */
+    /* A file shorter than its guard, as an unclean stop leaves it. */
     env v;
     env_init(&v);
     v.track = true;
@@ -1585,12 +1626,12 @@ static void test_a_position_is_its_own_files(void)
     env_done(&v);
 }
 
-/* A rotation that was on the node before anything collected here is backlog,
- * and start_position: end leaves it alone -- on the first start and on every
- * start after it. The first one finds no position file and skips the file;
- * the positions it then writes are the kind that make a missing entry mean
- * "never read", so the file has to be on that record as settled, or the
- * second start ships it whole. */
+/* Checks that with start_position: end, a rotated file that was on the node
+ * before the agent first ran stays unread, on the first start and on every
+ * later start. Such a file is backlog. The first start finds no positions
+ * file and skips the file. The positions file it then writes uses the format
+ * where a missing entry means "never read". So the file must have an entry
+ * that marks it as done, or the second start would send all of it. */
 static void test_a_rotation_from_before_the_first_start_stays_unread(void)
 {
     env v;
@@ -1601,7 +1642,7 @@ static void test_a_rotation_from_before_the_first_start_stays_unread(void)
     append_lines(rotated, "backlog", 1, 3);
     append_lines(v.log, "old", 1, 2);
 
-    env_open(&v, true); /* no position file: a fresh node */
+    env_open(&v, true); /* no positions file: a new node */
     pump(&v);
     CHECK_U64((uint64_t)v.n, 0);
 
@@ -1611,7 +1652,7 @@ static void test_a_rotation_from_before_the_first_start_stays_unread(void)
     CHECK_U64((uint64_t)v.n, 0);
     CHECK(!has_message(&v, "backlog-1"));
 
-    /* And what the container writes from here on is read as ever. */
+    /* Lines the container writes from now on are read as usual. */
     append_lines(v.log, "fresh", 1, 2);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
@@ -1620,31 +1661,27 @@ static void test_a_rotation_from_before_the_first_start_stays_unread(void)
     env_done(&v);
 }
 
-/* A container the input filter stops is not read while the filter says no,
- * and its log rotating changes nothing about that: the rotated file holds
- * bytes past the position the container was stopped at, which is what a
- * drain looks for, and they are exactly what the filter is there to keep
- * out. The position is kept, so the day the filter lets the container back
- * in, it resumes where it stopped. */
-/* A rotated file that turns up after the agent's first look was never read,
- * whatever the positions file was when the agent started. On a fresh node --
- * no positions file, start at the end -- the rotations already there are
- * left alone, as above. But a log this agent was not reading when it rotated
- * -- it was waiting on a pod's labels, or was one file more than may be
- * open, or rotated twice between two looks -- is found for the first time
- * under its rotated name, with no position, and is owed from its first
- * byte. Taken for one of the old ones it was marked and never read, for as
- * long as the file was there.
+/* Checks that a rotated file that appears after the agent's first scan is
+ * read from its first byte, regardless of the positions file at start. On a
+ * new node (no positions file, start at the end), the rotated files already
+ * there are skipped, as in the test above. But a log the agent was not
+ * reading when it rotated is first found under its rotated name, without a
+ * position. For example, the agent was waiting for the pod's labels, the file
+ * was over the open-file limit, or it rotated twice between two scans. None
+ * of its lines were sent, so it is read from the start. If it were treated as
+ * one of the old rotated files, it would be marked as read and never read for
+ * as long as it exists.
  *
- * And it is read as the container's: a pod may have ".log." in its name,
- * and the rotated file's own name is where the rotation is looked for. */
+ * The records also get the container's identity. A pod name may contain
+ * ".log.", so the watcher looks for the rotation suffix only in the file's
+ * own name. */
 static void test_a_rotation_first_seen_later_was_never_read(void)
 {
     env v;
     env_init(&v);
 
     append_lines(v.log, "old", 1, 2);
-    env_open(&v, true); /* no position file: a fresh node */
+    env_open(&v, true); /* no positions file: a new node */
     pump(&v);
     CHECK_U64((uint64_t)v.n, 0);
 
@@ -1668,15 +1705,15 @@ static void test_a_rotation_first_seen_later_was_never_read(void)
     env_done(&v);
 }
 
-/* One directory that cannot be read holds back its own files, and no others.
- * Two containers are being read; one's log is deleted, and the other's
- * directory stops being readable -- a permission somebody changed. The scan
- * that follows does not see either file. The deleted one is retired, as it
- * would have been; the one behind the unreadable directory is kept, since
- * not seeing it says nothing. With a failed directory stopping retirement
- * for the whole tree, every rotation and every deleted pod on the node kept
- * its descriptor until the agent had as many files open as it may and took
- * no new one. */
+/* Checks that a directory that cannot be read keeps only its own files open.
+ * Two containers are being read. One container's log is deleted, and the
+ * other's directory becomes unreadable, for example because someone changed
+ * its permissions. The next scan sees neither file. The deleted file is
+ * retired as usual. The file in the unreadable directory is kept, because a
+ * failed directory read does not show that the file is gone. If one failed
+ * directory stopped retirement for the whole tree, every rotated file and
+ * every deleted pod on the node would keep its descriptor, until the agent
+ * reached its open-file limit and could open no new file. */
 static void test_an_unreadable_directory_holds_back_only_its_own(void)
 {
     env v;
@@ -1696,22 +1733,22 @@ static void test_an_unreadable_directory_holds_back_only_its_own(void)
     watcher_sample_gauges(v.w);
     CHECK_U64(metric_get(held), 0);
 
-    /* The suite runs as root, to whom no directory is unreadable: the scan
-     * is made as somebody else. */
+    /* The suite runs as root, which can read any directory, so the scan runs
+     * as another user. */
     CHECK(unlink(v.log) == 0);
     CHECK(chmod(v.root, 0o755) == 0 && chmod(hidden_dir, 0) == 0);
     CHECK(seteuid(65534) == 0);
     watcher_scan(v.w);
     CHECK(seteuid(0) == 0);
-    /* A process that has changed who it is may no longer be traced, and
-     * the leak check at exit is a tracer. */
+    /* A process that has changed its user ID can no longer be traced, and
+     * the leak check at exit traces the process. */
     CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
     CHECK(chmod(hidden_dir, 0o755) == 0);
 
     watcher_sample_gauges(v.w);
     CHECK_U64(metric_get(held), 1);
 
-    /* And the one that was kept is still being read, where it was. */
+    /* The kept file is still read from where it was. */
     v.n = 0;
     append_lines(other, "side", 4, 5);
     pump(&v);
@@ -1720,11 +1757,12 @@ static void test_an_unreadable_directory_holds_back_only_its_own(void)
     env_done(&v);
 }
 
-/* The files waiting on pod metadata are let go of when they are deleted
- * while another directory cannot be read -- its own entries are kept, as
- * its files are. With one directory that could not be read stopping the
- * sweep for the whole tree, every deleted file that had waited stayed in the
- * table, until it was full and the next file waiting was turned away. */
+/* Checks that deferred files (files delayed until pod metadata arrives) are
+ * dropped when they are deleted, even while another directory cannot be
+ * read. The unreadable directory keeps its own deferred entries, as it keeps
+ * its open files. If one unreadable directory stopped the cleanup for the
+ * whole tree, every deleted deferred file would stay in the table until the
+ * table was full, and the next file to defer would be refused. */
 static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
 {
     env v;
@@ -1755,9 +1793,10 @@ static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
     env_done(&v);
 }
 
-/* A rotation waiting to be decided, compressed and deleted by the kubelet
- * meanwhile, is not let go unread: its copy holds what it is owed, read
- * once the file can be decided -- and nothing of it is counted abandoned. */
+/* Checks a deferred rotated file that the kubelet compresses and deletes
+ * before the filter can decide it. The file is not dropped unread. Its
+ * compressed copy holds the lines not yet sent, and they are read once the
+ * filter decides. Nothing is counted as abandoned. */
 static void test_a_waiting_rotation_compressed_is_read_from_its_copy(void)
 {
     env v;
@@ -1783,7 +1822,7 @@ static void test_a_waiting_rotation_compressed_is_read_from_its_copy(void)
     watcher_scan(v.w);
     CHECK_U64(abandoned_since(&then, "undecided"), 0);
 
-    /* Decided. */
+    /* The filter now accepts the pod. */
     g_verdict = FILTER_ACCEPT;
     for (int round = 0; round < 4; round++) {
         watcher_scan(v.w);
@@ -1798,12 +1837,14 @@ static void test_a_waiting_rotation_compressed_is_read_from_its_copy(void)
     env_done(&v);
 }
 
-/* A file waiting to be decided is owed whole from where it would start. The
- * kubelet does not wait with it: the live log rotates, the rotation still
- * waits, and the oldest rotation is deleted, as is a container's whole
- * directory with its pod. What a deleted file held past its start was never
- * read, and is counted and said like any other deleted file let go unread --
- * not dropped from the table without a word. */
+/* Checks that a deferred file deleted before it was read is counted. A
+ * deferred file must be read in full from its start position, but the
+ * kubelet does not wait for that. The live log rotates while the rotated file
+ * is still deferred, and the oldest rotated file is deleted, as is a
+ * container's whole directory when its pod is deleted. The bytes a deleted
+ * file held past its start were never read. They are counted and logged like
+ * those of any other deleted file dropped unread, not silently removed from
+ * the table. */
 static void test_a_waiting_file_deleted_is_counted(void)
 {
     env v;
@@ -1828,7 +1869,7 @@ static void test_a_waiting_file_deleted_is_counted(void)
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
     abandoned_then then = abandoned_now();
     watcher_scan(v.w);
-    /* Renamed is not deleted. */
+    /* A renamed file is not deleted. */
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, 0);
     CHECK_U64(watcher_deferred_count(v.w), 2);
 
@@ -1840,7 +1881,8 @@ static void test_a_waiting_file_deleted_is_counted(void)
     CHECK(unlink(v.log) == 0);
     watcher_scan(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, first + second);
-    /* Under its cause: it waited for what decides whether it is read. */
+    /* Counted under the cause "undecided", because the file was deferred
+     * until the filter could decide it. */
     CHECK_U64(abandoned_since(&then, "undecided"), first + second);
     CHECK_U64(watcher_deferred_count(v.w), 0);
     CHECK_U64((uint64_t)v.n, 0);
@@ -1849,8 +1891,9 @@ static void test_a_waiting_file_deleted_is_counted(void)
     env_done(&v);
 }
 
-/* A waiting rotation the rules let go is read, and then deleted as any read
- * file is: nothing is let go unread, and nothing is counted. */
+/* Checks that a deferred rotated file is read once the filter accepts it,
+ * and then deleted like any file that was read. Nothing is dropped unread, so
+ * nothing is counted. */
 static void test_a_waiting_rotation_read_and_deleted_is_not_counted(void)
 {
     env v;
@@ -1879,9 +1922,10 @@ static void test_a_waiting_rotation_read_and_deleted_is_not_counted(void)
     env_done(&v);
 }
 
-/* What the rules discard is in the same table, and is waiting for nothing:
- * it is not counted as waiting on pod metadata, which is what has the agent
- * scan the whole tree each time the pod cache changes. */
+/* Checks that a file the rules discard is not counted as deferred. Such a
+ * file is kept in the same table, but it does not need pod metadata. The
+ * deferred count makes the agent rescan the whole tree each time the pod
+ * cache changes, so it counts only files that need pod metadata. */
 static void test_a_discarded_file_is_not_waiting_on_metadata(void)
 {
     env v;
@@ -1899,11 +1943,12 @@ static void test_a_discarded_file_is_not_waiting_on_metadata(void)
     env_done(&v);
 }
 
-/* A watcher made with any one of its allocations failing -- its own, or the
- * first scan's, which goes on without the file it could not take -- frees
- * everything it had when it goes; and one that could not be made at all
- * frees what it had taken before it gave up. Under a leak checker each is
- * checked; elsewhere each still has to come out whole. */
+/* Checks watcher_new() with each of its allocations failing in turn,
+ * including those of the first scan, which continues without the file it
+ * could not add. A watcher created this way frees everything when it is
+ * freed. A watcher that could not be created frees what it allocated before
+ * it failed. Under a leak checker each case is checked for leaks. Elsewhere
+ * each case must still finish without a crash. */
 static void test_a_watcher_short_of_memory_frees_what_it_had(void)
 {
     if (!memstat_can_fail())
@@ -1931,11 +1976,12 @@ static void test_a_watcher_short_of_memory_frees_what_it_had(void)
     }
 }
 
-/* A directory gone with the kernel's word of it lost -- an inotify queue
- * that overflowed drops IN_IGNORED with everything else -- gives its watch
- * back at the next scan of the whole tree. Its entry stayed for as long as
- * the agent ran, one for every directory that went while the queue was full.
- * The directories still there keep theirs, and are still heard from. */
+/* Checks that the watch of a directory removed without an inotify event is
+ * released at the next full scan. An overflowed inotify queue drops
+ * IN_IGNORED along with the other events. Without the scan, the entry would
+ * stay for as long as the agent runs, one for every directory removed while
+ * the queue was full. The directories still there keep their watches and
+ * still report events. */
 static void test_a_directory_gone_unannounced_gives_its_watch_back(void)
 {
     env v;
@@ -1950,14 +1996,15 @@ static void test_a_directory_gone_unannounced_gives_its_watch_back(void)
     CHECK_U64((uint64_t)v.n, 4);
     uint32_t held = watcher_watches(v.w);
 
-    /* Gone, and the scan runs before anything the kernel said of it is read. */
+    /* Remove the directory, and scan before any of its inotify events are
+     * read. */
     rmtree(side_dir);
     watcher_scan(v.w);
     CHECK_U64(watcher_watches(v.w), held - 1);
 
-    /* Nothing else is let go of: another scan keeps every watch there is,
-     * and a file new in a directory still there is heard of at once, not
-     * found by the periodic scan a minute on. */
+    /* No other watch is released. Another scan keeps every remaining watch,
+     * and a new file in a remaining directory is seen at once, not at the
+     * periodic scan a minute later. */
     watcher_scan(v.w);
     CHECK_U64(watcher_watches(v.w), held - 1);
     char next[400];
@@ -1969,6 +2016,12 @@ static void test_a_directory_gone_unannounced_gives_its_watch_back(void)
     env_done(&v);
 }
 
+/* Checks that a container that the input filter excludes is not read while
+ * the filter excludes it, even after its log rotates. The rotated file holds
+ * bytes past the position where reading stopped, and reading a rotated file
+ * to its end would send them. Those bytes are exactly what the filter must
+ * keep out. The position is kept, so when the filter accepts the container
+ * again, reading resumes where it stopped. */
 static void test_a_filtered_containers_rotation_is_not_drained(void)
 {
     env v;
@@ -2008,14 +2061,15 @@ static void test_a_filtered_containers_rotation_is_not_drained(void)
     env_done(&v);
 }
 
-/* A rule that discards everything a container writes takes the file's
- * position and leaves a mark, so that lifting the rule does not deliver the
- * backlog it was discarding. The mark has to hold when the file rotates
- * while the rule is in force: through the rename, through the collector's
- * pass over the table, and through a restart. Without it the rotated file
- * has no entry, reads as one nobody ever saw, and is shipped from its first
- * byte -- what was delivered before the rule a second time, and what the
- * rule discarded for the first. */
+/* Checks that a rotated file of a discarded container stays discarded. When
+ * a rule discards everything a container writes, the agent saves the file's
+ * position and marks it, so that removing the rule does not deliver the
+ * backlog the rule discarded. The mark must survive a rotation while the rule
+ * is active: the rename, the cleanup pass over the positions table, and a
+ * restart. Without the mark, the rotated file would have no entry and would
+ * look like a file that was never read. It would be sent from its first byte,
+ * so the lines delivered before the rule would be sent a second time, and the
+ * lines the rule discarded would be sent too. */
 static void test_a_discarded_containers_rotation_stays_discarded(void)
 {
     env v;
@@ -2058,12 +2112,14 @@ static void test_a_discarded_containers_rotation_stays_discarded(void)
     env_done(&v);
 }
 
-/* A rule that starts discarding everything from a container stops its file at
- * once, but what was read before the rule is on its way to a sink, under the
- * rules it was read by. Until a sink has it, the position stays where those
- * records begin: an agent that stops in between reads them again when it is
- * back, rather than skipping them under the rule's mark -- which loses them
- * whenever the rule is gone by then. */
+/* Checks that a stop keeps the position of records still in flight. A rule
+ * that starts discarding everything from a container stops reading its file
+ * at once. But the records read before the rule are still on their way to a
+ * sink, under the rules they were read with. Until a sink acknowledges them,
+ * the position stays where those records begin. An agent that stops in
+ * between reads them again after the restart, instead of skipping them
+ * because of the rule's mark. Skipping them would lose them if the rule is
+ * gone by then. */
 static void test_a_stop_keeps_the_position_of_what_is_in_flight(void)
 {
     env v;
@@ -2087,10 +2143,10 @@ static void test_a_stop_keeps_the_position_of_what_is_in_flight(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
 
-    /* Down before the sink confirmed anything; back with the rule gone. What
-     * was held belonged to the sources of the watcher that went. What the
-     * rule discarded while it was in force stays discarded, and what is
-     * written from the start on is read. */
+    /* The agent stops before the sink acknowledges anything, and restarts
+     * after the rule is removed. The held records belonged to the sources of
+     * the old watcher. Lines the rule discarded while it was active stay
+     * discarded, and lines written after the start are read. */
     g_unroutable = false;
     v.nheld      = 0;
     env_restart(&v, false);
@@ -2110,11 +2166,12 @@ static void test_a_stop_keeps_the_position_of_what_is_in_flight(void)
     env_done(&v);
 }
 
-/* The rule is lifted while the file it stopped still waits on a sink for
- * what it sent before. The file is read again from where it stood when the
- * rules could deliver from it again -- not from wherever it ends once the
- * sink has caught up, which would skip everything written in between: all
- * of a sink outage's worth. What the rule discarded stays discarded. */
+/* Checks a rule removed while the file it stopped still has records in
+ * flight to a sink, sent before the rule. Reading resumes at the file's
+ * position at the moment the rules allow delivery again. It does not resume
+ * at the file's end once the sink has caught up, because that would skip
+ * every line written in between, which can be a whole sink outage. Lines the
+ * rule discarded stay discarded. */
 static void test_a_rule_lifted_in_flight_reads_what_follows(void)
 {
     env v;
@@ -2155,7 +2212,8 @@ static void test_a_rule_lifted_in_flight_reads_what_follows(void)
     CHECK(!has_message(&v, "discarded-1"));
     CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
 
-    /* And a restart now resumes where the reading is, not at a mark. */
+    /* A restart now resumes at the current read position, not at the
+     * mark. */
     ack_held(&v);
     pump(&v);
     env_restart(&v, false);
@@ -2167,8 +2225,8 @@ static void test_a_rule_lifted_in_flight_reads_what_follows(void)
     env_done(&v);
 }
 
-/* The two ways the rules stop a file: collection switched off for its
- * container, and routes that discard all of it. */
+/* The two ways the rules stop a file: collection turned off for its
+ * container, and routes that discard all of its records. */
 enum { STOP_COLLECT_OFF, STOP_UNROUTED, STOP_KINDS };
 
 static void set_stop(int kind, bool on)
@@ -2179,13 +2237,13 @@ static void set_stop(int kind, bool on)
         g_unroutable = on;
 }
 
-/* The same, with the rule still in force when the agent is back: what was
- * read before the rule is read again, once more, and nothing after it --
- * and once that is acknowledged the file is discarded as it was. The same
- * for either kind of stop; what becomes of the lines read again is the
- * routes' to say, as for any line read again after a restart: delivered
- * with collection switched off, discarded by a route that discards the
- * container. */
+/* Same as test_a_stop_keeps_the_position_of_what_is_in_flight, but the rule
+ * is still active when the agent restarts. The lines read before the rule
+ * are read once more, and nothing after them. Once those are acknowledged,
+ * the file is discarded as before. This holds for both kinds of stop. The
+ * routes decide what happens to the lines read again, as for any line read
+ * again after a restart. With collection turned off they are delivered, and
+ * a route that discards the container discards them. */
 static void test_what_a_stop_left_in_flight_is_read_again_under_the_rule(void)
 {
     for (int kind = 0; kind < STOP_KINDS; kind++) {
@@ -2229,9 +2287,10 @@ static void test_what_a_stop_left_in_flight_is_read_again_under_the_rule(void)
     }
 }
 
-/* A file that still owes, met by a start that cannot yet ask the rules about
- * it -- the pod's metadata is not in: it waits, and what it owes is read
- * once the rules can be asked, its stop kept on disk all the while. */
+/* Checks a stopped file with lines not yet delivered, found at a start
+ * before the rules can decide it because the pod's metadata has not arrived.
+ * The file is deferred. Its undelivered lines are read once the rules can
+ * decide, and its stop mark stays on disk until then. */
 static void test_what_a_stop_owes_waits_for_the_rules(void)
 {
     env v;
@@ -2257,7 +2316,8 @@ static void test_what_a_stop_owes_waits_for_the_rules(void)
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
-    /* Killed while it waits: the stop is still what is on disk. */
+    /* The agent is killed while the file is deferred. The stop mark is still
+     * on disk. */
     env_crash(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
@@ -2273,11 +2333,13 @@ static void test_what_a_stop_owes_waits_for_the_rules(void)
     env_done(&v);
 }
 
-/* A file that owes and waits for the rules at a start is in the waiting
- * table like any waiting file: deleted before the rules come -- its pod
- * deleted while the agent was down -- what it owed is counted and said, as
- * it is for a rotated file. Outside the table, it went without a count, and
- * the rules' arrival did not look at it until the next periodic scan. */
+/* Checks that a stopped file with undelivered lines, deferred at a start
+ * until the rules can decide it, is in the deferred table like any deferred
+ * file. If it is deleted before the rules can decide, for example because its
+ * pod was deleted while the agent was down, its undelivered bytes are counted
+ * and logged, as for a rotated file. A file outside the table would be
+ * dropped without a count, and the arrival of the rules would not check it
+ * until the next periodic scan. */
 static void test_a_stop_waiting_for_the_rules_counts_its_deletion(void)
 {
     env v;
@@ -2314,8 +2376,8 @@ static void test_a_stop_waiting_for_the_rules_counts_its_deletion(void)
     env_done(&v);
 }
 
-/* And with the agent killed rather than stopped, the moment the rule has
- * stopped the file: the stop is on disk before anything is done under it. */
+/* Same as above, but the agent is killed right after the rule stops the
+ * file. The stop mark is on disk before the agent acts on the stop. */
 static void test_what_a_stop_left_in_flight_survives_a_kill(void)
 {
     env v;
@@ -2348,10 +2410,11 @@ static void test_what_a_stop_left_in_flight_survives_a_kill(void)
     env_done(&v);
 }
 
-/* Lifted while what the stop left is still on its way, and killed before it
- * arrives: back up, what was owed is delivered, what the rule discarded is
- * not, and what was written once it was lifted is -- the lift is on disk as
- * much as the stop. */
+/* Checks a rule removed while the records sent before the stop are still in
+ * flight, with the agent killed before they arrive. After the restart, the
+ * undelivered records are delivered, the lines the rule discarded are not,
+ * and the lines written after the rule was removed are delivered. The removal
+ * of the rule is saved to disk, as the stop is. */
 static void test_a_lift_while_a_stop_is_owed_survives_a_kill(void)
 {
     env v;
@@ -2393,9 +2456,10 @@ static void test_a_lift_while_a_stop_is_owed_survives_a_kill(void)
     env_done(&v);
 }
 
-/* Stopped by a rule with lines read but still in hand -- refused by a full
- * queue -- and nothing in flight: those lines were read before the rule and
- * are owed as much as the ones a sink has. */
+/* Checks a file stopped by a rule while it has lines read but not yet
+ * passed on, because a full queue refused them, and nothing in flight. Those
+ * lines were read before the rule, so they must be delivered just like the
+ * lines a sink already has. */
 static void test_a_stop_with_lines_in_hand_keeps_them(void)
 {
     env v;
@@ -2433,10 +2497,10 @@ static void test_a_stop_with_lines_in_hand_keeps_them(void)
     env_done(&v);
 }
 
-/* A rule is lifted while the file it stopped cannot be opened -- the agent
- * is at its file limit. What is written from the lift on is wanted, and is
- * read once the file can be: from where the lift found it, not from wherever
- * it ends by then. */
+/* Checks a rule removed while the file it stopped cannot be opened, because
+ * the agent is at its open-file limit. Lines written after the removal must
+ * be delivered. They are read once the file can be opened, from the file's
+ * position at the removal, not from the file's end at that later time. */
 static void test_a_lift_that_cannot_open_the_file_keeps_its_place(void)
 {
     env v;
@@ -2478,8 +2542,8 @@ static void test_a_lift_that_cannot_open_the_file_keeps_its_place(void)
     env_done(&v);
 }
 
-/* The same lift, and the agent killed before it could open the file: the
- * place the lift found is on disk, and the next start reads from it. */
+/* Same as above, but the agent is killed before it can open the file. The
+ * position at the removal is on disk, and the next start reads from it. */
 static void test_a_lift_that_cannot_open_the_file_survives_a_kill(void)
 {
     env v;
@@ -2517,9 +2581,10 @@ static void test_a_lift_that_cannot_open_the_file_survives_a_kill(void)
     env_done(&v);
 }
 
-/* A file the rules let go on with is followed from where the lift found it,
- * and the agent killed before it next writes its positions finds it there:
- * what was written since -- read by nobody yet -- is read. */
+/* Checks that after a rule is removed, the file is read from its position at
+ * the removal, and that this survives a kill before the next positions write.
+ * The lines written since, which nothing has read yet, are read after the
+ * restart. */
 static void test_a_lift_survives_a_kill(void)
 {
     env v;
@@ -2554,8 +2619,9 @@ static void test_a_lift_survives_a_kill(void)
     env_done(&v);
 }
 
-/* Stopped and lifted again before the pass that closes the file: the lift
- * is the rules' last word, and what is written after it is read. */
+/* Checks a rule added and removed again before the pass that closes the
+ * file. The removal is the latest rule change, so the lines written after it
+ * are read. */
 static void test_a_lift_right_after_a_stop_is_heard(void)
 {
     env v;
@@ -2585,10 +2651,10 @@ static void test_a_lift_right_after_a_stop_is_heard(void)
     env_done(&v);
 }
 
-/* A rotated file still being read to its end is one of its container's
- * files like the live one: a rule that discards the container stops it too,
- * rather than shipping its tail -- which a restart, asking the rules before
- * draining it, would not. */
+/* Checks that a rule that discards a container also stops a rotated file
+ * that is still being read to its end. The rotated file belongs to the
+ * container like the live file. A restart applies the rules before it reads
+ * a rotated file to its end, so it would not send the tail either. */
 static void test_a_draining_rotation_stops_under_a_rule(void)
 {
     env v;
@@ -2619,10 +2685,10 @@ static void test_a_draining_rotation_stops_under_a_rule(void)
     env_done(&v);
 }
 
-/* A node's first start with start_position: end, and a file the input
- * filter keeps out then. When the filter lets it in, it starts where the
- * first start would have started it: past what was on the node before the
- * agent, and not past what was written since. */
+/* Checks a file that the input filter excludes at a node's first start with
+ * start_position: end. When the filter accepts the file, reading starts where
+ * the first start would have started it. Lines that were on the node before
+ * the agent are skipped, and lines written since are read. */
 static void test_a_file_kept_out_at_the_first_start_starts_at_its_end(void)
 {
     env v;
@@ -2651,9 +2717,10 @@ static void test_a_file_kept_out_at_the_first_start_starts_at_its_end(void)
     env_done(&v);
 }
 
-/* A file stopped with records still on their way, and rotated before the
- * agent stops: the next start finds it under its rotated name and delivers
- * what it owed from there, and nothing the rule discarded. */
+/* Checks a file stopped by a rule with records still in flight, and rotated
+ * before the agent stops. The next start finds it under its rotated name and
+ * delivers the undelivered lines from there, and none of the lines the rule
+ * discarded. */
 static void test_a_rotated_stop_delivers_what_it_owed(void)
 {
     env v;
@@ -2684,8 +2751,8 @@ static void test_a_rotated_stop_delivers_what_it_owed(void)
     CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
     CHECK(!has_message(&v, "discarded-1"));
 
-    /* Delivered, it is marked under its rotated name: a later start reads
-     * nothing of it. */
+    /* Once delivered, the file is marked as done under its rotated name, so
+     * a later start reads nothing from it. */
     ack_held(&v);
     pump(&v);
     env_restart(&v, false);
@@ -2697,11 +2764,11 @@ static void test_a_rotated_stop_delivers_what_it_owed(void)
     env_done(&v);
 }
 
-/* Lifted while what the stop left is on its way, those records acknowledged,
- * and the agent stopped before the watcher has looked at the file again:
- * what the positions file says is the lift, and what was written from it on
- * is read after the restart -- not a mark that starts the file at its end
- * as of then. */
+/* Checks a rule removed while records from before the stop are in flight.
+ * Those records are then acknowledged, and the agent stops before the
+ * watcher checks the file again. The positions file records the removal, so
+ * the lines written after it are read after the restart. The old mark does
+ * not make the file start at its end as of the restart. */
 static void test_a_lift_acknowledged_just_before_a_stop_is_kept(void)
 {
     env v;
@@ -2735,10 +2802,10 @@ static void test_a_lift_acknowledged_just_before_a_stop_is_kept(void)
     env_done(&v);
 }
 
-/* What the agent logs while a case runs, read back from its stderr. The
- * level is raised to warn and the limiter given a moment to refill, so that
- * what is counted is what the case said, not what the cases before it left
- * of the burst. */
+/* Captures what the agent logs to stderr while a test runs. capture_begin()
+ * sets the level to warn and waits 200 ms so that the log rate limiter can
+ * refill. The count then covers only this test's log lines, and is not cut
+ * short by the burst that earlier tests used up. */
 typedef struct {
     int       saved;
     char      path[64];
@@ -2766,7 +2833,7 @@ static void capture_end(stderr_capture *c)
     log_set_level(c->level);
 }
 
-/* How many lines of what was captured say `needle`. */
+/* Returns the number of captured lines that contain `needle`. */
 static int captured(const stderr_capture *c, const char *needle)
 {
     int   n = 0;
@@ -2781,8 +2848,9 @@ static int captured(const stderr_capture *c, const char *needle)
     return n;
 }
 
-/* At the file limit the agent says so once, not at every scan -- and once
- * more when it is at the limit again after it was not: that is news. */
+/* Checks that the agent logs reaching the open-file limit once, not at every
+ * scan. It logs it again when it reaches the limit again after being below
+ * it, because that is a new event. */
 static void test_the_file_limit_is_said_again_when_it_comes_back(void)
 {
     env v;
@@ -2812,8 +2880,9 @@ static void test_the_file_limit_is_said_again_when_it_comes_back(void)
     env_done(&v);
 }
 
-/* Waiting on metadata with no room left to wait, and then at the file
- * limit: two different things, each said. */
+/* Checks that two limits are both logged: no room left for files deferred
+ * until pod metadata arrives, and then the open-file limit. They are
+ * different problems, so each one is logged. */
 static void test_both_limits_are_said(void)
 {
     env v;
@@ -2839,12 +2908,13 @@ static void test_both_limits_are_said(void)
     env_done(&v);
 }
 
-/* A file the rules discard, met again while the rules cannot be asked -- the
- * control plane's word on them gone, its pod not known: it waits with its
- * mark in place, and nothing says it is read again. Lifted then, the mark
- * was replaced on disk by a position for a file that was not read, and a
- * crash left a position where the rules were discarding. Once the rules
- * deliver from it, it is read from where the wait began. */
+/* Checks a discarded file that is found again while the rules cannot decide
+ * it, because the control plane's rules are gone and the pod is unknown. The
+ * file is deferred with its mark kept on disk, and nothing logs that it is
+ * read again. If the mark were removed at this point, the positions file
+ * would hold a position for a file that was not read, and a crash would leave
+ * a position where the rules were discarding. Once the rules allow delivery,
+ * the file is read from where the deferral began. */
 static void test_a_discarded_file_waits_with_its_mark(void)
 {
     env v;
@@ -2885,9 +2955,9 @@ static void test_a_discarded_file_waits_with_its_mark(void)
     env_done(&v);
 }
 
-/* The input filter turns a file away in the middle of a line. Turned away
- * is paused, not discarded: when the filter lets it back in, the line is
- * read whole, once -- not its head now and its tail never. */
+/* Checks a file that the input filter excludes in the middle of a line. An
+ * excluded file is paused, not discarded. When the filter accepts it again,
+ * the line is read whole and once, not its head now and its tail never. */
 static void test_a_filter_stop_mid_line_keeps_the_line_whole(void)
 {
     env v;
@@ -2920,9 +2990,9 @@ static void test_a_filter_stop_mid_line_keeps_the_line_whole(void)
     env_done(&v);
 }
 
-/* The same for a record the runtime split: its first part read, the filter
- * turns the file away, and the record arrives whole when it is let back in,
- * rather than as two. */
+/* Same as above, for a record the runtime split. After its first part is
+ * read, the filter excludes the file. When the filter accepts it again, the
+ * record arrives whole, not as two records. */
 static void test_a_filter_stop_inside_a_split_record_keeps_it_whole(void)
 {
     env v;
@@ -2955,12 +3025,13 @@ static void test_a_filter_stop_inside_a_split_record_keeps_it_whole(void)
     env_done(&v);
 }
 
-/* A line longer than max_line_bytes is cut: its head ships as a record and
- * the rest is discarded up to its newline. The record ends where the cut was
- * made, so its acknowledgement alone leaves the position in the middle of
- * the line -- and when the line is the last thing in the file, nothing else
- * moves it. The discarded rest is settled when its newline arrives, so the
- * position a restart resumes from is the start of whatever comes next. */
+/* Checks that the discarded rest of a long line moves the position. A line
+ * longer than max_line_bytes is cut. Its head is sent as a record, and the
+ * rest is discarded up to its newline. The record ends at the cut, so its
+ * acknowledgement alone leaves the position in the middle of the line. When
+ * the line is the last one in the file, nothing else moves the position. So
+ * the discarded rest is acknowledged when its newline arrives, and a restart
+ * resumes at the start of the next line. */
 static void test_the_discarded_rest_of_a_long_line_is_settled(void)
 {
     env v;
@@ -2989,7 +3060,7 @@ static void test_the_discarded_rest_of_a_long_line_is_settled(void)
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
     CHECK_U64(off, (uint64_t)st.st_size);
 
-    /* And a restart reads nothing of it again. */
+    /* A restart does not read the line again. */
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
@@ -2997,7 +3068,8 @@ static void test_the_discarded_rest_of_a_long_line_is_settled(void)
     env_done(&v);
 }
 
-/* Descriptors this process holds: what tells a file closed from one held. */
+/* Returns the number of open descriptors of this process, so that a test can
+ * tell whether a file was closed. */
 static int open_fds(void)
 {
     DIR *d = opendir("/proc/self/fd");
@@ -3010,11 +3082,12 @@ static int open_fds(void)
     return n;
 }
 
-/* A rotated file is closed once it has been read to its end and left alone
- * for the linger, while a sink can still be holding its last records. The
- * periodic checkpoint then asks the closed file whether anything is still
- * owed on it, and the answer must come from what was read and not yet
- * acknowledged -- not from a descriptor that is no longer there. */
+/* Checks the position of a closed rotated file whose last records are not
+ * yet acknowledged. A rotated file is closed once it is read to its end and
+ * unchanged for the linger time, while a sink may still hold its last
+ * records. The periodic checkpoint then checks whether the closed file has
+ * records not yet acknowledged. The result must come from the records read
+ * and not yet acknowledged, not from a descriptor that no longer exists. */
 static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
 {
     env v;
@@ -3040,8 +3113,8 @@ static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* Read to its end, past the linger, and closed -- with three records
-     * still in the sink's hands. */
+    /* The file is read to its end and closed after the linger time, while the
+     * sink still holds three records. */
     for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
         pump(&v);
     CHECK(open_fds() < with_it_open);
@@ -3049,10 +3122,11 @@ static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
     watcher_checkpoint(v.w);
     uint64_t off = 0;
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
-    CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
+    CHECK_U64(off, end); /* kept at the last byte a sink acknowledged */
 
-    /* Acknowledged. The position stays, at the end it was drained to, and is
-     * collected with the file rather than dropped on the drain. */
+    /* After the acknowledgement, the position stays at the end the file was
+     * read to. The cleanup removes it with the file, not when reading
+     * ends. */
     ack_held(&v);
     pump(&v);
     watcher_checkpoint(v.w);
@@ -3064,13 +3138,13 @@ static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
     env_done(&v);
 }
 
-/* A rotated file that cannot be read is not held. A file still being written
- * is asked again when it next changes; one that has been rotated away never
- * changes again, so a read that fails on it leaves it neither read nor at
- * its end -- open, its bytes on disk and its slot taken, for the life of the
- * process. It is closed instead, at the position it was read to: and being
- * still on the node, with that position, it is found again at a later look
- * and read on through a descriptor of its own. */
+/* Checks that a rotated file that cannot be read is not kept open. A file
+ * still being written is read again when it next changes. A rotated file
+ * never changes again, so after a failed read it would be neither read nor
+ * at its end. It would stay open, with its bytes on disk and its slot in use,
+ * for the life of the process. Instead it is closed at the position it was
+ * read to. Because it is still on the node with that position, a later scan
+ * finds it again and reads on through a new descriptor. */
 static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
 {
     env v;
@@ -3094,8 +3168,8 @@ static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
     CHECK(rename(v.log, rotated) == 0);
     append_lines(rotated, "late", 1, 3);
 
-    /* From here the descriptor answers every read with an error, as a
-     * directory's does. */
+    /* From here on every read of the descriptor fails, as a read of a
+     * directory does. */
     int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(dir >= 0 && dup2(dir, v.last_src->fd) == v.last_src->fd);
     close(dir);
@@ -3115,9 +3189,10 @@ static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
     env_done(&v);
 }
 
-/* The same, deleted: closed with what it held past the failure, which no
- * later look can find, and that is counted with what was let go of deleted
- * files unread -- not only said in a line about the read. */
+/* Same as above, but the file is also deleted. It is closed with bytes left
+ * past the failed read, and no later scan can find them. Those bytes are
+ * counted in logagent_deleted_bytes_abandoned_total, not only reported in the
+ * log line about the read error. */
 static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
 {
     env v;
@@ -3141,7 +3216,8 @@ static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
     CHECK(rename(v.log, rotated) == 0);
     uint64_t size = append_lines(rotated, "late", 1, 3);
 
-    /* From here every read fails, and fstat still says what the file is. */
+    /* From here on every read fails, but fstat still describes the same
+     * file. */
     int wfd = open(rotated, O_WRONLY | O_CLOEXEC);
     CHECK(wfd >= 0 && dup2(wfd, v.last_src->fd) == v.last_src->fd);
     close(wfd);
@@ -3159,10 +3235,11 @@ static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
     env_done(&v);
 }
 
-/* A rotated file whose reads fail is closed once quiet, still on the node,
- * for a later scan to find and read on through a descriptor of its own.
- * Deleted before that scan, the bytes past the failure go with it: the scan
- * that does not find it says so and counts them, once. */
+/* A rotated file whose reads fail is closed once it is idle, while it is
+ * still on the node, so that a later scan can find it and read on through a
+ * new descriptor. Checks the case where the file is deleted before that
+ * scan. The bytes past the failure are lost with it. The scan that does not
+ * find the file logs this and counts those bytes, once. */
 static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
 {
     env v;
@@ -3209,9 +3286,9 @@ static void test_a_closed_file_deleted_before_it_is_found_again_counts(void)
     env_done(&v);
 }
 
-/* The same file found again by a scan, under the rotated name it has now:
- * not deleted, and not counted -- it is read on through a descriptor of its
- * own, to its end, and its deletion afterwards loses nothing. */
+/* Same as above, but a scan finds the file again under its rotated name
+ * before it is deleted. Nothing is counted. The file is read to its end
+ * through a new descriptor, so deleting it afterwards loses nothing. */
 static void test_a_closed_file_found_again_under_its_rotated_name_is_not_counted(void)
 {
     env v;
@@ -3263,10 +3340,10 @@ static void test_a_closed_file_found_again_under_its_rotated_name_is_not_counted
     env_done(&v);
 }
 
-/* A rotated file read to its end, then written to by a writer that still
- * held it -- the event saying so not read yet when the linger runs out, on
- * a node whose loop is busy: what it holds past the position is read before
- * it is closed, not closed over. */
+/* Checks a rotated file that is read to its end and then written by a writer
+ * that still has it open. On a busy node, the inotify event for that write
+ * may not be read yet when the linger time ends. The new bytes past the
+ * position are read before the file is closed, not lost. */
 static void test_a_quiet_rotated_file_is_read_to_its_end_before_it_is_closed(void)
 {
     env v;
@@ -3287,19 +3364,20 @@ static void test_a_quiet_rotated_file_is_read_to_its_end_before_it_is_closed(voi
     CHECK_U64((uint64_t)v.n, 3);
 
     append_lines(rotated, "late", 1, 3);
-    mono_advance(400); /* past the linger */
+    mono_advance(400); /* past the linger time */
     for (int i = 0; i < 20; i++)
-        while (watcher_work(v.w)) /* the loop not run: no event read */
+        while (watcher_work(v.w)) /* no event is read without the loop */
             ;
     CHECK_U64((uint64_t)v.n, 6);
     CHECK(has_message(&v, "late-3"));
     env_done(&v);
 }
 
-/* An earlier instance's file whose reads fail, deleted, and closed before
- * the event saying so is read -- inotify held on a busy node: it is a
- * deleted file all the same, and what it held past the failure is counted.
- * Only a file the scan had retired was asked whether it was deleted. */
+/* Checks a file of an earlier container instance whose reads fail, and which
+ * is deleted and closed before the inotify event for the deletion is read, as
+ * on a busy node. The file still counts as deleted, and the bytes past the
+ * failed read are counted. The check for deletion covers finished files as
+ * well as files the scan retired. */
 static void test_a_finished_file_deleted_unannounced_counts_what_it_held(void)
 {
     env v;
@@ -3329,24 +3407,24 @@ static void test_a_finished_file_deleted_unannounced_counts_what_it_held(void)
     pass(&v);
     CHECK(old->finished);
     CHECK(old->read_failed);
-    int with_it_open = open_fds(); /* its own and the next instance's */
+    int with_it_open = open_fds(); /* this file's and the next instance's */
 
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
     CHECK(unlink(v.log) == 0);
-    mono_advance(400); /* past the linger */
+    mono_advance(400); /* past the linger time */
     for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
-        while (watcher_work(v.w)) /* the loop not run: no event read */
+        while (watcher_work(v.w)) /* no event is read without the loop */
             ;
     CHECK(open_fds() < with_it_open);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
     env_done(&v);
 }
 
-/* A file still being written whose reads fail -- a disk answering with
- * errors -- is tried again when it changes, and at every scan, which is what
- * notices that it can be read again when nothing more is written to it. Not
- * at every pass of the loop: that tried it, and said so, as often as the
- * loop turned for whatever else, for as long as the error lasted. */
+/* Checks that a live file whose reads fail, for example because the disk
+ * returns errors, is read again when it changes and at every scan. The scan
+ * detects that the file can be read again when nothing more is written to
+ * it. The file is not read again at every loop pass, because that would
+ * retry and log the error on every pass, for as long as the error lasts. */
 static void test_a_live_file_that_cannot_be_read_is_tried_when_it_changes(void)
 {
     env v;
@@ -3366,8 +3444,8 @@ static void test_a_live_file_that_cannot_be_read_is_tried_when_it_changes(void)
     int real = dup(fd);
     CHECK(real >= 0);
 
-    /* From here the descriptor answers every read with an error, as a
-     * directory's does. */
+    /* From here on every read of the descriptor fails, as a read of a
+     * directory does. */
     int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(dir >= 0 && dup2(dir, fd) == fd);
     close(dir);
@@ -3381,8 +3459,8 @@ static void test_a_live_file_that_cannot_be_read_is_tried_when_it_changes(void)
         pass(&v);
     CHECK_U64(rendered_total("logagent_read_errors_total") - before, tried);
 
-    /* It can be read again, and nothing more is written: the scan finds
-     * there is more than was read. */
+    /* The file can be read again and nothing more is written. The scan
+     * finds that the file holds more than was read. */
     CHECK(real >= 0 && dup2(real, fd) == fd);
     close(real);
     watcher_scan(v.w);
@@ -3392,13 +3470,13 @@ static void test_a_live_file_that_cannot_be_read_is_tried_when_it_changes(void)
     env_done(&v);
 }
 
-/* ------------------------------------------------------- no position at all -- */
+/* -------------------------------------- files without a saved position -- */
 
-/* An inode nobody has a position for, on a node that has been collected
- * before, is either a new container or one we were reading when we were
- * killed. Both are read from the start -- the opposite trade to the shrink
- * above, and for the opposite reason: nothing here says these bytes went
- * anywhere. */
+/* Checks that an inode without a position, on a node where the agent ran
+ * before, is read from the start. The file is either a new container or one
+ * the agent was reading when it was killed. In both cases nothing shows that
+ * these bytes were delivered. This is the opposite choice to the shrink case
+ * above, for the opposite reason. */
 static void test_unknown_inode_after_a_crash_reads_from_zero(void)
 {
     env v;
@@ -3407,7 +3485,7 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
     append_lines(v.log, "old", 1, 10);
     record_nothing(&v);
 
-    env_open(&v, true); /* start_at_end, and it does not apply */
+    env_open(&v, true); /* start_at_end does not apply here */
     pump(&v);
 
     CHECK_U64((uint64_t)v.n, 10);
@@ -3417,12 +3495,13 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
     env_done(&v);
 }
 
-/* A rotated file a sink has not confirmed is held by its source after it is
- * read and closed, and the kubelet compresses it meanwhile. Its position
- * stays where it is for as long as the sink has those lines: moved to the
- * copy by the collection, the copy would be read from there in this run and
- * the lines sent twice. It goes once they are confirmed, the copy holding
- * nothing past it. */
+/* Checks a rotated file whose last lines a sink has not yet acknowledged. Its
+ * source keeps the position after the file is read and closed, and the
+ * kubelet compresses the file meanwhile. The position stays as long as the
+ * sink holds those lines. If the cleanup moved it to the compressed copy,
+ * this run would read the copy from there and send the lines twice. The
+ * position is removed once the lines are acknowledged, because the copy then
+ * holds nothing past it. */
 static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
 {
     env v;
@@ -3447,7 +3526,8 @@ static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* Quiet past its linger: closed, with the late lines still unconfirmed. */
+    /* Idle past the linger time, the file is closed while the late lines are
+     * still unacknowledged. */
     struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
     nanosleep(&pause, nullptr);
     pump(&v);
@@ -3456,8 +3536,8 @@ static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
     CHECK_U64(off, end);
 
-    /* Compressed, and a collection: the position is the closed file's
-     * still, and the copy is not read beside it. */
+    /* After compression and a cleanup, the position still belongs to the
+     * closed file, and the copy is not read as well. */
     compress_away(rotated);
     checkpoint_gc(v.cp, v.pods);
     off = 0;
@@ -3468,7 +3548,8 @@ static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* Confirmed: nothing of the file is anybody's, and the position goes. */
+    /* Once the lines are acknowledged, nothing of the file is pending, and
+     * the position is removed. */
     ack_held(&v);
     pump(&v);
     watcher_checkpoint(v.w);
@@ -3483,11 +3564,12 @@ static void test_a_closed_files_position_stays_while_a_sink_has_its_lines(void)
     env_done(&v);
 }
 
-/* A rotated file the agent is behind on is read through its descriptor
- * after the kubelet has compressed it and removed it. Its position stays on
- * the record while anything of it is not delivered: killed then, the next
- * start finds the file gone, the copy beside where it was, and reads from
- * the position on out of the copy. */
+/* Checks a rotated file that the agent is behind on. The agent reads it
+ * through its open descriptor after the kubelet has compressed and removed
+ * it. Its position stays in the positions file while any of its lines are not
+ * delivered. If the agent is killed then, the next start finds the file gone
+ * and the compressed copy in its place, and reads the copy from the position
+ * on. */
 static void test_a_deleted_files_position_stays_while_it_owes(void)
 {
     env v;
@@ -3503,8 +3585,9 @@ static void test_a_deleted_files_position_stays_while_it_owes(void)
     uint64_t born = path_birth_ns(v.log);
     watcher_checkpoint(v.w);
 
-    /* Rotated, three more lines behind the rename, and a sink that takes
-     * them without confirming: open, and owing. */
+    /* The file is rotated, three more lines are written after the rename,
+     * and the sink takes them without acknowledging. The file is open with
+     * lines not yet delivered. */
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
     CHECK(rename(v.log, rotated) == 0);
@@ -3514,8 +3597,8 @@ static void test_a_deleted_files_position_stays_while_it_owes(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* The next rotation: compressed and removed. The positions written
-     * after that still say where the file is delivered to. */
+    /* At the next rotation the file is compressed and removed. The positions
+     * written after that still hold the file's delivered position. */
     compress_away(rotated);
     pump(&v);
     watcher_checkpoint(v.w);
@@ -3523,8 +3606,8 @@ static void test_a_deleted_files_position_stays_while_it_owes(void)
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, rotated, &off));
     CHECK_U64(off, end);
 
-    /* Killed. The start reads the late lines again, out of the copy, and
-     * nothing that was confirmed. */
+    /* The agent is killed. The start reads the late lines again from the
+     * copy, and none of the acknowledged lines. */
     v.hold = false;
     env_crash_and_start(&v);
     watcher_scan(v.w);
@@ -3534,14 +3617,15 @@ static void test_a_deleted_files_position_stays_while_it_owes(void)
     CHECK_U64((uint64_t)count_message(&v, "late-3"), 2);
     CHECK_U64((uint64_t)count_message(&v, "old-5"), 1);
 
-    /* Delivered, the file owes nothing, and its position has no reader. */
+    /* All lines are delivered now, and no source reads from the position. */
     env_done(&v);
 }
 
-/* Once everything of a deleted file is confirmed its position goes at the
- * next write, not at the next collection: nothing can read from it again,
- * and a node whose pods come and go would carry every pod that went in the
- * last minute through each write of its positions. */
+/* Checks that once every line of a deleted file is acknowledged, its
+ * position is removed at the next positions write, not at the next cleanup.
+ * Nothing can read from the file again. On a node where pods come and go,
+ * waiting for the cleanup would keep every pod deleted in the last minute in
+ * each write of the positions file. */
 static void test_a_deleted_files_position_goes_once_it_is_delivered(void)
 {
     env v;
@@ -3578,12 +3662,13 @@ static void test_a_deleted_files_position_goes_once_it_is_delivered(void)
     env_done(&v);
 }
 
-/* A compressed copy is read through a file of the agent's own that has no
- * name. Its position is the copy's, and stays on the record while the copy
- * is read: a start that comes before the copy is delivered reads the rest of
- * it, where one whose position went with the first write would never open
- * the copy again. The nameless file is not a deleted log, and is not let go
- * as one. */
+/* Checks the position of a compressed copy while the copy is read. The agent
+ * reads a compressed copy through a file of its own that has no name. The
+ * position belongs to the copy and stays in the positions file while the
+ * copy is read. So a start before the copy is delivered reads the rest of it.
+ * If the position were removed at the first write, the next start would never
+ * open the copy again. The nameless file is not a deleted log and is not
+ * dropped as one. */
 static void test_a_compressed_copys_position_stays_while_it_is_read(void)
 {
     env v;
@@ -3612,7 +3697,7 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     watcher_checkpoint(v.w);
 
     /* The first start opens the copy, and a sink takes its lines without
-     * confirming them. */
+     * acknowledging them. */
     env_crash_and_start(&v);
     v.hold = true;
     watcher_scan(v.w);
@@ -3630,7 +3715,8 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     watcher_sample_gauges(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_held"), 0);
 
-    /* Killed again before a sink confirmed any of it: read again. */
+    /* The agent is killed again before a sink acknowledges any of the
+     * lines, so they are read again. */
     v.hold = false;
     env_crash_and_start(&v);
     watcher_scan(v.w);
@@ -3639,8 +3725,9 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     CHECK_U64((uint64_t)count_message(&v, "late-3"), 3);
     CHECK_U64((uint64_t)count_message(&v, "old-5"), 1);
 
-    /* Delivered, and closed once it has been quiet: a copy no position
-     * names owes nothing, and a third start reads nothing. */
+    /* The lines are delivered, and the copy is closed once it is idle. No
+     * position names the copy, so nothing is pending, and a third start reads
+     * nothing. */
     struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
     nanosleep(&pause, nullptr);
     pump(&v);
@@ -3655,10 +3742,11 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     env_done(&v);
 }
 
-/* The tree of the cases about a compressed copy that is longer than a sink
- * takes at once: five lines delivered, then a hundred behind a rotation that
- * no sink confirmed, the file compressed and removed, the agent killed and
- * started. `late-1` is the first line the copy owes. */
+/* Sets up the tests of a compressed copy that holds more than a sink takes at
+ * once. Five lines are delivered. Then a hundred lines are written after a
+ * rotation, and no sink acknowledges them. The file is compressed and
+ * removed, and the agent is killed and started. `late-1` is the first
+ * undelivered line in the copy. */
 static void start_on_a_long_copy(env *v)
 {
     append_lines(v->log, "old", 1, 5);
@@ -3681,11 +3769,10 @@ static void start_on_a_long_copy(env *v)
     v->n = 0;
 }
 
-/* What a compressed copy decodes into is a file of the agent's own, with no
- * name: it is not a log the kubelet deleted, is not counted as one, and is
- * not let go as one when the deleted files held come to more than
- * input.max_deleted_bytes -- the copy is on the node, and what was not read
- * of it is read. */
+/* Checks that the agent's nameless file for a decoded compressed copy is not
+ * treated as a log the kubelet deleted. It is not counted as one, and it is
+ * not dropped when the deleted files held open exceed input.max_deleted_bytes.
+ * The copy is still on the node, and its unread lines are read. */
 static void test_a_copy_is_not_a_deleted_log(void)
 {
     env v;
@@ -3694,8 +3781,8 @@ static void test_a_copy_is_not_a_deleted_log(void)
     v.max_deleted_bytes = 64; /* far less than the copy holds */
     start_on_a_long_copy(&v);
 
-    /* The sink takes what a file may have out at once, and confirms none
-     * of it: the copy is open, with lines not read yet. */
+    /* The sink takes as many records as one file may have in flight, and
+     * acknowledges none. The copy is open, with lines not read yet. */
     v.hold = true;
     watcher_scan(v.w);
     pump(&v);
@@ -3715,11 +3802,11 @@ static void test_a_copy_is_not_a_deleted_log(void)
     env_done(&v);
 }
 
-/* A copy whose reading fails part of the way is closed at the position it
- * was read to, like a rotated file that cannot be read -- and like one that
- * is still on the node, which the copy is: its position stays, a later look
- * opens the copy again, and the rest is read. Nothing of it is counted as a
- * deleted file's. */
+/* Checks a compressed copy whose reads fail part of the way. Like a rotated
+ * file that cannot be read, it is closed at the position it was read to. The
+ * copy is still on the node, so its position stays, a later scan opens the
+ * copy again, and the rest is read. None of it is counted as bytes of a
+ * deleted file. */
 static void test_a_copy_that_cannot_be_read_is_read_again(void)
 {
     env v;
@@ -3738,8 +3825,8 @@ static void test_a_copy_that_cannot_be_read_is_read_again(void)
         return;
     }
 
-    /* From here the descriptor answers every read with an error, and has no
-     * name: a directory that was removed. */
+    /* From here on every read of the descriptor fails, and the descriptor has
+     * no name, because it is a removed directory. */
     char gone[400];
     snprintf(gone, sizeof(gone), "%s/gone", v.root);
     CHECK(mkdir(gone, 0o755) == 0);
@@ -3761,13 +3848,14 @@ static void test_a_copy_that_cannot_be_read_is_read_again(void)
     env_done(&v);
 }
 
-/* A file closed with lines a sink has not confirmed keeps its place among
- * the files until they are. Its number does not: that is free from the
- * moment the kubelet removes the file, and at a log rotated every few
- * seconds the next file of the container is handed it. That file is another
- * one, born later, and is read: taken for the closed one it would wait
- * unread for the sink, be rotated and compressed in its turn, and never be
- * opened at all. */
+/* Checks that a closed file is not confused with the next file that gets its
+ * inode number. A file closed with lines a sink has not acknowledged keeps
+ * its source until they are acknowledged. Its inode number is free from the
+ * moment the kubelet removes the file, and with a log rotated every few
+ * seconds, the container's next file gets it. That file is a different file,
+ * born later, and it is read. If it were taken for the closed file, it would
+ * stay unread until the sink acknowledged, would be rotated and compressed in
+ * turn, and would never be opened. */
 static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
 {
     env v;
@@ -3795,7 +3883,8 @@ static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
     pump(&v);
     watcher_checkpoint(v.w);
 
-    /* Removed, and the container's next log has its number. */
+    /* The file is removed, and the container's next log gets its inode
+     * number. */
     CHECK(unlink(rotated) == 0);
     if (!path_birth_ns(v.pods) || !make_with_number(v.log, st.st_ino)) {
         printf("  (skipped: no birth times here, or the number was not handed out again)\n");
@@ -3806,12 +3895,13 @@ static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
     append_lines(v.log, "new", 1, 3);
     watcher_scan(v.w);
     pump(&v);
-    /* Not before the lines of the file before it: a container's files go
-     * out in the order they were written. */
+    /* The new file is not read before the previous file's lines are
+     * acknowledged, because a container's files are sent in the order they
+     * were written. */
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* It rotates in its turn, a third file takes the name, and the kubelet
-     * removes the second. */
+    /* The second file rotates in turn, a third file takes the name, and the
+     * kubelet removes the second file. */
     char rotated2[400];
     snprintf(rotated2, sizeof(rotated2), "%s.20260821-120010", v.log);
     CHECK(rename(v.log, rotated2) == 0);
@@ -3823,7 +3913,8 @@ static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* The sink confirms: each file's lines, once, in the files' order. */
+    /* The sink acknowledges. Each file's lines are read once, in the order of
+     * the files. */
     ack_held(&v);
     pump(&v);
     watcher_scan(v.w);
@@ -3837,14 +3928,14 @@ static void test_a_closed_file_is_not_the_next_file_of_its_number(void)
     env_done(&v);
 }
 
-/* A file nothing was read of yet -- it waits behind an earlier file of its
- * container, whose lines a sink has not confirmed -- has a position with
- * nothing in it to tell the file by: no byte read, no guard. When it rotates,
- * the scan that finds it under its rotated name writes that name down, and
- * the name is what a start goes by to find the kubelet's compressed copy of
- * it among the container's others: killed after the kubelet compressed both
- * files, the start reads each from its copy, in order, and the live file
- * after them. */
+/* Checks a file that has not been read yet, because an earlier file of its
+ * container has lines a sink has not acknowledged. The file's position holds
+ * nothing that identifies the file: no byte read and no guard. When the file
+ * rotates, the scan that finds it under its rotated name saves that name. A
+ * start uses the name to find the kubelet's compressed copy of this file
+ * among the container's other copies. If the agent is killed after the
+ * kubelet compressed both files, the start reads each file from its copy, in
+ * order, and then the live file. */
 static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
 {
     env v;
@@ -3857,7 +3948,8 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
 
-    /* The first file rotates; the second waits behind its three lines. */
+    /* The first file rotates. The second file is not read until the first
+     * file's three lines are acknowledged. */
     char one[400], two[400];
     snprintf(one, sizeof(one), "%s.20260821-120000", v.log);
     snprintf(two, sizeof(two), "%s.20260821-120010", v.log);
@@ -3879,8 +3971,9 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     if (fd >= 0)
         close(fd);
 
-    /* The second rotates as well, unread, and a third takes the name: its
-     * position is at its rotated name from the scan that saw it there. */
+    /* The second file also rotates, unread, and a third file takes the name.
+     * The scan that finds the second file under its rotated name moves its
+     * position to that name. */
     CHECK(rename(v.log, two) == 0);
     append_lines(v.log, "third", 1, 2);
     watcher_scan(v.w);
@@ -3889,8 +3982,8 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, two, &off));
     CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, born, v.log, &off));
 
-    /* The kubelet compresses both, the positions are written, and the agent
-     * is killed. */
+    /* The kubelet compresses both files, the positions are written, and the
+     * agent is killed. */
     compress_away(one);
     compress_away(two);
     pump(&v);
@@ -3910,11 +4003,12 @@ static void test_a_file_not_read_yet_is_found_in_its_copy_by_its_name(void)
     env_done(&v);
 }
 
-/* A start whose first scan could not list a container's directory, or the
- * tree, judges the copies in it at the scan that first can, as that first
- * scan would have: one no position names, of a rotation compressed while no
- * agent ran, is read whole, before the file after it -- and not left to the
- * next start, by when the kubelet has deleted it. */
+/* Checks a start whose first scan cannot list a container's directory, or the
+ * whole tree. The first scan that can list it handles the compressed copies
+ * there as the first scan would have. A copy that no position names, from a
+ * rotation compressed while no agent ran, is read whole, before the file
+ * after it. It is not left to the next start, because by then the kubelet
+ * may have deleted it. */
 static void copies_judged_when_listed(bool tree)
 {
     env v;
@@ -3928,7 +4022,7 @@ static void copies_judged_when_listed(bool tree)
     watcher_free(v.w);
     checkpoint_close(v.cp);
 
-    /* While no agent ran: a container that rotated once, the rotation
+    /* While no agent ran, a container rotated once and the rotated file was
      * compressed. */
     char side[320], side_dir[320], rotated[352];
     make_log(&v, "side", side, sizeof(side));
@@ -3938,8 +4032,8 @@ static void copies_judged_when_listed(bool tree)
     compress_away(rotated);
     append_lines(side, "live", 1, 2);
 
-    /* The start's first scan may not list that directory: made as somebody
-     * else, as the suite runs as root. */
+    /* The start's first scan cannot list that directory. The suite runs as
+     * root, so the watcher is created as another user. */
     v.n  = 0;
     v.cp = checkpoint_open(v.positions);
     CHECK(v.cp != nullptr);
@@ -3974,11 +4068,12 @@ static void test_copies_a_first_scan_could_not_list_are_judged_when_it_can(void)
     copies_judged_when_listed(true);
 }
 
-/* A start after a long outage finds many copies no position names: what
- * they decode into beside the positions is kept within
- * input.max_deleted_bytes, with one read whatever its size -- here, one at
- * a time -- and the others wait on the node, compressed, until there is
- * room, then are read in their turn. */
+/* Checks a start after a long outage that finds many compressed copies that
+ * no position names. The decompressed data, stored next to the positions
+ * file, is kept within input.max_deleted_bytes. One copy is always read,
+ * regardless of its size, so here the copies are read one at a time. The other
+ * copies stay compressed on the node until there is room, and are then read
+ * in turn. */
 static void test_copies_decompressed_at_a_start_stay_within_the_budget(void)
 {
     env v;
@@ -4028,11 +4123,12 @@ static void test_copies_decompressed_at_a_start_stay_within_the_budget(void)
     env_done(&v);
 }
 
-/* A copy that cannot be decompressed -- no room beside the positions, or,
- * here, no permission to write there -- is tried again once a minute, not
- * at every scan, and is counted unreadable under why meanwhile; once it
- * can be, it is read. The container's file after it is read in the
- * meantime: its lines do not wait on the agent's disk. */
+/* Checks a compressed copy that cannot be decompressed, because there is no
+ * room next to the positions file or, as here, no permission to write there.
+ * The agent tries again once a minute, not at every scan, and counts the copy
+ * in logagent_files_unreadable under its cause meanwhile. Once decompression
+ * works, the copy is read. The container's next file is read in the
+ * meantime, so a problem with the agent's disk does not delay its lines. */
 static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
 {
     env v;
@@ -4060,7 +4156,8 @@ static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
         "permission");
     uint64_t refused_before = metric_get(refused);
 
-    /* Made as somebody else, who may not write beside the positions. */
+    /* Create the watcher as another user, who cannot write next to the
+     * positions file. */
     v.n  = 0;
     v.cp = checkpoint_open(v.positions);
     CHECK(v.cp != nullptr);
@@ -4085,7 +4182,7 @@ static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
 
-    /* A minute on, and room for it. */
+    /* A minute later, with permission to write. */
     mono_advance(60000);
     watcher_scan(v.w);
     pump(&v);
@@ -4099,14 +4196,13 @@ static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
     env_done(&v);
 }
 
-/* The kubelet compresses a rotation between a start's collection of the
- * positions and its first look at the files: the collection found the
- * rotation's file and kept its entry at the plain name, and the look finds
- * only the copy. The entry follows its file into the copy then, as the
- * collection would have had the kubelet been a moment sooner: what was
- * read of the file before the stop is not read again, and what was not is
- * read once -- also when the collection that runs once a minute looks
- * again. */
+/* Checks a rotated file that the kubelet compresses between a start's cleanup
+ * of the positions and its first scan. The cleanup found the rotated file and
+ * kept its entry under the uncompressed name, and the scan finds only the
+ * compressed copy. The scan then moves the entry to the copy, as the cleanup
+ * would have done if the kubelet had been a moment sooner. Lines read before
+ * the stop are not read again, and lines not read are read once. This also
+ * holds when the cleanup, which runs once a minute, checks again. */
 static void test_a_rotation_compressed_as_a_start_looks_is_read_once(void)
 {
     env v;
@@ -4119,7 +4215,7 @@ static void test_a_rotation_compressed_as_a_start_looks_is_read_once(void)
     CHECK_U64((uint64_t)v.n, 3);
     watcher_checkpoint(v.w);
 
-    /* The file grows and rotates, and the agent is killed before it looks. */
+    /* The file grows and rotates, and the agent is killed before it scans. */
     append_lines(v.log, "old", 4, 6);
     char one[400];
     snprintf(one, sizeof(one), "%s.20261216-100000", v.log);
@@ -4133,7 +4229,7 @@ static void test_a_rotation_compressed_as_a_start_looks_is_read_once(void)
     CHECK(v.cp != nullptr);
     checkpoint_gc(v.cp, v.pods);
     checkpoint_owe_later_copies(v.cp);
-    /* Now, before the first look. */
+    /* The kubelet compresses the file now, before the first scan. */
     compress_away(one);
     watcher_config cfg = env_cfg(&v, false);
     v.w                = watcher_new(v.loop, &cfg, v.cp, collect, &v);
@@ -4156,9 +4252,10 @@ static void test_a_rotation_compressed_as_a_start_looks_is_read_once(void)
     env_done(&v);
 }
 
-/* A position made before anything was read of its file has no guard, and
- * takes one at the first write after something was -- also when the file
- * has rotated by then, and its position is only moved from there on. */
+/* Checks that a position created before anything was read from its file gets
+ * a guard at the first positions write after something is read. This also
+ * holds when the file has rotated by then and its position is only moved
+ * from there on. */
 static void test_a_rotated_files_position_takes_its_guard(void)
 {
     env v;
@@ -4168,7 +4265,7 @@ static void test_a_rotated_files_position_takes_its_guard(void)
     env_open(&v, false);
     append_lines(v.log, "old", 1, 5);
     watcher_scan(v.w);
-    watcher_checkpoint(v.w); /* found, and nothing read of it yet */
+    watcher_checkpoint(v.w); /* found, but nothing read yet */
     struct stat st;
     CHECK(stat(v.log, &st) == 0);
     uint64_t born = path_birth_ns(v.log);
@@ -4193,8 +4290,9 @@ static void test_a_rotated_files_position_takes_its_guard(void)
     if (fd >= 0)
         close(fd);
 
-    /* The next file's is taken while it is at the log's own name, and goes
-     * with the position to the rotated name the next look finds it under. */
+    /* The next file's guard is taken while the file has the log's name. It
+     * moves with the position to the rotated name that the next scan
+     * finds. */
     append_lines(v.log, "new", 1, 5);
     watcher_scan(v.w);
     pump(&v);
@@ -4210,7 +4308,7 @@ static void test_a_rotated_files_position_takes_its_guard(void)
     pump(&v);
     watcher_checkpoint(v.w);
 
-    /* Both are on disk, by the names the positions have now. */
+    /* Both guards are on disk, under the current names of the positions. */
     env_crash(&v, false);
     fd = open(rotated, O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -4230,11 +4328,11 @@ static void test_a_rotated_files_position_takes_its_guard(void)
     env_done(&v);
 }
 
-/* A deleted file let go while a sink has lines of it: what was not read of
- * it is counted there. Its position stays for the lines the sink has, as the
- * position of a file no longer than what was read of it -- so a start after
- * a kill, finding the file in no copy, counts those lines' bytes and not the
- * rest a second time. */
+/* Checks a deleted file that the agent closes while a sink still holds some
+ * of its lines. The unread bytes are counted at that point. The position
+ * stays for the lines the sink holds, as if the file ended where reading
+ * stopped. So a start after a kill, which finds no copy of the file, counts
+ * the bytes of those lines and does not count the rest a second time. */
 static void test_what_is_let_go_is_counted_once(void)
 {
     env v;
@@ -4248,8 +4346,9 @@ static void test_what_is_let_go_is_counted_once(void)
     pump(&v);
     watcher_checkpoint(v.w);
 
-    /* Deleted with its pod: no copy anywhere. Seen gone, then let go at the
-     * positions' next write. */
+    /* The file is deleted with its pod, so no copy exists. A scan finds it
+     * gone, and the next positions write closes it, because it is over
+     * input.max_deleted_bytes. */
     CHECK(unlink(v.log) == 0);
     watcher_scan(v.w);
     pump(&v);
@@ -4265,11 +4364,12 @@ static void test_what_is_let_go_is_counted_once(void)
     env_done(&v);
 }
 
-/* A file the rules stopped while what was read of it before was not
- * acknowledged -- some of it still in the file's hands, for want of room --
- * deleted with its pod before the agent stops: the stop is written as it
- * stands, and the next start counts what it owed as gone -- once, and not
- * at the stop as well. */
+/* Checks a file that the rules stopped while lines read before the stop were
+ * not yet acknowledged, with some of them still buffered in the file's
+ * source for lack of room. The file is deleted with its pod before the agent
+ * stops. The stop is saved as it is, and the next start counts the
+ * undelivered bytes as gone. They are counted once, and not also at the
+ * stop. */
 static void test_a_stopped_file_deleted_at_shutdown_is_counted_once(void)
 {
     env v;
@@ -4277,7 +4377,7 @@ static void test_a_stopped_file_deleted_at_shutdown_is_counted_once(void)
     v.track      = true;
     v.hold       = true;
     v.filtered   = true;
-    v.room       = 2; /* and the rest waits in the file's hands */
+    v.room       = 2; /* the rest stays buffered in the source */
     g_verdict    = FILTER_ACCEPT;
     g_unroutable = false;
     uint64_t size = append_lines(v.log, "line", 1, 4);
@@ -4305,10 +4405,11 @@ static void test_a_stopped_file_deleted_at_shutdown_is_counted_once(void)
     env_done(&v);
 }
 
-/* A rotation the kubelet compressed and deleted while a sink took next to
- * nothing, held past input.max_deleted_bytes and let go: what was not read
- * of it is in the copy, and is read from there once what was is delivered
- * -- nothing of it is counted abandoned. */
+/* Checks a rotated file that the kubelet compresses and deletes while a sink
+ * takes almost nothing. The agent holds the file past input.max_deleted_bytes
+ * and then closes it. The unread lines are in the compressed copy, and they
+ * are read from there once the lines already read are delivered. Nothing is
+ * counted as abandoned. */
 static void test_a_deleted_rotation_let_go_is_read_from_its_copy(void)
 {
     env v;
@@ -4325,7 +4426,8 @@ static void test_a_deleted_rotation_let_go_is_read_from_its_copy(void)
     CHECK_U64((uint64_t)v.n, 1);
     watcher_checkpoint(v.w);
 
-    /* Rotated, seen so, then compressed at the next rotation. */
+    /* The file is rotated, a scan finds it rotated, and it is compressed at
+     * the next rotation. */
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
     CHECK(rename(v.log, rotated) == 0);
@@ -4339,7 +4441,7 @@ static void test_a_deleted_rotation_let_go_is_read_from_its_copy(void)
     CHECK_U64(abandoned_since(&then, "budget"), 0);
     CHECK_U64(gauge_now("logagent_deleted_bytes_held"), 0);
 
-    /* The sink takes everything again. */
+    /* The sink takes all records again. */
     v.room = 64;
     for (int round = 0; round < 8 && v.n < 6; round++) {
         ack_held(&v);
@@ -4359,9 +4461,9 @@ static void test_a_deleted_rotation_let_go_is_read_from_its_copy(void)
     env_done(&v);
 }
 
-/* A file deleted just before the stop, which no look has seen gone. The
- * stop counts what was not sent of it and lets its position go, and the
- * positions written after that do not make it again: the next start has
+/* Checks a file deleted just before the stop, before any scan finds it gone.
+ * The stop counts the bytes not sent and removes the file's position. The
+ * positions written after that do not add it again, so the next start has
  * nothing of it to count a second time. */
 static void test_a_stop_settles_a_file_deleted_unseen(void)
 {
@@ -4385,7 +4487,8 @@ static void test_a_stop_settles_a_file_deleted_unseen(void)
     abandoned_then then      = abandoned_now();
     watcher_drain_end(v.w);
     CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
-    /* Under its cause: the agent stopped with it not sent. */
+    /* Counted under the cause "shutdown", because the agent stopped before
+     * sending the bytes. */
     CHECK_U64(abandoned_since(&then, "shutdown"),
               rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned);
     watcher_checkpoint(v.w);
@@ -4397,11 +4500,11 @@ static void test_a_stop_settles_a_file_deleted_unseen(void)
     env_done(&v);
 }
 
-/* A closed file's position that is not on the record is not made again:
- * under the name the file was read by, with the number it had, it would
- * answer for the next file the filesystem hands that number to there -- and
- * on a filesystem that keeps no birth times, start it where the gone one
- * ended. */
+/* Checks that the position of a closed file, once removed from the positions
+ * table, is not added again. Under the file's old name and inode number, it
+ * would apply to the next file that the filesystem gives that number at that
+ * path. On a filesystem without birth times, that file would then start where
+ * the removed file ended. */
 static void test_a_closed_files_collected_position_stays_collected(void)
 {
     env v;
@@ -4425,7 +4528,8 @@ static void test_a_closed_files_collected_position_stays_collected(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
 
-    /* Quiet past its linger: closed, with the late lines still unconfirmed. */
+    /* Idle past the linger time, the file is closed while the late lines are
+     * still unacknowledged. */
     struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
     nanosleep(&pause, nullptr);
     pump(&v);
@@ -4433,13 +4537,14 @@ static void test_a_closed_files_collected_position_stays_collected(void)
     uint64_t off = 0;
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
-    /* Compressed away, and off the record. */
+    /* The file is compressed and removed, and its entry is removed from the
+     * table. */
     CHECK(unlink(rotated) == 0);
     checkpoint_forget(v.cp, st.st_dev, st.st_ino, 0);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
-    /* The checkpoints that follow, while the sink holds the lines and once it
-     * confirms them, write nothing back for it. */
+    /* The positions writes that follow, while the sink holds the lines and
+     * after it acknowledges them, do not add the entry back. */
     watcher_checkpoint(v.w);
     CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
     ack_held(&v);
@@ -4450,14 +4555,13 @@ static void test_a_closed_files_collected_position_stays_collected(void)
     env_done(&v);
 }
 
-/* A rotated file's position follows the file for as long as it holds bytes
- * no sink has acknowledged, at the last acknowledged byte, and answers for
- * the file at its rotated name -- that is what a restart drains it from. Once
- * everything is acknowledged the position has no consumer and goes: left in
- * the table it would answer for the next file the filesystem gives the inode
- * number to, at the same path the next 0.log. Kept or not, the new 0.log is
- * another inode and is read from its first byte -- once the rotated file has
- * been delivered, since a container's files go out in the order they were
+/* Checks that a rotated file's position follows the file. While the file
+ * holds bytes that no sink has acknowledged, the position stays at the last
+ * acknowledged byte under the rotated name, and a restart reads the file from
+ * there. Once everything is acknowledged, the position moves to the end of
+ * the file and stays until the file is deleted. The new 0.log is another
+ * inode and is read from its first byte, but only after the rotated file is
+ * delivered, because a container's files are sent in the order they were
  * written. */
 static void test_a_rotated_files_position_follows_the_file(void)
 {
@@ -4475,10 +4579,11 @@ static void test_a_rotated_files_position_follows_the_file(void)
     watcher_checkpoint(v.w);
     uint64_t off = 1;
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
-    CHECK_U64(off, end); /* acknowledged as it went */
+    CHECK_U64(off, end); /* acknowledged as each line was read */
 
-    /* The kubelet rotates by rename, and the writer gets three more lines in
-     * behind the rename. A sink takes them and has not confirmed them yet. */
+    /* The kubelet rotates by rename, and the writer writes three more lines
+     * after the rename. A sink takes them and has not acknowledged them
+     * yet. */
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
     CHECK(rename(v.log, rotated) == 0);
@@ -4491,10 +4596,10 @@ static void test_a_rotated_files_position_follows_the_file(void)
 
     watcher_checkpoint(v.w);
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
-    CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
+    CHECK_U64(off, end); /* kept at the last byte a sink acknowledged */
 
-    /* The new 0.log is not read while the late lines are unconfirmed: what
-     * the rotated file holds goes first. */
+    /* The new 0.log is not read while the late lines are unacknowledged,
+     * because the rotated file's lines are sent first. */
     v.hold = false;
     append_lines(v.log, "new", 1, 3);
     watcher_scan(v.w);
@@ -4502,11 +4607,11 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK_U64((uint64_t)v.n, 8);
     CHECK(!has_message(&v, "new-1"));
 
-    /* The sink confirms the late lines, and the new 0.log is read -- from
-     * its first byte, whatever inode it got. The position stays, now at the
-     * end of the rotated file: its absence is what tells a later start that a
-     * rotation was never read at all, so a drained one has to be on the
-     * record. It goes when the file does. */
+    /* The sink acknowledges the late lines, and the new 0.log is read from
+     * its first byte, regardless of its inode. The position stays, now at the
+     * end of the rotated file. A later start treats a rotated file without a
+     * position as never read, so a file read to its end must keep its entry.
+     * The entry is removed when the file is deleted. */
     ack_held(&v);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 11);
@@ -4518,9 +4623,9 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(stat(rotated, &rst) == 0);
     CHECK_U64(off, (uint64_t)rst.st_size);
 
-    /* And the kubelet deletes it, as it eventually does. The file is still
-     * open here, so a collection that comes first leaves the position to
-     * the reading, which drops it once it has seen the file go. */
+    /* The kubelet deletes the file. The file is still open here, so a
+     * cleanup that runs first keeps the position. The watcher removes it once
+     * it finds the file gone. */
     unlink(rotated);
     checkpoint_gc(v.cp, nullptr);
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
@@ -4539,8 +4644,8 @@ static void test_first_run_at_end_skips_the_backlog(void)
     env_init(&v);
 
     append_lines(v.log, "old", 1, 10);
-    /* No position file: nothing has ever collected here, so the backlog on the
-     * node is not this agent's to deliver. */
+    /* There is no positions file, so the agent never ran on this node, and
+     * the backlog on the node is not the agent's to deliver. */
 
     env_open(&v, true);
     pump(&v);
@@ -4554,11 +4659,12 @@ static void test_first_run_at_end_skips_the_backlog(void)
     env_done(&v);
 }
 
-/* A file still waiting on its pod's metadata when the agent first starts is
- * backlog like any other under start_position: end -- and stays backlog
- * across a restart that comes before the metadata does, when there is a
- * position file but nothing in memory to say where the file starts. What it
- * was given while it waited is read; what was there before is not. */
+/* Checks a file that is deferred for its pod's metadata when the agent first
+ * starts. With start_position: end, its existing lines are backlog like any
+ * other file's. They stay backlog across a restart that comes before the
+ * metadata, when there is a positions file but nothing in memory records
+ * where the file starts. Lines written while the file was deferred are read,
+ * and the lines that were there before are not. */
 static void test_a_file_waiting_on_the_first_start_keeps_its_place(void)
 {
     env v;
@@ -4613,9 +4719,11 @@ static uint64_t gauge_now(const char *name)
     return metric_get(metrics_series(metrics_define(name, METRIC_GAUGE, "", nullptr), nullptr));
 }
 
-/* An earlier instance's file deleted before any scan looked -- inotify held
- * on a busy node -- is a deleted file held open all the same: its bytes are
- * held, the budget lets it go, and no position is left for it. */
+/* Checks a file of an earlier container instance that is deleted before any
+ * scan finds it gone, as when inotify events are delayed on a busy node. It
+ * is still a deleted file held open. Its bytes count as held, the
+ * input.max_deleted_bytes budget closes it, and no position is left for
+ * it. */
 static void test_a_finished_file_deleted_unannounced_is_a_deleted_file(void)
 {
     env v;
@@ -4661,9 +4769,10 @@ static void test_a_finished_file_deleted_unannounced_is_a_deleted_file(void)
     env_done(&v);
 }
 
-/* A rotated file delivering what a stop owed, whose reads fail before the
- * stop, deleted: what is counted is what it owed, not what the rules
- * discarded past the stop. */
+/* Checks a rotated file that is delivering its lines from before a stop,
+ * whose reads fail before the stop position, and which is then deleted. Only
+ * the undelivered bytes before the stop are counted, not the bytes the rules
+ * discarded after the stop. */
 static void test_a_stop_owed_counts_only_what_it_owed(void)
 {
     env v;
@@ -4680,7 +4789,7 @@ static void test_a_stop_owed_counts_only_what_it_owed(void)
     memset(line, 'o', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
     env_open(&v, false);
-    uint64_t until = append_lines(v.log, line, 1, 40); /* some 12 KB: three reads */
+    uint64_t until = append_lines(v.log, line, 1, 40); /* about 12 KB, three reads */
     pump(&v);
 
     g_verdict = FILTER_SUPPRESS;
@@ -4694,7 +4803,8 @@ static void test_a_stop_owed_counts_only_what_it_owed(void)
     v.nheld    = 0;
     v.last_src = nullptr;
     env_restart(&v, false);
-    /* Three records taken, and the reading held there, one read in. */
+    /* The sink takes three records, so reading stops after the first
+     * read. */
     v.room = v.n + 3;
     watcher_set_room(v.w, room_left, &v);
     for (int i = 0; i < 20 && !v.last_src; i++)
@@ -4719,7 +4829,7 @@ static void test_a_stop_owed_counts_only_what_it_owed(void)
     uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
     abandoned_then then = abandoned_now();
     CHECK(unlink(rotated) == 0);
-    mono_advance(400); /* past the linger */
+    mono_advance(400); /* past the linger time */
     for (int i = 0; i < 20; i++)
         while (watcher_work(v.w))
             ;
@@ -4730,12 +4840,12 @@ static void test_a_stop_owed_counts_only_what_it_owed(void)
     env_done(&v);
 }
 
-/* A sink that takes nothing holds every file it has not finished, the
- * kubelet's deleted ones too, and each keeps its bytes on the disk. Past
- * max_deleted_bytes the oldest deleted file is let go -- closed, its unread
- * bytes counted -- and the younger kept, until what is held fits; a rotated
- * file the kubelet has not deleted costs nothing and is kept whatever its
- * size. */
+/* Checks input.max_deleted_bytes. While a sink takes nothing, the agent keeps
+ * open every file it has not finished, including files the kubelet deleted,
+ * and each of those keeps its bytes on disk. Past max_deleted_bytes, deleted
+ * files are closed oldest first, with their unread bytes counted, until the
+ * held bytes fit. Newer files are kept. A rotated file the kubelet has not
+ * deleted uses no extra disk space and is kept regardless of its size. */
 static void test_deleted_files_past_the_budget_are_let_go(void)
 {
     env v;
@@ -4754,7 +4864,8 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     memset(line, 'x', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
     const char *files[] = { v.log, second, kept };
-    /* Born apart: a filesystem's birth clock can be as coarse as a tick. */
+    /* Create the files 30 ms apart, because a filesystem's birth time can be
+     * as coarse as one clock tick. */
     append_lines(v.log, line, 1, 40); /* 44 KB, and the oldest */
     usleep(30 * 1000);
     append_lines(second, line, 1, 20); /* 22 KB */
@@ -4765,8 +4876,8 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     pump(&v);
     int with_all_open = open_fds();
 
-    /* Two of them rotated and deleted, the first before the second; the
-     * third rotated only, and still on disk. */
+    /* Two files are rotated and deleted, the first before the second. The
+     * third is only rotated and stays on disk. */
     char rotated[400];
     for (size_t f = 0; f < 2; f++) {
         snprintf(rotated, sizeof(rotated), "%s.20260821-120000", files[f]);
@@ -4785,17 +4896,18 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
     CHECK_U64(abandoned_since(&then, "budget"),
               rendered_total("logagent_deleted_bytes_abandoned_total") - abandoned);
-    /* The oldest went, the second is what is held. */
+    /* The oldest file was closed, and the second is the one held. */
     CHECK(gauge_now("logagent_deleted_bytes_held") > 20 * 1024);
     CHECK(gauge_now("logagent_deleted_bytes_held") < 24 * 1024);
     CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
 
-    /* Under the budget nothing more goes. */
+    /* Under the budget, no more files are closed. */
     abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total"), abandoned);
 
-    /* A smaller budget on a reload holds from the next look. */
+    /* A smaller budget set by a reload applies from the next positions
+     * write. */
     v.max_deleted_bytes  = 8 * 1024;
     watcher_config fewer = env_cfg(&v, false);
     watcher_reconfigure(v.w, &fewer);
@@ -4806,10 +4918,10 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     env_done(&v);
 }
 
-/* The budget holds whether or not anything reads the metrics: a node whose
- * sink is down for hours may well have its scraper down too, or none, and
- * the files held open fill its disk all the same. The checkpoint pass --
- * the one that comes round on the agent's own timer -- is what lets go. */
+/* Checks that input.max_deleted_bytes is enforced whether or not anything
+ * reads the metrics. A node whose sink is down for hours may also have no
+ * working scraper, and the files held open fill its disk all the same. The
+ * checkpoint pass, which runs on the agent's own timer, closes the files. */
 static void test_the_deleted_budget_holds_unscraped(void)
 {
     env v;
@@ -4848,7 +4960,7 @@ static void test_the_deleted_budget_holds_unscraped(void)
     CHECK(rendered_total("logagent_deleted_bytes_abandoned_total") > abandoned);
     CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
 
-    /* And reading the gauge lets nothing more go: it is a reading. */
+    /* Reading the gauge closes no more files, because it only reads. */
     abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_sample_gauges(v.w);
     CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total"), abandoned);
@@ -4865,12 +4977,12 @@ static int said_by(const env *v, const char *container)
     return n;
 }
 
-/* What there is room for downstream is shared among the files that have
- * something to read. Two containers each a hundred and twenty lines behind,
- * and room for a hundred and twenty-eight: each gets its half in the same
- * pass, where the file the pass reached first used to take all it had and
- * leave the other eight. A file on its own is not held to a share at all,
- * and a file with nothing to read is not counted among those sharing. */
+/* Checks that the room downstream is shared among the files that have lines
+ * to read. Two containers are each 120 lines behind, with room for 128. Each
+ * gets about half in the same pass, instead of the first file reached taking
+ * all 120 and leaving 8 for the other. A file that is alone with lines to
+ * read gets all the room, and a file with nothing to read does not count
+ * among those sharing. */
 static void test_room_is_shared(void)
 {
     env v;
@@ -4880,8 +4992,8 @@ static void test_room_is_shared(void)
     make_log(&v, "sidecar", side, sizeof(side));
     make_log(&v, "idle", idle, sizeof(idle));
 
-    /* A few lines first, so that each file's line length is known: a share
-     * is counted in lines and read in bytes. */
+    /* Write a few lines first, so that each file's line length is known. A
+     * share is counted in lines but read in bytes. */
     append_lines(v.log, "app", 1, 8);
     append_lines(side, "side", 1, 8);
     append_lines(idle, "idle", 1, 8);
@@ -4902,7 +5014,7 @@ static void test_room_is_shared(void)
     CHECK(sidecar >= 48 && sidecar <= 80);
     CHECK_U64(said_by(&v, "idle"), 0);
 
-    /* One file with something to read has all the room there is. */
+    /* A single file with lines to read gets all the room. */
     v.n = 0;
     while (watcher_work(v.w))
         ;
@@ -4912,9 +5024,9 @@ static void test_room_is_shared(void)
     (void)watcher_work(v.w);
     CHECK_U64(said_by(&v, "app"), 120);
 
-    /* A share is never a handful of lines: three files behind and room for
-     * a hundred and twenty-eight is two reads of sixty-four, not three of
-     * forty-odd, and the third file's turn is the next pass. */
+    /* A share is never just a few lines. With three files behind and room
+     * for 128, the pass makes two reads of 64, not three of about 43, and the
+     * third file gets its turn in the next pass. */
     v.n = 0;
     while (watcher_work(v.w))
         ;
@@ -4925,8 +5037,8 @@ static void test_room_is_shared(void)
     loop_run_once(v.loop, 50);
     (void)watcher_work(v.w);
     CHECK_U64(v.n, SINK_MAX);
-    /* A share is lines counted in bytes, so near enough sixty-four: what the
-     * first two leave over is a line or two for the third. */
+    /* A share is a line count converted to bytes, so each read is close to
+     * 64 lines. The first two leave a line or two for the third. */
     int got[3] = { said_by(&v, "app"), said_by(&v, "sidecar"), said_by(&v, "idle") };
     int least  = LA_MIN(got[0], LA_MIN(got[1], got[2]));
     CHECK(least <= 8);
@@ -4934,15 +5046,15 @@ static void test_room_is_shared(void)
     env_done(&v);
 }
 
-/* A stop does not cut a line in two in a rotated file that is not yet read
- * to its end. The file was read as far as there was room for, which ended in
- * the middle of a line as reads sized that way do; then it was rotated; then
- * the agent was stopped. The agent that starts next goes on from the
- * position, so the half line in hand is a line whose other half is still in
- * the file -- as for a live file -- and what arrives, before the stop and
- * after it, is whole lines only. Flushed as the end of a file that is going
- * away, the first half shipped as a record cut short and the second as one
- * that begins in the middle. */
+/* Checks that a stop does not split a line in a rotated file that is not yet
+ * read to its end. The file is read as far as there is room, which ends in
+ * the middle of a line, as reads sized that way do. Then it is rotated, and
+ * then the agent stops. The next agent continues from the position, so the
+ * half line already read is a line whose other half is still in the file, as
+ * for a live file. Only whole lines arrive, before and after the stop. If the
+ * half line were flushed as the end of a file that is going away, its first
+ * half would be sent as a truncated record and its second half as a record
+ * that starts in the middle. */
 static void test_a_stop_leaves_a_half_read_rotation_whole(void)
 {
     enum { LINES = 40 };
@@ -4963,7 +5075,7 @@ static void test_a_stop_leaves_a_half_read_rotation_whole(void)
     append_lines(v.log, "new", 1, 1);
     watcher_scan(v.w);
 
-    /* The stop: the sinks have room again for whatever is flushed. */
+    /* The stop. The sinks have room again for anything flushed. */
     v.room = 0;
     (void)watcher_flush(v.w);
     env_restart(&v, false);
@@ -4991,13 +5103,13 @@ static void test_a_stop_leaves_a_half_read_rotation_whole(void)
     env_done(&v);
 }
 
-/* Files that are waiting take turns at going first. Five files, two of them
- * far behind, and room each pass for one file's share: the two are served
- * turn and turn about, wherever among the five they happen to sit. A pass
- * that began one slot on from where the last began -- rather than after the
- * file the last one served -- begins most passes at a file with nothing to
- * read, and the same waiting file is the first one after it most of the
- * time. */
+/* Checks that files with lines to read take turns at going first. There are
+ * five files, two of them far behind, and each pass has room for one file's
+ * share. The two files alternate, wherever they are among the five. Each
+ * pass starts after the file that the previous pass served. If a pass
+ * instead started one slot after where the previous pass started, most
+ * passes would start at a file with nothing to read, and the same file that
+ * is behind would come first most of the time. */
 static void test_waiting_files_take_turns(void)
 {
     env v;
@@ -5035,10 +5147,10 @@ static void test_waiting_files_take_turns(void)
     env_done(&v);
 }
 
-/* What a read is sized by is what the file has been writing lately. Three
- * thousand short lines and then twenty-five hundred long ones: the mean the
- * next read is sized by is the long lines', not something between that the
- * file has not written for thousands of lines. */
+/* Returns the source's mean line length. The next test checks that reads are
+ * sized by the file's recent lines. After 3,000 short lines and then 2,500
+ * long ones, the mean is the long lines' length, not a value between the two
+ * that the file has not written for thousands of lines. */
 static size_t mean_line(const source *src)
 {
     return src->line_count ? (size_t)(src->line_bytes / src->line_count) : 0;
@@ -5069,8 +5181,8 @@ static void test_the_mean_line_is_a_recent_one(void)
     pump(&v);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 5500);
-    /* A long line with its envelope is some 450 bytes, a short one 45, and
-     * the mean of all fifty-five hundred is 225. */
+    /* A long line with its CRI prefix is about 450 bytes, and a short one
+     * about 45. The mean over all 5,500 lines is about 225. */
     CHECK(mean_line(v.last_src) > 350);
     env_done(&v);
 }
@@ -5095,11 +5207,12 @@ static uint32_t no_room(void *ud)
     return 0;
 }
 
-/* No room downstream is one line's worth of read, to be refused with. A file
- * whose line is taken all the same is not being refused -- the sink that is
- * full is not one its lines go to -- and it is read a share at a time after
- * that, not a line at a time: six hundred and forty lines in tens of reads,
- * where a read a line was six hundred and forty. */
+/* Checks that no room downstream does not lead to one read per line. With no
+ * room, the agent reads one line's worth, so that the line can be refused. If
+ * the line is accepted anyway, the file is not being refused, because the
+ * full sink is not one its lines go to. After that the file is read a share
+ * at a time, not a line at a time. So 640 lines take tens of reads, not
+ * 640. */
 static void test_no_room_for_others_is_not_a_read_a_line(void)
 {
     env v;
@@ -5124,10 +5237,10 @@ static void test_no_room_for_others_is_not_a_read_a_line(void)
     CHECK(reads < 200);
     env_done(&v);
 
-    /* But never past what the file itself may have in flight. Sixty-four,
-     * none of them acknowledged: the read that follows the sixty-fourth is
-     * for one line, which is refused, and one line is what is left in hand
-     * -- not a share's worth read into a file that is at its own limit. */
+    /* But reading never goes past what the file itself may have in flight.
+     * With 64 records in flight and none acknowledged, the read after the
+     * 64th is for one line, which is refused. So one line is left buffered,
+     * not a share's worth read into a file that is at its own limit. */
     env held;
     env_init(&held);
     held.track = true;
@@ -5150,12 +5263,12 @@ static void test_no_room_for_others_is_not_a_read_a_line(void)
     env_done(&held);
 }
 
-/* How far behind the reading is, in bytes of file. A file whose lines cannot
- * be taken -- sixty-four in flight and none acknowledged -- is behind by
- * everything after them, and by more as more is written; when the sinks
- * catch up it is behind by nothing. A file read to its end and not written
- * to since is not even asked about, and one that is not being read on
- * purpose is not behind at all. */
+/* Checks watcher_unread_bytes(), how far reading is behind in bytes of file.
+ * A file whose lines cannot be taken, with 64 in flight and none
+ * acknowledged, is behind by all the bytes after them, and by more as more is
+ * written. When the sinks catch up, it is behind by zero. A file read to its
+ * end and not written since is not checked at all, and a file that is
+ * excluded on purpose is not behind. */
 static void test_how_far_behind(void)
 {
     env v;
@@ -5175,7 +5288,7 @@ static void test_how_far_behind(void)
     uint64_t more = append_lines(v.log, "line", 101, 110);
     CHECK_U64(watcher_unread_bytes(v.w), more - first);
 
-    /* The gauge is this number, when it is sampled. */
+    /* The gauge reports this number when it is sampled. */
     metric *gauge = metrics_series(
         metrics_define("logagent_unread_bytes", METRIC_GAUGE, "", nullptr), nullptr);
     watcher_sample_gauges(v.w);
@@ -5189,8 +5302,9 @@ static void test_how_far_behind(void)
     watcher_sample_gauges(v.w);
     CHECK_U64(metric_get(gauge), 0);
 
-    /* Written to, and the watcher has not heard yet: at its end as far as
-     * it knows, and so not asked about. Once it has heard, it is. */
+    /* The file is written, but the watcher has not received the inotify
+     * event yet. To the watcher the file is still at its end, so it is not
+     * checked. Once the event arrives, it is checked. */
     uint64_t later = append_lines(v.log, "line", 111, 113);
     CHECK_U64(watcher_unread_bytes(v.w), 0);
     loop_run_once(v.loop, 50);
@@ -5199,8 +5313,8 @@ static void test_how_far_behind(void)
     CHECK_U64(watcher_unread_bytes(v.w), 0);
     env_done(&v);
 
-    /* A container the filter turns away has a file with lines in it that
-     * nobody is going to read. */
+    /* A container that the filter excludes has a file with lines that will
+     * never be read. It does not count as behind. */
     env x;
     env_init(&x);
     x.filtered   = true;
@@ -5215,10 +5329,10 @@ static void test_how_far_behind(void)
     env_done(&x);
 }
 
-/* ------------------------------------------------- order in a container -- */
+/* --------------------------------------- file order within a container -- */
 
-/* The file the container's next instance writes, after a restart: 1.log
- * beside 0.log. */
+/* Writes to `out` the path of the file that the container's next instance
+ * writes after a restart: 1.log next to 0.log. */
 static void next_instance(const env *v, char *out, size_t cap)
 {
     snprintf(out, cap, "%.*s1.log", (int)(strlen(v->log) - strlen("0.log")), v->log);
@@ -5238,14 +5352,15 @@ static const multiline_rule *rule_of(void *ud, source *src)
     return ud;
 }
 
-/* A sink is down. The file being read rotates with its records unconfirmed,
- * and the file the container goes on writing waits for it. Then that one
- * rotates too, and the first rotation is compressed away, leaving the first
- * file in the directory under no name at all. The three still go out in
- * the order they were written: each waits for the one before it, whichever
- * name it is known by now. By when the file was created -- or, on a
- * filesystem that keeps no birth times, by the stamp of the name it was
- * rotated to, which the scan after the rotation saw. */
+/* A sink is down. The file being read rotates with its records
+ * unacknowledged, and the file the container keeps writing is not read until
+ * the first file is done. Then that file rotates too, and the first rotated
+ * file is removed, as when the kubelet compresses it, so the first file has
+ * no name left in the directory. The three files are still sent in the order
+ * they were written. Each one is read only after the one before it,
+ * regardless of its current name. The order comes from the file's creation
+ * time or, on a filesystem without birth times, from the timestamp in the
+ * rotated name that the scan after the rotation found. */
 static void rotated_while_waiting(bool by_name)
 {
     env v;
@@ -5276,7 +5391,8 @@ static void rotated_while_waiting(bool by_name)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
 
-    /* The first is delivered: the second is read, and the third waits on. */
+    /* The first file is delivered. The second is read, and the third is still
+     * not read. */
     ack_held(&v);
     pump(&v);
     CHECK(has_message(&v, "b-3"));
@@ -5299,12 +5415,13 @@ static void test_by_name_a_file_rotated_while_it_waits_keeps_its_place(void)
     rotated_while_waiting(true);
 }
 
-/* The container rotates twice between two looks: the file being read is
- * renamed, the next one is written and renamed in its turn, and the first
- * rotation is compressed away. The middle file is found by its rotated name
- * and was never read; it still goes after the file written before it, and
- * the live file after both. Birth times are what can tell: the name of the
- * file written first is gone. */
+/* Checks a container that rotates twice between two scans. The file being
+ * read is renamed, the next file is written and renamed in turn, and the
+ * first rotated file is removed, as when the kubelet compresses it. The
+ * middle file is found by its rotated name and was never read. It is still
+ * sent after the file written before it, and the live file after both. Only
+ * birth times can show this order, because the name of the first file is
+ * gone. */
 static void test_a_rotation_found_by_its_name_keeps_its_place(void)
 {
     env v;
@@ -5327,8 +5444,8 @@ static void test_a_rotation_found_by_its_name_keeps_its_place(void)
     snprintf(second, sizeof(second), "%s.20260821-120010", v.log);
     CHECK(rename(v.log, first) == 0);
     append_lines(v.log, "b", 1, 3);
-    /* A birth time is as fine as the kernel's coarse clock; the kubelet's
-     * rotations are seconds apart at the least. */
+    /* A birth time has the resolution of the kernel's coarse clock. The
+     * kubelet's rotations are at least seconds apart. */
     usleep(20 * 1000);
     CHECK(rename(v.log, second) == 0);
     CHECK(unlink(first) == 0);
@@ -5349,10 +5466,10 @@ static void test_a_rotation_found_by_its_name_keeps_its_place(void)
     env_done(&v);
 }
 
-/* A file waiting for one whose records a sink has not confirmed sets no
- * timer of its own. The confirmation is what lets it go, and that brings a
- * pass with it; a timer would wake an idle agent four times a second for as
- * long as the sink is down. */
+/* Checks that a file delayed until an earlier file's records are
+ * acknowledged sets no timer of its own. The acknowledgement releases it, and
+ * the acknowledgement triggers a pass. A timer would wake an idle agent four
+ * times a second for as long as the sink is down. */
 static void test_a_wait_sets_no_timer(void)
 {
     env v;
@@ -5381,11 +5498,12 @@ static void test_a_wait_sets_no_timer(void)
     env_done(&v);
 }
 
-/* The file waited for is delivered in the pass that passes the waiting one
- * over: its last line is read and confirmed at once, and nothing is left in
- * flight to bring another pass. The waiting file is read before the pass is
- * done, whichever of the two the pass came to first: `idle` passes that read
- * nothing start the next one file further on. */
+/* Checks that a delayed file is read in the same pass in which the earlier
+ * file it is delayed for is delivered. In that pass the earlier file's last
+ * line is read and acknowledged at once, so nothing is left in flight to
+ * trigger another pass. The delayed file is read before the pass ends,
+ * whichever of the two files the pass reaches first. `idle` passes that read
+ * nothing make the next pass start one file further on. */
 static void wait_ends_in_its_pass(int idle)
 {
     env v;
@@ -5406,7 +5524,7 @@ static void wait_ends_in_its_pass(int idle)
     for (int i = 0; i < idle; i++)
         (void)watcher_work(v.w);
     append_lines(v.log, "a", 4, 4);
-    loop_run_once(v.loop, 50); /* inotify reports the line; nothing reads it yet */
+    loop_run_once(v.loop, 50); /* the line is reported but not read yet */
     ack_held(&v);
     v.hold = false;
 
@@ -5424,12 +5542,12 @@ static void test_a_wait_ends_in_the_pass_that_ends_it(void)
     wait_ends_in_its_pass(1);
 }
 
-/* A container that died in the middle of a stack trace: its file ends in an
- * open multiline group. Once the next instance has a file, nothing will be
- * written to the old one again, so the group is closed at the end of it, as
- * a rotated file's is -- and the new instance is read now, not after the
- * flush timeout. (Its own last line waits for that, as any live file's
- * does: the next line could continue it.) */
+/* Checks a container that died in the middle of a stack trace, so its file
+ * ends in an open multiline group. Once the next instance has a file, nothing
+ * more is written to the old one, so the group is closed at its end, as for a
+ * rotated file. The new instance's file is read now, not after the flush
+ * timeout. The new file's own last line stays open until that timeout, as in
+ * any live file, because the next line could continue it. */
 static void test_a_dead_instances_open_group_is_closed_at_its_end(void)
 {
     env v;
@@ -5449,24 +5567,25 @@ static void test_a_dead_instances_open_group_is_closed_at_its_end(void)
     env_open(&v, false);
     watcher_set_multiline(v.w, rule_of, &r);
     pump(&v);
-    CHECK_U64((uint64_t)v.n, 0); /* open: the next line may be a frame of it */
+    CHECK_U64((uint64_t)v.n, 0); /* still open for a continuation */
 
     char next[400];
     next_instance(&v, next, sizeof(next));
     append_lines(next, "after", 1, 3);
     watcher_scan(v.w);
     pump(&v);
-    CHECK_U64((uint64_t)v.n, 3); /* the new file's last line is open in its turn */
+    CHECK_U64((uint64_t)v.n, 3); /* the new file's last line is now open */
     CHECK(v.n > 0 && strncmp(v.msg[0], "boom", 4) == 0);
     CHECK(has_message(&v, "after-2"));
     env_done(&v);
 }
 
-/* A container whose last output had no newline: the runtime writes it at
- * the exit as a partial line, and nothing closes it. Once the next instance
- * has a file, nothing will, and that line is the dead instance's last: it
- * goes out at once, ahead of the next instance's lines. Held for the
- * linger the old file is kept open for, it went out after them, cut. */
+/* Checks a container whose last output had no newline. The runtime writes it
+ * at exit as a partial line, and nothing closes it. Once the next instance
+ * has a file, nothing more is written to the old file, so that line is the
+ * dead instance's last. It is sent at once, before the next instance's lines.
+ * If it were kept for the old file's linger time, it would be sent after
+ * them, truncated. */
 static void test_a_dead_instances_last_partial_line_goes_first(void)
 {
     env v;
@@ -5501,12 +5620,14 @@ static void test_a_dead_instances_last_partial_line_goes_first(void)
     env_done(&v);
 }
 
-/* A group a fragment of the other stream opened inside is delivered before
- * that fragment closes, and its acknowledgement may not carry the position
- * past the fragment's first byte. Nor may it rest inside the group: a
- * restart there read the group's tail with no head before it, and shipped
- * it as a record of its own, after the whole trace was delivered. It rests
- * where the group starts, and a restart reads the trace again, whole. */
+/* Checks a multiline group with a partial line of the other stream inside
+ * it. The group is delivered before that partial line is complete, and the
+ * group's acknowledgement must not move the position past the partial line's
+ * first byte. The position must not stop inside the group either, because a
+ * restart there would read the group's tail without its head and send the
+ * tail as a separate record, after the whole trace was delivered. The
+ * position stays where the group starts, and a restart reads the whole trace
+ * again. */
 static void test_a_position_rests_outside_a_group_the_other_stream_crossed(void)
 {
     env v;
@@ -5530,7 +5651,8 @@ static void test_a_position_rests_outside_a_group_the_other_stream_crossed(void)
     pump(&v);
     CHECK(has_message(&v, "boom\n  at one"));
     CHECK(has_message(&v, "half-rest"));
-    /* The group's sink takes it; the fragment's has not yet. */
+    /* The group's sink acknowledges it. The partial line's sink has not
+     * yet. */
     for (int i = 0; i < v.nheld && i < v.n; i++)
         if (strcmp(v.msg[i], "boom\n  at one") == 0)
             source_ack(v.held[i].src, v.held[i].seq);
@@ -5544,12 +5666,14 @@ static void test_a_position_rests_outside_a_group_the_other_stream_crossed(void)
     env_done(&v);
 }
 
-/* Multiline auto settles how a stream groups on the first line that shows it,
- * for the life of the file, and the positions keep it so that a restart goes
- * on grouping that way. A file the agent is behind on when it rotates settles
- * it while it drains under its rotated name: kept there too, or a restart
- * that resumes the drain decides again on the line it resumes on, and groups
- * what it reads again differently from what it delivered. */
+/* Checks that a rotated file's multiline grouping is saved. Multiline auto
+ * decides how a stream groups lines at the first line that shows it, for the
+ * life of the file. The positions file saves this decision, so that a restart
+ * groups the same way. A file the agent is behind on when it rotates may make
+ * the decision while it is read under its rotated name. The decision must be
+ * saved there too. Otherwise a restart that resumes reading would decide
+ * again at the line it resumes at, and could group the lines it reads again
+ * differently from the lines it delivered. */
 static void test_a_rotated_files_voice_is_kept(void)
 {
     env v;
@@ -5564,7 +5688,7 @@ static void test_a_rotated_files_voice_is_kept(void)
     env_open(&v, false);
     watcher_set_multiline(v.w, rule_of, &r);
     pump(&v);
-    watcher_checkpoint(v.w); /* its entry, with no voice yet */
+    watcher_checkpoint(v.w); /* the entry, with no grouping decided yet */
 
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
@@ -5590,10 +5714,11 @@ static void test_a_rotated_files_voice_is_kept(void)
     env_done(&v);
 }
 
-/* The sinks are told to send what they hold once the file waited for is
- * spent -- once a wait. A line written to that file after the rename, and
- * read after the sinks were told, is part of what the wait is for: they are
- * told again. */
+/* Checks the stall callback for a late line. Once the earlier file is read to
+ * its end, the watcher calls the stall callback once, so that the sinks send
+ * what they hold. A line written to that file after the rename, and read
+ * after that call, must also be delivered before the next file can be read.
+ * So the watcher calls the callback again. */
 static void test_a_late_line_is_asked_for_too(void)
 {
     env v;
@@ -5628,12 +5753,14 @@ static void test_a_late_line_is_asked_for_too(void)
     env_done(&v);
 }
 
-/* A sink takes being told as meant for the one request it then sends, and
- * what it holds of the file waited for can be more than a request carries.
- * When part of that is confirmed and part is not, the rest is in the sink's
- * hand, in a batch nothing more will come to fill: the sinks are told again,
- * at each such step and not while nothing has moved. Told once, the rest
- * sits out batch_timeout and the file behind it is not read for as long. */
+/* Checks that the stall callback is called again when a request leaves
+ * records behind. A sink flushes only the one request it sends next, and it
+ * may hold more records of the earlier file than one request carries. When
+ * part of them is acknowledged and part is not, the rest stays in the sink,
+ * in a batch that no new records will fill. So the watcher calls the callback
+ * again at each such step, but not while nothing changes. If it called the
+ * callback only once, the rest would stay unsent until batch_timeout, and the
+ * next file would not be read for that long. */
 static void test_what_a_request_left_behind_is_asked_for_too(void)
 {
     env v;
@@ -5655,7 +5782,7 @@ static void test_what_a_request_left_behind_is_asked_for_too(void)
     pump(&v);
     CHECK_U64((uint64_t)g_stalls, 1);
 
-    /* A request went and was confirmed: two of the six. */
+    /* A request with two of the six records was sent and acknowledged. */
     ack_first(&v, 2);
     pump(&v);
     CHECK_U64((uint64_t)g_stalls, 2);
@@ -5668,7 +5795,8 @@ static void test_what_a_request_left_behind_is_asked_for_too(void)
     CHECK_U64((uint64_t)g_stalls, 3);
     CHECK(!has_message(&v, "b-1"));
 
-    /* The last of it: nothing waits, and nothing is asked. */
+    /* The rest is acknowledged. No file is delayed any more, so the callback
+     * is not called again. */
     ack_held(&v);
     pump(&v);
     CHECK(has_message(&v, "b-3"));
@@ -5676,9 +5804,10 @@ static void test_what_a_request_left_behind_is_asked_for_too(void)
     env_done(&v);
 }
 
-/* The sinks are told in the pass that spends the file waited for, whichever
- * of the two the pass came to first: `idle` passes that read nothing start
- * the next one file further on. */
+/* Checks that the stall callback is called in the pass that reads the
+ * earlier file to its end, whichever of the two files the pass reaches first.
+ * `idle` passes that read nothing make the next pass start one file further
+ * on. */
 static void told_in_its_pass(int idle)
 {
     env v;
@@ -5700,7 +5829,7 @@ static void told_in_its_pass(int idle)
     for (int i = 0; i < idle; i++)
         (void)watcher_work(v.w);
     append_lines(v.log, "a", 4, 4);
-    loop_run_once(v.loop, 50); /* inotify reports the line; nothing reads it yet */
+    loop_run_once(v.loop, 50); /* the line is reported but not read yet */
     g_stalls = 0;
     while (watcher_work(v.w))
         ;
@@ -5715,10 +5844,11 @@ static void test_the_sinks_are_told_in_the_pass_that_spends_the_file(void)
     told_in_its_pass(1);
 }
 
-/* An earlier instance's file that cannot be read holds nobody back. While
- * its container runs, a failed read is asked again when the file next
- * changes; once the next instance has a file, the old one never changes
- * again, and what could not be read of it is as read as it will ever be. */
+/* Checks that a file of an earlier instance that cannot be read does not
+ * delay the next file. While its container runs, a failed read is tried again
+ * when the file next changes. Once the next instance has a file, the old one
+ * never changes again, so the agent treats it as finished even though part
+ * of it could not be read. */
 static void test_an_earlier_instance_that_cannot_be_read_holds_nobody(void)
 {
     env v;
@@ -5735,8 +5865,8 @@ static void test_an_earlier_instance_that_cannot_be_read_holds_nobody(void)
         return;
     }
 
-    /* From here the descriptor answers every read with an error, as a
-     * directory's does, and the container's last lines cannot be read. */
+    /* From here on every read of the descriptor fails, as a read of a
+     * directory does, so the container's last lines cannot be read. */
     int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(dir >= 0 && dup2(dir, v.last_src->fd) == v.last_src->fd);
     close(dir);
@@ -5803,7 +5933,7 @@ static void test_dirread_lists_every_entry_once(void)
     CHECK_U64((uint64_t)subs, 1);
     CHECK_U64((uint64_t)other, 0);
     CHECK_U64((uint64_t)d.error, 0);
-    /* The end stays the end. */
+    /* After the end, further calls still return nullptr. */
     CHECK(dirread_next(&d, nullptr) == nullptr);
     CHECK_U64((uint64_t)d.error, 0);
     dirread_close(&d);
@@ -5819,10 +5949,11 @@ static void test_dirread_lists_every_entry_once(void)
     rmdir(root);
 }
 
-/* What cannot be opened says why as open(2) does, and a read that fails says
- * so in error rather than as an end: a directory removed while it was open
- * reads as ENOENT -- which the scan takes for a directory with nothing in it
- * -- and a descriptor that is not one any more as EBADF. Both stay. */
+/* Checks dirread's errors. A failed open sets errno as open(2) does. A failed
+ * read sets d.error, so that it is not mistaken for the end of the
+ * directory. A directory removed while open reads as ENOENT, which the scan
+ * treats as an empty directory, and a closed descriptor reads as EBADF. Both
+ * errors stay set on later calls. */
 static void test_dirread_failures_say_why(void)
 {
     char root[] = "/tmp/logagent-test-dirread-XXXXXX";
@@ -5862,15 +5993,16 @@ static void test_dirread_failures_say_why(void)
     rmdir(root);
 }
 
-/* ---------------------------------------------- how an instance ended -- */
+/* ------------------------------------------------- termination records -- */
 
-/* The second the instance below ended in: 2026-08-21T09:00:05Z, after the
- * lines' TS. */
+/* The time the instance below ended, in seconds: 2026-08-21T09:00:05Z, which
+ * is after the lines' TS. */
 static constexpr uint64_t ENDED_S = 1787302805;
 
-/* The pods, as far as these cases need them: the one container there is,
- * whose instance `instance` -- and every one before it -- has ended when
- * `ended` says so, and what the status says of how. */
+/* The pod cache, as far as these tests need it. It describes the single
+ * container. If `ended` is set, instance `instance` and every instance before
+ * it have ended. `known` and `end` give the termination status of instance
+ * `instance`. */
 static struct {
     bool            ended;
     uint64_t        instance;
@@ -5933,8 +6065,8 @@ static const pod_meta *pods_meta(void)
     return &g_meta;
 }
 
-/* The status as of now, which the watcher is told of as the agent's is: by
- * the pods having changed. */
+/* Sets the current pod status, and increments the generation so that the
+ * watcher sees the change, as in the agent. */
 static void pods_say(bool ended, pod_end_known known, int exit_code, int sig, const char *reason)
 {
     g_pods.ended = ended;
@@ -5961,13 +6093,13 @@ static uint64_t ends_unknown(void)
     return rendered_total("logagent_termination_records_unknown_total");
 }
 
-/* With input.termination_records, the log of a container instance that has
- * ended is followed by one record more: how the instance ended, as the pod's
- * status says. It is not a line of the file -- its severity and fields are
- * given with it -- and it is the same record whenever it is made: its time
- * is the end of the second the instance finished in, and it ends one byte
- * past the file, where no line does. Its acknowledgement settles the file's
- * end, and it is made once. */
+/* Checks input.termination_records. After the log of an ended container
+ * instance, the agent adds one record that describes how the instance ended,
+ * from the pod's status. It is not a line of the file, and it comes with its
+ * own severity and fields. It is the same record whenever it is created. Its
+ * time is the end of the second in which the instance finished, and its end
+ * offset is one byte past the file, where no line ends. Its acknowledgement
+ * marks the file's end as delivered, and it is created only once. */
 static void test_an_ended_instance_is_said_at_its_logs_end(void)
 {
     env v;
@@ -5984,7 +6116,8 @@ static void test_an_ended_instance_is_said_at_its_logs_end(void)
     CHECK_U64((uint64_t)v.n, 2);
     CHECK_U64((uint64_t)v.made, 0);
 
-    /* Killed for its memory: the status says so. */
+    /* The status shows that the container was killed for using too much
+     * memory. */
     pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
@@ -5998,23 +6131,24 @@ static void test_an_ended_instance_is_said_at_its_logs_end(void)
     CHECK_U64(v.made_end, size + 1);
     CHECK_U64(v.made_safe, size);
 
-    /* Once: whatever passes, however long, and a look at the tree. The file
-     * is let go like any that is finished with. */
-    mono_advance(400); /* past the linger */
+    /* The record is created once, however much time passes, and also after a
+     * scan of the tree. The file is closed like any finished file. */
+    mono_advance(400); /* past the linger time */
     watcher_scan(v.w);
     pump(&v);
     CHECK_U64((uint64_t)v.made, 1);
     CHECK_U64(watcher_source_count(v.w), 0);
     CHECK_U64(ends_said() - said, 1);
 
-    /* And a start after it finds it said. */
+    /* A start after that finds the record already delivered. */
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 3);
     env_done(&v);
 }
 
-/* A clean exit is no error, and is said on stdout; a signal is named. */
+/* Checks the record's content. A clean exit has severity info and goes to
+ * stdout. A signal is included in the message and the fields. */
 static void test_an_end_says_what_the_status_does(void)
 {
     env v;
@@ -6052,12 +6186,13 @@ static void test_an_end_says_what_the_status_does(void)
     env_done(&v);
 }
 
-/* A file is not opened again once it is read and acknowledged to its end and
- * nothing more will be written to it. So a start is told which files still
- * owe the record: an agent that stops with the record made and not
- * acknowledged makes it again, as it reads again what was not acknowledged;
- * so does one that was not running when the container ended. Acknowledged,
- * it is not made again. */
+/* Checks that a pending termination record survives a restart. A file is not
+ * opened again once it is read and acknowledged to its end and nothing more
+ * will be written to it. So the agent saves which files still need the
+ * record, for the next start. An agent that stops after creating the record but
+ * before its acknowledgement creates it again, as it reads again any lines
+ * not acknowledged. So does an agent that was not running when the container
+ * ended. Once the record is acknowledged, it is not created again. */
 static void test_an_end_is_owed_across_a_restart(void)
 {
     env v;
@@ -6072,8 +6207,9 @@ static void test_an_end_is_owed_across_a_restart(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
 
-    /* The record is with a sink that has not confirmed it when the agent
-     * stops. Every line has been: the position is the file's end. */
+    /* When the agent stops, a sink has the record but has not acknowledged
+     * it. Every line has been acknowledged, so the position is the file's
+     * end. */
     v.hold = true;
     pods_say(true, POD_END_KNOWN, 1, 0, "Error");
     pump(&v);
@@ -6084,10 +6220,10 @@ static void test_an_end_is_owed_across_a_restart(void)
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.made, 2);
-    CHECK_U64((uint64_t)v.n, 4); /* and no line read again */
+    CHECK_U64((uint64_t)v.n, 4); /* and no line is read again */
     CHECK_STR(v.msg[3], "container terminated: Error (exit code 1, restart 0)");
 
-    /* Confirmed this time. */
+    /* This time the record is acknowledged. */
     mono_advance(400);
     pump(&v);
     CHECK_U64(watcher_source_count(v.w), 0);
@@ -6096,8 +6232,8 @@ static void test_an_end_is_owed_across_a_restart(void)
     CHECK_U64((uint64_t)v.made, 2);
     env_done(&v);
 
-    /* The container ends while no agent runs: the one that was killed had
-     * read its log to the end, and written that down. */
+    /* The container ends while no agent runs. The agent that was killed had
+     * read the log to its end and saved that position. */
     env_init(&v);
     v.track = true;
     v.ends  = true;
@@ -6116,9 +6252,11 @@ static void test_an_end_is_owed_across_a_restart(void)
     env_done(&v);
 }
 
-/* Off, which is the default, nothing is made and nothing is written down
- * about it; and turned on, the setting is about the files read from then
- * on: a log read to its end before is not opened for it. */
+/* Checks that no termination record is created unless
+ * input.termination_records is on. When it is off, which is the default, no
+ * record is created and nothing about records is saved. When it is turned on,
+ * it applies to the files read from then on. A log read to its end before is
+ * not opened again for a record. */
 static void test_no_end_is_said_unasked(void)
 {
     env v;
@@ -6152,8 +6290,9 @@ static void test_no_end_is_said_unasked(void)
     CHECK_U64((uint64_t)v.made, 0);
     env_done(&v);
 
-    /* Turned off, what was owed is not: a start with it off makes nothing,
-     * and nor does a later one with it on again. */
+    /* When the setting is turned off, pending records are dropped. A start
+     * with the setting off creates no record, and neither does a later start
+     * with it on again. */
     env_init(&v);
     v.track = true;
     v.ends  = true;
@@ -6166,7 +6305,7 @@ static void test_no_end_is_said_unasked(void)
     CHECK(stat(ends, &st) == 0);
     pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
     v.ends = false;
-    v.meta = true; /* the pods are known all the same: the file is not opened */
+    v.meta = true; /* with the pod cache, the file is still not opened */
     env_crash(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.made, 0);
@@ -6179,8 +6318,9 @@ static void test_no_end_is_said_unasked(void)
     env_done(&v);
 }
 
-/* The setting is one a reload applies: on, the logs being read owe their
- * end from then; off, none does. */
+/* Checks that a reload applies input.termination_records. Turned on, the
+ * logs being read get a termination record from then on. Turned off, no log
+ * gets one. */
 static void test_a_reload_turns_ends_on_and_off(void)
 {
     env v;
@@ -6216,8 +6356,8 @@ static void test_a_reload_turns_ends_on_and_off(void)
     CHECK_U64((uint64_t)v.made, 0);
     env_done(&v);
 
-    /* Turned off with a record made and not confirmed: that is not owed
-     * either, to a start that has the setting on again. */
+    /* Turned off while a record is created but not acknowledged. That record
+     * is not pending either, for a start that has the setting on again. */
     env_init(&v);
     v.track = true;
     v.ends  = true;
@@ -6241,11 +6381,12 @@ static void test_a_reload_turns_ends_on_and_off(void)
     env_done(&v);
 }
 
-/* The status that says how an instance ended comes after the file's end,
- * by as long as the kubelet takes to report it: the file waits for it past
- * its linger -- closed like any finished file, and not let go -- for a time
- * and no longer, and not at all for a status that will never say. A file
- * that goes without is counted. */
+/* Checks how long the agent waits for a termination status. The status
+ * arrives after the file's end, as late as the kubelet takes to report it.
+ * The agent keeps the file's source past its linger time, with the file
+ * closed like any finished file, for end_wait_ms and no longer. It does not
+ * wait at all for a status that will never come. A file that never gets its
+ * record is counted. */
 static void test_an_end_waits_for_the_status_and_not_for_ever(void)
 {
     env v;
@@ -6267,14 +6408,14 @@ static void test_an_end_waits_for_the_status_and_not_for_ever(void)
         return;
     }
 
-    /* Ended, and how is not known yet. */
+    /* The instance has ended, but the status does not show how yet. */
     pods_say(true, POD_END_NOT_YET, 0, 0, "");
     pump(&v);
-    mono_advance(400); /* past the linger */
+    mono_advance(400); /* past the linger time */
     pump(&v);
     CHECK_U64((uint64_t)v.made, 0);
     CHECK_U64(watcher_source_count(v.w), 1);
-    CHECK(src->fd < 0); /* a descriptor is not what waits */
+    CHECK(src->fd < 0); /* the file is closed while the agent waits */
     pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
     pump(&v);
     CHECK_U64((uint64_t)v.made, 1);
@@ -6284,7 +6425,7 @@ static void test_an_end_waits_for_the_status_and_not_for_ever(void)
     CHECK_U64(ends_unknown() - unknown, 0);
     env_done(&v);
 
-    /* Never said in time. */
+    /* The status does not arrive in time. */
     env_init(&v);
     v.track       = true;
     v.ends        = true;
@@ -6307,14 +6448,16 @@ static void test_an_end_waits_for_the_status_and_not_for_ever(void)
     mono_advance(400);
     pump(&v);
     CHECK_U64(watcher_source_count(v.w), 0);
-    /* And not owed any more: a start does not open the file for it. */
+    /* The record is no longer pending, so a start does not open the file for
+     * it. */
     pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.made, 0);
     env_done(&v);
 
-    /* A status that has moved on: not waited for. */
+    /* A status that can no longer show how this instance ended. The agent
+     * does not wait for it. */
     env_init(&v);
     v.track       = true;
     v.ends        = true;
@@ -6334,8 +6477,9 @@ static void test_an_end_waits_for_the_status_and_not_for_ever(void)
     env_done(&v);
 }
 
-/* The next instance's log does not wait for the status of the one before:
- * its lines go out, and the record of how that one ended when it is known. */
+/* Checks that the status of the previous instance does not delay the next
+ * instance's log. Its lines are sent at once, and the previous instance's
+ * termination record is sent when its status is known. */
 static void test_the_next_instance_does_not_wait_for_an_end(void)
 {
     env v;
@@ -6351,7 +6495,8 @@ static void test_the_next_instance_does_not_wait_for_an_end(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
 
-    /* Restarted: the kubelet's next file is there before any status. */
+    /* The container restarted, and its next file exists before any status
+     * arrives. */
     char next[400];
     snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
     append_lines(next, "new", 1, 2);
@@ -6372,8 +6517,8 @@ static void test_the_next_instance_does_not_wait_for_an_end(void)
     env_done(&v);
 }
 
-/* A sink with no room turns the record away like any other; it is offered
- * again, and made once. */
+/* Checks that a sink with no room refuses the termination record like any
+ * other record. The record is offered again, and created only once. */
 static void test_an_end_a_full_sink_refused_is_offered_again(void)
 {
     env v;
@@ -6392,7 +6537,7 @@ static void test_an_end_a_full_sink_refused_is_offered_again(void)
     mono_advance(400);
     pump(&v);
     CHECK_U64((uint64_t)v.made, 0);
-    CHECK_U64(watcher_source_count(v.w), 1); /* not let go before it is said */
+    CHECK_U64(watcher_source_count(v.w), 1); /* kept until the record is sent */
     v.room = 0;
     pump(&v);
     CHECK_U64((uint64_t)v.made, 1);
@@ -6400,9 +6545,10 @@ static void test_an_end_a_full_sink_refused_is_offered_again(void)
     env_done(&v);
 }
 
-/* A finished file whose last bytes have no newline lets them go when it is
- * closed, as a record cut short. The record of how the instance ended comes
- * after that one, and the file is closed and let go all the same. */
+/* Checks a finished file whose last bytes have no newline. When the file is
+ * closed, those bytes are sent as a truncated record. The termination record
+ * comes after that one, and the file is still closed and its source
+ * removed. */
 static void test_an_end_follows_a_last_line_with_no_newline(void)
 {
     env v;
@@ -6421,8 +6567,8 @@ static void test_an_end_follows_a_last_line_with_no_newline(void)
 
     pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
     pump(&v);
-    CHECK_U64((uint64_t)v.made, 0); /* not ahead of what the file still holds */
-    mono_advance(400);              /* past the linger */
+    CHECK_U64((uint64_t)v.made, 0); /* not before the file's last bytes */
+    mono_advance(400);              /* past the linger time */
     pump(&v);
     CHECK_U64((uint64_t)v.n, 4);
     CHECK_U64((uint64_t)v.made, 1);
@@ -6434,11 +6580,12 @@ static void test_an_end_follows_a_last_line_with_no_newline(void)
     env_done(&v);
 }
 
-/* A pod that is deleted takes its logs with it within a second of its
- * containers' end, sooner than its status reaches the agent: a log that is
- * deleted is its instance's last file still, as one rotated away is not,
- * and says how the instance ended -- read through the descriptor that is
- * open, or closed already and waiting for the status. */
+/* Checks that a deleted log still gets its termination record. A deleted
+ * pod's logs are removed within a second of its containers' end, before its
+ * status reaches the agent. A deleted log is still its instance's last file,
+ * unlike a rotated one, so it gets the record. This holds while its
+ * descriptor is still open, and also after the file was closed while the
+ * agent waits for the status. */
 static void test_a_deleted_log_still_says_its_end(void)
 {
     env v;
@@ -6499,7 +6646,7 @@ static void test_a_deleted_log_still_says_its_end(void)
     env_done(&v);
 }
 
-/* The file's last change, moved by `by` seconds. */
+/* Moves the file's modification time by `by` seconds. */
 static void touch_by(const char *path, long by)
 {
     struct stat st;
@@ -6509,12 +6656,13 @@ static void touch_by(const char *path, long by)
     CHECK(utimensat(AT_FDCWD, path, at, 0) == 0);
 }
 
-/* An instance that could not be started writes nothing, and its log can be
- * found when its status already says it ended: an empty file nothing will
- * be written to, which is not opened to be read. It is for its end, when it
- * was made since the setting came on -- and not when it is older, which is
- * every silent init container a node has: turning the setting on says
- * nothing of those, at the start it is turned on with or at a later one. */
+/* Checks an empty log found after its status already shows that the
+ * instance ended. An instance that could not be started writes nothing, so
+ * its log is an empty file that will never be written, and it is not opened
+ * for reading. It gets a termination record if it was created after the
+ * setting was turned on. An older empty log, such as that of every silent
+ * init container on a node, gets no record, neither at the start that turns
+ * the setting on nor at a later start. */
 static void test_an_empty_log_found_ended_says_its_end(void)
 {
     env v;
@@ -6540,8 +6688,8 @@ static void test_an_empty_log_found_ended_says_its_end(void)
     CHECK_U64((uint64_t)v.made, 0);
     CHECK_U64(watcher_source_count(v.w), 0);
 
-    /* The next instance cannot be started, and its status says so before a
-     * look finds its log. */
+    /* The next instance cannot be started, and its status shows that before
+     * a scan finds its log. */
     char next[400];
     snprintf(next, sizeof(next), "%.*s1.log", (int)(strlen(v.log) - strlen("0.log")), v.log);
     g_pods.instance = 1;
@@ -6564,9 +6712,9 @@ static void test_an_empty_log_found_ended_says_its_end(void)
     pump(&v);
     watcher_scan(v.w);
     pump(&v);
-    CHECK_U64((uint64_t)v.made, 1); /* also by the next start */
+    CHECK_U64((uint64_t)v.made, 1); /* not again at the next start */
 
-    /* And one more, started and ended while no agent runs. */
+    /* One more instance starts and ends while no agent runs. */
     watcher_checkpoint(v.w);
     watcher_free(v.w);
     checkpoint_close(v.cp);
@@ -6582,8 +6730,9 @@ static void test_an_empty_log_found_ended_says_its_end(void)
     CHECK_STR(v.msg[1], "container terminated: StartError (exit code 128, restart 2)");
     env_done(&v);
 
-    /* Turned off and on again, the setting is new: what was made while it
-     * was off is as old as what was there before it ever was on. */
+    /* When the setting is turned off and on again, it counts as new. An empty
+     * log created while it was off is treated like a log that existed before
+     * the setting was first turned on. */
     env_init(&v);
     v.track     = true;
     v.ends      = true;
@@ -6612,9 +6761,9 @@ static void test_an_empty_log_found_ended_says_its_end(void)
     env_done(&v);
 }
 
-/* A read that fails leaves a file with more in it than was read, and with
- * nothing to hand over: the record of how the instance ended does not go
- * ahead of the lines a later look reads, and is made once, after them. */
+/* Checks a file whose read fails, so that it holds more than was read and
+ * has nothing ready to pass on. The termination record is not sent before
+ * the lines that a later scan reads. It is created once, after them. */
 static void test_no_end_ahead_of_what_a_failed_read_left(void)
 {
     env v;
@@ -6643,7 +6792,7 @@ static void test_no_end_ahead_of_what_a_failed_read_left(void)
     pump(&v);
     CHECK(src->read_failed);
     CHECK_U64((uint64_t)v.made, 0);
-    mono_advance(400); /* closed, and found again longer than it was read */
+    mono_advance(400); /* closed, then found again with unread bytes */
     pump(&v);
     pump(&v);
     watcher_scan(v.w);
@@ -6655,7 +6804,8 @@ static void test_no_end_ahead_of_what_a_failed_read_left(void)
     env_done(&v);
 }
 
-/* How many files the ends file says owe their record. */
+/* Returns the number of files that the ends file lists as still needing
+ * their termination record, or -1 if the file cannot be opened. */
 static int ends_listed(const env *v)
 {
     char ends[160];
@@ -6672,10 +6822,10 @@ static int ends_listed(const env *v)
     return n;
 }
 
-/* A log rotated while no agent runs is found again under its rotated name,
- * and its position with it. Under that name it is not its instance's last
- * file: what was written down of it owing the record goes when the
- * position is found to be a rotated file's. */
+/* Checks a log rotated while no agent runs. It is found again under its
+ * rotated name, and its position moves with it. Under that name it is not
+ * its instance's last file, so its entry in the ends file is removed when
+ * the cleanup finds that the position belongs to a rotated file. */
 static void test_a_position_under_a_rotated_name_owes_no_end(void)
 {
     env v;
@@ -6707,8 +6857,9 @@ static void test_a_position_under_a_rotated_name_owes_no_end(void)
     env_done(&v);
 }
 
-/* A log the kubelet rotated away is not its instance's last file: the
- * record follows the file the instance was writing when it ended. */
+/* Checks that a log the kubelet rotated is not its instance's last file. The
+ * termination record follows the file the instance was writing when it
+ * ended. */
 static void test_a_rotated_log_says_no_end(void)
 {
     env v;
@@ -6741,20 +6892,20 @@ static void test_a_rotated_log_says_no_end(void)
     env_done(&v);
 }
 
-/* One series of a counter that says its cause, as it stands. */
+/* Returns the current value of a counter's series for one cause. */
 static uint64_t cause_now(const char *family, const char *cause)
 {
     return metric_get(
         metrics_series(metrics_define(family, METRIC_COUNTER, "", "cause"), cause));
 }
 
-/* A log file that may not be opened, and a directory that may not be
- * listed, are counted under what the kernel said was wrong: a permission
- * here, and nothing under any other cause. The operator who reads the count
- * is told to look at the pod's security context, and not at the disk. A
- * directory that cannot be listed hides every file under it, and with the
- * tree's own directory that is every log on the node: it is counted, each
- * scan that finds it so. */
+/* Checks that a log file that cannot be opened, and a directory that cannot
+ * be listed, are counted under the cause from the kernel's error. Here that
+ * cause is "permission", and nothing is counted under any other cause. An
+ * operator who reads the count then checks the pod's security context, not
+ * the disk. A directory that cannot be listed hides every file under it, and
+ * for the pods directory itself that is every log on the node. It is counted
+ * at each scan that finds it unreadable. */
 static void test_a_refusal_is_counted_under_its_cause(void)
 {
     env v;
@@ -6764,8 +6915,8 @@ static void test_a_refusal_is_counted_under_its_cause(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, 2);
 
-    /* Two files that may not be opened: the one being written, and one
-     * rotated away unread. */
+    /* Two files that cannot be opened: the live file, and a rotated file
+     * that was never read. */
     char locked[320], rotated[352], shut_dir[320], shut[352];
     make_log(&v, "locked", locked, sizeof(locked));
     append_lines(locked, "locked", 1, 3);
@@ -6780,15 +6931,15 @@ static void test_a_refusal_is_counted_under_its_cause(void)
     const uint64_t dir_permission  = cause_now("logagent_dir_read_errors_total", "permission");
     const uint64_t dir_all         = rendered_total("logagent_dir_read_errors_total");
 
-    /* The suite runs as root, whom no mode keeps out: the scan is made as
-     * somebody else. */
+    /* The suite runs as root, which no file mode blocks, so the scan runs as
+     * another user. */
     CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0 && chmod(shut_dir, 0) == 0);
     CHECK(chmod(rotated, 0) == 0);
     CHECK(seteuid(65534) == 0);
     watcher_scan(v.w);
     CHECK(seteuid(0) == 0);
-    /* A process that has changed who it is may no longer be traced, and
-     * the leak check at exit is a tracer. */
+    /* A process that has changed its user ID can no longer be traced, and
+     * the leak check at exit traces the process. */
     CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
 
     CHECK_U64(cause_now("logagent_file_open_errors_total", "permission") - open_permission, 2);
@@ -6796,8 +6947,8 @@ static void test_a_refusal_is_counted_under_its_cause(void)
     CHECK_U64(cause_now("logagent_dir_read_errors_total", "permission") - dir_permission, 1);
     CHECK_U64(rendered_total("logagent_dir_read_errors_total") - dir_all, 1);
 
-    /* Let in again, both are read from their start, and nothing more is
-     * counted. */
+    /* With access restored, all three files are read from their start, and
+     * nothing more is counted. */
     CHECK(chmod(locked, 0o644) == 0 && chmod(shut_dir, 0o755) == 0 && chmod(rotated, 0o644) == 0);
     v.n = 0;
     watcher_scan(v.w);
@@ -6807,8 +6958,9 @@ static void test_a_refusal_is_counted_under_its_cause(void)
     CHECK_U64(rendered_total("logagent_file_open_errors_total") - open_all, 2);
     CHECK_U64(rendered_total("logagent_dir_read_errors_total") - dir_all, 1);
 
-    /* The tree's own directory, gone: a pod's directory that is gone is a
-     * pod deleted, and this one is every log on the node. */
+    /* The pods directory itself is gone. A missing pod directory means a
+     * deleted pod, but a missing pods directory hides every log on the node,
+     * so it is counted under "missing". */
     const uint64_t dir_missing = cause_now("logagent_dir_read_errors_total", "missing");
     char           away[160];
     snprintf(away, sizeof(away), "%s/away", v.root);
@@ -6820,9 +6972,9 @@ static void test_a_refusal_is_counted_under_its_cause(void)
     env_done(&v);
 }
 
-/* A compressed copy that a position names and that may not be opened is
- * counted the same way: what it owes is not read while that lasts, and is
- * read when it is let in. */
+/* Checks that a compressed copy that a position names and that cannot be
+ * opened is counted the same way. Its undelivered lines are not read while
+ * access is denied, and are read once access is restored. */
 static void test_a_compressed_copy_refused_is_counted_under_its_cause(void)
 {
     env v;
@@ -6847,9 +6999,9 @@ static void test_a_compressed_copy_refused_is_counted_under_its_cause(void)
     pump(&v);
     watcher_checkpoint(v.w);
 
-    /* Killed, and started as somebody the copy's mode keeps out: the suite
-     * runs as root, whom none does. The positions are collected before
-     * that, as a start collects them before it has a watcher. */
+    /* The agent is killed and started as a user that the copy's mode blocks,
+     * because the suite runs as root, which no mode blocks. The positions are
+     * cleaned up first, as a start does before it creates a watcher. */
     v.hold = false;
     watcher_free(v.w);
     checkpoint_close(v.cp);
@@ -6880,10 +7032,11 @@ static void test_a_compressed_copy_refused_is_counted_under_its_cause(void)
     env_done(&v);
 }
 
-/* A watch the kernel refuses is counted under why it did: its limit, which
- * is the user's on the whole node, is not a permission and is not memory.
- * One it has no entry for -- the path is gone -- is nothing to count. And
- * a file without a watch is read all the same, by the scan. */
+/* Checks that a watch the kernel refuses is counted under the cause of the
+ * error. The watch limit, which applies per user on the whole node, is
+ * counted as "limit", not as permission or memory. ENOENT, because the path
+ * is gone, is not counted. A file without a watch is still read by the
+ * scan. */
 static void test_a_refused_watch_is_counted_under_its_cause(void)
 {
     static const struct {
@@ -6931,31 +7084,32 @@ static void test_a_refused_watch_is_counted_under_its_cause(void)
     env_done(&v);
 }
 
-/* One series of a gauge that says its cause, as it stands; with no cause,
- * the one series of a gauge that has none. */
+/* Returns the current value of a gauge's series for one cause. With a null
+ * cause, returns the single series of a gauge without a cause label. */
 static uint64_t state_now(const char *family, const char *cause)
 {
     return metric_get(metrics_series(
         metrics_define(family, METRIC_GAUGE, "", cause ? "cause" : nullptr), cause));
 }
 
-/* A scan made as somebody whom a mode keeps out: the suite runs as root,
- * whom none does. */
+/* Runs a scan as an unprivileged user, whom file modes can block. The suite
+ * runs as root, which no mode blocks. */
 static void scan_as_nobody(env *v)
 {
     CHECK(seteuid(65534) == 0);
     watcher_scan(v->w);
     CHECK(seteuid(0) == 0);
-    /* A process that has changed who it is may no longer be traced, and
-     * the leak check at exit is a tracer. */
+    /* A process that has changed its user ID can no longer be traced, and
+     * the leak check at exit traces the process. */
     CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
 }
 
-/* What a scan could not open or list is so until a scan can, and is said
- * as that: how many files and directories, under why. The counts of the
- * attempts rise with every scan and say nothing between two of them: read
- * over a window, files as shut as before were no trouble for as long as no
- * scan came. */
+/* Checks the logagent_files_unreadable and logagent_dirs_unreadable gauges.
+ * They report how many files and directories the last scan could not open or
+ * list, by cause, until a scan succeeds. The error counters grow with every
+ * scan and do not change between scans. Read over a time window, they would
+ * show no problem while no scan runs, even though the files are still
+ * unreadable. */
 static void test_what_a_scan_could_not_open_is_said_until_one_can(void)
 {
     env v;
@@ -6990,13 +7144,14 @@ static void test_what_a_scan_could_not_open_is_said_until_one_can(void)
         CHECK_U64(rendered_total("logagent_dir_read_errors_total") - lists, scan);
     }
 
-    /* One of the two files let in: one is left, and the directory. */
+    /* Access is restored to one of the two files. One file and the directory
+     * are still unreadable. */
     CHECK(chmod(rotated, 0o644) == 0);
     scan_as_nobody(&v);
     CHECK_U64(state_now("logagent_files_unreadable", "permission"), 1);
     CHECK_U64(state_now("logagent_dirs_unreadable", "permission"), 1);
 
-    /* All of them: nothing is. */
+    /* Access is restored to all of them, so nothing is unreadable. */
     CHECK(chmod(locked, 0o644) == 0 && chmod(shut_dir, 0o755) == 0);
     v.n = 0;
     scan_as_nobody(&v);
@@ -7005,8 +7160,9 @@ static void test_what_a_scan_could_not_open_is_said_until_one_can(void)
     CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
     CHECK_U64(rendered_total("logagent_dirs_unreadable"), 0);
 
-    /* The tree's own directory gone is one directory that cannot be
-     * listed, for another reason, and back it is none. */
+    /* A missing pods directory counts as one directory that cannot be
+     * listed, with the cause "missing". Once it is back, the count is
+     * zero. */
     char away[160];
     snprintf(away, sizeof(away), "%s/away", v.root);
     CHECK(rename(v.pods, away) == 0);
@@ -7020,8 +7176,9 @@ static void test_what_a_scan_could_not_open_is_said_until_one_can(void)
     env_done(&v);
 }
 
-/* The same for a watch: as many as the last scan could not set, under why
- * the kernel refused them, until a scan sets them. */
+/* Same as above for watches. logagent_watches_unset reports how many watches
+ * the last scan could not set, by the cause of the kernel's error, until a
+ * scan sets them. */
 static void test_watches_a_scan_could_not_set_are_said_until_one_can(void)
 {
     env v;
@@ -7053,7 +7210,8 @@ static void test_watches_a_scan_could_not_set_are_said_until_one_can(void)
             CHECK_U64(unset, first);
     }
 
-    /* Refused for something else at the next scan, they are that. */
+    /* If the next scan fails with a different error, the watches are counted
+     * under that cause. */
     watches_refused_with = ENOMEM;
     watcher_scan(v.w);
     watches_refused_with = 0;
@@ -7061,7 +7219,8 @@ static void test_watches_a_scan_could_not_set_are_said_until_one_can(void)
     CHECK_U64(state_now("logagent_watches_unset", "memory"), first);
     CHECK_U64(rendered_total("logagent_watches_unset"), first);
 
-    /* And set, none is. The file was read all the while. */
+    /* Once the watches are set, the count is zero. The file was read the
+     * whole time. */
     watcher_scan(v.w);
     pump(&v);
     CHECK_U64(rendered_total("logagent_watches_unset"), 0);
@@ -7069,8 +7228,9 @@ static void test_watches_a_scan_could_not_set_are_said_until_one_can(void)
     env_done(&v);
 }
 
-/* And for the files past input.max_open_files: as many as the last scan
- * left unopened, until it leaves none. */
+/* Same for files past input.max_open_files. logagent_files_over_limit
+ * reports how many files the last scan left unopened, until a scan leaves
+ * none. */
 static void test_files_past_the_limit_are_said_until_none_is(void)
 {
     env v;
@@ -7103,10 +7263,10 @@ static void test_files_past_the_limit_are_said_until_none_is(void)
     env_done(&v);
 }
 
-/* A file that is open and whose last read failed cannot be read either,
- * and is said with those that cannot be opened, under a cause of its own:
- * as the metrics are read, since a read fails and works again between two
- * scans, and for as long as none has worked. */
+/* Checks that an open file whose last read failed is counted in
+ * logagent_files_unreadable, under its own cause "read". The value is set
+ * when the metrics are read, because a read can fail and work again between
+ * two scans. The file is counted for as long as no read has worked. */
 static void test_a_file_whose_read_failed_is_said_until_one_works(void)
 {
     env v;
@@ -7124,7 +7284,7 @@ static void test_a_file_whose_read_failed_is_said_until_one_works(void)
     watcher_sample_gauges(v.w);
     CHECK_U64(state_now("logagent_files_unreadable", "read"), 0);
 
-    /* The descriptor, swapped for one that may only be written. */
+    /* Replace the descriptor with one that is open for writing only. */
     int was = dup(src->fd);
     append_lines(v.log, "late", 1, 3);
     int wfd = open(v.log, O_WRONLY | O_CLOEXEC);
@@ -7137,14 +7297,15 @@ static void test_a_file_whose_read_failed_is_said_until_one_works(void)
     CHECK_U64(state_now("logagent_files_unreadable", "read"), 1);
     CHECK_U64(rendered_total("logagent_files_unreadable"), 1);
 
-    /* A scan asks again, is failed again, and takes nothing back. */
+    /* A scan tries again, the read fails again, and the count stays. */
     watcher_scan(v.w);
     pump(&v);
     CHECK(src->read_failed);
     watcher_sample_gauges(v.w);
     CHECK_U64(state_now("logagent_files_unreadable", "read"), 1);
 
-    /* Readable again, it is read at the next scan, and is none. */
+    /* Once the file is readable again, the next scan reads it, and the count
+     * is zero. */
     CHECK(dup2(was, src->fd) == src->fd);
     close(was);
     watcher_scan(v.w);
@@ -7156,11 +7317,12 @@ static void test_a_file_whose_read_failed_is_said_until_one_works(void)
     env_done(&v);
 }
 
-/* A rate over a cause begins before its first failure: every cause of a
- * file that cannot be opened, of a directory that cannot be listed, of a
- * watch that cannot be set and of bytes let go unread is a series from the
- * start, at zero. So is every cause of what a scan could not do, which an
- * alert reads as it stands. */
+/* Checks that every cause label exists as a series from the start, at zero,
+ * so that a rate over a cause starts before the first failure. This covers
+ * the causes of files that cannot be opened, directories that cannot be
+ * listed, watches that cannot be set, and deleted bytes dropped unread. It
+ * also covers every cause of the gauges for what a scan could not do, which
+ * alerts read directly. */
 static void test_every_cause_is_a_series_from_the_start(void)
 {
     metrics_reset();
