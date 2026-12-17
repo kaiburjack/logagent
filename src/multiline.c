@@ -35,8 +35,6 @@ static bool digits(const char *s, size_t len, size_t off, size_t n)
  * 2026/08/21 09:00:00, 09:00:00.123 or Aug 21 09:00:00. */
 static bool looks_like_timestamp(const char *s, size_t len)
 {
-    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-
     size_t off = 0;
     if (len > 0 && (s[0] == '[' || s[0] == '<'))
         off = 1;
@@ -53,15 +51,11 @@ static bool looks_like_timestamp(const char *s, size_t len)
         return true;
 
     /* Syslog's "Aug 21 ...": month name, space, day. */
-    if (off + 6 <= len && s[off + 3] == ' ') {
-        for (const char *m = months; *m; m += 3) {
-            if (memcmp(s + off, m, 3) != 0)
-                continue;
-            size_t d = off + 4;
-            while (d < len && s[d] == ' ')
-                d++;
-            return digits(s, len, d, 1);
-        }
+    if (off + 6 <= len && s[off + 3] == ' ' && text_month(s + off)) {
+        size_t d = off + 4;
+        while (d < len && s[d] == ' ')
+            d++;
+        return digits(s, len, d, 1);
     }
     return false;
 }

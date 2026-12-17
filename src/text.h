@@ -42,6 +42,10 @@ typedef enum {
 bool        text_mode_from_name(const char *name, text_mode *out);
 const char *text_mode_name(text_mode mode);
 
+/* Returns the month, 1 to 12, for the English three-letter name ("Jan") in
+ * the 3 bytes at s. Returns 0 if they are not a month name. */
+int text_month(const char *s);
+
 /* Parses one line into `out` as the JSON parser would: message, timestamp and
  * severity when the format has them, and lifted fields, within cfg's limits.
  * Returns false when the line does not have the mode's shape; it then ships

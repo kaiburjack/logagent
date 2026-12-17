@@ -14,6 +14,154 @@ typedef struct {
     size_t      len;
 } token;
 
+[[gnu::always_inline]] static inline bool is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+[[gnu::always_inline]] static inline bool is_alpha(char c)
+{
+    return (unsigned char)((c | 0x20) - 'a') <= 'z' - 'a';
+}
+
+/* Returns whether the n bytes at s are "-". Envoy, nginx and morgan write "-"
+ * for a missing value. */
+[[gnu::always_inline]] static inline bool is_dash(const char *s, size_t n)
+{
+    return n == 1 && s[0] == '-';
+}
+
+/* Returns the index after the run of byte c that starts at s[i]. */
+[[gnu::always_inline]] static inline size_t skip_byte(const char *s, size_t i, size_t len,
+                                                      char c)
+{
+    while (i < len && s[i] == c)
+        i++;
+    return i;
+}
+
+/* Returns the index of the first byte c at or after s[i], or len if there is
+ * none. */
+[[gnu::always_inline]] static inline size_t find_byte(const char *s, size_t i, size_t len,
+                                                      char c)
+{
+    while (i < len && s[i] != c)
+        i++;
+    return i;
+}
+
+[[gnu::always_inline]] static inline size_t skip_digits(const char *s, size_t i, size_t len)
+{
+    while (i < len && is_digit(s[i]))
+        i++;
+    return i;
+}
+
+/* Returns the two digits at s as a number. The caller checks that they are
+ * digits. */
+[[gnu::always_inline]] static inline int two(const char *s)
+{
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+/* Returns whether HH:MM:SS at s is a valid time of day. A leap second (60)
+ * is allowed. The caller checks that the six bytes are digits. */
+[[gnu::always_inline]] static inline bool clock_ok(const char *s)
+{
+    return two(s) <= 23 && two(s + 3) <= 59 && two(s + 6) <= 60;
+}
+
+/* Reads the two digits at s into *out. Returns false if either byte is not a
+ * digit. */
+[[gnu::always_inline]] static inline bool two_digits(const char *s, int *out)
+{
+    if (!is_digit(s[0]) || !is_digit(s[1]))
+        return false;
+    *out = two(s);
+    return true;
+}
+
+/* Returns whether the n bytes at s match the shape. In the shape, 'N' matches
+ * a digit, 'M' matches any byte, and any other byte matches itself. The
+ * caller checks that s has n bytes. Call it through shaped() with a string
+ * literal, so that the compiler unrolls the loop. */
+[[gnu::always_inline]] static inline bool shape_fits(const char *s, const char *shape, size_t n)
+{
+    for (size_t k = 0; k < n; k++)
+        if (shape[k] == 'N' ? !is_digit(s[k]) : shape[k] != 'M' && s[k] != shape[k])
+            return false;
+    return true;
+}
+
+#define shaped(s, shape) shape_fits((s), "" shape, sizeof(shape) - 1)
+
+static const char MONTHS[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+[[gnu::always_inline]] inline int text_month(const char *s)
+{
+    for (int m = 0; m < 12; m++)
+        if (memcmp(s, MONTHS + 3 * m, 3) == 0)
+            return m + 1;
+    return 0;
+}
+
+/* A level name and its severity. */
+typedef struct {
+    const char  *name;
+    uint8_t      len;
+    log_severity sev;
+} level_word;
+
+#define LW(s, sev) { s, sizeof(s) - 1, sev }
+
+/* Returns the entry of table t that matches the len bytes at s, or nullptr.
+ * If end is 0, the bytes must equal the name. Otherwise they must start with
+ * the name, followed by the byte end. No name in a table is a prefix of
+ * another, so at most one entry matches. */
+[[gnu::always_inline]] static inline const level_word *level_in(const level_word *t, size_t n,
+                                                                const char *s, size_t len,
+                                                                char end)
+{
+    for (size_t k = 0; k < n; k++) {
+        size_t w = t[k].len;
+        if ((end ? w < len && s[w] == end : w == len) && memcmp(s, t[k].name, w) == 0)
+            return &t[k];
+    }
+    return nullptr;
+}
+
+#define LEVEL_IN(table, s, len, end) level_in(table, _Countof(table), s, len, end)
+
+/* Marks the line as parsed, with severity sev and the n bytes at msg as the
+ * message. Returns true. */
+[[gnu::always_inline]] static inline bool accept(parsed_line *out, log_severity sev,
+                                                 const char *msg, size_t n)
+{
+    out->severity = sev;
+    out->msg      = msg;
+    out->msg_len  = n;
+    out->matched  = true;
+    return true;
+}
+
+/* Splits a request such as "GET /path HTTP/1.1" at its spaces. Returns false
+ * if there is no space. Sets proto->s to nullptr if there is no second
+ * space. */
+[[gnu::always_inline]] static inline bool request_parts(const char *s, size_t n, token *method,
+                                                        token *path, token *proto)
+{
+    const char *sp1 = mem_find(s, ' ', n);
+    if (!sp1)
+        return false;
+    *method         = (token){ s, (size_t)(sp1 - s) };
+    const char *p   = sp1 + 1;
+    size_t      pn  = n - method->len - 1;
+    const char *sp2 = mem_find(p, ' ', pn);
+    *path           = (token){ p, sp2 ? (size_t)(sp2 - p) : pn };
+    *proto          = sp2 ? (token){ sp2 + 1, pn - path->len - 1 } : (token){ nullptr, 0 };
+    return true;
+}
+
 /* A skipped field or a cut value marks the lift incomplete (parsed_line). */
 static void put_field(parsed_line *out, const char *key, size_t key_len, bool plain,
                       const char *val, size_t val_len, uint64_t bit)
@@ -156,67 +304,75 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
     return dst;
 }
 
-/* key=value, key="value with spaces". Anything that is not a pair is skipped:
- * a logfmt line is often a sentence with pairs at the end. */
-static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
-                            const char *s,
-                            size_t len)
+/* Reads the value of a pair at s[i]. A quoted value can contain Go's escaped
+ * quotes. A bare value ends at the next space, or also at a tab if tab is
+ * set. Sets *v to the value and *esc to whether it contains a backslash.
+ * Returns the index after the value, past the closing quote if there is
+ * one. */
+[[gnu::always_inline]] static inline size_t pair_value(const char *s, size_t i, size_t len,
+                                                       bool tab, token *v, bool *esc)
 {
-    uint32_t added = 0;
+    *esc = false;
+    if (i < len && s[i] == '"') {
+        size_t vs = ++i;
+        while (i < len && s[i] != '"') {
+            /* Go escapes quotes in a value, so err="a \"b\" c" does not end at b. */
+            if (s[i] == '\\' && i + 1 < len) {
+                *esc = true;
+                i++;
+            }
+            i++;
+        }
+        *v = (token){ s + vs, i - vs };
+        return i < len ? i + 1 : i;
+    }
+    size_t vs = i;
+    while (i < len && s[i] != ' ' && !(tab && s[i] == '\t'))
+        i++;
+    *v = (token){ s + vs, i - vs };
+    return i;
+}
 
-    for (size_t i = 0; i < len;) {
+/* Finds the next key=value or key="value" pair at or after s[*at], with the
+ * value's escapes resolved. Returns false if there is none. Anything that is
+ * not a pair is skipped, because a logfmt line is often a sentence with some
+ * pairs at the end. */
+[[gnu::always_inline]] static inline bool next_pair(arena *scratch, const char *s, size_t len,
+                                                    size_t *at, token *key, token *val)
+{
+    for (size_t i = *at; i < len;) {
         if (!key_char(s[i])) {
             i++;
             continue;
         }
-        size_t key_start = i;
+        size_t ks = i;
         while (i < len && key_char(s[i]))
             i++;
-        if (i >= len || s[i] != '=' || i == key_start ||
-            !key_is_a_name(s + key_start, i - key_start)) {
+        if (i >= len || s[i] != '=' || !key_is_a_name(s + ks, i - ks)) {
             /* Not a pair: skip the rest of the word. */
             while (i < len && s[i] != ' ' && s[i] != '\t')
                 i++;
             continue;
         }
-
-        size_t key_len = i - key_start;
-        i++; /* the '=' */
-
-        size_t val_start;
-        size_t val_len;
-        bool   escaped = false;
-        if (i < len && s[i] == '"') {
-            i++;
-            val_start = i;
-            while (i < len && s[i] != '"') {
-                /* Go quotes its quotes: err="a \"b\" c" must not end at b. */
-                if (s[i] == '\\' && i + 1 < len) {
-                    escaped = true;
-                    i++;
-                }
-                i++;
-            }
-            val_len = i - val_start;
-            if (i < len)
-                i++; /* the closing quote */
-        } else {
-            val_start = i;
-            while (i < len && s[i] != ' ' && s[i] != '\t')
-                i++;
-            val_len = i - val_start;
-        }
-
-        const char *val = s + val_start;
-        if (escaped) {
-            const char *u = logfmt_unescape(scratch, val, &val_len);
+        *key = (token){ s + ks, i - ks };
+        bool esc;
+        *at = pair_value(s, i + 1, len, true, val, &esc);
+        if (esc) {
+            const char *u = logfmt_unescape(scratch, val->s, &val->len);
             if (u)
-                val = u;
+                val->s = u;
         }
-        if (add_field(scratch, out, cfg, s + key_start, key_len, val, val_len))
-            added++;
+        return true;
     }
-    return added;
+    return false;
+}
+
+static void lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                        const char *s, size_t len)
+{
+    token k, v;
+    for (size_t i = 0; next_pair(scratch, s, len, &i, &k, &v);)
+        add_field(scratch, out, cfg, k.s, k.len, v.s, v.len);
 }
 
 /* A logfmt line (Grafana, Loki, many Go programs):
@@ -237,102 +393,54 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
     uint32_t sev_rank = UINT32_MAX;
     uint32_t msg_rank = UINT32_MAX;
 
-    for (size_t i = 0; i < len;) {
-        if (!key_char(line[i])) {
-            i++;
-            continue;
-        }
-        size_t key_start = i;
-        while (i < len && key_char(line[i]))
-            i++;
-        if (i >= len || line[i] != '=' || i == key_start ||
-            !key_is_a_name(line + key_start, i - key_start)) {
-            while (i < len && line[i] != ' ' && line[i] != '\t')
-                i++;
-            continue;
-        }
-
-        const char *key     = line + key_start;
-        size_t      key_len = i - key_start;
-        i++;
-
-        size_t val_start, val_len;
-        bool   escaped = false;
-        if (i < len && line[i] == '"') {
-            i++;
-            val_start = i;
-            while (i < len && line[i] != '"') {
-                if (line[i] == '\\' && i + 1 < len) {
-                    escaped = true;
-                    i++;
-                }
-                i++;
-            }
-            val_len = i - val_start;
-            if (i < len)
-                i++;
-        } else {
-            val_start = i;
-            while (i < len && line[i] != ' ' && line[i] != '\t')
-                i++;
-            val_len = i - val_start;
-        }
-
-        const char *val = line + val_start;
-        if (escaped) {
-            const char *u = logfmt_unescape(scratch, val, &val_len);
-            if (u)
-                val = u;
-        }
+    token k, v;
+    for (size_t i = 0; next_pair(scratch, line, len, &i, &k, &v);) {
         pairs++;
 
-        uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
+        uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
         if (tr < ts_rank) {
             uint64_t ns;
             /* Zero means unset, as in parse.c. */
-            if (parse_ts_from_text(val, val_len, &ns) && ns != 0) {
+            if (parse_ts_from_text(v.s, v.len, &ns) && ns != 0) {
                 out->lift_incomplete |= ts_rank != UINT32_MAX; /* the one it displaces */
                 ts_rank         = tr;
                 out->ts_ns      = ns;
                 out->has_ts     = true;
-                out->ts_key     = key;
-                out->ts_key_len = (uint32_t)key_len;
-                out->ts_val     = val;
-                out->ts_val_len = (uint32_t)val_len;
+                out->ts_key     = k.s;
+                out->ts_key_len = (uint32_t)k.len;
+                out->ts_val     = v.s;
+                out->ts_val_len = (uint32_t)v.len;
                 continue;
             }
         }
-        uint32_t sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
+        uint32_t sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, k.s, k.len);
         if (sr < sev_rank) {
             log_severity sev;
-            if (log_severity_parse(val, val_len, &sev)) {
+            if (log_severity_parse(v.s, v.len, &sev)) {
                 out->lift_incomplete |= sev_rank != UINT32_MAX;
                 sev_rank      = sr;
                 out->severity = sev;
                 continue;
             }
         }
-        uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
+        uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, k.s, k.len);
         if (mr < msg_rank) {
             out->lift_incomplete |= msg_rank != UINT32_MAX;
             msg_rank = mr;
-            msg      = val;
-            msg_len  = val_len;
+            msg      = v.s;
+            msg_len  = v.len;
             continue;
         }
 
         if (cfg->lift_fields)
-            add_field(scratch, out, cfg, key, key_len, val, val_len);
+            add_field(scratch, out, cfg, k.s, k.len, v.s, v.len);
     }
 
     if (pairs == 0)
         return false;
 
     /* No message key: the whole line is the message. */
-    out->msg     = msg ? msg : line;
-    out->msg_len = msg ? msg_len : len;
-    out->matched = true;
-    return true;
+    return accept(out, out->severity, msg ? msg : line, msg ? msg_len : len);
 }
 
 /* --------------------------------------------------------------- istio -- */
@@ -343,16 +451,9 @@ static bool looks_like_pairs(const char *s, size_t len)
 {
     if (len == 0)
         return false;
-
-    size_t i = 0;
-    while (i < len) {
-        while (i < len && s[i] == ' ')
-            i++;
-        if (i >= len)
-            break;
+    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
         size_t start = i;
-        while (i < len && s[i] != ' ')
-            i++;
+        i            = find_byte(s, i, len, ' ');
         /* A tab inside the token means message text glued to a pair. */
         if (!mem_find(s + start, '=', i - start) || mem_find(s + start, '\t', i - start))
             return false;
@@ -370,7 +471,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
 {
     /* An RFC3339 stamp starts with a digit and is at most 35 bytes, so the
      * tab search stops at 40; this keeps the AUTO probe cheap on long lines. */
-    if (len == 0 || line[0] < '0' || line[0] > '9')
+    if (len == 0 || !is_digit(line[0]))
         return false;
     const char *t1 = mem_find(line, '\t', len < 40 ? len : 40);
     if (!t1)
@@ -407,15 +508,11 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
         bool        last = n + 1 == _Countof(chunk);
         const char *tab  = last ? nullptr : mem_find(body + i, '\t', body_len - i);
         size_t      end  = tab ? (size_t)(tab - body) : body_len;
-        chunk[n].s      = body + i;
-        chunk[n].len    = end - i;
-        n++;
+        chunk[n++]       = (token){ body + i, end - i };
         if (!tab)
             break;
         i = end + 1;
     }
-    if (n == 0)
-        return false;
     /* Drop the empty chunk a trailing tab leaves. */
     if (n > 1 && chunk[n - 1].len == 0)
         n--;
@@ -432,58 +529,40 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
         add_named(scratch, out, cfg, "scope", chunk[0].s, chunk[0].len);
         first = 1;
     }
-
-    out->msg     = chunk[first].s;
-    out->msg_len = (size_t)((chunk[n - 1].s + chunk[n - 1].len) - chunk[first].s);
-    out->matched = true;
-    (void)scratch;
-    return true;
+    return accept(out, out->severity, chunk[first].s,
+                  (size_t)((chunk[n - 1].s + chunk[n - 1].len) - chunk[first].s));
 }
 
 /* ------------------------------------------------------- go std logger -- */
 
-/* "2026/08/22" -- the date Go's standard logger leads with. */
-static bool go_std_date(const char *s, size_t n)
-{
-    if (n != 10 || s[4] != '/' || s[7] != '/')
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if (i != 4 && i != 7 && (s[i] < '0' || s[i] > '9'))
-            return false;
-    return true;
-}
-
 /* "13:20:12", or "13:20:12.123456" under the Lmicroseconds flag. */
 static bool go_std_clock(const char *s, size_t n)
 {
-    if (n != 8 && (n < 10 || n > 15 || s[8] != '.'))
-        return false;
-    if (s[2] != ':' || s[5] != ':')
-        return false;
-    for (size_t i = 0; i < n; i++) {
-        if (i == 2 || i == 5 || i == 8)
-            continue;
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-    }
-    return true;
+    return (n == 8 || (n >= 10 && n <= 15 && s[8] == '.' && skip_digits(s, 9, n) == n)) &&
+           shaped(s, "NN:NN:NN");
 }
 
-/* "server.go:42:" (Lshortfile) or "pkg/file.go:118" (haproxy ingress). Only
- * the tail ".go:<digits>[:]" is checked, since Llongfile writes a full path;
- * a URL's port never ends that way. */
-static bool go_std_caller(const char *s, size_t n)
+/* Lifts line[at, end) as the "caller" field if it is a Go caller, and returns
+ * whether it was. The Lshortfile flag writes "server.go:42:" before the
+ * message. The haproxy ingress controller writes "pkg/file.go:118" after the
+ * level. Llongfile writes a full path, so only the end is checked: ".go:",
+ * digits, and an optional colon. A URL with a port does not end that way. */
+static bool go_std_caller(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                          const char *line, size_t at, size_t end)
 {
+    const char *s = line + at;
+    size_t      n = end - at;
     if (n > 1 && s[n - 1] == ':')
         n--;
     if (n < 6)
         return false;
     size_t i = n;
-    while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9')
+    while (i > 0 && is_digit(s[i - 1]))
         i--;
-    if (i == n || i < 5 || s[i - 1] != ':')
+    if (i == n || i < 5 || s[i - 1] != ':' || memcmp(s + i - 4, ".go:", 4) != 0)
         return false;
-    return memcmp(s + i - 4, ".go:", 4) == 0;
+    add_named(scratch, out, cfg, "caller", s, n);
+    return true;
 }
 
 /* A level, not the first word of a sentence: upper case when bare ("INFO",
@@ -491,7 +570,7 @@ static bool go_std_caller(const char *s, size_t n)
  * letter: a number here is a count or status, not a syslog level. */
 static bool go_std_level(const char *s, size_t n, log_severity *sev)
 {
-    if (n == 0 || (unsigned char)((s[0] | 0x20) - 'a') > 'z' - 'a')
+    if (n == 0 || !is_alpha(s[0]))
         return false;
     bool colon = s[n - 1] == ':';
     if (colon)
@@ -507,72 +586,39 @@ static bool go_std_level(const char *s, size_t n, log_severity *sev)
  * INFO message key=value". The clock has no zone, so the CRI timestamp is
  * used. The level and the Lshortfile file:line ("caller") are optional. */
 static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, const char *line,
-                              size_t len,
-                              parsed_line *out)
+                              size_t len, parsed_line *out)
 {
     /* Date and clock; the rest is payload. */
-    size_t at = 0, tokens = 0, starts[2] = { 0 }, lens[2] = { 0 };
-    while (at < len && tokens < 2) {
-        while (at < len && line[at] == ' ')
-            at++;
-        starts[tokens] = at;
-        while (at < len && line[at] != ' ')
-            at++;
-        lens[tokens] = at - starts[tokens];
-        tokens++;
-    }
-    if (tokens < 2 || !go_std_date(line + starts[0], lens[0]) ||
-        !go_std_clock(line + starts[1], lens[1]))
+    size_t d  = skip_byte(line, 0, len, ' ');
+    size_t de = find_byte(line, d, len, ' ');
+    size_t c  = skip_byte(line, de, len, ' ');
+    size_t ce = find_byte(line, c, len, ' ');
+    if (de - d != 10 || !shaped(line + d, "NNNN/NN/NN") || !go_std_clock(line + c, ce - c))
         return false;
 
-    while (at < len && line[at] == ' ')
-        at++;
+    size_t at = skip_byte(line, ce, len, ' ');
     /* A bracket here is nginx's error log, not Go. */
     if (at < len && line[at] == '[')
         return false;
 
     /* Committed: the optional tokens below write `out` only when they match. */
-    size_t tok = at, tlen = 0;
-    while (at + tlen < len && line[at + tlen] != ' ')
-        tlen++;
-    if (go_std_caller(line + tok, tlen)) {
-        add_named(scratch, out, cfg, "caller", line + tok,
-                  line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
-        at = tok + tlen;
-        while (at < len && line[at] == ' ')
-            at++;
-        tok  = at;
-        tlen = 0;
-        while (at + tlen < len && line[at + tlen] != ' ')
-            tlen++;
+    size_t end = find_byte(line, at, len, ' ');
+    if (go_std_caller(scratch, out, cfg, line, at, end)) {
+        at  = skip_byte(line, end, len, ' ');
+        end = find_byte(line, at, len, ' ');
     }
-
     log_severity sev;
-    if (go_std_level(line + tok, tlen, &sev)) {
+    if (go_std_level(line + at, end - at, &sev)) {
         out->severity = sev;
-        at            = tok + tlen;
-        while (at < len && line[at] == ' ')
-            at++;
+        at            = skip_byte(line, end, len, ' ');
         /* The haproxy ingress controller writes the level first. */
-        tok  = at;
-        tlen = 0;
-        while (at + tlen < len && line[at + tlen] != ' ')
-            tlen++;
-        if (go_std_caller(line + tok, tlen)) {
-            add_named(scratch, out, cfg, "caller", line + tok,
-                      line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
-            at = tok + tlen;
-            while (at < len && line[at] == ' ')
-                at++;
-        }
+        end = find_byte(line, at, len, ' ');
+        if (go_std_caller(scratch, out, cfg, line, at, end))
+            at = skip_byte(line, end, len, ' ');
     }
 
     lift_logfmt(scratch, out, cfg, line + at, len - at);
-
-    out->msg     = line + at;
-    out->msg_len = len - at;
-    out->matched = true;
-    return true;
+    return accept(out, out->severity, line + at, len - at);
 }
 
 /* --------------------------------------------------------------- envoy -- */
@@ -665,6 +711,18 @@ static const envoy_field ENVOY_FIELDS[] = {
 #undef EF
 #undef EF_SKIP
 
+/* Returns where the message starts after a bracketed token: past its ']' and
+ * one space. */
+static const char *past_bracket(token t, const char *end)
+{
+    const char *m = t.s + t.len;
+    if (m < end && *m == ']')
+        m++;
+    if (m < end && *m == ' ')
+        m++;
+    return m;
+}
+
 static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
 {
@@ -684,114 +742,63 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
 
     /* [ts][pid][level][component]: the proxy's own log, not an access line.
      * The shape is enough to match; a clock without a zone is not used. */
+    log_severity sev;
     if (n >= 4 && tok[1].len > 0 && tok[1].s[-1] == '[' && tok[2].s[-1] == '[' &&
-        tok[3].s[-1] == '[') {
-        bool digits = true;
-        for (size_t k = 0; k < tok[1].len; k++)
-            if (tok[1].s[k] < '0' || tok[1].s[k] > '9')
-                digits = false;
-        log_severity own;
-        if (digits && log_severity_parse(tok[2].s, tok[2].len, &own)) {
-            const char *m = tok[3].s + tok[3].len;
-            if (m < end && *m == ']')
-                m++;
-            if (m < end && *m == ' ')
-                m++;
-            add_named(scratch, out, cfg, "component", tok[3].s, tok[3].len);
-            if (has_ts) {
-                out->ts_ns  = ts_ns;
-                out->has_ts = true;
-            }
-            out->severity = own;
-            out->msg      = m;
-            out->msg_len  = (size_t)(end - m);
-            out->matched  = true;
-            return true;
+        tok[3].s[-1] == '[' && skip_digits(tok[1].s, 0, tok[1].len) == tok[1].len &&
+        log_severity_parse(tok[2].s, tok[2].len, &sev)) {
+        const char *m = past_bracket(tok[3], end);
+        add_named(scratch, out, cfg, "component", tok[3].s, tok[3].len);
+        if (has_ts) {
+            out->ts_ns  = ts_ns;
+            out->has_ts = true;
         }
+        return accept(out, sev, m, (size_t)(end - m));
     }
 
     if (!has_ts) {
         /* "[INFO] plugin/reload: ..." (CoreDNS and others): a level word in
          * brackets, then prose. A word only: "[7]" is a nats pid. */
-        log_severity bare;
-        if (tok[0].len == 0 || !((tok[0].s[0] >= 'A' && tok[0].s[0] <= 'Z') ||
-                                 (tok[0].s[0] >= 'a' && tok[0].s[0] <= 'z')) ||
-            !log_severity_parse(tok[0].s, tok[0].len, &bare))
+        if (tok[0].len == 0 || !is_alpha(tok[0].s[0]) ||
+            !log_severity_parse(tok[0].s, tok[0].len, &sev))
             return false;
-        const char *m = tok[0].s + tok[0].len;
-        if (m < end && *m == ']')
-            m++;
-        if (m < end && *m == ' ')
-            m++;
-        out->severity = bare;
-        out->msg      = m;
-        out->msg_len  = (size_t)(end - m);
-        out->matched  = true;
-        return true;
+        const char *m = past_bracket(tok[0], end);
+        return accept(out, sev, m, (size_t)(end - m));
     }
 
     if (n < 3)
         return false;
     /* Require a quoted request line and a numeric status, so a plain
      * "[<clock>] message" line is not read as an access log. */
-    if (tok[1].s == line || tok[1].s[-1] != '"' || tok[2].len == 0)
+    if (tok[1].s == line || tok[1].s[-1] != '"' || tok[2].len == 0 ||
+        skip_digits(tok[2].s, 0, tok[2].len) != tok[2].len)
         return false;
-    for (size_t k = 0; k < tok[2].len; k++)
-        if (tok[2].s[k] < '0' || tok[2].s[k] > '9')
-            return false;
     out->ts_ns  = ts_ns;
     out->has_ts = true;
 
-    /* "GET /ok HTTP/1.1" */
-    const char *req      = tok[1].s;
-    size_t      req_len  = tok[1].len;
-    const char *sp1      = mem_find(req, ' ', req_len);
-    if (sp1) {
-        size_t      method_len = (size_t)(sp1 - req);
-        const char *after      = sp1 + 1;
-        size_t      after_len  = req_len - method_len - 1;
-        const char *sp2        = mem_find(after, ' ', after_len);
-        const envoy_field *rf = ENVOY_REQUEST_FIELDS;
-        /* "-" means no value; a TCP line writes "- - -" here. */
-        if (!(method_len == 1 && req[0] == '-'))
-            add_field(scratch, out, cfg, rf[0].name, rf[0].len, req, method_len);
-        if (sp2) {
-            size_t path_len = (size_t)(sp2 - after);
-            size_t proto_len = after_len - path_len - 1;
-            if (!(path_len == 1 && after[0] == '-'))
-                add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, path_len);
-            if (!(proto_len == 1 && sp2[1] == '-'))
-                add_field(scratch, out, cfg, rf[2].name, rf[2].len, sp2 + 1, proto_len);
-        } else if (!(after_len == 1 && after[0] == '-')) {
-            add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, after_len);
-        }
+    /* "GET /ok HTTP/1.1". "-" means no value, and a TCP line writes "- - -"
+     * here. */
+    const envoy_field *rf = ENVOY_REQUEST_FIELDS;
+    token              m, path, proto;
+    if (request_parts(tok[1].s, tok[1].len, &m, &path, &proto)) {
+        if (!is_dash(m.s, m.len))
+            add_field(scratch, out, cfg, rf[0].name, rf[0].len, m.s, m.len);
+        if (!is_dash(path.s, path.len))
+            add_field(scratch, out, cfg, rf[1].name, rf[1].len, path.s, path.len);
+        if (proto.s && !is_dash(proto.s, proto.len))
+            add_field(scratch, out, cfg, rf[2].name, rf[2].len, proto.s, proto.len);
     }
 
     const envoy_field *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
     uint32_t table_len = n >= 16 ? (uint32_t)_Countof(ENVOY_FIELDS)
                                  : (uint32_t)_Countof(ENVOY_FIELDS_VANILLA);
-    for (uint32_t i = 2; i < n && i < table_len; i++) {
-        if (!table[i].name || tok[i].len == 0)
-            continue;
+    for (uint32_t i = 2; i < n && i < table_len; i++)
         /* Envoy writes "-" for a field it has no value for. */
-        if (tok[i].len == 1 && tok[i].s[0] == '-')
-            continue;
-        add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
-    }
+        if (table[i].name && tok[i].len && !is_dash(tok[i].s, tok[i].len))
+            add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
 
     /* Severity from the status, mapped as in parse_severity_from_fields. */
-    char c = tok[2].s[0];
-    if (c == '5')
-        out->severity = LOG_SEV_ERROR;
-    else if (c == '4')
-        out->severity = LOG_SEV_WARN;
-    else if (c == '2' || c == '3')
-        out->severity = LOG_SEV_INFO;
-
-    out->msg     = line;
-    out->msg_len = len;
-    out->matched = true;
-    return true;
+    sev = http_status_severity(tok[2].s[0]);
+    return accept(out, sev ? sev : out->severity, line, len);
 }
 
 /* -------------------------------------------------------------- nginx -- */
@@ -802,8 +809,6 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
  *   10.244.0.1 - - [24/Aug/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 615 "-" "curl/8.0"
  *   2026/08/24 10:00:00 [error] 29#29: *1 open() "..." failed (2: ...), client: 10.244.0.1, ...
  */
-
-static const char NGX_MONTHS[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
 /* Days since the epoch for a civil date (Howard Hinnant's algorithm). */
 static int64_t ngx_days_from_civil(int y, int m, int d)
@@ -816,56 +821,27 @@ static int64_t ngx_days_from_civil(int y, int m, int d)
     return (int64_t)era * 146097 + (int64_t)doe - 719468;
 }
 
-static bool ngx_two(const char *s, int *out)
-{
-    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9')
-        return false;
-    *out = (s[0] - '0') * 10 + (s[1] - '0');
-    return true;
-}
-
 /* [24/Aug/2026:10:00:00 +0000], with a zone, so used; `s` is after '['. */
 static bool ngx_access_time(const char *s, size_t len, uint64_t *out_ns)
 {
-    int day, hh, mm, ss;
-    if (len < 26 || !ngx_two(s, &day) || s[2] != '/')
-        return false;
-    int mon = 0;
-    for (const char *m = NGX_MONTHS; *m; m += 3) {
-        mon++;
-        if (memcmp(s + 3, m, 3) == 0)
-            break;
-        if (mon == 12)
-            return false;
-    }
-    if (s[6] != '/')
-        return false;
-    int year = 0;
-    for (int i = 7; i < 11; i++) {
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-        year = year * 10 + (s[i] - '0');
-    }
-    if (s[11] != ':' || !ngx_two(s + 12, &hh) || s[14] != ':' || !ngx_two(s + 15, &mm) ||
-        s[17] != ':' || !ngx_two(s + 18, &ss) || s[20] != ' ')
-        return false;
-    if (s[21] != '+' && s[21] != '-')
-        return false;
-    int oh, om;
-    if (!ngx_two(s + 22, &oh) || !ngx_two(s + 24, &om))
-        return false;
     /* Refuse an impossible date (the day arithmetic would roll it into the
      * next month) and trailing bytes, as rfc3339_parse does. */
-    if (len != 26 || day < 1 || day > days_in_month(year, mon) || hh > 23 || mm > 59 || ss > 60 ||
-        oh > 23 || om > 59)
+    if (len != 26 || !shaped(s, "NN/MMM/NNNN:NN:NN:NN MNNNN") || (s[21] != '+' && s[21] != '-'))
         return false;
+    int day = two(s), mon = text_month(s + 3), year = two(s + 7) * 100 + two(s + 9);
+    int oh = two(s + 22), om = two(s + 24);
+    if (!mon || day < 1 || day > days_in_month(year, mon) || !clock_ok(s + 12) || oh > 23 ||
+        om > 59)
+        return false;
+    int ss = two(s + 18);
     if (ss == 60)
         ss = 59; /* a leap second, clamped as rfc3339_parse clamps it */
     int64_t off = (int64_t)oh * 3600 + (int64_t)om * 60;
     if (s[21] == '-')
         off = -off;
 
-    int64_t secs = ngx_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mm * 60 + ss - off;
+    int64_t secs = ngx_days_from_civil(year, mon, day) * 86400 + two(s + 12) * 3600 +
+                   two(s + 15) * 60 + ss - off;
     if (secs < 0 || (uint64_t)secs > UINT64_MAX / 1000000000ull)
         return false;
     *out_ns = (uint64_t)secs * 1000000000ull;
@@ -895,13 +871,10 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     if (!sp || sp == line)
         return false;
     size_t addr_len = (size_t)(sp - line);
-    size_t i        = addr_len;
-    if (i + 3 >= len || memcmp(line + i, " - ", 3) != 0)
+    if (addr_len + 3 >= len || memcmp(sp, " - ", 3) != 0)
         return false;
-    i += 3;
-    size_t user = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t user = addr_len + 3;
+    size_t i    = find_byte(line, user, len, ' ');
     if (i >= len || i == user)
         return false;
     size_t user_len = i - user;
@@ -922,21 +895,15 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     i++;
 
     token req;
-    if (!ngx_quoted(line, len, &i, &req))
+    if (!ngx_quoted(line, len, &i, &req) || i >= len || line[i] != ' ')
         return false;
-    if (i >= len || line[i] != ' ')
-        return false;
-    i++;
-
-    size_t st = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    size_t st     = ++i;
+    i             = skip_digits(line, i, len);
     size_t st_len = i - st;
     if (st_len != 3 || i >= len || line[i] != ' ')
         return false; /* a status is three digits; "2000" is something else */
-    i++;
-    size_t by = i;
-    while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == '-'))
+    size_t by = ++i;
+    while (i < len && (is_digit(line[i]) || line[i] == '-'))
         i++;
     size_t by_len = i - by;
     if (by_len == 0)
@@ -956,145 +923,97 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
      * request count, router, service URL (quoted or bare), duration. Lifted
      * only when the whole tail parses; otherwise it is ignored. */
     if (i < len && line[i] == ' ') {
-        size_t save = i;
-        i++;
-        size_t rc = i;
-        while (i < len && line[i] >= '0' && line[i] <= '9')
-            i++;
-        size_t rc_len = i - rc;
+        size_t rc     = i + 1;
+        size_t t      = skip_digits(line, rc, len);
+        size_t rc_len = t - rc;
         token  router = { nullptr, 0 }, svc = { nullptr, 0 };
-        bool   ok     = rc_len > 0 && i < len && line[i] == ' ';
+        bool   ok     = rc_len > 0 && t < len && line[t] == ' ';
         if (ok) {
-            i++;
-            ok = ngx_quoted(line, len, &i, &router);
+            t++;
+            ok = ngx_quoted(line, len, &t, &router);
         }
-        if (ok && i < len && line[i] == ' ') {
-            i++;
-            if (!ngx_quoted(line, len, &i, &svc)) {
-                svc.s = line + i;
-                while (i < len && line[i] != ' ')
-                    i++;
-                svc.len = (size_t)(line + i - svc.s);
+        if (ok && t < len && line[t] == ' ') {
+            t++;
+            if (!ngx_quoted(line, len, &t, &svc)) {
+                svc.s   = line + t;
+                t       = find_byte(line, t, len, ' ');
+                svc.len = (size_t)(line + t - svc.s);
             }
         } else {
             ok = false;
         }
         size_t dur = 0, dur_len = 0;
-        if (ok && i < len && line[i] == ' ') {
-            i++;
-            dur = i;
-            while (i < len && line[i] >= '0' && line[i] <= '9')
-                i++;
-            dur_len = i - dur;
-            ok      = dur_len > 0 && i + 2 == len && line[i] == 'm' && line[i + 1] == 's';
+        if (ok && t < len && line[t] == ' ') {
+            dur     = t + 1;
+            t       = skip_digits(line, dur, len);
+            dur_len = t - dur;
+            ok      = dur_len > 0 && t + 2 == len && line[t] == 'm' && line[t + 1] == 's';
         } else {
             ok = false;
         }
         if (ok) {
             add_named(scratch, out, cfg, "request_count", line + rc, rc_len);
-            if (!(router.len == 1 && router.s[0] == '-'))
+            if (!is_dash(router.s, router.len))
                 add_named(scratch, out, cfg, "router", router.s, router.len);
-            if (!(svc.len == 1 && svc.s[0] == '-'))
+            if (!is_dash(svc.s, svc.len))
                 add_named(scratch, out, cfg, "service_url", svc.s, svc.len);
             add_named(scratch, out, cfg, "duration_ms", line + dur, dur_len);
-            i = len;
-        } else {
-            i = save;
         }
     }
 
     out->ts_ns  = ts_ns;
     out->has_ts = true;
     add_named(scratch, out, cfg, "remote_addr", line, addr_len);
-    if (!(user_len == 1 && line[user] == '-'))
+    if (!is_dash(line + user, user_len))
         add_named(scratch, out, cfg, "user", line + user, user_len);
 
     /* "GET /path HTTP/1.1" */
-    const char *m1 = mem_find(req.s, ' ', req.len);
-    if (m1) {
-        add_named(scratch, out, cfg, "method", req.s, (size_t)(m1 - req.s));
-        const char *path     = m1 + 1;
-        size_t      path_len = req.len - (size_t)(path - req.s);
-        const char *m2       = mem_find(path, ' ', path_len);
-        if (m2) {
-            add_named(scratch, out, cfg, "protocol", m2 + 1,
-                      path_len - (size_t)(m2 + 1 - path));
-            path_len = (size_t)(m2 - path);
-        }
-        add_named(scratch, out, cfg, "path", path, path_len);
+    token m, path, proto;
+    if (request_parts(req.s, req.len, &m, &path, &proto)) {
+        add_named(scratch, out, cfg, "method", m.s, m.len);
+        if (proto.s)
+            add_named(scratch, out, cfg, "protocol", proto.s, proto.len);
+        add_named(scratch, out, cfg, "path", path.s, path.len);
     }
     add_named(scratch, out, cfg, "response_code", line + st, st_len);
-    if (!(by_len == 1 && line[by] == '-'))
+    if (!is_dash(line + by, by_len))
         add_named(scratch, out, cfg, "bytes", line + by, by_len);
-    if (ref.len && !(ref.len == 1 && ref.s[0] == '-'))
+    if (ref.len && !is_dash(ref.s, ref.len))
         add_named(scratch, out, cfg, "referer", ref.s, ref.len);
-    if (ua.len && !(ua.len == 1 && ua.s[0] == '-'))
+    if (ua.len && !is_dash(ua.s, ua.len))
         add_named(scratch, out, cfg, "user_agent", ua.s, ua.len);
 
     /* Derived from the status, as in the envoy parser. */
-    switch (line[st]) {
-    case '5': out->severity = LOG_SEV_ERROR; break;
-    case '4': out->severity = LOG_SEV_WARN; break;
-    case '2':
-    case '3': out->severity = LOG_SEV_INFO; break;
-    default: break;
-    }
-
-    out->msg     = line;
-    out->msg_len = len;
-    out->matched = true;
-    return true;
+    log_severity sev = http_status_severity(line[st]);
+    return accept(out, sev ? sev : out->severity, line, len);
 }
 
 static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
-    /* YYYY/MM/DD HH:MM:SS [level] pid#tid: message, key: value, ... */
-    int mo, dd, hh, mi, ss;
-    if (len < 22)
+    /* YYYY/MM/DD HH:MM:SS [level] pid#tid: message, key: value, ...
+     * The clock is local time without a zone. Only its shape is checked, and
+     * the CRI timestamp is used. */
+    if (len < 22 || !shaped(line, "NNNN/NN/NN NN:NN:NN ["))
         return false;
-    for (int i = 0; i < 4; i++)
-        if (line[i] < '0' || line[i] > '9')
-            return false;
-    if (line[4] != '/' || !ngx_two(line + 5, &mo) || line[7] != '/' || !ngx_two(line + 8, &dd) ||
-        line[10] != ' ' || !ngx_two(line + 11, &hh) || line[13] != ':' ||
-        !ngx_two(line + 14, &mi) || line[16] != ':' || !ngx_two(line + 17, &ss) ||
-        line[19] != ' ' || line[20] != '[')
-        return false;
-    /* Local clock without a zone: shape only; the CRI timestamp is used. */
-
     const char *close = mem_find(line + 20, ']', len - 20);
     if (!close)
         return false;
-    size_t lvl     = 21;
-    size_t lvl_len = (size_t)(close - line) - lvl;
 
-    static const struct {
-        const char  *name;
-        size_t       len;
-        log_severity sev;
-    } LEVELS[] = {
-        { "debug", 5, LOG_SEV_DEBUG }, { "info", 4, LOG_SEV_INFO }, { "notice", 6, LOG_SEV_NOTICE },
-        { "warn", 4, LOG_SEV_WARN },   { "error", 5, LOG_SEV_ERROR }, { "crit", 4, LOG_SEV_FATAL },
-        { "alert", 5, LOG_SEV_FATAL }, { "emerg", 5, LOG_SEV_FATAL },
+    static const level_word LEVELS[] = {
+        LW("debug", LOG_SEV_DEBUG), LW("info", LOG_SEV_INFO),   LW("notice", LOG_SEV_NOTICE),
+        LW("warn", LOG_SEV_WARN),   LW("error", LOG_SEV_ERROR), LW("crit", LOG_SEV_FATAL),
+        LW("alert", LOG_SEV_FATAL), LW("emerg", LOG_SEV_FATAL),
     };
-    log_severity sev   = LOG_SEV_UNKNOWN;
-    for (size_t k = 0; k < _Countof(LEVELS); k++) {
-        if (lvl_len == LEVELS[k].len &&
-            memcmp(line + lvl, LEVELS[k].name, lvl_len) == 0) {
-            sev = LEVELS[k].sev;
-            break;
-        }
-    }
-    if (sev == LOG_SEV_UNKNOWN)
+    const level_word *lvl = LEVEL_IN(LEVELS, line + 21, (size_t)(close - line) - 21, 0);
+    if (!lvl)
         return false;
 
     /* Past "pid#tid: " to the message. */
     size_t i = (size_t)(close - line) + 1;
     if (i >= len || line[i] != ' ')
         return false;
-    i++;
-    size_t pid = i;
+    size_t pid = ++i;
     while (i < len && line[i] != ':' && line[i] != ' ')
         i++;
     if (i == pid || i >= len || line[i] != ':' || !mem_find(line + pid, '#', i - pid))
@@ -1137,8 +1056,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
                 ve            = q ? (size_t)(q - line) : len;
                 at            = ve; /* the byte after this is past the quote */
             } else {
-                while (ve < len && line[ve] != ',')
-                    ve++;
+                ve = find_byte(line, ve, len, ',');
                 at = ve - 1; /* re-inspect the comma that ended the value */
             }
             if (ve > vs)
@@ -1147,12 +1065,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
             break;
         }
     }
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, len - i);
 }
 
 static bool parse_nginx_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1173,11 +1086,9 @@ static bool parse_nginx_line(arena *scratch, const json_parse_config *cfg, const
 static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
-    size_t i = 0;
-
     /* Boot 3 writes ISO-8601 with a zone, Boot 2 a local time without
      * one. Both match, but only a zoned one replaces the CRI timestamp. */
-    if (len == 0 || line[0] < '0' || line[0] > '9')
+    if (len == 0 || !is_digit(line[0]))
         return false;
     bool        zoned = true;
     uint64_t    ts_ns = 0;
@@ -1205,7 +1116,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         ts_len = full;
     }
     /* Padding is skipped a word at a time (swar_*), not byte by byte. */
-    i          = swar_skip_byte(line, ts_len, len, ' ');
+    size_t i   = swar_skip_byte(line, ts_len, len, ' ');
     size_t lvl = i;
     while (i < len && line[i] >= 'A' && line[i] <= 'Z')
         i++;
@@ -1215,8 +1126,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
 
     i          = swar_skip_byte(line, i, len, ' ');
     size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    i          = skip_digits(line, i, len);
     if (i == pid)
         return false;
     size_t pid_end = i;
@@ -1273,13 +1183,9 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         add_named(scratch, out, cfg, "application", braced[0].s, braced[0].len);
     add_named(scratch, out, cfg, "thread", braced[nb - 1].s, braced[nb - 1].len);
     add_named(scratch, out, cfg, "logger", line + logger, logger_end - logger);
-    out->ts_ns    = ts_ns;
-    out->severity = sev;
-    out->has_ts   = zoned;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    out->ts_ns  = ts_ns;
+    out->has_ts = zoned;
+    return accept(out, sev, line + i, len - i);
 }
 
 /* ------------------------------------------------------------- varnish -- */
@@ -1293,29 +1199,22 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
  * a relayed child line, whose inner level wins (the outer one is Error
  * during launch). Lines without a prefix ship as plain messages. The nginx
  * parser reads varnishncsa's access log. */
-static const struct {
-    const char  *name;
-    size_t       len;
-    log_severity sev;
-} VARNISH_LEVELS[] = {
-    { "Debug", 5, LOG_SEV_DEBUG },   { "Info", 4, LOG_SEV_INFO },
-    { "Warning", 7, LOG_SEV_WARN },  { "Error", 5, LOG_SEV_ERROR },
-    { "Security", 8, LOG_SEV_WARN }, { "Cli", 3, LOG_SEV_INFO },
+static const level_word VARNISH_LEVELS[] = {
+    LW("Debug", LOG_SEV_DEBUG), LW("Info", LOG_SEV_INFO),     LW("Warning", LOG_SEV_WARN),
+    LW("Error", LOG_SEV_ERROR), LW("Security", LOG_SEV_WARN), LW("Cli", LOG_SEV_INFO),
 };
 
+/* Parses a level such as "Info:" at the start of s. Sets *sev, and *skip to
+ * the length of the level, its colon and one space. Returns false if s does
+ * not start with a known level. */
 static bool varnish_level(const char *s, size_t len, log_severity *sev, size_t *skip)
 {
-    for (size_t k = 0; k < _Countof(VARNISH_LEVELS); k++) {
-        size_t n = VARNISH_LEVELS[k].len;
-        if (len < n + 1 || memcmp(s, VARNISH_LEVELS[k].name, n) != 0 || s[n] != ':')
-            continue;
-        if (len > n + 1 && s[n + 1] != ' ')
-            return false;
-        *sev  = VARNISH_LEVELS[k].sev;
-        *skip = len > n + 1 ? n + 2 : n + 1;
-        return true;
-    }
-    return false;
+    const level_word *w = LEVEL_IN(VARNISH_LEVELS, s, len, ':');
+    if (!w || (len > w->len + 1u && s[w->len + 1] != ' '))
+        return false;
+    *sev  = w->sev;
+    *skip = len > w->len + 1u ? w->len + 2u : w->len + 1u;
+    return true;
 }
 
 static bool parse_varnish_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1334,26 +1233,17 @@ static bool parse_varnish_line(arena *scratch, const json_parse_config *cfg, con
 
     /* "Child (27) said Warning: ...": the relayed line's level wins. */
     if (msg_len > 7 && memcmp(msg, "Child (", 7) == 0) {
-        const char *said = nullptr;
         for (size_t i = 7; i + 7 < msg_len; i++) {
+            log_severity inner;
+            size_t       inner_skip;
             if (memcmp(msg + i, ") said ", 7) == 0) {
-                said = msg + i + 7;
+                if (varnish_level(msg + i + 7, msg_len - i - 7, &inner, &inner_skip))
+                    sev = inner;
                 break;
             }
         }
-        if (said) {
-            log_severity inner;
-            size_t       inner_skip;
-            if (varnish_level(said, msg_len - (size_t)(said - msg), &inner, &inner_skip))
-                sev = inner;
-        }
     }
-
-    out->severity = sev;
-    out->msg      = msg;
-    out->msg_len  = msg_len;
-    out->matched  = true;
-    return true;
+    return accept(out, sev, msg, msg_len);
 }
 
 /* ------------------------------------------------------------- next.js -- */
@@ -1365,17 +1255,13 @@ static bool parse_varnish_line(arena *scratch, const json_parse_config *cfg, con
  *   Error: reservation failed for the current order
  *       at u (.next/server/app/api/boom/route.js:1:618)
  */
-static const struct {
-    const char  *bytes;
-    size_t       len;
-    log_severity sev;
-} NEXT_GLYPHS[] = {
-    { "\xe2\x9c\x93", 3, LOG_SEV_INFO },  /* U+2713 check: Ready, Starting */
-    { "\xe2\x96\xb2", 3, LOG_SEV_INFO },  /* U+25B2 triangle: the banner  */
-    { "\xe2\x9a\xa0", 3, LOG_SEV_WARN },  /* U+26A0 warning sign          */
-    { "\xe2\xa8\xaf", 3, LOG_SEV_ERROR }, /* U+2A2F cross: next's errors  */
-    { "\xe2\x9c\x97", 3, LOG_SEV_ERROR }, /* U+2717 ballot x              */
-    { "\xe2\x97\x8b", 3, LOG_SEV_DEBUG }, /* U+25CB circle: dev compiles  */
+static const level_word NEXT_GLYPHS[] = {
+    LW("\xe2\x9c\x93", LOG_SEV_INFO),  /* U+2713 check: Ready, Starting */
+    LW("\xe2\x96\xb2", LOG_SEV_INFO),  /* U+25B2 triangle: the banner  */
+    LW("\xe2\x9a\xa0", LOG_SEV_WARN),  /* U+26A0 warning sign          */
+    LW("\xe2\xa8\xaf", LOG_SEV_ERROR), /* U+2A2F cross: next's errors  */
+    LW("\xe2\x9c\x97", LOG_SEV_ERROR), /* U+2717 ballot x              */
+    LW("\xe2\x97\x8b", LOG_SEV_DEBUG), /* U+25CB circle: dev compiles  */
 };
 
 static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1384,13 +1270,10 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
     (void)scratch;
     (void)cfg;
 
-    size_t i = 0;
-    while (i < len && line[i] == ' ')
-        i++;
-
+    size_t i = skip_byte(line, 0, len, ' ');
     for (size_t k = 0; k < _Countof(NEXT_GLYPHS); k++) {
         size_t gl = NEXT_GLYPHS[k].len;
-        if (i + gl >= len || memcmp(line + i, NEXT_GLYPHS[k].bytes, gl) != 0)
+        if (i + gl >= len || memcmp(line + i, NEXT_GLYPHS[k].name, gl) != 0)
             continue;
         size_t m = i + gl;
         /* U+FE0F variation selector, when the warning sign carries one. */
@@ -1398,22 +1281,9 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
             m += 3;
         if (m >= len || line[m] != ' ')
             return false;
-        m++;
-        out->severity = NEXT_GLYPHS[k].sev;
-        out->msg      = line + m;
-        out->msg_len  = len - m;
-        out->matched  = true;
-        return true;
+        return accept(out, NEXT_GLYPHS[k].sev, line + m + 1, len - m - 1);
     }
-
-    if (line_error_led(line, len)) {
-        out->severity = LOG_SEV_ERROR;
-        out->msg      = line;
-        out->msg_len  = len;
-        out->matched  = true;
-        return true;
-    }
-    return false;
+    return line_error_led(line, len) && accept(out, LOG_SEV_ERROR, line, len);
 }
 
 /* ------------------------------------------------------------- callers -- */
@@ -1430,10 +1300,7 @@ static bool caller_shaped(const char *s, size_t n)
         return false;
     if (!mem_find(s, '/', (size_t)(colon - s)) && !mem_find(s, '.', (size_t)(colon - s)))
         return false;
-    for (const char *c = colon + 1; c < s + n; c++)
-        if (*c < '0' || *c > '9')
-            return false;
-    return true;
+    return skip_digits(s, (size_t)(colon - s) + 1, n) == n;
 }
 
 /* -------------------------------------------------------------- zerolog -- */
@@ -1470,7 +1337,7 @@ static const char *strip_ansi(arena *scratch, const char *s, size_t *len)
 static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, const char *line,
                                size_t len, parsed_line *out)
 {
-    if (len == 0 || (line[0] != 0x1b && (line[0] < '0' || line[0] > '9')))
+    if (len == 0 || (line[0] != 0x1b && !is_digit(line[0])))
         return false;
     if (mem_find(line, 0x1b, len)) {
         size_t      plain_len = len;
@@ -1491,74 +1358,39 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     size_t i = (size_t)(sp - line) + 1;
     if (i + 3 > len)
         return false;
-    static const struct {
-        char         tag[4];
-        log_severity sev;
-    } LVL[] = {
-        { "TRC", LOG_SEV_TRACE }, { "DBG", LOG_SEV_DEBUG }, { "INF", LOG_SEV_INFO },
-        { "WRN", LOG_SEV_WARN },  { "ERR", LOG_SEV_ERROR }, { "FTL", LOG_SEV_FATAL },
-        { "PNC", LOG_SEV_FATAL },
+    static const level_word LVL[] = {
+        LW("TRC", LOG_SEV_TRACE), LW("DBG", LOG_SEV_DEBUG), LW("INF", LOG_SEV_INFO),
+        LW("WRN", LOG_SEV_WARN),  LW("ERR", LOG_SEV_ERROR), LW("FTL", LOG_SEV_FATAL),
+        LW("PNC", LOG_SEV_FATAL),
     };
-    log_severity sev   = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(LVL) && !found; t++) {
-        if (memcmp(line + i, LVL[t].tag, 3) == 0) {
-            sev   = LVL[t].sev;
-            found = true;
-        }
-    }
-    if (!found || (i + 3 < len && line[i + 3] != ' '))
+    const level_word *lvl = LEVEL_IN(LVL, line + i, 3, 0);
+    if (!lvl || (i + 3 < len && line[i + 3] != ' '))
         return false;
-    i += 3;
-    while (i < len && line[i] == ' ')
-        i++;
+    i = skip_byte(line, i + 3, len, ' ');
 
     /* The caller, followed by " > ". It must look like path/file.go:NNN,
      * or a message's first word could be taken for it. */
-    if (i < len) {
-        size_t tok = i;
-        while (tok < len && line[tok] != ' ')
-            tok++;
-        if (tok + 2 < len && line[tok + 1] == '>' && line[tok + 2] == ' ' &&
-            caller_shaped(line + i, tok - i)) {
-            add_named(scratch, out, cfg, "caller", line + i, tok - i);
-            i = tok + 3;
-        }
+    size_t tok = find_byte(line, i, len, ' ');
+    if (tok + 2 < len && line[tok + 1] == '>' && line[tok + 2] == ' ' &&
+        caller_shaped(line + i, tok - i)) {
+        add_named(scratch, out, cfg, "caller", line + i, tok - i);
+        i = tok + 3;
     }
 
     /* The message ends where the trailing run of pairs starts. */
     size_t run = len; /* start of the trailing pair run; len = none */
-    size_t at  = i;
-    while (at < len) {
-        while (at < len && line[at] == ' ')
-            at++;
-        if (at >= len)
-            break;
-        size_t tok = at;
+    for (size_t at = skip_byte(line, i, len, ' '); at < len; at = skip_byte(line, at, len, ' ')) {
         size_t key = at;
         while (at < len && key_char(line[at]))
             at++;
-        bool pair = at > key && at < len && line[at] == '=';
-        if (pair) {
-            at++;
-            if (at < len && line[at] == '"') {
-                at++;
-                while (at < len && line[at] != '"') {
-                    if (line[at] == '\\' && at + 1 < len)
-                        at++;
-                    at++;
-                }
-                if (at < len)
-                    at++;
-            } else {
-                while (at < len && line[at] != ' ')
-                    at++;
-            }
+        if (at > key && at < len && line[at] == '=') {
+            token v;
+            bool  esc;
+            at = pair_value(line, at + 1, len, false, &v, &esc);
             if (run == len)
-                run = tok;
+                run = key;
         } else {
-            while (at < len && line[at] != ' ')
-                at++;
+            at  = find_byte(line, at, len, ' ');
             run = len;
         }
     }
@@ -1569,13 +1401,9 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     if (run < len)
         lift_logfmt(scratch, out, cfg, line + run, len - run);
 
-    out->ts_ns    = ts_ns;
-    out->has_ts   = true;
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = msg_end - i;
-    out->matched  = true;
-    return true;
+    out->ts_ns  = ts_ns;
+    out->has_ts = true;
+    return accept(out, lvl->sev, line + i, msg_end - i);
 }
 
 /* ----------------------------------------------------------------- node -- */
@@ -1593,59 +1421,38 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
 static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out)
 {
-    static const struct {
-        const char  *name;
-        size_t       len;
-        log_severity sev;
-    } LEVELS[] = {
-        { "LOG", 3, LOG_SEV_INFO },     { "ERROR", 5, LOG_SEV_ERROR },
-        { "WARN", 4, LOG_SEV_WARN },    { "DEBUG", 5, LOG_SEV_DEBUG },
-        { "VERBOSE", 7, LOG_SEV_TRACE }, { "FATAL", 5, LOG_SEV_FATAL },
+    static const level_word LEVELS[] = {
+        LW("LOG", LOG_SEV_INFO),    LW("ERROR", LOG_SEV_ERROR),   LW("WARN", LOG_SEV_WARN),
+        LW("DEBUG", LOG_SEV_DEBUG), LW("VERBOSE", LOG_SEV_TRACE), LW("FATAL", LOG_SEV_FATAL),
     };
     if (len < 24 || memcmp(line, "[Nest] ", 7) != 0)
         return false;
-    size_t i   = 7;
-    size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
-    if (i == pid)
+    size_t i = skip_digits(line, 7, len);
+    if (i == 7)
         return false;
-    while (i < len && line[i] == ' ')
-        i++;
-    if (i >= len || line[i] != '-')
+    i = skip_byte(line, i, len, ' ');
+    if (i + 1 >= len || line[i] != '-' || line[i + 1] != ' ')
         return false;
-    i++;
-    if (i >= len || line[i] != ' ')
-        return false;
-    i++;
+    i += 2;
     /* Locale clock, shape only: "08/24/2026, 3:49:28 PM", or "24.08.2026,
      * 15:47:42" in German; ICU 72 puts U+202F before AM/PM. */
-    int part = 0;
-    for (; part < 2; part++) {
+    for (int part = 0; part < 2; part++) {
         size_t d = i;
-        while (i < len && line[i] >= '0' && line[i] <= '9')
-            i++;
+        i        = skip_digits(line, i, len);
         if (i == d || i - d > 2 || i >= len || (line[i] != '/' && line[i] != '.'))
             return false;
         i++;
     }
     size_t y = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    i        = skip_digits(line, i, len);
     if (i - y != 4 || i + 2 >= len || line[i] != ',' || line[i + 1] != ' ')
         return false;
     i += 2;
-    for (part = 0; part < 3; part++) {
+    for (int part = 0; part < 3; part++) {
         size_t d = i;
-        while (i < len && line[i] >= '0' && line[i] <= '9')
-            i++;
-        if (i == d || i - d > 2 || i >= len)
+        i        = skip_digits(line, i, len);
+        if (i == d || i - d > 2 || i >= len || (part < 2 && line[i++] != ':'))
             return false;
-        if (part < 2) {
-            if (line[i] != ':')
-                return false;
-            i++;
-        }
     }
     if (i + 3 < len && line[i] == '\xe2' && line[i + 1] == '\x80' && line[i + 2] == '\xaf')
         i += 3; /* the narrow no-break space ICU 72 writes */
@@ -1656,23 +1463,14 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
         i += 2;
     if (i >= len || line[i] != ' ')
         return false;
-    while (i < len && line[i] == ' ')
-        i++;
+    i = skip_byte(line, i, len, ' ');
 
-    log_severity sev   = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
-        if (i + LEVELS[t].len <= len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
-            (i + LEVELS[t].len == len || line[i + LEVELS[t].len] == ' ')) {
-            sev = LEVELS[t].sev;
-            i += LEVELS[t].len;
-            found = true;
-        }
-    }
-    if (!found)
+    const level_word *lvl = LEVEL_IN(LEVELS, line + i, len - i, ' ');
+    if (!lvl)
+        lvl = LEVEL_IN(LEVELS, line + i, len - i, 0); /* a level that ends the line */
+    if (!lvl)
         return false;
-    while (i < len && line[i] == ' ')
-        i++;
+    i = skip_byte(line, i + lvl->len, len, ' ');
 
     /* Optional [Context]. */
     if (i < len && line[i] == '[') {
@@ -1690,19 +1488,14 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
     size_t end = len;
     if (end > i + 4 && line[end - 2] == 'm' && line[end - 1] == 's') {
         size_t d = end - 2;
-        while (d > i && line[d - 1] >= '0' && line[d - 1] <= '9')
+        while (d > i && is_digit(line[d - 1]))
             d--;
         if (d > i + 1 && d < end - 2 && line[d - 1] == '+' && line[d - 2] == ' ') {
             add_named(scratch, out, cfg, "diff_ms", line + d, end - 2 - d);
             end = d - 2;
         }
     }
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = end - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, end - i);
 }
 
 static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1718,7 +1511,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     size_t digits = 0;
     for (size_t k = 0; k < clen; k++) {
         char c = line[1 + k];
-        if (c >= '0' && c <= '9')
+        if (is_digit(c))
             digits++;
         else if (c != ':' && c != '.' && c != '-' && c != '+' && c != ' ')
             return false;
@@ -1730,27 +1523,14 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
         return false;
     i++;
 
-    static const struct {
-        const char  *name;
-        size_t       len;
-        log_severity sev;
-    } LEVELS[] = {
-        { "TRACE", 5, LOG_SEV_TRACE }, { "DEBUG", 5, LOG_SEV_DEBUG },
-        { "INFO", 4, LOG_SEV_INFO },   { "WARN", 4, LOG_SEV_WARN },
-        { "ERROR", 5, LOG_SEV_ERROR }, { "FATAL", 5, LOG_SEV_FATAL },
+    static const level_word LEVELS[] = {
+        LW("TRACE", LOG_SEV_TRACE), LW("DEBUG", LOG_SEV_DEBUG), LW("INFO", LOG_SEV_INFO),
+        LW("WARN", LOG_SEV_WARN),   LW("ERROR", LOG_SEV_ERROR), LW("FATAL", LOG_SEV_FATAL),
     };
-    log_severity sev   = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
-        if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
-            line[i + LEVELS[t].len] == ' ') {
-            sev = LEVELS[t].sev;
-            i += LEVELS[t].len + 1;
-            found = true;
-        }
-    }
-    if (!found)
+    const level_word *lvl = LEVEL_IN(LEVELS, line + i, len - i, ' ');
+    if (!lvl)
         return false;
+    i += lvl->len + 1u;
 
     /* (pid), (name/pid) or (pid on hostname) as one field, written only
      * once the colon matches. */
@@ -1772,12 +1552,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
         return false;
     if (proc)
         add_named(scratch, out, cfg, "process", proc, proc_len);
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, len - i);
 }
 
 static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1799,16 +1574,13 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     if (!found)
         return false;
 
-    size_t url = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t url     = i;
+    i              = find_byte(line, i, len, ' ');
     size_t url_len = i - url;
     if (url_len == 0 || i >= len)
         return false;
-    i++;
-    size_t st = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    size_t st     = ++i;
+    i             = skip_digits(line, i, len);
     size_t st_len = i - st;
     bool   no_status = false;
     if (st_len == 0 && i < len && line[i] == '-') {
@@ -1821,7 +1593,7 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
         return false;
     i++;
     size_t tm = i;
-    while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == '.'))
+    while (i < len && (is_digit(line[i]) || line[i] == '.'))
         i++;
     size_t tm_len = i - tm;
     if (tm_len == 0 || i + 6 > len || memcmp(line + i, " ms - ", 6) != 0)
@@ -1839,25 +1611,21 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     if (i != len && line[i] != '\n')
         return false;
 
-    long status = 0;
-    for (size_t k = st; k < st + st_len; k++)
-        status = status * 10 + (line[k] - '0');
-    out->severity = no_status          ? LOG_SEV_INFO
-                    : status >= 500   ? LOG_SEV_ERROR
-                    : status >= 400   ? LOG_SEV_WARN
-                                      : LOG_SEV_INFO;
     add_named(scratch, out, cfg, "method", line, m);
     add_named(scratch, out, cfg, "path", line + url, url_len);
     if (!no_status)
         add_named(scratch, out, cfg, "response_code", line + st, st_len);
     add_named(scratch, out, cfg, "duration_ms", line + tm, tm_len);
     /* morgan writes "-" for a response with no Content-Length. */
-    if (!(i - by == 1 && line[by] == '-'))
+    if (!is_dash(line + by, i - by))
         add_named(scratch, out, cfg, "bytes", line + by, i - by);
-    out->msg     = line;
-    out->msg_len = len;
-    out->matched = true;
-    return true;
+    /* The status has three digits, so the first digit gives its class. */
+    char c = line[st];
+    return accept(out,
+                  no_status || c < '4' ? LOG_SEV_INFO
+                  : c == '4'           ? LOG_SEV_WARN
+                                       : LOG_SEV_ERROR,
+                  line, len);
 }
 
 /* The formats distinct enough for AUTO; escapes already stripped. */
@@ -1929,56 +1697,31 @@ static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const 
             }
         }
         if (ok) {
-            i += 2;
-            while (i < len && line[i] == ' ')
-                i++; /* the cli format pads the level column */
-            out->severity = sev;
-            out->msg      = line + i;
-            out->msg_len  = len - i;
-            out->matched  = true;
-            return true;
+            i = skip_byte(line, i + 2, len, ' '); /* the cli format pads the level column */
+            return accept(out, sev, line + i, len - i);
         }
     }
     /* The debug package without a terminal: an ISO clock with a zone (the
      * one Node clock that is used), the namespace, then prose. */
-    if (line[0] >= '0' && line[0] <= '9') {
+    if (is_digit(line[0])) {
         const char *sp = mem_find(line, ' ', len < 40 ? len : 40);
         uint64_t    ts_ns;
         if (sp && rfc3339_parse(line, (size_t)(sp - line), &ts_ns)) {
-            size_t i  = (size_t)(sp - line) + 1;
-            size_t ns = i;
-            while (i < len && line[i] != ' ')
-                i++;
+            size_t ns = (size_t)(sp - line) + 1;
+            size_t i  = find_byte(line, ns, len, ' ');
             if (i > ns && i < len && mem_find(line + ns, ':', i - ns)) {
                 add_named(scratch, out, cfg, "namespace", line + ns, i - ns);
-                out->ts_ns    = ts_ns;
-                out->has_ts   = true;
-                out->severity = LOG_SEV_DEBUG;
-                out->msg      = line + i + 1;
-                out->msg_len  = len - i - 1;
-                out->matched  = true;
-                return true;
+                out->ts_ns  = ts_ns;
+                out->has_ts = true;
+                return accept(out, LOG_SEV_DEBUG, line + i + 1, len - i - 1);
             }
         }
     }
 
     /* "(node:1) [DEP0005] DeprecationWarning: ...": runtime warnings. */
-    if (len > 8 && memcmp(line, "(node:", 6) == 0) {
-        out->severity = LOG_SEV_WARN;
-        out->msg      = line;
-        out->msg_len  = len;
-        out->matched  = true;
-        return true;
-    }
-
-    if (line_error_led(line, len)) {
-        out->severity = LOG_SEV_ERROR;
-        out->msg      = line;
-        out->msg_len  = len;
-        out->matched  = true;
-        return true;
-    }
-    return false;
+    if (len > 8 && memcmp(line, "(node:", 6) == 0)
+        return accept(out, LOG_SEV_WARN, line, len);
+    return line_error_led(line, len) && accept(out, LOG_SEV_ERROR, line, len);
 }
 
 /* -------------------------------------------------------------- haproxy -- */
@@ -1997,98 +1740,48 @@ static bool haproxy_diag(arena *scratch, const json_parse_config *cfg, const cha
 {
     (void)scratch;
     (void)cfg;
-    static const struct {
-        const char  *name;
-        size_t       len;
-        log_severity sev;
-    } LABELS[] = {
-        { "ALERT", 5, LOG_SEV_FATAL },
-        { "WARNING", 7, LOG_SEV_WARN },
-        { "NOTICE", 6, LOG_SEV_NOTICE },
-        { "DIAG", 4, LOG_SEV_DEBUG },
+    static const level_word LABELS[] = {
+        LW("ALERT", LOG_SEV_FATAL),
+        LW("WARNING", LOG_SEV_WARN),
+        LW("NOTICE", LOG_SEV_NOTICE),
+        LW("DIAG", LOG_SEV_DEBUG),
     };
     if (len < 8 || line[0] != '[')
         return false;
-    size_t       i   = 0;
-    log_severity sev = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(LABELS) && !found; t++) {
-        if (len > LABELS[t].len + 2 && memcmp(line + 1, LABELS[t].name, LABELS[t].len) == 0 &&
-            line[1 + LABELS[t].len] == ']') {
-            sev = LABELS[t].sev;
-            i   = LABELS[t].len + 2;
-            found = true;
-        }
-    }
-    if (!found)
+    const level_word *lvl = LEVEL_IN(LABELS, line + 1, len - 1, ']');
+    if (!lvl)
         return false;
-    while (i < len && line[i] == ' ')
-        i++;
+    size_t i = skip_byte(line, lvl->len + 2u, len, ' ');
     /* Releases before 2.4 put a day-of-year clock here: 283/143500. */
-    if (i + 10 < len && line[i] >= '0' && line[i] <= '9') {
-        size_t d = i;
-        while (d < len && line[d] >= '0' && line[d] <= '9')
-            d++;
-        if (d - i == 3 && d < len && line[d] == '/') {
-            d++;
-            size_t h = d;
-            while (d < len && line[d] >= '0' && line[d] <= '9')
-                d++;
-            if (d - h == 6 && d < len && line[d] == ' ') {
-                i = d + 1;
-            } else {
-                return false;
-            }
-        } else {
+    if (i + 10 < len && is_digit(line[i])) {
+        size_t d = skip_digits(line, i, len);
+        if (d - i != 3 || d >= len || line[d] != '/')
             return false;
-        }
+        size_t h = d + 1;
+        d        = skip_digits(line, h, len);
+        if (d - h != 6 || d >= len || line[d] != ' ')
+            return false;
+        i = d + 1;
     }
     if (i >= len || line[i] != '(')
         return false;
-    i++;
-    size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    size_t pid = ++i;
+    i          = skip_digits(line, i, len);
     if (i == pid || i + 2 >= len || line[i] != ')')
         return false;
-    i++;
-    while (i < len && line[i] == ' ')
-        i++;
+    i = skip_byte(line, i + 1, len, ' ');
     if (i >= len || line[i] != ':')
         return false;
     i++;
     if (i < len && line[i] == ' ')
         i++;
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, len - i);
 }
 
 /* dd/Mon/yyyy:hh:mm:ss.mmm: the traffic lines' clock, shape only. */
 static bool haproxy_clock(const char *s, size_t n)
 {
-    static const char SHAPE[] = "NN/MMM/NNNN:NN:NN:NN.NNN";
-    if (n != sizeof(SHAPE) - 1)
-        return false;
-    for (size_t k = 0; SHAPE[k]; k++) {
-        char c = s[k];
-        if (SHAPE[k] == 'N' && (c < '0' || c > '9'))
-            return false;
-        if (SHAPE[k] != 'N' && SHAPE[k] != 'M' && c != SHAPE[k])
-            return false;
-    }
-    int mon = 0;
-    for (const char *m = NGX_MONTHS; *m; m += 3) {
-        mon++;
-        if (memcmp(s + 3, m, 3) == 0)
-            break;
-        if (mon == 12)
-            return false;
-    }
-    return true;
+    return n == 24 && shaped(s, "NN/MMM/NNNN:NN:NN:NN.NNN") && text_month(s + 3);
 }
 
 /* A timer token: digits, '-', '+' and '/'. Counts the slashes. */
@@ -2101,7 +1794,7 @@ static bool haproxy_timers(const char *s, size_t n, unsigned *slashes)
         char c = s[k];
         if (c == '/')
             (*slashes)++;
-        else if (c != '-' && c != '+' && (c < '0' || c > '9'))
+        else if (c != '-' && c != '+' && !is_digit(c))
             return false;
     }
     return true;
@@ -2119,10 +1812,9 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         i = (size_t)(close - line) + 3;
     }
 
-    size_t client = i;
-    size_t cstop  = len - i > 64 ? i + 64 : len; /* an address:port ends well before 64 */
-    while (i < cstop && line[i] != ' ')
-        i++;
+    size_t client     = i;
+    size_t cstop      = len - i > 64 ? i + 64 : len; /* an address:port ends well before 64 */
+    i                 = find_byte(line, i, cstop, ' ');
     size_t client_len = i - client;
     if (client_len < 4 || i >= len || line[i] != ' ' ||
         !mem_find(line + client, ':', client_len))
@@ -2138,25 +1830,21 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         return false;
     i++;
 
-    size_t fe = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t fe     = i;
+    i             = find_byte(line, i, len, ' ');
     size_t fe_len = i - fe;
     if (fe_len == 0 || i >= len)
         return false;
-    i++;
-    size_t be = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t be          = ++i;
+    i                  = find_byte(line, i, len, ' ');
     size_t      be_len = i - be;
     const char *slash  = be_len ? mem_find(line + be, '/', be_len) : nullptr;
     if (!slash || i >= len)
         return false;
     i++;
 
-    size_t   tm = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t tm        = i;
+    i                = find_byte(line, i, len, ' ');
     unsigned slashes = 0;
     if (!haproxy_timers(line + tm, i - tm, &slashes) || (slashes != 4 && slashes != 2))
         return false;
@@ -2170,8 +1858,7 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         size_t st = i;
         if (i < len && line[i] == '-')
             i++;
-        while (i < len && line[i] >= '0' && line[i] <= '9')
-            i++;
+        i             = skip_digits(line, i, len);
         size_t st_len = i - st;
         /* %ST is three digits or -1; the bound also prevents overflow. */
         if (st_len == 0 || st_len > 4 || i >= len || line[i] != ' ')
@@ -2184,10 +1871,8 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
               : status >= 400            ? LOG_SEV_WARN
                                          : LOG_SEV_INFO;
         add_named(scratch, out, cfg, "response_code", line + st, st_len);
-        i++;
-        size_t by = i;
-        while (i < len && line[i] != ' ')
-            i++;
+        size_t by = ++i;
+        i         = find_byte(line, i, len, ' ');
         add_named(scratch, out, cfg, "bytes", line + by, i - by);
 
         /* The request is the last quoted token. haproxy does not escape
@@ -2201,25 +1886,17 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
                     break;
                 }
             }
-            if (open > i && open < len - 1) {
-                const char *req  = line + open;
-                size_t      rlen = len - 1 - open;
-                const char *s1   = mem_find(req, ' ', rlen);
-                bool        methodish = s1 && s1 > req && (size_t)(s1 - req) <= 16;
-                for (const char *c = req; methodish && c < s1; c++)
-                    methodish = *c >= 'A' && *c <= 'Z';
+            token m, path, proto;
+            if (open > i && open < len - 1 &&
+                request_parts(line + open, len - 1 - open, &m, &path, &proto)) {
+                bool methodish = m.len > 0 && m.len <= 16;
+                for (size_t c = 0; methodish && c < m.len; c++)
+                    methodish = m.s[c] >= 'A' && m.s[c] <= 'Z';
                 if (methodish) {
-                    const char *rest  = s1 + 1;
-                    size_t      rrest = rlen - (size_t)(s1 - req) - 1;
-                    const char *s2    = mem_find(rest, ' ', rrest);
-                    if (s2) {
-                        add_named(scratch, out, cfg, "path", rest, (size_t)(s2 - rest));
-                        add_named(scratch, out, cfg, "protocol", s2 + 1,
-                                  rrest - (size_t)(s2 - rest) - 1);
-                    } else {
-                        add_named(scratch, out, cfg, "path", rest, rrest);
-                    }
-                    add_named(scratch, out, cfg, "method", req, (size_t)(s1 - req));
+                    add_named(scratch, out, cfg, "path", path.s, path.len);
+                    if (proto.s)
+                        add_named(scratch, out, cfg, "protocol", proto.s, proto.len);
+                    add_named(scratch, out, cfg, "method", m.s, m.len);
                 }
             }
         }
@@ -2231,68 +1908,31 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     size_t sv_len = be + be_len - sv;
     if (sv_len)
         add_named(scratch, out, cfg, "server", line + sv, sv_len);
-
-    out->severity = sev;
-    out->msg      = line + client;
-    out->msg_len  = len - client;
-    out->matched  = true;
-    return true;
+    return accept(out, sev, line + client, len - client);
 }
 
 static bool haproxy_controller(arena *scratch, const json_parse_config *cfg, const char *line,
                                size_t len, parsed_line *out)
 {
     /* 2024/07/26 20:23:24 INFO    controller/monitor.go:118  message */
-    static const char SHAPE[] = "NNNN/NN/NN NN:NN:NN ";
-    if (len < sizeof(SHAPE) - 1 + 6)
+    if (len < 26 || !shaped(line, "NNNN/NN/NN NN:NN:NN "))
         return false;
-    for (size_t k = 0; SHAPE[k]; k++) {
-        char c = line[k];
-        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
-            return false;
-    }
-    size_t i = sizeof(SHAPE) - 1;
-
-    static const struct {
-        const char  *name;
-        size_t       len;
-        log_severity sev;
-    } LEVELS[] = {
-        { "TRACE", 5, LOG_SEV_TRACE }, { "DEBUG", 5, LOG_SEV_DEBUG },
-        { "INFO", 4, LOG_SEV_INFO },   { "WARNING", 7, LOG_SEV_WARN },
-        { "ERROR", 5, LOG_SEV_ERROR }, { "PANIC", 5, LOG_SEV_FATAL },
+    static const level_word LEVELS[] = {
+        LW("TRACE", LOG_SEV_TRACE),  LW("DEBUG", LOG_SEV_DEBUG), LW("INFO", LOG_SEV_INFO),
+        LW("WARNING", LOG_SEV_WARN), LW("ERROR", LOG_SEV_ERROR), LW("PANIC", LOG_SEV_FATAL),
     };
-    log_severity sev   = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
-        if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
-            line[i + LEVELS[t].len] == ' ') {
-            sev = LEVELS[t].sev;
-            i += LEVELS[t].len;
-            found = true;
-        }
-    }
-    if (!found)
+    const level_word *lvl = LEVEL_IN(LEVELS, line + 20, len - 20, ' ');
+    if (!lvl)
         return false;
-    while (i < len && line[i] == ' ')
-        i++;
+    size_t i = skip_byte(line, 20u + lvl->len, len, ' ');
 
     /* file.go:NNN, checked so a URL starting the message is not lifted. */
-    size_t tok = i;
-    while (tok < len && line[tok] != ' ')
-        tok++;
+    size_t tok = find_byte(line, i, len, ' ');
     if (tok > i && tok < len && caller_shaped(line + i, tok - i)) {
         add_named(scratch, out, cfg, "caller", line + i, tok - i);
-        i = tok;
-        while (i < len && line[i] == ' ')
-            i++;
+        i = skip_byte(line, tok, len, ' ');
     }
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, len - i);
 }
 
 static bool parse_haproxy_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2302,7 +1942,7 @@ static bool parse_haproxy_line(arena *scratch, const json_parse_config *cfg, con
         return false;
     if (line[0] == '[')
         return haproxy_diag(scratch, cfg, line, len, out);
-    if (line[0] >= '0' && line[0] <= '9') {
+    if (is_digit(line[0])) {
         if (haproxy_controller(scratch, cfg, line, len, out))
             return true;
         return haproxy_traffic(scratch, cfg, line, len, out);
@@ -2325,59 +1965,31 @@ static bool parse_nats_line(arena *scratch, const json_parse_config *cfg, const 
     (void)cfg;
     if (len < 16 || line[0] != '[')
         return false;
-    size_t i   = 1;
-    size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
-    if (i == pid || i + 1 >= len || line[i] != ']' || line[i + 1] != ' ')
+    size_t i = skip_digits(line, 1, len);
+    if (i == 1 || i + 1 >= len || line[i] != ']' || line[i + 1] != ' ')
         return false;
     i += 2;
 
-    static const char SHAPE[] = "NNNN/NN/NN NN:NN:NN.NNNNNN";
-    if (i + sizeof(SHAPE) - 1 > len)
+    if (i + 26 > len || !shaped(line + i, "NNNN/NN/NN NN:NN:NN.NNNNNN"))
         return false;
-    for (size_t k = 0; SHAPE[k]; k++) {
-        char c = line[i + k];
-        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
-            return false;
-    }
-    int mon = (line[i + 5] - '0') * 10 + (line[i + 6] - '0');
-    int day = (line[i + 8] - '0') * 10 + (line[i + 9] - '0');
-    int hh  = (line[i + 11] - '0') * 10 + (line[i + 12] - '0');
-    int mi  = (line[i + 14] - '0') * 10 + (line[i + 15] - '0');
-    int ss  = (line[i + 17] - '0') * 10 + (line[i + 18] - '0');
-    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || ss > 60)
+    int mon = two(line + i + 5), day = two(line + i + 8);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || !clock_ok(line + i + 11))
         return false;
-    i += sizeof(SHAPE) - 1;
+    i += 26;
 
     if (i + 6 > len || line[i] != ' ' || line[i + 1] != '[' || line[i + 5] != ']')
         return false;
-    static const struct {
-        const char  *tag;
-        log_severity sev;
-    } TAGS[] = {
-        { "TRC", LOG_SEV_TRACE }, { "DBG", LOG_SEV_DEBUG }, { "INF", LOG_SEV_INFO },
-        { "WRN", LOG_SEV_WARN },  { "ERR", LOG_SEV_ERROR }, { "FTL", LOG_SEV_FATAL },
+    static const level_word TAGS[] = {
+        LW("TRC", LOG_SEV_TRACE), LW("DBG", LOG_SEV_DEBUG), LW("INF", LOG_SEV_INFO),
+        LW("WRN", LOG_SEV_WARN),  LW("ERR", LOG_SEV_ERROR), LW("FTL", LOG_SEV_FATAL),
     };
-    log_severity sev   = LOG_SEV_INFO;
-    bool         found = false;
-    for (size_t t = 0; t < _Countof(TAGS) && !found; t++) {
-        if (memcmp(line + i + 2, TAGS[t].tag, 3) == 0) {
-            sev   = TAGS[t].sev;
-            found = true;
-        }
-    }
-    if (!found)
+    const level_word *lvl = LEVEL_IN(TAGS, line + i + 2, 3, 0);
+    if (!lvl)
         return false;
     i += 6;
     if (i < len && line[i] == ' ')
         i++;
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, lvl->sev, line + i, len - i);
 }
 
 /* ---------------------------------------------------------------- redis -- */
@@ -2392,64 +2004,30 @@ static bool parse_redis_line(arena *scratch, const json_parse_config *cfg, const
 {
     (void)scratch;
     (void)cfg;
-    size_t i   = 0;
-    size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
-    if (i == pid || i - pid > 12 || i + 2 >= len || line[i] != ':')
+    size_t i = skip_digits(line, 0, len);
+    if (i == 0 || i > 12 || i + 2 >= len || line[i] != ':')
         return false;
-    i++;
-    if (line[i] != 'M' && line[i] != 'S' && line[i] != 'C' && line[i] != 'X')
+    char role = line[i + 1];
+    if ((role != 'M' && role != 'S' && role != 'C' && role != 'X') || line[i + 2] != ' ')
         return false;
-    i++;
-    if (line[i] != ' ')
-        return false;
-    i++;
+    i += 3;
 
     /* The day is printed unpadded: "6 Jan" and "06 Jan" both occur. */
     size_t d = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    i        = skip_digits(line, i, len);
     if (i == d || i - d > 2 || i >= len || line[i] != ' ')
         return false;
-    int day = (int)(line[d] - '0');
-    if (i - d == 2)
-        day = day * 10 + (line[d + 1] - '0');
+    int day = i - d == 2 ? two(line + d) : line[d] - '0';
     if (day < 1 || day > 31)
         return false;
     i++;
-    if (i + 4 > len)
+    if (i + 4 > len || !text_month(line + i) || line[i + 3] != ' ')
         return false;
-    int mon = 0;
-    for (const char *m = NGX_MONTHS; *m; m += 3) {
-        mon++;
-        if (memcmp(line + i, m, 3) == 0)
-            break;
-        if (mon == 12)
-            return false;
-    }
-    i += 3;
-    if (line[i] != ' ')
-        return false;
-    i++;
+    i += 4;
 
-    static const char SHAPE[] = "NNNN NN:NN:NN.NNN";
-    if (i + sizeof(SHAPE) - 1 + 3 > len)
+    if (i + 20 > len || !shaped(line + i, "NNNN NN:NN:NN.NNN ") || !clock_ok(line + i + 5))
         return false;
-    for (size_t k = 0; SHAPE[k]; k++) {
-        char c = line[i + k];
-        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
-            return false;
-    }
-    int hh = (line[i + 5] - '0') * 10 + (line[i + 6] - '0');
-    int mi = (line[i + 8] - '0') * 10 + (line[i + 9] - '0');
-    int ss = (line[i + 11] - '0') * 10 + (line[i + 12] - '0');
-    if (hh > 23 || mi > 59 || ss > 60)
-        return false;
-    i += sizeof(SHAPE) - 1;
-    if (line[i] != ' ')
-        return false;
-    i++;
+    i += 18;
 
     log_severity sev;
     switch (line[i]) {
@@ -2463,12 +2041,7 @@ static bool parse_redis_line(arena *scratch, const json_parse_config *cfg, const
     if (i >= len || line[i] != ' ')
         return false;
     i++;
-
-    out->severity = sev;
-    out->msg      = line + i;
-    out->msg_len  = len - i;
-    out->matched  = true;
-    return true;
+    return accept(out, sev, line + i, len - i);
 }
 
 /* ----------------------------------------------------------------- klog -- */
@@ -2492,33 +2065,16 @@ static bool klog_header(const char *line, size_t len, log_severity *sev, size_t 
     case 'F': *sev = LOG_SEV_FATAL; break;
     default: return false;
     }
-    for (size_t k = 1; k <= 4; k++)
-        if (line[k] < '0' || line[k] > '9')
-            return false;
-    int mon = (line[1] - '0') * 10 + (line[2] - '0');
-    int day = (line[3] - '0') * 10 + (line[4] - '0');
-    if (mon < 1 || mon > 12 || day < 1 || day > 31 || line[5] != ' ')
+    if (!shaped(line + 1, "NNNN NN:NN:NN.NNNNNN "))
         return false;
-    static const char SHAPE[] = "NN:NN:NN.NNNNNN";
-    for (size_t k = 0; SHAPE[k]; k++) {
-        char c = line[6 + k];
-        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
-            return false;
-    }
-    int hh = (line[6] - '0') * 10 + (line[7] - '0');
-    int mi = (line[9] - '0') * 10 + (line[10] - '0');
-    int ss = (line[12] - '0') * 10 + (line[13] - '0');
-    if (hh > 23 || mi > 59 || ss > 60)
+    int mon = two(line + 1), day = two(line + 3);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || !clock_ok(line + 6))
         return false;
 
-    size_t i = 21;
-    if (line[i] != ' ')
-        return false;
-    while (i < len && line[i] == ' ')
-        i++; /* the pid is right-aligned in a seven-column field */
+    /* The pid is right-aligned in a seven-column field. */
+    size_t i   = skip_byte(line, 21, len, ' ');
     size_t pid = i;
-    while (i < len && line[i] >= '0' && line[i] <= '9')
-        i++;
+    i          = skip_digits(line, i, len);
     if (i == pid || i >= len || line[i] != ' ')
         return false;
     i++;
@@ -2543,54 +2099,25 @@ static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse
     const char *msg     = nullptr;
     size_t      msg_len = 0;
 
-    for (size_t i = 0; i < n;) {
-        while (i < n && s[i] == ' ')
-            i++;
-        if (i >= n || s[i] != '"')
-            break;
-        i++;
-        size_t ks = i;
-        while (i < n && s[i] != '"')
-            i++;
+    for (size_t i = skip_byte(s, 0, n, ' '); i < n && s[i] == '"'; i = skip_byte(s, i, n, ' ')) {
+        size_t ks   = i + 1;
+        i           = find_byte(s, ks, n, '"');
         size_t klen = i - ks;
-        if (i >= n || klen == 0)
+        if (i + 1 >= n || klen == 0 || s[i + 1] != '=')
             break;
-        i++;
-        if (i >= n || s[i] != '=')
-            break;
-        i++;
-        bool   esc = false;
-        size_t vs, vlen;
-        if (i < n && s[i] == '"') {
-            i++;
-            vs = i;
-            while (i < n && s[i] != '"') {
-                if (s[i] == '\\' && i + 1 < n) {
-                    esc = true;
-                    i++;
-                }
-                i++;
-            }
-            vlen = i - vs;
-            if (i < n)
-                i++;
-        } else {
-            vs = i;
-            while (i < n && s[i] != ' ')
-                i++;
-            vlen = i - vs;
-        }
-        const char *v = s + vs;
+        token v;
+        bool  esc;
+        i = pair_value(s, i + 2, n, false, &v, &esc);
         if (esc) {
-            const char *u = logfmt_unescape(scratch, v, &vlen);
+            const char *u = logfmt_unescape(scratch, v.s, &v.len);
             if (u)
-                v = u;
+                v.s = u;
         }
         if (klen == 3 && memcmp(s + ks, "msg", 3) == 0 && !msg) {
-            msg     = v;
-            msg_len = vlen;
+            msg     = v.s;
+            msg_len = v.len;
         } else {
-            add_field(scratch, out, cfg, s + ks, klen, v, vlen);
+            add_field(scratch, out, cfg, s + ks, klen, v.s, v.len);
         }
     }
 
@@ -2610,41 +2137,33 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
     size_t      n = len - at;
 
     if (n && p[0] == '"') {
-        /* What follows the first quoted token tells the two forms apart. */
-        bool   esc = false;
-        size_t i   = 1;
-        while (i < n && p[i] != '"') {
-            if (p[i] == '\\' && i + 1 < n) {
-                esc = true;
-                i++;
-            }
-            i++;
-        }
-        if (i < n && i + 1 < n && p[i + 1] == '=') {
+        /* The byte after the first quoted token shows which structured form
+         * the line uses. */
+        token  q;
+        bool   esc;
+        size_t e      = pair_value(p, 0, n, false, &q, &esc);
+        bool   closed = q.len + 1 < n;
+        if (closed && e < n && p[e] == '=') {
             /* "msg"="...": the quoted token was a key. */
             klog_quoted_pairs(scratch, out, cfg, p, n);
-        } else if (i < n) {
+        } else if (closed) {
             /* "message" key="value" ... */
-            size_t      mlen = i - 1;
-            const char *m    = p + 1;
             if (esc) {
-                const char *u = logfmt_unescape(scratch, m, &mlen);
+                const char *u = logfmt_unescape(scratch, q.s, &q.len);
                 if (u)
-                    m = u;
+                    q.s = u;
             }
-            out->msg     = m;
-            out->msg_len = mlen;
-            if (i + 1 < n)
-                lift_logfmt(scratch, out, cfg, p + i + 1, n - i - 1);
+            out->msg     = q.s;
+            out->msg_len = q.len;
+            if (e < n)
+                lift_logfmt(scratch, out, cfg, p + e, n - e);
         } else {
             out->msg     = p;
             out->msg_len = n;
         }
     } else {
         /* A logger name, then the old quoted-key form; else plain text. */
-        size_t pre = 0;
-        while (pre < n && p[pre] != ' ')
-            pre++;
+        size_t pre = find_byte(p, 0, n, ' ');
         if (pre && pre + 2 < n && p[pre + 1] == '"' && !mem_find(p, '=', pre)) {
             add_named(scratch, out, cfg, "logger", p, pre);
             klog_quoted_pairs(scratch, out, cfg, p + pre + 1, n - pre - 1);
@@ -2686,22 +2205,16 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
  * like have no known offset. A part line has no severity and keeps its tag
  * in the message; joined behind its message, it loses the repeated prefix. */
 
-typedef struct {
-    const char  *name;
-    uint8_t      len;
-    log_severity sev; /* LOG_SEV_UNKNOWN names a part, not a severity */
-} pg_tag;
-
-/* Most frequent first. */
-static const pg_tag PG_TAGS[] = {
-    { "LOG", 3, LOG_SEV_INFO },          { "ERROR", 5, LOG_SEV_ERROR },
-    { "DETAIL", 6, LOG_SEV_UNKNOWN },    { "STATEMENT", 9, LOG_SEV_UNKNOWN },
-    { "FATAL", 5, LOG_SEV_FATAL },       { "WARNING", 7, LOG_SEV_WARN },
-    { "HINT", 4, LOG_SEV_UNKNOWN },      { "CONTEXT", 7, LOG_SEV_UNKNOWN },
-    { "DEBUG", 5, LOG_SEV_DEBUG },       { "NOTICE", 6, LOG_SEV_NOTICE },
-    { "INFO", 4, LOG_SEV_INFO },         { "PANIC", 5, LOG_SEV_FATAL },
-    { "QUERY", 5, LOG_SEV_UNKNOWN },     { "LOCATION", 8, LOG_SEV_UNKNOWN },
-    { "BACKTRACE", 9, LOG_SEV_UNKNOWN },
+/* Most frequent first. LOG_SEV_UNKNOWN marks a part, not a severity. */
+static const level_word PG_TAGS[] = {
+    LW("LOG", LOG_SEV_INFO),         LW("ERROR", LOG_SEV_ERROR),
+    LW("DETAIL", LOG_SEV_UNKNOWN),   LW("STATEMENT", LOG_SEV_UNKNOWN),
+    LW("FATAL", LOG_SEV_FATAL),      LW("WARNING", LOG_SEV_WARN),
+    LW("HINT", LOG_SEV_UNKNOWN),     LW("CONTEXT", LOG_SEV_UNKNOWN),
+    LW("DEBUG", LOG_SEV_DEBUG),      LW("NOTICE", LOG_SEV_NOTICE),
+    LW("INFO", LOG_SEV_INFO),        LW("PANIC", LOG_SEV_FATAL),
+    LW("QUERY", LOG_SEV_UNKNOWN),    LW("LOCATION", LOG_SEV_UNKNOWN),
+    LW("BACKTRACE", LOG_SEV_UNKNOWN),
 };
 
 /* Offsets of a line's parts. `sev` is LOG_SEV_UNKNOWN for a part tag. */
@@ -2720,29 +2233,18 @@ typedef struct {
  * line without a tag costs the probe. */
 static constexpr size_t PG_PREFIX_MAX = 384;
 
-static const pg_tag *pg_tag_lookup(const char *s, size_t n)
-{
-    for (size_t i = 0; i < _Countof(PG_TAGS); i++)
-        if (PG_TAGS[i].len == n && memcmp(s, PG_TAGS[i].name, n) == 0)
-            return &PG_TAGS[i];
-    return nullptr;
-}
-
 /* Parses the stamp and its zone, if any. Sets *end past both, and *has_ts
  * when the clock can be used. rfc3339_parse does not accept " UTC". */
 static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, uint64_t *ts_ns)
 {
-    if (len < 26 /* the stamp, the shortest tag and its colon */ || line[4] != '-' ||
-        line[7] != '-' || line[10] != ' ' || line[13] != ':' || line[16] != ':')
+    /* 26 bytes: the stamp, the shortest tag and its colon. Byte 10 is checked
+     * first because it rejects the ISO stamps with a 'T' at once. */
+    if (len < 26 || line[10] != ' ' || !shaped(line, "NNNN-NN-NN NN:NN:NN"))
         return false;
-    int yh, yl, mon, day, hh, mi, ss;
-    if (!ngx_two(line, &yh) || !ngx_two(line + 2, &yl) || !ngx_two(line + 5, &mon) ||
-        !ngx_two(line + 8, &day) || !ngx_two(line + 11, &hh) || !ngx_two(line + 14, &mi) ||
-        !ngx_two(line + 17, &ss))
+    int year = two(line) * 100 + two(line + 2), mon = two(line + 5), day = two(line + 8);
+    if (mon < 1 || mon > 12 || day < 1 || day > days_in_month(year, mon) || !clock_ok(line + 11))
         return false;
-    if (mon < 1 || mon > 12 || day < 1 || day > days_in_month(yh * 100 + yl, mon) || hh > 23 ||
-        mi > 59 || ss > 60)
-        return false;
+    int hh = two(line + 11), mi = two(line + 14), ss = two(line + 17);
     if (ss == 60) /* a leap second, clamped as rfc3339_parse clamps it */
         ss = 59;
 
@@ -2752,7 +2254,7 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
         static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
                                            1000u,      100u,      10u,      1u };
         size_t d = ++i;
-        while (i < len && i - d < 9 && line[i] >= '0' && line[i] <= '9') {
+        while (i < len && i - d < 9 && is_digit(line[i])) {
             frac += (uint32_t)(line[i] - '0') * SCALE[i - d];
             i++;
         }
@@ -2771,15 +2273,15 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
         if (line[j] == '+' || line[j] == '-') {
             int    oh = 0, om = 0;
             size_t d  = j + 1;
-            if (d + 2 <= len && ngx_two(line + d, &oh)) {
+            if (d + 2 <= len && two_digits(line + d, &oh)) {
                 d += 2;
                 /* Minutes belong to the zone only if the zone ends after
                  * them: in "-03:10.0.0.5(52314):" the zone is -03 and a
                  * client address follows. */
                 size_t with = d;
-                if (d + 3 <= len && line[d] == ':' && ngx_two(line + d + 1, &om))
+                if (d + 3 <= len && line[d] == ':' && two_digits(line + d + 1, &om))
                     with = d + 3;
-                else if (d + 2 <= len && ngx_two(line + d, &om))
+                else if (d + 2 <= len && two_digits(line + d, &om))
                     with = d + 2;
                 if (with != d && om <= 59 &&
                     (with == len || line[with] == ' ' || line[with] == ':'))
@@ -2812,8 +2314,8 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
     }
 
     if (believed) {
-        int64_t wall = ngx_days_from_civil(yh * 100 + yl, mon, day) * 86400 + hh * 3600 +
-                       mi * 60 + ss - offset;
+        int64_t wall =
+            ngx_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mi * 60 + ss - offset;
         /* The bounds rfc3339_parse keeps: nanoseconds in a uint64 run out
          * in 2554, and an unrepresentable date is refused. */
         if (wall < 0 || wall > 18446744073LL || (wall == 18446744073LL && frac > 709551615u))
@@ -2853,7 +2355,7 @@ static bool pg_head_parse(const char *line, size_t len, pg_head *h)
             size_t w = at;
             while (w > from && line[w - 1] >= 'A' && line[w - 1] <= 'Z')
                 w--;
-            const pg_tag *t = pg_tag_lookup(line + w, at - w);
+            const level_word *t = LEVEL_IN(PG_TAGS, line + w, at - w, 0);
             if (t) {
                 h->tag     = w;
                 h->tag_len = at - w;
@@ -2870,7 +2372,7 @@ static bool pg_head_parse(const char *line, size_t len, pg_head *h)
 bool text_postgres_head(const char *line, size_t len, bool *part)
 {
     pg_head h;
-    if (len == 0 || line[0] < '0' || line[0] > '9' || !pg_head_parse(line, len, &h))
+    if (len == 0 || !is_digit(line[0]) || !pg_head_parse(line, len, &h))
         return false;
     *part = h.sev == LOG_SEV_UNKNOWN;
     return true;
@@ -2878,12 +2380,7 @@ bool text_postgres_head(const char *line, size_t len, bool *part)
 
 static bool pg_all_digits(const char *s, size_t n)
 {
-    if (n == 0 || n > 12)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-    return true;
+    return n > 0 && n <= 12 && skip_digits(s, 0, n) == n;
 }
 
 /* PostgreSQL prints [unknown] for a value it does not know yet. */
@@ -2909,7 +2406,7 @@ static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
         size_t      e  = nl ? (size_t)(nl - m) : n;
         size_t      drop = 0;
         pg_head     h;
-        if (m[i] >= '0' && m[i] <= '9' && pg_head_parse(m + i, e - i, &h) &&
+        if (is_digit(m[i]) && pg_head_parse(m + i, e - i, &h) &&
             h.sev == LOG_SEV_UNKNOWN) {
             drop = h.tag;
             any  = true;
@@ -2930,7 +2427,7 @@ static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
         size_t      e  = nl ? (size_t)(nl - m) : n;
         size_t      s  = i;
         pg_head     h;
-        if (m[i] >= '0' && m[i] <= '9' && pg_head_parse(m + i, e - i, &h) &&
+        if (is_digit(m[i]) && pg_head_parse(m + i, e - i, &h) &&
             h.sev == LOG_SEV_UNKNOWN)
             s = i + h.tag;
         memcpy(out + o, m + s, e - s);
@@ -2946,10 +2443,8 @@ static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
 static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, const char *line,
                                 size_t len, parsed_line *out)
 {
-    if (len == 0 || line[0] < '0' || line[0] > '9')
-        return false;
     pg_head h;
-    if (!pg_head_parse(line, len, &h))
+    if (len == 0 || !is_digit(line[0]) || !pg_head_parse(line, len, &h))
         return false;
 
     /* Tokens are split on spaces and colons ("%t:%r:%u@%d:[%p]:"), but a
@@ -2967,15 +2462,9 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
         while (p < pe && (line[p] == ' ' || line[p] == ':'))
             p++;
         size_t s    = p;
-        size_t word = p;
-        while (word < pe && line[word] != ' ')
-            word++;
-        if (mem_find(line + s, '=', word - s))
-            p = word;
-        else
-            while (p < word && line[p] != ':')
-                p++;
-        size_t e = p;
+        size_t word = find_byte(line, p, pe, ' ');
+        p           = mem_find(line + s, '=', word - s) ? word : find_byte(line, p, word, ':');
+        size_t e    = p;
         while (e > s && line[e - 1] == ':')
             e--;
         if (e == s)
@@ -2998,7 +2487,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
             continue;
         }
         last_bare = false;
-        if (t[0] == '[' && t[n - 1] == ']' && n > 2 && t[1] >= '0' && t[1] <= '9') {
+        if (t[0] == '[' && t[n - 1] == ']' && n > 2 && is_digit(t[1])) {
             /* [81] is the pid; [5-1] is the %l line counter, skipped. */
             if (pg_all_digits(t + 1, n - 2)) {
                 if (!pid.s) {
@@ -3015,15 +2504,12 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
                 while (i < n && key_char(t[i]))
                     i++;
                 if (i == ks || i >= n || t[i] != '=') {
-                    while (i < n && t[i] != ',')
-                        i++;
-                    i++;
+                    i = find_byte(t, i, n, ',') + 1;
                     continue;
                 }
                 size_t klen = i - ks;
                 size_t vs   = ++i;
-                while (i < n && t[i] != ',')
-                    i++;
+                i           = find_byte(t, i, n, ',');
                 if (pg_known(t + vs, i - vs))
                     add_field(scratch, out, cfg, t + ks, klen, t + vs, i - vs);
                 i++;
@@ -3061,7 +2547,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     /* "duration: 202.081 ms  statement: ...": the number is a field. */
     if (mn > 10 && memcmp(m, "duration: ", 10) == 0) {
         size_t i = 10, ds = 10;
-        while (i < mn && ((m[i] >= '0' && m[i] <= '9') || m[i] == '.'))
+        while (i < mn && (is_digit(m[i]) || m[i] == '.'))
             i++;
         if (i > ds && i + 3 <= mn && memcmp(m + i, " ms", 3) == 0)
             add_named(scratch, out, cfg, "duration", m + ds, i - ds);
@@ -3070,42 +2556,81 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     if (mem_find(m, '\n', mn))
         m = pg_strip_parts(scratch, m, &mn);
 
-    out->ts_ns    = h.ts_ns;
-    out->has_ts   = h.has_ts;
-    out->severity = h.sev;
-    out->msg      = m;
-    out->msg_len  = mn;
-    out->matched  = true;
-    return true;
+    out->ts_ns  = h.ts_ns;
+    out->has_ts = h.has_ts;
+    return accept(out, h.sev, m, mn);
 }
+
+static bool line_is_pairs(const char *s, size_t len);
+
+/* Parses an istio-proxy stream. The sidecar writes its own lines and Envoy's
+ * access log to the same stream, and the first byte tells them apart. Go's
+ * standard logger and logfmt cover the rest. A logfmt line must be pairs
+ * only, so that a line in another format is declined instead of being read
+ * as stray key=value pairs. */
+static bool parse_istio_mode(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    if (line[0] == '[')
+        return parse_envoy_line(scratch, cfg, line, len, out);
+    return parse_istio_line(scratch, cfg, line, len, out) ||
+           parse_go_std_line(scratch, cfg, line, len, out) ||
+           (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out));
+}
+
+/* Parses a Go program's stream: the standard logger first, then logfmt for
+ * the lines its libraries write. A logfmt line must be pairs only. Otherwise,
+ * under auto, a line in another format with a stray equals sign would be
+ * claimed here, and the memo would not move to the right parser. */
+static bool parse_go_mode(arena *scratch, const json_parse_config *cfg, const char *line,
+                          size_t len, parsed_line *out)
+{
+    return parse_go_std_line(scratch, cfg, line, len, out) ||
+           (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out));
+}
+
+/* Parses a Traefik stream. Traefik writes zerolog lines for itself and CLF
+ * lines for its access log. */
+static bool parse_traefik_mode(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    return parse_zerolog_line(scratch, cfg, line, len, out) ||
+           parse_nginx_line(scratch, cfg, line, len, out);
+}
+
+typedef bool text_parser(arena *scratch, const json_parse_config *cfg, const char *line,
+                         size_t len, parsed_line *out);
+
+/* Each mode's config name and parser. TEXT_NONE has no parser, and text_detect
+ * resolves TEXT_AUTO before any parsing. */
+static const struct {
+    const char  *name;
+    text_parser *parse;
+} MODES[] = {
+    [TEXT_NONE] = { "none", nullptr },
+    [TEXT_LOGFMT] = { "logfmt", parse_logfmt_line },
+    [TEXT_ISTIO] = { "istio", parse_istio_mode },
+    [TEXT_ENVOY] = { "envoy", parse_envoy_line },
+    [TEXT_SPRING] = { "spring", parse_spring_line },
+    [TEXT_NGINX] = { "nginx", parse_nginx_line },
+    [TEXT_NEXTJS] = { "nextjs", parse_nextjs_line },
+    [TEXT_VARNISH] = { "varnish", parse_varnish_line },
+    [TEXT_KLOG] = { "klog", parse_klog_line },
+    [TEXT_NATS] = { "nats", parse_nats_line },
+    [TEXT_REDIS] = { "redis", parse_redis_line },
+    [TEXT_ZEROLOG] = { "zerolog", parse_traefik_mode },
+    [TEXT_HAPROXY] = { "haproxy", parse_haproxy_line },
+    [TEXT_NODE] = { "node", parse_node_line },
+    [TEXT_GO] = { "go", parse_go_mode },
+    [TEXT_POSTGRES] = { "postgres", parse_postgres_line },
+    [TEXT_AUTO] = { "auto", nullptr },
+};
 
 bool text_mode_from_name(const char *name, text_mode *out)
 {
-    static const struct {
-        const char *name;
-        text_mode   mode;
-    } NAMES[] = {
-        { "none", TEXT_NONE },
-        { "logfmt", TEXT_LOGFMT },
-        { "istio", TEXT_ISTIO },
-        { "envoy", TEXT_ENVOY },
-        { "spring", TEXT_SPRING },
-        { "nginx", TEXT_NGINX },
-        { "nextjs", TEXT_NEXTJS },
-        { "varnish", TEXT_VARNISH },
-        { "klog", TEXT_KLOG },
-        { "nats", TEXT_NATS },
-        { "redis", TEXT_REDIS },
-        { "zerolog", TEXT_ZEROLOG },
-        { "haproxy", TEXT_HAPROXY },
-        { "node", TEXT_NODE },
-        { "go", TEXT_GO },
-        { "postgres", TEXT_POSTGRES },
-        { "auto", TEXT_AUTO },
-    };
-    for (size_t i = 0; i < _Countof(NAMES); i++) {
-        if (strcmp(name, NAMES[i].name) == 0) {
-            *out = NAMES[i].mode;
+    for (size_t i = 0; i < _Countof(MODES); i++) {
+        if (strcmp(name, MODES[i].name) == 0) {
+            *out = (text_mode)i;
             return true;
         }
     }
@@ -3114,142 +2639,37 @@ bool text_mode_from_name(const char *name, text_mode *out)
 
 const char *text_mode_name(text_mode mode)
 {
-    switch (mode) {
-    case TEXT_LOGFMT: return "logfmt";
-    case TEXT_ISTIO:  return "istio";
-    case TEXT_ENVOY:  return "envoy";
-    case TEXT_SPRING: return "spring";
-    case TEXT_NGINX:  return "nginx";
-    case TEXT_NEXTJS: return "nextjs";
-    case TEXT_VARNISH: return "varnish";
-    case TEXT_KLOG:   return "klog";
-    case TEXT_NATS:   return "nats";
-    case TEXT_REDIS:  return "redis";
-    case TEXT_ZEROLOG: return "zerolog";
-    case TEXT_HAPROXY: return "haproxy";
-    case TEXT_NODE:   return "node";
-    case TEXT_GO:     return "go";
-    case TEXT_POSTGRES: return "postgres";
-    case TEXT_AUTO:   return "auto";
-    case TEXT_NONE:   break;
-    }
-    return "none";
+    return (size_t)mode < _Countof(MODES) ? MODES[mode].name : "none";
 }
-
-static bool line_is_pairs(const char *s, size_t len);
 
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {
     if (!g_keyclass_ready)
         keyclass_init();
-    if (mode == TEXT_NONE || len == 0)
+    if ((size_t)mode >= _Countof(MODES) || !MODES[mode].parse || len == 0)
         return false;
-
-    switch (mode) {
-    case TEXT_ENVOY:
-        return parse_envoy_line(scratch, cfg, line, len, out);
-
-    case TEXT_ISTIO:
-        /* The sidecar's own lines and Envoy's access log share a stream. */
-        if (line[0] == '[')
-            return parse_envoy_line(scratch, cfg, line, len, out);
-        if (parse_istio_line(scratch, cfg, line, len, out))
-            return true;
-        if (parse_go_std_line(scratch, cfg, line, len, out))
-            return true;
-        /* logfmt only for a line made wholly of pairs. */
-        if (line_is_pairs(line, len))
-            return parse_logfmt_line(scratch, cfg, line, len, out);
-        return false;
-
-    case TEXT_LOGFMT:
-        return parse_logfmt_line(scratch, cfg, line, len, out);
-
-    case TEXT_GO:
-        /* As in TEXT_ISTIO: under auto, accepting any line with a stray
-         * '=' would keep the stream from moving to the right parser. */
-        if (parse_go_std_line(scratch, cfg, line, len, out))
-            return true;
-        if (line_is_pairs(line, len))
-            return parse_logfmt_line(scratch, cfg, line, len, out);
-        return false;
-
-    case TEXT_SPRING:
-        return parse_spring_line(scratch, cfg, line, len, out);
-
-    case TEXT_NGINX:
-        return parse_nginx_line(scratch, cfg, line, len, out);
-
-    case TEXT_NEXTJS:
-        return parse_nextjs_line(scratch, cfg, line, len, out);
-
-    case TEXT_VARNISH:
-        return parse_varnish_line(scratch, cfg, line, len, out);
-
-    case TEXT_KLOG:
-        return parse_klog_line(scratch, cfg, line, len, out);
-
-    case TEXT_NATS:
-        return parse_nats_line(scratch, cfg, line, len, out);
-
-    case TEXT_REDIS:
-        return parse_redis_line(scratch, cfg, line, len, out);
-
-    case TEXT_ZEROLOG:
-        /* Traefik writes zerolog and a CLF access log to one stream. */
-        if (parse_zerolog_line(scratch, cfg, line, len, out))
-            return true;
-        return parse_nginx_line(scratch, cfg, line, len, out);
-
-    case TEXT_HAPROXY:
-        return parse_haproxy_line(scratch, cfg, line, len, out);
-
-    case TEXT_NODE:
-        return parse_node_line(scratch, cfg, line, len, out);
-
-    case TEXT_POSTGRES:
-        return parse_postgres_line(scratch, cfg, line, len, out);
-
-    case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
-    case TEXT_NONE:
-        break;
-    }
-    return false;
+    return MODES[mode].parse(scratch, cfg, line, len, out);
 }
 
 /* Whether the whole line is key=value pairs, at least two, quotes respected.
  * Unlike looks_like_pairs, it accepts quoted values with spaces. */
 static bool line_is_pairs(const char *s, size_t len)
 {
-    size_t   i     = 0;
     unsigned pairs = 0;
-    while (i < len) {
-        while (i < len && s[i] == ' ')
-            i++;
-        if (i >= len)
-            break;
-        size_t key = i;
+    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
+        size_t key   = i;
         size_t kstop = len - i > 64 ? i + 64 : len; /* no logfmt key runs longer */
         while (i < kstop && key_char(s[i]))
             i++;
         if (i == key || i >= len || s[i] != '=')
             return false;
-        i++;
-        if (i < len && s[i] == '"') {
-            i++;
-            while (i < len && s[i] != '"') {
-                if (s[i] == '\\' && i + 1 < len)
-                    i++;
-                i++;
-            }
-            if (i >= len)
-                return false;
-            i++;
-        } else {
-            while (i < len && s[i] != ' ')
-                i++;
-        }
+        token v;
+        bool  esc;
+        bool  quoted = i + 1 < len && s[i + 1] == '"';
+        i            = pair_value(s, i + 1, len, false, &v, &esc);
+        if (quoted && v.s + v.len == s + len)
+            return false; /* the closing quote is missing */
         pairs++;
     }
     return pairs >= 2;
@@ -3280,7 +2700,7 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
      * Each parser leaves `out` untouched when it declines. The first-byte
      * tests repeat each parser's first check to save the call. */
     char c0     = line[0];
-    bool digit0 = c0 >= '0' && c0 <= '9';
+    bool digit0 = is_digit(c0);
 
     if (digit0 && parse_spring_line(scratch, cfg, line, len, out))
         return TEXT_SPRING;

@@ -479,14 +479,8 @@ bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_sev
             ((f->key_len == 6 && memcmp(f->key, "status", 6) == 0) ||
              (f->key_len == 13 && memcmp(f->key, "response_code", 13) == 0)) &&
             f->val_len == 3 && f->val[0] >= '1' && f->val[0] <= '5' &&
-            f->val[1] >= '0' && f->val[1] <= '9' && f->val[2] >= '0' && f->val[2] <= '9') {
-            if (f->val[0] == '5')
-                status = LOG_SEV_ERROR;
-            else if (f->val[0] == '4')
-                status = LOG_SEV_WARN;
-            else if (f->val[0] == '2' || f->val[0] == '3')
-                status = LOG_SEV_INFO;
-        }
+            f->val[1] >= '0' && f->val[1] <= '9' && f->val[2] >= '0' && f->val[2] <= '9')
+            status = http_status_severity(f->val[0]);
     }
 
     if (status == LOG_SEV_UNKNOWN)

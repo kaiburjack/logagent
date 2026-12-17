@@ -204,6 +204,17 @@ bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns);
  * 4xx warning). False leaves *out untouched. */
 bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out);
 
+/* Returns the severity for an HTTP status, from its first digit. 5xx is an
+ * error, 4xx a warning, and 2xx and 3xx are info. Returns LOG_SEV_UNKNOWN for
+ * any other digit. */
+static inline log_severity http_status_severity(char first)
+{
+    return first == '5'                   ? LOG_SEV_ERROR
+           : first == '4'                 ? LOG_SEV_WARN
+           : first == '2' || first == '3' ? LOG_SEV_INFO
+                                          : LOG_SEV_UNKNOWN;
+}
+
 /* Lifts structure out of one line. Returns false, with *out empty (no
  * message either, so the next parser starts clean), when the line is not a
  * JSON object, does not parse, or parsing is disabled. The caller supplies
