@@ -428,6 +428,12 @@ static void load_ends(checkpoint *cp);
 
 static void parent_dir(char *dir, size_t cap, const char *path);
 
+/* Defines a metric family with no labels and returns its only series. */
+static metric *plain(const char *name, metric_kind kind, const char *help)
+{
+    return metrics_series(metrics_define(name, kind, help, nullptr), nullptr);
+}
+
 checkpoint *checkpoint_open(const char *path)
 {
     checkpoint *cp = calloc(1, sizeof(*cp));
@@ -451,47 +457,31 @@ checkpoint *checkpoint_open(const char *path)
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         cp->m_write_failures[i] = metrics_series(failures, file_error_name((file_error)i));
     cp->m_write_failures[WRITE_FAILED_UNREAD] = metrics_series(failures, "unread");
-    cp->m_writes = metrics_series(
-        metrics_define("logagent_checkpoint_writes_total", METRIC_COUNTER,
-                       "Times the positions that had changed were written to disk, and all of "
-                       "them were.",
-                       nullptr),
-        nullptr);
-    cp->m_write_ms = metrics_series(
-        metrics_define("logagent_checkpoint_write_ms_total", METRIC_COUNTER,
-                       "Milliseconds spent writing positions to disk, the sync included and "
-                       "the writes that failed too: time in which the agent does nothing else.",
-                       nullptr),
-        nullptr);
-    cp->m_positions = metrics_series(
-        metrics_define("logagent_checkpoint_positions", METRIC_GAUGE,
-                       "Positions held: one for each file being read, and for each file read "
-                       "before that is remembered so that it is not read again.",
-                       nullptr),
-        nullptr);
-    cp->m_stale = metrics_series(
-        metrics_define("logagent_checkpoint_stale_seconds", METRIC_GAUGE,
-                       "Seconds since a write of the positions first left something unwritten, "
-                       "with no complete write since: how long the file on disk has been behind, "
-                       "which a restart now would read again. Zero while the last write was "
-                       "complete.",
-                       nullptr),
-        nullptr);
-    cp->m_gone_files = metrics_series(
-        metrics_define("logagent_files_gone_undelivered_total", METRIC_COUNTER,
-                       "Log files the agent found gone at startup that held more than had been "
-                       "delivered when the positions were last written, and are in no rotated or "
-                       "compressed copy. They were deleted while no agent ran, or under an agent "
-                       "that was killed before it delivered them.",
-                       nullptr),
-        nullptr);
-    cp->m_gone_bytes = metrics_series(
-        metrics_define("logagent_bytes_gone_undelivered_total", METRIC_COUNTER,
-                       "Bytes those files held past their position when it was last written. They "
-                       "are lost, except what was delivered between that write and the stop. Bytes "
-                       "written after that write are unknown and not counted.",
-                       nullptr),
-        nullptr);
+    cp->m_writes   = plain("logagent_checkpoint_writes_total", METRIC_COUNTER,
+                           "Times the positions that had changed were written to disk, and all "
+                           "of them were.");
+    cp->m_write_ms = plain("logagent_checkpoint_write_ms_total", METRIC_COUNTER,
+                           "Milliseconds spent writing positions to disk, the sync included and "
+                           "the writes that failed too: time in which the agent does nothing "
+                           "else.");
+    cp->m_positions = plain("logagent_checkpoint_positions", METRIC_GAUGE,
+                            "Positions held: one for each file being read, and for each file "
+                            "read before that is remembered so that it is not read again.");
+    cp->m_stale = plain("logagent_checkpoint_stale_seconds", METRIC_GAUGE,
+                        "Seconds since a write of the positions first left something unwritten, "
+                        "with no complete write since: how long the file on disk has been "
+                        "behind, which a restart now would read again. Zero while the last "
+                        "write was complete.");
+    cp->m_gone_files = plain("logagent_files_gone_undelivered_total", METRIC_COUNTER,
+                             "Log files the agent found gone at startup that held more than had "
+                             "been delivered when the positions were last written, and are in no "
+                             "rotated or compressed copy. They were deleted while no agent ran, "
+                             "or under an agent that was killed before it delivered them.");
+    cp->m_gone_bytes = plain("logagent_bytes_gone_undelivered_total", METRIC_COUNTER,
+                             "Bytes those files held past their position when it was last "
+                             "written. They are lost, except what was delivered between that "
+                             "write and the stop. Bytes written after that write are unknown and "
+                             "not counted.");
     char dir[PATH_MAX];
     parent_dir(dir, sizeof(dir), path);
     cp->dir = strdup(dir);

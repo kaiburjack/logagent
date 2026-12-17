@@ -3280,6 +3280,21 @@ static bool holds(void *ud, dev_t dev, ino_t ino, uint64_t birth_ns)
     return source_of(ud, dev, ino, birth_ns) != nullptr;
 }
 
+/* Defines a metric family with no labels and returns its only series. */
+static metric *plain(const char *name, metric_kind kind, const char *help)
+{
+    return metrics_series(metrics_define(name, kind, help, nullptr), nullptr);
+}
+
+/* Creates one series of `f` for each of `n` label values and stores them in
+ * `out`. The values come from `values`, or are the file error names if
+ * `values` is null. */
+static void labelled(metric **out, metric_family *f, const char *const *values, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        out[i] = metrics_series(f, values ? values[i] : file_error_name((file_error)i));
+}
+
 watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, tailer_emit_fn emit,
                      void *emit_ud)
 {
@@ -3332,235 +3347,186 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         return nullptr;
     }
 
-    w->m.files_open =
-        metrics_series(metrics_define("logagent_files_open", METRIC_GAUGE,
-                                      "Log files currently tracked.", nullptr),
-                       nullptr);
-    w->m.held_rotated = metrics_series(
-        metrics_define("logagent_files_held_after_rotation", METRIC_GAUGE,
-                       "Rotated or deleted log files still held open because not everything "
-                       "in them has been delivered; each keeps its bytes on disk and counts "
-                       "against input.max_open_files.",
-                       nullptr),
-        nullptr);
-    w->m.deleted_held = metrics_series(
-        metrics_define("logagent_deleted_bytes_held", METRIC_GAUGE,
-                       "Bytes of log files the kubelet has deleted that are still held open, "
-                       "because not everything in them has been delivered.",
-                       nullptr),
-        nullptr);
+    w->m.files_open = plain("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.");
+    w->m.held_rotated = plain("logagent_files_held_after_rotation", METRIC_GAUGE,
+                              "Rotated or deleted log files still held open because not "
+                              "everything in them has been delivered; each keeps its bytes on "
+                              "disk and counts against input.max_open_files.");
+    w->m.deleted_held = plain("logagent_deleted_bytes_held", METRIC_GAUGE,
+                              "Bytes of log files the kubelet has deleted that are still held "
+                              "open, because not everything in them has been delivered.");
     static const char *const ABANDONED[ABANDONED_CAUSES] = {
         [ABANDONED_BUDGET] = "budget",
         [ABANDONED_READ_FAILED] = "read_failed",
         [ABANDONED_UNDECIDED] = "undecided",
         [ABANDONED_SHUTDOWN] = "shutdown",
     };
-    metric_family *abandoned = metrics_define(
-        "logagent_deleted_bytes_abandoned_total", METRIC_COUNTER,
-        "Bytes of deleted log files released unread, by cause. budget: deleted files held open for "
-        "a sink that accepts nothing exceeded input.max_deleted_bytes. read_failed: reads of the "
-        "file failed, and it was deleted with the rest unread. undecided: it was deleted while "
-        "waiting for what decides whether it is read (its pod's metadata or the control plane's "
-        "rules). shutdown: the agent stopped before sending a deleted file in full, and no rotated "
-        "copy has the rest.",
-        "cause");
-    for (unsigned i = 0; i < ABANDONED_CAUSES; i++)
-        w->m.deleted_abandoned[i] = metrics_series(abandoned, ABANDONED[i]);
-    w->m.unread_bytes = metrics_series(
-        metrics_define("logagent_unread_bytes", METRIC_GAUGE,
-                       "Bytes written to the files being read that have not been read yet: how "
-                       "far behind the agent is.",
-                       nullptr),
-        nullptr);
-    w->m.files_discovered =
-        metrics_series(metrics_define("logagent_files_discovered_total", METRIC_COUNTER,
-                                      "Log files picked up since start.", nullptr),
-                       nullptr);
-    w->m.files_retired =
-        metrics_series(metrics_define("logagent_files_retired_total", METRIC_COUNTER,
-                                      "Log files finished with and closed.", nullptr),
-                       nullptr);
-    w->m.ends_said = metrics_series(
-        metrics_define("logagent_termination_records_total", METRIC_COUNTER,
-                       "Records made at the end of a container instance's log of how the "
-                       "instance ended (input.termination_records).",
-                       nullptr),
-        nullptr);
-    w->m.ends_unknown = metrics_series(
-        metrics_define("logagent_termination_records_unknown_total", METRIC_COUNTER,
-                       "Logs of ended container instances that got no such record: the pod's "
-                       "status did not say how the instance ended, in time or at all.",
-                       nullptr),
-        nullptr);
-    w->m.scans = metrics_series(
-        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", nullptr),
-        nullptr);
+    labelled(w->m.deleted_abandoned,
+             metrics_define(
+                 "logagent_deleted_bytes_abandoned_total", METRIC_COUNTER,
+                 "Bytes of deleted log files released unread, by cause. budget: deleted files "
+                 "held open for a sink that accepts nothing exceeded input.max_deleted_bytes. "
+                 "read_failed: reads of the file failed, and it was deleted with the rest unread. "
+                 "undecided: it was deleted while waiting for what decides whether it is read "
+                 "(its pod's metadata or the control plane's rules). shutdown: the agent stopped "
+                 "before sending a deleted file in full, and no rotated copy has the rest.",
+                 "cause"),
+             ABANDONED, ABANDONED_CAUSES);
+    w->m.unread_bytes = plain("logagent_unread_bytes", METRIC_GAUGE,
+                              "Bytes written to the files being read that have not been read "
+                              "yet: how far behind the agent is.");
+    w->m.files_discovered = plain("logagent_files_discovered_total", METRIC_COUNTER,
+                                  "Log files picked up since start.");
+    w->m.files_retired = plain("logagent_files_retired_total", METRIC_COUNTER,
+                               "Log files finished with and closed.");
+    w->m.ends_said = plain("logagent_termination_records_total", METRIC_COUNTER,
+                           "Records made at the end of a container instance's log of how the "
+                           "instance ended (input.termination_records).");
+    w->m.ends_unknown = plain("logagent_termination_records_unknown_total", METRIC_COUNTER,
+                              "Logs of ended container instances that got no such record: the "
+                              "pod's status did not say how the instance ended, in time or at "
+                              "all.");
+    w->m.scans = plain("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.");
     w->m.inotify_events =
-        metrics_series(metrics_define("logagent_inotify_events_total", METRIC_COUNTER,
-                                      "inotify events processed.", nullptr),
-                       nullptr);
-    w->m.inotify_overflows = metrics_series(
-        metrics_define("logagent_inotify_overflows_total", METRIC_COUNTER,
-                       "Times the kernel's inotify event queue was full and dropped events. The "
-                       "agent then checks every file again, so nothing is missed, only read later. "
-                       "A count that keeps rising means the queue (fs.inotify.max_queued_events) "
-                       "is too short for what the node writes.",
-                       nullptr),
-        nullptr);
-    w->m.inotify_watches = metrics_series(
-        metrics_define("logagent_inotify_watches", METRIC_GAUGE,
-                       "inotify watches held: one for each directory of pod logs and one for "
-                       "each file being read. The kernel's limit, fs.inotify.max_user_watches, "
-                       "is on all of a user's processes together.",
-                       nullptr),
-        nullptr);
-    metric_family *open_errors = metrics_define(
-        "logagent_file_open_errors_total", METRIC_COUNTER,
-        "Log files that could not be opened, by cause. permission: the file's mode or owner, or a "
-        "security profile, blocks the agent. descriptors: the process or the node has no file "
-        "descriptors left. memory: the kernel is out of memory. io: the disk or file system "
-        "returned an error. missing: a directory on the path is gone. no_space, read_only and "
-        "other cover the remaining file errors; the log names the file and the error. For a "
-        "compressed copy, each failed attempt to decompress it beside the positions file counts, "
-        "at most once a minute.",
-        "cause");
-    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
-        w->m.open_errors[i] = metrics_series(open_errors, file_error_name((file_error)i));
-    metric_family *dir_errors = metrics_define(
-        "logagent_dir_read_errors_total", METRIC_COUNTER,
-        "Pod log directories that could not be listed, by cause, counted once per scan that fails. "
-        "Nothing under the directory is found until it can be listed again; for input.pods_dir "
-        "itself, that is every log on the node. permission: the directory's mode or owner, or a "
-        "security profile, blocks the agent. missing: input.pods_dir does not exist (a wrong path, "
-        "or the host directory is not mounted). descriptors: the process or the node has no file "
-        "descriptors left. memory: the kernel is out of memory. io: the disk or file system "
-        "returned an error. no_space, read_only and other cover the remaining file errors; the log "
-        "names the directory and the error.",
-        "cause");
-    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
-        w->m.dir_errors[i] = metrics_series(dir_errors, file_error_name((file_error)i));
+        plain("logagent_inotify_events_total", METRIC_COUNTER, "inotify events processed.");
+    w->m.inotify_overflows =
+        plain("logagent_inotify_overflows_total", METRIC_COUNTER,
+              "Times the kernel's inotify event queue was full and dropped events. The agent "
+              "then checks every file again, so nothing is missed, only read later. A count that "
+              "keeps rising means the queue (fs.inotify.max_queued_events) is too short for what "
+              "the node writes.");
+    w->m.inotify_watches = plain("logagent_inotify_watches", METRIC_GAUGE,
+                                 "inotify watches held: one for each directory of pod logs and "
+                                 "one for each file being read. The kernel's limit, "
+                                 "fs.inotify.max_user_watches, is on all of a user's processes "
+                                 "together.");
+    labelled(w->m.open_errors,
+             metrics_define(
+                 "logagent_file_open_errors_total", METRIC_COUNTER,
+                 "Log files that could not be opened, by cause. permission: the file's mode or "
+                 "owner, or a security profile, blocks the agent. descriptors: the process or the "
+                 "node has no file descriptors left. memory: the kernel is out of memory. io: the "
+                 "disk or file system returned an error. missing: a directory on the path is "
+                 "gone. no_space, read_only and other cover the remaining file errors; the log "
+                 "names the file and the error. For a compressed copy, each failed attempt to "
+                 "decompress it beside the positions file counts, at most once a minute.",
+                 "cause"),
+             nullptr, FILE_ERR_CAUSES);
+    labelled(w->m.dir_errors,
+             metrics_define(
+                 "logagent_dir_read_errors_total", METRIC_COUNTER,
+                 "Pod log directories that could not be listed, by cause, counted once per scan "
+                 "that fails. Nothing under the directory is found until it can be listed again; "
+                 "for input.pods_dir itself, that is every log on the node. permission: the "
+                 "directory's mode or owner, or a security profile, blocks the agent. missing: "
+                 "input.pods_dir does not exist (a wrong path, or the host directory is not "
+                 "mounted). descriptors: the process or the node has no file descriptors left. "
+                 "memory: the kernel is out of memory. io: the disk or file system returned an "
+                 "error. no_space, read_only and other cover the remaining file errors; the log "
+                 "names the directory and the error.",
+                 "cause"),
+             nullptr, FILE_ERR_CAUSES);
     static const char *const WATCH_ERR[WATCH_ERR_CAUSES] = {
         [WATCH_ERR_LIMIT] = "limit",
         [WATCH_ERR_MEMORY] = "memory",
         [WATCH_ERR_PERMISSION] = "permission",
         [WATCH_ERR_OTHER] = "other",
     };
-    metric_family *watch_errors = metrics_define(
-        "logagent_watch_errors_total", METRIC_COUNTER,
-        "inotify watches that could not be set, by cause. limit: the user's "
-        "fs.inotify.max_user_watches is used up, by all processes of that user on the node "
-        "together. memory: the kernel is out of memory. permission: the directory or file may not "
-        "be read. other: the log names the path and the error.",
-        "cause");
-    for (unsigned i = 0; i < WATCH_ERR_CAUSES; i++)
-        w->m.watch_errors[i] = metrics_series(watch_errors, WATCH_ERR[i]);
-    w->m.limit_hits = metrics_series(
-        metrics_define("logagent_file_limit_hits_total", METRIC_COUNTER,
-                       "Files skipped because the open-file limit was reached.", nullptr),
-        nullptr);
+    labelled(w->m.watch_errors,
+             metrics_define(
+                 "logagent_watch_errors_total", METRIC_COUNTER,
+                 "inotify watches that could not be set, by cause. limit: the user's "
+                 "fs.inotify.max_user_watches is used up, by all processes of that user on the "
+                 "node together. memory: the kernel is out of memory. permission: the directory "
+                 "or file may not be read. other: the log names the path and the error.",
+                 "cause"),
+             WATCH_ERR, WATCH_ERR_CAUSES);
+    w->m.limit_hits = plain("logagent_file_limit_hits_total", METRIC_COUNTER,
+                            "Files skipped because the open-file limit was reached.");
 
     /* Gauges of what the last scan could not do; the counters count tries. */
-    w->m.over_limit = metrics_series(
-        metrics_define("logagent_files_over_limit", METRIC_GAUGE,
-                       "Log files the last scan left unopened because input.max_open_files "
-                       "were open: not read until others close.",
-                       nullptr),
-        nullptr);
+    w->m.over_limit = plain("logagent_files_over_limit", METRIC_GAUGE,
+                            "Log files the last scan left unopened because "
+                            "input.max_open_files were open: not read until others close.");
     metric_family *unopened = metrics_define(
         "logagent_files_unreadable", METRIC_GAUGE,
         "Log files that exist but are not being read, by cause: those the last scan could not "
         "open, and compressed copies that could not be decompressed, under the causes of "
         "logagent_file_open_errors_total; and under read, open files whose last read failed.",
         "cause");
-    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
-        w->m.unopened[i] = metrics_series(unopened, file_error_name((file_error)i));
+    labelled(w->m.unopened, unopened, nullptr, FILE_ERR_CAUSES);
     w->m.unread = metrics_series(unopened, "read");
-    metric_family *unlisted = metrics_define(
-        "logagent_dirs_unreadable", METRIC_GAUGE,
-        "Pod log directories the last scan could not list, by cause. Nothing under such a "
-        "directory is found meanwhile; for input.pods_dir itself, that is every log on the node. "
-        "The causes are those of logagent_dir_read_errors_total.",
-        "cause");
-    for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
-        w->m.unlisted[i] = metrics_series(unlisted, file_error_name((file_error)i));
-    metric_family *unwatched = metrics_define(
-        "logagent_watches_unset", METRIC_GAUGE,
-        "Directories and files the last scan could not set an inotify watch on, by cause. They are "
-        "read once every input.scan_interval instead of as they are written. The causes are those "
-        "of logagent_watch_errors_total.",
-        "cause");
-    for (unsigned i = 0; i < WATCH_ERR_CAUSES; i++)
-        w->m.unwatched[i] = metrics_series(unwatched, WATCH_ERR[i]);
+    labelled(w->m.unlisted,
+             metrics_define(
+                 "logagent_dirs_unreadable", METRIC_GAUGE,
+                 "Pod log directories the last scan could not list, by cause. Nothing under such "
+                 "a directory is found meanwhile; for input.pods_dir itself, that is every log on "
+                 "the node. The causes are those of logagent_dir_read_errors_total.",
+                 "cause"),
+             nullptr, FILE_ERR_CAUSES);
+    labelled(w->m.unwatched,
+             metrics_define(
+                 "logagent_watches_unset", METRIC_GAUGE,
+                 "Directories and files the last scan could not set an inotify watch on, by "
+                 "cause. They are read once every input.scan_interval instead of as they are "
+                 "written. The causes are those of logagent_watch_errors_total.",
+                 "cause"),
+             WATCH_ERR, WATCH_ERR_CAUSES);
 
-    w->m.filtered = metrics_series(
-        metrics_define("logagent_files_filtered", METRIC_GAUGE,
-                       "Files not opened because input.include/exclude ruled them out.", nullptr),
-        nullptr);
-    w->m.deferred = metrics_series(
-        metrics_define("logagent_files_deferred", METRIC_GAUGE,
-                       "Files held unread until something can decide about them: the pod "
-                       "metadata a filter needs, or after a restart the control plane's "
-                       "rules.",
-                       nullptr),
-        nullptr);
-    w->m.shrinks = metrics_series(
-        metrics_define("logagent_file_shrinks_total", METRIC_COUNTER,
-                       "Files that came back from a restart shorter than the position recorded "
-                       "from them, so the bytes now missing had already been delivered.", nullptr),
-        nullptr);
+    w->m.filtered = plain("logagent_files_filtered", METRIC_GAUGE,
+                          "Files not opened because input.include/exclude ruled them out.");
+    w->m.deferred = plain("logagent_files_deferred", METRIC_GAUGE,
+                          "Files held unread until something can decide about them: the pod "
+                          "metadata a filter needs, or after a restart the control plane's "
+                          "rules.");
+    w->m.shrinks = plain("logagent_file_shrinks_total", METRIC_COUNTER,
+                         "Files that came back from a restart shorter than the position "
+                         "recorded from them, so the bytes now missing had already been "
+                         "delivered.");
     static const char *const REREAD_WHY[REREAD_WHYS] = { "another_file", "no_positions" };
-    metric_family *reread_files = metrics_define(
-        "logagent_files_reread_total", METRIC_COUNTER,
-        "Files read from their first byte on a node that had positions, by why their position was "
-        "not used. another_file: the position was taken from another file than the one found, or "
-        "nothing shows it was not. no_positions: the positions file could not be read at startup.",
-        "why");
-    metric_family *reread_bytes = metrics_define(
-        "logagent_reread_bytes_total", METRIC_COUNTER,
-        "Bytes those files held when they were found: what of it had been delivered before "
-        "is delivered again.",
-        "why");
-    for (int i = 0; i < REREAD_WHYS; i++) {
-        w->m.reread_files[i] = metrics_series(reread_files, REREAD_WHY[i]);
-        w->m.reread_bytes[i] = metrics_series(reread_bytes, REREAD_WHY[i]);
-    }
+    labelled(w->m.reread_files,
+             metrics_define(
+                 "logagent_files_reread_total", METRIC_COUNTER,
+                 "Files read from their first byte on a node that had positions, by why their "
+                 "position was not used. another_file: the position was taken from another file "
+                 "than the one found, or nothing shows it was not. no_positions: the positions "
+                 "file could not be read at startup.",
+                 "why"),
+             REREAD_WHY, REREAD_WHYS);
+    labelled(w->m.reread_bytes,
+             metrics_define("logagent_reread_bytes_total", METRIC_COUNTER,
+                            "Bytes those files held when they were found: what of it had been "
+                            "delivered before is delivered again.",
+                            "why"),
+             REREAD_WHY, REREAD_WHYS);
     static const char *const ROTATED_FROM[ROTATED_FROMS] = { "plain", "compressed" };
-    metric_family *rotated_files = metrics_define(
-        "logagent_rotated_files_read_total", METRIC_COUNTER,
-        "Rotated log files found with undelivered bytes and no reader, then read. They rotated "
-        "while the agent was down, or while it could not keep them open. plain: read under the "
-        "rotated name. compressed: read from the kubelet's compressed copy.",
-        "from");
-    metric_family *rotated_bytes = metrics_define(
-        "logagent_rotated_bytes_read_total", METRIC_COUNTER,
-        "Bytes those files held past their position when they were found.", "from");
-    for (int i = 0; i < ROTATED_FROMS; i++) {
-        w->m.rotated_files[i] = metrics_series(rotated_files, ROTATED_FROM[i]);
-        w->m.rotated_bytes[i] = metrics_series(rotated_bytes, ROTATED_FROM[i]);
-    }
-    w->m.unrouted = metrics_series(
-        metrics_define("logagent_files_unrouted", METRIC_GAUGE,
-                       "Files not read because the rules discard every record they could "
-                       "produce.", nullptr),
-        nullptr);
-    w->m.retired_unrouted = metrics_series(
-        metrics_define("logagent_files_retired_unrouted_total", METRIC_COUNTER,
-                       "Files stopped after a rule change left nothing they produce routable.",
-                       nullptr),
-        nullptr);
-    w->m.retired_by_filter = metrics_series(
-        metrics_define("logagent_files_retired_by_filter_total", METRIC_COUNTER,
-                       "Files that stopped being tailed because a filter began to exclude them.",
-                       nullptr),
-        nullptr);
-    w->m.collect_off = metrics_series(
-        metrics_define("logagent_files_collect_off", METRIC_GAUGE,
-                       "Files not read because a pushed collect rule turns them off.", nullptr),
-        nullptr);
-    w->m.retired_collect = metrics_series(
-        metrics_define("logagent_files_retired_collect_total", METRIC_COUNTER,
-                       "Files stopped because a pushed collect rule turned them off.", nullptr),
-        nullptr);
+    labelled(w->m.rotated_files,
+             metrics_define(
+                 "logagent_rotated_files_read_total", METRIC_COUNTER,
+                 "Rotated log files found with undelivered bytes and no reader, then read. They "
+                 "rotated while the agent was down, or while it could not keep them open. plain: "
+                 "read under the rotated name. compressed: read from the kubelet's compressed "
+                 "copy.",
+                 "from"),
+             ROTATED_FROM, ROTATED_FROMS);
+    labelled(w->m.rotated_bytes,
+             metrics_define("logagent_rotated_bytes_read_total", METRIC_COUNTER,
+                            "Bytes those files held past their position when they were found.",
+                            "from"),
+             ROTATED_FROM, ROTATED_FROMS);
+    w->m.unrouted = plain("logagent_files_unrouted", METRIC_GAUGE,
+                          "Files not read because the rules discard every record they could "
+                          "produce.");
+    w->m.retired_unrouted =
+        plain("logagent_files_retired_unrouted_total", METRIC_COUNTER,
+              "Files stopped after a rule change left nothing they produce routable.");
+    w->m.retired_by_filter =
+        plain("logagent_files_retired_by_filter_total", METRIC_COUNTER,
+              "Files that stopped being tailed because a filter began to exclude them.");
+    w->m.collect_off = plain("logagent_files_collect_off", METRIC_GAUGE,
+                             "Files not read because a pushed collect rule turns them off.");
+    w->m.retired_collect = plain("logagent_files_retired_collect_total", METRIC_COUNTER,
+                                 "Files stopped because a pushed collect rule turned them off.");
 
     watcher_scan(w);
     w->scan_timer =
