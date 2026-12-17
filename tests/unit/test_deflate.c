@@ -244,26 +244,20 @@ static uint32_t crc_bit_by_bit(const unsigned char *p, size_t n)
  * and then sixteen, and what is left over goes to the tables. */
 static void test_the_checksum_every_way(void)
 {
-    CHECK_U64(gzip_crc32_tables("123456789", 9), 0xCBF43926u);
+    uint32_t got = 0;
+    CHECK(gzip_crc32_by("tables", "123456789", 9, &got));
+    CHECK_U64(got, 0xCBF43926u);
     CHECK_U64(gzip_crc32("123456789", 9), 0xCBF43926u);
-    CHECK_U64(gzip_crc32_tables("", 0), 0);
+    CHECK(gzip_crc32_by("tables", "", 0, &got));
+    CHECK_U64(got, 0);
     CHECK_U64(gzip_crc32("", 0), 0);
-    CHECK_U64(gzip_crc32_tables("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
+    CHECK(gzip_crc32_by("tables", "The quick brown fox jumps over the lazy dog", 43, &got));
+    CHECK_U64(got, 0x414FA339u);
     CHECK_U64(gzip_crc32("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
-
-    /* Which way this machine takes, and that it is one of the ways it can. */
-    const char *how = gzip_crc32_method();
-    uint32_t    got = 0;
 #if defined(__aarch64__)
-    CHECK(strcmp(how, "pmull-eor3") == 0 || strcmp(how, "pmull") == 0 ||
-          strcmp(how, "crc32") == 0);
     /* Every arm64 this runs on has the CRC instruction. */
     CHECK(gzip_crc32_by("crc32", "123456789", 9, &got));
-#else
-    CHECK(strcmp(how, "pclmulqdq") == 0 || strcmp(how, "tables") == 0);
 #endif
-    CHECK(gzip_crc32_by(how, "123456789", 9, &got));
-    CHECK_U64(got, 0xCBF43926u);
     CHECK(!gzip_crc32_by("abacus", "123456789", 9, &got));
 
     /* Every way this machine has, at every length up to a few of the widest
@@ -307,7 +301,8 @@ static void test_the_checksum_every_way(void)
     uint32_t want  = crc_bit_by_bit(big, n);
     uint32_t want3 = crc_bit_by_bit(big + 3, n - 3);
     CHECK_U64(gzip_crc32(big, n), want);
-    CHECK_U64(gzip_crc32_tables(big, n), want);
+    CHECK(gzip_crc32_by("tables", big, n, &got));
+    CHECK_U64(got, want);
     CHECK_U64(gzip_crc32(big + 3, n - 3), want3);
     for (size_t w = 0; w < _Countof(WAYS); w++) {
         if (!gzip_crc32_by(WAYS[w], big, n, &got))

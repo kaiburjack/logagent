@@ -60,23 +60,20 @@ size_t gzip_stream_slack(size_t n);
  * size in bytes; the next stream makes it again. */
 size_t gzip_rest(gzip_ctx *ctx);
 
-/* The CRC-32 a member ends with, by the processor's instructions where it has
- * them, else by table. */
+/* Returns the CRC-32 that ends a gzip member. It uses the processor's CRC or
+ * carry-less multiply instructions where it has them, and tables where it has
+ * not. */
 uint32_t gzip_crc32(const void *data, size_t n);
-uint32_t gzip_crc32_tables(const void *data, size_t n);
 
 /* Continues a CRC over `data`: gzip_crc32_more(0, ...) is gzip_crc32(...), so
  * a member decoded in pieces is checked piece by piece (inflate.c). */
 uint32_t gzip_crc32_more(uint32_t crc, const void *data, size_t n);
 
-/* The way gzip_crc32() runs on this machine: "pmull-eor3" (arm64 polynomial
- * multiply with SHA3's three-way XOR), "pmull" (the multiply alone), "crc32"
- * (arm64's CRC instruction alone), "pclmulqdq" (x86-64 carry-less multiply)
- * or "tables". */
-const char *gzip_crc32_method(void);
-
-/* The CRC by the named way, any of the above. False, writing nothing, when
- * this machine or build lacks that way. */
+/* Computes the checksum one particular way, so that the tests can check every
+ * way this machine has. `way` is "tables", "crc32" (the arm64 CRC
+ * instruction), "pmull" (arm64 polynomial multiply), "pmull-eor3" (the same
+ * with SHA3's three-way XOR) or "pclmulqdq" (x86-64 carry-less multiply).
+ * Returns false and writes nothing if this machine or build lacks that way. */
 bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out);
 
 #endif /* LOGAGENT_DEFLATE_H */

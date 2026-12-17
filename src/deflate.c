@@ -123,11 +123,6 @@ static uint32_t crc_tables(uint32_t c, const unsigned char *p, size_t n)
     return c;
 }
 
-uint32_t gzip_crc32_tables(const void *data, size_t n)
-{
-    return crc_tables(0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
-}
-
 #if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define DF_CRC_ARM 1
 /* arm64's CRC32 instruction, four words a step. Every ARMv8.1 core has it, so
@@ -148,12 +143,30 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
     return c;
 }
 
-/* The same by polynomial multiplication (PMULL), laid out as in crc_clmul()
- * with the same constants. CRC instructions form one dependency chain (a
- * word per three cycles); eight independent lanes of 16 bytes keep the
- * processor busy: on an M4 67 GB/s, 34 with four lanes, 83 with SHA3's EOR3.
- * The lanes fold to 16 bytes, which the CRC instruction finishes with the
- * rest. `n` is at least 128. */
+/* The same by polynomial multiplication, where the processor has PMULL --
+ * the arrangement of crc_clmul() below, which says how it works, with the
+ * same constants.
+ *
+ * Not for fewer instructions: for instructions that do not wait for one
+ * another. A CRC instruction takes the register the one before it left, so
+ * a body is one chain as long as itself, a word every three cycles however
+ * wide the processor. A lane is a chain too -- a fold is two multiplications
+ * and the additions behind them, five to seven cycles -- so the lanes are as
+ * many as it takes for the processor's width, and not their latency, to be
+ * what bounds the step: eight, a hundred and twenty-eight bytes. On an M4
+ * that is 67 GB/s, against 34 for four lanes; and 83 when a fold's two
+ * additions are one three-way EOR3, which the SHA3 extension has and which
+ * the kernel reports (an Apple processor has it). A body of records
+ * compresses at five to six gigabytes a second, so at four lanes the
+ * checksum was a fifth of what gzip took.
+ *
+ * The lanes fold down to sixteen bytes that carry the checksum of everything
+ * before them. The CRC instruction finishes those bytes and the rest of the
+ * body. A body shorter than 128 bytes goes to the CRC instruction alone.
+ *
+ * The constants, each a power of x mod P as crc_clmul() describes them,
+ * name how far a fold moves a lane: 1024 bits in the loop, 512 to bring
+ * eight lanes to four, 128 to bring four to one. */
 #define DF_PMULL_LO(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 0), (k)))
 #define DF_PMULL_HI(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 1), (k)))
 #define DF_FOLD_EOR(x, k_lo, k_hi, next)                                                          \
@@ -162,6 +175,8 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
     veor3q_u64(DF_PMULL_LO(x, k_lo), DF_PMULL_HI(x, k_hi), (next))
 #define DF_LOAD(at) vreinterpretq_u64_u8(vld1q_u8(at))
 #define DF_CRC_PMULL(FOLD)                                                                        \
+    if (n < 128)                                                                                  \
+        return crc_arm(c, p, n);                                                                  \
     const poly64_t k1024_lo = 0x01e88ef372, k1024_hi = 0x014a7fe880; /* x^1056, x^992 */          \
     const poly64_t k512_lo = 0x0154442bd4, k512_hi = 0x01c6e41596;   /* x^544, x^480 */           \
     const poly64_t k128_lo = 0x01751997d0, k128_hi = 0x00ccaa009e;   /* x^160, x^96 */            \
@@ -245,16 +260,31 @@ static bool cpu_adds_three_ways(void)
 
 #if defined(__x86_64__)
 #define DF_CRC_CLMUL 1
-/* x86-64's crc32 instruction uses another polynomial, so gzip's CRC is done
- * by carry-less multiplication (Gopal et al., "Fast CRC Computation for
- * Generic Polynomials Using PCLMULQDQ Instruction", Intel 2009). Eight
- * 128-bit lanes take 128 bytes a step: multiplying by x^1056 and x^992 mod P
- * moves a lane 1024 bits on. The lanes then fold to one, then to 64 bits,
- * and Barrett reduction leaves 32. Eight lanes keep the multiplier busy
- * through each lane's nine-cycle chain. The constants are bit-reflected and
- * shifted up one, since a carry-less product of reflected values comes out
- * one bit low. `n` is at least 128 and a multiple of 16; the caller does the
- * rest by table. Detected once; only this function is compiled for it. */
+/* On x86-64 the instruction called crc32 is for another polynomial, and
+ * gzip's is computed by multiplying without carries instead (Gopal and
+ * others, "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
+ * Instruction", Intel 2009; this is the arrangement zlib's forks use).
+ *
+ * The register is eight lanes of 128 bits. A step takes a hundred and
+ * twenty-eight bytes: each lane is multiplied by x^1056 and x^992 mod P --
+ * which is what moving it 1024 bits further along the message does to it --
+ * and the next sixteen bytes are added. At the end the eight lanes are
+ * folded into four by 512 bits and those into one, 128 bits at a time, the
+ * one into 64 bits, and those reduced to 32 by Barrett's method, which is two
+ * more multiplications, by P's inverse and by P. Eight lanes rather than
+ * four because a lane is a chain of a multiplication and two additions,
+ * about nine cycles where the multiplier takes one product a cycle: four
+ * lanes leave it idle part of the time, eight do not.
+ *
+ * The constants are those powers of x mod P, bit-reflected like everything
+ * else in this checksum and shifted up one, since a carry-less product of two
+ * reflected values comes out one bit low. They can be had from the
+ * polynomial in a dozen lines, and the tests hold what this computes to the
+ * tables at every length and alignment.
+ *
+ * A body shorter than 128 bytes, and the last 15 bytes or fewer of a longer
+ * one, go to the tables. PCLMULQDQ is in every x86-64 processor since 2010.
+ * The agent checks for it once, and only this function is compiled for it. */
 __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const unsigned char *p,
                                                             size_t n)
 {
@@ -264,6 +294,8 @@ __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const un
     const __m128i k5    = _mm_set_epi64x(0, 0x0163cd6124);            /* x^64 */
     const __m128i poly  = _mm_set_epi64x(0x01f7011641, 0x01db710641); /* 1/P, P */
     const __m128i low32 = _mm_set_epi32(0, -1, 0, -1);
+    if (n < 128)
+        return crc_tables(c, p, n);
 
 #define LOAD(at) _mm_loadu_si128((const __m128i *)(const void *)(at))
 #define FOLD(x, k, next)                                                                       \
@@ -305,7 +337,7 @@ __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const un
     __m128i q = _mm_clmulepi64_si128(_mm_and_si128(x1, low32), poly, 0x10);
     q         = _mm_clmulepi64_si128(_mm_and_si128(q, low32), poly, 0x00);
     x1        = _mm_xor_si128(x1, q);
-    return (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(x1, 4));
+    return crc_tables((uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(x1, 4)), p, n);
 }
 
 static bool cpu_multiplies_without_carries(void)
@@ -320,85 +352,27 @@ static bool cpu_multiplies_without_carries(void)
 }
 #endif
 
-/* The ways, by gzip_crc32_method()'s names, each advancing the register with
- * no inversion. Chosen once and called through a pointer, not per document. */
+/* Each way to compute the checksum has this signature. Each one updates the
+ * register over the bytes and leaves the inversions to the caller. */
 typedef uint32_t crc_fn(uint32_t c, const unsigned char *p, size_t n);
 
-#if defined(DF_CRC_ARM)
-__attribute__((target("+crc+aes"))) static uint32_t crc_arm_pmull_any(uint32_t c,
-                                                                     const unsigned char *p,
-                                                                     size_t n)
-{
-    return n < 128 ? crc_arm(c, p, n) : crc_arm_pmull(c, p, n);
-}
-
-__attribute__((target("+crc+aes+sha3"))) static uint32_t crc_arm_pmull_eor3_any(uint32_t c,
-                                                                               const unsigned char *p,
-                                                                               size_t n)
-{
-    return n < 128 ? crc_arm(c, p, n) : crc_arm_pmull_eor3(c, p, n);
-}
-#endif
-
-#if defined(DF_CRC_CLMUL)
-static uint32_t crc_clmul_any(uint32_t c, const unsigned char *p, size_t n)
-{
-    if (n >= 128) {
-        size_t whole = n & ~(size_t)15;
-        c            = crc_clmul(c, p, whole);
-        p += whole;
-        n -= whole;
-    }
-    return crc_tables(c, p, n);
-}
-#endif
-
-/* The named way, or null if this machine or build lacks it. */
-static crc_fn *crc_for(const char *way)
-{
-    if (strcmp(way, "tables") == 0)
-        return crc_tables;
-#if defined(DF_CRC_ARM)
-    if (strcmp(way, "crc32") == 0)
-        return crc_arm;
-    if (strcmp(way, "pmull") == 0)
-        return cpu_multiplies_polynomials() ? crc_arm_pmull_any : nullptr;
-    if (strcmp(way, "pmull-eor3") == 0)
-        return cpu_multiplies_polynomials() && cpu_adds_three_ways() ? crc_arm_pmull_eor3_any
-                                                                     : nullptr;
-#endif
-#if defined(DF_CRC_CLMUL)
-    if (strcmp(way, "pclmulqdq") == 0)
-        return cpu_multiplies_without_carries() ? crc_clmul_any : nullptr;
-#endif
-    return nullptr;
-}
-
-/* This machine's way, chosen once. Falls back to the tables, which every
- * machine has, rather than calling through null. */
+/* Returns the fastest way this machine has. The choice is made once, so that a
+ * stream fed one document at a time does not check the processor each time. */
 static crc_fn *crc_here(void)
 {
     static crc_fn *fn;
     if (!fn) {
-        crc_fn *way = crc_for(gzip_crc32_method());
-        fn          = way ? way : crc_tables;
+#if defined(DF_CRC_ARM)
+        fn = cpu_adds_three_ways()          ? crc_arm_pmull_eor3
+             : cpu_multiplies_polynomials() ? crc_arm_pmull
+                                            : crc_arm;
+#elif defined(DF_CRC_CLMUL)
+        fn = cpu_multiplies_without_carries() ? crc_clmul : crc_tables;
+#else
+        fn = crc_tables;
+#endif
     }
     return fn;
-}
-
-const char *gzip_crc32_method(void)
-{
-#if defined(DF_CRC_ARM)
-    if (cpu_adds_three_ways())
-        return "pmull-eor3";
-    return cpu_multiplies_polynomials() ? "pmull" : "crc32";
-#else
-#if defined(DF_CRC_CLMUL)
-    if (cpu_multiplies_without_carries())
-        return "pclmulqdq";
-#endif
-    return "tables";
-#endif
 }
 
 uint32_t gzip_crc32(const void *data, size_t n)
@@ -413,7 +387,19 @@ uint32_t gzip_crc32_more(uint32_t crc, const void *data, size_t n)
 
 bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out)
 {
-    crc_fn *fn = crc_for(way);
+    crc_fn *fn = strcmp(way, "tables") == 0 ? crc_tables : nullptr;
+#if defined(DF_CRC_ARM)
+    if (strcmp(way, "crc32") == 0)
+        fn = crc_arm;
+    if (strcmp(way, "pmull") == 0 && cpu_multiplies_polynomials())
+        fn = crc_arm_pmull;
+    if (strcmp(way, "pmull-eor3") == 0 && cpu_adds_three_ways())
+        fn = crc_arm_pmull_eor3;
+#endif
+#if defined(DF_CRC_CLMUL)
+    if (strcmp(way, "pclmulqdq") == 0 && cpu_multiplies_without_carries())
+        fn = crc_clmul;
+#endif
     if (!fn)
         return false;
     *out = fn(0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
