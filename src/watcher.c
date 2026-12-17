@@ -1703,9 +1703,8 @@ static int place_cmp(const void *pa, const void *pb)
 
 static bool spent(const source *src)
 {
-    if (src->fd < 0 || src->excluded)
-        return !tailer_has_buffered(src);
-    return src->eof && !src->maybe_more && !src->join_active && !tailer_last_line_open(src);
+    return (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more)) &&
+           !tailer_has_buffered(src);
 }
 
 static bool delivered(const source *src)
@@ -2289,7 +2288,7 @@ static void arm_due(watcher *w, uint64_t now)
             due = src->idle_since_ms + w->cfg.rotated_linger_ms;
         if (src->fd < 0 && tailer_has_buffered(src) && now + WATCHER_TICK_MS < due)
             due = now + WATCHER_TICK_MS;
-        if (end_awaited(src) && spent(src) && !tailer_has_buffered(src)) {
+        if (end_awaited(src) && spent(src)) {
             uint64_t at = src->end_wait_ms ? src->end_wait_ms + w->cfg.end_wait_ms
                                            : now + WATCHER_TICK_MS;
             if (at < due)
@@ -2399,8 +2398,7 @@ static void say_end(watcher *w, source *src, uint64_t now)
         }
         return;
     }
-    if (!(src->finished || src->end_gone) || src->excluded || !spent(src) ||
-        tailer_has_buffered(src))
+    if (!(src->finished || src->end_gone) || src->excluded || !spent(src))
         return;
 
     uint64_t        instance;

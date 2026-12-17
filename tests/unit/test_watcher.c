@@ -4685,6 +4685,37 @@ static void test_a_dead_instances_open_group_is_closed_at_its_end(void)
     env_done(&v);
 }
 
+static void test_a_rotation_waits_for_the_last_fragment(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.hold      = true;
+    v.linger_ms = 1000;
+    append_raw(v.log, TS " stdout P earlier\n");
+    env_open(&v, false);
+    pump(&v);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_raw(v.log, TS " stdout F later\n");
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    mono_advance(v.linger_ms);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "earlier");
+    ack_held(&v);
+    v.hold = false;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[1], "later");
+    env_done(&v);
+}
+
 static void test_a_dead_instances_last_partial_line_goes_first(void)
 {
     env v;
@@ -6455,6 +6486,8 @@ void suite_watcher(void)
     test_run("watcher/a-wait-ends-in-the-pass-that-ends-it", test_a_wait_ends_in_the_pass_that_ends_it);
     test_run("watcher/a-dead-instances-open-group-is-closed-at-its-end",
              test_a_dead_instances_open_group_is_closed_at_its_end);
+    test_run("watcher/a-rotation-waits-for-the-last-fragment",
+             test_a_rotation_waits_for_the_last_fragment);
     test_run("watcher/a-dead-instances-last-partial-line-goes-first",
              test_a_dead_instances_last_partial_line_goes_first);
     test_run("watcher/a-rotated-files-voice-is-kept", test_a_rotated_files_voice_is_kept);
