@@ -1147,67 +1147,8 @@ static bool class_match(const char *p, unsigned char c)
     return hit != negate;
 }
 
-/* The backtracking matcher: on a mismatch the last '*' takes one more byte
- * and the rest of the pattern is retried. Iterative, but it can cost the
- * pattern's length per subject byte ("*aaa...ab", 256 bytes, against a 256 KB
- * line of a's is sixty million steps). So it counts pattern bytes read and
- * returns -1 past `budget`; otherwise 1 for a match, 0 for none. */
-static int glob_backtrack(const char *pattern, const char *s, size_t n, size_t budget)
-{
-    const char *star  = nullptr; /* pattern position just after the last '*' */
-    size_t      retry = 0;       /* subject position that '*' last consumed up to */
-    size_t      i     = 0;
-    size_t      spent = 0;
-
-    while (i < n) {
-        if (*pattern == '*') {
-            while (*pattern == '*')
-                pattern++;
-            if (*pattern == '\0')
-                return 1; /* a trailing '*' takes whatever is left */
-            star  = pattern;
-            retry = i;
-            continue;
-        }
-
-        unsigned char c    = (unsigned char)s[i];
-        const char   *next = nullptr;
-        bool          hit  = false;
-
-        if (*pattern == '?') {
-            hit  = true;
-            next = pattern + 1;
-        } else if (*pattern == '[' && (next = class_end(pattern)) != nullptr) {
-            hit = class_match(pattern, c);
-        } else if (*pattern == '\\' && pattern[1]) {
-            hit  = (unsigned char)pattern[1] == c;
-            next = pattern + 2;
-        } else if (*pattern != '\0') {
-            hit  = (unsigned char)*pattern == c;
-            next = pattern + 1;
-        }
-        spent += next ? (size_t)(next - pattern) : 1;
-        if (spent > budget)
-            return -1;
-
-        if (hit) {
-            pattern = next;
-            i++;
-        } else if (star) {
-            /* Backtrack: let the last '*' swallow one more byte. */
-            pattern = star;
-            i       = ++retry;
-        } else {
-            return 0;
-        }
-    }
-
-    while (*pattern == '*')
-        pattern++;
-    return *pattern == '\0';
-}
-
-/* One position of a pattern, as the automaton takes it. */
+/* One position of a pattern: a literal, a '?', a bracket expression or a run
+ * of '*'. */
 typedef struct {
     const char *at; /* where it is written in the pattern */
     uint8_t     kind;
@@ -1216,8 +1157,9 @@ typedef struct {
 
 enum : uint8_t { GLOB_LIT, GLOB_ANY, GLOB_CLASS, GLOB_STAR };
 
-/* Reads the pattern position at p as glob_backtrack does (a run of '*' is
- * one; an unclosed '[' or a trailing '\' is literal); returns the next. */
+/* Reads the position of a pattern that begins at p into u, and returns where
+ * the next one begins. A run of '*' is one position. An unclosed '[' and a
+ * trailing '\' are literals. */
 static const char *glob_unit_at(const char *p, glob_unit *u)
 {
     if (*p == '*') {
@@ -1241,6 +1183,58 @@ static const char *glob_unit_at(const char *p, glob_unit *u)
     }
     *u = (glob_unit){ p, GLOB_LIT, (uint8_t)*p };
     return p + 1;
+}
+
+/* Returns whether byte c matches position u. Returns false for a '*', which
+ * the callers handle separately. */
+static bool glob_fits(const glob_unit *u, unsigned char c)
+{
+    return u->kind == GLOB_ANY || (u->kind == GLOB_LIT && u->lit == c) ||
+           (u->kind == GLOB_CLASS && class_match(u->at, c));
+}
+
+/* The backtracking matcher: on a mismatch the last '*' takes one more byte
+ * and the rest of the pattern is retried. Iterative, but it can cost the
+ * pattern's length per subject byte ("*aaa...ab", 256 bytes, against a 256 KB
+ * line of a's is sixty million steps). So it counts pattern bytes read and
+ * returns -1 past `budget`; otherwise 1 for a match, 0 for none. */
+static int glob_backtrack(const char *pattern, const char *s, size_t n, size_t budget)
+{
+    const char *star  = nullptr; /* pattern position just after the last '*' */
+    size_t      retry = 0;       /* subject position that '*' last consumed up to */
+    size_t      i     = 0;
+    size_t      spent = 0;
+
+    while (i < n) {
+        glob_unit   u    = { 0 };
+        const char *next = *pattern ? glob_unit_at(pattern, &u) : nullptr;
+        if (next && u.kind == GLOB_STAR) {
+            if (*next == '\0')
+                return 1; /* a trailing '*' takes whatever is left */
+            star    = next;
+            pattern = next;
+            retry   = i;
+            continue;
+        }
+        spent += next ? (size_t)(next - pattern) : 1;
+        if (spent > budget)
+            return -1;
+
+        if (next && glob_fits(&u, (unsigned char)s[i])) {
+            pattern = next;
+            i++;
+        } else if (star) {
+            /* Backtrack: let the last '*' swallow one more byte. */
+            pattern = star;
+            i       = ++retry;
+        } else {
+            return 0;
+        }
+    }
+
+    while (*pattern == '*')
+        pattern++;
+    return *pattern == '\0';
 }
 
 static size_t glob_units(const char *p, glob_unit *u)
@@ -1312,12 +1306,9 @@ static const uint64_t *glob_row(glob_auto *a, unsigned char c)
     uint64_t *row = a->rows + (size_t)c * a->w;
     if (!a->known[c]) {
         a->known[c] = true;
-        for (size_t k = 0; k < a->m; k++) {
-            const glob_unit *u = &a->u[k];
-            if (u->kind == GLOB_ANY || (u->kind == GLOB_LIT && u->lit == c) ||
-                (u->kind == GLOB_CLASS && class_match(u->at, c)))
+        for (size_t k = 0; k < a->m; k++)
+            if (glob_fits(&a->u[k], c))
                 row[k / 64] |= 1ULL << (k % 64);
-        }
     }
     return row;
 }
@@ -1421,15 +1412,21 @@ bool glob_match_linear(const char *pattern, const char *s, size_t n)
     return hit;
 }
 
+/* Returns the work limit for one match on an n-byte subject, in pattern
+ * bytes read: four per subject byte, plus 1024. That is more than ordinary
+ * patterns need, and no match costs more than a few reads of the line. Past
+ * it the match moves to a matcher with a fixed cost per byte. */
+static size_t glob_budget(size_t n)
+{
+    return n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
+}
+
 bool glob_match_n(const char *pattern, const char *s, size_t n)
 {
     glob_auto *a = g_glob_kept_n ? glob_kept(pattern) : nullptr;
     if (a)
         return glob_run(a, s, n);
-    /* Four pattern bytes per subject byte, plus 1024: more than ordinary
-     * patterns need, and no match costs more than a few reads of the line. */
-    size_t budget = n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
-    int    r      = glob_backtrack(pattern, s, n, budget);
+    int r = glob_backtrack(pattern, s, n, glob_budget(n));
     if (r >= 0)
         return r == 1;
     a = glob_keep(pattern);
@@ -1608,7 +1605,7 @@ bool glob_plan_match_pieces(const glob_plan *g, const char *s, size_t n)
     const char *p      = s + g->head_len;
     const char *end    = s + n - g->tail_len;
     size_t      spent  = 0;
-    size_t      budget = n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
+    size_t      budget = glob_budget(n);
     for (uint16_t i = 0; i < g->mid_count; i++) {
         p = glob_piece_find(&g->mid[i], p, end, &spent, budget);
         if (!p)
