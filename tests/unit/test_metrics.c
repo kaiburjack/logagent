@@ -427,11 +427,10 @@ static void test_the_series_of_a_gone_workload_are_retired(void)
 /* A node whose pods come and go makes far more series over its life than the
  * table holds; it is the ones on the node at once that have to fit. Rounds of
  * fresh workloads, each gone by the next, make four times the series the table
- * has room for, twice the label values and more bytes of them than the slabs
- * hold, and every one is made; each round's values read back as written, and
- * so do those of the workloads here throughout, from the slabs the sweeps
- * have packed them into. A value whose number was given back is no value: an
- * empty one made after is one of its own. */
+ * has room for, twice the label values and more bytes of them than the pool
+ * holds, and every one is made; each round's values read back as written, and
+ * so do those of the workloads here throughout. A value whose number was given
+ * back is no value: an empty one made after is one of its own. */
 static void test_workloads_that_come_and_go_fit_in_the_table(void)
 {
     metrics_reset();
@@ -555,16 +554,12 @@ static void test_label_values_run_out_before_series_do(void)
     metrics_reset();
 }
 
-/* A value given a number a sweep freed lies in a later slab than the values
- * numbered either side of it. Here forty pairs of 2 KB values fill forty
- * slabs, a pair to each, with a small value numbered between the two of
- * each pair. A sweep frees those numbers, and 100-byte values take them,
- * and land in a slab of their own after the pairs. The next sweep packs the
- * values: in the order of their numbers, each 2 KB value would need a slab
- * of its own, eighty in all, past the sixty-four there can be. Packed slab
- * by slab, they need the forty-two they are in. Every value reads back as
- * it was. */
-static void test_label_values_repack_in_the_slabs_they_had(void)
+/* Checks that label values read back correctly after a sweep frees value
+ * numbers and new values reuse them. The test makes eighty 2 KB values with
+ * a small value numbered between each pair. A sweep frees the small values,
+ * and 100-byte values take their numbers. A second sweep frees more. Every
+ * value must read back unchanged, and a new value must still fit. */
+static void test_label_values_read_back_across_freed_numbers(void)
 {
     metrics_reset();
     static const char *const fill_keys[] = { "w", "a", "b", "c", "d", "e" };
@@ -580,8 +575,7 @@ static void test_label_values_repack_in_the_slabs_they_had(void)
     metric     *pair[2 * PAIRS] = { nullptr }, *between[2 * PAIRS] = { nullptr };
     unsigned    numbered        = 0;
     for (unsigned i = 0; i < 2 * PAIRS; i++) {
-        /* 2039 characters and the terminator: two of them and two of the
-         * four-byte values between fill a slab to 4088 bytes. */
+        /* 2039 characters and the terminator. */
         snprintf(big[i], BIG, "%c%02u-", i % 2 ? 'm' : 'b', i / 2);
         memset(big[i] + 4, 'x', BIG - 5);
         big[i][BIG - 1] = '\0';
@@ -974,8 +968,8 @@ void suite_metrics(void)
     test_run("metrics/the-family-table-has-room", test_the_family_table_has_room);
     test_run("metrics/label-values-run-out-before-series-do",
              test_label_values_run_out_before_series_do);
-    test_run("metrics/label-values-repack-in-the-slabs-they-had",
-             test_label_values_repack_in_the_slabs_they_had);
+    test_run("metrics/label-values-read-back-across-freed-numbers",
+             test_label_values_read_back_across_freed_numbers);
     test_run("metrics/the-series-of-a-gone-workload-are-retired",
              test_the_series_of_a_gone_workload_are_retired);
     test_run("metrics/workloads-that-come-and-go-fit-in-the-table",

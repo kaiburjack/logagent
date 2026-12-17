@@ -17,8 +17,7 @@ static constexpr int METRICS_MAX_SERIES = 4096;
 /* The family value of a slot freed by a sweep; slots past g_series_count
  * were never used. */
 static constexpr uint16_t SERIES_FREE = UINT16_MAX;
-static_assert(METRICS_MAX_FAMILIES < SERIES_FREE,
-              "a family's position must never read as a free slot");
+static_assert(METRICS_MAX_FAMILIES < SERIES_FREE, "a family's position must never read as a free slot");
 
 static metric_family g_families[METRICS_MAX_FAMILIES];
 static size_t        g_family_count;
@@ -136,18 +135,17 @@ static uint32_t series_hash(const metric_family *family, const char *const *want
     return h;
 }
 
-/* Label values repeat across families, so each is stored once, in slabs;
- * a heap block per label per series would be a large share of the agent's
- * memory at rest. A value lives while a series carries it: a sweep that
- * retires series frees unused numbers and packs the rest into fresh slabs. */
-static constexpr int INTERN_MAX  = 4096; /* distinct values; matches the series table's scale */
-static constexpr int INTERN_SLAB = 4096; /* bytes per slab; label values are pod-name sized */
+/* Label values repeat across families, so each is stored once, in a heap
+ * block of its own; a block per label per series would be a large share of
+ * the agent's memory at rest. A value lives while a series carries it: a
+ * sweep that retires series frees the values no series carries. */
+static constexpr int    INTERN_MAX   = 4096;      /* distinct values, the series table's scale */
+static constexpr size_t INTERN_BYTES = 256 << 10; /* all values together */
+static constexpr size_t INTERN_VALUE = 4096;      /* longest value, terminator included */
 
-static const char *g_interned[INTERN_MAX];
-static size_t      g_interned_count;
-static char       *g_intern_slabs[64];
-static size_t      g_intern_slab_count;
-static size_t      g_intern_slab_used; /* into the newest slab */
+static char  *g_interned[INTERN_MAX];
+static size_t g_interned_count;
+static size_t g_interned_bytes;
 
 static_assert(INTERN_MAX < 65535, "a value's number plus one must fit a series' label slot");
 
@@ -177,21 +175,9 @@ static uint16_t intern(const char *s)
             return 0;
     }
     size_t n = strlen(s) + 1;
-    if (n > INTERN_SLAB)
-        return 0; /* too long to be a label */
-    if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
-        if (g_intern_slab_count == _Countof(g_intern_slabs))
-            return 0;
-        char *slab = malloc(INTERN_SLAB);
-        if (!slab)
-            return 0;
-        g_intern_slabs[g_intern_slab_count++] = slab;
-        g_intern_slab_used                    = 0;
-    }
-    char *copy = g_intern_slabs[g_intern_slab_count - 1] + g_intern_slab_used;
-    memcpy(copy, s, n);
-    g_intern_slab_used += n;
-    g_interned[at] = copy;
+    if (n > INTERN_VALUE || g_interned_bytes + n > INTERN_BYTES || !(g_interned[at] = strdup(s)))
+        return 0;
+    g_interned_bytes += n;
     if (at == g_interned_count)
         g_interned_count++;
     return (uint16_t)(at + 1);
@@ -299,8 +285,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
 
     /* A never-used slot, else one a sweep freed; for an unbounded series,
      * neither once only the reserved places are left. */
-    bool kept_out =
-        g_unbounded_key && g_series_held + METRICS_SERIES_KEPT_FREE >= METRICS_MAX_SERIES;
+    bool kept_out = g_unbounded_key && g_series_held + METRICS_SERIES_KEPT_FREE >= METRICS_MAX_SERIES;
     for (unsigned i = 0; kept_out && i <= family->label_count; i++)
         if (i == family->label_count)
             kept_out = false;
@@ -562,18 +547,7 @@ static void index_rebuild(void)
         }
 }
 
-/* Whether the value `v` lies in `slab`. */
-static bool interned_in(const char *v, const char *slab)
-{
-    return (uintptr_t)v - (uintptr_t)slab < INTERN_SLAB;
-}
-
-/* Frees the numbers of values no series carries, and packs the rest slab by
- * slab into fresh slabs. What is left of a slab fits one slab, so this never
- * needs more slabs than now; packing in number order could need twice as
- * many, since a reused number points into a later slab. All new slabs are
- * allocated before anything moves; if that fails, the numbers are still
- * freed and the bytes wait for a later sweep. */
+/* Frees the values no series carries, and their numbers. */
 static void interned_reclaim(void)
 {
     bool used[INTERN_MAX] = { false };
@@ -583,54 +557,13 @@ static void interned_reclaim(void)
                 if (m->label[i])
                     used[m->label[i] - 1] = true;
     for (size_t i = 0; i < g_interned_count; i++)
-        if (!used[i])
+        if (!used[i] && g_interned[i]) {
+            g_interned_bytes -= strlen(g_interned[i]) + 1;
+            free(g_interned[i]);
             g_interned[i] = nullptr;
+        }
     while (g_interned_count > 0 && !g_interned[g_interned_count - 1])
         g_interned_count--;
-
-    size_t slabs = 0, fill = INTERN_SLAB;
-    for (size_t k = 0; k < g_intern_slab_count; k++)
-        for (size_t i = 0; i < g_interned_count; i++) {
-            if (!g_interned[i] || !interned_in(g_interned[i], g_intern_slabs[k]))
-                continue;
-            size_t n = strlen(g_interned[i]) + 1;
-            if (fill + n > INTERN_SLAB) {
-                slabs++;
-                fill = 0;
-            }
-            fill += n;
-        }
-    char *fresh[_Countof(g_intern_slabs)] = { nullptr };
-    if (slabs > _Countof(fresh))
-        return; /* never more than are in use, as above */
-    for (size_t k = 0; k < slabs; k++)
-        if (!(fresh[k] = malloc(INTERN_SLAB))) {
-            for (size_t j = 0; j < k; j++)
-                free(fresh[j]);
-            return;
-        }
-    /* A value moved is in a fresh slab, which lies in none of the old. */
-    size_t at = 0;
-    fill      = slabs ? 0 : INTERN_SLAB;
-    for (size_t k = 0; k < g_intern_slab_count; k++)
-        for (size_t i = 0; i < g_interned_count; i++) {
-            const char *v = g_interned[i];
-            if (!v || !interned_in(v, g_intern_slabs[k]))
-                continue;
-            size_t n = strlen(v) + 1;
-            if (fill + n > INTERN_SLAB) {
-                at++;
-                fill = 0;
-            }
-            memcpy(fresh[at] + fill, v, n);
-            g_interned[i] = fresh[at] + fill;
-            fill += n;
-        }
-    for (size_t k = 0; k < g_intern_slab_count; k++)
-        free(g_intern_slabs[k]);
-    memcpy(g_intern_slabs, fresh, sizeof(fresh));
-    g_intern_slab_count = slabs;
-    g_intern_slab_used  = slabs ? fill : 0;
 }
 
 size_t metrics_series_held(void)
@@ -710,8 +643,8 @@ size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
                 owned = m->label[pos[k]] != 0;
                 t |= (uint64_t)m->label[pos[k]] << (16 * k);
             }
-            bool named = owned && g_kept_count &&
-                         bsearch(&t, g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
+            bool named =
+                owned && g_kept_count && bsearch(&t, g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
             if (named)
                 m->idle = 0;
             if (owned && !named && ++m->idle >= grace) {
@@ -749,13 +682,11 @@ void metrics_reset(void)
     g_kept_count = 0;
     g_kept_cap   = 0;
     g_kept_short = false;
-    for (size_t i = 0; i < g_intern_slab_count; i++)
-        free(g_intern_slabs[i]);
-    memset(g_intern_slabs, 0, sizeof(g_intern_slabs));
+    for (size_t i = 0; i < g_interned_count; i++)
+        free(g_interned[i]);
     memset(g_interned, 0, sizeof(g_interned));
-    g_intern_slab_count = 0;
-    g_intern_slab_used  = 0;
-    g_interned_count    = 0;
+    g_interned_count = 0;
+    g_interned_bytes = 0;
     memset(g_series, 0, sizeof(g_series));
     memset(g_families, 0, sizeof(g_families));
     memset(g_index, 0, sizeof(g_index));
