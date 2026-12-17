@@ -184,9 +184,9 @@ typedef int  conn_resolver(const char *host, const char *service, const struct a
 typedef void conn_resolver_release(struct addrinfo *res);
 void         conn_set_resolver(conn_resolver *fn, conn_resolver_release *release);
 
-/* Resolves names on a thread of their own (resolver.h), so an unresponsive
- * DNS server holds up only the connections waiting on it. Call once, before
- * the seccomp filter forbids new threads. False, with a warning logged, if it
+/* Resolves names on a thread of their own (conn.c), so an unresponsive DNS
+ * server holds up only the connections waiting on it. Call once, before the
+ * seccomp filter forbids new threads. False, with a warning logged, if it
  * cannot start: names are then resolved on the loop. */
 bool conn_resolver_start(evloop *l);
 

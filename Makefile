@@ -257,7 +257,7 @@ ifeq ($(UBSAN),1)
   override LDFLAGS += -fsanitize=undefined
 endif
 # ThreadSanitizer. The agent runs one event loop on one thread, plus a second
-# thread that resolves names (src/resolver.c). This build checks what the two
+# thread that resolves names (src/conn.c). This build checks what the two
 # threads share: memory accessed from both without a common lock, and locks
 # taken in two different orders. It is a separate build, because its runtime
 # and AddressSanitizer's each need their own address space layout. Only our

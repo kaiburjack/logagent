@@ -8,6 +8,8 @@
 #include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,8 +19,8 @@
 
 #include "keepalive.h"
 #include "log.h"
+#include "memstat.h"
 #include "metrics.h"
-#include "resolver.h"
 #include "util.h"
 
 #if LOGAGENT_HAVE_TLS
@@ -39,18 +41,37 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
 
 /* ------------------------------------------------------------------ DNS --
  *
- * Lookups happen only when connecting. Results are cached for a minute,
- * failures for ten seconds: with DNS down a lookup takes its full timeout
- * (ten seconds per name in a pod), which a reconnecting sink would otherwise
- * pay every attempt. They run on the resolver's thread (resolver.h), with
- * the waiting connections CONN_CONNECTING until dns_answered(); without the
- * thread they block the loop (logagent_dns_block_ms_total).
+ * getaddrinfo() blocks, so it is asked only when a connection is actually
+ * being established, and its answer is remembered for a minute. A resolver's
+ * failure is remembered too, for less long, because a failure is the
+ * expensive answer: a resolver that is down is a lookup that blocks for its
+ * full timeout across every search domain -- ten seconds a name in a pod --
+ * and a sink reconnecting on its backoff would otherwise pay that on every
+ * attempt. A kube-dns outage then costs one lookup per host per ten seconds
+ * rather than one per reconnect, and a name that starts resolving is picked
+ * up within the same ten seconds.
  *
- * A name keeps all its addresses, in the resolver's order. A connection
- * refused at one tries the next (localhost is ::1 then 127.0.0.1; one of a
- * load balancer's addresses may be down). The address last connected to is
- * tried first, a failure moves the next connection on, and a name whose
- * addresses all failed in a row is looked up again soon.
+ * Once the agent runs, the lookups are not made on the loop at all: the
+ * resolver's thread (below) makes them, and a connection whose name is
+ * being looked up is connecting, against its connect timeout, until the
+ * answer comes back through the loop (dns_answered). Every connection
+ * waiting on one name waits on the one lookup. They are made on the loop
+ * only where the thread is not running: a configuration check, a test, a
+ * start that could not start it. logagent_dns_block_ms_total counts what
+ * those cost the loop: a lookup the cluster's DNS does not answer -- a node
+ * that comes up before it is reachable -- holds the loop ten seconds a name,
+ * with nothing read or sent and the kubelet's probes unanswered.
+ *
+ * A name keeps every address it was given, in the resolver's order, and a
+ * connection goes through them: refused at one, it goes straight on to the
+ * next. localhost is ::1 and then 127.0.0.1 wherever IPv6 is configured, and
+ * a server bound to 0.0.0.0 refuses the first; a load balancer's name has
+ * several, and one of them may be down. The address a connection was last
+ * established to is the one tried first; one that failed sends the next
+ * connection to the one after it -- a connect that times out has used the
+ * attempt up, and the next attempt starts there. A name every address of
+ * which has failed in a row is asked again soon, since its answer is then
+ * what is most likely wrong.
  */
 
 static constexpr int DNS_CACHE_SIZE            = 8;
@@ -255,51 +276,61 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
     return true;
 }
 
-/* The TCP addresses of a getaddrinfo result, in its order. */
-static uint32_t dns_addrs_from(const struct addrinfo *res, dns_addr *out)
-{
-    uint32_t n = 0;
-    for (const struct addrinfo *a = res; a && n < DNS_ADDRS_MAX; a = a->ai_next) {
-        if ((a->ai_family != AF_INET && a->ai_family != AF_INET6) ||
-            a->ai_addrlen > sizeof(out[0].u))
-            continue;
-        memset(&out[n], 0, sizeof(out[n]));
-        memcpy(&out[n].u, a->ai_addr, a->ai_addrlen);
-        out[n].len = (socklen_t)a->ai_addrlen;
-        n++;
-    }
-    return n;
-}
+/* A lookup of host:port: what is asked, and what it came to -- getaddrinfo's
+ * return code and the TCP addresses it gave, in its order. */
+typedef struct {
+    char                   host[CONN_HOST_MAX];
+    uint16_t               port;
+    conn_resolver         *fn;
+    conn_resolver_release *release;
+    int                    rc;
+    uint32_t               count;
+    dns_addr               addr[DNS_ADDRS_MAX];
+    uint64_t               spent_ms;
+} dns_job;
 
-/* Asks the resolver on the loop's own thread, and waits for it. */
-static bool dns_lookup_here(const char *host, uint16_t port, dns_addr *out, uint32_t *out_count,
-                            char *err, size_t errcap)
+static void dns_resolve(dns_job *j)
 {
-    char portstr[8];
-    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
-
+    char service[8];
+    snprintf(service, sizeof(service), "%u", (unsigned)j->port);
     struct addrinfo hints = {
         .ai_family   = AF_UNSPEC,
         .ai_socktype = SOCK_STREAM,
         .ai_protocol = IPPROTO_TCP,
         .ai_flags    = AI_ADDRCONFIG,
     };
-    struct addrinfo *res = nullptr;
+    struct addrinfo *res     = nullptr;
+    uint64_t         started = now_mono_ms();
+    j->rc                    = j->fn(j->host, service, &hints, &res);
+    j->spent_ms              = now_mono_ms() - started;
+    j->count                 = 0;
+    for (const struct addrinfo *a = res; a && j->count < DNS_ADDRS_MAX; a = a->ai_next) {
+        if ((a->ai_family != AF_INET && a->ai_family != AF_INET6) ||
+            a->ai_addrlen > sizeof(j->addr[0].u))
+            continue;
+        dns_addr *d = &j->addr[j->count++];
+        memset(d, 0, sizeof(*d));
+        memcpy(&d->u, a->ai_addr, a->ai_addrlen);
+        d->len = (socklen_t)a->ai_addrlen;
+    }
+    if (res)
+        j->release(res);
+}
 
-    uint64_t started = now_mono_ms();
-    int      rc      = g_resolve(host, portstr, &hints, &res);
-    uint64_t spent   = now_mono_ms() - started;
+/* Asks the resolver on the loop's own thread, and waits for it. */
+static bool dns_lookup_here(const char *host, uint16_t port, dns_addr *out, uint32_t *out_count,
+                            char *err, size_t errcap)
+{
+    dns_job j = { .port = port, .fn = g_resolve, .release = g_release };
+    str_copy(j.host, sizeof(j.host), host);
+    dns_resolve(&j);
 
     dns_metrics_init();
-    metric_add(g_dns_metrics.block_ms, spent);
-    if (spent >= DNS_SLOW_MS)
-        log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host, spent);
-
-    dns_addr got[DNS_ADDRS_MAX];
-    uint32_t n = rc == 0 ? dns_addrs_from(res, got) : 0;
-    if (res)
-        g_release(res);
-    return dns_store(host, port, rc, got, n, out, out_count, err, errcap);
+    metric_add(g_dns_metrics.block_ms, j.spent_ms);
+    if (j.spent_ms >= DNS_SLOW_MS)
+        log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host,
+                 j.spent_ms);
+    return dns_store(host, port, j.rc, j.addr, j.count, out, out_count, err, errcap);
 }
 
 static dns_entry *dns_entry_of(const char *host, uint16_t port)
@@ -360,41 +391,103 @@ static void at_address(const dns_addr *a, uint32_t i, uint32_t n, char *out, siz
     snprintf(out, cap, " at %s (address %u of %u)", addr, (unsigned)i + 1, (unsigned)n);
 }
 
-/* --------------------------------------------------- lookups, threaded -- */
+/* --------------------------------------------------- lookups, threaded --
+ *
+ * getaddrinfo blocks, and a resolver that does not answer blocks it for its
+ * whole timeout across every search domain. On the loop that is ten seconds
+ * a name of nothing read, nothing sent and no probe answered -- which is what
+ * a node coming back up looks like, with the cluster's DNS not reachable yet,
+ * and what the kubelet's probes take for a dead agent.
+ *
+ * So the lookups are made on a thread of their own. It is started once,
+ * before the seccomp filter forbids starting one (sandbox_apply's
+ * on_confined) and after the Landlock rules are in force, which it inherits;
+ * the filter then covers it too. It blocks every signal, writes no log and
+ * touches nothing of the loop's: it takes a name, asks the C library, copies
+ * the addresses out and hands the answer back through a pipe the loop
+ * watches. The cache, the connections waiting and what a failure means stay
+ * on the loop's thread.
+ *
+ * The names asked and not yet handed back are a ring under g_mu, in the
+ * order they were asked: [g_head, g_taken) answered, [g_taken, g_asked)
+ * still to be looked up. At most DNS_PENDING_MAX: a name each, and there
+ * are only as many names as destinations. */
+static constexpr unsigned DNS_PENDING_MAX = 16;
+/* The thread's stack: getaddrinfo and the C library's DNS code under it keep
+ * a few kilobytes of buffers there; a sanitizer's frames are larger. Only
+ * what is touched is resident. */
+static constexpr size_t DNS_STACK = 512u * 1024u;
 
-/* The names out to the resolver's thread; the connections waiting on them
- * are on g_waiting. */
-static struct {
-    char     host[CONN_HOST_MAX];
-    uint16_t port;
-} g_asked[RESOLVER_PENDING_MAX];
-static unsigned g_asked_count;
+static pthread_mutex_t g_mu   = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_work = PTHREAD_COND_INITIALIZER;
+static dns_job         g_job[DNS_PENDING_MAX];
+static unsigned        g_head, g_taken, g_asked;
+static unsigned        g_gen;  /* bumped by every stop: a thread of an older one leaves */
+static bool            g_busy; /* inside a lookup */
+
+/* The loop's alone. */
+static evloop   *g_loop;
+static pthread_t g_thread;
+static bool      g_running;
+static int       g_wake[2] = { -1, -1 };
+
+static void *dns_thread(void *arg)
+{
+    unsigned gen = (unsigned)(uintptr_t)arg;
+    memstat_thread_uncounted();
+    pthread_mutex_lock(&g_mu);
+    for (;;) {
+        while (g_gen == gen && g_taken == g_asked)
+            pthread_cond_wait(&g_work, &g_mu);
+        if (g_gen != gen)
+            break;
+        dns_job j = g_job[g_taken % DNS_PENDING_MAX];
+        g_busy    = true;
+        pthread_mutex_unlock(&g_mu);
+
+        dns_resolve(&j);
+
+        pthread_mutex_lock(&g_mu);
+        if (g_gen != gen)
+            break;
+        g_busy                             = false;
+        g_job[g_taken++ % DNS_PENDING_MAX] = j;
+        pthread_mutex_unlock(&g_mu);
+        /* A full pipe already has bytes in it, and the loop takes every
+         * result each time it reads. */
+        unsigned char one = 1;
+        ssize_t       n;
+        do
+            n = write(g_wake[1], &one, 1);
+        while (n < 0 && errno == EINTR);
+        pthread_mutex_lock(&g_mu);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return nullptr;
+}
 
 /* Asks the thread for host:port unless already asked. False if it cannot
  * take it; the name is then resolved on the loop. */
 static bool dns_ask(const char *host, uint16_t port)
 {
-    for (unsigned i = 0; i < g_asked_count; i++)
-        if (g_asked[i].port == port && strcmp(g_asked[i].host, host) == 0)
-            return true;
-    if (g_asked_count >= RESOLVER_PENDING_MAX || !resolver_ask(host, port, g_resolve, g_release))
+    if (!g_running)
         return false;
-    str_copy(g_asked[g_asked_count].host, sizeof(g_asked[0].host), host);
-    g_asked[g_asked_count].port = port;
-    g_asked_count++;
-    return true;
-}
-
-static void dns_unask(const char *host, uint16_t port)
-{
-    for (unsigned i = 0; i < g_asked_count; i++)
-        if (g_asked[i].port == port && strcmp(g_asked[i].host, host) == 0) {
-            /* Move the last into its place, but not onto itself:
-             * valgrind reports a memcpy onto itself. */
-            if (i != --g_asked_count)
-                g_asked[i] = g_asked[g_asked_count];
-            return;
-        }
+    pthread_mutex_lock(&g_mu);
+    unsigned i = g_head;
+    for (; i != g_asked; i++) {
+        const dns_job *j = &g_job[i % DNS_PENDING_MAX];
+        if (j->port == port && strcmp(j->host, host) == 0)
+            break;
+    }
+    bool ok = i != g_asked || g_asked - g_head < DNS_PENDING_MAX;
+    if (i == g_asked && ok) {
+        dns_job *j = &g_job[g_asked++ % DNS_PENDING_MAX];
+        *j         = (dns_job){ .port = port, .fn = g_resolve, .release = g_release };
+        str_copy(j->host, sizeof(j->host), host);
+        pthread_cond_signal(&g_work);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return ok;
 }
 
 /* ----------------------------------------------------------------- conn -- */
@@ -1172,7 +1265,7 @@ int conn_open(conn *c)
     c->deadline_ms = c->attempt_ms + c->connect_timeout_ms;
     c->late_look   = false;
     int known = dns_cached(c->host, c->port, c->addrs, &c->addr_count, c->err, sizeof(c->err));
-    if (known < 0 && resolver_running() && dns_ask(c->host, c->port)) {
+    if (known < 0 && dns_ask(c->host, c->port)) {
         /* Connecting; the lookup's result arrives through the loop. */
         c->state = CONN_CONNECTING;
         wait_add(c);
@@ -1197,27 +1290,17 @@ int conn_open(conn *c)
 /* The resolver's thread has a result for a name: store it, then start each
  * waiting connection on its addresses (fresh connect timeout) or fail it. The
  * list is rescanned after each, since a callback may close others. */
-static void dns_answered(const resolver_answer *a)
+static void dns_answered(const dns_job *a)
 {
-    dns_unask(a->host, a->port);
     if (a->spent_ms >= DNS_SLOW_MS)
         log_warn("dns: resolving %s took %" PRIu64 "ms", a->host, a->spent_ms);
 
-    dns_addr got[DNS_ADDRS_MAX];
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < a->count && n < DNS_ADDRS_MAX; i++) {
-        if (a->addr[i].len > sizeof(got[0].u))
-            continue;
-        memset(&got[n], 0, sizeof(got[n]));
-        memcpy(&got[n].u, &a->addr[i].addr, a->addr[i].len);
-        got[n].len = a->addr[i].len;
-        n++;
-    }
     /* dns_store() decides what is cached, and for how long. */
     dns_addr addrs[DNS_ADDRS_MAX];
     uint32_t addr_count = 0;
     char     err[CONN_ERR_MAX];
-    bool     ok = dns_store(a->host, a->port, a->rc, got, n, addrs, &addr_count, err, sizeof(err));
+    bool     ok = dns_store(a->host, a->port, a->rc, a->addr, a->count, addrs, &addr_count, err,
+                            sizeof(err));
 
     for (;;) {
         conn *c = g_waiting;
@@ -1241,20 +1324,95 @@ static void dns_answered(const resolver_answer *a)
     }
 }
 
+/* The answers the thread has, each handed to dns_answered in turn. The name
+ * is no longer out once its answer is taken. */
+static void dns_woken(void *ud, uint32_t events)
+{
+    (void)ud;
+    (void)events;
+    unsigned char drain[64];
+    while (read(g_wake[0], drain, sizeof(drain)) > 0)
+        ;
+    for (;;) {
+        dns_job j;
+        pthread_mutex_lock(&g_mu);
+        bool have = g_head != g_taken;
+        if (have)
+            j = g_job[g_head++ % DNS_PENDING_MAX];
+        pthread_mutex_unlock(&g_mu);
+        if (!have)
+            return;
+        dns_answered(&j);
+    }
+}
+
 bool conn_resolver_start(evloop *l)
 {
-    if (resolver_start(l, dns_answered))
+    if (g_running)
         return true;
+    int err = 0;
+    if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) {
+        err = errno;
+        goto said;
+    }
+    if (loop_add_fd(l, g_wake[0], EPOLLIN, dns_woken, nullptr) != 0) {
+        err = errno;
+        goto closed;
+    }
+    g_loop = l;
+    pthread_mutex_lock(&g_mu);
+    g_head = g_taken = g_asked = 0;
+    g_busy                     = false;
+    pthread_mutex_unlock(&g_mu);
+
+    /* Every signal blocked from its first instruction: the loop takes them
+     * through a signalfd, which sees only what no thread lets through. */
+    pthread_attr_t attr;
+    sigset_t       all, was;
+    sigfillset(&all);
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, DNS_STACK);
+    pthread_sigmask(SIG_SETMASK, &all, &was);
+    err = pthread_create(&g_thread, &attr, dns_thread, (void *)(uintptr_t)g_gen);
+    pthread_sigmask(SIG_SETMASK, &was, nullptr);
+    pthread_attr_destroy(&attr);
+    if (!err) {
+        g_running = true;
+        return true;
+    }
+    loop_del_fd(l, g_wake[0]);
+closed:
+    close(g_wake[0]);
+    close(g_wake[1]);
+    g_wake[0] = g_wake[1] = -1;
+said:
     log_warn("dns: cannot start the resolver's thread (%s); names are looked up on the event "
              "loop, which waits for each",
-             strerror(errno));
+             strerror(err));
     return false;
 }
 
 void conn_resolver_stop(void)
 {
-    resolver_stop();
-    g_asked_count = 0;
+    if (!g_running)
+        return;
+    pthread_mutex_lock(&g_mu);
+    g_gen++;
+    bool busy = g_busy;
+    pthread_cond_signal(&g_work);
+    pthread_mutex_unlock(&g_mu);
+    /* A thread inside getaddrinfo stays there as long as the resolver takes
+     * and is left to end with the process; it sees the stop when it returns
+     * and writes nothing more. Otherwise it is exiting now. */
+    if (busy)
+        pthread_detach(g_thread);
+    else
+        pthread_join(g_thread, nullptr);
+    loop_del_fd(g_loop, g_wake[0]);
+    close(g_wake[0]);
+    close(g_wake[1]);
+    g_wake[0] = g_wake[1] = -1;
+    g_running             = false;
 }
 
 /* --------------------------------------------------------------- driving -- */
