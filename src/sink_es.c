@@ -65,12 +65,9 @@ static constexpr unsigned ES_MAX_RESPONSE = 8u * 1024 * 1024;
 #define ES_FILTER_PATH "filter_path=took,errors,items.*.status,items.*.error.type"
 
 typedef struct {
-    /* The sink and its network core share the same start. A failed request,
+    /* The network core, which starts with the sink itself. A failed request,
      * and the documents a partial response refused, are sent again. */
-    union {
-        sink    base;
-        netsink ns;
-    };
+    netsink ns;
 
     char     path[768]; /* "/_bulk?filter_path=..." and maybe "&pipeline=..." */
     char     node[256];
@@ -195,7 +192,7 @@ static bool load_credential(es_sink *es)
         char key[1536];
         if (!read_secret(es->api_key_file, key, sizeof(key))) {
             log_warn("sink %s: could not read the api key from %s; keeping the one in hand",
-                     es->base.name, es->api_key_file);
+                     es->ns.base.name, es->api_key_file);
             return false;
         }
         snprintf(next, sizeof(next), "ApiKey %s", key);
@@ -203,7 +200,7 @@ static bool load_credential(es_sink *es)
         char pass[512];
         if (!read_secret(es->password_file, pass, sizeof(pass))) {
             log_warn("sink %s: could not read the password from %s; keeping the one in hand",
-                     es->base.name, es->password_file);
+                     es->ns.base.name, es->password_file);
             return false;
         }
         char pair[832];
@@ -211,7 +208,7 @@ static bool load_credential(es_sink *es)
         char b64[1152];
         if (n <= 0 || (size_t)n >= sizeof(pair) ||
             base64_encode(b64, sizeof(b64), pair, (size_t)n) < 0) {
-            log_warn("sink %s: the basic credential does not fit", es->base.name);
+            log_warn("sink %s: the basic credential does not fit", es->ns.base.name);
             return false;
         }
         snprintf(next, sizeof(next), "Basic %s", b64);
@@ -757,10 +754,10 @@ static bool encode_batch(es_sink *es)
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u, and "
                      "it is over without its message",
-                     es->base.name, was, or_empty(es->ns.recs[i]->src->pod.namespace_),
+                     es->ns.base.name, was, or_empty(es->ns.recs[i]->src->pod.namespace_),
                      or_empty(es->ns.recs[i]->src->pod.pod),
                      or_empty(es->ns.recs[i]->src->pod.container), ES_MAX_DOC);
-            sink_dropped(&es->base, SINK_DROP_TOO_LARGE, 1);
+            sink_dropped(&es->ns.base, SINK_DROP_TOO_LARGE, 1);
             b->len = before;
             record_release(es->ns.recs[i]);
             continue;
@@ -820,13 +817,13 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
             es->ns.recs[kept++] = es->ns.recs[i];
             continue;
         }
-        metric_add(es->base.m.fields_cut, es->fcut[i]);
+        metric_add(es->ns.base.m.fields_cut, es->fcut[i]);
         if (es->cut_at[i / 64] >> (i % 64) & 1) {
             const record *r = es->ns.recs[i];
             metric_inc(es->m_cut);
             log_warn("sink %s: a document from %s/%s/%s went with its message cut to fit; the "
                      "limit is %u bytes",
-                     es->base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
+                     es->ns.base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
                      or_empty(r->src->pod.container), ES_MAX_DOC);
         }
         record_release(es->ns.recs[i]);
@@ -865,7 +862,7 @@ static void send_batch(es_sink *es)
     size_t      wire_len = es->gzip ? es->packed.len : es->body.len;
 
     netsink_sending(&es->ns);
-    log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->base.name, es->enc_count,
+    log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->ns.base.name, es->enc_count,
               wire_len, es->gzip ? " gzipped" : "");
     netsink_post(&es->ns, es->path, hdrs, nh, wire, wire_len, es_done);
 }
@@ -914,7 +911,7 @@ static void es_done(void *ud, const http_response *r)
 {
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
-    sink_attempt_done(&es->base, now);
+    sink_attempt_done(&es->ns.base, now);
 
     /* A refusal not read in full still counts (http.h); resent, it would be
      * refused for ever. A 2xx does not: its body decides each document, and
@@ -932,7 +929,7 @@ static void es_done(void *ud, const http_response *r)
             /* A 200 that does not match the batch: resend rather than release
              * records perhaps never indexed; duplicates are within
              * at-least-once. filter_path keeps this rare. */
-            sink_failed(&es->base, SINK_ERR_ANSWER);
+            sink_failed(&es->ns.base, SINK_ERR_ANSWER);
             char excerpt[120], why[384];
             snprintf(why, sizeof(why),
                      "HTTP %d, but the %zu-byte body is not a bulk response for the %u "
@@ -945,7 +942,7 @@ static void es_done(void *ud, const http_response *r)
 
         /* A bulk response means the request got through, whatever it says
          * about the documents. */
-        sink_ceiling_taken(&es->ceiling, es->base.name, now);
+        sink_ceiling_taken(&es->ceiling, es->ns.base.name, now);
 
         /* Settle what one response cannot, from what came before. */
         bool given_up          = es->refusals.forbidden_given_up;
@@ -956,7 +953,7 @@ static void es_done(void *ud, const http_response *r)
                       "(status %d, %s) for %llus while taking others: the credential works "
                       "and its role does not cover their index. They are dropped from here "
                       "on, until none has been refused for an hour",
-                      es->base.name, out.first_status, out.first_type,
+                      es->ns.base.name, out.first_status, out.first_type,
                       (unsigned long long)((now - es->refusals.forbidden_since_ms) / 1000));
         if (!out.forbidden)
             es->privilege_said = false;
@@ -964,14 +961,14 @@ static void es_done(void *ud, const http_response *r)
         metric_inc(es->m_bulks);
         metric_add(es->m_bytes, es->gzip ? es->packed.len : es->body.len);
         if (out.accepted)
-            sink_count_sent(&es->base, out.accepted);
+            sink_count_sent(&es->ns.base, out.accepted);
         if (out.dropped) {
-            sink_failed(&es->base, SINK_ERR_REJECTED);
-            sink_dropped(&es->base, SINK_DROP_REJECTED, out.dropped);
-            sink_refused(&es->base, now, out.dropped,
+            sink_failed(&es->ns.base, SINK_ERR_REJECTED);
+            sink_dropped(&es->ns.base, SINK_DROP_REJECTED, out.dropped);
+            sink_refused(&es->ns.base, now, out.dropped,
                          "sink %s: Elasticsearch refused %u of %u document(s) for good, the "
                          "first with status %d (%s); they are lost",
-                         es->base.name, out.dropped, encoded, out.first_status, out.first_type);
+                         es->ns.base.name, out.dropped, encoded, out.first_status, out.first_type);
         }
         es->ns.auth_complained = false;
 
@@ -991,7 +988,7 @@ static void es_done(void *ud, const http_response *r)
                              "for a privilege (status %d, %s); those are held and sent again "
                              "beside what follows, for up to %llus -- check the role's index "
                              "privileges",
-                             es->base.name, out.accepted, encoded, out.retried,
+                             es->ns.base.name, out.accepted, encoded, out.retried,
                              out.first_status, out.first_type,
                              (unsigned long long)(ES_FORBIDDEN_HOLD_MS / 1000));
                 }
@@ -1002,14 +999,14 @@ static void es_done(void *ud, const http_response *r)
             }
             log_warn("sink %s: Elasticsearch took %u of %u document(s) and asked for %u again "
                      "(status %d, %s)",
-                     es->base.name, out.accepted, encoded, out.retried, out.first_status,
+                     es->ns.base.name, out.accepted, encoded, out.retried, out.first_status,
                      out.first_type);
             char why[160];
             snprintf(why, sizeof(why), "Elasticsearch asked for %u document(s) again, status %d %s",
                      out.retried, out.first_status, out.first_type);
             /* The request did not fail, but the held documents wait, under
              * the reason they were refused for. */
-            sink_held_for(&es->base, es->held_for_privilege
+            sink_held_for(&es->ns.base, es->held_for_privilege
                                          ? SINK_ERR_AUTH
                                          : sink_error_of_status(out.first_status));
             netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
@@ -1017,7 +1014,7 @@ static void es_done(void *ud, const http_response *r)
         }
 
         log_debug("sink %s: Elasticsearch took %u document(s) with HTTP %d after %llums",
-                  es->base.name, out.accepted, r->status,
+                  es->ns.base.name, out.accepted, r->status,
                   (unsigned long long)(now - es->ns.sent_at));
         netsink_recovered(&es->ns, out.accepted);
 
@@ -1041,7 +1038,8 @@ static void es_done(void *ud, const http_response *r)
         return;
     }
 
-    sink_failed(&es->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
+    sink_failed(&es->ns.base,
+                r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -1054,7 +1052,7 @@ static void es_done(void *ud, const http_response *r)
             es->ns.auth_complained = true;
             log_warn("sink %s: Elasticsearch refused the credential with HTTP %d%s; "
                      "re-reading it on every attempt until it is accepted",
-                     es->base.name, r->status, rejection_hint(es, r));
+                     es->ns.base.name, r->status, rejection_hint(es, r));
         }
         /* Re-read on every rejection, so a corrected credential is picked
          * up; the backoff bounds the reads. */
@@ -1071,10 +1069,10 @@ static void es_done(void *ud, const http_response *r)
         size_t was = es->raw_len;
         sink_ceiling_refused(&es->ceiling, was, now);
         es->enc_limit = es->enc_count / 2;
-        metric_inc(es->base.m.split);
+        metric_inc(es->ns.base.m.split);
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
                  "(HTTP 413); they go again in requests of at most %" PRIu64 " bytes",
-                 es->base.name, was, es->enc_count, es->ceiling.bytes);
+                 es->ns.base.name, was, es->enc_count, es->ceiling.bytes);
         es->ns.state       = NETSINK_BACKOFF;
         es->ns.next_try_ms = now;
         netsink_arm(&es->ns, 1);
@@ -1088,10 +1086,10 @@ static void es_done(void *ud, const http_response *r)
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
-        sink_refused(&es->base, loop_now_ms(es->ns.loop), es->enc_count,
+        sink_refused(&es->ns.base, loop_now_ms(es->ns.loop), es->enc_count,
                      "sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
-                     es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
-        sink_dropped(&es->base, r->status == 413 ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
+                     es->ns.base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
+        sink_dropped(&es->ns.base, r->status == 413 ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      es->enc_count);
         batch_settled(es, nullptr);
         netsink_idle(&es->ns);
@@ -1107,14 +1105,14 @@ static void es_done(void *ud, const http_response *r)
 static void take_more(es_sink *es, uint64_t now_ms)
 {
     while (es->ns.rec_count < es->ns.batch_entries && es->ns.rec_bytes < es->ns.batch_bytes) {
-        record *r = rqueue_peek(&es->base.q);
+        record *r = rqueue_peek(&es->ns.base.q);
         if (!r)
             break;
         if (es->ns.rec_count == 0)
             es->ns.first_added_ms = now_ms;
         es->ns.rec_bytes            += record_footprint(r);
         es->faults[es->ns.rec_count] = 0;
-        es->ns.recs[es->ns.rec_count++] = rqueue_pop(&es->base.q);
+        es->ns.recs[es->ns.rec_count++] = rqueue_pop(&es->ns.base.q);
     }
 }
 
@@ -1372,35 +1370,35 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     if (es->gzip && !(es->gz = gzip_shared()))
         goto fail;
 
-    if (!sink_init(&es->base, sc->name, &ES_VTABLE, sc->queue_records, sc->queue_bytes))
+    if (!sink_init(&es->ns.base, sc->name, &ES_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
     es->m_bulks = metrics_series(metrics_define("logagent_es_bulks_total", METRIC_COUNTER,
                                                 "Bulk requests Elasticsearch answered.", "sink"),
-                                 es->base.name);
+                                 es->ns.base.name);
     es->ns.m_retries =
         metrics_series(metrics_define("logagent_es_retries_total", METRIC_COUNTER,
                                       "Bulk attempts that will be tried again.", "sink"),
-                       es->base.name);
+                       es->ns.base.name);
     es->m_bytes = metrics_series(metrics_define("logagent_es_sent_bytes_total", METRIC_COUNTER,
                                                 "Bulk body bytes sent to Elasticsearch.", "sink"),
-                                 es->base.name);
+                                 es->ns.base.name);
     es->m_cut   = metrics_series(
         metrics_define("logagent_es_documents_cut_total", METRIC_COUNTER,
                        "Documents sent with part of their message left out, to fit the 1 MiB "
                        "the sink allows a document.",
                        "sink"),
-        es->base.name);
+        es->ns.base.name);
     /* Separate from the drop count: rising rejections with flat drops are
      * Elasticsearch asking for less load, with nothing lost. */
     es->m_rejected = metrics_series(
         metrics_define("logagent_es_items_rejected_total", METRIC_COUNTER,
                        "Documents Elasticsearch refused for load and were sent again.", "sink"),
-        es->base.name);
+        es->ns.base.name);
 
     log_info("sink %s: indexing into %s as %s%s", sc->name, sc->url, sc->index,
              u.tls ? "" : " (plain HTTP)");
-    return &es->base;
+    return &es->ns.base;
 
 fail:
     es_free(es);

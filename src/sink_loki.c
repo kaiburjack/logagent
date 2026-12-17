@@ -92,12 +92,9 @@ typedef struct {
 } loki_stream;
 
 typedef struct {
-    /* The sink and its network core share the same start. A push that
+    /* The network core, which starts with the sink itself. A push that
      * failed is sent again with the same encoded bytes. */
-    union {
-        sink    base;
-        netsink ns;
-    };
+    netsink ns;
 
     char  path[512]; /* the URL path, e.g. /loki/api/v1/push */
     char *tenant;
@@ -469,7 +466,7 @@ static const char *tenant_for(loki_sink *ls, const record *r)
         char who[SOURCE_DESCRIBE_MAX];
         log_warn("sink %s: \"%.64s\", which %s has for a tenant, is not a tenant id Loki "
                  "takes (up to %zu letters, digits and !-_.*'()); its records go under \"%s\"",
-                 ls->base.name, own, source_describe(r->src, who, sizeof who), LOKI_TENANT_MAX,
+                 ls->ns.base.name, own, source_describe(r->src, who, sizeof who), LOKI_TENANT_MAX,
                  ls->tenant);
     }
     return ls->tenant;
@@ -599,7 +596,7 @@ static void batch_release(loki_sink *ls)
 static void cuts_settled(loki_sink *ls)
 {
     for (uint32_t i = 0; i < ls->send_count; i++)
-        metric_add(ls->base.m.fields_cut, ls->fcut[i]);
+        metric_add(ls->ns.base.m.fields_cut, ls->fcut[i]);
 }
 
 /* Releases the first n records (the push just settled) and re-links the rest
@@ -711,12 +708,12 @@ static void drop_head(loki_sink *ls, const char *why)
     if (!ls->oversized_warned) {
         ls->oversized_warned = true;
         char who[SOURCE_DESCRIBE_MAX];
-        log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->base.name,
+        log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->ns.base.name,
                  source_describe(ls->ns.recs[0]->src, who, sizeof who), why);
     }
     /* A final refusal settles it: count what was cut to send it. */
     cuts_settled(ls);
-    sink_dropped(&ls->base, SINK_DROP_TOO_LARGE, 1);
+    sink_dropped(&ls->ns.base, SINK_DROP_TOO_LARGE, 1);
     batch_settle(ls, 1);
 }
 
@@ -1150,10 +1147,10 @@ static bool cut_push(loki_sink *ls)
         ls->send_count = lead;
 
     if (!encode_push(ls)) {
-        log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
+        log_error("sink %s: could not encode %u record(s); dropping them", ls->ns.base.name,
                   ls->ns.rec_count);
-        sink_failed(&ls->base, SINK_ERR_LOCAL);
-        sink_dropped(&ls->base, SINK_DROP_UNENCODABLE, ls->ns.rec_count);
+        sink_failed(&ls->ns.base, SINK_ERR_LOCAL);
+        sink_dropped(&ls->ns.base, SINK_DROP_UNENCODABLE, ls->ns.rec_count);
         batch_release(ls);
         return false;
     }
@@ -1178,7 +1175,7 @@ static void send_batch(loki_sink *ls)
 
     netsink_sending(&ls->ns);
     log_debug("sink %s: pushing %u of %u record(s), %zu byte(s) -> %zu compressed",
-              ls->base.name, ls->send_count, ls->ns.rec_count, ls->raw_len, ls->packed.len);
+              ls->ns.base.name, ls->send_count, ls->ns.rec_count, ls->raw_len, ls->packed.len);
     netsink_post(&ls->ns, ls->path, hdrs, nh, ls->packed.p, ls->packed.len, loki_done);
 }
 
@@ -1249,7 +1246,7 @@ static void loki_done(void *ud, const http_response *r)
 {
     loki_sink *ls  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&ls->base, now);
+    sink_attempt_done(&ls->ns.base, now);
 
     /* A response not read in full still counts by its status (http.h):
      * resending would repeat a refusal for ever or store a success twice. */
@@ -1258,10 +1255,10 @@ static void loki_done(void *ud, const http_response *r)
     r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
 
     if (r->ok && r->status >= 200 && r->status < 300) {
-        sink_count_sent(&ls->base, ls->send_count);
+        sink_count_sent(&ls->ns.base, ls->send_count);
         metric_inc(ls->m_batches);
         metric_add(ls->m_bytes, ls->packed.len);
-        log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->base.name,
+        log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->ns.base.name,
                   ls->send_count, r->status, (unsigned long long)(now - ls->ns.sent_at));
         netsink_recovered(&ls->ns, ls->send_count);
 
@@ -1301,12 +1298,13 @@ static void loki_done(void *ud, const http_response *r)
             metric_set(ls->m_ceiling, ls->max_push_bytes);
             log_info("sink %s: max_push_bytes back up to %" PRIu64 " after %" PRIu64
                      " ms without a refusal",
-                     ls->base.name, ls->max_push_bytes, now - ls->last_refusal_ms);
+                     ls->ns.base.name, ls->max_push_bytes, now - ls->last_refusal_ms);
         }
         return;
     }
 
-    sink_failed(&ls->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
+    sink_failed(&ls->ns.base,
+                r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -1319,7 +1317,7 @@ static void loki_done(void *ud, const http_response *r)
             ls->ns.auth_complained = true;
             log_warn("sink %s: Loki refused the request with HTTP %d%s; holding %u record(s) "
                      "and retrying until it is accepted",
-                     ls->base.name, r->status, rejection_hint(ls, r), ls->ns.rec_count);
+                     ls->ns.base.name, r->status, rejection_hint(ls, r), ls->ns.rec_count);
         }
         netsink_retry(&ls->ns, now, r->retry_after_ms, why, ls->send_count);
         return;
@@ -1365,14 +1363,14 @@ static void loki_done(void *ud, const http_response *r)
         }
         if (recut) {
             metric_set(ls->m_ceiling, next);
-            metric_inc(ls->base.m.split);
+            metric_inc(ls->ns.base.m.split);
             char said[80] = "";
             if (limit)
                 snprintf(said, sizeof(said), "; it takes %" PRIu64 " bytes", limit);
             log_warn("sink %s: Loki refused a %" PRIu64 "-byte push as larger than it accepts "
                      "(HTTP %d%s); max_push_bytes lowered from %" PRIu64 " to %" PRIu64
                      " and the %u record(s) re-cut to fit",
-                     ls->base.name, push, r->status, said, was, next, ls->ns.rec_count);
+                     ls->ns.base.name, push, r->status, said, was, next, ls->ns.rec_count);
 
             if (!cut_push(ls)) {
                 netsink_idle(&ls->ns);
@@ -1397,10 +1395,11 @@ static void loki_done(void *ud, const http_response *r)
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         /* "Some or all": Loki ingests what it accepts and still returns 400,
          * so this counts what is not retried, not what was lost. */
-        sink_refused(&ls->base, loop_now_ms(ls->ns.loop), ls->send_count,
+        sink_refused(&ls->ns.base, loop_now_ms(ls->ns.loop), ls->send_count,
                      "sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
-                     ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
-        sink_dropped(&ls->base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
+                     ls->ns.base.name, ls->send_count, r->status, rejection_hint(ls, r), n,
+                     r->body);
+        sink_dropped(&ls->ns.base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      ls->send_count);
         cuts_settled(ls);
         batch_settle(ls, ls->send_count);
@@ -1763,18 +1762,18 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
 
     ls->lift_nulls = sc->lift_nulls;
 
-    if (!sink_init(&ls->base, sc->name, &LOKI_VTABLE, sc->queue_records, sc->queue_bytes))
+    if (!sink_init(&ls->ns.base, sc->name, &LOKI_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
     ls->m_batches = metrics_series(
         metrics_define("logagent_loki_pushes_total", METRIC_COUNTER,
-                       "Push requests Loki accepted.", "sink"), ls->base.name);
+                       "Push requests Loki accepted.", "sink"), ls->ns.base.name);
     ls->ns.m_retries = metrics_series(
         metrics_define("logagent_loki_retries_total", METRIC_COUNTER,
-                       "Push attempts that will be tried again.", "sink"), ls->base.name);
+                       "Push attempts that will be tried again.", "sink"), ls->ns.base.name);
     ls->m_bytes = metrics_series(
         metrics_define("logagent_loki_sent_bytes_total", METRIC_COUNTER,
-                       "Compressed bytes accepted by Loki.", "sink"), ls->base.name);
+                       "Compressed bytes accepted by Loki.", "sink"), ls->ns.base.name);
     /* Shown because it moves on its own: below the configured value, Loki has
      * refused a push, and it shows what Loki takes. */
     ls->m_ceiling = metrics_series(
@@ -1782,7 +1781,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                        "The ceiling on an encoded push: max_push_bytes, lowered when Loki "
                        "refuses a push as larger than it accepts.",
                        "sink"),
-        ls->base.name);
+        ls->ns.base.name);
     /* The configured value, for dashboards to compare against. Both are set
      * when the sink first runs: see ceiling_shown. */
     ls->m_configured = metrics_series(
@@ -1790,10 +1789,10 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                        "max_push_bytes as configured; the ceiling below it is what Loki has "
                        "been seen to accept.",
                        "sink"),
-        ls->base.name);
+        ls->ns.base.name);
 
     log_info("sink %s: pushing to %s%s", sc->name, sc->url, u.tls ? "" : " (plain HTTP)");
-    return &ls->base;
+    return &ls->ns.base;
 
 fail:
     loki_free(ls);

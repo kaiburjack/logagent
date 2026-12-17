@@ -137,13 +137,10 @@ typedef struct {
 } gcp_fit;
 
 typedef struct {
-    /* The sink and its network core share the same start. The transport,
+    /* The network core, which starts with the sink itself. The transport,
      * ns.http or ns.grpc, is chosen at construction and never changes,
      * because a reload refuses to change `transport`. */
-    union {
-        sink    base;
-        netsink ns;
-    };
+    netsink ns;
     gcp_transport transport;
     gcemeta     *meta;
     bool         own_meta;
@@ -1761,7 +1758,7 @@ static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, s
         metric_inc(gs->m_cut);
         log_warn("sink %s: an entry from %s/%s/%s is %zu bytes and the limit is %u; sent with "
                  "%zu of its message's %zu bytes and %u field(s) left out",
-                 gs->base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
+                 gs->ns.base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
                  or_empty(r->src->pod.container), was, GCP_MAX_ENTRY,
                  utf8_cut(r->msg, r->msg_len, gs->fit.msg_len), (size_t)r->msg_len,
                  gs->fit.fields_out);
@@ -1814,11 +1811,11 @@ static bool encode_batch(gcp_sink *gs)
             return encode_gave_up(gs, written, i);
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
-                     gs->base.name, entry_len,
+                     gs->ns.base.name, entry_len,
                      or_empty(gs->ns.recs[i]->src->pod.namespace_),
                      or_empty(gs->ns.recs[i]->src->pod.pod),
                      or_empty(gs->ns.recs[i]->src->pod.container), GCP_MAX_ENTRY);
-            sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, 1);
+            sink_dropped(&gs->ns.base, SINK_DROP_TOO_LARGE, 1);
             gs->body.len = before;
             /* Released here: left in the batch, a 2xx would count it as sent,
              * and its slot would hold the checkpoint for ever. */
@@ -1862,7 +1859,7 @@ static void batch_release(gcp_sink *gs)
 static void batch_settled(gcp_sink *gs)
 {
     for (uint32_t i = 0; i < gs->enc_count; i++) {
-        metric_add(gs->base.m.fields_cut, gs->fcut[i]);
+        metric_add(gs->ns.base.m.fields_cut, gs->fcut[i]);
         record_release(gs->ns.recs[i]);
     }
     uint32_t carry = gs->ns.rec_count - gs->enc_count;
@@ -1890,7 +1887,7 @@ static void send_batch(gcp_sink *gs, const char *token)
 
     netsink_sending(&gs->ns);
     gs->ns.flush_now = false;
-    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
+    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->ns.base.name, gs->enc_count,
               gs->body.len);
 
     /* A token cut short would be refused, refetched and cut again, and the
@@ -1900,8 +1897,8 @@ static void send_batch(gcp_sink *gs, const char *token)
     if (an < 0 || (size_t)an >= sizeof(gs->auth)) {
         log_error("sink %s: the access token (%zu bytes) does not fit the Authorization "
                   "header (%zu)",
-                  gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
-        sink_attempt_unsent(&gs->base);
+                  gs->ns.base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
+        sink_attempt_unsent(&gs->ns.base);
         if (is_grpc(gs)) {
             grpc_response failed = { .ok      = false,
                                      .error   = "the access token does not fit",
@@ -2005,18 +2002,18 @@ static void too_large(gcp_sink *gs, uint64_t now, const char *why)
         /* Logged like a refusal, at most once a minute: behind a proxy that
          * refuses everything, this is every entry. */
         char who[SOURCE_DESCRIBE_MAX];
-        sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
+        sink_refused(&gs->ns.base, loop_now_ms(gs->ns.loop), gs->enc_count,
                      "sink %s: an entry from %s was refused as too large on its own (%s); it "
                      "is dropped",
-                     gs->base.name, source_describe(gs->ns.recs[0]->src, who, sizeof who), why);
-        sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, gs->enc_count);
+                     gs->ns.base.name, source_describe(gs->ns.recs[0]->src, who, sizeof who), why);
+        sink_dropped(&gs->ns.base, SINK_DROP_TOO_LARGE, gs->enc_count);
         batch_settled(gs);
     } else {
         sink_ceiling_refused(&gs->ceiling, gs->body.len, now);
-        metric_inc(gs->base.m.split);
+        metric_inc(gs->ns.base.m.split);
         log_warn("sink %s: a request of %zu bytes and %u entr(ies) was refused as too large "
                  "(%s); they go again in requests of at most %" PRIu64 " bytes",
-                 gs->base.name, gs->body.len, gs->enc_count, why, gs->ceiling.bytes);
+                 gs->ns.base.name, gs->body.len, gs->enc_count, why, gs->ceiling.bytes);
         gs->enc_limit = gs->enc_count / 2;
         /* Nothing is encoded now: every entry held goes again, cut anew. */
         gs->enc_count = 0;
@@ -2030,7 +2027,7 @@ static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
-    sink_attempt_done(&gs->base, now);
+    sink_attempt_done(&gs->ns.base, now);
 
     /* A 2xx not read in full still took the request (partialSuccess refusals
      * are never 2xx); resending would write the entries twice. */
@@ -2038,8 +2035,8 @@ static void gcp_done(void *ud, const http_response *r)
     if (taken_unread) {
         char said[384];
         log_warn("sink %s: Cloud Logging took %u entr(ies) with %s; all are counted as written",
-                 gs->base.name, gs->enc_count, http_response_reason(r, said, sizeof(said)));
-        metric_add(gs->base.m.unverified, gs->enc_count);
+                 gs->ns.base.name, gs->enc_count, http_response_reason(r, said, sizeof(said)));
+        metric_add(gs->ns.base.m.unverified, gs->enc_count);
     }
 
     if ((r->ok || taken_unread) && r->status >= 200 && r->status < 300) {
@@ -2052,28 +2049,29 @@ static void gcp_done(void *ud, const http_response *r)
                 refused = gs->enc_count;
             log_warn("sink %s: Cloud Logging accepted the write but refused %u of %u entr(ies): "
                      "%.*s",
-                     gs->base.name, refused, gs->enc_count,
+                     gs->ns.base.name, refused, gs->enc_count,
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
         }
 
-        sink_count_sent(&gs->base, gs->enc_count - refused);
+        sink_count_sent(&gs->ns.base, gs->enc_count - refused);
         if (refused)
-            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
+            sink_dropped(&gs->ns.base, SINK_DROP_REJECTED, refused);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
-                  gs->base.name, gs->enc_count - refused, r->status,
+                  gs->ns.base.name, gs->enc_count - refused, r->status,
                   (unsigned long long)(now - gs->ns.sent_at));
 
         netsink_recovered(&gs->ns, gs->enc_count - refused);
 
-        sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
+        sink_ceiling_taken(&gs->ceiling, gs->ns.base.name, now);
         batch_settled(gs);
         netsink_idle(&gs->ns);
         return;
     }
 
-    sink_failed(&gs->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
+    sink_failed(&gs->ns.base,
+                r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -2088,13 +2086,13 @@ static void gcp_done(void *ud, const http_response *r)
         if (refused && refused < gs->enc_count) {
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): "
                      "%.*s",
-                     gs->base.name, refused, gs->enc_count,
+                     gs->ns.base.name, refused, gs->enc_count,
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
-            sink_count_sent(&gs->base, gs->enc_count - refused);
-            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
+            sink_count_sent(&gs->ns.base, gs->enc_count - refused);
+            sink_dropped(&gs->ns.base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
-            sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
+            sink_ceiling_taken(&gs->ceiling, gs->ns.base.name, now);
             batch_settled(gs);
             netsink_idle(&gs->ns);
             return;
@@ -2115,7 +2113,7 @@ static void gcp_done(void *ud, const http_response *r)
         if (gs->ns.attempt == 0)
             log_warn("sink %s: Cloud Logging refused the credential with HTTP %d%s; fetching "
                      "a fresh token and retrying",
-                     gs->base.name, r->status, rejection_hint(gs, r));
+                     gs->ns.base.name, r->status, rejection_hint(gs, r));
         gcemeta_invalidate_token(gs->meta, gs->token_serial);
     }
 
@@ -2127,16 +2125,16 @@ static void gcp_done(void *ud, const http_response *r)
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         if (unread)
-            sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
+            sink_refused(&gs->ns.base, loop_now_ms(gs->ns.loop), gs->enc_count,
                          "sink %s: Cloud Logging rejected entr(ies) of a batch of %u with %s; all "
                          "%u are counted as refused",
-                         gs->base.name, gs->enc_count, why, gs->enc_count);
+                         gs->ns.base.name, gs->enc_count, why, gs->enc_count);
         else
-            sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
+            sink_refused(&gs->ns.base, loop_now_ms(gs->ns.loop), gs->enc_count,
                          "sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
-                         gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
+                         gs->ns.base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
                          r->body);
-        sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
+        sink_dropped(&gs->ns.base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         netsink_idle(&gs->ns);
         return;
@@ -2234,23 +2232,23 @@ static void grpc_done(void *ud, const grpc_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
-    sink_attempt_done(&gs->base, now);
+    sink_attempt_done(&gs->ns.base, now);
 
     if (r->ok && r->code == GRPC_OK) {
-        sink_count_sent(&gs->base, gs->enc_count);
+        sink_count_sent(&gs->ns.base, gs->enc_count);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
-        log_debug("sink %s: Cloud Logging took %u entr(ies) after %llums", gs->base.name,
+        log_debug("sink %s: Cloud Logging took %u entr(ies) after %llums", gs->ns.base.name,
                   gs->enc_count, (unsigned long long)(now - gs->ns.sent_at));
         netsink_recovered(&gs->ns, gs->enc_count);
 
-        sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
+        sink_ceiling_taken(&gs->ceiling, gs->ns.base.name, now);
         batch_settled(gs);
         netsink_idle(&gs->ns);
         return;
     }
 
-    sink_failed(&gs->base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
+    sink_failed(&gs->ns.base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
 
     /* partialSuccess over gRPC is an error status (usually INVALID_ARGUMENT,
      * that of one refused entry) naming the refused entries in its details;
@@ -2262,12 +2260,12 @@ static void grpc_done(void *ud, const grpc_response *r)
             refused = gs->enc_count;
         if (refused && (refused < gs->enc_count || r->code == GRPC_INVALID_ARGUMENT)) {
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): %s",
-                     gs->base.name, refused, gs->enc_count, r->message);
-            sink_count_sent(&gs->base, gs->enc_count - refused);
-            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
+                     gs->ns.base.name, refused, gs->enc_count, r->message);
+            sink_count_sent(&gs->ns.base, gs->enc_count - refused);
+            sink_dropped(&gs->ns.base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
-            sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
+            sink_ceiling_taken(&gs->ceiling, gs->ns.base.name, now);
             batch_settled(gs);
             netsink_idle(&gs->ns);
             return;
@@ -2289,14 +2287,14 @@ static void grpc_done(void *ud, const grpc_response *r)
     bool permanent = r->ok && !grpc_code_retryable(r->code);
 
     if (permanent) {
-        sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
-                     "sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s", gs->base.name,
-                     gs->enc_count, grpc_code_name(r->code), r->message,
+        sink_refused(&gs->ns.base, loop_now_ms(gs->ns.loop), gs->enc_count,
+                     "sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s",
+                     gs->ns.base.name, gs->enc_count, grpc_code_name(r->code), r->message,
                      grpc_rejection_hint(r->code),
                      r->details_lost ? " (it said which, in more than could be read: all are "
                                        "counted as refused)"
                                      : "");
-        sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
+        sink_dropped(&gs->ns.base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         netsink_idle(&gs->ns);
         return;
@@ -2313,7 +2311,7 @@ static void hold_for_token(gcp_sink *gs)
     if (gs->waiting_for_token)
         return;
     const char *why = gcemeta_error(gs->meta);
-    log_warn("sink %s: holding %u record(s) until there is an access token%s%s", gs->base.name,
+    log_warn("sink %s: holding %u record(s) until there is an access token%s%s", gs->ns.base.name,
              gs->ns.rec_count, why ? ": " : "", why ? why : "");
     gs->waiting_for_token = true;
 }
@@ -2322,7 +2320,7 @@ static void token_arrived(gcp_sink *gs)
 {
     if (!gs->waiting_for_token)
         return;
-    log_info("sink %s: an access token arrived; resuming", gs->base.name);
+    log_info("sink %s: an access token arrived; resuming", gs->ns.base.name);
     gs->waiting_for_token = false;
 }
 
@@ -2571,31 +2569,31 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
     gs->own_meta = true;
 
-    if (!sink_init(&gs->base, sc->name, &GCP_VTABLE, sc->queue_records, sc->queue_bytes))
+    if (!sink_init(&gs->ns.base, sc->name, &GCP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
     gs->lift_nulls = sc->lift_nulls;
     gs->m_writes = metrics_series(
         metrics_define("logagent_gcp_writes_total", METRIC_COUNTER,
                        "entries:write requests Cloud Logging accepted.", "sink"),
-        gs->base.name);
+        gs->ns.base.name);
     gs->ns.m_retries = metrics_series(
         metrics_define("logagent_gcp_retries_total", METRIC_COUNTER,
                        "Write attempts that will be tried again.", "sink"),
-        gs->base.name);
+        gs->ns.base.name);
     gs->m_bytes = metrics_series(
         metrics_define("logagent_gcp_sent_bytes_total", METRIC_COUNTER,
                        "Request bytes accepted by Cloud Logging.", "sink"),
-        gs->base.name);
+        gs->ns.base.name);
     gs->m_cut = metrics_series(
         metrics_define("logagent_gcp_entries_cut_total", METRIC_COUNTER,
                        "Entries sent with part of their message or a field left out, to fit "
                        "the 256 KB the API allows an entry.",
                        "sink"),
-        gs->base.name);
+        gs->ns.base.name);
 
     log_info("sink %s: writing to %s%s", sc->name, url, u.tls ? "" : " (plain HTTP)");
-    return &gs->base;
+    return &gs->ns.base;
 
 fail:
     gcp_free(gs);

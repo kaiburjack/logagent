@@ -83,12 +83,9 @@ typedef struct {
 } otlp_group;
 
 typedef struct {
-    /* The sink and its network core share the same start. An export that
+    /* The network core, which starts with the sink itself. An export that
      * failed is sent again with the same encoded bytes. */
-    union {
-        sink    base;
-        netsink ns;
-    };
+    netsink ns;
 
     char  path[512]; /* /v1/logs, or the gRPC method */
     char  node[256];
@@ -210,7 +207,7 @@ static bool load_headers(otlp_sink *os)
         if (!os->secret_complained) {
             os->secret_complained = true;
             log_warn("sink %s: could not read headers from %s; keeping the ones in hand",
-                     os->base.name, os->header_file);
+                     os->ns.base.name, os->header_file);
         }
         return false;
     }
@@ -229,7 +226,7 @@ static bool load_headers(otlp_sink *os)
         if (n > OTLP_HEADER_LINE_MAX) {
             /* Too long for any receiver; cut, it is another credential. */
             log_warn("sink %s: %s has a line longer than %zu bytes; keeping the headers in hand",
-                     os->base.name, os->header_file, OTLP_HEADER_LINE_MAX);
+                     os->ns.base.name, os->header_file, OTLP_HEADER_LINE_MAX);
             ok = false;
             break;
         }
@@ -241,7 +238,7 @@ static bool load_headers(otlp_sink *os)
         char *colon = strchr(line, ':');
         if (!colon) {
             log_warn("sink %s: %s has a line that is not \"Name: value\"; skipping it",
-                     os->base.name, os->header_file);
+                     os->ns.base.name, os->header_file);
             continue;
         }
         *colon = '\0';
@@ -259,7 +256,7 @@ static bool load_headers(otlp_sink *os)
     /* Say so: a header not sent looks like a wrong credential. */
     if (ok && count == SINK_MAX_HEADERS && getline(&line, &line_cap, f) >= 0)
         log_warn("sink %s: %s has more than %d headers; the rest are not being sent",
-                 os->base.name, os->header_file, SINK_MAX_HEADERS);
+                 os->ns.base.name, os->header_file, SINK_MAX_HEADERS);
     free(line);
     fclose(f);
 
@@ -268,7 +265,7 @@ static bool load_headers(otlp_sink *os)
         free_headers(names, values, SINK_MAX_HEADERS);
         if (!os->secret_complained) {
             os->secret_complained = true;
-            log_warn("sink %s: %s yielded no headers; keeping the ones in hand", os->base.name,
+            log_warn("sink %s: %s yielded no headers; keeping the ones in hand", os->ns.base.name,
                      os->header_file);
         }
         return false;
@@ -772,7 +769,7 @@ static uint64_t record_estimate(const record *r, bool *repair)
 static void cuts_settled(otlp_sink *os)
 {
     for (uint32_t i = 0; i < os->ns.rec_count; i++)
-        metric_add(os->base.m.fields_cut, os->fcut[i]);
+        metric_add(os->ns.base.m.fields_cut, os->fcut[i]);
 }
 
 static void batch_release(otlp_sink *os)
@@ -806,7 +803,7 @@ static void send_batch(otlp_sink *os)
     bool        packed   = os->codec != SINK_COMPRESS_NONE;
     const char *wire     = packed ? os->packed.p : os->body.p;
     size_t      wire_len = packed ? os->packed.len : os->body.len;
-    log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->base.name,
+    log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->ns.base.name,
               os->ns.rec_count, os->group_count, wire_len, codec_said(os->codec));
     if (os->use_grpc) {
         netsink_call(&os->ns, os->path, nullptr, wire, wire_len, otlp_grpc_done);
@@ -838,12 +835,12 @@ static void credentials_refused(otlp_sink *os, const char *what)
         if (os->header_file)
             log_warn("sink %s: the receiver refused our credentials (%s); re-reading %s before "
                      "every attempt until they are accepted",
-                     os->base.name, what, os->header_file);
+                     os->ns.base.name, what, os->header_file);
         else
             log_warn("sink %s: the receiver refused our credentials (%s); holding %u record(s) "
                      "until they are accepted -- the headers are literals in the "
                      "configuration, so changing them is a restart",
-                     os->base.name, what, os->ns.rec_count);
+                     os->ns.base.name, what, os->ns.rec_count);
     }
     if (os->header_file)
         (void)load_headers(os);
@@ -863,10 +860,10 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
         log_msg(os->unreadable_said ? LOG_DEBUG : LOG_WARN,
                 "sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
                 "counting them as delivered",
-                os->base.name, os->ns.rec_count, body_len);
+                os->ns.base.name, os->ns.rec_count, body_len);
         os->unreadable_said = true;
-        metric_add(os->base.m.unverified, os->ns.rec_count);
-        sink_count_sent(&os->base, os->ns.rec_count);
+        metric_add(os->ns.base.m.unverified, os->ns.rec_count);
+        sink_count_sent(&os->ns.base, os->ns.rec_count);
         return;
     }
     os->unreadable_said = false;
@@ -875,21 +872,21 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
     if (rejected > os->ns.rec_count) {
         /* More than were sent: trust the batch size, the one number we know. */
         log_warn("sink %s: the receiver refused %" PRIu64 " record(s) out of %u sent",
-                 os->base.name, rejected, os->ns.rec_count);
+                 os->ns.base.name, rejected, os->ns.rec_count);
         rejected = os->ns.rec_count;
     }
 
-    sink_count_sent(&os->base, os->ns.rec_count - (uint32_t)rejected);
+    sink_count_sent(&os->ns.base, os->ns.rec_count - (uint32_t)rejected);
     if (rejected) {
-        sink_dropped(&os->base, SINK_DROP_REJECTED, rejected);
+        sink_dropped(&os->ns.base, SINK_DROP_REJECTED, rejected);
         metric_add(os->m_rejected, (uint32_t)rejected);
         log_warn("sink %s: the receiver accepted the request and refused %" PRIu64
                  " of %u record(s)%s%s",
-                 os->base.name, rejected, os->ns.rec_count, res.message[0] ? ": " : "",
+                 os->ns.base.name, rejected, os->ns.rec_count, res.message[0] ? ": " : "",
                  res.message);
     } else if (res.message[0]) {
         /* A message with nothing rejected is only a note. */
-        log_debug("sink %s: the receiver accepted %u record(s) with a note: %s", os->base.name,
+        log_debug("sink %s: the receiver accepted %u record(s) with a note: %s", os->ns.base.name,
                   os->ns.rec_count, res.message);
     }
 }
@@ -899,11 +896,11 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
  * unverified, not as a failure. */
 static void settle_unread(otlp_sink *os, const char *how)
 {
-    metric_add(os->base.m.unverified, os->ns.rec_count);
+    metric_add(os->ns.base.m.unverified, os->ns.rec_count);
     log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
              "delivered",
-             os->base.name, os->ns.rec_count, how);
-    sink_count_sent(&os->base, os->ns.rec_count);
+             os->ns.base.name, os->ns.rec_count, how);
+    sink_count_sent(&os->ns.base, os->ns.rec_count);
 }
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
@@ -915,11 +912,11 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
         metric_inc(os->m_cut);
         log_warn("sink %s: a record from %s went with %zu of its %zu bytes of body, cut to fit "
                  "the %u bytes a request may weigh",
-                 os->base.name, source_describe(os->ns.recs[i]->src, who, sizeof who), os->keep[i],
-                 (size_t)os->ns.recs[i]->msg_len, OTLP_MAX_REQUEST);
+                 os->ns.base.name, source_describe(os->ns.recs[i]->src, who, sizeof who),
+                 os->keep[i], (size_t)os->ns.recs[i]->msg_len, OTLP_MAX_REQUEST);
     }
     cuts_settled(os);
-    sink_ceiling_taken(&os->ceiling, os->base.name, now_ms);
+    sink_ceiling_taken(&os->ceiling, os->ns.base.name, now_ms);
     metric_inc(os->m_exports);
     metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
     netsink_recovered(&os->ns, os->ns.rec_count);
@@ -966,10 +963,10 @@ static bool batch_halved(otlp_sink *os, const char *why)
 
     uint64_t was = os->est_bytes;
     sink_ceiling_refused(&os->ceiling, was, now_mono_ms());
-    metric_inc(os->base.m.split);
+    metric_inc(os->ns.base.m.split);
     log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
              "(%s); they go again in requests of about %llu bytes at most",
-             os->base.name, n, (unsigned long long)was, why,
+             os->ns.base.name, n, (unsigned long long)was, why,
              (unsigned long long)os->ceiling.bytes);
 
     /* Emptied without releasing: every record is in `back` now. */
@@ -990,11 +987,11 @@ static bool batch_halved(otlp_sink *os, const char *why)
 static void record_too_large(otlp_sink *os, const char *why)
 {
     char who[SOURCE_DESCRIBE_MAX];
-    sink_refused(&os->base, loop_now_ms(os->ns.loop), os->ns.rec_count,
+    sink_refused(&os->ns.base, loop_now_ms(os->ns.loop), os->ns.rec_count,
                  "sink %s: a record from %s was refused as too large on its own (%s); it is "
                  "dropped",
-                 os->base.name, source_describe(os->ns.recs[0]->src, who, sizeof who), why);
-    sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->ns.rec_count);
+                 os->ns.base.name, source_describe(os->ns.recs[0]->src, who, sizeof who), why);
+    sink_dropped(&os->ns.base, SINK_DROP_TOO_LARGE, os->ns.rec_count);
     cuts_settled(os);
     batch_release(os);
     netsink_idle(&os->ns);
@@ -1013,9 +1010,9 @@ static void request_too_large(otlp_sink *os, const char *why)
         return;
     log_error("sink %s: a request of %u record(s) was refused as too large (%s), and could "
               "not be set aside to go again in halves; dropping them",
-              os->base.name, os->ns.rec_count, why);
-    sink_failed(&os->base, SINK_ERR_LOCAL);
-    sink_dropped(&os->base, SINK_DROP_UNENCODABLE, os->ns.rec_count);
+              os->ns.base.name, os->ns.rec_count, why);
+    sink_failed(&os->ns.base, SINK_ERR_LOCAL);
+    sink_dropped(&os->ns.base, SINK_DROP_UNENCODABLE, os->ns.rec_count);
     batch_release(os);
     netsink_idle(&os->ns);
     netsink_arm(&os->ns, 1);
@@ -1023,10 +1020,10 @@ static void request_too_large(otlp_sink *os, const char *why)
 
 static void batch_refused(otlp_sink *os, const char *why)
 {
-    sink_refused(&os->base, loop_now_ms(os->ns.loop), os->ns.rec_count,
-                 "sink %s: the receiver refused %u record(s): %s", os->base.name, os->ns.rec_count,
-                 why);
-    sink_dropped(&os->base, SINK_DROP_REJECTED, os->ns.rec_count);
+    sink_refused(&os->ns.base, loop_now_ms(os->ns.loop), os->ns.rec_count,
+                 "sink %s: the receiver refused %u record(s): %s", os->ns.base.name,
+                 os->ns.rec_count, why);
+    sink_dropped(&os->ns.base, SINK_DROP_REJECTED, os->ns.rec_count);
     cuts_settled(os);
     batch_release(os);
     netsink_idle(&os->ns);
@@ -1036,7 +1033,7 @@ static void otlp_http_done(void *ud, const http_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&os->base, now);
+    sink_attempt_done(&os->ns.base, now);
 
     /* A response not read in full still has its status (http.h); what is
      * lost, for a 2xx, is which records were rejected (settle_unread). */
@@ -1048,7 +1045,7 @@ static void otlp_http_done(void *ud, const http_response *r)
     /* Any 2xx, not just the specification's 200: Loki's OTLP endpoint
      * responds 204. No body means no partial_success: nothing rejected. */
     if (r->ok && r->status >= 200 && r->status < 300) {
-        log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
+        log_debug("sink %s: the receiver took %u record(s) after %llums", os->ns.base.name,
                   os->ns.rec_count, (unsigned long long)(now - os->ns.sent_at));
         if (unread) {
             char how[256];
@@ -1062,7 +1059,8 @@ static void otlp_http_done(void *ud, const http_response *r)
         return;
     }
 
-    sink_failed(&os->base, r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
+    sink_failed(&os->ns.base,
+                r->ok ? sink_error_of_status(r->status) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
@@ -1096,10 +1094,10 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 {
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
-    sink_attempt_done(&os->base, now);
+    sink_attempt_done(&os->ns.base, now);
 
     if (r->ok && r->code == GRPC_OK) {
-        log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
+        log_debug("sink %s: the receiver took %u record(s) after %llums", os->ns.base.name,
                   os->ns.rec_count, (unsigned long long)(now - os->ns.sent_at));
         if (r->oversize)
             settle_unread(os, "over gRPC with an answer not read in full (too long to read)");
@@ -1109,7 +1107,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    sink_failed(&os->base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
+    sink_failed(&os->ns.base, r->ok ? sink_error_of_grpc(r->code) : sink_error_of_net(r->failure));
 
     char        reason[384];
     const char *why = grpc_response_reason(r, reason, sizeof(reason));
@@ -1457,7 +1455,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     if (os->use_grpc && os->codec == SINK_COMPRESS_GZIP)
         grpc_set_encoding(os->ns.grpc, "gzip");
 
-    if (!sink_init(&os->base, sc->name, &OTLP_VTABLE, sc->queue_records, sc->queue_bytes))
+    if (!sink_init(&os->ns.base, sc->name, &OTLP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
     /* After sink_init, which names the sink in warnings. A missing file is not
@@ -1468,25 +1466,25 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->m_exports = metrics_series(
         metrics_define("logagent_otlp_exports_total", METRIC_COUNTER,
                        "Export requests the receiver accepted.", "sink"),
-        os->base.name);
+        os->ns.base.name);
     os->m_cut = metrics_series(
         metrics_define("logagent_otlp_records_cut_total", METRIC_COUNTER,
                        "Records sent with part of their body left out, to fit the 3 MiB the "
                        "sink allows a request.",
                        "sink"),
-        os->base.name);
+        os->ns.base.name);
     os->ns.m_retries = metrics_series(
         metrics_define("logagent_otlp_retries_total", METRIC_COUNTER,
                        "Export attempts that will be tried again.", "sink"),
-        os->base.name);
+        os->ns.base.name);
     os->m_bytes = metrics_series(
         metrics_define("logagent_otlp_sent_bytes_total", METRIC_COUNTER,
                        "Request bytes the receiver accepted.", "sink"),
-        os->base.name);
+        os->ns.base.name);
     os->m_rejected = metrics_series(
         metrics_define("logagent_otlp_records_rejected_total", METRIC_COUNTER,
                        "Records the receiver accepted a request for and then refused.", "sink"),
-        os->base.name);
+        os->ns.base.name);
 
     log_info("sink %s: exporting to %s over OTLP/%s%s%s", sc->name, sc->url,
              os->use_grpc ? "gRPC" : "HTTP",
@@ -1494,7 +1492,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
              : os->codec == SINK_COMPRESS_LZ4 ? ", lz4"
                                               : "",
              u.tls ? "" : " (plain HTTP)");
-    return &os->base;
+    return &os->ns.base;
 
 fail:
     otlp_free(os);
