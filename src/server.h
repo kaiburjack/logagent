@@ -1,21 +1,14 @@
 /* server.h -- the operational HTTP endpoint, and the fan-out one.
  *
- * Two jobs that want opposite things.
+ * The telemetry listener serves /metrics, /healthz and /readyz to Prometheus
+ * and the kubelet: HTTP/1.1, no keep-alive, no chunking, hard caps on
+ * concurrent connections and request size. It is unauthenticated; without the
+ * caps sixteen slow peers would take every slot and fail the readiness probe
+ * of a healthy agent.
  *
- * The telemetry listener serves /metrics, /healthz and /readyz: HTTP/1.1
- * request line only, no keep-alive, no chunking, a hard cap on concurrent
- * connections and a hard cap on request size. To be scraped by Prometheus and
- * probed by the kubelet, not to be a web server. Those caps are not timidity
- * -- the listener is unauthenticated, and without them sixteen slow peers take
- * every slot and the readiness probe fails with the agent perfectly healthy.
- *
- * The control plane's fan-out is almost the opposite: a few hundred
- * connections, each held open for as long as the agent behind it lives,
- * streaming events. Putting those into the same sixteen slots under the same
- * thirty-second deadline is exactly the failure the caps exist to prevent, so
- * a process that wants both runs *two* servers, each configured for its own
- * job, rather than one with an exception flag that will eventually be set on
- * the wrong connection. That is what http_server_config is for.
+ * The control plane's fan-out holds a few hundred connections open for the
+ * life of each agent. Those would break the caps, so a process that needs both
+ * runs two servers, each with its own http_server_config.
  */
 #ifndef LOGAGENT_SERVER_H
 #define LOGAGENT_SERVER_H
@@ -33,11 +26,9 @@ typedef struct http_conn   http_conn;
 typedef bool (*http_ready_fn)(void *ud);
 
 /* One request: a line and its headers. Only GET and HEAD reach a handler.
- *
- * `path` is NUL-terminated and truncated to fit. `query` and `headers` are
- * borrowed from the connection's buffer and are *not* terminated -- the
- * lengths say where they end -- and both are invalid once the handler
- * returns. */
+ * `path` is NUL-terminated and truncated to fit. `query` and `headers` point
+ * into the connection's buffer, are not terminated, and are invalid once the
+ * handler returns. */
 typedef struct {
     const char *path;
     const char *query;
@@ -45,18 +36,16 @@ typedef struct {
     const char *headers;
     size_t      headers_len;
     bool        head_only;
-    /* Numeric address of the peer, no DNS. The control plane uses this to
-     * work out which node a subscriber is on rather than believing what it
-     * claims to be. */
+    /* The peer's numeric address. The control plane finds a subscriber's node
+     * from it rather than trust what the subscriber claims. */
     const char *peer;
 } http_request;
 
 typedef enum {
     /* The handler wrote a complete response; the server sends it and closes. */
     HTTP_ROUTE_DONE,
-    /* The handler has taken the connection over: it began a streaming
-     * response and will write to it over time. The server stops applying the
-     * request deadline and will not close on drain. */
+    /* The handler began a streaming response and writes to it over time. The
+     * request deadline stops, and a drained buffer does not close it. */
     HTTP_ROUTE_STREAM,
 } http_route_result;
 
@@ -76,10 +65,9 @@ typedef struct {
     uint32_t max_conns;  /* 0 -> 16 */
     uint32_t idle_ms;    /* 0 -> 10s. Pushed out only by actual progress. */
     uint32_t request_ms; /* 0 -> 30s. Not applied to a streaming connection. */
-    /* How long a streaming connection may go without its output buffer
-     * draining before it is dropped. This is what bounds memory and detects a
-     * wedged peer; the read-side idle deadline cannot, because a healthy
-     * subscriber never sends anything after its request. 0 -> 60s. */
+    /* How long a stream's output may stay undrained before it is dropped. It
+     * bounds memory and catches a wedged peer; the idle deadline cannot, as a
+     * healthy subscriber sends nothing after its request. 0 -> 60s. */
     uint32_t stall_ms;
     /* Per-connection ceiling on undrained stream output. 0 -> 1 MiB. */
     size_t max_stream_bytes;
@@ -92,28 +80,22 @@ typedef struct {
     http_ready_fn ready;
     void         *ready_ud;
 
-    /* /healthz, which is a different question from /readyz and answers to a
-     * different consequence: not ready takes a pod out of the Service, not
-     * healthy has the kubelet destroy and replace it.
-     *
-     * So this is only for a process that a restart would actually fix, and
-     * saying so is the whole design: a listener that leaves it nullptr answers
-     * /healthz 200 for as long as it is running, which is the right answer
-     * for anything whose trouble is somewhere else. */
+    /* /healthz. Not ready takes a pod out of the Service; not healthy has the
+     * kubelet replace it. So set this only for trouble a restart would fix;
+     * left nullptr, /healthz returns 200 while the process runs. */
     http_ready_fn live;
     void         *live_ud;
 
-    /* Called just before /metrics is rendered. What a page reports that is
-     * measured rather than counted -- resident memory, time on a processor,
-     * bytes not yet read -- is measured then, for the reader, rather than on
-     * a timer whether anybody reads it or not. nullptr for nothing to do. */
+    /* Called just before /metrics is rendered, to measure what is not counted
+     * (resident memory, CPU time, unread bytes) on demand, not on a timer.
+     * nullptr for nothing to do. */
     void (*sample)(void *ud);
     void  *sample_ud;
 
     /* Named in the startup log line, e.g. "/metrics, /healthz and /readyz". */
     const char *what;
     /* Names the listener in its metrics: the key its address is configured
-     * under -- "telemetry", "control_plane", "ui". A literal: it is kept. */
+     * under, "telemetry" or "control_plane". Kept, not copied: a literal. */
     const char *name;
 } http_server_config;
 
@@ -129,18 +111,15 @@ int http_respond(http_conn *c, int status, const char *reason, const char *conte
                  const char *body, size_t body_len, bool head_only);
 
 /* Begins a response whose body ends when the connection does: headers, then
- * bytes, with no Content-Length and no chunked framing.
- *
- * That is a deliberate choice and not a shortcut. http.c's client already
- * streams this framing -- BODY_UNTIL_CLOSE is what it assumes when neither
- * header appears -- so the agent side needs no new code, and the server needs
- * no chunk encoder. Return HTTP_ROUTE_STREAM after calling this. */
+ * bytes, no Content-Length and no chunked framing. http.c's client already
+ * reads this framing (BODY_UNTIL_CLOSE), so no chunk encoder is needed.
+ * Return HTTP_ROUTE_STREAM after calling this. */
 int http_stream_begin(http_conn *c, const char *content_type);
 
 /* Appends to a streaming connection and tries to send. False when the peer is
- * too far behind (max_stream_bytes) or the connection is gone -- the caller
- * should drop its subscriber; the agent will reconnect and resynchronise,
- * which is cheaper and safer than queueing without bound. */
+ * too far behind (max_stream_bytes) or gone: drop the subscriber, and the
+ * agent reconnects and resynchronises rather than the server queueing without
+ * bound. */
 bool http_stream_write(http_conn *c, const void *p, size_t n);
 
 /* Finds one header's value in a request's header block: borrowed like the

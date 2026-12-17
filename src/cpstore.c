@@ -18,17 +18,14 @@ static constexpr int CPSTORE_DEFAULT_PORT = 443;
 #define CPSTORE_CA_FILE      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 #define CPSTORE_TOKEN        "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-/* A ConfigMap cannot exceed 1 MiB, and the one entry we care about is bounded
- * far below that by CONFIG_OVERLAY_MAX_BYTES. The slack is for the rest of the
- * object -- other keys, annotations, managed fields -- which we do not read
- * but do have to receive. */
+/* A ConfigMap cannot exceed 1 MiB. The slack is for the rest of the object
+ * (other keys, annotations, managed fields), which is received but not read. */
 static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
 /* Long enough for a slow apiserver. */
 static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
-/* A resourceVersion, terminated. The apiserver's are a few digits; this is
- * what one may be before the object carrying it is taken for unusable. */
+/* A resourceVersion with its NUL. A longer one makes the object unusable. */
 static constexpr unsigned CPSTORE_VERSION_BYTES = 32;
 
 typedef enum {
@@ -47,9 +44,9 @@ struct cpstore {
     bool     insecure;
     bool     plaintext;
     char     token[8192];
-    /* note_error() has said so, and nothing has been read since. */
+    /* note_error() logged a failure, and no read has succeeded since. */
     bool     erring;
-    /* The last read was not answered with the object, or its absence. */
+    /* The last read returned neither the object nor its absence. */
     bool     read_failing;
     char     auth[8192 + 16];
 
@@ -58,11 +55,10 @@ struct cpstore {
     char key[256];
     char item_path[1024]; /* .../configmaps/<name> */
 
-    /* What we hold, and where it came from. */
     buf      text;
     char     rv[CPSTORE_VERSION_BYTES]; /* the object's resourceVersion, "" when never read */
-    /* While it does not exist: one past the last version read of it, which
-     * is what the document saying so is stamped with. "" when none was. */
+    /* While it does not exist: one past the last version read, which stamps
+     * the empty document. "" when none was read. */
     char     gone_rv[CPSTORE_VERSION_BYTES];
     uint32_t generation;
     bool     ready;
@@ -93,14 +89,12 @@ static bool read_token(cpstore *s)
         s->token[0] = '\0';
         return true;
     }
-    /* Re-read on every request, as k8s.c does: a projected service-account
-     * token is rotated in place, and one cached at startup stops working an
-     * hour later. */
+    /* Re-read on every request, as k8s.c does: a projected token is rotated
+     * in place, and one cached at startup stops working an hour later. */
     return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
-/* `body_type` is the Content-Type of what is being sent, or nullptr for a
- * request with no body. */
+/* `body_type` is the Content-Type of the body, or nullptr for none. */
 static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char *body_type)
 {
     size_t n = 0;
@@ -119,9 +113,8 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char
 
 LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
-/* Counted, and logged once for each spell of them: a control plane whose override store cannot read its
- * ConfigMap is a control plane that never becomes ready, and that has to be
- * findable without a debugger. */
+/* Counted, and logged once per run of failures: an override store that
+ * cannot read keeps the control plane from becoming ready. */
 static void note_error(cpstore *s, const char *fmt, ...)
 {
     va_list ap;
@@ -146,8 +139,8 @@ static void note_read(cpstore *s)
     s->err[0] = '\0';
 }
 
-/* Takes on what the apiserver says the object is: the only way anything here
- * changes. False means the response could not be used and `err` says why. */
+/* Takes in the object the apiserver returned; the only way the held copy
+ * changes. False when the response is unusable; `err` says why. */
 static bool adopt(cpstore *s, const char *body, size_t len)
 {
     arena_reset(&s->scratch);
@@ -164,12 +157,9 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return false;
     }
 
-    /* Whatever the version, it is taken. A GET naming no version is a
-     * consistent read, never older than the read before it. A version lower
-     * than the one held means etcd was restored from a snapshot, and the
-     * apiserver's word is what there is. The agents, holding documents
-     * stamped with the higher version, follow after their patience
-     * (docguard.h). */
+    /* Any version is taken. A GET without a version is a consistent read, so
+     * a lower version means etcd was restored from a snapshot. Agents holding
+     * the higher one follow after their patience (docguard.h). */
     jstr        text = { nullptr, 0 };
     const json_value *data = json_object_get(o, "data");
     if (data)
@@ -177,11 +167,9 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
     bool changed = text.len != s->text.len ||
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
-    /* The version moves without the text too: a label put on the object,
-     * another key edited. That is said as well -- the same text at the new
-     * version -- or an agent sent the text at the old one, holding it at the
-     * new, would hold it back as older until its patience ran out
-     * (docguard.h). */
+    /* The version can move without the text (a label added, another key
+     * edited). That is sent too, or an agent holding the text at the new
+     * version would hold back this copy as older (docguard.h). */
     bool moved = strcmp(rv, cpstore_document_version(s)) != 0;
 
     str_copy(s->rv, sizeof(s->rv), rv);
@@ -195,8 +183,7 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return true;
     }
 
-    /* Freed, not emptied: a document as large as one may be, replaced by a
-     * small one, would otherwise keep its room for the life of the process. */
+    /* Freed, not emptied, so a large document does not keep its memory. */
     buf_free(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
         note_error(s, "out of memory holding the document");
@@ -221,21 +208,17 @@ static void take_read(cpstore *s, const http_response *r)
         return;
     }
     if (r->status == 404) {
-        /* Absent means the same as empty: nothing is overridden, and the
-         * store is ready. The version goes whatever the text held; only the
-         * announcement is conditional. */
+        /* Absent is the same as empty, and the store is ready. The version
+         * is cleared either way; only the announcement is conditional. */
         s->read_failing = false;
         char was[sizeof(s->rv)];
         str_copy(was, sizeof(was), cpstore_document_version(s));
         bool announce = s->text.len || !s->ready;
         buf_free(&s->text);
-        /* Deleted after the last version read of it, and anything of it
-         * that comes later comes after the deletion: one past that version
-         * stamps the document that says it is gone. A replica that has not
-         * read the deletion yet still sends the rules it held, stamped with
-         * that version, and an agent told of the deletion holds them back
-         * as older (docguard.h) -- across its restarts too, since the
-         * version in force is remembered with the document. */
+        /* The deletion came after the last version read, so one past it
+         * stamps the empty document. An agent that has it holds back the old
+         * rules a lagging replica still sends (docguard.h), also across
+         * restarts, since the version is saved with the document. */
         char    *end  = nullptr;
         uint64_t last = s->rv[0] ? strtoull(s->rv, &end, 10) : 0;
         if (s->rv[0] && end && *end == '\0' && last < UINT64_MAX)
@@ -301,7 +284,6 @@ uint64_t cpstore_tick(cpstore *s, uint64_t now_ms)
     if (s->state == CPS_IDLE && now_ms >= s->next_poll_ms)
         start_read(s, now_ms);
 
-    /* Relative, like every tick: how long until this wants running again. */
     if (s->state != CPS_IDLE)
         return 100;
     return s->next_poll_ms > now_ms ? s->next_poll_ms - now_ms : 0;

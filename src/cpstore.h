@@ -1,14 +1,11 @@
-/* cpstore.h -- a document the control plane reads from one ConfigMap key.
+/* cpstore.h -- a document the control plane reads from one ConfigMap key:
+ * the overrides (control_plane.overrides) or the agents' configuration
+ * (control_plane.agent_config). Both replicas read the same object, and
+ * operators change it with kubectl.
  *
- * Two documents use it: the overrides (control_plane.overrides) and the
- * agents' configuration (control_plane.agent_config). Both replicas read the
- * same object, and it outlives the pods. Operators change it with kubectl.
- *
- * Reads are a GET every few seconds rather than a watch: this is one object
- * that changes rarely, and k8s.c's watch machinery would be far more code.
- *
- * The held copy changes only from an apiserver response, so what the control
- * plane serves is what the ConfigMap says.
+ * A GET every few seconds, not a watch: one rarely changing object does not
+ * need k8s.c's watch machinery. The held copy changes only from an apiserver
+ * response, so the control plane serves what the ConfigMap says.
  */
 #ifndef LOGAGENT_CPSTORE_H
 #define LOGAGENT_CPSTORE_H
@@ -20,8 +17,7 @@
 
 typedef struct cpstore cpstore;
 
-/* Which document a store holds. Two stores counting into one series would be
- * neither's count, so each has its own, and its own name in the log. */
+/* Which document a store holds; each has its own metrics and log name. */
 typedef enum {
     CPSTORE_OVERRIDES,    /* control_plane.overrides */
     CPSTORE_AGENT_CONFIG, /* control_plane.agent_config */
@@ -49,46 +45,35 @@ typedef struct {
 cpstore *cpstore_new(evloop *l, const cpstore_config *cfg);
 void     cpstore_free(cpstore *s);
 
-/* Drives the poll. Returns how many milliseconds until
- * it wants to be called again, the same shape as k8s_tick. */
+/* Drives the poll; returns ms until the next call, like k8s_tick. */
 uint64_t cpstore_tick(cpstore *s, uint64_t now_ms);
 
-/* The document as it currently stands. Borrowed, and invalidated by the next
- * adoption -- copy it if it has to outlive the call. Never nullptr: a store that
- * has read nothing yet holds the empty document, which is a valid overlay
- * meaning "nothing is overridden". */
+/* The current document. Borrowed until the next change. Never nullptr:
+ * before the first read it is the empty document, "nothing configured". */
 const char *cpstore_text(const cpstore *s, size_t *len);
 
-/* Changes when the text does, and only then -- a poll that re-reads the same
- * document does not bump it. A consumer that derives something expensive from
- * the document (parsing a whole configuration, say) compares this instead of
- * doing it again per request. */
+/* Bumped when the text changes, and only then, so a consumer can skip
+ * re-deriving something expensive from an unchanged document. */
 uint32_t cpstore_generation(const cpstore *s);
 
-/* Whether the apiserver has answered at all yet. Until it has, the empty
- * document this holds is an assumption rather than a fact, and a control plane
- * must not report readiness on the strength of it. */
+/* Whether the object, or its absence, has been read yet. Until then the
+ * empty document is a guess, and a control plane must not report ready. */
 bool cpstore_ready(const cpstore *s);
 
-/* Whether it was answered the last time it asked: read, and still reading.
- * A replica cut off from the apiserver goes on serving what it last read,
- * and says so through this. */
+/* Whether it is ready and the last read succeeded too. A replica cut off
+ * from the apiserver keeps serving what it last read and reports it here. */
 bool cpstore_current(const cpstore *s);
 
-/* Whether a read has come to an end yet: with the object, its absence, or a
- * failure. What waits for the document's first reading waits for this, so
- * that a read refused for ever does not hold it up for ever. */
+/* Whether any read has finished (object, absence or failure), so waiting
+ * for the first read cannot block for ever on one that always fails. */
 bool cpstore_answered(const cpstore *s);
 
-/* The version the document is stamped with when it is sent: the object's,
- * or while it does not exist, one past the last version read of it -- the
- * deletion came after that and before anything later of it. "" when there
- * is neither: an object this replica has never read. */
+/* The sent document's stamp: the object's resourceVersion or, after a
+ * deletion, one past the last one read. "" if never read. */
 const char *cpstore_document_version(const cpstore *s);
 
-/* Called whenever the document changes, and whenever the version it is
- * stamped with moves while its text stays. That is the only fan-out
- * trigger. */
+/* Called when the document changes, and when its version moves while the
+ * text stays. This is the only fan-out trigger. */
 void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud);
 
 #endif /* LOGAGENT_CPSTORE_H */

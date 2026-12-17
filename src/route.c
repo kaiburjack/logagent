@@ -40,9 +40,7 @@ bool match_rule_needs_meta(const match_rule *m)
 
 bool match_rule_is_file_scoped(const match_rule *m)
 {
-    /* A field or message condition reads the log line, and a filter runs
-     * before any line has been read -- so a rule carrying one cannot decide
-     * about a file. */
+    /* Field and message conditions read the line; a filter decides first. */
     return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == nullptr &&
            m->message == nullptr && expr_is_file_scoped(m->where);
 }
@@ -50,18 +48,13 @@ bool match_rule_is_file_scoped(const match_rule *m)
 match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
                                  const pod_meta *meta)
 {
-    /* What the rule says about the pod, and only that. A rule ruled out here
-     * is ruled out for every record the file can hold, whatever else it
-     * tests. */
+    /* Ruled out by the pod: ruled out for every record of the file. */
     match_result r = match_rule_check_pod(m, id, meta);
     if (r == MATCH_NO)
         return APPLIES_NEVER;
 
-    /* Stream, severity and lifted fields vary from record to record, so a rule
-     * carrying one is never certain -- some line may fail it, and, more to the
-     * point, some line may pass it. Its expression is deliberately not
-     * consulted: there is no record here to consult it about, and asking
-     * anyway answers about an empty one. */
+    /* Per-record conditions are never certain. The expression is not
+     * evaluated without a record (see route.h). */
     if (!match_rule_is_file_scoped(m))
         return APPLIES_MAYBE;
 
@@ -86,13 +79,9 @@ bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
            field_matches(m->container, id->container);
 }
 
-/* One label or annotation condition. `get` is nullptr when that kind of metadata
- * is not available at all. */
-/* Whether a value satisfies one condition, once the value is in hand. A
- * negated condition is satisfied by a value that does not match -- and, when
- * the key is absent entirely, by that absence: "not a 2xx" is true of a line
- * that has no response code at all, which is the reading people expect and the
- * one that does not silently swallow records. */
+/* Whether a value satisfies a condition. A negated one also holds when the
+ * key is absent: "not a 2xx" is true of a line with no response code, as
+ * people expect, so records are not silently dropped. */
 static bool condition_holds_n(const kv_condition *c, const char *have, size_t len)
 {
     if (!have)
@@ -107,6 +96,8 @@ static bool condition_holds(const kv_condition *c, const char *have)
     return condition_holds_n(c, have, have ? strlen(have) : 0);
 }
 
+/* One label or annotation condition. `get` is nullptr when that kind of
+ * metadata is not available at all. */
 static match_result meta_condition(const char *(*get)(void *, const pod_identity *, const char *),
                                    void *ud, const pod_identity *id, const kv_condition *c)
 {
@@ -117,8 +108,7 @@ static match_result meta_condition(const char *(*get)(void *, const pod_identity
     return condition_holds(c, get(ud, id, c->key)) ? MATCH_YES : MATCH_NO;
 }
 
-/* The lifted fields are a short array -- a log line does not carry hundreds of
- * them -- so a scan is cheaper than anything with an index in it. */
+/* The lifted fields are few, so a linear scan is cheapest. */
 static bool field_condition(const kv_condition *c, const log_field *fields, uint32_t count)
 {
     if (!c->key)
@@ -128,20 +118,14 @@ static bool field_condition(const kv_condition *c, const log_field *fields, uint
     for (uint32_t i = 0; i < count; i++) {
         if (fields[i].key_len != klen || memcmp(fields[i].key, c->key, klen) != 0)
             continue;
-        /* Matched against its own length. Copying into a 256-byte buffer
-         * first meant a longer value was compared truncated -- so
-         * `msg: "*denied*"` quietly stopped matching once the interesting part
-         * of the line moved past byte 255 -- and a value containing a NUL was
-         * cut at it. */
+        /* At its full length: long values and embedded NULs compare whole. */
         return condition_holds_n(c, fields[i].val, fields[i].val_len);
     }
     return condition_holds(c, nullptr);
 }
 
-/* Everything a match block says about a pod, leaving the expression to the
- * caller. The callers evaluate it against different inputs -- a filter has
- * only the pod, routing has the whole record -- and handing one the other's
- * would silently test the wrong thing. */
+/* The caller evaluates the expression: a filter has only the pod, routing
+ * the whole record. */
 match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
                                   const pod_meta *meta)
 {
@@ -150,9 +134,8 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
     if (!m->label.key && !m->annotation.key && !m->owner && !m->namespace_label.key)
         return MATCH_YES;
 
-    /* The pod cache decides, and it has to say it knows this pod first --
-     * otherwise "no such label" and "no such pod" would be indistinguishable
-     * and an opt-in filter would silently collect nothing forever. */
+    /* The cache must know the pod first, or "no such label" and "no such
+     * pod" look alike and an opt-in filter collects nothing for ever. */
     if (!meta || !meta->known || !meta->known(meta->ud, id))
         return MATCH_UNKNOWN;
 
@@ -163,16 +146,16 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
     if (r != MATCH_YES)
         return r;
     if (m->namespace_label.key) {
-        /* Known apart from the pod: its namespace may not have been seen,
-         * or nothing here watches namespaces at all. */
+        /* Known apart from the pod: its namespace may not be seen yet, or
+         * namespaces are not watched. */
         if (!meta->namespace_known || !meta->namespace_known(meta->ud, id))
             return MATCH_UNKNOWN;
         r = meta_condition(meta->namespace_label, meta->ud, id, &m->namespace_label);
     }
     if (r != MATCH_YES || !m->owner)
         return r;
-    /* A pod no controller owns has no owner to match, which no pattern is
-     * true of. */
+    /* No owner callback: undecidable. A pod no controller owns has a nullptr
+     * owner, which no pattern matches. */
     if (!meta->owner)
         return MATCH_UNKNOWN;
     return field_matches(m->owner, meta->owner(meta->ud, id)) ? MATCH_YES : MATCH_NO;
@@ -190,15 +173,14 @@ static match_result both(match_result a, match_result b)
 match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
 {
     match_result r = match_rule_check_pod(m, id, meta);
-    /* No record exists here, so a message condition -- refused by every
-     * binder that leads to this call -- can only be answered "not yet". */
+    /* No record here, so a message condition (refused by every binder that
+     * leads to this call) can only be answered "not yet". */
     if (r != MATCH_NO && m->message)
         return MATCH_UNKNOWN;
     if (r == MATCH_NO || !m->where)
         return r;
-    /* File-scoped by construction -- require_file_scoped refuses anything else
-     * on a rule that reaches here -- so an input carrying only the pod is all
-     * the expression can ask about. */
+    /* File-scoped (require_file_scoped refuses the rest), so an input with
+     * only the pod is enough. */
     route_input in = { .id = id };
     return both(r, expr_eval(m->where, &in, meta));
 }
@@ -214,9 +196,8 @@ bool match_rule_matches(const match_rule *m, const route_input *in, const pod_me
     /* Routing cannot wait for enrichment, so undecidable is treated as no. */
     if (match_rule_check_pod(m, in->id, meta) != MATCH_YES)
         return false;
-    /* The message glob reads the whole record body and backtracks, so it is
-     * the most expensive test on the most bytes -- and it runs last, once
-     * the pod and path have ruled most records out for nothing. */
+    /* Last: the message glob backtracks over the whole body, the costliest
+     * test. */
     if (m->message && !glob_match_n(m->message, in->msg, in->msg_len))
         return false;
     return !m->where || expr_eval(m->where, in, meta) == MATCH_YES;
@@ -237,9 +218,8 @@ bool filter_needs_meta(const filter_set *f)
 
 filter_result filter_check(const filter_set *f, const pod_identity *id, const pod_meta *meta)
 {
-    /* Exclusion wins, but only a *definite* exclusion. An exclude rule we
-     * cannot evaluate yet leaves the whole answer open, so the file is
-     * deferred rather than collected and then retracted. */
+    /* Only a definite exclusion wins. An undecidable exclude rule defers the
+     * file rather than collecting it and then retracting it. */
     bool exclude_pending = false;
     for (uint32_t i = 0; i < f->exclude_count; i++) {
         switch (match_rule_check(&f->exclude[i], id, meta)) {
@@ -305,10 +285,8 @@ const route_rule *route_lookup(const route_table *t, const route_input *in,
     return nullptr;
 }
 
-/* Whether `a` must be evaluated after `b`. The tie-break is the whole reason
- * this is a function and not a comparison: two rules at the same priority are
- * ordered by source rank -- override before app config before configured --
- * and everything else keeps the order it arrived in. */
+/* Whether `a` must be evaluated after `b`: by priority, then by source
+ * (override, LogConfig, configured); otherwise arrival order is kept. */
 static bool sorts_after(const route_rule *a, const route_rule *b)
 {
     if (a->priority != b->priority)
@@ -328,10 +306,8 @@ bool route_merge_n(const route_table *const *tables, uint32_t table_count, route
             out[n++] = tables[t]->rules[i];
     }
 
-    /* Insertion sort, and deliberately: it is stable without a tie-break
-     * index, it runs once per configuration change rather than per record, and
-     * at these sizes -- a few dozen rules, a few hundred at the ceiling -- it
-     * beats anything with a call through a function pointer per comparison. */
+    /* Insertion sort: stable without a tie-break index, run once per change,
+     * and fastest at a few dozen to a few hundred rules. */
     for (uint32_t i = 1; i < n; i++) {
         route_rule tmp = out[i];
         uint32_t   j   = i;

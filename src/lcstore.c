@@ -26,8 +26,7 @@ static constexpr int LC_DEFAULT_PORT = 443;
 
 static constexpr unsigned LC_BUCKETS = 256u;
 
-/* A watch burst -- one kubectl apply of a directory -- becomes one compile
- * and one push, not one per resource. */
+/* A burst of watch events (a kubectl apply of a directory) compiles once. */
 static constexpr unsigned LC_COMPILE_DEBOUNCE_MS = 100u;
 
 /* The status writer's pacing: one patch in flight, a floor between writes,
@@ -49,8 +48,7 @@ typedef struct lc_entry {
     uint64_t spec_fp; /* and what the spec was at it; see spec_fingerprint */
     bool    seen;
 
-    /* Everything the spec parse produced, in one arena per entry so a
-     * re-parse frees it wholesale. */
+    /* What the spec parse produced; reset whole on a re-parse. */
     arena a;
 
     unsigned    band; /* LC_BAND_* */
@@ -64,14 +62,12 @@ typedef struct lc_entry {
     char   **sinks; /* the sink names the routes use, for the evidence check */
     uint32_t n_sinks;
 
-    /* The verdict. Parse-level problems are final; compile demotes further
-     * (duplicate default, unknown sink, overflow) with the global view. */
+    /* The verdict: parse problems are final; compile() may demote further. */
     bool accepted;
     char reason[64];
     char message[256];
 
-    /* What the watched object's .status says, so two replicas computing the
-     * same verdict write it once between them. */
+    /* The object's .status as last seen, so a verdict is written once. */
     int64_t st_gen;
     char    st_accepted[8];
     char    st_reason[64];
@@ -90,12 +86,11 @@ struct lcstore {
     bool     status_updates;
     cpstore *agent_cfg_store; /* borrowed */
 
-    /* Memoized parse of the DaemonSet's ConfigMap, keyed on its generation. */
+    /* Cached parse of the agents' ConfigMap, keyed on its generation. */
     config  *agent_parsed;
     uint32_t agent_parsed_gen;
     bool     agent_parse_failed;
-    /* The generation the last compile was asked against, so a change to the
-     * sink names re-verdicts every resource without waiting for the resync. */
+    /* The agents' ConfigMap generation last seen; a change recompiles. */
     uint32_t agent_seen_gen;
 
     lc_entry *buckets[LC_BUCKETS];
@@ -115,8 +110,7 @@ struct lcstore {
 
     k8s_object_sink sink;
 
-    /* The status writer. Its own client: the watcher's is occupied by the
-     * watch stream for as long as the process lives. */
+    /* The status writer; the watcher's own client holds the watch stream. */
     http_client *http;
     char         host[256];
     uint16_t     port;
@@ -129,9 +123,7 @@ struct lcstore {
     bool         writing;
     lc_entry    *inflight;
     int64_t      inflight_gen; /* the generation the in-flight patch observed */
-    /* And the verdict it carried, which is what the object's status says
-     * once the patch lands -- not whatever the entry's verdict has become
-     * by then. */
+    /* And the verdict it carried: what the status says once it lands. */
     char inflight_accepted[8];
     char inflight_reason[64];
     char inflight_message[256];
@@ -145,11 +137,11 @@ struct lcstore {
     metric *m_generation;
     metric *m_status_writes;
     metric *m_status_errors;
-    /* Status writes failed in a row, for the cadence they are reported at. */
+    /* Status writes failed in a row (see LC_COMPLAIN_EVERY). */
     uint32_t status_failing;
 };
 
-/* A run of status writes that fail is said at its first and every tenth. */
+/* Failed status writes are warned of at the first and every tenth. */
 static constexpr uint32_t LC_COMPLAIN_EVERY = 10;
 
 /* ------------------------------------------------------------- verdicts -- */
@@ -172,12 +164,8 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
 
 LA_PRINTF(3, 4) static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...);
 
-/* A compile-level verdict: the resource is left out of this document, and
- * what parse_spec() built is kept. The next compile may take it back -- the
- * duplicate default deleted, the missing sink configured, room freed under
- * the ceiling -- and only a change of generation rebuilds the fragments.
- * Discarding them here, as a rejection does, would re-accept an empty
- * resource: Accepted in its status, absent from the document. */
+/* A compile-level verdict: left out of this document, but the fragments are
+ * kept, since a later compile may accept it again. */
 static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...)
 {
     e->accepted = false;
@@ -213,11 +201,8 @@ static bool valid_label_value(jstr s)
     return s.len <= 63 && span_in(s, "._-");
 }
 
-/* The rule config.c binds sink names by, so that a CR can route to any sink
- * an agent can have. Narrower than that -- lowercase and digits only, as this
- * once was -- refuses the whole resource for naming a sink the cluster
- * demonstrably has. The name is emitted quoted, so the charset here is only
- * about what a sink can be called. */
+/* config.c's rule for sink names, so a resource can route to any sink an
+ * agent can have. The name is emitted quoted. */
 static bool valid_sink_name(jstr s)
 {
     if (s.len == 0 || s.len >= CONFIG_NAME_MAX)
@@ -232,14 +217,8 @@ static bool valid_sink_name(jstr s)
     return true;
 }
 
-/* A glob or pattern that will be quoted into the emitted YAML. The charset is
- * the emitter's safety, not the matcher's: a control byte would smuggle a
- * line, and nothing else can leave the quotes now that put_quoted escapes
- * the two characters that could. */
-/* A routes[].match.field: "key", "key=glob" or "key!=glob", as the agents'
- * own routes spell it, with a name before any '='. Checked here because the
- * document it goes into is bound whole: one resource's empty name would be
- * every agent refusing every team's rules. */
+/* A routes[].match.field: "key", "key=glob" or "key!=glob", with a name
+ * before any '='; one empty name would make the agents refuse the document. */
 static bool valid_field_condition(jstr s)
 {
     const char *eq = memchr(s.s, '=', s.len);
@@ -251,8 +230,7 @@ static bool valid_field_condition(jstr s)
     return name > 0;
 }
 
-/* Whether the agents' parser takes the expression; when not, its message,
- * which names the offset. */
+/* Whether the agents' parser takes the expression; if not, its message. */
 static bool expr_parses(const char *s, size_t len, char *err, size_t errcap)
 {
     arena a;
@@ -280,8 +258,7 @@ static bool valid_where(jstr s, char *err, size_t errcap)
     return expr_parses(s.s, s.len, err, errcap);
 }
 
-/* A field's name, as an edit rule names one: 1 to PARSE_MAX_KEY_BYTES bytes
- * with no control character, which is what the agents take (config.c). */
+/* A field name in an edit rule, as the agents take it (config.c). */
 static bool valid_field_name(jstr s)
 {
     if (!s.s || s.len == 0 || s.len > (size_t)PARSE_MAX_KEY_BYTES)
@@ -294,8 +271,7 @@ static bool valid_field_name(jstr s)
     return true;
 }
 
-/* A value an edit rule sets: up to 256 bytes, none of them a control
- * character, and it may be empty. */
+/* A value an edit rule sets; it may be empty. */
 static bool valid_set_value(const json_value *v)
 {
     if (!v || v->kind != JSON_STRING || v->u.str.len > 256)
@@ -308,6 +284,8 @@ static bool valid_set_value(const json_value *v)
     return true;
 }
 
+/* A glob or pattern for the emitted YAML: no control character, which could
+ * start a line; put_quoted escapes the rest. */
 static bool safe_scalar(jstr s)
 {
     if (s.len == 0 || s.len > 256)
@@ -328,11 +306,8 @@ static bool safe_scalar(jstr s)
             return -1;                                                                             \
     } while (0)
 
-/* A double-quoted YAML scalar, with the two characters that form defines an
- * escape for escaped. Concatenating the value raw meant every value carrying
- * one had to be refused instead, and a backslash is how the matcher is told
- * to take a bracket literally -- `*\\[warn\\]*` is a glob the agent's own
- * routes accept and a LogConfig could not carry. */
+/* A double-quoted YAML scalar with '"' and backslash escaped, so a glob such
+ * as `*\\[warn\\]*` arrives intact. */
 static int put_quoted(buf *b, const char *s)
 {
     TRY(buf_putc(b, '"'));
@@ -344,9 +319,8 @@ static int put_quoted(buf *b, const char *s)
     return buf_putc(b, '"');
 }
 
-/* One list entry's shared head: origin, optional priority, the match block.
- * Everything reaching here was charset-checked, so plain concatenation cannot
- * produce invalid YAML -- and the round-trip parse would catch it if it did. */
+/* One list entry's head: origin, optional priority, the match block. Every
+ * value was charset-checked, and the round-trip parse catches any slip. */
 static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *container,
                     const char *stream, const char *minsev, const char *where,
                     const char *message, const char *field)
@@ -397,25 +371,21 @@ static char *astrndup(lc_entry *e, jstr s)
 
 static char *frag_take(lc_entry *e, const buf *b)
 {
-    /* An empty fragment stays nullptr, so the compiler can tell "this section
-     * has nothing" from "this section has an empty string". */
+    /* An empty fragment stays nullptr: the section has nothing. */
     if (b->len == 0)
         return nullptr;
     return arena_strndup(&e->a, b->p, b->len);
 }
 
-/* The selector, compiled to the expression the agents evaluate. Keys sorted,
- * bracket form always: a label key is full of dots and slashes and the
- * bracket form holds anything the charset check admits. */
+/* The selector as an agent expression. Keys sorted, and always the bracket
+ * form, which holds the dots and slashes of label keys. */
 static char *selector_where(lc_entry *e, const json_value *ml, const json_value *owner)
 {
     jstr keys[8], vals[8];
     uint32_t n = 0;
 
-    /* The owner, a workload of this namespace by kind and name: both exactly,
-     * as the apiserver spells them. A kind is a CamelCase word, a name a DNS
-     * subdomain; neither can hold a glob's characters, so the selector names
-     * one workload and only that. */
+    /* The owner: a workload of this namespace, by exact kind and name.
+     * Neither can hold glob characters, so it names one workload. */
     jstr okind = { nullptr, 0 }, oname = { nullptr, 0 };
     if (owner) {
         if (owner->kind != JSON_OBJECT)
@@ -431,7 +401,7 @@ static char *selector_where(lc_entry *e, const json_value *ml, const json_value 
 
     for (const json_member *m = ml ? ml->u.obj.first : nullptr; m; m = m->next) {
         if (n >= 8)
-            return nullptr; /* the CRD schema caps at 8; belt and braces */
+            return nullptr; /* the CRD schema caps it at 8 too */
         if (!m->value || m->value->kind != JSON_STRING)
             return nullptr;
         keys[n] = (jstr){ m->key, m->key_len };
@@ -485,10 +455,8 @@ typedef struct {
     const char *where; /* the rule's, narrowed by the selector; or the selector's */
 } lc_match;
 
-/* Each constraint checked, and the rule's where narrowed by the resource's
- * selector `sel`, since both have to hold. `what` names the rule in the
- * verdict ("routes[3]"). A constraint that is not one rejects the entry;
- * -1 only out of memory. */
+/* Checks each constraint (`what` names the rule, "routes[3]") and narrows
+ * the rule's where by the selector. -1 only out of memory. */
 static int parse_match(lc_entry *e, const json_value *match, const char *what, const char *sel,
                        lc_match *m)
 {
@@ -500,11 +468,8 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
             entry_reject(e, "InvalidValue", "%s.match.message", what);
             return 0;
         }
-        /* Checked, like collect.exclude below and for the same reason:
-         * put_head() writes no line for a null constraint, and a rule that
-         * loses one matches more than it was asked to -- a drop rule that
-         * loses its container drops the namespace, and a cluster-tier one
-         * drops everything. */
+        /* Checked: put_head() writes no line for a null constraint, and the
+         * rule would match more; a drop rule could drop a whole namespace. */
         if (!(m->message = astrndup(e, js)))
             return -1;
     }
@@ -564,10 +529,8 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
         buf_free(&w);
         if (!m->where)
             return -1;
-        /* What the agents parse is the expression behind the selector's:
-         * a parenthesis deeper and two terms longer. Refused here, it is
-         * this resource's alone; in the compiled document, it would be the
-         * whole document's. */
+        /* The agents parse the combined expression, deeper and longer.
+         * Refused here, it fails this resource, not the whole document. */
         if (sel && !expr_parses(m->where, strlen(m->where), why, sizeof(why))) {
             entry_reject(e, "InvalidValue", "%s.match.where: behind the selector, %s", what, why);
             return 0;
@@ -583,13 +546,9 @@ static const char *const LC_SEVERITY[] = {
     [LOG_SEV_FATAL] = "fatal",
 };
 
-/* Whether a rule's rename map does what it says whatever order its names are
- * taken in. The agent renames in the order of the document, as a
- * ConfigMap's are written, but a resource's map comes from the apiserver
- * with its names sorted: a new name that is also an old one -- a chain, a
- * swap -- or one new name for two fields would do what the sort makes of
- * it. Such a map rejects the entry; a chain or a swap takes a rule for each
- * step, which the rules' order keeps. */
+/* Whether a rename map means the same in any order: the apiserver returns
+ * its names sorted, not as written. A chain, a swap, or one new name for two
+ * fields rejects the entry; each step needs a rule of its own. */
 static bool rename_order_free(lc_entry *e, const json_value *map, const char *what)
 {
     for (const json_member *a = map->u.obj.first; a; a = a->next) {
@@ -622,9 +581,8 @@ static bool rename_order_free(lc_entry *e, const json_value *map, const char *wh
     return true;
 }
 
-/* What one edit rule does, after its head: each name and value checked and
- * quoted. A rule that does nothing, or one whose parts are not what they
- * should be, rejects the entry; -1 only out of memory. */
+/* Emits an edit rule's actions, checked and quoted. An empty or invalid rule
+ * rejects the entry; -1 only out of memory. */
 static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *what)
 {
     const json_value *rm = json_object_get(r, "remove");
@@ -728,8 +686,8 @@ static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *w
     return rc;
 }
 
-/* Reads one spec into fragments and a verdict. The entry arena was reset by
- * the caller; nothing from the transient watch event survives except copies. */
+/* Reads one spec into fragments and a verdict, copying what it keeps into
+ * the entry arena, which the caller reset. */
 static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 {
     e->accepted = true;
@@ -744,9 +702,8 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 
     e->has_selector = selector != nullptr;
     if (e->has_selector && cp_ns) {
-        /* Whether a platform-wide application rule should beat or lose to
-         * the team's own is a precedence nobody has decided. Refusing it is
-         * cheap to relax later; changing it once depended on is not. */
+        /* Whether a platform-wide application rule beats the team's own is
+         * undecided; refusing it now can be relaxed later. */
         entry_reject(e, "SelectorInControlPlaneNamespace",
                      "a selector in the control plane's namespace has no defined tier; "
                      "put application rules in the application's namespace");
@@ -824,13 +781,9 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                         rc = -1;
                         break;
                     }
-                    /* Every name the routes use, once. The list is what the
-                     * sink check compiles against; a name silently left off
-                     * it would go into the document unchecked, and a
-                     * document naming a sink no agent has is refused whole
-                     * by every agent -- the very failure that check exists
-                     * to prevent. So the ceiling refuses rather than
-                     * trims. */
+                    /* Each distinct name once: the sink check works from
+                     * this list, and a name left off would go unchecked,
+                     * so past the ceiling the resource is rejected. */
                     bool listed = false;
                     for (uint32_t l = 0; l < e->n_sinks && !listed; l++)
                         listed = strcmp(e->sinks[l], name) == 0;
@@ -857,7 +810,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         buf_reset(&b);
     }
 
-    /* collect: the exclusions first -- more specific -- then the default. */
+    /* collect: the exclusions first (more specific), then the default. */
     const json_value *collect = json_object_get(spec, "collect");
     if (e->accepted && rc == 0 && collect) {
         const json_value *excl = json_object_get(collect, "exclude");
@@ -868,9 +821,8 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     entry_reject(e, "InvalidValue", "collect.exclude[%u]", i);
                     break;
                 }
-                /* Checked: put_head() reads a missing container as "every
-                 * container", which would turn one excluded sidecar into a
-                 * namespace that collects nothing. */
+                /* Checked: put_head() reads a null container as "every
+                 * container", which would exclude the whole namespace. */
                 char *excluded = astrndup(e, js);
                 if (!excluded) {
                     rc = -1;
@@ -1022,9 +974,8 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             e->n_edit++;
         }
     }
-    /* The agents bind the document whole, so a rule of this resource they
-     * would refuse is refused here, with their reason: one team's rule
-     * refused there would be every agent refusing every team's. */
+    /* The agents bind the document whole, so an edit rule they would refuse
+     * is refused here with their reason, for this resource alone. */
     if (e->accepted && rc == 0 && b.len) {
         buf t = BUF_INIT;
         if (buf_puts(&t, "version: 1\nedit:\n") != 0 || buf_append(&t, b.p, b.len) != 0) {
@@ -1033,8 +984,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             char              why[CONFIG_ERROR_MAX] = { 0 };
             config_logconfig *d = config_logconfig_parse(nullptr, t.p, t.len, why, sizeof(why));
             if (!d) {
-                /* Its line is in a document of the resource's rules alone,
-                 * which nobody sees. */
+                /* Drop the line number: it is of a document nobody sees. */
                 const char *at    = why;
                 const char *colon = strstr(why, ": ");
                 if (strncmp(why, "line ", 5) == 0 && colon)
@@ -1089,10 +1039,8 @@ static void entry_unlink(lcstore *s, lc_entry *e)
     s->count--;
 }
 
-/* The watched object's .status, adopted so the writer knows whether anything
- * needs saying. A write's echo comes back through here, which is what stops
- * two replicas -- or one replica and its own patch -- from writing the same
- * verdict twice. */
+/* Takes in the object's .status. A write's echo comes back here, so the
+ * same verdict is not written twice, by two replicas or by one. */
 static void adopt_status(lc_entry *e, const json_value *obj)
 {
     const json_value *st = json_object_get(obj, "status");
@@ -1122,9 +1070,8 @@ static bool status_current(const lc_entry *e)
 static void sink_mark_unseen(void *ud)
 {
     lcstore *s = ud;
-    /* From here until the sweep the store is a mix of re-applied and stale
-     * entries -- a list can span pages -- and a compile over that mix would
-     * push a document nobody declared. The sweep lifts this. */
+    /* Until the sweep the store mixes new and stale entries (a list can span
+     * pages), and compiling that would push a document nobody wrote. */
     s->listing = true;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1174,10 +1121,8 @@ static uint64_t fp_value(uint64_t h, const json_value *v)
     }
 }
 
-/* What a resource's spec is, in 64 bits. The generation says the spec
- * changed only within one etcd's history: restored from a snapshot, and
- * edited before this replica listed it again, a resource comes back at the
- * generation held, with a spec that is not the one held. */
+/* A 64-bit hash of a resource's spec: after an etcd restore a resource can
+ * come back at the same generation with another spec. */
 static uint64_t spec_fingerprint(const json_value *obj)
 {
     return fp_value(14695981039346656037ull, json_object_get(obj, "spec"));
@@ -1194,13 +1139,9 @@ static bool sink_put(void *ud, const json_value *obj)
         !jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
         !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
         return false;
-    /* Both are emitted into the document -- the namespace as a match, the two
-     * together as the origin -- and were the only scalars that reached
-     * put_quoted without a charset check. An apiserver validates them as
-     * DNS-1123 so this is a backstop, but the failure it backs up is the
-     * worst shape there is: a document that does not parse is not one
-     * resource refused with a reason, it is every agent's subscription
-     * answered 503 with nothing saying why. */
+    /* Both go into the document. The apiserver validates them, so this is a
+     * backstop: a document that does not parse holds back every change, not
+     * one resource. */
     if (!safe_scalar((jstr){ ns, strlen(ns) }) || !safe_scalar((jstr){ name, strlen(name) })) {
         log_warn("logconfigs: ignoring a resource whose namespace or name is not printable");
         return false;
@@ -1226,17 +1167,13 @@ static bool sink_put(void *ud, const json_value *obj)
         *pp           = e;
         s->count++;
     }
-    /* Taken at whatever resourceVersion it carries: the control plane's
-     * lists are consistent reads and its watch resumes from them, so an
-     * object older than the one held is etcd restored from a snapshot, and
-     * the resource is what it says now. */
+    /* Any resourceVersion is taken: lists are consistent reads, so an older
+     * object means etcd was restored, and it is what the resource is now. */
     e->seen = true;
 
-    /* The status subresource means generation bumps on spec changes only, so
-     * an unchanged generation is a status echo -- our own patch, or the other
-     * replica's. Adopt the status, reparse nothing, recompile nothing. The
-     * same generation with another spec is a history that went back and on
-     * again (spec_fingerprint), and is parsed like any change. */
+    /* The generation bumps on spec changes only, so the same generation and
+     * spec is a status echo: take the status, recompile nothing. Another spec
+     * at the same generation (spec_fingerprint) is parsed like any change. */
     uint64_t fp = spec_fingerprint(obj);
     if (gen == e->gen && fp == e->spec_fp) {
         adopt_status(e, obj);
@@ -1311,8 +1248,7 @@ static void sink_set_synced(void *ud)
 {
     lcstore *s = ud;
     s->synced  = true;
-    /* Even an empty cluster compiles once: readiness means "I know what the
-     * document is", and for no resources that is the empty document. */
+    /* Compile even with no resources: readiness waits for a compile. */
     s->dirty = true;
 }
 
@@ -1346,11 +1282,9 @@ static const config *agent_cfg(lcstore *s)
     return s->agent_parsed;
 }
 
-/* The edit section: in the order the rules apply, which is the reverse of
- * the routes' -- every edit rule that matches applies, and the last word is
- * the most specific resource's: the cluster tier, then the namespaces',
- * then the applications', canonical within each. `list` is sorted by band,
- * lowest first. */
+/* The edit section, in the order the rules apply: every matching rule
+ * applies and the last wins, so the cluster tier comes first, then
+ * namespaces, then applications. `list` is sorted by band, lowest first. */
 static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
 {
     int  rc  = 0;
@@ -1374,14 +1308,10 @@ static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
     return rc;
 }
 
-/* What the edit rules ask of a record's room, against the agents'
- * ConfigMap: what they add to one record, with the ConfigMap's own, beside
- * what a line can have lifted, and how long a value they set is. An agent
- * leaves out a resource that does not fit by itself (config.c), in the
- * order the rules apply; here it is told why, and left out for every
- * agent alike. Asked of the agents' own parser, a few resources at a time,
- * since that is how many it names. How many it left out; -1 only out of
- * memory. */
+/* Demotes resources whose edit rules would not fit a record under the
+ * agents' ConfigMap (too many fields, or a value too long), which an agent
+ * would drop silently (config.c). Works in rounds, since the parser names
+ * only a few. Returns how many were demoted; -1 only out of memory. */
 static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
 {
     static const char head[] = "version: 1\n";
@@ -1394,7 +1324,7 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
             buf_free(&doc);
             return -1;
         }
-        /* No edit rules in force: nothing to ask. */
+        /* No edit rules: nothing to check. */
         if (doc.len == sizeof(head) - 1) {
             buf_free(&doc);
             return left;
@@ -1403,9 +1333,8 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
         config_logconfig *d        = config_logconfig_parse(acfg, doc.p, doc.len, err, sizeof(err));
         buf_free(&doc);
         if (!d) {
-            /* Every resource's rules went through the parser alone, and
-             * the ceilings keep them within what it takes at once: the
-             * round trip in compile() says what is wrong with all of them. */
+            /* Each resource's rules parsed alone, and the ceilings keep them
+             * within limits; compile()'s round trip reports the error. */
             log_debug("logconfigs: the edit rules do not parse against the agents' ConfigMap "
                       "(%s)",
                       err);
@@ -1436,19 +1365,15 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
     }
 }
 
-/* What the resources in force take of the document's room. */
+/* The document's room taken by the accepted resources. */
 typedef struct {
     uint32_t routes, collect, mline, text, edit;
     size_t   bytes;
 } lc_taken;
 
-/* Ceilings. Whole resources, served by privilege: the cluster tier the
- * platform's operators write first, then the namespace defaults, then the
- * applications -- canonical order within each, so the same ones are left
- * out on every replica. A resource is left out for not fitting and for
- * nothing else: one that comes after it and fits is in force, and each
- * that is left out is told so. The document itself is emitted in canonical
- * order, which is the order the agents rank it in. */
+/* Ceilings, on whole resources, by tier: cluster first, then namespace
+ * defaults, then applications, canonical within each. A resource that does
+ * not fit is left out and told so; a later one that fits stays. */
 static void draw_ceilings(lc_entry *const *list, uint32_t n, lc_taken *t)
 {
     *t = (lc_taken){ 0 };
@@ -1499,9 +1424,8 @@ static int entry_cmp(const void *pa, const void *pb)
     c = strcmp(a->name, b->name);
     if (c)
         return c;
-    /* Total on purpose: two UIDs can share ns/name for the moment a delete
-     * and a recreate straddle a tick, and byte-identical output on every
-     * replica is the contract. */
+    /* Total: a delete and recreate can briefly share ns/name, and the output
+     * must be identical on every replica. */
     return strcmp(a->uid, b->uid);
 }
 
@@ -1515,8 +1439,7 @@ static void compile(lcstore *s)
                 list[n++] = e;
     qsort(list, n, sizeof(*list), entry_cmp);
 
-    /* Re-verdict everything the compile pass owns. A parse-level rejection
-     * stands; everything else starts accepted and may be demoted below. */
+    /* Reset the compile-level verdicts; parse-level rejections stand. */
     for (uint32_t i = 0; i < n; i++) {
         lc_entry *e = list[i];
         if (!e->accepted && (strcmp(e->reason, "DuplicateDefault") == 0 ||
@@ -1529,8 +1452,8 @@ static void compile(lcstore *s)
         }
     }
 
-    /* One selector-less resource per namespace. The list is sorted, so the
-     * lexicographically-first name wins on every replica and every restart. */
+    /* One selector-less resource per namespace; the sorted list makes the
+     * same one win everywhere. */
     const char *dflt_ns = nullptr;
     unsigned    dflt_band = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -1546,10 +1469,8 @@ static void compile(lcstore *s)
         dflt_band = e->band;
     }
 
-    /* Sink names, against the evidence we have. An agent leaves out a
-     * resource naming a sink it lacks by itself, but only here can the
-     * resource be told why -- and with the evidence, it is left out of the
-     * document for every agent alike. */
+    /* Sink names: an agent would drop a resource naming a sink it lacks;
+     * here the resource is told why. */
     const config *acfg = agent_cfg(s);
     for (uint32_t i = 0; acfg && i < n; i++) {
         lc_entry *e = list[i];
@@ -1557,12 +1478,10 @@ static void compile(lcstore *s)
             if (config_sink_index(acfg, e->sinks[k]) < 0)
                 entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
-    /* The ceilings, then the room a record has, judged on the edit rules
-     * the ceilings keep: one they leave out takes none of it, and those
-     * kept are within what the agents' parser takes at once. A resource
-     * the room leaves out leaves room under the ceilings, which are drawn
-     * again for those they left out -- until nothing more is. Each round
-     * leaves one out for good, so it ends. */
+    /* The ceilings, then the room in a record, judged on the edit rules the
+     * ceilings keep. A resource left out for room in a record frees room under
+     * the ceilings, so they are drawn again; each round leaves one out for
+     * good, so the loop ends. */
     lc_taken t;
     for (;;) {
         draw_ceilings(list, n, &t);
@@ -1623,8 +1542,7 @@ static void compile(lcstore *s)
         return;
     }
 
-    /* Through the agents' own parser before anything believes it: a compiler
-     * bug is a loud error here, not a refused document on every node. */
+    /* Through the agents' parser first (see lcstore.h). */
     char              err[256] = { 0 };
     config_logconfig *parsed = config_logconfig_parse(nullptr, out.p ? out.p : "", out.len, err,
                                                       sizeof(err));
@@ -1633,16 +1551,13 @@ static void compile(lcstore *s)
                   "keeping the previous one",
                   err);
         buf_free(&out);
-        /* Compiled, even though this attempt was thrown away: readiness says
-         * whether the store has an answer, and the previous document is one.
-         * Left false on a first compile, cpserver answers every subscription
-         * 503 for as long as the bug lasts -- a compiler fault becoming a
-         * fleet-wide outage. */
+        /* Still counts as compiled: the previous document stands, and
+         * readiness must not wait on a compiler bug. */
         s->compiled_once = true;
         return;
     }
 
-    /* Verdicts are settled; count them and mark what needs saying. */
+    /* Verdicts are settled; count them and mark what needs writing. */
     uint32_t rejected = 0;
     for (uint32_t i = 0; i < n; i++) {
         lc_entry *e = list[i];
@@ -1653,9 +1568,7 @@ static void compile(lcstore *s)
     metric_set(s->m_objects, n);
     metric_set(s->m_rejected, rejected);
 
-    /* Terminated for readers that treat it as a C string; the length never
-     * counts the NUL. An OOM here takes the unchanged path: the previous
-     * document -- terminated when it was installed -- stays in force. */
+    /* NUL-terminated; out of memory here keeps the previous document. */
     bool terminated = buf_reserve(&out, 1) == 0;
     if (terminated)
         out.p[out.len] = '\0';
@@ -1711,15 +1624,9 @@ static void patch_done(void *ud, const http_response *r)
                      s->status_failing);
         s->status_failing = 0;
         e->st_attempts = 0;
-        /* The watch echo will confirm, but adopt now so the next compile does
-         * not queue the same write again in the meantime. What is adopted is
-         * what the patch carried, generation and verdict both: a spec change
-         * or a compile that landed while it was in flight has moved the
-         * entry on, and the object does not say that yet. Whether it is
-         * still owed a write is then the ordinary question -- recording the
-         * entry's verdict of the moment instead would answer "no" for a
-         * status the cluster was never sent, and nothing would write it
-         * until some later compile happened to disagree. */
+        /* Take the status now, not at the watch echo, so the next compile
+         * does not queue the same write. Take what the patch carried: the
+         * entry may have changed meanwhile and still need a write. */
         e->st_gen = s->inflight_gen;
         str_copy(e->st_accepted, sizeof(e->st_accepted), s->inflight_accepted);
         str_copy(e->st_reason, sizeof(e->st_reason), s->inflight_reason);
@@ -1729,7 +1636,7 @@ static void patch_done(void *ud, const http_response *r)
         return;
     }
     if (r->ok && r->status == 404) {
-        /* Deleted between the verdict and the write; nothing to tell. */
+        /* Deleted between the verdict and the write; nothing to write. */
         e->st_dirty = false;
         return;
     }
@@ -1740,9 +1647,8 @@ static void patch_done(void *ud, const http_response *r)
         backoff = LC_WRITE_BACKOFF_MAX;
     e->st_attempts++;
     e->st_retry_ms = now_mono_ms() + jitter_ms(backoff);
-    /* The verdicts are how a team learns its resource was refused, and why:
-     * a control plane that cannot write them has to say so where the
-     * operator reads, not only in a counter. */
+    /* Teams learn their verdicts only from the status, so a failing writer
+     * is logged, not only counted. */
     s->status_failing++;
     log_level level =
         s->status_failing == 1 || s->status_failing % LC_COMPLAIN_EVERY == 0 ? LOG_WARN : LOG_DEBUG;
@@ -1819,11 +1725,7 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
     if (s->http)
         http_tick(s->http, now_ms);
 
-    /* The agents' ConfigMap is the evidence the sink names are checked
-     * against. A sink renamed there turns a document every agent ran into
-     * one every agent refuses, and the resource that named it must be
-     * demoted -- or promoted, when the name has arrived -- now, not at the
-     * next LogConfig event. */
+    /* Sink names depend on the agents' ConfigMap: recompile when it changes. */
     if (s->agent_cfg_store && cpstore_ready(s->agent_cfg_store)) {
         uint32_t g = cpstore_generation(s->agent_cfg_store);
         if (g != s->agent_seen_gen) {
@@ -1832,11 +1734,8 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
         }
     }
 
-    /* The first compile waits for the agents' ConfigMap to be read, or to
-     * fail to be: compiled without it, a resource naming a sink no agent has
-     * is written Accepted and, a moment later, demoted -- two verdicts and
-     * two documents on every start of a replica whose LogConfig LIST beat
-     * that read. */
+    /* The first compile waits until the agents' ConfigMap read finishes, or
+     * a resource naming a missing sink is written Accepted, then demoted. */
     bool evidence = !s->agent_cfg_store || cpstore_answered(s->agent_cfg_store);
     if (s->dirty && s->synced && !s->listing && evidence) {
         if (!s->compile_at_ms)
@@ -1850,11 +1749,8 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
 
     if (s->http && s->status_updates && s->compiled_once && !s->writing &&
         now_ms >= s->next_write_ms) {
-        /* One a tick. `writing` alone is not the loop's guard: a request
-         * that fails before it leaves -- no route to the apiserver -- has
-         * its verdict delivered from inside start_patch, which clears the
-         * flag and moves next_write_ms, and every bucket would then start
-         * one in the same tick. */
+        /* One a tick. `writing` alone is no guard: a request that fails at
+         * once completes inside start_patch and clears it. */
         bool started = false;
         for (uint32_t i = 0; i < LC_BUCKETS && !started; i++)
             for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1912,7 +1808,7 @@ const route_table *lcstore_routes(const lcstore *s)
 
 void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it), void *ud)
 {
-    /* Sorted, so the interface lists resources in the order they apply. */
+    /* Sorted, in the order the resources apply. */
     lc_entry *list[LC_MAX_CRS] = { nullptr };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
@@ -1984,9 +1880,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
         .ud          = s,
     };
 
-    /* Every parse of the empty document agrees the empty document is fine;
-     * holding it from the start keeps lcstore_routes from ever being nullptr
-     * while something borrows it. */
+    /* Start parsed and empty, so lcstore_routes is never nullptr. */
     char err[128];
     s->parsed = config_logconfig_parse(nullptr, "", 0, err, sizeof(err));
     if (!s->parsed)

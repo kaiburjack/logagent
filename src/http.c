@@ -13,17 +13,10 @@ static constexpr unsigned HTTP_DEFAULT_MAX_RESP = 256u * 1024u;
 static constexpr unsigned HTTP_DEFAULT_TIMEOUT  = 30000u;
 static constexpr unsigned HTTP_READ_CHUNK       = 8192u;
 
-/* What the per-request buffers are allowed to keep between exchanges.
- *
- * They grow to fit the largest response this client has ever handled and are
- * only reset, so without this a client settles at its high-water mark for the
- * life of the process. That is fine for a Loki push, whose response is a
- * status line; it is not fine for a pod list, which is megabytes on a busy
- * node and tens of them cluster-wide -- memory held for a request that happens
- * once every resync period.
- *
- * Big enough that ordinary traffic never reallocates, small enough that one
- * large response does not become a permanent cost. */
+/* What the per-request buffers keep between exchanges. They grow to the
+ * largest response and are only reset, so without this a pod list (megabytes
+ * on a busy node, once per resync) would stay allocated for the process's
+ * life. Big enough that ordinary traffic never reallocates. */
 static constexpr unsigned HTTP_KEEP_BYTES = 64u * 1024u;
 
 typedef enum {
@@ -48,9 +41,8 @@ struct http_client {
     uint16_t port;
     uint32_t request_timeout_ms;
     size_t   max_response_bytes;
-    /* The response in hand is an answer: its head was read whole, or the
-     * status line of one too long to read. too_long: its body is past the
-     * limit. */
+    /* answered: the response's head was read whole, or the status line of
+     * one too long to read. too_long: its body is past the limit. */
     bool     answered;
     bool     too_long;
 
@@ -73,8 +65,7 @@ struct http_client {
     bool         close_after;
     uint64_t     retry_after_ms;
     char         location[256];
-    /* What the response's Keep-Alive header says the server keeps an idle
-     * connection for, in ms; UINT32_MAX when it says nothing. */
+    /* The server's Keep-Alive idle timeout in ms; UINT32_MAX when unsaid. */
     uint32_t     server_idle_ms;
     buf          out_body;
     size_t       chunk_pos;
@@ -86,23 +77,19 @@ struct http_client {
     void         *ud;
     char         err[192];
     net_failure  err_why; /* of what a parser said in err */
-    /* The request in hand went out on a connection kept from an earlier
-     * one, and has not been sent again for it: see resend_fresh(). */
+    /* Sent on a kept connection and not yet resent: see resend_fresh(). */
     bool          reused;
 
-    /* Closes a kept connection that has gone unused for idle_timeout_ms, or
-     * for less when the server said it keeps them for less -- the client is
-     * always the side that ends one (CONN_IDLE_TIMEOUT_MS says why). Armed
-     * when a request leaves its connection kept, disarmed by the next
-     * request and by every disconnect. Absent for a client with no loop. */
+    /* Closes a kept connection unused for idle_timeout_ms, or sooner if the
+     * server keeps them for less: the client always closes first (see
+     * CONN_IDLE_TIMEOUT_MS). Armed when a request leaves the connection kept,
+     * disarmed by the next request or a disconnect. Absent with no loop. */
     loop_timer *idle_timer;
     uint32_t    idle_timeout_ms;
 
-    /* Bumped by every http_request(). A completion callback is allowed to
-     * start the next request, which means the stack frames of the request
-     * that just finished are still unwinding while a new one is in flight;
-     * they compare this against the value they captured and get out of the
-     * way rather than driving somebody else's request. */
+    /* Bumped by every request. A completion callback may start the next
+     * request while the old one's frames are still unwinding; they compare
+     * this with the value they captured and stop if it changed. */
     uint32_t seq;
 };
 
@@ -124,12 +111,10 @@ static void reset_request(http_client *hc)
         conn_want_write(hc->c, false);
 }
 
-/* Set for whichever comes first: the client's own limit, or short of what
- * the server said. Short by a second or a tenth, whichever is more -- the
- * server's clock started before the response reached the client, and the
- * loop may be late by a slice of work -- and by half for a server that keeps
- * connections for under two seconds. One that keeps them for none gets them
- * closed at once. */
+/* Set for the client's own limit, or short of the server's if that is sooner:
+ * by a tenth or a second, whichever is more (the server's clock started first
+ * and the loop may run late), or by half when the server keeps connections
+ * under two seconds. A server that keeps none gets them closed at once. */
 static void idle_arm(http_client *hc)
 {
     if (!hc->idle_timer || conn_state_of(hc->c) != CONN_READY)
@@ -165,15 +150,12 @@ static void finish(http_client *hc, const http_response *r)
     http_done_fn done = hc->done;
     void        *ud   = hc->ud;
 
-    /* A verdict that arrived before the request was all sent -- a 413 or a
-     * 429 off the headers -- leaves a connection with half a request on it,
-     * and a write the transport still holds the arguments of. Kept, the next
-     * request's first write is refused as a different write retried, and
-     * that request fails for no fault of its own. */
+    /* A response before the request was all sent (a 413 or 429 off the
+     * headers) leaves half a request on the connection and a pending write
+     * in the transport: reused, it would fail the next request. */
     if (hc->sent < hc->head.len + hc->body_len)
         hc->close_after = true;
-    /* And one that has carried enough goes before its peer asks for new
-     * keys (conn_worn). */
+    /* Also close one that has carried enough to need new keys (conn_worn). */
     if (conn_worn(hc->c))
         hc->close_after = true;
 
@@ -183,8 +165,7 @@ static void finish(http_client *hc, const http_response *r)
     else
         idle_arm(hc);
 
-    /* Called last: it is allowed to start the next request, which resets
-     * everything above. */
+    /* Last: it may start the next request. */
     if (done)
         done(ud, r);
 }
@@ -196,13 +177,11 @@ static void finish_error(http_client *hc, net_failure why, const char *what)
     log_debug("http: %s://%s request failed: %s", conn_is_tls(hc->c) ? "https" : "http", hc->host,
               hc->err);
 
-    /* A failed connection is never reused: whatever state it is in, we do not
-     * know how much of the request the server saw. */
+    /* Never reuse a failed connection: how much the server saw is unknown. */
     hc->close_after = true;
 
-    /* An answer whose head is in hand is an answer, whatever became of the
-     * rest of it (http_response.unread). Not a stream's: its body is its
-     * reader's, who has had what came of it. */
+    /* A response whose head was read is still a response, whatever became of
+     * the rest (http_response.unread). Not a stream's: its reader has that. */
     bool          unread = hc->answered && !hc->on_chunk;
     http_response r      = { .ok       = false,
                              .error    = hc->err,
@@ -220,15 +199,11 @@ static void finish_conn_error(http_client *hc)
     finish_error(hc, why != NET_FAIL_NONE ? why : NET_FAIL_CONNECTION, conn_error(hc->c));
 }
 
-/* A request that went out on a connection kept from an earlier one and lost
- * it before any of an answer arrived: the server let the connection go --
- * its idle timeout -- as the request crossed the close on the wire. That is
- * not the destination failing, and the request goes again at once on a new
- * connection, once, as HTTP clients send it; counted as a failure, a quiet
- * spell ended in a false error and the wait before the first retry. Whatever
- * the server made of the first copy, that retry would have sent it again
- * too. True when it is sent again; a request on a fresh connection, or with
- * any of an answer in hand, has failed. */
+/* For a request sent on a kept connection that closed before any response:
+ * the server's idle timeout closed it as the request crossed. That is not a
+ * destination failure, so the request goes once more, at once, on a new
+ * connection, as HTTP clients do; the caller's retry would resend it anyway.
+ * True when resent; false means the request has failed. */
 static bool resend_fresh(http_client *hc)
 {
     if (!hc->reused || hc->in.len > 0 || hc->answered)
@@ -289,10 +264,8 @@ const char *http_response_reason(const http_response *r, char *out, size_t cap)
                  r->status, r->location ? r->location : "somewhere it did not say");
         return out;
     }
-    /* And what the server said, as far as its first line goes: "HTTP 500"
-     * is an outage and "HTTP 500: normalization for label name ..." is a
-     * push that will never be taken, and only the second half tells them
-     * apart -- which is otherwise in the server's log and nowhere else. */
+    /* And the body's first line: it tells an outage ("HTTP 500") from a push
+     * never taken ("HTTP 500: normalization for label name ..."). */
     int n = snprintf(out, cap, "HTTP %d", r->status);
     if (n > 0 && (size_t)n + 4 < cap && r->body && r->body_len) {
         size_t at   = (size_t)n;
@@ -333,16 +306,14 @@ static void try_send(http_client *hc)
 
         ssize_t w = conn_write(hc->c, p, n);
         if (w == CONN_AGAIN) {
-            /* The next attempt passes exactly these arguments again, which is
-             * what conn requires after a would-block. */
+            /* The retry passes the same arguments, as conn requires. */
             conn_want_write(hc->c, true);
             return;
         }
         if (w < 0) {
             if (hc->in.len) {
-                /* The peer refused the rest of the upload but said something
-                 * first -- an early 413 is exactly this shape. Its verdict
-                 * beats our write error. */
+                /* The peer responded (an early 413, say), then refused the
+                 * rest of the upload: its response beats our write error. */
                 hc->phase = HP_RECEIVING;
                 try_recv(hc);
                 return;
@@ -352,14 +323,10 @@ static void try_send(http_client *hc)
             return;
         }
         hc->sent += (size_t)w;
-        /* The deadline counts from the last byte the server took, not from
-         * the moment the request was handed over. It is a timeout on the
-         * server's silence: a large batch over a slow link keeps going for
-         * as long as it keeps moving, and a server that stops reading, or
-         * takes longer than the timeout to answer once it has everything,
-         * still fails the attempt. Measured from the start it would be a
-         * bound on the batch size instead, and one nothing shrinks a batch
-         * to fit. */
+        /* The deadline counts from the last byte the server took: a large
+         * batch on a slow link goes on while it moves, but a server that
+         * stops reading, or is slow to respond, still fails it. From the
+         * start, it would cap the batch size, which nothing shrinks to fit. */
         hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
         hc->late_look   = false;
     }
@@ -413,10 +380,8 @@ static bool parse_u64(const char *s, size_t len, uint64_t *out)
     return true;
 }
 
-/* The status of a head too long to read whole, from its first line, which
- * is in hand: an answer not read in full (http_response.unread), when that
- * line is a status line and not an interim one. Otherwise there is no
- * answer to speak of. */
+/* For a head too long to read whole: if its first line is a final status
+ * line, takes the status and marks the response unread. */
 static void head_status(http_client *hc)
 {
     const char *p      = hc->in.p;
@@ -428,10 +393,8 @@ static void head_status(http_client *hc)
     }
 }
 
-/* Returns false on a malformed head. */
-/* The timeout parameter of a Keep-Alive header -- "timeout=5, max=100" --
- * in seconds: how long the server keeps an idle connection open. The digits
- * after "timeout=" where a parameter starts. */
+/* The timeout parameter of a Keep-Alive header ("timeout=5, max=100"), in
+ * seconds: how long the server keeps an idle connection open. */
 static bool keep_alive_timeout(const char *v, size_t len, uint64_t *secs)
 {
     for (size_t i = 0; i + 8 < len; i++) {
@@ -447,6 +410,7 @@ static bool keep_alive_timeout(const char *v, size_t len, uint64_t *secs)
     return false;
 }
 
+/* Returns false on a malformed head. */
 static bool parse_head(http_client *hc)
 {
     const char *p   = hc->in.p;
@@ -488,11 +452,9 @@ static bool parse_head(http_client *hc)
         uint64_t    num;
 
         if (header_is(p + i, len, "content-length", &v, &vlen)) {
-            /* A length that does not parse, or a second one that disagrees,
-             * is a framing error and not a guess: read-until-close on a
-             * keep-alive server would wait out the deadline, and the wrong
-             * one of two lengths would take part of the next response as
-             * this one's body. */
+            /* A bad or conflicting length is a framing error, not a guess:
+             * reading to the close would wait out the deadline, and the wrong
+             * length would take part of the next response as this body. */
             if (!parse_u64(v, vlen, &num) || (have_length && (size_t)num != hc->content_length)) {
                 str_copy(hc->err, sizeof(hc->err), "malformed Content-Length");
                 return false;
@@ -511,15 +473,12 @@ static bool parse_head(http_client *hc)
             if (keep_alive_timeout(v, vlen, &num))
                 hc->server_idle_ms = num > 3600 ? 3600u * 1000u : (uint32_t)num * 1000u;
         } else if (header_is(p + i, len, "retry-after", &v, &vlen)) {
-            /* Seconds only. The HTTP-date form is legal but nobody sends it,
-             * and guessing wrong is worse than falling back to our backoff. */
+            /* Seconds only; an HTTP-date falls back to our backoff. */
             if (parse_u64(v, vlen, &num) && num <= 3600)
                 hc->retry_after_ms = num * 1000;
         } else if (header_is(p + i, len, "location", &v, &vlen)) {
-            /* Cut rather than refused: it goes into a log line, where the
-             * first two hundred bytes of a url say everything an operator
-             * needs. Replacing the byte that ends a log line is the same
-             * rule the OTLP response reader applies to a receiver's message. */
+            /* Cut, not refused: it is for a log line. Control bytes become
+             * spaces, as in the OTLP reader's copy of a receiver's message. */
             size_t n = vlen < sizeof(hc->location) - 1 ? vlen : sizeof(hc->location) - 1;
             for (size_t k = 0; k < n; k++) {
                 unsigned char c = (unsigned char)v[k];
@@ -613,16 +572,10 @@ static bool decode_chunked(http_client *hc, bool *complete)
             }
         }
 
-        /* Against the cap before any arithmetic on it: a size near 2^64
-         * wraps the sum below, and would slip past the cap into an
-         * allocation failure reported as running out of memory.
-         *
-         * The cap counts what the client holds of the body. A whole body is
-         * held entire. A streamed one goes to its reader after every read,
-         * so what it holds is the chunk alone: the chunks decoded ahead of
-         * it in the same read are handed over before any more can arrive.
-         * Counted with them, the verdict on a chunk would depend on where
-         * the network split the reads. */
+        /* Checked before any arithmetic: a size near 2^64 would wrap the sum.
+         * The cap counts what the client holds: all of a whole body, only
+         * the chunk itself of a streamed one, whose earlier chunks go to the
+         * reader first. Else the result would depend on how reads split. */
         size_t held = hc->on_chunk ? 0 : hc->out_body.len;
         if (held > hc->max_response_bytes || size > hc->max_response_bytes - held) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
@@ -646,11 +599,8 @@ static bool drain_to_caller(http_client *hc)
 {
     size_t have = hc->in.len - hc->head_end;
 
-    /* As much of it as the framing says is body, and no more. What follows a
-     * body that is already whole belongs to whatever the peer said next, and
-     * a 204 has no body at all -- so on either the caller would be handed
-     * bytes that are not its response, and how many of them would depend on
-     * which of them happened to land in the same read as the head. */
+    /* Only what the framing says is body: bytes after a whole body, or after
+     * a 204's head, are not part of this response. */
     if (hc->framing == BODY_NONE) {
         have = 0;
     } else if (hc->framing == BODY_LENGTH) {
@@ -661,11 +611,9 @@ static bool drain_to_caller(http_client *hc)
     if (have == 0)
         return true;
 
-    /* The callback may start another request -- it is allowed to give up on
-     * this one -- so the buffer is trimmed before the call, not after. Its
-     * capacity has to wait until after, because the bytes being handed over
-     * are still in it, and then only if this is still the same request: a
-     * callback that started another one has already given hc->in to it. */
+    /* The callback may start another request, so the length is trimmed
+     * before it. The capacity only after, as the bytes handed over are still
+     * in it, and only if the request is the same: a new one owns hc->in. */
     uint32_t seq = hc->seq;
     hc->in.len   = hc->head_end;
     hc->streamed += have;
@@ -682,10 +630,8 @@ static void try_complete(http_client *hc, bool at_eof)
     size_t have = hc->in.len - hc->head_end;
 
     if (hc->on_chunk) {
-        /* A streaming body ends when the connection does, whatever the framing
-         * said -- and for a watch it is not supposed to end at all. Chunked
-         * framing is decoded first so the caller sees the payload, not the
-         * chunk headers. */
+        /* Chunked framing is decoded first so the reader gets the payload,
+         * not the chunk headers. */
         if (hc->framing == BODY_CHUNKED) {
             bool complete = false;
             if (!decode_chunked(hc, &complete)) {
@@ -698,20 +644,15 @@ static void try_complete(http_client *hc, bool at_eof)
                 finish_error(hc, NET_FAIL_LOCAL, "the response was abandoned by its reader");
                 return;
             }
-            /* The reader is allowed to give up on this request from inside the
-             * callback, and does: an ERROR event on a watch drops the
-             * connection there and then. Everything below belongs to a request
-             * that is no longer running. */
+            /* The reader may abandon the request inside the callback (a watch
+             * ERROR event does); then nothing below applies. */
             if (hc->seq != seq || hc->phase != HP_RECEIVING)
                 return;
             buf_reset(&hc->out_body);
 
-            /* Forget what has been decoded and handed over. A watch is a
-             * response that is not supposed to end, so without this hc->in
-             * holds every byte the apiserver has ever sent -- the identity
-             * path trims in drain_to_caller() for exactly this reason, and
-             * chunked framing took a different route past it. What is left is
-             * the tail of a chunk that has not arrived in full yet. */
+            /* Drop what was decoded and handed over, or a watch's hc->in would
+             * keep every byte the apiserver sent. What stays is the tail of a
+             * chunk not yet complete. */
             if (hc->chunk_pos > hc->head_end) {
                 size_t keep = hc->in.len - hc->chunk_pos;
                 memmove(hc->in.p + hc->head_end, hc->in.p + hc->chunk_pos, keep);
@@ -719,17 +660,11 @@ static void try_complete(http_client *hc, bool at_eof)
                 hc->chunk_pos = hc->head_end;
             }
 
-            /* And give back the capacity as well as the length.
-             *
-             * The idle trim in http_tick() cannot reach a stream: a watch
-             * never becomes idle, and the request before it on this
-             * connection does not either, because its completion callback
-             * starts the watch from inside itself. So on the control plane,
-             * where a cluster-wide pod list runs on the same client the watch
-             * then takes over, both of these were left holding what the
-             * largest page of that list needed -- about a megabyte each, for
-             * the life of the process, to carry watch events of a few
-             * kilobytes. */
+            /* And give back capacity. http_tick()'s idle trim never reaches a
+             * stream: a watch never goes idle, and the list before it starts
+             * the watch from its own callback. Otherwise both buffers would
+             * keep the largest list page (about a megabyte on the control
+             * plane) for the life of the process. */
             buf_compact(&hc->in, HTTP_KEEP_BYTES);
             buf_shrink(&hc->out_body, HTTP_KEEP_BYTES);
 
@@ -747,20 +682,16 @@ static void try_complete(http_client *hc, bool at_eof)
         }
         if (hc->seq != seq || hc->phase != HP_RECEIVING)
             return;
-        /* A framed body is complete when the framing says so, whether or not
-         * the connection goes on. A watch the apiserver refuses -- 401 with an
-         * expired token, 403 from a role that may list but not watch -- comes
-         * back with a Content-Length on a keep-alive connection, and waiting
-         * for the close here would turn that verdict into an idle timeout
-         * five minutes later, reported as one. */
+        /* A framed body is complete when the framing says so. A refused watch
+         * (401, 403) comes with a Content-Length on a keep-alive connection;
+         * waiting for the close would report it as a timeout minutes later. */
         if (hc->framing == BODY_NONE ||
             (hc->framing == BODY_LENGTH && hc->streamed >= hc->content_length)) {
             finish_ok(hc);
             return;
         }
-        /* A close is the end of a body whose length nobody declared; one
-         * that fell short of a declared length is the connection going away
-         * under the response, as it is on the other paths. */
+        /* A close ends a body of undeclared length; short of a declared
+         * length, it is a lost connection. */
         if (at_eof) {
             if (hc->framing == BODY_LENGTH)
                 finish_error(hc, NET_FAIL_CONNECTION,
@@ -815,19 +746,18 @@ static void try_complete(http_client *hc, bool at_eof)
     }
 }
 
-/* Parses whatever is already buffered: locates the head, discards interim
- * (1xx) responses, lets try_complete finish a whole response, and holds an
+/* Parses what is already buffered: finds the head, skips interim (1xx)
+ * responses, lets try_complete finish a whole response, and holds an
  * incomplete body to the cap. Returns false when the request finished,
- * failed, or was taken over -- the caller must stop. Buffered-first matters:
- * bytes can arrive while the request body is still going out, and the
- * discard of an interim response can leave the real one already sitting in
- * the buffer, where no read event will ever announce it. */
+ * failed or was replaced; the caller must stop. Buffered bytes come first:
+ * they may have arrived during the send, or follow a skipped interim
+ * response, and no read event will announce them. */
 static bool process_buffered(http_client *hc, uint32_t seq)
 {
     for (;;) {
         if (!hc->head_end) {
-            /* Locating the blank line. Resume a little before where the last
-             * scan stopped so a terminator split across reads is found. */
+            /* Find the blank line, from a little before where the last scan
+             * stopped so a terminator split across reads is found. */
             size_t from = hc->scan_pos > 3 ? hc->scan_pos - 3 : 0;
             for (size_t i = from; i + 3 < hc->in.len; i++) {
                 if (memcmp(hc->in.p + i, "\r\n\r\n", 4) == 0) {
@@ -838,9 +768,8 @@ static bool process_buffered(http_client *hc, uint32_t seq)
             hc->scan_pos = hc->in.len;
             if (!hc->head_end) {
                 if (hc->in.len > HTTP_MAX_HEAD_BYTES) {
-                    /* Not for no answer, which a caller sends again: a server
-                     * that answers every request this way would have the same
-                     * one sent for ever, taken or refused. */
+                    /* A response (unread), not none: a caller would resend
+                     * for ever to a server that always does this. */
                     head_status(hc);
                     finish_error(hc, NET_FAIL_ANSWER, "response headers too large");
                     return false;
@@ -852,9 +781,8 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                 return false;
             }
             if (hc->status / 100 == 1) {
-                /* Interim. RFC 9110: skip it and read the next response.
-                 * Completing here would hand the caller a verdict the server
-                 * never gave -- and re-send a request it already answered. */
+                /* Interim (RFC 9110): skip it and read the next response,
+                 * which is the real one. */
                 memmove(hc->in.p, hc->in.p + hc->head_end, hc->in.len - hc->head_end);
                 hc->in.len -= hc->head_end;
                 hc->head_end       = 0;
@@ -875,11 +803,10 @@ static bool process_buffered(http_client *hc, uint32_t seq)
         if (hc->seq != seq || hc->phase != HP_RECEIVING)
             return false; /* completed, or failed, or a new request took over */
 
-        /* Only an *incomplete* body is held to the cap: a response that is
-         * already whole was delivered, however many stray bytes follow it. A
-         * chunked body is measured as what has been decoded plus what has
-         * not been yet, not as the raw bytes, which carry the framing too:
-         * a body just under the cap would be refused for its chunk sizes. */
+        /* Only an incomplete body is held to the cap; stray bytes after a
+         * whole one do not count. A chunked body counts as decoded bytes plus
+         * those not yet decoded, so the framing of decoded chunks is not
+         * charged against a body just under the cap. */
         size_t held = hc->framing == BODY_CHUNKED
                           ? hc->out_body.len + (hc->in.len - hc->chunk_pos)
                           : hc->in.len - hc->head_end;
@@ -922,16 +849,9 @@ static void try_recv(http_client *hc)
         }
         hc->in.len += (size_t)r;
 
-        /* A streaming request's deadline is an *idle* deadline -- see http.h.
-         * A watch that is working is silent for minutes at a time between
-         * events, so what has to be detected is a peer that has stopped
-         * saying anything at all, not one that is taking a long time to
-         * finish. Every byte received pushes it out again. A non-streaming
-         * request keeps the absolute deadline it was given.
-         *
-         * Then loop: a TLS record can hold more application data than one
-         * read asked for, and epoll will not tell us about bytes already
-         * decrypted. Read until CONN_AGAIN. */
+        /* A stream's deadline is an idle deadline (http.h). Then loop: a TLS
+         * record can hold more than one read asked for, and epoll does not
+         * report bytes already decrypted. Read until CONN_AGAIN. */
         if (hc->on_chunk) {
             hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
             hc->late_look   = false;
@@ -941,12 +861,10 @@ static void try_recv(http_client *hc)
 
 /* ----------------------------------------------------------------- events -- */
 
-/* The peer is allowed to answer before the request is fully sent -- an early
- * 413 is exactly that -- and one unread byte keeps a level-triggered epoll
- * hot for ever while the send blocks on a peer that has stopped reading.
- * Buffer whatever arrives; try_recv parses it the moment the send completes,
- * and when the peer gives up on the upload first: here, where the read
- * that follows its answer fails, or in try_send, where the write does. */
+/* The peer may respond before the request is all sent (an early 413), and an
+ * unread byte keeps a level-triggered epoll busy while the send blocks.
+ * Buffer what arrives; try_recv parses it when the send completes, or when
+ * the peer gives up on the upload: a read here or a write in try_send fails. */
 static void absorb_early(http_client *hc)
 {
     for (;;) {
@@ -963,16 +881,15 @@ static void absorb_early(http_client *hc)
         if (r == CONN_AGAIN)
             return;
         if (r == CONN_EOF) {
-            /* The upload will never finish; whatever was said is the verdict. */
+            /* The upload cannot finish; what was received is the response. */
             hc->phase = HP_RECEIVING;
             try_recv(hc);
             return;
         }
         if (r < 0) {
             if (hc->in.len) {
-                /* It answered and then reset the connection, which is what
-                 * closing with the rest of the upload unread does. The
-                 * answer is the verdict; the reset is how it hung up. */
+                /* It responded, then reset the connection by closing with
+                 * the upload unread. The response stands. */
                 hc->phase = HP_RECEIVING;
                 try_recv(hc);
                 return;
@@ -989,12 +906,10 @@ static void send_then_receive(http_client *hc)
 {
     uint32_t seq = hc->seq;
 
-    /* Part of the request is out and the peer has had a chance to say
-     * something about it: read first. An answer and the reset behind it
-     * arrive together, and a write tried first fails on the reset and takes
-     * the connection down with the answer still unread in the kernel -- so
-     * a refusal for good is reported as a transport error, and the caller
-     * sends the same request again. */
+    /* Part of the request is out: read first. A response and the reset
+     * behind it arrive together; a write first would fail on the reset and
+     * lose the unread response, so a final refusal would look like a
+     * transport error and be sent again. */
     if (hc->sent > 0 && hc->phase == HP_SENDING) {
         absorb_early(hc);
         if (hc->seq != seq || hc->phase != HP_SENDING)
@@ -1035,10 +950,9 @@ static void on_conn_event(void *ud)
         return;
 
     case HP_IDLE: {
-        /* Nothing should arrive between requests. Anything that does -- data
-         * or a hangup -- leaves the connection in a state we cannot reason
-         * about, and an unread hangup spins a level-triggered epoll forever.
-         * Drop it; the next request opens a fresh connection. */
+        /* Nothing should arrive between requests. Data or a hangup leaves the
+         * connection in an unknown state, and an unread hangup spins a
+         * level-triggered epoll. Drop it; the next request reconnects. */
         char    scratch[512];
         ssize_t r = conn_read(hc->c, scratch, sizeof(scratch));
         if (r == CONN_AGAIN && conn_state_of(hc->c) == CONN_READY)
@@ -1111,16 +1025,11 @@ void http_disconnect(http_client *hc)
     if (hc->idle_timer)
         loop_timer_disarm(hc->loop, hc->idle_timer);
 
-    /* Dropping the socket abandons whatever was travelling over it. The
-     * caller asked for that, so there is no completion to report -- but the
-     * request still has to be cleared, or the client stays in a phase that
-     * refuses every later request and only the deadline gets it out.
-     *
-     * done() is deliberately not called. The one caller that drops a live
-     * request does so from inside its own chunk callback (the apiserver
-     * reporting an expired watch), and calling back into it from here would
-     * re-enter a request it has already given up on. Bumping seq is what
-     * tells those unwinding frames to stop touching this client. */
+    /* A request in flight is abandoned without calling done(): the one
+     * caller that drops a live request does so from its own chunk callback
+     * (an expired watch) and must not be re-entered. It is still cleared, or
+     * the client would refuse new requests until the deadline; bumping seq
+     * tells the unwinding frames to leave this client alone. */
     if (hc->phase != HP_IDLE) {
         hc->seq++;
         reset_request(hc);
@@ -1153,9 +1062,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->err[0]         = '\0';
     hc->err_why        = NET_FAIL_ANSWER;
 
-    /* An IPv6 literal goes back into its brackets: the URL parser took them
-     * off, and Host is "host:port" only when the host carries no colon of
-     * its own. */
+    /* An IPv6 literal goes back into the brackets the URL parser removed. */
     bool v6 = strchr(hc->host, ':') != nullptr;
     if (buf_printf(&hc->head, "%s %s HTTP/1.1\r\n", method, path) != 0 ||
         buf_printf(&hc->head, v6 ? "Host: [%s]:%u\r\n" : "Host: %s:%u\r\n", hc->host,
@@ -1164,10 +1071,8 @@ static bool request(http_client *hc, const char *method, const char *path,
         return false;
 
     for (size_t i = 0; i < header_count; i++) {
-        /* A CR or LF inside a name or value would end the header line early
-         * and start another -- header injection. The one header source that
-         * is not our own config is the metadata server's token; refuse
-         * rather than forward whatever it said. */
+        /* A CR or LF would inject another header line. The metadata
+         * server's token is the one value not from our config; refuse it. */
         if (strpbrk(headers[i].name, "\r\n") || strpbrk(headers[i].value, "\r\n"))
             return false;
         if (buf_printf(&hc->head, "%s: %s\r\n", headers[i].name, headers[i].value) != 0)
@@ -1177,8 +1082,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     if (buf_printf(&hc->head, "Content-Length: %zu\r\n\r\n", body_len) != 0)
         return false;
 
-    /* Only now: a request refused above leaves an idle connection idle, and
-     * its timer is what closes it before the server does. */
+    /* Only now: a request refused above leaves the idle timer running. */
     if (hc->idle_timer)
         loop_timer_disarm(hc->loop, hc->idle_timer);
 
@@ -1281,15 +1185,10 @@ void http_tick(http_client *hc, uint64_t now_ms)
 
     conn_tick(hc->c, now_ms);
     if (hc->phase == HP_IDLE) {
-        /* Give back what the last response needed.
-         *
-         * Not at the start of the next request, which is where it belongs
-         * until you notice that a callback is allowed to start one from inside
-         * itself -- see http_chunk_fn, and drain_to_caller, which trims before
-         * calling for exactly that reason. The bytes such a callback is still
-         * reading live in these buffers, so freeing them there would pull the
-         * response out from under the code reading it. Here, between requests,
-         * nothing that could be pointing into them is on the stack. */
+        /* Give back what the last response needed. Not at the start of the
+         * next request: a callback may start one while still reading these
+         * buffers (see drain_to_caller). Between requests nothing points into
+         * them. */
         buf_reset(&hc->head);
         buf_reset(&hc->in);
         buf_reset(&hc->out_body);
@@ -1300,29 +1199,24 @@ void http_tick(http_client *hc, uint64_t now_ms)
     }
 
     if (now_ms >= hc->deadline_ms) {
-        /* What came while the process was not running is read after this
-         * is judged: put off once, for the loop to read it (conn.h). */
+        /* Data that arrived while the process was stopped is not read yet:
+         * put off once, for the loop to read it (conn_has_news). */
         if (!hc->late_look && conn_has_news(hc->c)) {
             hc->late_look   = true;
             hc->deadline_ms = now_ms + hc->request_timeout_ms;
             return;
         }
         if (hc->phase == HP_SENDING && hc->in.len) {
-            /* The peer answered early and then neither read the rest of the
-             * upload nor hung up. What it said is the verdict, if it is all
-             * there; the deadline only ends the wait for it to finish
-             * listening. */
+            /* The peer responded early, then neither read the upload nor
+             * hung up. Its response stands if complete. */
             uint32_t seq = hc->seq;
             hc->phase    = HP_RECEIVING;
             try_recv(hc);
             if (hc->seq != seq || hc->phase != HP_RECEIVING)
                 return;
         }
-        /* Still connecting, or in the handshake: the address's failure, as
-         * the connection's own deadline would have made it -- which a
-         * request deadline shorter than that one always comes before. Ended
-         * as a request that went unanswered, the next attempt went back to
-         * the same address, however many others the name has. */
+        /* Still connecting or in the handshake: fail it as the connection's
+         * own deadline would, so the next attempt tries the next address. */
         if (hc->phase == HP_CONNECTING && conn_give_up(hc->c, hc->request_timeout_ms)) {
             finish_conn_error(hc);
             return;

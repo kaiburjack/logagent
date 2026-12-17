@@ -17,8 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Out of the sorted block above because it is not portable: glibc only,
- * for malloc_trim() in on_checkpoint_timer(). */
+/* Glibc only, so outside the sorted block: malloc_trim() and mallopt(). */
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -54,22 +53,18 @@
 
 #define DEFAULT_CONFIG_PATH "/etc/logagent/config.yaml"
 
-/* A ConfigMap update arrives as a burst of inotify events; wait for it to
- * settle before reading the file, or we would read it mid-swap. */
+/* A ConfigMap update is a burst of inotify events: wait for it to settle. */
 static constexpr unsigned RELOAD_DEBOUNCE_MS = 500u;
 
 /* A floor under how often pod metadata arriving may trigger a rescan. */
 static constexpr unsigned META_POKE_MIN_MS = 1000u;
 
-/* A floor under how often the pod cache is written down, and a ceiling on
- * what is read back: an agent's node's pods, and as many deleted ones, at the
- * most each may keep of labels and annotations. */
+/* Save the pod cache at most once a second; read back at most 16 MiB (a
+ * node's pods and as many deleted ones, at full labels and annotations). */
 static constexpr unsigned PODS_SAVE_MIN_MS  = 1000u;
 static constexpr size_t   PODS_RECALL_BYTES = (size_t)16 << 20;
 
-/* Settings the command line can override. They are re-applied after every
- * reload, so a flag always wins over the file -- which is what someone
- * debugging with "-l debug" expects. */
+/* Command-line settings, reapplied on every reload: a flag beats the file. */
 typedef struct {
     const char *pods_dir;
     const char *positions;
@@ -83,20 +78,16 @@ typedef struct {
 
 typedef struct agent agent;
 
-/* What the lanes of a sink with more than one batch in flight are made from:
- * the configuration the sink was made under, held for as long as the sink
- * lives, and its place in that configuration's list. A reload that keeps the
- * sink moves both to the configuration that replaces it; one that removes or
- * replaces the sink leaves them be, so that the lanes it opens while it
- * delivers what it holds are made with the settings it was made with. */
+/* What a sink's lanes are made from: its configuration (held) and index. A
+ * reload that keeps the sink moves both to the new configuration; a retired
+ * sink keeps its own, so its lanes keep its original settings. */
 typedef struct {
     agent   *a;
     config  *cfg; /* held: config_hold() */
     uint32_t which;
 } sink_lane;
 
-/* A sink a reload removed or replaced, still delivering what it held: see
- * retire_sink(). */
+/* A sink a reload removed or replaced, still delivering what it holds. */
 typedef struct {
     sink      *s;
     sink_lane *lane;       /* nullptr for a sink without lanes */
@@ -106,25 +97,21 @@ typedef struct {
     uint64_t   stalled_ms; /* loop_stalled_ms() when last looked at */
 } retiring_sink;
 
-/* What a reload does to the sinks: decided, and everything about them that
- * can fail done, before anything changes. See plan_sinks(). */
+/* A reload's sink changes, prepared before anything changes: plan_sinks(). */
 typedef struct {
-    /* Per sink of the new configuration: the running sink it keeps, or -1
-     * for one made new -- and then the setting that changed, or nullptr for
-     * a sink that is added. */
+    /* Per new sink: the index of the running sink it keeps, or -1 for a new
+     * one, with what[] the changed setting, or nullptr for an added sink. */
     int         from[CONFIG_MAX_SINKS];
     const char *what[CONFIG_MAX_SINKS];
     sink       *made[CONFIG_MAX_SINKS];
     sink_lane  *lane[CONFIG_MAX_SINKS];
     /* Per running sink: whether one of the new configuration keeps it. */
     bool kept[CONFIG_MAX_SINKS];
-    /* Whether every running sink's name has the same place in the new list,
-     * so that sinks named by their places -- the bitmasks a document from the
-     * control plane was bound to -- still name the same sinks. */
+    /* Whether every running sink keeps its index, so the sink bitmasks the
+     * control plane's documents were bound to still name the same sinks. */
     bool same_places;
-    /* The documents from the control plane, bound under the new
-     * configuration; nullptr, with why in the *_err beside it, when that
-     * failed. */
+    /* The control plane's documents bound under the new configuration;
+     * nullptr, with the reason in *_err, when binding failed. */
     config_overlay   *overlay;
     config_logconfig *logconfig;
     char              overlay_err[CONFIG_ERROR_MAX];
@@ -147,8 +134,7 @@ struct agent {
     cpserver    *cps; /* control-plane mode only */
     cpstore     *store; /* control-plane mode only: the override document */
     cpstore     *agent_cfg; /* control-plane mode only: the DaemonSet's ConfigMap, read-only */
-    /* The names a pod keeps before its others could not be told to whoever
-     * holds the pods, for want of memory: told again at the next tick. */
+    /* tell_keep_first() ran out of memory; retried at the next tick. */
     bool         keep_untold;
     lcstore     *lc;       /* control-plane mode only: the LogConfig resources */
     k8s         *lc_watch; /* control-plane mode only: the watch feeding them */
@@ -156,31 +142,25 @@ struct agent {
     bool         control_plane;
     pod_meta     meta;
 
-    /* Routing rules pushed from the control plane, and the file they are
-     * remembered in between runs. Both are empty in apiserver mode: overrides
-     * exist exactly when the thing that pushes them does. */
+    /* Pushed routing rules and their file; unused in apiserver mode. */
     config_overlay *overlay;
     char            overlay_path[512];
-    uint64_t        overlay_rv; /* the version it was remembered at */
-    bool            overlay_unsaved; /* in force, and its writing down failed */
+    uint64_t        overlay_rv; /* the version it was saved at */
+    bool            overlay_unsaved; /* active, but saving it failed */
 
-    /* The compiled LogConfig document, with the overlay's exact lifecycle:
-     * pushed whole, refused whole, remembered beside the checkpoint. A
-     * different slot because it is a different document -- one belongs to the
-     * operators, one is compiled from the teams' resources -- and clearing
-     * one must never touch the other. */
+    /* The LogConfig document, compiled from the teams' resources; apart from
+     * the operators' overlay, so clearing one never touches the other. */
     config_logconfig *logconfig;
     char              logconfig_path[512];
     uint64_t          logconfig_rv;
     bool              logconfig_unsaved;
 
-    /* The pod cache, written down beside the checkpoint whenever it changes,
-     * so that a pod deleted across a restart is still known for its files. */
+    /* The pod cache, saved beside the checkpoint whenever it changes, so a
+     * pod deleted across a restart is still known for its files. */
     char     pods_path[512];
     uint32_t pods_gen_saved;
     uint64_t pods_saved_ms;
-    /* When a document whose writing down failed is tried again: at the
-     * checkpoint's own interval, as the positions beside them are. */
+    /* When a failed save is retried: at the checkpoint interval. */
     uint64_t pods_retry_ms;
     uint64_t docs_retry_ms;
 
@@ -192,16 +172,13 @@ struct agent {
     sink      *sinks[CONFIG_MAX_SINKS];
     unsigned   sink_count;
     sink_lane *lane_of[CONFIG_MAX_SINKS]; /* nullptr for a sink without lanes */
-    /* Sinks a reload removed or replaced, delivering what they held: at most
-     * as many as the agent may have, which a reload that would retire more
-     * is refused for. */
+    /* Retiring sinks; a reload that would retire more than fit is refused. */
     retiring_sink retiring[CONFIG_MAX_SINKS];
     unsigned      retiring_count;
 
-    /* The sandbox put in force at startup, which a reload's new sinks are
-     * held to: its rules can only ever narrow. */
+    /* The startup sandbox: rules only narrow, so new sinks are held to it. */
     sandbox_policy sandbox;
-    bool           landlock; /* whether Landlock rules are in force at all */
+    bool           landlock; /* whether Landlock rules are active at all */
 
     int         sigfd;
     int         cfg_ifd;
@@ -213,9 +190,7 @@ struct agent {
     uint64_t    housekeeping_ms; /* see housekeeping_period() */
     uint64_t    start_mono_ms;
 #if defined(__GLIBC__)
-    /* Whether the sink queues have been deep since the last drain-triggered
-     * trim, and when that trim last ran -- see trim_after_drain. Glibc only,
-     * like the trim itself: musl returns memory on its own. */
+    /* State of trim_after_drain(). */
     bool     queues_were_deep;
     uint64_t last_drain_trim_ms;
 #endif
@@ -245,8 +220,7 @@ struct agent {
         metric *series;
         metric *series_refused;
         metric *series_refused_now;
-        /* What is in force, as a number: the file, and on an agent the
-         * override document and the LogConfig one. See document_identity(). */
+        /* A hash of each active document: see document_identity(). */
         metric *config_hash[3];
         metric *reloads;
         metric *reload_errors;
@@ -256,8 +230,7 @@ struct agent {
         metric *live_records;
         metric *overlay_rules;
         metric *overlay_errors;
-        /* Whether the document last given is out of force: the overrides,
-         * and the LogConfig document. See document_given(). */
+        /* Whether the last document given was refused: see document_given(). */
         metric *document_refused[2];
         metric *logconfig_rules[5]; /* routes, collect, multiline, text, edit */
         metric *logconfig_errors;
@@ -273,11 +246,8 @@ struct agent {
     } m;
 };
 
-/* What a text in force is, as a number a gauge can carry: 48 bits of its
- * hash, which a float64 holds exactly, and zero for no text at all. Two
- * processes on the same text say the same number, which is all it is for --
- * it names nothing, and a fleet whose agents say more than one of it has
- * agents on different texts. */
+/* A text as a gauge value: 48 bits of its hash (exact in a float64), 0 for
+ * no text. Equal values mean equal texts; that is all it is for. */
 static uint64_t document_identity(const char *text, size_t len)
 {
     if (!len)
@@ -286,7 +256,7 @@ static uint64_t document_identity(const char *text, size_t len)
     return id ? id : 1;
 }
 
-/* The same of the configuration file, which is hashed where it is parsed. */
+/* The same for the configuration file, hashed when it is parsed. */
 static uint64_t config_identity(const config *c)
 {
     if (!c->text_len)
@@ -297,19 +267,15 @@ static uint64_t config_identity(const config *c)
 /* The two documents a control plane sends, as the metrics name them. */
 enum { DOC_OVERRIDES, DOC_LOGCONFIG };
 
-/* Whether the document the agent was just given -- sent by the control
- * plane, or kept from the run before -- is in force, said until the next one
- * is given. A refusal is counted where it happens, once; the agent goes on
- * running the rules it had for as long as the document stands, and whoever
- * looks later than the count rose sees it here. */
+/* Sets the refused gauge for the document just given (pushed, or kept from
+ * the last run) until the next; when refused, the previous rules stay. */
 static bool document_given(agent *a, int document, bool in_force)
 {
     metric_set(a->m.document_refused[document], !in_force);
     return in_force;
 }
 
-/* The same of the two documents a control plane sends, as they are in force
- * now: asked wherever one is put in force or taken out of it. */
+/* Sets the hash gauges of the control plane's documents after a change. */
 static void documents_identified(agent *a)
 {
     metric_set(a->m.config_hash[1],
@@ -347,10 +313,7 @@ static void usage(FILE *out, const char *argv0)
 
 /* --------------------------------------------------------------- config -- */
 
-/* How many pods this process's cache holds. Set in the configuration, it is
- * whatever the operator said. Unset, the role decides: an agent watches one
- * node, a control plane watches every node there is, and the ceiling exists
- * to stop a runaway rather than to budget for a healthy cluster. */
+/* Applies the command-line overrides; -o sets the first stdout sink's path. */
 static void apply_overrides(config *c, const overrides *ov)
 {
     if (ov->pods_dir)
@@ -374,9 +337,8 @@ static void apply_overrides(config *c, const overrides *ov)
     }
 }
 
-/* Loads the configuration file if there is one. A missing file at the default
- * path is not an error -- the built-in defaults are a working configuration --
- * but a missing file that was asked for by name is. */
+/* Loads the configuration file. A missing file at the default path is not an
+ * error (the built-in defaults work); a missing file named with -c is. */
 static config *load_config(const char *path, bool explicit_path, bool *out_from_file, char *err,
                            size_t errcap)
 {
@@ -396,53 +358,40 @@ static void on_checkpoint_timer(void *ud);
 static void on_cp_housekeeping(void *ud);
 static podcache *podsrc_cache(const agent *a);
 
-/* Whether the rules in force are ones to decide by: always without a
- * control plane, and with one once it has said in this run what its
- * documents are (cpclient_documents_in_force). */
+/* Whether the rules are final: no control plane, or it sent its documents. */
 static bool documents_settled(const agent *a)
 {
     return !a->cpc || cpclient_documents_in_force(a->cpc);
 }
 
-/* Whether whatever says which pods are here -- the apiserver or a control
- * plane -- has said it in this run; without either, there is nothing to
- * wait for. */
+/* Whether the pods were listed in this run; true without a pod source. */
 static bool pods_listed(const agent *a)
 {
     const podcache *pc = podsrc_cache(a);
     return !pc || podcache_synced(pc);
 }
 
-/* Whether what is known of a pod is only what the last run wrote down. */
+/* Whether a pod is known only from the cache the last run saved. */
 static bool pod_recalled_only(const agent *a, const pod_identity *id)
 {
     const podcache *pc = podsrc_cache(a);
     return pc && podcache_recalled_only(pc, id);
 }
 
-/* The watcher's two questions about a file, asked of the pipeline. Rules
- * nobody has said still hold -- recalled from disk, or the configured ones
- * alone where a document could not be read -- discard nothing: a file they
- * would not collect, or would not deliver anything from, waits as a file
- * whose pod metadata is not known yet does, its position kept. Read under
- * them, its records would be dropped; decided by them, its position would be
- * replaced by a mark, and when the control plane's documents then let the
- * file be read, reading would start at its end. Either way every line
- * written while the agent was down would be gone. A file they deliver from
- * is read, each record routed by them, as routing never waits.
+/* The watcher's two questions about a file, put to the pipeline.
  *
- * And before the pods are listed, a file whose records nothing would deliver
- * now, while a rule that could is waiting on its pod's labels, waits too:
- * read, its records would fall past that rule to a drop or off the table --
- * the lines its pod wrote while the agent was down, routed as if it had no
- * labels. One that a rule behind delivers from is read once
- * enrich.kubernetes.startup_grace is over, as enrichment never blocks: its
- * records go where the rules send a pod with no labels -- or, for a pod the
- * last run knew, where they send a pod with the labels it knew
- * (podcache_know_recalled). What the last run knew discards nothing either:
- * a file of such a pod that it would not collect, or would deliver nothing
- * from, waits for the list as one under unsettled rules does. What no label
- * could change is decided at once, as ever. */
+ * Rules that are not final (recalled, or the configured ones alone while a
+ * document is unreadable) discard nothing: a file they would not collect or
+ * deliver from waits, position kept, or the lines written while the agent was
+ * down would be lost. The same holds for a pod known only from the last run.
+ *
+ * Before the pods are listed, a file nothing delivers from now, but a rule
+ * waiting on its pod's labels might, waits too, or it would be routed as if
+ * the pod had no labels. A file a rule delivers from now is read at once. One
+ * that only a rule behind the waiting one delivers from is read once
+ * enrich.kubernetes.startup_grace is over, routed with the labels the last
+ * run knew, if any (podcache_know_recalled). What no label could change is
+ * decided at once. */
 static bool file_routes_nowhere(void *ud, const pod_identity *id)
 {
     const agent *a = ud;
@@ -464,9 +413,8 @@ static filter_result file_verdict(void *ud, const pod_identity *id)
     return verdict;
 }
 
-/* How long the log of a container instance that has ended waits at its end
- * for the pod's status to say how it ended, before it goes without the
- * record of that (input.termination_records). */
+/* How long an ended container's log waits at its end for the pod status
+ * that says how it ended (input.termination_records), before going without. */
 static constexpr uint64_t TERMINATION_WAIT_MS = 30000;
 
 static void watcher_config_from(agent *a, const config *cfg, watcher_config *out)
@@ -492,16 +440,14 @@ static void watcher_config_from(agent *a, const config *cfg, watcher_config *out
         .workload_gen      = cfg->generation,
         .accept            = file_verdict,
         .accept_ud         = a,
-        /* Off is a real setting, and a nullptr callback is the whole of it: the
-         * watcher needs no flag to go with it. */
+        /* Off is a nullptr callback; the watcher needs no flag. */
         .routes_nowhere    = cfg->input.skip_unrouted ? file_routes_nowhere : nullptr,
         .routes_nowhere_ud = a,
         .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
         .self_fd_count     = 2,
     };
-    /* Any sink writing to a local file goes on the same list. Pointing one at
-     * a path inside the log tree is a configuration mistake, but it is one
-     * that would otherwise amplify without bound rather than merely duplicate. */
+    /* So does any sink writing a local file: one pointed into the log tree
+     * would otherwise feed its own output back without bound. */
     for (unsigned i = 0; i < a->sink_count && out->self_fd_count < _Countof(out->self_fds);
          i++) {
         int fd = sink_local_fd(a->sinks[i]);
@@ -526,20 +472,16 @@ static void want_descriptors(const config *c, bool control_plane);
 
 static config *reload_load(agent *a, char *err, size_t errcap, bool *again);
 
-/* Why a reload was refused: the `cause` of logagent_config_reload_refused,
- * and what there is to do about it -- mend the file, restart the process,
- * or wait for what is in force to let it in. */
+/* Why a reload was refused: the `cause` of logagent_config_reload_refused. */
 typedef enum {
-    RELOAD_INVALID,        /* the file does not load: it does not parse, or says what may not be */
+    RELOAD_INVALID,        /* it does not parse or validate */
     RELOAD_RESTART_NEEDED, /* it changes what only a start can set */
-    RELOAD_CONFLICT,       /* it does not fit what is in force: sinks still delivering what an
-                            * earlier reload left them, pushed rules that would not apply under it */
+    RELOAD_CONFLICT,       /* it conflicts with draining sinks or pushed rules */
     RELOAD_UNREADABLE,     /* the sandbox does not let the process read the file */
     RELOAD_CAUSES
 } reload_cause;
 
-/* A reload that was refused: counted, and standing -- the process runs on
- * a configuration older than the file -- until one is applied. */
+/* Counts a refused reload; the gauge stays set until a reload is applied. */
 static void reload_refused(agent *a, reload_cause cause)
 {
     metric_inc(a->m.reload_errors);
@@ -548,8 +490,7 @@ static void reload_refused(agent *a, reload_cause cause)
         metric_set(a->m.reload_refused[i], i == (unsigned)cause);
 }
 
-/* The file is one the process runs on, or could start from: what a refusal
- * said is over. */
+/* The process runs on the file, or could start from it: clears a refusal. */
 static void reload_settled(agent *a)
 {
     metric_set(a->m.reload_ok, 1);
@@ -563,11 +504,9 @@ static void reload_applied(agent *a)
     reload_settled(a);
 }
 
-/* The names a pod keeps before its others (the configuration's
- * enrich.keep_first), told to whoever holds the pods; the namespaces are
- * listed again with them, a namespace's labels being kept by the same
- * names. With no memory for the names the old ones stay, and the next tick
- * tells them again. Whether they changed. */
+/* Passes enrich.keep_first to the pod source and relists the namespaces,
+ * whose labels follow the same names. Out of memory, the next tick retries.
+ * Returns whether they changed. */
 static bool tell_keep_first(agent *a, const char *keys)
 {
     int changed = a->k8s   ? k8s_keep_first(a->k8s, keys)
@@ -583,15 +522,12 @@ static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
 
-    /* Running on built-in defaults, there is nothing to reload -- unless a
-     * file has appeared since startup, which is worth picking up. In either
-     * role. */
+    /* On the defaults there is nothing to reload unless a file has appeared. */
     if (!a->config_from_file && access(a->config_path, R_OK) != 0) {
         log_info("no configuration file at %s; nothing to reload", a->config_path);
         return;
     }
-    /* A file whose directory did not exist when the sandbox was made is
-     * one this process may not read: no rule could be made for it. */
+    /* No sandbox rule covers a file whose directory was missing at startup. */
     if (a->landlock && !sandbox_relaxed() &&
         !sandbox_policy_covers(&a->sandbox, a->config_path, SANDBOX_READ)) {
         log_error("reload: %s is not where the sandbox let this %s read when it started -- "
@@ -602,33 +538,21 @@ static void reload_config(agent *a)
         return;
     }
 
-    /* A control plane has nothing to reload. Its listener, its subscriber
-     * table and its apiserver client are all built once, and every setting
-     * behind them is on config_reload_ok's refusal list -- so a reload here
-     * could only ever be refused or do nothing.
-     *
-     * Saying so and stopping is also the only safe thing: everything below
-     * reconfigures parts this mode never built, starting with a pipeline that
-     * is nullptr. SIGHUP is delivered in both modes, so this is reachable with
-     * one signal. */
+    /* A control plane builds everything once (config_reload_ok refuses any
+     * change to it), and the code below would touch parts it lacks, such as
+     * the pipeline. SIGHUP reaches both roles: here only the level applies. */
     if (a->control_plane) {
-        /* The log level is the one setting that touches nothing this mode
-         * lacks, and it is the one an operator reaches for on a control
-         * plane that is misbehaving. */
         bool    again   = false;
         config *cp_next = reload_load(a, err, sizeof(err), &again);
         if (again)
             return;
         if (!cp_next) {
-            /* Said and counted as an agent's is: the file this replica would
-             * start from is broken, and the next restart -- a rollout, an
-             * eviction -- is a control plane that does not come up. */
+            /* Counted as on an agent: the next restart would not come up. */
             log_error("reload: %s (keeping the running configuration)", err);
             reload_refused(a, RELOAD_INVALID);
             return;
         }
-        /* The command line still wins: -l keeps overriding the file's level
-         * across reloads here as it does in the agent. */
+        /* -l still overrides the file's level, as on an agent. */
         apply_overrides(cp_next, &a->ov);
         if (cp_next->telemetry.level != a->cfg->telemetry.level) {
             log_set_level(cp_next->telemetry.level);
@@ -666,16 +590,11 @@ static void reload_config(agent *a)
         return;
     }
 
-    /* Point everything at the new configuration before releasing the old one.
-     * Sources cache their multiline rule, which lives in the old arena; the
-     * generation change is what makes them re-resolve instead of following a
-     * pointer into freed memory.
-     *
-     * Everything that holds anything of the configuration's has to be named
-     * here. The failure is silent and it is not a crash for a long time: a
-     * component keeps reading bytes that were freed and still read correctly,
-     * until the allocator hands them to somebody else. A sink's lanes hold
-     * the configuration they are made from themselves (sink_lane). */
+    /* Point everything at the new configuration before freeing the old one;
+     * the generation change makes sources look up their cached multiline rule
+     * again. Anything holding part of the configuration must be updated here,
+     * or it reads freed memory that looks right until reused. Lanes hold
+     * their own reference (sink_lane). */
     config  *old         = a->cfg;
     uint64_t old_cp_ms   = old->checkpoint.interval_ms;
     if (next->input.max_open_files > old->input.max_open_files)
@@ -691,9 +610,7 @@ static void reload_config(agent *a)
         watcher_config wcfg;
         watcher_config_from(a, next, &wcfg);
         watcher_reconfigure(a->watcher, &wcfg);
-        /* A changed filter or route table can flip whether a live file is
-         * worth reading; without this the flip waits for the next periodic
-         * scan. */
+        /* The new rules may change which live files are worth reading. */
         watcher_scan(a->watcher);
     }
     if (next->checkpoint.interval_ms != old_cp_ms && a->checkpoint_timer) {
@@ -701,11 +618,8 @@ static void reload_config(agent *a)
         a->checkpoint_timer = loop_timer_add(a->loop, next->checkpoint.interval_ms,
                                              next->checkpoint.interval_ms, on_checkpoint_timer, a);
     }
-    /* A pod with more labels or annotations than fit keeps the ones the
-     * configuration reads by name before any other, and those are now
-     * these: the pods held are read again to be stored keeping them, or a
-     * pod that names its sinks by one but had it cut is routed as if it
-     * named none. */
+    /* Pods keep first the labels the configuration reads by name; on a change
+     * they are read again, or a pod could lose the one naming its sinks. */
     (void)tell_keep_first(a, next->enrich.keep_first);
 
     plan_free(&plan);
@@ -732,8 +646,7 @@ static void schedule_reload(agent *a)
         reload_config(a); /* no timer available: just do it now */
 }
 
-/* Whether the configuration file was touched since the events were last
- * read, reading them. */
+/* Reads the pending inotify events: whether any touched the configuration. */
 static bool config_events_pending(agent *a)
 {
     if (a->cfg_ifd < 0)
@@ -751,10 +664,8 @@ static bool config_events_pending(agent *a)
 
         for (char *p = buffer; p < buffer + n;) {
             const struct inotify_event *e = (const struct inotify_event *)(void *)p;
-            /* The watch is on a directory, which may hold other files -- a
-             * sink writing there must not look like a configuration change.
-             * "..data" is the symlink Kubernetes swaps to publish a new
-             * ConfigMap, and is the event that actually matters in a pod. */
+            /* The directory may hold other files. "..data" is the symlink
+             * Kubernetes swaps to publish a new ConfigMap. */
             if (e->len == 0 || strcmp(e->name, a->config_name) == 0 ||
                 strcmp(e->name, "..data") == 0)
                 touched = true;
@@ -772,11 +683,9 @@ static void on_config_event(void *ud, uint32_t events)
         schedule_reload(a);
 }
 
-/* The configuration file as a reload reads it. What is touched before the
- * read is in what it reads; what is touched during it or after may be the
- * rest of a file being written -- truncated, and then written, with the
- * debounce running out in between -- and the reload is tried again once the
- * writing settles: *again, and nullptr. */
+/* Loads the configuration for a reload. A change during the read may be a
+ * half-written file (truncated, then filled): then it returns nullptr with
+ * *again set and schedules the reload again. */
 static config *reload_load(agent *a, char *err, size_t errcap, bool *again)
 {
     /* A reload waiting out the debounce would read what this one reads. */
@@ -797,12 +706,8 @@ static config *reload_load(agent *a, char *err, size_t errcap, bool *again)
     return next;
 }
 
-/* Watches the *directory* holding the configuration file, not the file itself.
- * Kubernetes updates a mounted ConfigMap by writing a new directory and moving
- * the "..data" symlink over, so the file we opened is never modified in place
- * and a watch on it would never fire. A file nested in the ConfigMap is named
- * through a directory that is itself replaced, so the watch is on the mount,
- * where the swap happens (sandbox_lasting_dir). */
+/* Watches the directory where a ConfigMap's "..data" symlink is swapped
+ * (sandbox_lasting_dir), not the file, which is never modified in place. */
 static void setup_config_watch(agent *a)
 {
     a->cfg_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -849,8 +754,7 @@ static void setup_config_watch(agent *a)
     log_debug("config: watching %s for changes", dir);
 }
 
-/* Whether the configuration file is another than the one this process
- * started from: one changed, or put there, since it was read. */
+/* Whether the configuration file changed, or appeared, since it was read. */
 static bool config_moved_on(const agent *a)
 {
     return a->config_from_file ? config_file_differs(a->cfg, a->config_path)
@@ -877,17 +781,10 @@ static sink *make_sink(agent *a, const sink_config *sc)
     return nullptr;
 }
 
-/* Every file the agent tails is a descriptor, and input.max_open_files says
- * how many it may tail; every agent subscribed to a control plane is one,
- * and control_plane.max_subscribers says how many may be. The kernel has a
- * number of its own for the process, and a container runtime's default can
- * be the smaller. Asked for up front, as far as the hard limit goes, and
- * again by a reload that raises it -- and said, when that is not far enough,
- * because what happens otherwise is an open() or an accept() that fails on
- * the busiest day: a file that is then not read, an agent left without
- * metadata, and the positions file the next write of which needs a
- * descriptor too. The margin is for everything else: connections, the
- * positions file, the listeners, inotify. */
+/* Raises the soft RLIMIT_NOFILE, up to the hard limit, to the role's
+ * input.max_open_files or control_plane.max_subscribers plus OTHERS for
+ * everything else. Warns when that falls short, as open() or accept() would
+ * then fail on the busiest day. */
 static void want_descriptors(const config *c, bool control_plane)
 {
     enum { OTHERS = 256 };
@@ -916,9 +813,8 @@ static void want_descriptors(const config *c, bool control_plane)
                  n, (unsigned long long)rl.rlim_cur, room);
 }
 
-/* One lane of a sink that keeps several batches in flight, made when the load
- * wants it -- which may be days and several reloads after the sink was made
- * -- from the settings the sink was made with: see sink_lane. */
+/* Makes a lane of a multi-batch sink when load calls for one, possibly days
+ * and reloads later, from the settings the sink was made with (sink_lane). */
 static sink *make_lane(void *ud)
 {
     const sink_lane *of  = ud;
@@ -926,9 +822,8 @@ static sink *make_lane(void *ud)
     return make_sink(of->a, &one);
 }
 
-/* The sink for cfg->sinks[which]: the sink itself for one batch in flight,
- * and lanes of it in front for more, with *lane then what they are made
- * from. Nothing is left behind when it cannot be made. */
+/* Builds cfg->sinks[which]: a plain sink for one batch in flight, lanes for
+ * more, with *lane what they are made from. Leaves nothing on failure. */
 static sink *build_sink(agent *a, config *cfg, uint32_t which, sink_lane **lane)
 {
     const sink_config *sc = &cfg->sinks[which];
@@ -952,8 +847,8 @@ static sink *build_sink(agent *a, config *cfg, uint32_t which, sink_lane **lane)
     return s;
 }
 
-/* Tears a sink down -- what it still holds goes as s->leaving says -- and
- * lets go of what its lanes were made from. */
+/* Destroys a sink (what it holds goes as s->leaving says) and frees what its
+ * lanes were made from. */
 static void free_sink(sink *s, sink_lane *lane)
 {
     sink_destroy(s);
@@ -963,20 +858,15 @@ static void free_sink(sink *s, sink_lane *lane)
     }
 }
 
-/* Allowed, and worth saying once for each sink made: a file can have no more
- * than inflight_per_file lines unacknowledged, so that is the most of one
- * file that can be on its way to a sink. Many containers fill a sink's
- * batches between them; one that is alone in logging cannot, and is read at
- * this many lines for each round trip to the sink whatever the batch size and
- * the number in flight say. */
+/* Warns once per sink made when a lone file cannot fill its batches: a file
+ * has at most inflight_per_file lines unacknowledged, so a container logging
+ * alone is read that many lines per round trip, whatever the batch settings. */
 static void warn_inflight(const config *cfg, const sink_config *sc)
 {
-    /* Not of a sink that writes each record as it gets it: there is no batch
-     * for a file to fail to fill. */
+    /* Not for stdout, which writes each record and has no batch. */
     if (strcmp(sc->type, "stdout") == 0)
         return;
-    /* What a file is held to is the power of two at or above what was asked
-     * for: the count is kept in a ring. */
+    /* The limit is rounded up to a power of two: it is kept in a ring. */
     uint32_t allowed = 1;
     while (allowed < cfg->input.inflight_per_file)
         allowed <<= 1;
@@ -994,10 +884,9 @@ static void warn_inflight(const config *cfg, const sink_config *sc)
                  allowed / batch, sc->batches_in_flight);
 }
 
-/* Allowed too, and the server's to say: Loki takes 15 label names on a
- * stream unless its max_label_names_per_series says another number, and
- * refuses the whole push that holds a stream with more. A sink's labels,
- * label_fields, cluster and static_labels can come to 22. */
+/* Loki allows 15 label names per stream unless max_label_names_per_series is
+ * raised, and refuses a whole push holding a stream with more. A sink's
+ * labels, label_fields, cluster and static_labels can come to 22. */
 static constexpr uint32_t LOKI_STOCK_LABEL_NAMES = 15;
 
 static void warn_label_names(const sink_config *sc)
@@ -1032,10 +921,7 @@ static sink *active_sink_named(const agent *a, const char *name)
     return nullptr;
 }
 
-/* The gauges of each sink name: what the sink of that name holds, with what
- * the sinks a reload retired under it still hold -- one set of series, which
- * a replaced sink's batches, waiting out shutdown.drain_timeout on a
- * destination that will not take them, are part of (sink_sample_name). */
+/* Samples the gauges per sink name: active and retiring sinks together. */
 static void sample_sink_gauges(agent *a, uint64_t now)
 {
     sink *kin[CONFIG_MAX_SINKS];
@@ -1065,26 +951,16 @@ static void sample_sink_gauges(agent *a, uint64_t now)
 
 /* --------------------------------------------------------- sink reloads --
  *
- * A reload keeps a sink whose settings are the same in every respect
- * (config_sink_same), makes one that is added, and replaces one whose
- * settings changed by a sink made from the new ones. A sink removed or
- * replaced is not torn down with what it holds: it retires -- it is asked to
- * send what it has, at once and on every tick after, and it is driven like
- * any other sink until it holds nothing, when it is closed. A replaced sink
- * hands its queue to the sink that takes its place first, so the new
- * settings take everything not yet started on, and sends only the batches it
- * had in hand.
+ * A reload keeps an unchanged sink (config_sink_same), makes an added one,
+ * and replaces a changed one. A removed or replaced sink retires: it flushes
+ * every tick until empty, then closes. A replaced sink first hands its queue
+ * to its successor and sends only the batches in hand.
  *
  * A retiring sink whose destination takes nothing for shutdown.drain_timeout
- * is let go of: what it holds goes to the sink of its name, if there is one
- * and it has room, and the rest is settled and counted as dropped (removed).
- * Held for longer, a sink that is gone would hold back the files its records
- * came from -- each may have only so many records unacknowledged -- and so
- * every other sink's records from them.
- *
- * At shutdown a retiring sink is drained like the others and then abandons
- * what it still holds, like the others: the next start reads those lines
- * again and routes them by the configuration it has. */
+ * is let go: its records go to the active sink of its name if there is room,
+ * the rest are counted as dropped. Held longer, it would hold back its files
+ * (each has a cap on unacknowledged records) and every other sink with them.
+ * At shutdown it drains like the others; the rest is read again next start. */
 
 static void plan_free(sink_plan *p)
 {
@@ -1100,10 +976,8 @@ static void plan_free(sink_plan *p)
     p->logconfig = nullptr;
 }
 
-/* Whether the sandbox in force lets a sink made now use its files: the
- * trust anchors, credentials and headers it reads again whenever it needs
- * them, and the file a stdout sink appends to, which it opens now -- at
- * startup that happened before the sandbox was. */
+/* Whether the sandbox lets a new sink use its files: CA, credential and
+ * header files it rereads, and a stdout sink's output, opened now. */
 static bool sink_files_allowed(const agent *a, const sink_config *sc, char *err, size_t errcap)
 {
     if (!a->landlock)
@@ -1129,10 +1003,8 @@ static bool sink_files_allowed(const agent *a, const sink_config *sc, char *err,
     return true;
 }
 
-/* Whether a sink writes to a file the agent is reading: the feedback loop the
- * watcher refuses to start, which a file being tailed already has begun.
- * Both are open as this asks, and a number has one file for as long as that
- * file is open: the number says it without a birth. */
+/* Whether a sink writes to a file the agent tails, a feedback loop. Both are
+ * open, so device and inode identify the file without a birth time. */
 static bool writes_what_is_read(const agent *a, const sink *s)
 {
     int         fd = sink_local_fd(s);
@@ -1147,10 +1019,9 @@ static uint32_t rules_in(const route_table *t)
     return t ? t->count : 0;
 }
 
-/* Decides what a reload does to the sinks, and does everything about it that
- * can fail: binds the documents from the control plane under `next`, and
- * makes the sinks that are new. False, with why in err, refuses the reload;
- * plan_free() then gives back whatever was made. */
+/* Plans a reload's sinks and does everything that can fail: binds the control
+ * plane's documents under `next` and makes the new sinks. False, with the
+ * reason in err, refuses the reload; plan_free() frees what was made. */
 static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t errcap)
 {
     const config *cur = a->cfg;
@@ -1183,13 +1054,11 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
         if (p->from[j] < 0 && !sink_files_allowed(a, &next->sinks[j], err, errcap))
             return false;
 
-    /* The documents from the control plane name sinks, and were bound to the
-     * places those had in the configuration they were parsed under. One that
-     * does not bind under the new configuration may stay in force only
-     * while every sink keeps its place: otherwise its rules would route to
-     * whichever sink is where theirs was. An override is the operators' --
-     * one that drops a workload's logs, say -- so a reload under which it
-     * would stop applying is refused rather than taking it away. */
+    /* The control plane's documents name sinks by index. One that does not
+     * bind under `next` may stay active only while every sink keeps its
+     * index, or its rules would route to another sink. Overrides are the
+     * operators' (one may drop a workload's logs), so a reload that would
+     * break them is refused. */
     if (a->overlay) {
         p->overlay = config_overlay_parse(next, config_overlay_text(a->overlay),
                                           config_overlay_text_len(a->overlay), p->overlay_err,
@@ -1212,13 +1081,10 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
         }
     }
 
-    /* Room for the rules the documents add to the new configuration's, had
-     * now. Putting the configuration and the documents in force takes them
-     * one at a time, each in a table with the configured rules and the rest
-     * as they are then, and none of it may fail half way through for want of
-     * memory: the documents in force name sinks by places the reload may
-     * have moved. The larger of each document's before and after covers
-     * every table on the way. */
+    /* Reserve room now for the documents' rules: applying the configuration
+     * and documents builds one table per step, and none may fail midway, as
+     * the active documents name sinks by indexes the reload may move. The
+     * larger of each document's old and new count covers every step. */
     uint32_t lc_was = rules_in(config_logconfig_routes(a->logconfig));
     uint32_t lc_now = rules_in(config_logconfig_routes(p->logconfig));
     uint32_t ov_was = rules_in(config_overlay_routes(a->overlay));
@@ -1248,9 +1114,8 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
     return true;
 }
 
-/* Takes a sink out of service: what it holds it still delivers. `successor`
- * is the sink that took its place under its name, given what it had queued
- * now; nullptr for a sink that is removed. */
+/* Takes a sink out of service; it still delivers what it holds. `successor`,
+ * the new sink of its name, takes its queue; nullptr for a removed sink. */
 static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, const char *what)
 {
     a->retiring[a->retiring_count++] = (retiring_sink){
@@ -1270,8 +1135,8 @@ static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, con
     sink_request_flush(s);
 }
 
-/* Puts the plan in force: the sinks it keeps go to their places in the new
- * list, the ones it made take theirs, and the ones it does not keep retire. */
+/* Applies the plan: kept sinks move to their new indexes, made ones take
+ * theirs, and the rest retire. */
 static void commit_sinks(agent *a, const config *old, sink_plan *p)
 {
     const config *next = a->cfg;
@@ -1318,26 +1183,21 @@ static void commit_sinks(agent *a, const config *old, sink_plan *p)
     a->sink_count = next->sink_count;
 }
 
-/* Ends the retirement of the sink at `i`: torn down, with what it still
- * holds going as its `leaving` says. */
+/* Destroys retiring sink `i`; what it holds goes as its `leaving` says. */
 static void retired(agent *a, unsigned i)
 {
     retiring_sink r = a->retiring[i];
     memmove(&a->retiring[i], &a->retiring[i + 1],
             (a->retiring_count - i - 1) * sizeof(a->retiring[0]));
     a->retiring_count--;
-    /* Its series stay until they are swept, and say what it held last: a
-     * queue that is not there any more. */
+    /* Its series stay until swept; zeroed, they show the queue is gone. */
     if (!active_sink_named(a, r.s->name))
         sink_zero_gauges(r.s);
     free_sink(r.s, r.lane);
 }
 
-/* Drives the retiring sinks: see "sink reloads" above. Whether one has more
- * to do at once; `*due` is lowered to the time until the nearest letting go,
- * so that it happens when it is due and not when something else next wakes
- * the loop -- which for an idle agent is the sink's own retry, up to half a
- * minute away. */
+/* Drives the retiring sinks; returns whether one has more to do now. Lowers
+ * `*due` to the nearest let-go time, which may be before the next wakeup. */
 static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
 {
     bool more = false;
@@ -1352,19 +1212,13 @@ static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
             retired(a, i);
             continue;
         }
-        /* The clock runs while the destination takes nothing. A batch
-         * retried says it may not be, and so do documents held aside for a
-         * privilege -- but those go again beside everything else the sink
-         * sends, and while the rest is being taken the destination is
-         * taking: what this sink object counted as taken is what says so. */
+        /* The clock runs while nothing is taken, judged by the taken count:
+         * retries and held-aside documents go out with everything else. */
         uint64_t taken = sink_taken(r->s);
         bool     took  = taken != r->taken;
         r->taken       = taken;
-        /* Nor while the agent was not running -- stopped, frozen, given no
-         * CPU: it tried nothing then, and the destination may have come back
-         * at any point of it. Counted, the first turn after a freeze longer
-         * than drain_timeout let go of everything at once, without one try
-         * after it. */
+        /* Time the agent did not run (stopped, frozen, no CPU) does not count,
+         * or a long freeze would let go of everything without one try. */
         uint64_t stalled = loop_stalled_ms(a->loop);
         if (r->failing_ms && stalled > r->stalled_ms)
             r->failing_ms += stalled - r->stalled_ms;
@@ -1393,11 +1247,8 @@ static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
     return more;
 }
 
-/* The series of sinks that are gone, retired once they have been gone for
- * a few sweeps -- long enough for a scrape to see their last counts. Every
- * series with a sink label belongs to a sink object, which holds pointers to
- * them, so the names kept are those of every sink that exists, retiring or
- * not. */
+/* Series of gone sinks are removed after a few sweeps, so a scrape sees
+ * their last counts. Every existing sink's name is kept, retiring or not. */
 static constexpr unsigned SINK_SERIES_GRACE_SWEEPS = 5;
 
 static void sinks_sweep_series(agent *a)
@@ -1410,32 +1261,19 @@ static void sinks_sweep_series(agent *a)
     size_t gone = metrics_sweep(keys, 1, SINK_SERIES_GRACE_SWEEPS);
     if (gone)
         log_debug("metrics: %zu series of sinks that are gone retired", gone);
-    /* And of the peers those sinks, or a control plane no longer named,
-     * connected to. */
+    /* And of peers no sink or control plane connects to any more. */
     gone = conn_sweep_series(SINK_SERIES_GRACE_SWEEPS);
     if (gone)
         log_debug("metrics: %zu series of peers nothing connects to retired", gone);
 }
 
-/* ---------------------------------------------------------------- driver -- */
-
-/* Whichever of the two pod-metadata clients was built. They have the same
- * three entry points on purpose, so nothing above here has to care. */
-
 /* ---------------------------------------------------------------- overlay --
  *
- * Routing rules that arrive over the subscription rather than out of the
- * ConfigMap. Everything here exists because they arrive over a socket:
- * something has to decide what a document this agent cannot read means, and
- * what it should be running after a restart the control plane did not witness.
- */
+ * Routing rules pushed by the control plane: what to do with a document this
+ * agent cannot parse, and what to run after a restart it did not see. */
 
-/* Beside the checkpoint, because that is already the answer to "where does
- * this agent keep state across restarts": the volume is mounted, it is
- * writable, and it survives exactly the events an override has to survive.
- * Deriving it rather than configuring it keeps the two from being pointed at
- * different volumes, where the overrides would outlive the positions or the
- * other way round. */
+/* Beside the checkpoint, on the volume that keeps state across restarts;
+ * derived, not configured, so the two cannot be on different volumes. */
 static void overlay_path_from(agent *a)
 {
     a->overlay_path[0] = '\0';
@@ -1447,10 +1285,8 @@ static void overlay_path_from(agent *a)
         a->overlay_path[0] = '\0';
 }
 
-/* The line a remembered document starts with when the control plane stamped
- * it: the resourceVersion it was built from, which a replica behind another
- * is older than across a restart as much as across a reconnect. A YAML
- * comment, so the file is still the document to whatever reads it as one. */
+/* First line of a stamped saved document: its resourceVersion, so a lagging
+ * replica is seen as older after a restart too. A YAML comment. */
 static const char DOCUMENT_VERSION_LINE[] = "# resourceVersion ";
 static constexpr size_t DOCUMENT_VERSION_MAX = sizeof(DOCUMENT_VERSION_LINE) + 24;
 
@@ -1468,12 +1304,9 @@ static bool write_all(int fd, const char *p, size_t len)
     return true;
 }
 
-/* Written the way the checkpoint is: a temporary file, fsync'd, renamed over
- * the target. A crash halfway leaves the previous document intact rather than
- * a truncated one -- and a truncated override document is not a smaller set of
- * rules, it is a parse error, which on the next start means the agent runs on
- * the ConfigMap alone without anybody asking it to. A document stamped `rv`
- * says so on its first line. */
+/* Saves a document like the checkpoint (temporary file, fsync, rename), so a
+ * crash never leaves a truncated one that fails to parse at the next start.
+ * With `rv`, the first line records that version. */
 static bool document_remember(agent *a, const char *path, const char *what, const char *text,
                               size_t len, uint64_t rv)
 {
@@ -1512,10 +1345,9 @@ static bool document_remember(agent *a, const char *path, const char *what, cons
     return true;
 }
 
-/* A document that could not be written down -- a full disk, an I/O error --
- * is tried again, not left until the next one arrives: on a quiet cluster
- * that is never, and a restart would then take back an older document, or
- * none, as what this agent was last told. */
+/* A failed save (full disk, I/O error) is retried at the checkpoint interval,
+ * not when the next document arrives, which on a quiet cluster is never; a
+ * restart would then load an older document, or none. */
 static void document_unsaved(agent *a, bool *flag, bool saved)
 {
     *flag = !saved;
@@ -1523,8 +1355,7 @@ static void document_unsaved(agent *a, bool *flag, bool saved)
         a->docs_retry_ms = now_mono_ms() + a->cfg->checkpoint.interval_ms;
 }
 
-/* The version a remembered document starts with, taken off it: 0 when it has
- * none -- unstamped, or remembered by an agent that did not write one. */
+/* Strips the version line off a saved document and returns it; 0 if none. */
 static uint64_t document_version(buf *text)
 {
     size_t n = sizeof(DOCUMENT_VERSION_LINE) - 1;
@@ -1540,11 +1371,8 @@ static uint64_t document_version(buf *text)
     return rv;
 }
 
-/* Reads a remembered document back, bounded by the same ceiling its parser
- * enforces -- and, with `rv`, the version line it may start with, which is
- * taken off and returned there. False means unreadable -- distinct from
- * absent, which is simply "nothing was remembered" and returns an empty
- * buffer. */
+/* Reads a saved document, up to its parser's limit, with `rv` stripping its
+ * version line into *rv. False if unreadable; a missing file is empty. */
 static bool document_recall(agent *a, const char *path, const char *what, size_t max_bytes,
                             buf *out, uint64_t *rv)
 {
@@ -1562,10 +1390,8 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
         return e == ENOENT;
     }
 
-    /* Why it could not be taken back, said with what it is: the callers can
-     * only say that it was not. A file past what its document may be was
-     * never written so by this agent and is counted with the volume's
-     * failures; memory is not the volume's. */
+    /* Logged here, as callers only know it failed. Too large counts as a
+     * volume failure (this agent never wrote it so); no memory does not. */
     char chunk[4096];
     int  failed = 0; /* an errno, or -1 for too large, -2 for no memory */
     for (;;) {
@@ -1601,20 +1427,15 @@ static bool document_recall(agent *a, const char *path, const char *what, size_t
     return !failed;
 }
 
-/* Installs a document, or keeps the one already running, and says whether
- * this one is in force now.
- *
- * Refusing loudly and changing nothing is the only safe answer to a document
- * this build cannot parse: an agent that responded by dropping its overrides
- * would start shipping what an operator had told it not to, and would do it on
- * the strength of a message it could not read. */
+/* Applies a document and returns whether it is active now. One this build
+ * cannot parse is refused loudly and changes nothing: dropping the overrides
+ * would ship what an operator said not to. */
 static bool overlay_put_in_force(agent *a, const char *text, size_t len, bool remember,
                                  uint64_t rv)
 {
-    /* The whole document arrives on every subscription, so a flapping
-     * connection would otherwise re-parse and re-log on every retry. A later
-     * version of it is written down all the same: the same rules, stamped
-     * later, are what a replica behind is older than. */
+    /* The whole document arrives on every subscription: an unchanged one is
+     * not parsed or logged again. A newer version is still saved, since a
+     * lagging replica is older than that stamp. */
     if (a->overlay && config_overlay_text_len(a->overlay) == len &&
         memcmp(config_overlay_text(a->overlay), text, len) == 0) {
         if (remember && (rv != a->overlay_rv || a->overlay_unsaved)) {
@@ -1634,13 +1455,9 @@ static bool overlay_put_in_force(agent *a, const char *text, size_t len, bool re
         return false;
     }
 
-    /* Point the pipeline at the new table before releasing the old one. They
-     * are separate allocations and nothing runs between these two statements,
-     * but the order is the invariant and not the timing. Overrides that cannot
-     * be put in force leave the ones in force where they are, in the pipeline
-     * and here, so the gauges still describe what runs: the rules were
-     * understood and refused, which from anywhere else -- the control plane,
-     * the dashboard -- is exactly what it is. */
+    /* Point the pipeline at the new table before freeing the old one. Refused
+     * overrides leave the active ones in the pipeline and here, so the gauges
+     * describe what runs. */
     if (!pipeline_set_overlay(a->pipe, config_overlay_routes(next))) {
         log_error("overrides refused: no memory to put them in force (still running %u "
                   "rule(s))",
@@ -1660,8 +1477,7 @@ static bool overlay_put_in_force(agent *a, const char *text, size_t len, bool re
     else
         log_info("overrides: none; routing is the configured table alone");
 
-    /* An override can stop a file from being worth reading, or make it worth
-     * reading again; the scan is what acts on that. */
+    /* An override can change whether a file is worth reading: rescan. */
     if (a->watcher)
         watcher_scan(a->watcher);
 
@@ -1677,15 +1493,11 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
     return document_given(a, DOC_OVERRIDES, overlay_put_in_force(a, text, len, remember, rv));
 }
 
-/* What this agent was running when it last stopped.
- *
- * Applied before the first subscription, so a node that reboots while the
- * control plane is down comes back doing what it was told to do rather than
- * what the ConfigMap alone says -- which for a rule that stops a noisy
- * workload shipping would mean the outage silently turns the flood back on.
- * The control plane's first frame replaces this unless it is older (see
- * docguard.h). Returns the version of what is in force now, for the guard to
- * start from: 0 when nothing was recalled into force, or it carried none. */
+/* Applies the overrides the last run saved, before the first subscription,
+ * so a node rebooting while the control plane is down keeps its rules (say,
+ * a muted noisy workload) instead of the ConfigMap's. The first frame
+ * replaces them unless older (docguard.h). Returns the active version for
+ * the guard: 0 if nothing was applied or it had none. */
 static uint64_t overlay_recall(agent *a)
 {
     if (!a->overlay_path[0])
@@ -1699,8 +1511,7 @@ static uint64_t overlay_recall(agent *a)
         buf_free(&text);
         return 0;
     }
-    /* Empty is a document too -- "nothing is overridden any more" -- and in
-     * force as soon as there is nothing to apply. */
+    /* Empty is a document too: nothing is overridden, nothing to apply. */
     if (text.len) {
         log_info("overrides: recalling %zu byte(s) from %s", text.len, a->overlay_path);
         if (!overlay_apply(a, text.p, text.len, false, rv))
@@ -1717,9 +1528,7 @@ static bool on_override_pushed(void *ud, const char *text, size_t len, uint64_t 
     return overlay_apply(ud, text, len, true, rv);
 }
 
-/* The LogConfig document's lifecycle: each function the twin of an overlay
- * one, sharing the remember/recall plumbing and diverging only in what a
- * successful install touches. */
+/* The LogConfig document mirrors the overlay, sharing its save and recall. */
 static void logconfig_path_from(agent *a)
 {
     a->logconfig_path[0] = '\0';
@@ -1731,11 +1540,8 @@ static void logconfig_path_from(agent *a)
         a->logconfig_path[0] = '\0';
 }
 
-/* The gauges of the LogConfig document in force -- nullptr for none -- and
- * what it leaves out and holds, said. Said for each document that leaves
- * something out, since documents change when resources do and the reason is
- * in the resource -- and when a reload changes the sinks, which changes what
- * a document can route to. */
+/* Sets the gauges of the active LogConfig document (nullptr for none) and
+ * logs what it holds and leaves out, which resources and reloads change. */
 static void logconfig_said(agent *a, const config_logconfig *doc)
 {
     if (!doc) {
@@ -1788,9 +1594,8 @@ static void logconfig_said(agent *a, const config_logconfig *doc)
         log_info("app config: none; the LogConfig document is empty");
 }
 
-/* The documents plan_sinks() bound under the configuration a reload put in
- * force. One that did not bind stays as it was: plan_sinks() let that through
- * only while every sink kept its place, so it still routes as it did. */
+/* Applies the documents plan_sinks() bound under the reloaded configuration.
+ * One that did not bind stays: every sink kept its index (plan_sinks()). */
 static void install_documents_bound(agent *a, sink_plan *p);
 
 static void install_documents(agent *a, sink_plan *p)
@@ -1801,10 +1606,8 @@ static void install_documents(agent *a, sink_plan *p)
 
 static void install_documents_bound(agent *a, sink_plan *p)
 {
-    /* plan_sinks() had the room for both, so neither can be refused below
-     * for want of it. Were one refused all the same, it would be handled as
-     * the LogConfig document is: the one in force stays while every sink
-     * kept its place, and goes out of force otherwise. */
+    /* Room was reserved by plan_sinks(). If one still fails, the active one
+     * stays while every sink kept its index, and is removed otherwise. */
     if (p->overlay) {
         if (pipeline_set_overlay(a->pipe, config_overlay_routes(p->overlay))) {
             config_overlay_free(a->overlay);
@@ -1842,9 +1645,8 @@ static void install_documents_bound(agent *a, sink_plan *p)
                   "configuration");
         metric_inc(a->m.logconfig_errors);
         if (!p->same_places) {
-            /* The one in force names sinks by places they no longer have.
-             * Out of force until the control plane sends the document again,
-             * which the new subscription the changed sinks make has it do. */
+            /* It names sinks by stale indexes. Removed until the control
+             * plane resends it on the subscription the sink change makes. */
             (void)pipeline_set_logconfig(a->pipe, nullptr);
             config_logconfig_free(a->logconfig);
             a->logconfig = nullptr;
@@ -1881,10 +1683,8 @@ static bool logconfig_put_in_force(agent *a, const char *text, size_t len, bool 
         return false;
     }
 
-    /* New table in force before the old document is released, exactly as the
-     * overlay does it: the order is the invariant. A document that cannot be
-     * put in force leaves the previous one where it is, in the pipeline and
-     * here, so the gauges still describe what runs. */
+    /* New table first, then free the old document, as for the overlay. A
+     * document that cannot be applied leaves the previous one in place. */
     if (!pipeline_set_logconfig(a->pipe, next)) {
         log_error("app config: the LogConfig document could not be put in force; keeping "
                   "the previous one");
@@ -1897,8 +1697,7 @@ static bool logconfig_put_in_force(agent *a, const char *text, size_t len, bool 
     logconfig_said(a, next);
     documents_identified(a);
 
-    /* A changed document can flip whether a live file is worth reading;
-     * without this the flip waits for the next periodic scan. */
+    /* A changed document can change whether a live file is worth reading. */
     if (a->watcher)
         watcher_scan(a->watcher);
 
@@ -1954,9 +1753,7 @@ static podcache *podsrc_cache(const agent *a)
 }
 
 /* Whether a deleted pod's files are still read: one is open, or its log
- * directory is still on disk -- where a file waiting for its pod's metadata
- * is, or one not yet scanned, or all of them while the agent waits for its
- * first pod list with the pods it wrote down recalled. */
+ * directory exists (files deferred, not yet scanned, or not yet opened). */
 static bool pod_files_read(void *ud, const char *namespace_, const char *name, const char *uid)
 {
     const agent *a = ud;
@@ -1981,9 +1778,8 @@ static void pods_path_from(agent *a)
         a->pods_path[0] = '\0';
 }
 
-/* Written whenever the cache changed, at most once a PODS_SAVE_MIN_MS: what a
- * crash costs is the pods that arrived in the last second, and only if one of
- * them is deleted before the agent is back. */
+/* Saves the cache at most once a PODS_SAVE_MIN_MS after a change: a crash
+ * loses at most a second of new pods, which matters only if one is deleted. */
 static void pods_remember(agent *a, uint64_t now)
 {
     podcache *pc = podsrc_cache(a);
@@ -2003,16 +1799,15 @@ static void pods_remember(agent *a, uint64_t now)
         log_warn("pod metadata: out of memory writing it down; a pod deleted across a "
                  "restart may be unknown for the rest of its files");
     buf_free(&text);
-    /* Written, or tried again at the checkpoint's interval: a generation
-     * marked saved that was not would wait for the next change of a pod,
-     * which on a quiet node does not come. */
+    /* Mark saved only if it was, else retry at the checkpoint interval: on a
+     * quiet node the next pod change may never come. */
     if (saved)
         a->pods_gen_saved = gen;
     else
         a->pods_retry_ms = now + a->cfg->checkpoint.interval_ms;
 }
 
-/* The documents in force whose writing down failed, written again. */
+/* Retries saving the active documents whose save failed. */
 static void documents_retry(agent *a, uint64_t now)
 {
     if ((!a->overlay_unsaved && !a->logconfig_unsaved) || now < a->docs_retry_ms)
@@ -2031,9 +1826,8 @@ static void documents_retry(agent *a, uint64_t now)
                                config_logconfig_document_len(a->logconfig), a->logconfig_rv);
 }
 
-/* What the agent knew of its node's pods when it last ran, taken back as
- * deleted pods before the first list: each one the list still has is a pod
- * again, and the rest are kept while their files are read. */
+/* Loads the pods the last run knew as deleted pods, before the first list:
+ * listed ones become pods again, the rest stay while their files are read. */
 static void pods_recall(agent *a)
 {
     podcache *pc = podsrc_cache(a);
@@ -2082,9 +1876,8 @@ static void nsw_set_synced(void *ud)
     podcache_namespace_set_synced(ud);
 }
 
-/* The watch of the cluster's namespaces, into the cache `pods` fills: what
- * enrich.kubernetes.namespaces asks of the one process that talks to the
- * apiserver -- an agent on its own, or the control plane for all of them. */
+/* Watches the namespaces into the pod cache, in whichever process talks to
+ * the apiserver (enrich.kubernetes.namespaces). */
 static k8s *namespaces_watch_new(agent *a)
 {
     const k8s_object_sink into = {
@@ -2164,8 +1957,8 @@ static bool podsrc_ready(const agent *a)
     return false;
 }
 
-/* Reads a mounted secret. Trailing newline stripped, because every way of
- * putting one in a file adds one and no bearer token ever ends in one. */
+/* Reads a mounted secret: its first line, cut as token_file_read() cuts it at
+ * run time, so what is checked at startup is what is used. */
 static bool read_secret(const char *path, char *out, size_t cap)
 {
     FILE *f = fopen(path, "re");
@@ -2178,13 +1971,10 @@ static bool read_secret(const char *path, char *out, size_t cap)
     fclose(f);
     out[n] = '\0';
     if (more) {
-        /* Sent cut short it is a wrong credential whose rejection advises
-         * checking one that is right. */
+        /* Truncated, it would fail as if the right secret were wrong. */
         log_error("%s is longer than the %zu bytes a secret may be", path, cap - 1);
         return false;
     }
-    /* The first line, cut as token_file_read() cuts it when the file is
-     * read again at run time: what is checked at startup is what is used. */
     char *br = strpbrk(out, "\r\n");
     if (br)
         *br = '\0';
@@ -2197,18 +1987,16 @@ static bool read_secret(const char *path, char *out, size_t cap)
 
 static void on_agents_config(void *ud);
 
-/* Control-plane mode: no files, no sinks, no queue. One apiserver watch and a
- * fan-out, both driven from here for the same reason the agent's is. */
+/* The control plane's work function: drives its watches and stores, as
+ * agent_work() drives the pod source. */
 static bool cp_work(void *ud)
 {
     agent   *a   = ud;
     uint64_t now = loop_now_ms(a->loop);
     uint64_t w;
-    /* The pods and the namespaces are listed once the agents' ConfigMap has
-     * been read, or has refused to be: what is kept of a pod with more than
-     * fit is what the agents read of it, and a list begun before that is
-     * known stores every pod by this file's names, is served to the agents
-     * as it is, and is thrown away for a second one. */
+    /* Hold the pod and namespace lists until the agents' ConfigMap is read or
+     * known unreadable: a pod keeps first the names the agents read, and an
+     * earlier list would keep this file's names and be served so. */
     bool     held = a->agent_cfg && !cpstore_answered(a->agent_cfg);
     uint64_t next = held ? 100 : k8s_tick(a->k8s, now);
     if (!held && a->ns_watch && (w = k8s_tick(a->ns_watch, now)) < next)
@@ -2241,22 +2029,19 @@ static bool is_ready(void *ud);
 static bool is_live(void *ud);
 static void sample_gauges(void *ud);
 
-/* The resolver's thread, started where the sandbox lets one be started and
- * holds it to its rules. */
+/* Starts the resolver's thread where the sandbox allows it, under its rules. */
 static void start_resolver(void *ud)
 {
     agent *a = ud;
     (void)conn_resolver_start(a->loop);
 }
 
-/* Once every socket the agent listens on is bound and every file only the
- * startup reads has been read: what is left is what the policy allows. For
- * an agent, before the wait for the first pod list; for a control plane,
- * before its loop runs. */
+/* Called once every listener is bound and every startup-only file read: what
+ * remains is what the policy allows. An agent enters before waiting for the
+ * first pod list, a control plane before its loop runs. */
 static bool enter_sandbox(agent *a)
 {
-    /* Read lazily by the C library on the first conversion, so made here:
-     * the zone file is not on the policy. */
+    /* libc reads the zone file lazily, and the policy lacks it: read it now. */
     time_t    now = time(nullptr);
     struct tm tm;
     (void)localtime_r(&now, &tm);
@@ -2275,9 +2060,7 @@ static bool enter_sandbox(agent *a)
     sandbox_describe(&r, what, sizeof(what));
     log_info("sandbox: %s", what);
 
-    /* The same, for whoever asks a fleet rather than one pod's first lines:
-     * which layers each process is in and, of one it is not in, whether
-     * that was chosen or is what the node had to offer. */
+    /* As a metric too: each layer active, off, or unavailable on the node. */
     metric_family *info = metrics_definev(
         "logagent_sandbox_info", METRIC_GAUGE,
         "The state of each layer of the process sandbox, always 1. `in_force`: active. `off`: "
@@ -2302,11 +2085,8 @@ static bool enter_sandbox(agent *a)
     return true;
 }
 
-/* The two rules that are about which role the binary was started in rather
- * than about the file, so config_load cannot know them. Shared between the
- * check that -t runs and the one startup runs, because a check that does not
- * cover what startup refuses is a check that says yes to a deployment that
- * will not come up. */
+/* Rules about the role the binary started in, which config_load cannot know.
+ * Shared by -t and startup, so -t never approves what startup refuses. */
 static bool control_plane_config_ok(const config *c, char *err, size_t cap)
 {
     if (!c->enrich.kubernetes) {
@@ -2323,13 +2103,10 @@ static bool control_plane_config_ok(const config *c, char *err, size_t cap)
     return true;
 }
 
-/* The agents name their sinks by the annotation their own configuration
- * names, and a pod with more annotations than fit keeps that one before any
- * other only if it is the one kept here: what an agent knows of a pod is what
- * this control plane sent it. So the names kept first are the agents' --
- * every label and annotation their configuration reads by name -- taken
- * from their ConfigMap, and this file's own only where that cannot be read.
- * Told of every change to the document, in the turn that reads it. */
+/* The names a pod keeps first are the agents': every label and annotation
+ * their configuration reads by name, as an agent knows a pod only from what
+ * this control plane sends. Taken from the agents' ConfigMap, else from this
+ * file. Called on every change to it. */
 static void on_agents_config(void *ud)
 {
     agent      *a    = ud;
@@ -2347,10 +2124,8 @@ static void on_agents_config(void *ud)
                  err);
         return;
     }
-    /* An agent told of its pods by this control plane knows a namespace's
-     * labels from it alone, and one whose rules ask about them holds what
-     * they decide about unread until it is told: for ever, when nothing
-     * here watches the namespaces. Neither side's log would say why. */
+    /* Agents learn namespace labels only from here; unwatched, files decided
+     * by rules on them wait unread for ever, and neither log says why. */
     if (ac->enrich.namespaces && ac->enrich.source == POD_SOURCE_CONTROL_PLANE &&
         !a->cfg->enrich.namespaces)
         log_warn("control plane: the agents' configuration asks about the labels of "
@@ -2362,7 +2137,7 @@ static void on_agents_config(void *ud)
     const char *keys = ac->enrich.keep_first;
     if (tell_keep_first(a, keys)) {
         if (keys && *keys) {
-            /* One a line, and said on one. */
+            /* One per line; logged on one. */
             char said[1024];
             str_copy(said, sizeof(said), keys);
             for (char *p = said; *p; p++)
@@ -2380,8 +2155,7 @@ static void on_agents_config(void *ud)
 }
 
 /* The control plane: one cluster-wide apiserver watch, and a listener that
- * hands each agent the slice for its own node. No files, no sinks, no queue,
- * no checkpoint -- it never reads a log. */
+ * hands each agent the slice for its own node. It never reads a log. */
 static int run_control_plane(agent *a)
 {
     want_descriptors(a->cfg, true);
@@ -2415,19 +2189,14 @@ static int run_control_plane(agent *a)
         !read_secret(a->cfg->control_plane.token_file, token, sizeof(token)))
         return 1;
 
-    /* The override store, if this deployment has one. Its namespace is our
-     * own: a control plane that could write a ConfigMap anywhere in the
-     * cluster would be a far larger grant than reading pods, and the whole
-     * point of the component is that it holds fewer permissions in more
-     * places, not more. */
+    /* The override ConfigMap, if configured, in our own namespace. */
     const char *ns = getenv("POD_NAMESPACE");
     if (!a->cfg->control_plane.overrides.configmap ||
         !*a->cfg->control_plane.overrides.configmap) {
         log_info("control plane: no override ConfigMap configured; the fleet routes by each "
                  "agent's own configuration alone");
     } else if (!ns || !*ns) {
-        /* Not fatal: the fan-out is the job, and refusing to start would take
-         * pod metadata away from every node. */
+        /* Not fatal: stopping would take pod metadata from every node. */
         log_warn("control plane: $POD_NAMESPACE is not set, so the override ConfigMap cannot "
                  "be read; agents keep the overrides they have. Set it from the Downward API.");
     } else {
@@ -2447,9 +2216,8 @@ static int run_control_plane(agent *a)
             return 1;
     }
 
-    /* Read-only, and not on the readiness path: the page showing an empty
-     * configured-rule list is a worse page, not a wrong fleet, so a control
-     * plane that cannot read this still does its job. */
+    /* Not on the readiness path: a control plane that cannot read it still
+     * serves, keeping this file's names first (on_agents_config). */
     if (ns && *ns && a->cfg->control_plane.agent_config.configmap &&
         *a->cfg->control_plane.agent_config.configmap) {
         cpstore_config acfg = {
@@ -2469,10 +2237,8 @@ static int run_control_plane(agent *a)
         cpstore_set_observer(a->agent_cfg, on_agents_config, a);
     }
 
-    /* The LogConfig resources: a second watcher, feeding the store that
-     * compiles them. Skipped without $POD_NAMESPACE for the same reason the
-     * overrides are -- the tiering is meaningless without knowing which
-     * namespace means "cluster-wide". */
+    /* The LogConfig resources: a second watch feeding the store. Skipped
+     * without $POD_NAMESPACE, which marks the cluster-wide tier. */
     if (!a->cfg->control_plane.logconfigs.enabled) {
         log_info("control plane: logconfigs are disabled; teams configure nothing");
     } else if (!ns || !*ns) {
@@ -2532,12 +2298,9 @@ static int run_control_plane(agent *a)
                 metrics_define("logagent_cp_logconfig_stale_seconds", METRIC_GAUGE,
                                "Seconds since the apiserver last confirmed the LogConfigs.",
                                nullptr), nullptr),
-            /* LogConfigs are small; a response nearing this is not a list of
-             * them, it is a problem. */
+            /* LogConfigs are small; a response near this is a problem. */
             .max_response_bytes = 8u * 1024u * 1024u,
-            /* The CRD may simply not be installed. That is a working cluster,
-             * and readiness must not be held hostage by a feature it does not
-             * have. */
+            /* The CRD may not be installed; readiness must not wait on it. */
             .absent_ok = true,
         };
         if (!(a->lc_watch = k8s_new(a->loop, &lck)))
@@ -2599,39 +2362,28 @@ static bool agent_work(void *ud)
 
     phase_switch(PHASE_METADATA);
     uint64_t now = loop_now_ms(a->loop);
-    /* Whichever pod-metadata client exists is driven from here rather than
-     * from a timer of its own: it has to make progress even when no logs are
-     * moving, and the work function is the one thing that always runs. Its
-     * next deadline bounds the loop's sleep, or a reconnect due in 250ms
-     * would wait for unrelated I/O to wake the loop. */
+    /* The pod source is driven here, as the work function always runs; its
+     * next deadline bounds the loop's sleep, or a due reconnect would wait. */
     uint64_t next = podsrc_tick(a, now);
     if (next == 0)
         more = true;
     pods_remember(a, now);
     documents_retry(a, now);
 
-    /* A file held back by a label filter is reconsidered only on a full tree
-     * scan, so the answer it was waiting for could sit in the cache for a
-     * whole input.scan_interval before anything looked. Nothing told the
-     * watcher that metadata had arrived. Now something does.
-     *
-     * Both guards matter. Deferred files are the rare case -- almost every
-     * cluster has none -- and watcher_scan() stats every file and is quadratic
-     * in the number of open ones, so poking on every cache change would be a
-     * scan storm paid for by everybody to help nobody. And the interval floor
-     * keeps a busy cluster's churn from turning into a rescan per iteration. */
+    /* A file held back by a label filter is reconsidered only on a scan:
+     * rescan when pod metadata changes, not after input.scan_interval. Only
+     * with files deferred (rare), at most once a META_POKE_MIN_MS, since
+     * watcher_scan() stats every file and is quadratic in open files. */
     if (a->watcher && watcher_deferred_count(a->watcher) > 0) {
         uint32_t gen = a->meta.generation ? a->meta.generation(a->meta.ud) : 0;
-        /* So does the control plane's word on its documents: a file that
-         * waited for it is decided once it comes. */
+        /* Also when the control plane's documents become final. */
         bool settled = documents_settled(a);
         if ((gen != a->meta_gen_seen || settled != a->settled_seen) &&
             now - a->meta_poke_ms >= META_POKE_MIN_MS) {
             a->meta_gen_seen = gen;
             a->settled_seen  = settled;
             a->meta_poke_ms  = now;
-            /* Quadratic in the number of open files, and on its own timer for
-             * that reason. Worth being able to see on its own. */
+            /* Quadratic in open files: its own phase, to show it apart. */
             phase_switch(PHASE_SCAN);
             watcher_scan(a->watcher);
         }
@@ -2648,19 +2400,11 @@ static bool agent_work(void *ud)
     if (next)
         loop_timer_set(a->loop, a->tick_bound, next);
 
-    /* A source that stopped because its in-flight ring was full is unblocked
-     * by records being released, and the loop above has just released some --
-     * in this same turn, after the watcher ran. Without this the loop sleeps
-     * until the next timer with the ring already empty again, so throughput
-     * becomes (ring size) x (timer wake-ups per second) rather than anything
-     * to do with how fast the machine is. The fastest timer in the loop is
-     * the watcher's tick at 250ms, so that is one file's allowance every
-     * 250ms -- a small part of what the same build does once it is allowed
-     * to keep going.
-     *
-     * Conditioned on records actually being released, so a sink that is
-     * genuinely stuck -- a Loki that is down, a batch waiting on an ack --
-     * still lets the loop sleep instead of spinning a core on it. */
+    /* A source stopped by a full in-flight ring is unblocked by released
+     * records, which the sinks just released after the watcher ran. Without
+     * another turn the loop sleeps until the next timer, and throughput is
+     * ring size times timer wakeups. Only when records were released, so a
+     * stuck sink still lets the loop sleep. */
     if (!more && record_live_count() < live_before && watcher_blocked(a->watcher))
         more = true;
 
@@ -2669,10 +2413,8 @@ static bool agent_work(void *ud)
 
 /* --------------------------------------------------------------- gauges -- */
 
-/* The pseudo-files the gauges read, opened once at startup and read from
- * offset zero on every scrape, which has the kernel produce them afresh.
- * Nothing under /proc or /sys is on the sandbox's policy. -1 where a file is
- * not there to open: cgroup v1, or no /proc. */
+/* The gauges' pseudo-files, opened at startup as the sandbox policy lacks
+ * /proc and /sys. -1 where absent: cgroup v1, or no /proc. */
 static struct {
     int statm;
     int memory_current;
@@ -2728,13 +2470,9 @@ static uint64_t read_rss_bytes(void)
     return (uint64_t)pages * (uint64_t)page;
 }
 
-/* What the kubelet charges this container: cgroup v2 usage minus the file
- * pages the kernel could reclaim -- the same arithmetic cAdvisor performs
- * for container_memory_working_set_bytes, which is what kubectl top, k9s
- * and the OOM killer reason about. It is not the resident-set gauge above:
- * RSS counts every page mapped into the process, including binary text and
- * shared libraries whose page-cache charge landed on whichever cgroup
- * faulted them first. Zero where cgroup v2 accounting is not visible. */
+/* What the kubelet charges this container: cgroup v2 usage minus inactive
+ * file pages, as cAdvisor computes container_memory_working_set_bytes. Not
+ * RSS, which counts shared libraries too. Zero without cgroup v2. */
 static uint64_t read_working_set_bytes(void)
 {
     char tmp[8192];
@@ -2763,10 +2501,8 @@ static uint64_t read_working_set_bytes(void)
 static void sample_gauges(void *ud)
 {
     agent *a = ud;
-    /* Monotonic, like every other elapsed time in the tree. Subtracting two
-     * CLOCK_REALTIME stamps means an NTP correction or a VM resuming from a
-     * snapshot can make `now` earlier than the start, and the unsigned
-     * difference then wraps to about 584 years of uptime. */
+    /* Monotonic: with CLOCK_REALTIME an NTP step or a VM resume can put now
+     * before the start, and the unsigned difference wraps. */
     metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
     metric_set(a->m.loop_timers, loop_timers_held(a->loop));
@@ -2795,8 +2531,7 @@ static void sample_gauges(void *ud)
         metric_set(a->m.faults[0], ru.minor_faults);
         metric_set(a->m.faults[1], ru.major_faults);
     }
-    /* A read that fails leaves the counters where they were: back at zero
-     * they would read as the container having started again. */
+    /* A failed read keeps the counters; zeros would look like a restart. */
     char             cpu_stat[2048];
     cpustat_throttle throttle;
     if (read_small(g_gauge_fd.cpu_stat, cpu_stat, sizeof(cpu_stat)) > 0 &&
@@ -2813,10 +2548,7 @@ static void sample_gauges(void *ud)
 
     memstat_counts mc;
     memstat_read(&mc);
-    /* malloc and calloc together, because which one was called is not a
-     * question anybody asks of a running agent. Resizes are kept apart,
-     * because they are what makes allocate minus free a count of the blocks
-     * held right now rather than a number that only ever grows. */
+    /* Resizes apart, so allocate minus free counts the blocks held. */
     metric_set(a->m.alloc_calls, mc.mallocs + mc.callocs);
     metric_set(a->m.alloc_frees, mc.frees);
     metric_set(a->m.alloc_resizes, mc.reallocs);
@@ -2828,29 +2560,18 @@ static void sample_gauges(void *ud)
     metric_set(a->m.heap_free, mh.heap_free);
     metric_set(a->m.heap_mmapped, mh.mmapped);
     metric_set(a->m.heap_releasable, mh.releasable);
-    /* There is no watcher in control-plane mode: it reads no logs. Everything
-     * above still applies -- it has memory, an uptime and a log of its own, and
-     * the file count is the watcher's own logagent_files_open, which does not
-     * exist when there is no watcher to register it. */
+    /* A control plane has no watcher; everything above applies to it too. */
     sample_sink_gauges(a, loop_now_ms(a->loop));
     if (a->watcher)
         watcher_sample_gauges(a->watcher);
 
 }
 
-/* A drained backlog is handed back soon rather than at the minute. The
- * records a sink outage held are freed in one burst when the sink recovers,
- * and the pages under them would otherwise sit resident until the next
- * housekeeping trim -- which is exactly the minute in which someone watches
- * the graph to see whether the memory comes back. A megabyte of records held
- * and then next to none is the signature of that burst; the spacing keeps a
- * busy sink that legitimately cycles what it holds from paying for a trim at
- * every look.
- *
- * Every record there is, wherever it is held: a queue is a batch deep and
- * most of what an outage holds is in the hands of the sinks. Looked at on the
- * checkpoint timer, which runs whatever is read. Glibc only, like the trim:
- * musl returns memory on its own. */
+/* Returns memory soon after a backlog drains, not at the minute's trim: a
+ * recovered sink frees an outage's records in one burst. Over 1 MiB of live
+ * records, then under 64 KiB, marks that burst; trims are 30 s apart at
+ * least, so a busy sink does not trim at every check. Run on the checkpoint
+ * timer. glibc only: musl returns memory on its own. */
 static void trim_after_drain(agent *a)
 {
 #if defined(__GLIBC__)
@@ -2871,19 +2592,10 @@ static void trim_after_drain(agent *a)
 #endif
 }
 
-/* The control plane's share of what on_checkpoint_timer() does for the agent.
- *
- * It has no checkpoint and no files, so it never had that timer -- and so it
- * never trimmed, which is the whole reason this exists. Its allocation shape
- * makes that expensive: every resync parses a cluster-wide pod list into an
- * arena, which is megabytes of 64 KB blocks, all of them under the mmap
- * threshold and so all of them from the brk heap. arena_free() hands them back
- * to malloc and malloc keeps the pages, so the resting footprint was the high
- * water mark of the largest list it had ever parsed.
- *
- * A minute, matching the agent, and for the same reason: it walks the free
- * chunks, and there is nothing to gain from doing it more often than the thing
- * that produces the garbage. */
+/* The control plane's trim; it has no on_checkpoint_timer(). Each resync
+ * parses a cluster-wide pod list into 64 KB arena blocks, below the mmap
+ * threshold; arena_free() hands them to malloc, which keeps the pages, so
+ * untrimmed the footprint stays at the largest list. Once a minute. */
 static void on_cp_housekeeping(void *ud)
 {
     (void)ud;
@@ -2892,12 +2604,9 @@ static void on_cp_housekeeping(void *ud)
 #endif
 }
 
-/* The time between the housekeeping passes of on_checkpoint_timer(): a
- * minute. LOGAGENT_TEST_HOUSEKEEPING_MS shortens it, and exists for the
- * integration tests alone: what the pass does in a live agent -- with files
- * open, after a reload -- is otherwise reached by no test that ends in
- * seconds. It can only shorten the period, which stats every position more
- * often, and the agent warns in its log whenever it is set. */
+/* The housekeeping period of on_checkpoint_timer(): a minute.
+ * LOGAGENT_TEST_HOUSEKEEPING_MS shortens it for integration tests only; the
+ * agent logs a warning whenever it is set. */
 static uint64_t housekeeping_period(void)
 {
     static constexpr uint64_t MINUTE = 60000;
@@ -2922,19 +2631,14 @@ static void on_checkpoint_timer(void *ud)
 {
     agent *a = ud;
 
-    /* The deleted pods whose files are done with: nothing in the cache
-     * happens then to let them go (podcache_reap). Nothing to do while none
-     * is kept. */
+    /* Reap deleted pods whose files are done; nothing else triggers it. */
     podcache *pc = podsrc_cache(a);
     if (pc)
         podcache_reap(pc);
 
-    /* Collect positions whose file is gone, from time to time rather than only
-     * at startup. Every rotated-away file leaves an entry behind, so on a node
-     * that rotates often the position file grows without bound and every flush
-     * rewrites and fsyncs all of it. Once a minute (housekeeping_period()) is
-     * often enough: the cost is one stat() per remembered position and nothing
-     * is lost by being late. */
+    /* Drop positions whose file is gone, or the position file grows with
+     * every rotation and every flush rewrites it. Once a minute is enough:
+     * it costs a stat() per position. */
     if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= a->housekeeping_ms) {
         a->checkpoint_ticks = 0;
         checkpoint_gc(a->cp, a->cfg->input.pods_dir);
@@ -2942,30 +2646,10 @@ static void on_checkpoint_timer(void *ud)
         sinks_sweep_series(a);
 
 #if defined(__GLIBC__)
-        /* And give the allocator's free pages back while we are here.
-         *
-         * free() returns memory to malloc, not to the kernel. The agent's
-         * allocation pattern is the one that shows this up worst: a record per
-         * line, sized by the line, allocated and freed a few thousand times a
-         * second, plus sink batch buffers that are released after every push.
-         * The freed chunks are reused, so the heap stops growing -- but the
-         * pages under them stay resident, and RSS settles at the high-water
-         * mark of a busy minute rather than at the working set.
-         *
-         * It compounds with a glibc detail: freeing a large mmap'd block raises
-         * the dynamic mmap threshold to that size, so the *next* batch buffer
-         * comes from the brk heap instead, where free() cannot return it at all.
-         * Measured on a node at 4000 lines/s: trimming the batch buffers moved
-         * 3.1 MB out of mmap and 2 MB of it reappeared as heap.
-         *
-         * malloc_trim releases the free pages inside the heap with
-         * MADV_DONTNEED, which is the only thing that actually hands them back.
-         * Once a minute, next to the other housekeeping: it walks the free
-         * chunks, so it is not free, and there is nothing to gain from doing it
-         * at the rate the records themselves churn.
-         *
-         * glibc only. musl -- which is what `make static` cross-builds against
-         * -- has no malloc_trim, and returns memory to the kernel on its own. */
+        /* free() returns memory to malloc, not the kernel, so RSS would stay
+         * at a busy minute's high-water mark. malloc_trim releases free heap
+         * pages; it walks the free chunks, so only once a minute. musl, for
+         * `make static`, returns memory on its own. */
         malloc_trim(0);
 #endif
     }
@@ -2975,27 +2659,17 @@ static void on_checkpoint_timer(void *ud)
     watcher_checkpoint(a->watcher);
 }
 
-/* /healthz, which is not /readyz.
- *
- * Not ready takes a replica out of the Service and leaves it running; not
- * healthy has the kubelet replace it. So the only thing that belongs here is
- * a state a restart actually escapes -- and there is exactly one: a control
- * plane whose network namespace can no longer reach the apiserver while every
- * other pod on the same node still can. It has been watched happening: two
- * independent clients in the process timing out on connect to the Service VIP,
- * a fresh pod on the same node reaching it in under a millisecond, and a
- * restart curing it every time because the new pod gets a new address.
- *
- * Off unless control_plane.restart_when_stale says otherwise; see the comment
- * on the setting for why that default is the careful answer and not the timid
- * one. */
+/* /healthz fails only for what a restart escapes: a control plane whose
+ * network namespace cannot reach the apiserver while other pods on the node
+ * can; a new pod gets a new address. Off unless
+ * control_plane.restart_when_stale is set: see stale_restart_ms in config.h. */
 static bool is_live(void *ud)
 {
     const agent *a = ud;
     if (!a->control_plane || !a->cfg->control_plane.stale_restart_ms || !a->k8s)
         return true;
-    /* Rounded up: the staleness is whole seconds, and a limit under one of
-     * them would otherwise be zero, which nothing is ever under. */
+    /* Rounded up to whole seconds, as the staleness is: a sub-second limit
+     * would otherwise be 0, which nothing is ever under. */
     uint64_t limit = (a->cfg->control_plane.stale_restart_ms + 999u) / 1000u;
     return k8s_stale_seconds(a->k8s, now_mono_ms()) < limit;
 }
@@ -3003,27 +2677,17 @@ static bool is_live(void *ud)
 static bool is_ready(void *ud)
 {
     const agent *a = ud;
-    /* For a control plane, ready means "I hold a complete picture of the
-     * cluster". A replica that answered before its first list finished would
-     * be telling every agent that its node has no pods -- and an agent cannot
-     * tell that from the truth. Staying out of the Service endpoints until
-     * then is the cheapest place to prevent it. */
+    /* A control plane is ready once complete: before its first list it would
+     * tell every agent its node has no pods. */
     if (a->control_plane) {
-        /* The override document counts as much as the pod list, and for the
-         * same reason. A replica that answered before it had read the
-         * ConfigMap would send every agent that subscribes to it an empty
-         * override frame -- which is not "I do not know yet", it is "nothing
-         * is overridden" -- and then correct itself a moment later. In
-         * between, a rule holding back a noisy workload is not in force
-         * anywhere. */
+        /* Likewise the overrides: before reading the ConfigMap it would send
+         * an empty frame, "nothing is overridden", unmuting muted workloads. */
         if (a->store && !cpstore_ready(a->store))
             return false;
-        /* The LogConfig document too, absent CRD included: "the cluster has
-         * no such API" is an answer, "I have not looked yet" is not. */
+        /* And the LogConfig document; a missing CRD counts as known. */
         if (a->lc && !lcstore_ready(a->lc))
             return false;
-        /* And the namespaces, where they are watched: their labels are part
-         * of every pod an agent is sent. */
+        /* And the namespaces, if watched: their labels go with every pod. */
         if (a->ns_watch && !k8s_ready(a->ns_watch))
             return false;
         return a->k8s && k8s_ready(a->k8s);
@@ -3064,11 +2728,9 @@ static void on_signal(void *ud, uint32_t events)
     }
 }
 
-/* One agent to a position file (checkpoint_lock_open). Another that holds
- * it is one still stopping beside this one -- a DaemonSet update with
- * maxSurge starts the new pod before the old one goes -- and this one waits
- * for it, said once, reading nothing. A stop while it waits stops it: false.
- * SIGHUP stays pending for the loop. */
+/* One agent per position file: another holding it is still stopping (maxSurge
+ * starts the new pod first), so wait, reading nothing. False if stopped
+ * meanwhile; SIGHUP stays pending for the loop. */
 static bool hold_the_positions(agent *a)
 {
     a->cp_lock = checkpoint_lock_open(a->cfg->checkpoint.path);
@@ -3091,7 +2753,7 @@ static bool hold_the_positions(agent *a)
                      a->cfg->checkpoint.path);
             stopfd = signalfd(-1, &stop, SFD_NONBLOCK | SFD_CLOEXEC);
         }
-        /* Without a descriptor to wait on, the same wait on nothing. */
+        /* Without a descriptor, poll only sleeps. */
         struct pollfd p = { .fd = stopfd, .events = POLLIN };
         if (poll(stopfd >= 0 ? &p : nullptr, stopfd >= 0 ? 1 : 0, 500) > 0) {
             log_info("stopped while another agent held the position file");
@@ -3126,20 +2788,14 @@ static int setup_signals(agent *a)
     return loop_add_fd(a->loop, a->sigfd, EPOLLIN, on_signal, a);
 }
 
-/* The instruction counter, and the metric that exists only if it does.
- *
- * Apart from register_metrics because it has to run after the configuration is
- * loaded -- the configuration says whether to ask the kernel for the counter
- * at all -- and register_metrics runs before there is one. Reading a->cfg
- * there is reading a null pointer, which is exactly what it did once. */
+/* The instruction counter and its metric, registered once the configuration,
+ * which says whether to use it, is loaded. */
 static void register_instruction_metric(agent *a)
 {
     cpustat_init(a->cfg->telemetry.instructions);
 
-    /* Defined only when there is a counter to read: one pinned at zero reads
-     * as an agent that executed no instructions, and a dashboard would believe
-     * it. Absent is the honest answer, and the reason cpustat_init says once
-     * in the log why it is absent. */
+    /* Defined only when there is a counter: pinned at zero it would read as
+     * no instructions run. cpustat_init logs once why it is absent. */
     uint64_t insns = 0;
     if (!cpustat_instructions(&insns))
         return;
@@ -3157,9 +2813,8 @@ static void register_instruction_metric(agent *a)
 
 static void register_metrics(agent *a)
 {
-    /* The series there can be any number of are the workloads', which carry
-     * their pod: they leave the registry's last places to the series of
-     * sinks and connections a reload may yet add. */
+    /* Workload series, by pod, are unbounded in number: they leave the
+     * registry's last slots to sinks and connections a reload may add. */
     metrics_unbounded_by("pod");
     metric_family *build =
         metrics_define("logagent_build_info", METRIC_GAUGE, "Build information, always 1.",
@@ -3199,8 +2854,7 @@ static void register_metrics(agent *a)
         "timers and reading in one stretch. No connection is served meanwhile: a destination's, a "
         "scrape, the kubelet's probe. A turn over 1s also counts under 100ms.",
         "over");
-    /* Asked of the bounds by name: an element of an array is not a constant
-     * to every compiler this is built by. */
+    /* By name: not every compiler takes an array element as a constant. */
     static_assert(_Countof(LOOP_SLOW_MS) == 2 && LOOP_SLOW_FIRST_MS == 100 &&
                       LOOP_SLOW_SECOND_MS == 1000,
                   "the label values below name the loop's bounds");
@@ -3234,8 +2888,7 @@ static void register_metrics(agent *a)
         metrics_define("logagent_log_suppressed_total", METRIC_COUNTER,
                        "Agent log messages dropped by the internal rate limiter.", nullptr),
         nullptr);
-    /* Every level from the start, at zero: the first error is then a rise
-     * from nothing and not a series that begins with it. */
+    /* Every level from the start at 0, so the first error is a rise. */
     metric_family *said = metrics_define(
         "logagent_log_messages_total", METRIC_COUNTER,
         "Messages the agent logged about itself, by level (error, warn, info, debug), including "
@@ -3362,12 +3015,9 @@ static void register_metrics(agent *a)
     for (unsigned i = 0; i < RELOAD_CAUSES; i++)
         a->m.reload_refused[i] = metrics_series(refused, REFUSED[i]);
 
-    /* What only an agent can mean. A control plane holds no records, and it
-     * distributes the pushed documents rather than applying them -- its own
-     * side of that story is the cp_* families. A family left unregistered is
-     * not rendered at all, where a zero for ever from the wrong role reads
-     * as an agent that lost its work. The metric helpers take nullptr as a
-     * no-op, so the shared sampling below needs no second opinion. */
+    /* Agent-only families (a control plane has the cp_* ones). Unregistered,
+     * a family is not rendered, where a constant 0 would look like lost work.
+     * The metric helpers take nullptr as a no-op. */
     if (!a->control_plane) {
         a->m.live_bytes = metrics_series(
             metrics_define("logagent_records_live_bytes", METRIC_GAUGE,
@@ -3382,10 +3032,8 @@ static void register_metrics(agent *a)
                            "Routing rules pushed from the control plane and currently applied.",
                            nullptr),
             nullptr);
-        /* An agent running rules older than the fleet's is invisible from the
-         * control plane, which only knows what it sent. This is where that
-         * shows up: a document refused here is a node that kept the previous
-         * one. */
+        /* The control plane only knows what it sent: an agent that refused a
+         * document and kept the previous one shows up here. */
         a->m.overlay_errors = metrics_series(
             metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
                            "Override documents this agent could not apply.", nullptr),
@@ -3400,9 +3048,8 @@ static void register_metrics(agent *a)
         a->m.document_refused[DOC_OVERRIDES] = metrics_series(out_of_force, "overrides");
         a->m.document_refused[DOC_LOGCONFIG] = metrics_series(out_of_force, "logconfig");
 
-        /* The LogConfig document's twin set. Per section, because "the
-         * routing rules are in force but the collect rules are not" is a
-         * state worth being able to see from a dashboard. */
+        /* The LogConfig set, per section: routes can be active while collect
+         * rules are not. */
         metric_family *lcr =
             metrics_define("logagent_logconfig_rules", METRIC_GAUGE,
                            "Rules from the compiled LogConfig document currently applied.",
@@ -3425,9 +3072,8 @@ static void register_metrics(agent *a)
             nullptr);
     }
 
-    /* What the allocator is doing, which resident size only shows the
-     * consequence of. The rate of these is the churn that fragments a heap,
-     * and the gap between them is the cheapest leak alarm there is. */
+    /* Allocator activity, of which RSS shows only the result: the rate is the
+     * churn that fragments a heap, and allocate minus free a leak alarm. */
     metric_family *allocs = metrics_define(
         "logagent_alloc_calls_total", METRIC_COUNTER,
         "Allocator calls made by the agent, by kind: allocate, free, resize.", "kind");
@@ -3435,20 +3081,11 @@ static void register_metrics(agent *a)
     a->m.alloc_frees   = metrics_series(allocs, "free");
     a->m.alloc_resizes = metrics_series(allocs, "resize");
 
-    /* A gauge, because it goes both ways. The counters above cannot answer
-     * this between them: they are folded independently, so a query subtracting
-     * one from the other is wrong for as long as it takes the other to reach
-     * the same fold. */
-    /* The family is defined either way, so a dashboard referring to it is not
-     * broken by a build that cannot answer; the series is only created when
-     * the answer would mean something. A family with no series is not
-     * rendered, which is the difference between "nothing to say" and a
-     * confident zero.
-     *
-     * See memstat_live_reliable(): the counters come from --wrap, and on a
-     * static link libc's own frees can go unseen while its allocations are
-     * counted. The gauge then climbs for ever against flat memory, which is a
-     * worse thing to publish than nothing at all. */
+    /* A gauge, as it goes both ways; the counters above are folded apart, so
+     * their difference is wrong until both reach the same fold. The family
+     * always exists, so dashboards do not break; the series only where it
+     * means something. See memstat_live_reliable(): with --wrap on a static
+     * link libc's own frees can go unseen, and the gauge would only climb. */
     metric_family *live = metrics_define(
         "logagent_alloc_blocks_live", METRIC_GAUGE,
         "Allocations made and not yet freed, as a count of blocks.", nullptr);
@@ -3460,18 +3097,14 @@ static void register_metrics(agent *a)
                  "logagent_alloc_calls_total is unaffected");
 
     if (!memstat_counting()) {
-        /* The wrappers are a link-time arrangement, so a build that dropped
-         * the flags produces an agent whose allocation counters sit at zero --
-         * which reads as an agent that allocates nothing rather than as a
-         * missing measurement. Say so once. */
+        /* The wrappers are set up at link time; without the flags the
+         * counters stay at 0, which looks like no allocation. Say so once. */
         log_warn("allocation counters are not compiled in; "
                  "logagent_alloc_calls_total will stay at zero");
     }
 
-    /* As with the live blocks above: the family either way, its series
-     * where there is an answer. musl's allocator keeps no account, nor does
-     * one put in glibc's place, and four zeroes are what a heap that holds
-     * nothing would read. */
+    /* Like the live blocks: the series only where the allocator keeps an
+     * account (glibc's), or four zeroes would read as an empty heap. */
     metric_family *heap = metrics_define(
         "logagent_heap_bytes", METRIC_GAUGE,
         "The allocator's own accounting of the heap, by state. Published only where the allocator "
@@ -3495,19 +3128,14 @@ static void register_metrics(agent *a)
  * SIGTERM does not throw away records that were already read. */
 static void drain(agent *a, uint64_t deadline)
 {
-    /* The reading is over by now (read_to_the_stop): what is drained is what
-     * has left the files, because those records are the ones whose offsets
-     * would otherwise be replayed. */
+    /* Reading is over (read_to_the_stop): drain what has left the files, or
+     * those records are replayed from their offsets at the next start. */
     loop_set_work(a->loop, nullptr, nullptr);
 
     for (;;) {
-        /* A batching sink is waiting for its batch to fill or its timeout
-         * to expire, and neither is going to happen: nothing more will be
-         * read. Left alone, a sink with a batch_timeout longer than the drain
-         * would sit out the whole shutdown and replay its batch on the next
-         * start. Asked at every turn, because a sink takes the request as
-         * one for the batch it sends next, and one holding several sends the
-         * last of them after the others. */
+        /* Nothing more is read, so a batch will not fill, and a batch_timeout
+         * longer than the drain will not expire. Asked every turn: it applies
+         * to the next batch sent, and a sink may hold several. */
         for (unsigned i = 0; i < a->sink_count; i++)
             sink_request_flush(a->sinks[i]);
         for (unsigned i = 0; i < a->retiring_count; i++)
@@ -3520,9 +3148,8 @@ static void drain(agent *a, uint64_t deadline)
             if (!sink_quiet(a->sinks[i]))
                 busy = true;
         }
-        /* Retiring sinks too, and not let go of here: what one still holds
-         * when the drain ends is abandoned with the rest, and read again by
-         * the next start. */
+        /* Retiring sinks too, without letting go: what one holds at the end is
+         * abandoned and read again by the next start. */
         for (unsigned i = 0; i < a->retiring_count; i++) {
             sink_tick(a->retiring[i].s, now);
             if (!sink_quiet(a->retiring[i].s))
@@ -3535,18 +3162,15 @@ static void drain(agent *a, uint64_t deadline)
                      (unsigned long long)a->cfg->shutdown.drain_timeout_ms);
             return;
         }
-        /* A network sink completes through epoll, so the loop has to keep
-         * turning even though it has been told to stop. */
+        /* Network sinks complete through epoll: keep turning the loop. */
         if (loop_run_once(a->loop, 50) != 0)
             return;
     }
 }
 
-/* Reads every open file to where it ended when the stop began, with the
- * sinks running, until it has or `until` passes. A node stopping for good
- * takes its disk with it, and an agent stops after the workloads it reads:
- * their last lines are in the files by now, and this is the one chance to
- * send them. What is written from here on waits for the next start. */
+/* Reads every open file to where it ended at the stop, sinks running, until
+ * done or `until`: the agent stops after its workloads, and a node stopping
+ * for good takes its disk. Later writes wait for the next start. */
 static void read_to_the_stop(agent *a, uint64_t until)
 {
     watcher_drain_begin(a->watcher);
@@ -3577,17 +3201,12 @@ static void read_to_the_stop(agent *a, uint64_t until)
     }
 }
 
-/* Emits whatever the tailers still hold, letting the sinks drain in between:
- * a queue that is full right now would otherwise refuse the last entry of
- * every file at once. */
+/* Emits what the tailers still hold, letting the sinks drain in between: a
+ * full queue would otherwise refuse the last entry of every file at once. */
 static void flush_and_drain(agent *a)
 {
-    /* One deadline for the whole shutdown. Taking it per call gave each of the
-     * five drains below a fresh full budget, so shutdown.drain_timeout was
-     * really a fifth of what it bounded -- long enough past a pod's grace
-     * period to be killed part-way through instead of finishing. The reading
-     * has three quarters of it at most, so that what it read has the rest to
-     * be sent in. */
+    /* One deadline for all the drains; reading gets at most three quarters,
+     * leaving the rest to send what it read. */
     uint64_t start    = now_mono_ms();
     uint64_t budget   = a->cfg->shutdown.drain_timeout_ms;
     uint64_t deadline = start + budget;
@@ -3602,58 +3221,31 @@ static void flush_and_drain(agent *a)
     watcher_drain_end(a->watcher);
 }
 
-/* Where large allocations come from, decided once rather than by glibc's
- * adaptive heuristic.
- *
- * The buffers that dominate this process's footprint are the sinks' batch and
- * compression buffers: hundreds of kilobytes to several megabytes, held for
- * one push and then released. Whether releasing one gives the memory back to
- * the kernel depends entirely on where it came from. An mmap'd block is
- * unmapped by free(); a block from the brk heap leaves a hole, and malloc_trim
- * can only return what happens to be at the *top* of the heap -- so one live
- * allocation above the hole pins all of it for the life of the process.
- *
- * glibc's default threshold is dynamic and adapts the wrong way for exactly
- * this workload: it starts at 128 KB, and every time an mmap'd block is freed
- * it raises itself to that block's size, on the theory that a program freeing
- * large blocks will want them again cheaply. So the first big batch is mmap'd
- * and returned, the threshold climbs past the batch size, and every batch
- * after it comes from the heap and stays there. The footprint then ratchets up
- * to the largest batch ever built and never comes down.
- *
- * Setting it explicitly turns the adaptation off. 256 KB is above everything
- * that is allocated per record or per file -- a record is a log line, and what
- * a file holds is the remainder of a read its sink refused, which is bounded
- * by inflight_per_file records -- so the churning small allocations still come
- * from the heap where they belong, and only the big transient ones pay for an
- * mmap.
- *
- * glibc only. musl has no mallopt worth the name and returns memory on its
- * own, which is why `make static` needs none of this. */
+/* Fixes glibc's mmap threshold instead of letting it adapt. The sinks' batch
+ * and compression buffers (hundreds of KB to several MB, held for one push)
+ * dominate the footprint. An mmap'd block goes back to the kernel when freed;
+ * a brk heap block leaves a hole malloc_trim can return only from the top.
+ * The dynamic threshold starts at 128 KB and rises to each freed mmap'd
+ * block's size, so after the first batch all come from the heap and the
+ * footprint ratchets up to the largest batch. 256 KB is above every
+ * per-record or per-file allocation (bounded by inflight_per_file records),
+ * so only the big transient buffers are mmap'd. glibc only. */
 static void tune_allocator(void)
 {
 #if defined(__GLIBC__)
-    /* Skipped when the operator has set glibc's own tunable, which is applied
-     * before main and would otherwise be silently overwritten here. Somebody
-     * who has gone to the trouble of setting MALLOC_MMAP_THRESHOLD_ means it,
-     * and this is also how the setting is measured against its absence. */
+    /* An operator's MALLOC_MMAP_THRESHOLD_, applied before main, wins; it is
+     * also how this setting is measured against its absence. */
     if (getenv("MALLOC_MMAP_THRESHOLD_"))
         return;
     mallopt(M_MMAP_THRESHOLD, 256 * 1024);
 #endif
 }
 
-/* What a position-independent binary relocates when it starts and nothing
- * writes afterwards -- the tables of addresses the linker gathers and names
- * in PT_GNU_RELRO: the constant tables that hold pointers, the offset table,
- * the lists of constructors -- made read-only, every whole page of it. A
- * dynamic loader does that for what it loads; musl's start code for a static
- * binary does not, so the release binary does it here, before anything else
- * runs. In a loaded binary the pages are read-only already.
- *
- * The first object dl_iterate_phdr names is the program itself. A kernel that
- * refuses leaves the pages as they were, which is how they would be without
- * this. */
+/* Makes PT_GNU_RELRO read-only, every whole page: what a position-independent
+ * binary relocates at start and never writes again (constant pointer tables,
+ * the offset table, constructor lists). musl's static start code does not do
+ * this, unlike a dynamic loader. The first object dl_iterate_phdr reports is
+ * the program; a refused mprotect leaves the pages as they were. */
 static int protect_relocated(struct dl_phdr_info *info, size_t size, void *arg)
 {
     (void)size;
@@ -3687,9 +3279,7 @@ int main(int argc, char **argv)
     bool check_only      = false;
 
     int opt;
-    /* getopt_long only for the one long-only option: --control-plane has no
-     * short form because every sensible letter is taken and -C reads as a typo
-     * for -c, which would silently start the wrong role. */
+    /* No short form: a -C meant as -c would start the wrong role. */
     static const struct option LONG_OPTS[] = {
         { "control-plane", no_argument, nullptr, 1000 },
         { 0, 0, 0, 0 },
@@ -3777,11 +3367,8 @@ int main(int argc, char **argv)
     if (!a.loop)
         return 1;
 
-    /* The agent and the control plane are the same binary with the same
-     * families; the role label is what keeps their series apart without
-     * anybody matching pod-name patterns. On every series, so nothing shared
-     * -- the allocator gauges, an apiserver watch either mode can hold -- has
-     * to remember to opt in. */
+    /* Both roles share the metric families; a role label on every series
+     * keeps them apart without matching pod names. */
     metrics_global_label("role", a.control_plane ? "control_plane" : "agent");
     register_metrics(&a);
 
@@ -3798,8 +3385,7 @@ int main(int argc, char **argv)
     apply_overrides(a.cfg, &a.ov);
     log_set_level(a.cfg->telemetry.level);
     metric_set(a.m.config_hash[0], config_identity(a.cfg));
-    /* After the level, so that whatever it says about the counter is said at
-     * the level the operator asked for. */
+    /* After the level is set, so what it logs about the counter obeys it. */
     register_instruction_metric(&a);
 
     if (a.control_plane) {
@@ -3810,9 +3396,8 @@ int main(int argc, char **argv)
     log_info("logagent %s starting (config: %s, pods: %s)", LOGAGENT_VERSION, a.config_path,
              a.cfg->input.pods_dir);
 
-    /* Before anything reads or writes there: one line that says what is
-     * missing, rather than a failed write and the sandbox's refusal of a
-     * path that is not there. */
+    /* Before anything reads or writes there: one clear error for a missing
+     * directory, rather than a failed write and a sandbox refusal. */
     char cperr[PATH_MAX + 64];
     if (!checkpoint_dir_usable(a.cfg->checkpoint.path, cperr, sizeof(cperr))) {
         log_error("checkpoint: %s; checkpoint.path %s needs a directory the agent can write in, "
@@ -3843,15 +3428,11 @@ int main(int argc, char **argv)
     pipeline_configure(a.pipe, a.cfg, a.sinks, a.sink_count);
     pipeline_set_self(a.pipe, getenv("POD_NAMESPACE"), getenv("POD_NAME"));
 
-    /* The telemetry listener and the sandbox, before the wait for the first
-     * pod list: the probes are answered while the agent waits -- /readyz
-     * says not yet -- and the sandbox starts the thread host names are
-     * looked up on (conn.h). Before it, a lookup holds the loop: the pod
-     * metadata's first connection is made during the wait, and a node that
-     * comes up before the cluster's DNS answers held it ten seconds a name.
-     * What is opened after it -- the recalled documents and pods beside the
-     * checkpoint, the log files, the configuration's directory to watch --
-     * is what the agent opens at run time too, and the policy allows. */
+    /* The listener and the sandbox come before the wait for the first pod
+     * list: probes get a response meanwhile, and the sandbox starts the
+     * resolver thread (conn.h), without which a lookup during the wait would
+     * block the loop. Whatever is opened later is opened at run time too, and
+     * the policy allows it. */
     const http_server_config tcfg = {
         .listen    = a.cfg->telemetry.listen,
         .ready     = is_ready,
@@ -3867,14 +3448,12 @@ int main(int argc, char **argv)
     if (!enter_sandbox(&a))
         goto out;
 
-    /* Pod metadata: the pods on this node, from the apiserver or from a
-     * control plane. A filter that asks about a label or annotation the cache
-     * cannot answer yet sets its files aside rather than guessing, and they
-     * are read from where they would have started once it can. */
+    /* Pod metadata, from the apiserver or a control plane. Files whose filter
+     * asks about a label the cache cannot resolve yet are set aside, then read
+     * from where they would have started. */
     if (a.cfg->enrich.kubernetes && !getenv("NODE_NAME")) {
-        /* Not an error: an agent running outside a cluster, or in a test, has
-         * no node to select on and no apiserver to ask. It ships what the
-         * paths say, which is most of what there is. */
+        /* Not an error: outside a cluster, or in a test, there is no node and
+         * no apiserver. The agent ships what the paths say. */
         log_info("pod metadata is off: $NODE_NAME is not set, so there is no node whose pods "
                  "to watch");
     } else if (a.cfg->enrich.kubernetes) {
@@ -3913,10 +3492,7 @@ int main(int argc, char **argv)
                 .on_logconfig_ud    = &a,
             };
 
-            /* What this agent was last told, before it is told anything. A
-             * node that restarts during a control-plane outage comes back
-             * running the rules it had rather than reverting to the ConfigMap
-             * with nobody asking it to. */
+            /* The last run's documents first: see overlay_recall(). */
             overlay_path_from(&a);
             ccfg.override_rv = overlay_recall(&a);
             logconfig_path_from(&a);
@@ -3938,23 +3514,18 @@ int main(int argc, char **argv)
         if (a.k8s || a.cpc) {
             pipeline_set_pod_meta(a.pipe, &a.meta);
 
-            /* A deleted pod's labels are kept for as long as its files are
-             * read -- and those of the pods this agent knew when it last ran
-             * are taken back before anything is listed. */
+            /* A deleted pod's labels are kept while its files are read; the
+             * pods the last run knew are loaded before anything is listed. */
             podcache *pc = podsrc_cache(&a);
             if (pc)
                 podcache_set_in_use(pc, pod_files_read, &a);
             pods_path_from(&a);
             pods_recall(&a);
 
-            /* Wait briefly for the first pod list before anything is read.
-             * The cost of not waiting is that a container's first records are
-             * attributed to "unknown" -- in the metrics and, worse, in the
-             * Loki stream labels, where they become a stream of their own that
-             * never merges with the right one. The cost of waiting is a couple
-             * of hundred milliseconds of logs staying on disk, where they were
-             * anyway. It is bounded, and it is never fatal. A SIGTERM ends it:
-             * the kubelet's grace period runs from there. */
+            /* Wait briefly for the first pod list, or a container's first
+             * records go to "unknown", in metrics and as a separate Loki
+             * stream. Bounded, never fatal; SIGTERM ends it, as the kubelet's
+             * grace period runs from there. */
             uint64_t deadline = now_mono_ms() + a.cfg->enrich.startup_grace_ms;
             while (!podsrc_ready(&a) && now_mono_ms() < deadline && !loop_stopping(a.loop)) {
                 podsrc_tick(&a, now_mono_ms());
@@ -3970,12 +3541,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* A filter that asks about a pod label or annotation cannot be answered
-     * without the apiserver. The files it applies to are set aside rather than
-     * guessed at, so they are not collected -- and are also not lost, since the
-     * offset they would have started from is remembered. Say this out loud: a
-     * filter that silently collects nothing is a support ticket waiting to
-     * happen. */
+    /* Without pod metadata a label filter holds its files unread, positions
+     * kept. Say so, or a filter silently collects nothing. */
     if (pipeline_needs_pod_metadata(a.pipe) && !pipeline_has_pod_metadata(a.pipe))
         log_warn("the configuration matches on pod labels or annotations, but pod metadata is "
                  "not available (enrich.kubernetes is off, or $NODE_NAME is unset): affected "
@@ -4002,10 +3569,8 @@ int main(int argc, char **argv)
 
     /* On the built-in defaults too: a file that appears is read. */
     setup_config_watch(&a);
-    /* What changed between the reading of the file and the watch on it,
-     * neither has seen: the waits for the positions and for the pods to be
-     * listed lie between the two, and the first scan. A ConfigMap updated
-     * in them would stay unapplied until its next change. */
+    /* A change between reading the file and watching it (lock wait, pod list,
+     * first scan) would wait for the next change. */
     if (config_moved_on(&a)) {
         log_info("config: %s changed while this agent started; reading it again",
                  a.config_path);

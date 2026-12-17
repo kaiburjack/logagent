@@ -1,44 +1,25 @@
 /* cpserver.h -- the control plane's side of the fan-out.
  *
- * One process watches every pod in the cluster; every agent subscribes to the
- * slice for its own node. That is the whole job. It replaces one apiserver
- * watcher per node with one per control-plane replica, and -- the part that
- * outlasts the load argument -- it puts a component in the cluster that can
- * watch things agents cannot, which is what a CRD will eventually need.
+ * One process watches every pod, and each agent subscribes to its node's
+ * slice: one apiserver watch per replica instead of one per node, plus
+ * resources agents cannot watch, such as LogConfigs.
  *
- * The subscription is a GET whose response never ends: a run of ADDED events
- * for what the node has now, a SYNCED marking the end of that snapshot, and
- * then changes as they happen. NDJSON, one object per line, deliberately the
- * shape of an apiserver watch so the agent's consumer is the one it already
- * had.
+ * A subscription is a GET whose NDJSON response never ends, shaped like an
+ * apiserver watch: ADDED events for the node's pods, SYNCED, then changes.
+ * Each frame with an object has a `kind`, and agents skip kinds they do not
+ * know. "Override" and "LogConfig" frames carry a whole document, sent at the
+ * start of every subscription and on every change, even when empty, so an
+ * agent's rules cannot drift by missing an update.
  *
- * Every object-bearing frame carries a `kind`, and both ends ignore a `kind`
- * or a `type` they do not recognise, so a new one reaches the agents that
- * understand it without a flag day across every node.
+ * The subscriber's node comes from its connection: the peer address maps to
+ * a pod, and so to a node. An agent cannot ask for another node's pods, and
+ * an unknown address gets a 409, not an empty node that would make every
+ * pod it sees unknown.
  *
- * Two kinds travel today. "Pod" is the node's slice of metadata, described
- * above. "Override" is the routing document an operator keeps in a ConfigMap:
- * one frame carrying the whole thing, sent first on every
- * subscription and again whenever it changes. It is deliberately not
- * incremental -- there is one document, it is small, and a whole-document
- * frame means an agent's rules cannot drift from the ConfigMap's by missing an
- * update. It is also sent when there is nothing to override, because "no
- * overrides" is a state an agent has to be able to be told about.
- *
- * A subscriber's node is worked out from its connection, not from anything it
- * asks for. The control plane holds every pod, so it holds every pod IP, so it
- * can map the peer address back to a node. An agent therefore cannot request a
- * node that is not its own, and "I do not know who you are" is a distinct
- * answer from "your node has no pods" -- which matters, because the second one
- * silently teaches an agent that every pod it will ever see is unknown.
- *
- * Authentication is a shared secret. Nothing an agent sends over this stream
- * changes anything -- it is a subscription and the traffic is one-way -- but
- * what travels down it now decides whether a workload's logs ship at all, so
- * the secret is what stands between reaching the port and silencing a
- * cluster's logging. That is a heavier load than a shared token should carry
- * for long: the natural next step is a TokenReview against the apiserver, so
- * each agent proves its own identity rather than every agent sharing one.
+ * Authentication is a shared secret. Subscribers change nothing, but a
+ * subscription reads a node's pod metadata and the rule documents, and takes
+ * one of max_subscribers slots. Without the secret, anyone who reaches the
+ * port could read them, or take the slots and keep agents out.
  */
 #ifndef LOGAGENT_CPSERVER_H
 #define LOGAGENT_CPSERVER_H
@@ -57,31 +38,23 @@ typedef struct cpserver cpserver;
 typedef struct {
     const char *listen; /* "0.0.0.0:9551" */
 
-    /* The apiserver client, for its cache -- cpserver installs its observer
-     * on it -- and for the resourceVersion it has reached, which every
-     * snapshot is stamped with so a subscriber can tell how far behind this
-     * replica is. */
+    /* The apiserver client: cpserver observes its pod cache and stamps each
+     * snapshot with the resourceVersion it has reached. */
     k8s *watch;
 
-    /* The override document, fanned out alongside the pods. May be nullptr,
-     * which means this control plane pushes no overrides -- and says so, on
-     * every subscription, rather than staying silent: an agent that kept
-     * applying what it had persisted from a control plane that has since
-     * stopped serving overrides would be the one state nobody can see. */
+    /* The override document. nullptr: no overrides, and every subscription
+     * is sent the empty document so an agent drops any it persisted. */
     cpstore *overrides;
 
-    /* The compiled LogConfig document, pushed exactly like the overrides:
-     * whole, to everyone, and first thing on a new subscription. nullptr means
-     * the resources are not watched. And the watch it is built from, for the
-     * resourceVersion every LogConfig document is stamped with. */
+    /* The compiled LogConfig document, sent like the overrides; nullptr when
+     * the resources are not watched. logconfig_watch is the watch it is built
+     * from, whose resourceVersion stamps the document. */
     lcstore   *logconfigs;
     const k8s *logconfig_watch;
 
-    /* A document this replica is configured to serve and cannot: its store
-     * could not be set up ($POD_NAMESPACE unset). It sends nothing for it,
-     * which the agent reads as "keep what you have" -- where the empty
-     * document a replica without the feature sends says "nothing is
-     * configured", and would lift every rule of an agent that landed here. */
+    /* A document is configured but its store could not be set up
+     * ($POD_NAMESPACE unset). Nothing is sent for it, which an agent reads as
+     * "keep what you have"; the empty document would clear its rules. */
     bool overrides_unknown;
     bool logconfigs_unknown;
 
@@ -92,10 +65,8 @@ typedef struct {
     /* Shared secret the agent presents as `Authorization: Bearer ...`.
      * nullptr or empty turns the check off, which is for tests. */
     const char *token;
-    /* Where it is kept, when it is kept in a file: the first line is read
-     * again for each subscription, so that a Secret rotated in place is what
-     * the next one is checked against. A read that fails keeps what was read
-     * before, said once. */
+    /* The secret's file, if any: re-read for each subscription so a rotated
+     * Secret applies; a failed read keeps the old one, logged once. */
     const char *token_file;
 } cpserver_config;
 

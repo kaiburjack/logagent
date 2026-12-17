@@ -20,27 +20,22 @@
 static constexpr int HTTP_DEFAULT_CONNS   = 16;
 static constexpr int HTTP_MAX_REQUEST     = 8192;
 static constexpr int HTTP_DEFAULT_IDLE_MS = 10000;
-/* The whole of one request, however busy it looks. The idle deadline alone can
- * be pushed out for ever by a peer that sends a byte every few seconds, and the
- * listener is unauthenticated: sixteen such peers take every slot, and then
- * /metrics stops answering and the readiness probe fails with the agent itself
- * perfectly healthy.
- *
- * A streaming connection is exempt -- being held open is the entire point of
- * one -- and is bounded by the stall deadline instead. */
+/* A deadline on the whole request: a peer sending a byte every few seconds
+ * pushes the idle deadline out for ever (server.h says why slots matter). A
+ * stream is exempt and bounded by the stall deadline instead. */
 static constexpr int HTTP_DEFAULT_REQUEST_MS      = 30000;
 static constexpr int HTTP_DEFAULT_STALL_MS        = 60000;
 static constexpr unsigned HTTP_DEFAULT_STREAM_MAX = 1u << 20;
 static constexpr int HTTP_REAP_MS                 = 5000;
 
-/* Why a connection was ended before it had been answered, or turned away
- * before it was read: logagent_server_connections_closed_total{reason}. One
- * that is answered and closed, or whose peer hangs up, is not counted. */
+/* Why a connection was closed before its response, or refused before it was
+ * read: logagent_server_connections_closed_total{reason}. One closed after
+ * its response, or by its peer, is not counted. */
 typedef enum {
-    CLOSED_SILENT,      /* made way for a newcomer: it had asked for nothing */
-    CLOSED_UNREAD,      /* made way for a newcomer: its peer was not reading */
-    CLOSED_TURNED_AWAY, /* a newcomer, when every slot was being served */
-    CLOSED_DEADLINE,    /* its request or its answer was not done in time */
+    CLOSED_SILENT,      /* closed for a newcomer: it had sent no request */
+    CLOSED_UNREAD,      /* closed for a newcomer: its peer was not reading */
+    CLOSED_TURNED_AWAY, /* a newcomer, when every slot was busy */
+    CLOSED_DEADLINE,    /* its request or response was not done in time */
     CLOSED_STALLED,     /* a stream its peer stopped reading */
     CLOSED_REASONS,
 } closed_reason;
@@ -73,8 +68,7 @@ struct http_server {
     int                listen_fd;
     http_server_config cfg;
     loop_timer        *reaper;
-    /* The reaper runs while there is something for it to reap or put back:
-     * a connection, or a listener paused for want of descriptors. */
+    /* Armed while there is a connection or a paused listener. */
     bool               reaper_armed;
     bool               listen_paused; /* descriptors ran out; see on_accept */
     http_conn         *conns;
@@ -126,8 +120,7 @@ static int listen_socket(const char *addr)
     struct addrinfo hints = {
         .ai_family   = AF_UNSPEC,
         .ai_socktype = SOCK_STREAM,
-        /* NUMERICHOST keeps getaddrinfo from ever touching DNS, which would
-         * block the one thread the whole agent runs on. */
+        /* Numeric only: DNS would block the agent's one thread. */
         .ai_flags = AI_PASSIVE | AI_NUMERICHOST | AI_NUMERICSERV,
     };
     struct addrinfo *res = nullptr;
@@ -148,9 +141,8 @@ static int listen_socket(const char *addr)
         if (ai->ai_family == AF_INET6) /* also accept IPv4-mapped clients */
             (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &(int){ 0 }, sizeof(int));
 
-        /* The backlog has to hold a reconnect storm: every subscriber comes
-         * back at once when a control-plane replica restarts, and a SYN dropped
-         * here costs a second before the client retries. */
+        /* A backlog for every subscriber reconnecting when a control-plane
+         * replica restarts; a dropped SYN costs the client a second. */
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 512) == 0)
             break;
 
@@ -168,8 +160,7 @@ static void conn_close(http_conn *c)
 {
     if (!c->in_use)
         return;
-    /* Cleared before the callback: it is allowed to do anything except close
-     * this connection again, and it will often be detaching a subscriber. */
+    /* Cleared first: the callback may do anything but close this again. */
     void (*on_close)(void *) = c->on_close;
     void *ud                 = c->on_close_ud;
     c->on_close              = nullptr;
@@ -202,9 +193,8 @@ void http_conn_on_close(http_conn *c, void (*fn)(void *ud), void *ud)
 static int respond_buf(buf *out, int status, const char *reason, const char *content_type,
                        const char *body, size_t body_len, bool head_only)
 {
-    /* Nothing this server returns is worth caching: metrics and readiness are
-     * "as of now". Nothing is to be framed by another site or read as another
-     * type either. */
+    /* Nothing here may be cached, framed by another site or sniffed as
+     * another type. */
     if (buf_printf(out,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
@@ -222,16 +212,11 @@ static int respond_buf(buf *out, int status, const char *reason, const char *con
     return 0;
 }
 
-/* The head of a 200 whose body is about to be written into `out` behind it,
- * and whose length is therefore not known yet: the digits get a field of
- * their own width, blank for now, and respond_written() fills it in. The
- * blanks that are left after the number are trailing whitespace in a field
- * value, which a reader of HTTP drops.
- *
- * For the one response that is large: the metrics page is a hundred and
- * fifty bytes a series, half a megabyte on a node of two hundred containers,
- * and rendered into a buffer of its own and then copied here it would be
- * that twice over for every scrape. */
+/* The head of a 200 whose body is then written into `out` behind it, length
+ * unknown: the digits get a blank field that respond_written() fills in, and
+ * blanks left after the number are trailing whitespace, which HTTP readers
+ * drop. For /metrics (about 150 bytes a series, half a megabyte for 200
+ * containers), so a scrape does not render into a second buffer and copy. */
 static constexpr size_t LENGTH_FIELD = 20; /* the digits of any size_t */
 
 static int respond_open(buf *out, const char *content_type, size_t *length_at, size_t *body_at)
@@ -285,8 +270,7 @@ int http_stream_begin(http_conn *c, const char *content_type)
     return 0;
 }
 
-/* What a subscription's output buffer keeps between frames: a pod's is a
- * few KiB. */
+/* Capacity a stream's buffer keeps between frames; a pod frame is a few KiB. */
 static constexpr size_t SERVER_STREAM_KEEP = 64u * 1024u;
 
 static void conn_flush(http_conn *c);
@@ -350,9 +334,8 @@ static void handle_request(http_conn *c, bool *streaming)
     const char               *req = c->in.p;
     size_t                    len = c->in.len;
 
-    /* The newline ends the line; a CR before it is stripped. Looking for the
-     * CR first found one in a later header of a request whose own line ended
-     * bare, and read two lines as the request line. */
+    /* The newline ends the line, a CR before it stripped. Searching for a CR
+     * instead would run past a bare-LF line into a later header. */
     const char *line_end = memchr(req, '\n', len);
     if (!line_end)
         line_end = req + len;
@@ -382,8 +365,7 @@ static void handle_request(http_conn *c, bool *streaming)
     }
 
     size_t path_len = (size_t)(path_end - path_start);
-    /* Long enough for any path this serves. A truncated one simply will not
-     * match a route and gets a 404, which is the right answer for it. */
+    /* Long enough for any route; a truncated path matches none: 404. */
     char path[256];
     if (path_len >= sizeof(path))
         path_len = sizeof(path) - 1;
@@ -437,8 +419,7 @@ static void handle_request(http_conn *c, bool *streaming)
         if (strcmp(path, cfg->routes[i].path) != 0)
             continue;
 
-        /* The header block, for a handler that needs one -- an Authorization
-         * line, in practice. Borrowed, unterminated, gone when we return. */
+        /* The header block, for a handler that reads one (Authorization). */
         const char *hdrs     = nullptr;
         size_t      hdrs_len = 0;
         const char *eol      = memchr(c->in.p, '\n', c->in.len);
@@ -478,9 +459,8 @@ static void conn_flush(http_conn *c)
         if (n < 0 && errno_would_block(errno)) {
             if (c->stall_since_ms == 0)
                 c->stall_since_ms = loop_now_ms(c->srv->loop);
-            /* What went out is gone. A subscription that drains slowly
-             * would otherwise keep every byte it ever sent until the first
-             * full drain, on top of the cap on what it still owes. */
+            /* Drop what was sent, or a slow stream keeps every byte it sent
+             * until its first full drain, beyond the cap on unsent bytes. */
             if (c->streaming && c->sent > 0) {
                 buf_consume(&c->out, c->sent);
                 c->sent = 0;
@@ -500,11 +480,9 @@ static void conn_flush(http_conn *c)
         return;
     }
 
-    /* A streaming connection is only just getting started. Drop what has been
-     * sent so the buffer does not grow for the life of the subscription, and
-     * go back to waiting for the peer to hang up. Nor does it keep the room
-     * the largest frame took: a rules document is up to a megabyte, and it
-     * goes to every subscriber at once. */
+    /* A stream stays open: drop what was sent, give back the room of a large
+     * frame (a rules document, up to a megabyte, goes to every subscriber at
+     * once), and wait for the peer to hang up. */
     buf_consume(&c->out, c->sent);
     c->sent = 0;
     buf_compact(&c->out, SERVER_STREAM_KEEP);
@@ -538,9 +516,8 @@ static void conn_event(void *ud, uint32_t events)
         return;
     }
 
-    /* A subscriber says nothing after its request. Anything it does say is
-     * ignored rather than parsed as a second request: there is no keep-alive
-     * here, and its request buffer has been released. */
+    /* A subscriber sends nothing after its request; anything it does send is
+     * ignored (no keep-alive, and its request buffer is freed). */
     if (c->streaming)
         return;
 
@@ -548,8 +525,7 @@ static void conn_event(void *ud, uint32_t events)
         conn_close(c);
         return;
     }
-    /* Where the headers end. The bare-LF form is tolerated because things
-     * like `printf | nc` produce it. */
+    /* The end of the headers; bare LF too, as `printf | nc` sends. */
     const char *crlf = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
     const char *lf   = memmem(c->in.p, c->in.len, "\n\n", 2);
     const char *end  = crlf && (!lf || crlf < lf) ? crlf : lf;
@@ -562,17 +538,15 @@ static void conn_event(void *ud, uint32_t events)
         return;
     }
 
-    /* Only a complete request head counts as progress and pushes the idle
-     * deadline out: a peer that dribbles bytes and never sends the blank line
-     * would otherwise hold a slot of the shared table for the whole request
-     * budget. */
+    /* Only a complete request head pushes the idle deadline out, so a peer
+     * trickling bytes cannot hold a slot for the whole request deadline. */
     c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
 
     bool streaming = false;
     handle_request(c, &streaming);
     if (streaming) {
-        /* The request buffer is dead weight for the life of a subscription,
-         * and the handler borrowed from it only for the length of the call. */
+        /* A stream needs no request buffer; the handler borrowed it only
+         * for the call. */
         buf_free(&c->in);
     }
     conn_flush(c);
@@ -581,8 +555,8 @@ static void conn_event(void *ud, uint32_t events)
 static http_conn *oldest_silent(http_server *srv);
 static http_conn *longest_unread(http_server *srv);
 
-/* Arms the reaper unless it already is: set again on every accept, it would
- * never come round on a listener that is asked often enough. */
+/* Arms the reaper unless armed: re-armed on every accept, it would never fire
+ * on a busy listener. */
 static void reaper_wanted(http_server *srv)
 {
     if (srv->reaper_armed || !srv->reaper)
@@ -591,13 +565,11 @@ static void reaper_wanted(http_server *srv)
     srv->reaper_armed = true;
 }
 
-/* A peer that goes without a word -- a node that loses power, a partition
- * -- is found out and its connection closed within about a minute, not
- * when the kernel gives up retransmitting a quarter of an hour later. Quiet,
- * the connection is probed as a client's is (keepalive.h); written to, what is
- * sent on it may go unacknowledged for as long as the probes would take,
- * and no longer. A subscription that carries only keepalive frames never
- * fills its buffer to look stuck, and would hold its slot all that time. */
+/* Closes a vanished peer (a node lost power, a partition) within about a
+ * minute, not after the kernel's quarter hour of retransmits: keepalive
+ * probes while idle (keepalive.h), and the same limit on unacknowledged
+ * writes. A stream of keepalive frames alone never fills its buffer to look
+ * stalled, and would otherwise hold its slot that long. */
 static void probe_the_peer(int fd)
 {
     keepalive_on(fd);
@@ -612,10 +584,8 @@ static void on_accept(void *ud, uint32_t events)
         return;
 
     for (;;) {
-        /* Zeroed rather than merely passed in: accept4 fills this on success
-         * for the socket types we use, but nothing in the API promises it, and
-         * ss_family is read below. AF_UNSPEC then simply leaves the peer
-         * unknown, which the caller already has to handle. */
+        /* Zeroed: nothing promises accept4 fills it, and ss_family is read
+         * below. AF_UNSPEC leaves the peer unknown. */
         struct sockaddr_storage sa   = { 0 };
         socklen_t               slen = sizeof(sa);
         int fd = accept4(srv->listen_fd, (struct sockaddr *)&sa, &slen,
@@ -624,11 +594,9 @@ static void on_accept(void *ud, uint32_t events)
             if (errno == EINTR)
                 continue;
             /* Out of descriptors. The listener is level-triggered and the
-             * connection is still queued, so returning here means epoll_wait
-             * reports it again immediately, for ever: the loop stops sleeping
-             * and burns a core without accepting anything. Stop watching the
-             * listener and let the reaper put it back -- by then a connection
-             * will have timed out, or the agent will have closed a log file. */
+             * connection stays queued, so epoll would report it at once, for
+             * ever, and burn a core. Pause the listener; the reaper resumes it
+             * a few seconds later. */
             if (errno == EMFILE || errno == ENFILE) {
                 if (!srv->listen_paused) {
                     srv->listen_paused = true;
@@ -652,14 +620,11 @@ static void on_accept(void *ud, uint32_t events)
             }
         }
         if (!c) {
-            /* Every slot is taken. The one that has waited longest without
-             * having asked for anything makes way: the listener is open to
-             * every pod, and a peer that opens connections and says nothing
-             * would otherwise hold all of them for the ten seconds each is
-             * allowed, again and again -- and the kubelet's probe is one more
-             * connection that finds no slot, three times, and has a healthy
-             * agent restarted. A probe, or a scrape, asks at once; whoever
-             * has not is who is turned out. */
+            /* Every slot is taken: close the oldest that has sent no request.
+             * The listener is open to every pod, and silent connections could
+             * otherwise hold every slot until the kubelet's probe fails three
+             * times and restarts a healthy agent. A probe or a scrape sends
+             * its request at once. */
             c = oldest_silent(srv);
             if (c) {
                 log_debug("server: full; closing a connection from %s that has asked for nothing",
@@ -667,10 +632,8 @@ static void on_accept(void *ud, uint32_t events)
                 metric_inc(srv->m_closed[CLOSED_SILENT]);
                 conn_close(c);
             } else if ((c = longest_unread(srv))) {
-                /* And failing that, the one whose answer has waited longest
-                 * on a peer that does not read it: a scraper that hangs, or
-                 * a peer that asks for /metrics and never reads, to hold
-                 * the slot until the idle deadline and then come back. */
+                /* Else the one whose response has waited longest on a peer
+                 * that is not reading it, such as a hung scraper. */
                 log_debug("server: full; closing a connection from %s that is not reading its "
                           "answer",
                           c->peer);
@@ -679,9 +642,8 @@ static void on_accept(void *ud, uint32_t events)
             }
         }
         if (!c) {
-            /* All of them are being answered or held as streams. Shedding is
-             * the right answer then: a scrape that cannot get a slot retries,
-             * and the agent's real work keeps its memory. */
+            /* Every slot holds a request or a stream: shed the newcomer. A
+             * scrape retries, and the agent's real work keeps its memory. */
             metric_inc(srv->m_closed[CLOSED_TURNED_AWAY]);
             close(fd);
             continue;
@@ -707,9 +669,8 @@ static void on_accept(void *ud, uint32_t events)
         } else if (sa.ss_family == AF_INET6) {
             (void)inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&sa)->sin6_addr, c->peer,
                             sizeof(c->peer));
-            /* A v4 client on a dual-stack listener arrives as ::ffff:10.0.0.1.
-             * Pod IPs are written the other way, so strip the prefix rather
-             * than make every comparison know about it. */
+            /* A v4 client on a dual-stack listener arrives as ::ffff:10.0.0.1;
+             * strip the prefix so it compares equal to a pod IP. */
             if (strncmp(c->peer, "::ffff:", 7) == 0)
                 memmove(c->peer, c->peer + 7, strlen(c->peer + 7) + 1);
         }
@@ -723,11 +684,9 @@ static void on_accept(void *ud, uint32_t events)
     }
 }
 
-/* Whether the peer has sent bytes that have not been read yet. The listener
- * takes everything queued on it before any of it is read, so a connection
- * from the same pass as a burst behind it has had no turn yet -- and a
- * probe's whole request may be waiting in it. A peer that has hung up has
- * nothing to say. */
+/* Whether the peer has sent bytes not read yet. The listener accepts all it
+ * has queued before reading any, so a connection from the same burst may hold
+ * a probe's whole request. A peer that hung up has none. */
 static bool has_unread(int fd)
 {
     char    b;
@@ -735,10 +694,9 @@ static bool has_unread(int fd)
     return n > 0;
 }
 
-/* The connection that was accepted longest ago and has not yet sent a whole
- * request: not one being answered, not one a handler has taken over, not a
- * stream, and not one whose request is waiting to be read. Nullptr when
- * there is none. */
+/* The connection accepted longest ago that has not sent a whole request: not
+ * being answered, not a stream, no request waiting to be read. Nullptr if
+ * none. */
 static http_conn *oldest_silent(http_server *srv)
 {
     http_conn *oldest = nullptr;
@@ -752,9 +710,8 @@ static http_conn *oldest_silent(http_server *srv)
     return oldest;
 }
 
-/* The connection whose answer has waited longest on a peer that is not
- * reading it -- by when it last took a byte -- and is not a stream or one a
- * handler has taken over. Nullptr when there is none. */
+/* The non-stream connection whose peer has gone longest without reading its
+ * response (by when it last took a byte). Nullptr if none. */
 static http_conn *longest_unread(http_server *srv)
 {
     http_conn *oldest = nullptr;
@@ -779,11 +736,7 @@ static void reap_idle(void *ud)
             continue;
 
         if (c->streaming) {
-            /* Neither deadline applies: being held open is the point, and a
-             * healthy subscriber never sends anything, so the read side is
-             * always idle. What is bounded is how long its output may sit
-             * undrained -- that catches a peer that has stopped reading, and
-             * it is what stops the buffer growing. */
+            /* No deadline applies to a stream; stall_ms does (server.h). */
             if (c->stall_since_ms && now - c->stall_since_ms >= srv->cfg.stall_ms) {
                 log_debug("server: dropping a stalled stream to %s", c->peer);
                 metric_inc(srv->m_closed[CLOSED_STALLED]);
@@ -798,9 +751,8 @@ static void reap_idle(void *ud)
         }
     }
 
-    /* Whatever exhausted the descriptor table has had a few seconds and a
-     * round of reaping to resolve itself. Try again; if it has not, the next
-     * accept pauses the listener once more. */
+    /* Retry after a few seconds and a round of reaping; if descriptors are
+     * still short, the next accept pauses the listener again. */
     if (srv->listen_paused) {
         srv->listen_paused = false;
         loop_mod_fd(srv->loop, srv->listen_fd, EPOLLIN);
@@ -836,10 +788,9 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
     if (!srv->cfg.max_stream_bytes)
         srv->cfg.max_stream_bytes = HTTP_DEFAULT_STREAM_MAX;
 
-    /* Every reason from the start, at zero, so that a rate over one begins
-     * before the first connection it counts. The kubelet's probes come
-     * through the telemetry listener: a probe that failed while it was
-     * turning connections away or making way for them shows here. */
+    /* Every reason at zero from the start, so a rate begins before the first
+     * close. A kubelet probe that failed while the telemetry listener was
+     * shedding connections shows here. */
     metric_family *closed = metrics_definev(
         "logagent_server_connections_closed_total", METRIC_COUNTER,
         "Connections a listener ended before answering them, or turned away.",
@@ -872,8 +823,8 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
 
     srv->reaper = loop_timer_new(loop, reap_idle, srv);
     if (!srv->reaper) {
-        /* Without it no deadline is enforced, no stalled stream is dropped,
-         * and a listener paused on EMFILE never resumes: not a server. */
+        /* Without it no deadline holds, no stalled stream is dropped, and a
+         * listener paused on EMFILE never resumes. */
         log_error("cannot serve %s on %s: no timer slot for the reaper",
                   cfg->what ? cfg->what : "HTTP", cfg->listen);
         http_server_stop(srv);
