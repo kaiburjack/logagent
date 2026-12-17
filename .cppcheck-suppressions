@@ -6,40 +6,11 @@
 
 # ------------------------------------------------------------------- src/ --
 
-# parse_line writes refs[ref_count] before it increments ref_count, and reads
-# the array only up to ref_count. The inconclusive pass cannot follow this
-# across the branches between the writes and the read loop. The bound holds,
-# and the finding is false.
-uninitvar:src/parse.c
-
-# cppcheck checks one configuration at a time and uses TLS=1, where
-# conn_tls_available() just returns true. In a TLS=0 build the same condition
-# stops an https sink from silently falling back to plain HTTP. That is the
-# reason the condition exists.
-knownConditionTrueFalse:src/conn.c
-
-# LOGAGENT_VERSION comes from the Makefile. cppcheck sees an identifier that
-# is pasted into a string and cannot tell that it is defined.
-unknownMacro:src/http.c
-
 # `sign * (oh * 3600 + om * 60)` widens an int to int64. Both operands come
 # from two-digit fields that are already checked to be <= 23 and <= 59, so
 # the largest possible value is 86340. That is far inside the range of an
 # int.
 truncLongCastAssignment:src/util.c
-
-# finish() copies hc->done and hc->ud before reset_request() clears them, so
-# that the callback can start the next request. Narrowing the scope as
-# cppcheck suggests would move those reads after the reset. That is the bug
-# this order prevents.
-variableScope:src/http.c
-
-# load64() is called only from code inside
-# `#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__`. cppcheck checks one
-# configuration and picks the other one, where the matcher that compares
-# eight bytes at a time is compiled out and nothing calls load64(). On every
-# machine the agent is built for, the matcher calls it.
-unusedFunction:src/snappy.c
 
 # tm() is called ten times in tailer.c, and cppcheck sees none of these
 # calls. The check stays on for the rest of the tree, where it finds exported

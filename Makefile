@@ -617,9 +617,7 @@ endif
 # nothing calls.
 #
 # missingIncludeSystem is off because cppcheck has no system headers, and a
-# report about that for every file says nothing new. unmatchedSuppression is
-# off because which suppressions match depends on whether this is a TLS
-# build.
+# report about that for every file says nothing new.
 CPPCHECK ?= cppcheck
 analyze-cppcheck:
 	@command -v $(CPPCHECK) >/dev/null || { echo "analyze: no $(CPPCHECK); skipping"; exit 0; }
@@ -627,7 +625,7 @@ analyze-cppcheck:
 	$(CPPCHECK) --quiet --error-exitcode=1 --std=c2y --enable=all --inconclusive \
 	    --check-level=exhaustive --cppcheck-build-dir=$(ANALYZE_DIR)/cppcheck \
 	    --suppress=missingIncludeSystem --suppress=checkersReport \
-	    --suppress=unmatchedSuppression --suppressions-list=.cppcheck-suppressions \
+	    --suppressions-list=.cppcheck-suppressions \
 	    -D_GNU_SOURCE -DLOGAGENT_HAVE_TLS=1 -DLOGAGENT_HAVE_H2=1 -DLOGAGENT_VERSION='"$(VERSION)"' \
 	    -Isrc -Itests -isystem $(NGHTTP2_DIR)/lib/includes -j$(NPROC) src/ tests/
 	@echo "analyze-cppcheck: clean"
