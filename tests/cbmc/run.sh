@@ -21,6 +21,11 @@ for proof in "$@"; do
     name=${proof#./}
     name=${name%.c}
     opts=$(sed -nE 's|^// cbmc: (.*)$|\1|p' "$proof")
+    if [ -z "$opts" ]; then
+        echo "FAILED   $name: no // cbmc: line with its loop bounds"
+        status=1
+        continue
+    fi
     expect=$(sed -nE 's|^// expect: (.*)$|\1|p' "$proof")
     log=/tmp/$(echo "$name" | tr / _).log
     start=$(date +%s)

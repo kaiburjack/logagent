@@ -50,7 +50,8 @@ carry the options:
 ```
 
 `--unwind` is how often a loop may run; a proof whose loops run further fails rather than
-passing on a part of the executions. Where one bound for every loop costs too much, give
+passing on a part of the executions. A proof without a `// cbmc:` line fails at once, because
+without a bound CBMC unrolls the loops until the time limit. Where one bound for every loop costs too much, give
 each its own with `--unwindset` (`cbmc --show-loops` names them). Prefer one call on any
 input over a loop of calls: the reader's proof took minutes as a walk and seconds as one
 step.
