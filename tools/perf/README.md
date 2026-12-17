@@ -167,11 +167,12 @@ test ran, `lcov/` one export per binary, `html/`. Run is not checked:
 
 ## comments-only.py -- an edit that changes only comments (workstation)
 
-`tools/perf/comments-only.py [--base REV] [FILE...]` -- compares each C file's
-tokens with the file at `REV` (default `HEAD`; files: every changed `.c`/`.h`
-under `src/` and `tests/`) and exits 1 on any difference. It also refuses new
-lines over 100 columns and trailing whitespace, and prints the comment lines
-before and after.
+`tools/perf/comments-only.py [--base REV] [FILE...]` -- compares each file
+with the file at `REV` (default `HEAD`; files: every changed `.c`/`.h` under
+`src/` and `tests/`) and exits 1 on any change outside comments: C by tokens,
+Python by syntax tree with docstrings blanked, other files by their lines
+without `#` and Helm comments. It also refuses new lines over 100 columns and
+trailing whitespace, and prints the comment lines before and after.
 
 ## experiments/
 
