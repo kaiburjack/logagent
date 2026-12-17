@@ -611,6 +611,15 @@ static void deferred_sweep(watcher *w)
     }
 }
 
+/* Returns how many bytes of a file `size` bytes long a stop still has to
+ * deliver: up to owed->until, and from owed->resume to the end. */
+static uint64_t stop_pending(const checkpoint_owed *owed, uint64_t size)
+{
+    uint64_t to = LA_MIN(owed->until, size);
+    return (to > owed->from ? to - owed->from : 0) +
+           (owed->resume && size > owed->resume ? size - owed->resume : 0);
+}
+
 /* The bytes from `from` to `size` still due to be read. All of them, except
  * for a file being read up to a stop (adopt_owing()): up to the stop, and
  * from where the rules let it continue, if they did. */
@@ -1081,10 +1090,8 @@ static void adopt_owing(watcher *w, const char *path, const struct stat *st, uin
 {
     uint64_t size = (uint64_t)st->st_size;
     /* Shorter than the stop: a crash lost the file's tail. */
-    if (owed.until > size)
-        owed.until = size;
-    if (owed.resume > size)
-        owed.resume = size;
+    owed.until  = LA_MIN(owed.until, size);
+    owed.resume = LA_MIN(owed.resume, size);
     if (!rotated) {
         pod_identity id = { 0 };
         source_parse_path(path, &id);
@@ -1253,11 +1260,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         /* Waits in the table like any deferred file, so a deletion is counted
          * and a decision reaches it at once (watcher_deferred_count). */
         w->scan.deferred++;
-        uint64_t size  = (uint64_t)st->st_size;
-        uint64_t to    = owed.until < size ? owed.until : size;
-        uint64_t bytes = to > owed.from ? to - owed.from : 0;
-        if (owed.resume && size > owed.resume)
-            bytes += size - owed.resume;
+        uint64_t  bytes = stop_pending(&owed, (uint64_t)st->st_size);
         deferred *d = deferred_find(w, st->st_dev, st->st_ino, path);
         if (!d)
             d = deferred_add(w, st->st_dev, st->st_ino, path, 0, false, false, false);
@@ -1530,11 +1533,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
             adopt_owing(w, path, st, birth, owed, true);
             return false;
         }
-        uint64_t size = (uint64_t)st->st_size;
-        uint64_t to   = owed.until < size ? owed.until : size;
-        *owed_bytes   = to > owed.from ? to - owed.from : 0;
-        if (owed.resume && size > owed.resume)
-            *owed_bytes += size - owed.resume;
+        *owed_bytes = stop_pending(&owed, (uint64_t)st->st_size);
         return true;
     }
 
@@ -1880,10 +1879,8 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     uint64_t    size    = decoded ? (uint64_t)plain.st_size : 0;
     if (stopped) {
         /* Shorter than the stop: what is there is all that is due. */
-        if (owed.until > size)
-            owed.until = size;
-        if (owed.resume > size)
-            owed.resume = size;
+        owed.until  = LA_MIN(owed.until, size);
+        owed.resume = LA_MIN(owed.resume, size);
     }
     /* Nothing past the position (empty, or read to its end by an earlier
      * run): mark it like a read copy (checkpoint_source()), or every scan
