@@ -12,6 +12,21 @@
 
 #include "record.h"
 
+/* Returns the smallest power of two that is at least `v`, and at least 2.
+ * `v` must not be above 2^31. */
+static inline uint32_t round_up_pow2(uint32_t v)
+{
+    if (v < 2)
+        return 2;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1;
+}
+
 typedef struct {
     record **items;
     uint32_t cap; /* power of two */

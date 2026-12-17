@@ -7,6 +7,7 @@
 
 #include "log.h"
 #include "metrics.h"
+#include "queue.h"
 #include "route.h"
 
 /* Scans backwards for the '/' that precedes the component ending at `from`.
@@ -132,19 +133,6 @@ bool source_parse_path(const char *path, pod_identity *out)
 
     *out = id;
     return true;
-}
-
-static uint32_t round_up_pow2(uint32_t v)
-{
-    if (v < 2)
-        return 2;
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    return v + 1;
 }
 
 static uint32_t g_serial;

@@ -2,19 +2,6 @@
 
 #include <stdlib.h>
 
-static uint32_t round_up_pow2(uint32_t v)
-{
-    if (v < 2)
-        return 2;
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    return v + 1;
-}
-
 bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
 {
     /* Fields first, so a failed allocation leaves cap 0 and set indices, not

@@ -573,7 +573,7 @@ static bool owed_to_copy(watcher *w, const deferred *d)
 {
     char        gz[PATH_MAX];
     struct stat st;
-    if (!w->cp || !d->rotated ||
+    if (!d->rotated ||
         snprintf(gz, sizeof(gz), "%s.gz", d->path) >= (int)sizeof(gz) || stat(gz, &st) != 0 ||
         !S_ISREG(st.st_mode))
         return false;
@@ -913,7 +913,7 @@ static void recall_voices(watcher *w, source *src, uint64_t offset)
 {
     uint8_t  lock[2];
     uint64_t at[2];
-    if (!w->cp || !checkpoint_voices(w->cp, src->dev, src->ino, src->birth_ns, lock, at))
+    if (!checkpoint_voices(w->cp, src->dev, src->ino, src->birth_ns, lock, at))
         return;
     for (int s = 0; s < 2; s++) {
         if (lock[s] && at[s] < offset) {
@@ -930,7 +930,7 @@ static uint64_t vouched_offset(watcher *w, const source *src, uint64_t size, uin
                                bool *recorded)
 {
     uint64_t at = 0;
-    if (!*recorded || !w->cp ||
+    if (!*recorded ||
         !checkpoint_disowns(w->cp, src->dev, src->ino, src->birth_ns, src->fd, size, &at))
         return offset;
     if (size < at)
@@ -1508,7 +1508,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
          * place among the rotations and names its position from now on. */
         if (held->fd >= 0) {
             held->stamp = rotation_stamp(path);
-            if (w->cp && !held->compressed)
+            if (!held->compressed)
                 checkpoint_moved(w->cp, held->dev, held->ino, held->birth_ns, path);
         }
         return false;
@@ -1813,7 +1813,7 @@ static void copy_decompressed(watcher *w, const struct stat *st)
  * plain rotation (adopt_owing()). */
 static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
 {
-    if (!w->cp || find_source(w, st, path, nullptr))
+    if (find_source(w, st, path, nullptr))
         return;
     uint64_t birth = path_birth_ns(path);
     /* At a directory's first scan, enter a copy the positions do not name. */
@@ -2323,8 +2323,7 @@ static void scan_container_dir(watcher *w, const char *dir)
     /* Copies are listed while a position names one to read, and at the first
      * look at the directory, when copies with no position are judged. */
     w->scan_first_look     = first_look_at(w, dir);
-    bool        compressed = w->cp && (w->scan_first_look ||
-                                       checkpoint_names_compressed(w->cp));
+    bool        compressed = w->scan_first_look || checkpoint_names_compressed(w->cp);
     w->scan_names.len      = 0;
     w->scan_latest       = 0;
     w->scan_latest_known = false;
@@ -3473,8 +3472,7 @@ void watcher_free(watcher *w)
 {
     if (!w)
         return;
-    if (w->cp)
-        checkpoint_set_held(w->cp, nullptr, nullptr);
+    checkpoint_set_held(w->cp, nullptr, nullptr);
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
         free(w->scan_failed_dir[i]);
     for (unsigned i = 0; i < w->unjudged_count; i++)
@@ -3676,7 +3674,7 @@ void watcher_drain_end(watcher *w)
         /* A rotated log is deleted once compressed: the position moves to the
          * copy and the next start reads the rest from there. Without a copy
          * the position goes, and the loss is counted here once. */
-        if (w->cp && checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+        if (checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
                                                 src->safe_offset) &&
             checkpoint_leave_to_copy(w->cp, src->dev, src->ino, src->birth_ns))
             continue;
@@ -3745,7 +3743,7 @@ static void let_go(watcher *w, source *src, uint64_t size)
 {
     uint64_t unread = owed_between(src, src->read_offset, size);
     char     who[SOURCE_DESCRIBE_MAX];
-    if (w->cp && checkpoint_copy_holds_rest(w->cp, src->dev, src->ino, src->birth_ns)) {
+    if (checkpoint_copy_holds_rest(w->cp, src->dev, src->ino, src->birth_ns)) {
         /* The copy holds the unread bytes, read once the rest is delivered. */
         give_back_unended(src);
         log_info("watcher: letting go of %s, deleted with %llu byte(s) unread, which its "
@@ -3760,8 +3758,7 @@ static void let_go(watcher *w, source *src, uint64_t size)
                  (unsigned long long)w->cfg.max_deleted_bytes);
         metric_add(w->m.deleted_abandoned[ABANDONED_BUDGET], unread);
     }
-    if (w->cp)
-        checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, src->read_offset);
+    checkpoint_seen(w->cp, src->dev, src->ino, src->birth_ns, src->read_offset);
     src->unlinked = true;
     drop_file_watch(w, src);
     close(src->fd);
@@ -3802,8 +3799,7 @@ static void deleted_within_budget(watcher *w)
 
 void watcher_sample_gauges(watcher *w)
 {
-    if (w->cp)
-        checkpoint_sample_gauges(w->cp);
+    checkpoint_sample_gauges(w->cp);
     metric_set(w->m.inotify_watches, w->watch_count);
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
     metric_set(w->m.deleted_held, deleted_held(w));
