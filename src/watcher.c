@@ -2359,17 +2359,12 @@ static void scan_container_dir(watcher *w, const char *dir)
             qsort(w->scan_files, count, sizeof(*w->scan_files), by_written);
         for (uint32_t i = 0; i < count; i++)
             adopt_named(w, dir, w->scan_names.p + w->scan_files[i].at, w->scan_files[i].current);
-    } else if (!dirread_rewind(&d)) {
-        scan_failed(w, dir);
     } else {
-        /* No memory to put them in order: in the order they are listed. */
-        while ((name = dirread_next(&d, nullptr)) != nullptr) {
-            bool current = is_current_log(name);
-            if (name[0] != '.' && (current || is_rotated_log(name) ||
-                                   (compressed && is_compressed_rotation(name))))
-                adopt_named(w, dir, name, current);
-        }
-        scan_read_out(w, dir, &d);
+        /* There was no memory to sort the names. The directory counts as not
+         * read in this scan, so nothing under it is retired, and the next
+         * scan tries again. */
+        errno = ENOMEM;
+        scan_failed(w, dir);
     }
     w->scan_latest_known = false;
     w->scan_first_look   = false;

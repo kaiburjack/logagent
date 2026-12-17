@@ -62,14 +62,6 @@ const char *dirread_next(dirread *d, unsigned char *type)
     return (const char *)e + NAME_AT;
 }
 
-bool dirread_rewind(dirread *d)
-{
-    d->pos   = 0;
-    d->end   = 0;
-    d->error = 0;
-    return lseek(d->fd, 0, SEEK_SET) == 0;
-}
-
 void dirread_close(dirread *d)
 {
     if (d->fd >= 0)

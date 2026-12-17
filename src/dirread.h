@@ -31,9 +31,6 @@ bool dirread_open(dirread *d, const char *path);
  * at the end and on a failed read; d->error tells which, and stays set. */
 const char *dirread_next(dirread *d, unsigned char *type);
 
-/* Back to the first entry. False, errno set, when the seek fails. */
-bool dirread_rewind(dirread *d);
-
 void dirread_close(dirread *d);
 
 #endif /* LOGAGENT_DIRREAD_H */

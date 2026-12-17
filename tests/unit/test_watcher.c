@@ -5756,9 +5756,9 @@ static void test_an_earlier_instance_that_cannot_be_read_holds_nobody(void)
 
 /* ------------------------------------------------------------- dirread -- */
 
-/* Every entry once, across as many reads as the directory takes: two hundred
- * names of sixty bytes are twenty kilobytes of entries, ten times the
- * reader's buffer. With its type, and from the start again after a rewind. */
+/* Checks that every entry is listed once, with its type, across as many
+ * reads as the directory takes. Two hundred names of sixty bytes are twenty
+ * kilobytes of entries, ten times the reader's buffer. */
 static void test_dirread_lists_every_entry_once(void)
 {
     enum { FILES = 200 };
@@ -5777,53 +5777,35 @@ static void test_dirread_lists_every_entry_once(void)
     CHECK(mkdir(path, 0755) == 0);
 
     dirread d;
-    for (int lap = 0; lap < 2; lap++) {
-        if (lap == 0)
-            CHECK(dirread_open(&d, root));
-        else
-            CHECK(dirread_rewind(&d));
-        bool          seen[FILES] = { false };
-        int           files = 0, dots = 0, subs = 0, other = 0;
-        const char   *name;
-        unsigned char type;
-        while ((name = dirread_next(&d, &type)) != nullptr) {
-            int i;
-            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-                dots++;
-                CHECK(type == DT_DIR);
-            } else if (strcmp(name, "sub") == 0) {
-                subs++;
-                CHECK(type == DT_DIR);
-            } else if (sscanf(name, "%3d-", &i) == 1 && i >= 0 && i < FILES && !seen[i]) {
-                seen[i] = true;
-                files++;
-                CHECK(type == DT_REG);
-            } else {
-                other++;
-            }
-            /* The second lap stops half way, for the rewind below. */
-            if (lap == 1 && files == FILES / 2)
-                break;
-        }
-        if (lap == 0) {
-            CHECK_U64((uint64_t)files, FILES);
-            CHECK_U64((uint64_t)dots, 2);
-            CHECK_U64((uint64_t)subs, 1);
-            CHECK_U64((uint64_t)other, 0);
-            CHECK_U64((uint64_t)d.error, 0);
-            /* The end stays the end. */
-            CHECK(dirread_next(&d, nullptr) == nullptr);
-            CHECK_U64((uint64_t)d.error, 0);
+    CHECK(dirread_open(&d, root));
+    bool          seen[FILES] = { false };
+    int           files = 0, dots = 0, subs = 0, other = 0;
+    const char   *name;
+    unsigned char type;
+    while ((name = dirread_next(&d, &type)) != nullptr) {
+        int i;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            dots++;
+            CHECK(type == DT_DIR);
+        } else if (strcmp(name, "sub") == 0) {
+            subs++;
+            CHECK(type == DT_DIR);
+        } else if (sscanf(name, "%3d-", &i) == 1 && i >= 0 && i < FILES && !seen[i]) {
+            seen[i] = true;
+            files++;
+            CHECK(type == DT_REG);
         } else {
-            CHECK_U64((uint64_t)files, FILES / 2);
+            other++;
         }
     }
-    /* And after a rewind part of the way through, the whole of it again. */
-    CHECK(dirread_rewind(&d));
-    int all = 0;
-    while (dirread_next(&d, nullptr) != nullptr)
-        all++;
-    CHECK_U64((uint64_t)all, FILES + 3);
+    CHECK_U64((uint64_t)files, FILES);
+    CHECK_U64((uint64_t)dots, 2);
+    CHECK_U64((uint64_t)subs, 1);
+    CHECK_U64((uint64_t)other, 0);
+    CHECK_U64((uint64_t)d.error, 0);
+    /* The end stays the end. */
+    CHECK(dirread_next(&d, nullptr) == nullptr);
+    CHECK_U64((uint64_t)d.error, 0);
     dirread_close(&d);
     CHECK_U64((uint64_t)d.fd, (uint64_t)-1);
 
