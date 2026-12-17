@@ -2072,6 +2072,8 @@ The record then carries the text twice: as the body and as thirty attributes.
 fields hold the whole line. A line no parser recognised keeps its text, which is all it has. So
 does a line whose fields hold less than it: a value cut at `max_field_bytes`, members past
 `max_fields`, a key that is repeated, empty or over 128 bytes, a second `msg` or `time`.
+The body also stays when OTLP cuts an attribute at 1,024 bytes, when logfmt leaves text
+outside the pairs, or when an Envoy access log contains a value the parser skips.
 
 #### Compression
 

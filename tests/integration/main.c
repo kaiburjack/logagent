@@ -27964,8 +27964,8 @@ static void scenario_otlp_body_message(void)
     CHECK(it_stub_start(&stub, port, dir, 200));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n    body: message\n");
-    env_start_config(&e);
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n    body: message\n"
+                          "parse:\n  json: { max_field_bytes: 2KB }\n  text: { default: logfmt }\n");
 
     static const char LINES[] =
         "2026-01-01T00:00:00.000000000Z stdout F {\"message\":\"named\",\"a\":\"1\"}\n"
@@ -27973,7 +27973,13 @@ static void scenario_otlp_body_message(void)
         "2026-01-01T00:00:02.000000000Z stdout F not json at all\n"
         "2026-01-01T00:00:03.000000000Z stdout F {\"status\":\"200\",\"status\":\"503\"}\n";
     it_append(log, LINES, sizeof(LINES) - 1);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 10000));
+    char large[1200];
+    snprintf(large, sizeof(large), "{\"detail\":\"%01100dENDVALUE\"}", 1);
+    it_append_cri(log, TS, "stdout", "F", large);
+    static const char partial[] = "connection refused host=api attempt=3";
+    it_append_cri(log, TS, "stdout", "F", partial);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 6, 10000));
 
     pb_field resource, scope_logs, rec, f, sv;
     if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
@@ -27985,7 +27991,7 @@ static void scenario_otlp_body_message(void)
         return;
     }
 
-    CHECK_U64(ot_record_count(&scope_logs), 4);
+    CHECK_U64(ot_record_count(&scope_logs), 6);
 
     CHECK(ot_record(&scope_logs, 0, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
@@ -28006,6 +28012,16 @@ static void scenario_otlp_body_message(void)
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
     CHECK(pb_str_is(&sv, "{\"status\":\"200\",\"status\":\"503\"}"));
+
+    CHECK(ot_record(&scope_logs, 4, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "detail", &f) && f.len == 1024);
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f) &&
+          pb_first(f.data, f.len, OT_STRING_VALUE, &sv) && pb_str_is(&sv, large));
+
+    CHECK(ot_record(&scope_logs, 5, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "host", &f) && pb_str_is(&f, "api"));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f) &&
+          pb_first(f.data, f.len, OT_STRING_VALUE, &sv) && pb_str_is(&sv, partial));
 
     env_stop(&e);
     it_stub_stop(&stub);

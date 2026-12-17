@@ -370,9 +370,20 @@ static bool file_attrs(otlp_sink *os, const record *r)
 
 static bool body_sent(const otlp_sink *os, const record *r)
 {
-    bool redundant = r->field_count > 0 && !r->msg_parsed && !r->lift_incomplete;
-    return r->msg_len && (os->body_mode == SINK_BODY_LINE ||
-                          (os->body_mode == SINK_BODY_MESSAGE && !redundant));
+    if (!r->msg_len || os->body_mode == SINK_BODY_NONE)
+        return false;
+    if (os->body_mode == SINK_BODY_LINE || !r->field_count || r->msg_parsed || r->lift_incomplete)
+        return true;
+
+    if (r->blob_len > OTLP_ATTR_MAX) {
+        record_field_iter it;
+        log_field         f;
+        record_fields_begin(r, &it);
+        while (record_field_next(&it, &f))
+            if (f.key_len > OTLP_ATTR_MAX || f.val_len > OTLP_ATTR_MAX)
+                return true;
+    }
+    return false;
 }
 
 static uint64_t weight_without_body(const record *r)

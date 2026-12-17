@@ -608,6 +608,19 @@ static void test_envoy_vanilla_field_order(void)
     CHECK(field_is(&pl, "user_agent", "kube-probe/1.29"));
     CHECK(field_is(&pl, "authority", "10.0.0.5:8080"));
     CHECK(!field_is(&pl, "duration", "kube-probe/1.29"));
+    CHECK(pl.lift_incomplete);
+
+    static const char base[] =
+        "[2026-08-24T12:00:00.123Z] \"GET /ok HTTP/1.1\" 200 - 0 61 3 - "
+        "\"-\" \"curl\" \"-\" \"example.org\" \"upstream\"";
+    parsed_line complete = run(TEXT_ENVOY, base);
+    CHECK(complete.matched && !complete.lift_incomplete);
+    parsed_line extra = run(TEXT_ENVOY,
+                            "[2026-08-24T12:00:00.123Z] \"GET /ok HTTP/1.1\" 200 - 0 61 3 - "
+                            "\"-\" \"curl\" \"-\" \"example.org\" \"upstream\" extra");
+    CHECK(extra.matched && extra.lift_incomplete);
+    parsed_line request = run(TEXT_ENVOY, "[2026-08-24T12:00:00.123Z] \"unparsed\" 400");
+    CHECK(request.matched && request.lift_incomplete);
 
     parsed_line ist = run(TEXT_ENVOY, ACCESS_500);
     CHECK(ist.matched);
@@ -709,6 +722,10 @@ static void test_logfmt_says_when_the_fields_are_not_the_whole_line(void)
         bool        incomplete;
     } t[] = {
         { "msg=hi a=1 b=2", 0, 0, false },
+        { " \thost=api\t attempt=\"three times\"  ", 0, 0, false },
+        { "connection refused host=api attempt=3", 0, 0, true },
+        { "host=api connection refused attempt=3", 0, 0, true },
+        { "host=api attempt=3 connection refused", 0, 0, true },
         { "msg=hi a=1 b=2 c=3", 2, 0, true },
         { "msg=hi a=0123456789abcdef", 0, 8, true },
         { "msg=hi a=1 a=2", 0, 0, true },

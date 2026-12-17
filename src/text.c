@@ -280,10 +280,13 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
 }
 
 [[gnu::always_inline]] static inline bool next_pair(arena *scratch, const char *s, size_t len,
-                                                    size_t *at, token *key, token *val)
+                                                    size_t *at, token *key, token *val,
+                                                    bool *skipped)
 {
     for (size_t i = *at; i < len;) {
         if (!key_char(s[i])) {
+            if (skipped && s[i] != ' ' && s[i] != '\t')
+                *skipped = true;
             i++;
             continue;
         }
@@ -291,6 +294,8 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
         while (i < len && key_char(s[i]))
             i++;
         if (i >= len || s[i] != '=' || !key_is_a_name(s + ks, i - ks)) {
+            if (skipped)
+                *skipped = true;
             while (i < len && s[i] != ' ' && s[i] != '\t')
                 i++;
             continue;
@@ -312,7 +317,7 @@ static void lift_logfmt(arena *scratch, parsed_line *out, const json_parse_confi
                         const char *s, size_t len)
 {
     token k, v;
-    for (size_t i = 0; next_pair(scratch, s, len, &i, &k, &v);)
+    for (size_t i = 0; next_pair(scratch, s, len, &i, &k, &v, nullptr);)
         add_field(scratch, out, cfg, k.s, k.len, v.s, v.len);
 }
 
@@ -328,7 +333,8 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
     uint32_t msg_rank = UINT32_MAX;
 
     token k, v;
-    for (size_t i = 0; next_pair(scratch, line, len, &i, &k, &v);) {
+    bool skipped = false;
+    for (size_t i = 0; next_pair(scratch, line, len, &i, &k, &v, &skipped);) {
         pairs++;
 
         uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
@@ -372,6 +378,7 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
     if (pairs == 0)
         return false;
 
+    out->lift_incomplete |= skipped;
     return accept(out, out->severity, msg ? msg : line, msg ? msg_len : len);
 }
 
@@ -663,14 +670,23 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
             add_field(scratch, out, cfg, rf[1].name, rf[1].len, path.s, path.len);
         if (proto.s && !is_dash(proto.s, proto.len))
             add_field(scratch, out, cfg, rf[2].name, rf[2].len, proto.s, proto.len);
+    } else if (tok[1].len && !is_dash(tok[1].s, tok[1].len)) {
+        out->lift_incomplete = true;
     }
 
     const envoy_field *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
     uint32_t table_len = n >= 16 ? (uint32_t)_Countof(ENVOY_FIELDS)
                                  : (uint32_t)_Countof(ENVOY_FIELDS_VANILLA);
-    for (uint32_t i = 2; i < n && i < table_len; i++)
-        if (table[i].name && tok[i].len && !is_dash(tok[i].s, tok[i].len))
-            add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
+    out->lift_incomplete |= n == ENVOY_MAX_TOKENS;
+    for (uint32_t i = 2; i < n; i++) {
+        if (!tok[i].len || is_dash(tok[i].s, tok[i].len))
+            continue;
+        if (i >= table_len || !table[i].name) {
+            out->lift_incomplete = true;
+            continue;
+        }
+        add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
+    }
 
     sev = http_status_severity(tok[2].s[0]);
     return accept(out, sev ? sev : out->severity, line, len);
