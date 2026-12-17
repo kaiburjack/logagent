@@ -129,30 +129,12 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
     return c;
 }
 
-/* The same by polynomial multiplication, where the processor has PMULL --
- * the arrangement of crc_clmul() below, which says how it works, with the
- * same constants.
- *
- * Not for fewer instructions: for instructions that do not wait for one
- * another. A CRC instruction takes the register the one before it left, so
- * a body is one chain as long as itself, a word every three cycles however
- * wide the processor. A lane is a chain too -- a fold is two multiplications
- * and the additions behind them, five to seven cycles -- so the lanes are as
- * many as it takes for the processor's width, and not their latency, to be
- * what bounds the step: eight, a hundred and twenty-eight bytes. On an M4
- * that is 67 GB/s, against 34 for four lanes; and 83 when a fold's two
- * additions are one three-way EOR3, which the SHA3 extension has and which
- * the kernel reports (an Apple processor has it). A body of records
- * compresses at five to six gigabytes a second, so at four lanes the
- * checksum was a fifth of what gzip took.
- *
- * The lanes fold down to sixteen bytes that carry the checksum of everything
- * before them. The CRC instruction finishes those bytes and the rest of the
- * body. A body shorter than 128 bytes goes to the CRC instruction alone.
- *
- * The constants, each a power of x mod P as crc_clmul() describes them,
- * name how far a fold moves a lane: 1024 bits in the loop, 512 to bring
- * eight lanes to four, 128 to bring four to one. */
+/* The same by polynomial multiplication (PMULL), laid out as in crc_clmul()
+ * with the same constants. CRC instructions form one dependency chain (a
+ * word per three cycles); eight independent lanes of 16 bytes keep the
+ * processor busy: on an M4 67 GB/s, 34 with four lanes, 83 with SHA3's EOR3.
+ * The lanes fold to 16 bytes, which the CRC instruction finishes with the
+ * rest. A body shorter than 128 bytes goes to the CRC instruction alone. */
 #define DF_PMULL_LO(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 0), (k)))
 #define DF_PMULL_HI(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 1), (k)))
 #define DF_FOLD_EOR(x, k_lo, k_hi, next)                                                          \
@@ -246,31 +228,17 @@ static bool cpu_adds_three_ways(void)
 
 #if defined(__x86_64__)
 #define DF_CRC_CLMUL 1
-/* On x86-64 the instruction called crc32 is for another polynomial, and
- * gzip's is computed by multiplying without carries instead (Gopal and
- * others, "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
- * Instruction", Intel 2009; this is the arrangement zlib's forks use).
- *
- * The register is eight lanes of 128 bits. A step takes a hundred and
- * twenty-eight bytes: each lane is multiplied by x^1056 and x^992 mod P --
- * which is what moving it 1024 bits further along the message does to it --
- * and the next sixteen bytes are added. At the end the eight lanes are
- * folded into four by 512 bits and those into one, 128 bits at a time, the
- * one into 64 bits, and those reduced to 32 by Barrett's method, which is two
- * more multiplications, by P's inverse and by P. Eight lanes rather than
- * four because a lane is a chain of a multiplication and two additions,
- * about nine cycles where the multiplier takes one product a cycle: four
- * lanes leave it idle part of the time, eight do not.
- *
- * The constants are those powers of x mod P, bit-reflected like everything
- * else in this checksum and shifted up one, since a carry-less product of two
- * reflected values comes out one bit low. They can be had from the
- * polynomial in a dozen lines, and the tests hold what this computes to the
- * tables at every length and alignment.
- *
- * A body shorter than 128 bytes, and the last 15 bytes or fewer of a longer
- * one, go to the tables. PCLMULQDQ is in every x86-64 processor since 2010.
- * The agent checks for it once, and only this function is compiled for it. */
+/* x86-64's crc32 instruction uses another polynomial, so gzip's CRC is done
+ * by carry-less multiplication (Gopal et al., "Fast CRC Computation for
+ * Generic Polynomials Using PCLMULQDQ Instruction", Intel 2009). Eight
+ * 128-bit lanes take 128 bytes a step: multiplying by x^1056 and x^992 mod P
+ * moves a lane 1024 bits on. The lanes then fold to one, then to 64 bits,
+ * and Barrett reduction leaves 32. Eight lanes keep the multiplier busy
+ * through each lane's nine-cycle chain. The constants are bit-reflected and
+ * shifted up one, since a carry-less product of reflected values comes out
+ * one bit low. A body shorter than 128 bytes, and the last 15 bytes or fewer
+ * of a longer one, go to the tables. Detected once; only this function is
+ * compiled for it. */
 __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const unsigned char *p,
                                                             size_t n)
 {
@@ -338,13 +306,15 @@ static bool cpu_multiplies_without_carries(void)
 }
 #endif
 
-/* Each way to compute the checksum has this signature. Each one updates the
- * register over the bytes and leaves the inversions to the caller. */
+/* The signature of every way. Each advances the register with no
+ * inversion. */
 typedef uint32_t crc_fn(uint32_t c, const unsigned char *p, size_t n);
 
 /* Returns the fastest way this machine has. The choice is made once, so that a
- * stream fed one document at a time does not check the processor each time. */
-static crc_fn *crc_here(void)
+ * stream fed one document at a time does not check the processor each time.
+ * Kept out of line: inlined into stream_run, it changes the register use of
+ * the match finder and costs about 1% there. */
+[[gnu::noinline]] static crc_fn *crc_here(void)
 {
     static crc_fn *fn;
     if (!fn) {
@@ -621,22 +591,12 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
     head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
 }
 
-/* The match finder, over win[0..end). It looks at every position from
- * ctx->pos up to `limit` and writes each match with the literals before it.
- * Until the stream ends, `limit` stays a longest match short of `end`, so
- * that each position is looked at with as much input ahead of it as if the
- * whole input were there.
- *
- * Positions are offsets into win[]. The tables keep them modulo the window,
- * and a stream's win[] begins at a multiple of the window -- see
- * stream_slide() -- so an offset has the low bits of the stream position it
- * stands for, which are all the tables hold, and nothing needs translating
- * when the window moves. A match reaches back at most the window, so win[]
- * need hold no more than the window before the first position looked at.
- *
- * Inlined, so that the bit writer, the tables and the finder's position are
- * locals for the loop's duration and nothing of them goes back to memory per
- * byte. */
+/* The match finder over win[0..end): writes each match from ctx->pos up to
+ * `limit`, with the literals before it. A stream holds back a longest match
+ * until it ends, so each position sees as much input ahead as if the whole
+ * input were there. A stream's win[] starts at a multiple of the window
+ * (stream_slide()), so offsets keep the tables' low bits. Always inlined, so
+ * that the bit writer and the finder's state stay in registers. */
 [[gnu::always_inline]] static inline void df_find(gzip_ctx *ctx, bitw *wp,
                                                   const unsigned char *win, size_t end,
                                                   size_t limit, unsigned shift)
@@ -826,6 +786,8 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
         buf_free(ctx->win);
     if (buf_reserve(ctx->win, DF_STREAM_WIN) != 0)
         return -1;
+    /* RFC 1952: magic, deflate, no flags, no mtime, no extra flags, unknown OS.
+     * Nothing identifies the machine that wrote it. */
     static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
     if (buf_append(out, HDR, sizeof(HDR)) != 0)
         return -1;
