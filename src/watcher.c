@@ -875,11 +875,24 @@ static void warn_if_unidentified(const source *src)
 
 static void checkpoint_stopped(watcher *w, source *src);
 
+/* Returns the input filter's result for the pod. Sets *unroutable, and
+ * returns FILTER_ACCEPT without calling the filter, if the routes discard
+ * every record from the pod. The routes come first because such a file is
+ * not read whatever the filter says, and the two cases are logged
+ * differently. */
+static filter_result verdict_of(const watcher *w, const pod_identity *pod, bool *unroutable)
+{
+    *unroutable = w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, pod);
+    if (*unroutable || !w->cfg.accept)
+        return FILTER_ACCEPT;
+    return w->cfg.accept(w->cfg.accept_ud, pod);
+}
+
 /* Whether the rules discard everything from this container. */
 static bool discarded(const watcher *w, const pod_identity *pod)
 {
-    return (w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, pod)) ||
-           (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, pod) == FILTER_SUPPRESS);
+    bool unroutable;
+    return verdict_of(w, pod, &unroutable) == FILTER_SUPPRESS || unroutable;
 }
 
 /* A scan meets a file a rule stopped that still delivers what it read before
@@ -1221,12 +1234,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         pod_identity id = { 0 };
         source_parse_path(path, &id);
-        /* Asked first: a file whose records are all discarded is skipped
-         * whatever the filter says, and the two get different log lines. */
-        if (w->cfg.routes_nowhere)
-            unroutable = w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
-        if (!unroutable && w->cfg.accept)
-            verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+        verdict = verdict_of(w, &id, &unroutable);
         pod_identity_free(&id);
     }
 
@@ -1489,10 +1497,7 @@ static filter_result rotated_verdict(watcher *w, const char *path, bool *unrouta
     pod_identity id = { 0 };
     if (unrotated_name(path, base, sizeof(base)))
         source_parse_path(base, &id);
-    *unroutable = w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
-    filter_result verdict = FILTER_ACCEPT;
-    if (!*unroutable && w->cfg.accept)
-        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+    filter_result verdict = verdict_of(w, &id, unroutable);
     pod_identity_free(&id);
     return verdict;
 }
@@ -2493,23 +2498,16 @@ void watcher_scan(watcher *w)
                 (!src->seen && !src->retired))
                 continue;
 
-            if (w->cfg.routes_nowhere &&
-                w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) {
-                log_info("watcher: every record from %s is discarded by the rules, stopping it",
+            bool          unroutable;
+            filter_result v = verdict_of(w, &src->pod, &unroutable);
+            if (unroutable || v == FILTER_SUPPRESS) {
+                log_info(unroutable ? "watcher: every record from %s is discarded by the rules, "
+                                      "stopping it"
+                                    : "watcher: collection for %s is turned off by the app "
+                                      "configuration, stopping it",
                          src->path);
                 stop_by_rule(w, src);
-                metric_inc(w->m.retired_unrouted);
-                continue;
-            }
-
-            filter_result v =
-                w->cfg.accept ? w->cfg.accept(w->cfg.accept_ud, &src->pod) : FILTER_ACCEPT;
-            if (v == FILTER_SUPPRESS) {
-                log_info("watcher: collection for %s is turned off by the app configuration, "
-                         "stopping it",
-                         src->path);
-                stop_by_rule(w, src);
-                metric_inc(w->m.retired_collect);
+                metric_inc(unroutable ? w->m.retired_unrouted : w->m.retired_collect);
                 continue;
             }
             if (v != FILTER_REJECT)
