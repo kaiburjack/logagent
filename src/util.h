@@ -640,6 +640,59 @@ typedef union {
     lanes16       v;
 } block16;
 
+/* Loads 4 or 8 bytes from any address, in the machine's byte order. */
+static inline uint32_t load_u32(const void *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t load_u64(const void *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* Returns how many bytes at a and b are equal, up to max. The lz4 and snappy
+ * compressors extend each match with it. Matches in a request of records run
+ * to hundreds of bytes, so it compares 32 bytes a step, then 8. That needs
+ * little-endian, where the XOR's lowest set bit is in the first differing
+ * byte; elsewhere it compares a byte at a time. */
+static inline size_t mem_same(const void *a, const void *b, size_t max)
+{
+    const unsigned char *x = a, *y = b;
+    size_t               l = 0;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (l + 32 <= max) {
+        uint64_t d0 = load_u64(x + l) ^ load_u64(y + l);
+        uint64_t d1 = load_u64(x + l + 8) ^ load_u64(y + l + 8);
+        uint64_t d2 = load_u64(x + l + 16) ^ load_u64(y + l + 16);
+        uint64_t d3 = load_u64(x + l + 24) ^ load_u64(y + l + 24);
+        if (d0 | d1 | d2 | d3) {
+            if (d0)
+                return l + ((size_t)__builtin_ctzll(d0) >> 3);
+            if (d1)
+                return l + 8 + ((size_t)__builtin_ctzll(d1) >> 3);
+            if (d2)
+                return l + 16 + ((size_t)__builtin_ctzll(d2) >> 3);
+            return l + 24 + ((size_t)__builtin_ctzll(d3) >> 3);
+        }
+        l += 32;
+    }
+    while (l + 8 <= max) {
+        uint64_t d = load_u64(x + l) ^ load_u64(y + l);
+        if (d)
+            return l + ((size_t)__builtin_ctzll(d) >> 3);
+        l += 8;
+    }
+#endif
+    while (l < max && x[l] == y[l])
+        l++;
+    return l;
+}
+
 /* One to seven bytes as a word, for a yes/no test over all of them, built
  * from overlapping halves. Unused lanes hold '0', which is clean in JSON and
  * legal in a label name. Lane order is not preserved. */

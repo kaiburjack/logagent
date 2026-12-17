@@ -66,20 +66,6 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
 static_assert(DF_INSERT_STRIDE >= 1u, "a stride of nothing does not advance");
 static_assert(DF_INSERT_LONG > 2u * DF_INSERT_EDGE, "a long match has an inside");
 
-static inline uint32_t load32(const unsigned char *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline uint64_t load64(const unsigned char *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 /* ------------------------------------------------------------------ crc -- */
 
 /* CRC-32 as gzip has it, by one of four ways the processor allows; by table
@@ -111,7 +97,7 @@ static uint32_t crc_tables(uint32_t c, const unsigned char *p, size_t n)
         crc_init();
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     for (; n >= 8; n -= 8, p += 8) {
-        uint64_t w = load64(p) ^ c;
+        uint64_t w = load_u64(p) ^ c;
         c = g_crc_table[7][w & 0xff] ^ g_crc_table[6][(w >> 8) & 0xff] ^
             g_crc_table[5][(w >> 16) & 0xff] ^ g_crc_table[4][(w >> 24) & 0xff] ^
             g_crc_table[3][(w >> 32) & 0xff] ^ g_crc_table[2][(w >> 40) & 0xff] ^
@@ -131,13 +117,13 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
                                                         size_t n)
 {
     for (; n >= 32; n -= 32, p += 32) {
-        c = __crc32d(c, load64(p));
-        c = __crc32d(c, load64(p + 8));
-        c = __crc32d(c, load64(p + 16));
-        c = __crc32d(c, load64(p + 24));
+        c = __crc32d(c, load_u64(p));
+        c = __crc32d(c, load_u64(p + 8));
+        c = __crc32d(c, load_u64(p + 16));
+        c = __crc32d(c, load_u64(p + 24));
     }
     for (; n >= 8; n -= 8, p += 8)
-        c = __crc32d(c, load64(p));
+        c = __crc32d(c, load_u64(p));
     for (size_t i = 0; i < n; i++)
         c = __crc32b(c, p[i]);
     return c;
@@ -445,17 +431,16 @@ static void bw_flush(bitw *w)
 
 /* --------------------------------------------------------- fixed tables -- */
 
-/* The length and distance alphabets, from RFC 1951 section 3.2.5. */
-static const uint16_t LEN_BASE[29] = { 3,  4,  5,  6,  7,  8,  9,  10,  11,  13,
+const uint16_t DEFLATE_LEN_BASE[29] = { 3,  4,  5,  6,  7,  8,  9,  10,  11,  13,
                                        15, 17, 19, 23, 27, 31, 35, 43,  51,  59,
                                        67, 83, 99, 115, 131, 163, 195, 227, 258 };
-static const uint8_t  LEN_EXTRA[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+const uint8_t  DEFLATE_LEN_EXTRA[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
                                         2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
-static const uint16_t DIST_BASE[30] = { 1,    2,    3,    4,    5,    7,     9,     13,
+const uint16_t DEFLATE_DIST_BASE[30] = { 1,    2,    3,    4,    5,    7,     9,     13,
                                         17,   25,   33,   49,   65,   97,    129,   193,
                                         257,  385,  513,  769,  1025, 1537,  2049,  3073,
                                         4097, 6145, 8193, 12289, 16385, 24577 };
-static const uint8_t DIST_EXTRA[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
+const uint8_t DEFLATE_DIST_EXTRA[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
                                         4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
                                         9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
@@ -515,23 +500,23 @@ static void tables_init(void)
     g_end_of_block = (uint32_t)bits[256] << 24 | codes[256];
 
     for (unsigned slot = 0; slot < 29; slot++) {
-        unsigned last = slot == 28 ? DF_MAX_MATCH : LEN_BASE[slot + 1] - 1u;
+        unsigned last = slot == 28 ? DF_MAX_MATCH : DEFLATE_LEN_BASE[slot + 1] - 1u;
         /* The last slot is a length on its own, 258, and the one before it
          * stops a length short of it. */
         if (slot == 27)
             last = DF_MAX_MATCH - 1;
-        for (unsigned len = LEN_BASE[slot]; len <= last; len++) {
+        for (unsigned len = DEFLATE_LEN_BASE[slot]; len <= last; len++) {
             unsigned sym = 257 + slot;
-            uint32_t v   = codes[sym] | (uint32_t)(len - LEN_BASE[slot]) << bits[sym];
-            g_len[len]   = (uint32_t)(bits[sym] + LEN_EXTRA[slot]) << 24 | v;
+            uint32_t v   = codes[sym] | (uint32_t)(len - DEFLATE_LEN_BASE[slot]) << bits[sym];
+            g_len[len]   = (uint32_t)(bits[sym] + DEFLATE_LEN_EXTRA[slot]) << 24 | v;
         }
     }
 
     /* Distances are a flat five-bit code, 0 through 29. */
     for (unsigned slot = 0; slot < 30; slot++) {
         g_dist_code[slot] = (uint8_t)reverse_bits((uint16_t)slot, 5);
-        unsigned last     = slot == 29 ? 32768u : DIST_BASE[slot + 1] - 1u;
-        for (unsigned d = DIST_BASE[slot]; d <= last; d++) {
+        unsigned last     = slot == 29 ? 32768u : DEFLATE_DIST_BASE[slot + 1] - 1u;
+        for (unsigned d = DEFLATE_DIST_BASE[slot]; d <= last; d++) {
             if (d <= 256)
                 g_dist_slot_near[d - 1] = (uint8_t)slot;
             else
@@ -553,8 +538,8 @@ static inline void emit_match(bitw *w, unsigned len, unsigned dist)
     uint32_t l     = g_len[len];
     unsigned lbits = l >> 24;
     unsigned slot  = dist <= 256 ? g_dist_slot_near[dist - 1] : g_dist_slot_far[(dist - 1) >> 7];
-    uint32_t d     = g_dist_code[slot] | (uint32_t)(dist - DIST_BASE[slot]) << 5;
-    bw_put(w, (l & 0xffffffu) | d << lbits, lbits + 5u + DIST_EXTRA[slot]);
+    uint32_t d     = g_dist_code[slot] | (uint32_t)(dist - DEFLATE_DIST_BASE[slot]) << 5;
+    bw_put(w, (l & 0xffffffu) | d << lbits, lbits + 5u + DEFLATE_DIST_EXTRA[slot]);
 }
 
 /* ------------------------------------------------------- the match finder -- */
@@ -600,10 +585,10 @@ static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b
     unsigned l = 0;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     while (l + 32 <= max) {
-        uint64_t x0 = load64(a + l) ^ load64(b + l);
-        uint64_t x1 = load64(a + l + 8) ^ load64(b + l + 8);
-        uint64_t x2 = load64(a + l + 16) ^ load64(b + l + 16);
-        uint64_t x3 = load64(a + l + 24) ^ load64(b + l + 24);
+        uint64_t x0 = load_u64(a + l) ^ load_u64(b + l);
+        uint64_t x1 = load_u64(a + l + 8) ^ load_u64(b + l + 8);
+        uint64_t x2 = load_u64(a + l + 16) ^ load_u64(b + l + 16);
+        uint64_t x3 = load_u64(a + l + 24) ^ load_u64(b + l + 24);
         if (x0 | x1 | x2 | x3) {
             if (x0)
                 return l + ((unsigned)__builtin_ctzll(x0) >> 3);
@@ -616,7 +601,7 @@ static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b
         l += 32;
     }
     while (l + 8 <= max) {
-        uint64_t x = load64(a + l) ^ load64(b + l);
+        uint64_t x = load_u64(a + l) ^ load_u64(b + l);
         if (x)
             return l + ((unsigned)__builtin_ctzll(x) >> 3);
         l += 8;
@@ -631,7 +616,7 @@ static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b
 static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *at, size_t pos,
                           unsigned shift)
 {
-    unsigned h                  = hash4(load32(at), shift);
+    unsigned h                  = hash4(load_u32(at), shift);
     prev[pos & (DF_WINDOW - 1)] = head[h];
     head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
 }
@@ -667,12 +652,12 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
 
     while (pos + DF_MIN_MATCH <= end && pos < limit) {
         unsigned maxlen = end - pos > DF_MAX_MATCH ? DF_MAX_MATCH : (unsigned)(end - pos);
-        uint32_t here   = load32(AT(pos));
+        uint32_t here   = load_u32(AT(pos));
         unsigned best = 0, best_dist = 0;
 
         /* The last match's distance first: records repeat a record apart.
          * A maximal match there skips the search. */
-        if (rep && load32(AT(pos - rep)) == here) {
+        if (rep && load_u32(AT(pos - rep)) == here) {
             best      = same_bytes(AT(pos), AT(pos - rep), maxlen);
             best_dist = rep;
         }
@@ -694,7 +679,7 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
                 const unsigned char *cand = AT(pos - dist);
                 /* The hashed bytes and the byte that would beat the best:
                  * most candidates fail one of these two compares. */
-                if (load32(cand) == here && cand[best] == AT(pos)[best]) {
+                if (load_u32(cand) == here && cand[best] == AT(pos)[best]) {
                     unsigned l = same_bytes(AT(pos), cand, maxlen);
                     if (l > best) {
                         best      = l;

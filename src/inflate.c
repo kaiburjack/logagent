@@ -240,16 +240,6 @@ static int decode(inf *s, const huff *h)
 
 /* ------------------------------------------------------------ blocks -- */
 
-static const uint16_t LBASE[29] = { 3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
-                                    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
-static const uint8_t  LEXT[29]  = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
-                                    2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
-static const uint16_t DBASE[30] = { 1,    2,    3,    4,    5,    7,     9,     13,    17,  25,
-                                    33,   49,   65,   97,   129,  193,   257,   385,   513, 769,
-                                    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
-static const uint8_t  DEXT[30]  = { 0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
-                                    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
-
 static gunzip_status fault(int sym)
 {
     return sym == SHORT ? GUNZIP_TRUNCATED : GUNZIP_CORRUPT;
@@ -273,13 +263,13 @@ static gunzip_status codes(inf *s)
         sym -= 257;
         if (sym >= 29)
             return GUNZIP_CORRUPT; /* 286 and 287: in the fixed code, never sent */
-        unsigned len = LBASE[sym] + bits(s, LEXT[sym]);
+        unsigned len = DEFLATE_LEN_BASE[sym] + bits(s, DEFLATE_LEN_EXTRA[sym]);
         int      d   = decode(s, &s->dist);
         if (d < 0)
             return fault(d);
         if (d >= 30)
             return GUNZIP_CORRUPT;
-        unsigned dist = DBASE[d] + bits(s, DEXT[d]);
+        unsigned dist = DEFLATE_DIST_BASE[d] + bits(s, DEFLATE_DIST_EXTRA[d]);
         if (s->short_input)
             return GUNZIP_TRUNCATED;
         if (dist > s->member)

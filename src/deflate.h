@@ -9,6 +9,7 @@
 #define LOGAGENT_DEFLATE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "util.h"
 
@@ -27,15 +28,12 @@ void      gzip_free(gzip_ctx *ctx);
 gzip_ctx *gzip_shared(void);
 void      gzip_shared_free(void);
 
-/* Writes one gzip member a piece at a time, as its input is made: begin, feed
- * any number of pieces, end. The member is the same however the input is cut
- * into pieces, byte for byte while the input fits the window. The input is
- * never held whole. The stream keeps a 128 KB window of it, made at the first
- * stream and kept with the context. `hint` is about how much input is coming,
- * and sizes the match table. Each returns 0, or -1 if `out` or the window
- * could not grow. `out` holds the member once gzip_stream_end() has returned
- * 0. An empty input gives a valid empty member. Members are independent:
- * nothing of one is used to compress the next. */
+/* One member written in pieces: begin, feed, end. The input is never held
+ * whole, only a 128 KB window kept with the context. The member is the same
+ * however the input is cut, while the input fits in that window. An empty
+ * input gives a valid empty member, and members are independent. `hint` (the
+ * expected input size) sizes the hash table. Each returns 0, or -1 if `out`
+ * or the window could not grow. */
 int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint);
 int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n);
 int gzip_stream_end(gzip_ctx *ctx, buf *out);
@@ -57,20 +55,27 @@ size_t gzip_stream_slack(size_t n);
  * size in bytes; the next stream makes it again. */
 size_t gzip_rest(gzip_ctx *ctx);
 
-/* Returns the CRC-32 that ends a gzip member. It uses the processor's CRC or
- * carry-less multiply instructions where it has them, and tables where it has
- * not. */
+/* The CRC-32 a member ends with, by the processor's instructions where it has
+ * them, else by table. */
 uint32_t gzip_crc32(const void *data, size_t n);
 
 /* Continues a CRC over `data`: gzip_crc32_more(0, ...) is gzip_crc32(...), so
  * a member decoded in pieces is checked piece by piece (inflate.c). */
 uint32_t gzip_crc32_more(uint32_t crc, const void *data, size_t n);
 
-/* Computes the checksum one particular way, so that the tests can check every
- * way this machine has. `way` is "tables", "crc32" (the arm64 CRC
+/* The CRC by the named way, for the tests: "tables", "crc32" (arm64's CRC
  * instruction), "pmull" (arm64 polynomial multiply), "pmull-eor3" (the same
  * with SHA3's three-way XOR) or "pclmulqdq" (x86-64 carry-less multiply).
- * Returns false and writes nothing if this machine or build lacks that way. */
+ * False, writing nothing, when this machine or build lacks that way. */
 bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out);
+
+/* The length and distance alphabets from RFC 1951 section 3.2.5: the base
+ * value and the number of extra bits of length codes 257 to 285 and of
+ * distance codes 0 to 29. deflate.c writes with them and inflate.c reads with
+ * them. */
+extern const uint16_t DEFLATE_LEN_BASE[29];
+extern const uint8_t  DEFLATE_LEN_EXTRA[29];
+extern const uint16_t DEFLATE_DIST_BASE[30];
+extern const uint8_t  DEFLATE_DIST_EXTRA[30];
 
 #endif /* LOGAGENT_DEFLATE_H */

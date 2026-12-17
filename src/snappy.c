@@ -27,74 +27,14 @@ size_t snappy_max_compressed_len(size_t n)
     return 32 + n + n / 6;
 }
 
-static uint32_t load32(const char *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-/* Only compared with itself, so load32's byte order does not matter. */
+/* Only compared with itself, so load_u32's byte order does not matter. */
 static uint32_t hash4(uint32_t bytes, uint32_t shift)
 {
     return (bytes * 0x1e35a7bdu) >> shift;
 }
 
-/* Everything below writes through a raw cursor rather than through buf_putc.
- * stream_run reserves the worst case for its whole output first, using
- * snappy_max_compressed_len(), so the inner loop needs no capacity check and
- * no call per byte. */
-
-static uint64_t load64(const char *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-/* How many bytes match from a and b onward, without reading a past `limit`.
- * b is always earlier in the same buffer, so it needs no limit of its own. */
-static size_t match_len(const char *a, const char *b, const char *limit)
-{
-    size_t m = 0;
-
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    /* 32 bytes a step, then 16, then 8: log lines repeat long runs, so match
-     * extension is the main cost. The 32-byte step only detects a difference;
-     * the later steps locate it. Little-endian only, where the XOR's lowest
-     * set bit is in the first differing byte. */
-    while (a + m + 32 <= limit) {
-        block16 a0, a1, b0, b1, diff;
-        memcpy(a0.b, a + m, sizeof(a0.b));
-        memcpy(a1.b, a + m + 16, sizeof(a1.b));
-        memcpy(b0.b, b + m, sizeof(b0.b));
-        memcpy(b1.b, b + m + 16, sizeof(b1.b));
-        diff.v = (a0.v ^ b0.v) | (a1.v ^ b1.v);
-        if (diff.w[0] | diff.w[1])
-            break;
-        m += 32;
-    }
-    while (a + m + 16 <= limit) {
-        uint64_t x = load64(a + m) ^ load64(b + m);
-        uint64_t y = load64(a + m + 8) ^ load64(b + m + 8);
-        if ((x | y) != 0) {
-            if (x != 0)
-                return m + (size_t)(__builtin_ctzll(x) >> 3);
-            return m + 8 + (size_t)(__builtin_ctzll(y) >> 3);
-        }
-        m += 16;
-    }
-    if (a + m + 8 <= limit) {
-        uint64_t x = load64(a + m) ^ load64(b + m);
-        if (x != 0)
-            return m + (size_t)(__builtin_ctzll(x) >> 3);
-        m += 8;
-    }
-#endif
-    while (a + m < limit && a[m] == b[m])
-        m++;
-    return m;
-}
+/* Output goes through a raw cursor, not buf_putc: stream_run reserves
+ * snappy_max_compressed_len() up front, so the loop has no capacity checks. */
 
 static char *put_varint(char *op, size_t v)
 {
@@ -122,9 +62,9 @@ static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
         return op + len;
     }
 
-    /* The length less one follows the tag, little-endian, in as few bytes as
-     * hold it. A stream's run can be longer than 64 KB, so a literal can need
-     * three bytes, or four past 16 MB. */
+    /* len-1 follows the tag, little-endian, in one to four bytes. A stream's
+     * run can be longer than 64 KB, so a literal can need three bytes, or
+     * four past 16 MB. */
     if (n < 60) {
         *op++ = (char)(n << 2);
     } else if (n < 0x100) {
@@ -184,12 +124,10 @@ static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
 
 /* Compresses n bytes at `base`, which may be longer than a block (see
- * SN_RUN_AT). The table holds positions modulo 65536, and a candidate is read
- * as that far back, modulo 65536, so it is never further than a two-byte
- * offset reaches. Within the first 64 KB that is the position the table
- * names. Past it, an older entry is read as some position within reach
- * instead. The four bytes compared next confirm it as a match or not. A
- * distance of zero is no candidate. */
+ * SN_RUN_AT). The table holds positions modulo 65536, so a candidate is that
+ * distance back, modulo 65536, always within a two-byte offset. A stale entry
+ * then names some other position in reach, which the four-byte compare checks
+ * like any candidate; a distance of zero is none. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
                                                           uint16_t *table, uint32_t shift)
 {
@@ -205,7 +143,7 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
         uint32_t    next_hash;
         const char *candidate;
 
-        next_hash = hash4(load32(++ip), shift);
+        next_hash = hash4(load_u32(++ip), shift);
         for (;;) {
             /* No recent match: probe further apart, so incompressible input
              * costs about a memcpy rather than a hash per byte. */
@@ -219,11 +157,11 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
                 next_ip = ip + bytes_between;
                 if (next_ip > ip_limit)
                     goto remainder;
-                next_hash = hash4(load32(next_ip), shift);
+                next_hash = hash4(load_u32(next_ip), shift);
                 uint32_t at = (uint32_t)(ip - base);
                 candidate   = ip - ((at - table[h]) & SN_MAX_OFFSET);
                 table[h]    = (uint16_t)at;
-            } while (candidate == ip || load32(ip) != load32(candidate));
+            } while (candidate == ip || load_u32(ip) != load_u32(candidate));
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
@@ -231,7 +169,7 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
              * also matches, as repeated structure is common in log lines. */
             do {
                 const char *match_start = ip;
-                size_t      matched     = 4 + match_len(ip + 4, candidate + 4, ip_end);
+                size_t matched = 4 + mem_same(ip + 4, candidate + 4, (size_t)(ip_end - ip - 4));
                 ip += matched;
 
                 op        = emit_copy(op, (size_t)(match_start - candidate), matched);
@@ -239,14 +177,14 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
                 if (ip >= ip_limit)
                     goto remainder;
 
-                table[hash4(load32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
-                uint32_t cur = hash4(load32(ip), shift);
+                table[hash4(load_u32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
+                uint32_t cur = hash4(load_u32(ip), shift);
                 uint32_t at  = (uint32_t)(ip - base);
                 candidate    = ip - ((at - table[cur]) & SN_MAX_OFFSET);
                 table[cur]   = (uint16_t)at;
-            } while (candidate != ip && load32(ip) == load32(candidate));
+            } while (candidate != ip && load_u32(ip) == load_u32(candidate));
 
-            next_hash = hash4(load32(++ip), shift);
+            next_hash = hash4(load_u32(++ip), shift);
         }
     }
 
@@ -258,13 +196,10 @@ remainder:
 
 /* -------------------------------------------------------------- stream -- */
 
-/* A stream compresses from the caller's own buffer, once a block's worth has
- * been written to it, and empties it; nothing of one run is named by the
- * next, so a stream keeps no history and owns no buffer.
- *
- * The buffer is compressed as one region of a block and up to a piece more.
- * The format's blocks matter only to an encoder. A decoder only needs each
- * copy's offset to fit sixteen bits, which compress_block ensures. */
+/* A stream compresses from the caller's buffer once a block's worth is there,
+ * then empties it; runs never refer to each other, so it keeps no history. A
+ * run is one region, a block plus up to one piece, and compress_block keeps
+ * its offsets within 16 bits. */
 static constexpr size_t SN_RUN_AT = SN_BLOCK;
 
 static unsigned varint_width(uint64_t v)

@@ -25,20 +25,6 @@ static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31; /* a block size: kept 
 static constexpr unsigned LZ_MAX_HASH_BITS = 13u;
 static constexpr unsigned LZ_MIN_HASH_BITS = 8u;
 
-static uint32_t load32(const char *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint64_t load64(const char *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 static void put32le(char *p, uint32_t v)
 {
     p[0] = (char)(v & 0xff);
@@ -73,36 +59,6 @@ static uint32_t xxh32_under4(const unsigned char *p, size_t n)
 static uint32_t hash4(uint32_t bytes, uint32_t shift)
 {
     return (bytes * 2654435761u) >> shift;
-}
-
-/* How many bytes match from a and b on, not reading a past `limit`; b is
- * earlier in the same block. 32 bytes a step, as in snappy.c: matches in a
- * request of records run to hundreds of bytes. */
-static size_t match_len(const char *a, const char *b, const char *limit)
-{
-    size_t m = 0;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    while (a + m + 32 <= limit) {
-        block16 a0, a1, b0, b1, diff;
-        memcpy(a0.b, a + m, sizeof(a0.b));
-        memcpy(a1.b, a + m + 16, sizeof(a1.b));
-        memcpy(b0.b, b + m, sizeof(b0.b));
-        memcpy(b1.b, b + m + 16, sizeof(b1.b));
-        diff.v = (a0.v ^ b0.v) | (a1.v ^ b1.v);
-        if (diff.w[0] | diff.w[1])
-            break;
-        m += 32;
-    }
-    while (a + m + 8 <= limit) {
-        uint64_t x = load64(a + m) ^ load64(b + m);
-        if (x != 0)
-            return m + (size_t)(__builtin_ctzll(x) >> 3);
-        m += 8;
-    }
-#endif
-    while (a + m < limit && a[m] == b[m])
-        m++;
-    return m;
 }
 
 /* A length past what its nibble holds: 255 for every 255 of it, then the
@@ -159,10 +115,9 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-/* Compresses the block of n bytes at `base`, which lies in `win`. win[i] is
- * stream position win_base + i, and the table holds stream positions. A match
- * may name any byte from `lo` on, and goes back at most LZ_MAX_DISTANCE. The
- * end rules are the block's own. */
+/* Compresses n bytes at `base` in `win` (win[i] is stream position
+ * win_base + i, as the table holds). Matches start from `lo` on, at most
+ * LZ_MAX_DISTANCE back. The end rules are the block's own. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
                                                           uint64_t win_base, const char *base,
                                                           size_t n, const char *lo,
@@ -191,13 +146,13 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
         for (;;) {
             if (ip > mflimit)
                 return emit_last(op, anchor, (size_t)(iend - anchor));
-            uint32_t h  = hash4(load32(ip), shift);
+            uint32_t h  = hash4(load_u32(ip), shift);
             uint32_t t  = table[h];
             uint32_t at = POS(ip);
             table[h]    = at;
             if (t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE) {
                 cand = PTR(t);
-                if (load32(cand) == load32(ip))
+                if (load_u32(cand) == load_u32(ip))
                     break;
             }
             ip += tries++ >> 6;
@@ -211,8 +166,8 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
         }
 
         for (;;) {
-            size_t match = LZ_MIN_MATCH + match_len(ip + LZ_MIN_MATCH, cand + LZ_MIN_MATCH,
-                                                    matchlimit);
+            size_t match = LZ_MIN_MATCH + mem_same(ip + LZ_MIN_MATCH, cand + LZ_MIN_MATCH,
+                                                   (size_t)(matchlimit - ip - LZ_MIN_MATCH));
             op           = emit_sequence(op, anchor, (size_t)(ip - anchor), (size_t)(ip - cand),
                                          match);
             ip += match;
@@ -222,15 +177,15 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
 
             /* Insert two back, and try the next position at once: records
              * repeat field by field, so a match often follows a match. */
-            table[hash4(load32(ip - 2), shift)] = POS(ip - 2);
-            uint32_t h                          = hash4(load32(ip), shift);
+            table[hash4(load_u32(ip - 2), shift)] = POS(ip - 2);
+            uint32_t h                          = hash4(load_u32(ip), shift);
             uint32_t t                          = table[h];
             uint32_t at                         = POS(ip);
             table[h]                            = at;
             if (!(t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE))
                 break;
             cand = PTR(t);
-            if (load32(cand) != load32(ip))
+            if (load_u32(cand) != load_u32(ip))
                 break;
         }
         ip++;
