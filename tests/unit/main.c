@@ -11,11 +11,12 @@
 #include "suites.h"
 #include "test.h"
 
-/* What the agent frees on its way out, freed the same way here. The registry
- * strdups a label value per series and holds it in a global table; anything a
- * suite registered is still there at exit, which memcheck and LeakSanitizer
- * report -- rightly, since the agent itself clears it on the way out. The same
- * for the logger's line buffer and the sinks' compressors. */
+/* Frees the global state that the agent frees at exit, in the same way. The
+ * metrics registry copies a label value per series and keeps it in a global
+ * table. Anything a suite registered is still there at exit, and memcheck and
+ * LeakSanitizer report it. That report is correct, because the agent itself
+ * clears the table at exit. The same applies to the logger's line buffer and
+ * the sinks' compressors. */
 static void release_globals(void)
 {
     metrics_reset();
@@ -26,20 +27,22 @@ static void release_globals(void)
     glob_cache_free();
 }
 
-/* How long a suite in a process of its own may run before SIGALRM ends it,
- * which the harness reports as what it died of. On the stopped clock a loop
- * whose every pass finds something to do never moves time on, so one waiting
- * for a deadline -- a livelock the kernel's clock would have ended as a
- * failure -- would hang the run instead. Far above what any suite takes,
- * under valgrind too. In-process (LOGAGENT_TEST_JOBS=1) there is none: that
- * is for a debugger, which stops a process for as long as it likes. */
+/* How long a suite in its own process may run before SIGALRM ends it. The
+ * harness reports the signal as the cause of death. On the stopped clock, a
+ * loop that finds work on every pass never advances time. So a loop that
+ * waits for a deadline would hang the run, where the kernel's clock would
+ * have ended the livelock as a failure. The limit is far above what any suite
+ * needs, under valgrind too. With LOGAGENT_TEST_JOBS=1 the suites run in this
+ * process without a limit, because that mode is for a debugger, which may
+ * stop the process for any length of time. */
 static constexpr unsigned SUITE_LIMIT_S = 300;
 
-/* Every suite runs on a clock that stands still (mono.h): a pass of the loop
- * that finds nothing to do moves it on by the wait rather than sleeping it,
- * so a backoff or a batch timeout is waited out in no time, and what a test
- * measures in time is what the code decided, whatever else the machine was
- * doing. A test that needs the kernel's clock asks for it with mono_real(). */
+/* Switches to the stopped clock (mono.h), on which every suite runs. A loop
+ * pass that finds nothing to do advances the clock by its wait instead of
+ * sleeping. So a backoff or a batch timeout passes in no time, and the times
+ * a test measures depend only on the code, not on the machine's load. A test
+ * that needs the kernel's clock gets it with mono_real(). Returns false, with
+ * a message, if the binary was linked with the real clock. */
 static bool stop_the_clock(void)
 {
     if (mono_fake())
@@ -91,11 +94,12 @@ int main(int argc, char **argv)
         { "sandbox", suite_sandbox },
     };
 
-    /* One suite, asked for by the run below: its cases one after another in
-     * this process, and the counts for the process that asked. */
+    /* Runs one suite, as requested by the parent run below. Its cases run one
+     * after another in this process, and the counts are printed for the
+     * parent. */
     if (argc == 3 && strcmp(argv[1], "--suite") == 0) {
-        /* Line by line, so that what a crash cuts short is still in the
-         * output, in its place among stderr's lines. */
+        /* Line buffering, so that the output before a crash is kept, in its
+         * place among the stderr lines. */
         setvbuf(stdout, nullptr, _IOLBF, 0);
         for (size_t i = 0; i < _Countof(suites); i++) {
             if (strcmp(suites[i].name, argv[2]) != 0)
@@ -113,13 +117,13 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* A process a suite, this program started again for each, as many at once
-     * as there are processors to run on (test_cpus()). Started afresh rather
-     * than forked, so that each exits as this process does and what a
-     * sanitizer or valgrind checks at the exit is checked for each; and side
-     * by side, which under valgrind is half the time of one after another.
-     * LOGAGENT_TEST_JOBS overrides the count; 1 runs every suite here, one
-     * after another, which is what a debugger wants. */
+    /* Each suite runs in its own process, which runs this program again. As
+     * many run at once as there are CPUs available (test_cpus()). The
+     * processes are started fresh, not forked, so that each one exits as this
+     * process does, and a sanitizer or valgrind runs its exit checks for each.
+     * Running them in parallel takes half the time under valgrind.
+     * LOGAGENT_TEST_JOBS overrides the count. With 1, every suite runs in this
+     * process, one after another, which suits a debugger. */
     unsigned    jobs = test_cpus();
     const char *env  = getenv("LOGAGENT_TEST_JOBS");
     if (env && *env)
@@ -128,7 +132,7 @@ int main(int argc, char **argv)
     if (jobs > 1) {
         test_set_jobs(jobs);
         for (size_t i = 0; i < _Countof(suites); i++) {
-            /* execv takes char *const[]; nothing writes to the strings. */
+            /* execv takes char *const[]. Nothing writes to the strings. */
             char *const args[] = { argv[0], (char *)"--suite", (char *)suites[i].name, nullptr };
             test_run_program(suites[i].name, args);
         }

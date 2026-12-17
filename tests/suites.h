@@ -1,5 +1,5 @@
-/* suites.h -- every unit suite, declared in one place so that both the runner
- * and each suite's definition see the same prototype. */
+/* suites.h -- declares every unit suite in one place, so that the runner and
+ * each suite's definition use the same prototype. */
 #ifndef LOGAGENT_TEST_SUITES_H
 #define LOGAGENT_TEST_SUITES_H
 

@@ -18,14 +18,16 @@ static constexpr int CPSTORE_DEFAULT_PORT = 443;
 #define CPSTORE_CA_FILE      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 #define CPSTORE_TOKEN        "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-/* A ConfigMap cannot exceed 1 MiB. The slack is for the rest of the object
- * (other keys, annotations, managed fields), which is received but not read. */
+/* A ConfigMap cannot be larger than 1 MiB. The extra room is for the rest of
+ * the object (other keys, annotations, managed fields), which is received but
+ * not used. */
 static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
-/* Long enough for a slow apiserver. */
+/* The request timeout. Long enough for a slow apiserver. */
 static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
-/* A resourceVersion with its NUL. A longer one makes the object unusable. */
+/* Room for a resourceVersion and its NUL. An object with a longer
+ * resourceVersion is rejected as unusable. */
 static constexpr unsigned CPSTORE_VERSION_BYTES = 32;
 
 typedef enum {
@@ -46,7 +48,7 @@ struct cpstore {
     char     token[8192];
     /* note_error() logged a failure, and no read has succeeded since. */
     bool     erring;
-    /* The last read returned neither the object nor its absence. */
+    /* The last read failed. It returned neither the object nor a 404. */
     bool     read_failing;
     char     auth[8192 + 16];
 
@@ -56,16 +58,18 @@ struct cpstore {
     char item_path[1024]; /* .../configmaps/<name> */
 
     buf      text;
-    char     rv[CPSTORE_VERSION_BYTES]; /* the object's resourceVersion, "" when never read */
-    /* While it does not exist: one past the last version read, which stamps
-     * the empty document. "" when none was read. */
+    /* The object's resourceVersion. "" if it was never read or does not
+     * exist. */
+    char     rv[CPSTORE_VERSION_BYTES];
+    /* While the object does not exist: the last resourceVersion read plus
+     * one, which stamps the empty document. "" if no version was read. */
     char     gone_rv[CPSTORE_VERSION_BYTES];
     uint32_t generation;
     bool     ready;
     char     err[256];
 
     cpstore_document document;
-    const char      *what; /* the document, as the log names it */
+    const char      *what; /* the document's name in log messages */
     cpstore_state    state;
     uint64_t      poll_ms;
     uint64_t      next_poll_ms;
@@ -73,7 +77,7 @@ struct cpstore {
     void (*observer)(void *ud);
     void *observer_ud;
 
-    /* Working memory for one apiserver response. Reset per parse. */
+    /* Memory for parsing one apiserver response. Reset before each parse. */
     arena scratch;
 
     metric *m_reads;
@@ -89,12 +93,15 @@ static bool read_token(cpstore *s)
         s->token[0] = '\0';
         return true;
     }
-    /* Re-read on every request, as k8s.c does: a projected token is rotated
-     * in place, and one cached at startup stops working an hour later. */
+    /* Read the token again for every request, as k8s.c does. A projected
+     * token is rotated in place, and a token cached at startup stops working
+     * an hour later. */
     return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
-/* `body_type` is the Content-Type of the body, or nullptr for none. */
+/* Fills `hdrs` with at most `cap` headers: Accept, Authorization if there is
+ * a token, and Content-Type if `body_type` is not nullptr. Returns the number
+ * of headers. */
 static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char *body_type)
 {
     size_t n = 0;
@@ -113,8 +120,10 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char
 
 LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
-/* Counted, and logged once per run of failures: an override store that
- * cannot read keeps the control plane from becoming ready. */
+/* Records a failed read. Every failure is counted. The first failure in a row
+ * is logged as a warning and later ones at debug level. The warning matters
+ * because an override store that cannot read keeps the control plane from
+ * becoming ready. */
 static void note_error(cpstore *s, const char *fmt, ...)
 {
     va_list ap;
@@ -130,7 +139,7 @@ static void note_error(cpstore *s, const char *fmt, ...)
     s->erring = true;
 }
 
-/* The ConfigMap was read: whatever was going wrong is over. */
+/* Records a successful read of the ConfigMap, which ends a run of failures. */
 static void note_read(cpstore *s)
 {
     if (s->erring)
@@ -139,8 +148,9 @@ static void note_read(cpstore *s)
     s->err[0] = '\0';
 }
 
-/* Takes in the object the apiserver returned; the only way the held copy
- * changes. False when the response is unusable; `err` says why. */
+/* Stores the document from the object the apiserver returned. This is the
+ * only place where the stored copy changes. Returns false if the response is
+ * unusable, and `s->err` holds the reason. */
 static bool adopt(cpstore *s, const char *body, size_t len)
 {
     arena_reset(&s->scratch);
@@ -157,9 +167,10 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return false;
     }
 
-    /* Any version is taken. A GET without a version is a consistent read, so
-     * a lower version means etcd was restored from a snapshot. Agents holding
-     * the higher one follow after their patience (docguard.h). */
+    /* Accept any version. A GET without a resourceVersion is a consistent
+     * read, so a lower version means etcd was restored from a snapshot.
+     * Agents that hold the higher version accept the lower one after
+     * DOCGUARD_PATIENCE_MS (docguard.h). */
     jstr        text = { nullptr, 0 };
     const json_value *data = json_object_get(o, "data");
     if (data)
@@ -167,9 +178,10 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
     bool changed = text.len != s->text.len ||
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
-    /* The version can move without the text (a label added, another key
-     * edited). That is sent too, or an agent holding the text at the new
-     * version would hold back this copy as older (docguard.h). */
+    /* The version can change while the text stays the same, for example when
+     * a label is added or another key is edited. That change is sent too.
+     * Otherwise an agent that has the text at the new version would treat
+     * this copy as older and delay it (docguard.h). */
     bool moved = strcmp(rv, cpstore_document_version(s)) != 0;
 
     str_copy(s->rv, sizeof(s->rv), rv);
@@ -183,7 +195,8 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return true;
     }
 
-    /* Freed, not emptied, so a large document does not keep its memory. */
+    /* Free the buffer instead of emptying it, so that a large document does
+     * not keep its memory. */
     buf_free(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
         note_error(s, "out of memory holding the document");
@@ -208,17 +221,19 @@ static void take_read(cpstore *s, const http_response *r)
         return;
     }
     if (r->status == 404) {
-        /* Absent is the same as empty, and the store is ready. The version
-         * is cleared either way; only the announcement is conditional. */
+        /* A missing ConfigMap is the same as an empty document, and the store
+         * is ready. The version is always cleared. The change is announced
+         * only if there was text before or this is the first read. */
         s->read_failing = false;
         char was[sizeof(s->rv)];
         str_copy(was, sizeof(was), cpstore_document_version(s));
         bool announce = s->text.len || !s->ready;
         buf_free(&s->text);
-        /* The deletion came after the last version read, so one past it
-         * stamps the empty document. An agent that has it holds back the old
-         * rules a lagging replica still sends (docguard.h), also across
-         * restarts, since the version is saved with the document. */
+        /* The deletion happened after the last version read, so the empty
+         * document is stamped with that version plus one. An agent that has
+         * this empty document then delays the old rules that a lagging
+         * replica still sends (docguard.h). This also works across restarts,
+         * because the agent saves the version with the document. */
         char    *end  = nullptr;
         uint64_t last = s->rv[0] ? strtoull(s->rv, &end, 10) : 0;
         if (s->rv[0] && end && *end == '\0' && last < UINT64_MAX)
@@ -226,7 +241,7 @@ static void take_read(cpstore *s, const http_response *r)
         s->rv[0] = '\0';
         s->ready = true;
         if (!announce && strcmp(was, cpstore_document_version(s)) != 0 && s->observer)
-            s->observer(s->observer_ud); /* the same empty text, at its new version */
+            s->observer(s->observer_ud); /* same empty text, new version */
         if (announce) {
             s->generation++;
             metric_set(s->m_generation, s->generation);
@@ -331,7 +346,7 @@ void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud)
 
 /* ------------------------------------------------------------- lifetime -- */
 
-/* What each document is called and counted as. */
+/* The log name and the metric names of each document. */
 typedef struct {
     const char *what;
     const char *reads, *reads_help;

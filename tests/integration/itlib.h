@@ -1,9 +1,9 @@
-/* itlib.h -- support code for the integration scenarios.
+/* itlib.h: helpers for the integration scenarios.
  *
- * The integration tests drive the real logagent binary against a synthetic
- * /var/log/pods tree on a real filesystem, because the bugs worth catching
- * here -- rotation, truncation, unlinked-but-open files, resuming from a
- * position file -- only exist at the boundary with the kernel. Nothing is
+ * The integration tests run the real logagent binary against a synthetic
+ * /var/log/pods tree on a real filesystem. The bugs these tests look for,
+ * such as rotation, truncation, unlinked but open files and resuming from a
+ * position file, only show up with a real kernel. The filesystem is not
  * mocked.
  */
 #ifndef LOGAGENT_ITLIB_H
@@ -14,29 +14,34 @@
 
 /* ------------------------------------------------------------ scratch -- */
 
-/* Creates a private directory under TMPDIR. Caller frees the returned path. */
+/* Creates a private directory under TMPDIR, or /tmp if TMPDIR is unset.
+ * Returns its path, which the caller frees, or nullptr on failure. */
 char *it_tmpdir(void);
 void  it_rmtree(const char *path);
 int   it_mkdirs(const char *path);
 
-/* Builds "<root>/pods/<ns>_<pod>_<uid>/<container>" and returns the path of
- * the log file inside it. Caller frees. */
+/* Creates the directory "<root>/pods/<ns>_<pod>_<uid>/<container>" and
+ * returns the path of `filename` in it, or nullptr on failure. Does not create
+ * the file. The caller frees the path. */
 char *it_make_container_dir(const char *root, const char *ns, const char *pod, const char *uid,
                             const char *container, const char *filename);
 
 /* --------------------------------------------------------------- files -- */
 
 int    it_append(const char *path, const void *data, size_t len);
-/* The file holding exactly `text`, made or replaced whole: written beside
- * and renamed over, so that a process reading it meanwhile -- the agent, a
- * stub -- finds the old text or the new and never an empty file. */
+/* Creates or replaces the file so that it holds exactly `text`. Writes a
+ * temporary file next to it and renames it over `path`. So another process,
+ * such as the agent or a stub, that reads the file at the same time sees the
+ * old text or the new text, never an empty file. Returns 0, or -1 on error. */
 int    it_write_file(const char *path, const char *text);
-/* The whole of a file, NUL-terminated, to free(); nullptr if it cannot be read. */
+/* Returns the whole file, NUL-terminated, or nullptr if it cannot be read.
+ * The caller frees it. */
 char  *it_read_file(const char *path);
 int    it_truncate(const char *path, off_t len);
 size_t it_file_size(const char *path);
 
-/* Appends one CRI-formatted line. ts may be nullptr for a generated timestamp. */
+/* Appends one CRI-formatted line. If ts is nullptr, uses the fixed timestamp
+ * 2026-08-21T09:00:00.000000000Z. */
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
                   const char *msg);
 
@@ -47,14 +52,18 @@ typedef struct {
     char *stderr_path;
 } it_proc;
 
-/* argv must be nullptr-terminated. stderr goes to stderr_path for diagnosis. */
+/* Starts argv[0] with the arguments argv, which must end with nullptr. If
+ * stderr_path is set, the child's stderr goes to that file, which is
+ * truncated first. Returns 0, or -1 if fork fails. The child exits with 126
+ * if its setup fails and with 127 if exec fails. */
 int  it_spawn(it_proc *p, char *const argv[], const char *stderr_path);
-/* The next it_spawn()'s child starts with this many descriptors allowed, soft
- * and hard, and no later one does. Set in the child: a hard limit lowered in
- * the runner would stay lowered for every scenario after. */
+/* Sets the soft and hard RLIMIT_NOFILE for the child of the next it_spawn()
+ * call only. The limit is set in the child, because a hard limit lowered in
+ * the runner would stay lowered for every later scenario. */
 void it_next_spawn_nofile(unsigned long soft, unsigned long hard);
 int  it_signal(const it_proc *p, int sig);
-/* Waits for exit; returns the exit code, or -1 on timeout. */
+/* Waits up to timeout_ms for the process to exit. Returns its exit code, 128
+ * plus the signal number if a signal killed it, or -1 on timeout. */
 int  it_wait(it_proc *p, int timeout_ms);
 void it_kill(it_proc *p);
 
@@ -68,114 +77,129 @@ typedef struct {
 it_lines it_read_lines(const char *path);
 void     it_free_lines(it_lines *l);
 size_t   it_count_lines(const char *path);
-/* Polls until the file has at least `want` lines. Returns true if it got there. */
+/* Polls until the file has at least `want` lines. Returns false if the count
+ * stays unchanged for timeout_ms (see wait_for_progress in itlib.c). */
 bool it_wait_lines(const char *path, size_t want, int timeout_ms);
-/* Polls until the file stops growing for `quiet_ms`. */
+/* Polls until the file's line count stays the same for `quiet_ms`, or until
+ * timeout_ms passes. */
 void it_wait_settled(const char *path, int quiet_ms, int timeout_ms);
 
-/* Extracts a JSON string field from one output line. Caller frees. */
+/* Returns the unescaped value of the string field `key` in one output line,
+ * or nullptr if there is none. The caller frees it. */
 char *it_json_str(const char *line, const char *key);
-/* True if the line has "key":true. */
+/* Returns true if the line contains "key":true. */
 bool it_json_true(const char *line, const char *key);
 
-/* Waits until something is listening on 127.0.0.1:port. The agent starts its
- * telemetry listener only after the initial directory scan, so this doubles as
- * "the agent is up and has decided where each existing file starts". */
+/* Waits until something accepts connections on 127.0.0.1:port. The agent
+ * opens its telemetry listener only after the initial directory scan. So once
+ * the port is open, the agent has also chosen the start position of every
+ * existing file. */
 bool it_wait_port(int port, int timeout_ms);
 
-/* Whether what listens on TCP `port` is process `pid`'s own socket. A port
- * that answers is not yet the process a scenario started: another case's
- * agent or stub, or something outside the suite, may hold it -- and every
- * metric read off it is then that process's, so checks pass that never saw
- * the agent under test. From /proc/net/tcp{,6} and /proc/<pid>/fd. */
+/* Returns whether the socket listening on TCP `port` belongs to process
+ * `pid`. A port that accepts connections may belong to another process:
+ * another case's agent or stub, or a program outside the suite. Metrics read
+ * from that port would then come from that process, and checks could pass
+ * without ever reaching the agent under test. Reads /proc/net/tcp,
+ * /proc/net/tcp6 and /proc/<pid>/fd. */
 bool it_port_is_pids(int port, pid_t pid);
 
-/* Waits until /readyz on the telemetry port answers 200. A listening port
- * says the process is up; this says it has what it needs to be asked things
- * -- for a control plane, the pod list and both pushed documents, read. */
+/* Waits until GET /readyz on the telemetry port returns 200. A listening port
+ * only shows that the process runs. A 200 from /readyz shows that it is ready
+ * to serve requests. For a control plane, that means it has read the pod list
+ * and both pushed documents. */
 bool it_wait_ready(int port, int timeout_ms);
 
 void it_sleep_ms(int ms);
 
-/* Milliseconds on the monotonic clock, for a case that bounds what it sees by
- * how long it actually took. */
+/* Returns milliseconds on the monotonic clock, for a case that compares a
+ * result with how long the run actually took. */
 long long it_now_ms(void);
 
 /* -------------------------------------------------------------- metrics -- */
 
-/* Reads one counter or gauge from the agent's /metrics endpoint. `name` is
- * the full series name including labels, e.g.
- * logagent_sink_sent_total{sink="loki"}. Returns false if it is not there. */
+/* Reads a counter or gauge from the agent's /metrics endpoint into *out.
+ * `name` is a family name with optional labels, for example
+ * logagent_sink_sent_total{sink="loki"}. Every series of the family that has
+ * all the given labels matches, and their values are summed. Returns false if
+ * no series matches or the scrape fails. */
 bool it_metric(int port, const char *name, unsigned long long *out);
 
-/* Polls until a metric reaches `want` (or more). */
+/* Polls until the metric is at least `want`. Returns false if the value stays
+ * unchanged for timeout_ms. A `want` of 0 always fails, because such a check
+ * could never fail. */
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms);
 
-/* And the other direction, for a gauge that is supposed to come back down --
- * a staleness that recovers, a queue that drains. Polls until the metric is
- * below `want`. */
+/* Polls every 100 ms until the metric exists and is below `want`. For a gauge
+ * that should come back down, such as a staleness that recovers or a queue
+ * that drains. Unlike the waits above, timeout_ms is a fixed deadline that
+ * LOGAGENT_ITEST_TIMEOUT_SCALE does not stretch. */
 bool it_wait_metric_below(int port, const char *name, unsigned long long want, int timeout_ms);
 
-/* One GET against the telemetry server. Returns the whole response including
- * its status line, or nullptr if the connection failed; caller frees. */
+/* Sends one HTTP/1.0 GET to the telemetry server. Returns the whole response,
+ * status line included, or nullptr if the connection fails. The caller frees
+ * it. */
 char *it_http_get(int port, const char *path);
 
-/* The status code of a GET, or 0 when no answer came. */
+/* Returns the status code of a GET, or 0 if no response arrived. */
 int it_http_status(int port, const char *path);
 
-/* Sends exactly these bytes and returns the whole response, with the status
- * code in *out_status. For requests a well-behaved client does not send.
- * Caller frees. */
+/* Sends exactly these bytes and returns the whole response, or nullptr if the
+ * connection fails. Stores the status code in *out_status, or 0 if there is
+ * none. For requests that a well-behaved client would not send. The caller
+ * frees the response. */
 char *it_http_raw(int port, const char *request, size_t len, int *out_status);
 
-/* A connected socket and nothing else: for the cases about what the listener
- * does with a peer that is not going to send a request. The caller closes it. */
+/* Returns a socket connected to 127.0.0.1:port, or -1. Sends nothing. For
+ * cases that test how the listener handles a client that never sends a
+ * request. The caller closes it. */
 int it_dial(int port);
 
-/* Writes one byte and waits for `gap_ms`, until the far end closes or the
- * budget runs out. Returns the milliseconds it took for the close to arrive,
- * or -1 if the connection was still open when the budget ran out. */
+/* Writes one byte every `gap_ms` until the server closes the connection or
+ * `budget_ms` runs out. Returns about how many milliseconds passed before the
+ * close, or -1 if the connection was still open at the end. */
 int it_dribble_until_closed(int fd, int gap_ms, int budget_ms);
 
 /* ------------------------------------------------------------ stub sink --
  *
- * A minimal HTTP server in a forked child, for the failure paths a real Loki
- * will not produce on demand: a server that says 503 for a while, one that
- * says 400 forever, one that accepts the request and then never answers.
+ * A minimal HTTP server in a forked child. It produces failures that a real
+ * Loki does not produce on demand: a server that returns 503 for a while, one
+ * that returns 400 forever, one that reads the request and never responds.
  *
- * It does not decode the payload -- that is what scripts/loki-check.sh does
- * against a real Loki. What it proves is how the agent behaves when the far
- * end misbehaves, which is the part no real server will reliably reproduce.
+ * It does not decode the payload. scripts/loki-check.sh checks the payload
+ * against a real Loki. The stub tests how the agent behaves when the server
+ * misbehaves, which no real server reproduces reliably.
  */
 
-/* What the stub pretends to be. IT_STUB_HTTP answers everything the same way;
- * IT_STUB_METADATA answers the GCE metadata server's paths, which is the only
- * way to exercise the Cloud Logging sink without a Google project. */
+/* The kind of server the stub imitates. IT_STUB_HTTP responds to every
+ * request in the same way. IT_STUB_METADATA serves the GCE metadata server's
+ * paths, which is the only way to test the Cloud Logging sink without a
+ * Google project. */
 typedef enum {
     IT_STUB_HTTP = 0,
     IT_STUB_METADATA,
-    /* Answers /api/v1/pods with whatever it_stub_set_pods() was given, and the
-     * watch form of the same path with whatever it_stub_set_watch() was given
-     * before closing the connection -- which is what a real apiserver does on
-     * its own schedule anyway. */
+    /* Serves the pod LIST from it_stub_set_pods() and the pod watch from
+     * it_stub_set_watch(). After the watch events, the stub closes the
+     * connection. A real apiserver also closes watches, at times of its own
+     * choosing. */
     IT_STUB_APISERVER,
-    /* Speaks HTTP/2 and gRPC, for the Cloud Logging sink's other transport.
-     * Built on the same nghttp2 the agent uses, from the server side -- which
-     * means the client is answered by a real HPACK encoder and a real frame
-     * layer rather than by bytes a test hand-wrote to look like some.
+    /* Serves HTTP/2 and gRPC, for the gRPC transport of the Cloud Logging and
+     * OTLP sinks. It uses the server side of the same nghttp2 library as the
+     * agent. So the client gets responses from a real HPACK encoder and frame
+     * layer, not from bytes written by hand.
      *
-     * Plaintext h2 with no upgrade dance, which is what the agent does when a
-     * gRPC endpoint is configured with an http:// url. */
+     * It speaks plaintext h2 without an Upgrade, as the agent does when a gRPC
+     * endpoint has an http:// url. */
     IT_STUB_GRPC,
-    /* Takes any number of connections at once and holds each request for
-     * it_stub_answer_after() before answering it -- what a destination a
-     * network away does and the serial stub cannot: several requests being
-     * waited on at the same moment. Answers what it_stub_respond() last
-     * said, 200 with "{}" or 204 with nothing or a refusal, and keeps the
-     * connection open; a 200 carries what it_stub_set_reply() gave, with
-     * "(nothing)" for an empty body. It counts what a scenario needs to know:
-     * the most requests it held at once, and how often a needle occurred in
-     * the bodies it accepted. */
+    /* Accepts up to 32 connections at once and holds each request for
+     * it_stub_answer_after() before it responds. This imitates a remote
+     * server with several requests pending at the same time, which the
+     * serial stubs cannot do. Responds with the status from
+     * it_stub_respond(): 200 with "{}", 204 with no body, or an error. Keeps
+     * the connection open. A 200 carries the body from it_stub_set_reply()
+     * instead, or no body if that is "(nothing)". The stub records the most
+     * requests it held at once, and how often a needle occurs in the bodies
+     * it accepted. */
     IT_STUB_PARALLEL,
 } it_stub_mode;
 
@@ -187,326 +211,357 @@ typedef struct {
     char  log[512];
     char  body[512];
     it_stub_mode mode;
-    int          status; /* what it_stub_respond was last told */
+    int          status; /* last status passed to it_stub_respond */
     int          ttl;    /* metadata mode: token lifetime, seconds */
 } it_stub;
 
-/* Status codes with a meaning of their own when handed to it_stub_respond. */
-#define IT_STUB_HANG  0  /* read the request, then never answer */
-#define IT_STUB_RESET (-1) /* close the connection without answering */
-#define IT_STUB_INTERIM (-2) /* say 100 Continue first, then answer 204 */
-#define IT_STUB_EARLY (-3) /* answer 413 off the headers, never read the body */
-/* Take the body a read every ten milliseconds, each no more than a receive
- * window set small enough that the client has to wait for it -- under two
- * megabytes a second -- then answer 200: an upload that outlasts a short
- * request timeout while never once going quiet. The ten milliseconds are the clock's: a stub kept off the
- * processor takes what came due meanwhile at once, so the upload takes as
- * long on a starved runner as on an idle one. Only as the status a stub is *started* with, because the
- * window is set on the listening socket. The client's own kernel still
- * absorbs a few megabytes before its writes block, so a body that is meant
- * to be seen uploading slowly has to be well past that. */
+/* Special status values for it_stub_respond. */
+#define IT_STUB_HANG  0  /* read the request, never respond */
+#define IT_STUB_RESET (-1) /* close the connection without a response */
+#define IT_STUB_INTERIM (-2) /* send 100 Continue, then 204 */
+#define IT_STUB_EARLY (-3) /* send 413 after the headers, never read the body */
+/* Reads the body in reads 10 ms apart, through a receive window small enough
+ * that the client has to wait (under 2 MB/s), then responds 200. The upload
+ * outlasts a short request timeout but never goes quiet. The 10 ms steps
+ * follow the clock. If the stub is kept off the CPU, it then does the reads
+ * that came due at once. So the upload takes as long on a busy runner as on
+ * an idle one. Valid only as the status a stub is started with, because the
+ * window is set on the listening socket. The client's kernel still buffers a
+ * few megabytes before its writes block, so a body meant to upload slowly
+ * must be well past that size. */
 #define IT_STUB_SLOW (-4)
-/* Answer 503 off the headers of the first request, without reading its body
- * and without saying the connection is to close -- then hold it open,
- * reading nothing, until the client hangs up; and answer 200 from then on.
- * Behind the same small receive window as IT_STUB_SLOW, and for the same
- * reason only as the status a stub is started with: a body large enough is
- * still being written when the verdict lands, and the client is left with a
- * connection that has half a request on it. */
+/* Responds 503 to the first request as soon as its headers arrive, without
+ * reading the body and without Connection: close. Then keeps the connection
+ * open without reading from it until the client closes it or 15 s pass, and
+ * responds 200 from then on. Uses the same small receive window as
+ * IT_STUB_SLOW, so it is likewise valid only as the status a stub is started
+ * with. A large enough body is still being written when the 503 arrives, so
+ * the client is left with a connection that carries half a request. */
 #define IT_STUB_EARLY_HELD (-5)
 
 bool it_stub_start(it_stub *s, int port, const char *dir, int status);
 
-/* As above, in a particular mode. `dir` must differ between concurrent stubs:
- * they keep their control and log files in it. */
+/* Starts a stub in the given mode on 127.0.0.1:port, with the initial
+ * `status`. it_stub_start() does the same in IT_STUB_HTTP mode. `dir` must
+ * differ between stubs that run at the same time, because each stub keeps
+ * its control and log files there. Returns false if the port cannot be bound
+ * or fork fails. */
 bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_stub_mode mode);
 
-/* The body of the most recent request the stub finished reading, truncated to
- * cap and NUL-terminated. Returns the number of bytes written. */
+/* Copies the body of the last request the stub finished reading into `out`,
+ * truncated to cap - 1 bytes and NUL-terminated. Returns the number of bytes
+ * copied. */
 size_t it_stub_last_body(const it_stub *s, char *out, size_t cap);
 
-/* One header out of that same request, by name and case-insensitively, with
- * the whitespace around the value trimmed. False when it was not sent. */
+/* Copies the value of header `name` from the same request into `out`, with
+ * the surrounding whitespace trimmed. `name` is matched case-insensitively.
+ * Returns false if the request did not have the header. */
 bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap);
 
-/* gRPC mode: whether that request sent the header `name` (lower case, as
- * HTTP/2 has it) never-indexed, which HPACK keeps no copy of. */
+/* gRPC mode: returns whether the same request sent header `name` as
+ * never-indexed, so that HPACK keeps no copy of it. `name` is lower case, as
+ * in HTTP/2. */
 bool it_stub_last_never_indexed(const it_stub *s, const char *name);
 
-/* And its path, query string included. False when nothing has arrived yet. */
+/* Copies the path of the same request, query string included, into `out`.
+ * Returns false if no request has arrived yet or the path does not fit. */
 bool it_stub_last_path(const it_stub *s, char *out, size_t cap);
 
-/* Metadata mode: how long the access tokens it hands out claim to be good for.
- * Small values are how a refresh is tested without waiting an hour. */
+/* Metadata mode: sets the lifetime (expires_in) of the access tokens the stub
+ * issues. A small value lets a test check token refresh without waiting an
+ * hour. */
 void it_stub_token_ttl(it_stub *s, int seconds);
 
-/* Metadata mode: the access tokens it hands out from the `from`th on carry a
- * line break and a header after it -- a token no request may carry. Zero,
- * the default, hands out good ones. */
+/* Metadata mode: from token number `from` on, each access token contains a
+ * line break followed by a header, which no request may carry. 0, the
+ * default, issues valid tokens. */
 void it_stub_token_break(it_stub *s, unsigned from);
 
-/* Metadata mode: the access tokens it hands out from now on carry `bytes`
- * more characters, for a token longer than a header holds. */
+/* Metadata mode: adds `bytes` characters to every access token issued from
+ * now on, to make a token longer than a header can hold. */
 void it_stub_token_pad(it_stub *s, unsigned bytes);
 
-/* Metadata mode: how many access tokens have been handed out. */
+/* Metadata mode: returns how many access tokens the stub has issued. */
 unsigned it_stub_tokens_issued(const it_stub *s);
 
-/* Apiserver mode: the body of the next LIST, and the newline-delimited watch
- * events served after it. Both may be changed while the stub is running. */
-/* What a response carries, for a case that cares about the body coming back
- * -- a Cloud Logging partialSuccess report is a 200 whose body is the whole
- * point. Unset means the stub's own placeholder. In gRPC mode it is the
- * response message, framed by the stub; unset, the message is empty.
+/* Sets the response body, for a case that checks the body that comes back.
+ * For example, a Cloud Logging partialSuccess report is a 200 whose body
+ * carries the result. When unset, the stub sends its own placeholder. In gRPC
+ * mode this is the response message, which the stub frames. When unset, the
+ * gRPC message is empty.
  *
- * "reply", not "body": stub.body is where the stub records the *request* it
- * received, for it_stub_last_body. */
+ * The name is "reply", not "body", because stub.body is the file where the
+ * stub records the request body for it_stub_last_body(). */
 void it_stub_set_reply(const it_stub *s, const char *json);
-/* A _bulk request is answered document by document: `status` and an error
- * of `type` for each one whose action line or document contains `needle`,
- * 201 for the others. A status of 0 goes back to the usual reply. The stub
- * itself must be answering 200. */
+/* Makes the stub respond to a _bulk request per document. A document whose
+ * action line or source contains `needle` gets `status` and an error of
+ * `type`. The others get 201. A status of 0 turns this off. Applies only
+ * while the stub responds 200. */
 void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const char *needle);
 
-/* A response body of this many bytes and no particular content, for a case
- * about an answer longer than its reader will take; in gRPC mode, the
- * response message. 0 for the usual reply. */
+/* Makes the response body `n` bytes of filler, for a case about a response
+ * longer than the client accepts. In gRPC mode this is the length of the
+ * response message. 0 restores the usual response. */
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n);
 
-/* HTTP mode: answers cut short, after their head and a hundred bytes of a
- * body, each way a client has to tell apart from a whole one. */
+/* HTTP mode: ways to cut a response short after its head and 100 bytes of
+ * body. A client must tell each of them apart from a complete response. */
 typedef enum {
     IT_CUT_NONE,
-    IT_CUT_CLOSE,   /* the body has a Content-Length; the connection closes */
-    IT_CUT_CHUNKED, /* the body is chunked; the connection closes in a chunk */
-    IT_CUT_RESET,   /* the body ends with the connection, which is reset */
-    IT_CUT_HOLD,    /* the body has a Content-Length; nothing more is sent
-                     * until the client hangs up */
+    IT_CUT_CLOSE,   /* Content-Length set, then the connection closes */
+    IT_CUT_CHUNKED, /* chunked body, the connection closes inside a chunk */
+    IT_CUT_RESET,   /* no length, the body ends with a connection reset */
+    IT_CUT_HOLD,    /* Content-Length set, then nothing more until the
+                     * client closes the connection */
 } it_cut;
 void it_stub_cut_answer(it_stub *s, it_cut how);
 
+/* Apiserver mode: sets the body of every pod LIST. It can be changed while
+ * the stub runs. */
 void it_stub_set_pods(const it_stub *s, const char *json);
 
-/* The pages either side of the one above, for a case that cares which path a
- * LIST took. `next` answers a request carrying a continue token; `cached`
- * answers one carrying resourceVersion=0, which a real apiserver serves from
- * its watch cache whole, ignoring `limit`. Both fall back to it_stub_set_pods
- * when unset. */
+/* Apiserver mode: set other LIST pages, for a case that checks which path a
+ * LIST took. `next` is served to a request with a continue token. `cached` is
+ * served to a request with resourceVersion=0, which a real apiserver serves
+ * whole from its watch cache, ignoring `limit`. Both fall back to the
+ * it_stub_set_pods() body when unset. */
 void it_stub_set_pods_next(const it_stub *s, const char *json);
 void it_stub_set_pods_cached(const it_stub *s, const char *json);
 
-/* Sets the one ConfigMap the stub apiserver serves, as the `data` entry
- * `overrides.yaml`; nullptr deletes it. The stub answers GET only. Each call
- * moves the object's resourceVersion on by one. */
+/* Apiserver mode: sets the single ConfigMap the stub serves, with
+ * `overrides_yaml` as its `data` entry `overrides.yaml`. nullptr deletes it.
+ * The stub accepts only GET for it. Each call increases the object's
+ * resourceVersion by one. */
 void it_stub_set_configmap(it_stub *s, const char *overrides_yaml);
-/* The resourceVersion the ConfigMap is served at from now on. */
+/* Sets the resourceVersion that the ConfigMap is served with from now on. */
 void it_stub_set_configmap_version(it_stub *s, unsigned long rv);
 
+/* Apiserver mode: sets the newline-delimited events that a pod watch
+ * returns before the stub closes it. They can be changed while the stub
+ * runs. */
 void it_stub_set_watch(const it_stub *s, const char *ndjson);
 
-/* Apiserver mode: answer every watch with this status while lists are still
- * served, which is what a role granting `list` without `watch` looks like.
- * Zero, the default, serves the watch. */
+/* Apiserver mode: responds to every pod watch with `status`, while lists are
+ * still served. This is how a role with `list` but not `watch` behaves. 0,
+ * the default, serves the watch. */
 void it_stub_refuse_watch(const it_stub *s, int status);
 
-/* Apiserver mode: `count` pods with an annotation of `annotation_bytes`
- * each, served as the apiserver serves a list -- a page of `limit` and a
- * continue token for a consistent read, all of them at once for
- * resourceVersion=0. */
+/* Apiserver mode: serves `count` generated pods, each with an annotation of
+ * `annotation_bytes` bytes. Pages them like the apiserver. A consistent read
+ * gets `limit` pods and a continue token. A resourceVersion=0 read gets all
+ * of them at once. */
 void it_stub_set_fat_pods(const it_stub *s, unsigned count, unsigned annotation_bytes);
 
-/* Apiserver mode: every page of a pod LIST but the first answered with this
- * status -- a list that fails part of the way through. */
+/* Apiserver mode: responds with `status` to every page of a pod LIST after
+ * the first, so the list fails part way through. */
 void it_stub_refuse_continued_lists(const it_stub *s, int status);
-/* Apiserver mode: a pod watch carries only the events newer than the
- * resourceVersion it was opened at, as the apiserver's does. Off unless
- * asked for, because most cases set events without minding versions. */
+/* Apiserver mode: a pod watch returns only the events newer than the
+ * resourceVersion it was opened at, as the real apiserver does. Off by
+ * default, because most cases set events without caring about versions. */
 void it_stub_watch_by_version(const it_stub *s);
 
-/* Apiserver mode: the pod LIST answered with this status while the watch
- * is still served -- an apiserver failing its lists and not its watches.
- * Zero, the default, serves the list. */
+/* Apiserver mode: responds to the pod LIST with `status` while the watch is
+ * still served, like an apiserver whose lists fail but whose watches work.
+ * 0, the default, serves the list. */
 void it_stub_refuse_lists(const it_stub *s, int status);
 
-/* Apiserver mode: every LogConfig list and watch answered with this status,
- * the pods and the ConfigMap still served -- a role whose rights on the
- * resource were taken away. Zero serves them again. */
+/* Apiserver mode: responds with `status` to every LogConfig list and watch,
+ * while pods and the ConfigMap are still served. This is how a role that lost
+ * its rights on the resource behaves. 0 serves them again. */
 void it_stub_refuse_logconfigs(const it_stub *s, int status);
 
-/* Apiserver mode: how many watch requests have been served. */
+/* Apiserver mode: returns how many pod watch requests the stub received,
+ * refused ones included. */
 unsigned it_stub_watches(const it_stub *s);
 
-/* Connections the stub accepted (HTTP, gRPC and parallel modes).
- * it_stub_requests counts answered streams,
- * which a client that reconnects for every call produces just as many of, so
- * this is what a claim about connection reuse has to be made against. */
+/* Returns how many connections the stub accepted (HTTP, gRPC and parallel
+ * modes). Use it to check connection reuse. it_stub_requests() cannot show
+ * reuse, because a client that reconnects for every call makes just as many
+ * requests. */
 unsigned it_stub_connections(const it_stub *s);
 
-/* The namespaces at /api/v1/namespaces: a NamespaceList JSON for the LIST,
- * which is empty until one is given, and how many LISTs were answered with
- * one. A watch ends as soon as it starts, so a list given later is seen at
- * the client's next resync. Refused, list and watch alike answer `status`
- * -- a role without the resource -- and zero serves them again. */
+/* Apiserver mode: namespaces at /api/v1/namespaces. it_stub_set_namespaces()
+ * sets the NamespaceList JSON for the LIST, which is empty until one is set.
+ * A watch ends as soon as it starts, so a list set later is seen at the
+ * client's next resync. it_stub_refuse_namespaces() makes list and watch
+ * respond with `status`, like a role without access to the resource. 0
+ * serves them again. it_stub_namespace_lists() returns how many LISTs were
+ * served. */
 void     it_stub_set_namespaces(const it_stub *s, const char *json);
 void     it_stub_refuse_namespaces(const it_stub *s, int status);
 unsigned it_stub_namespace_lists(const it_stub *s);
 
-/* The LogConfig API at /apis/logagent.dev/. An unseeded LIST answers 404 --
- * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
- * patches are captured verbatim (one per line) and counted. */
+/* Apiserver mode: the LogConfig API at /apis/logagent.dev/. Until a
+ * LogConfigList JSON is set, a LIST returns 404, as when the CRD is not
+ * installed. Status patches are recorded verbatim, one per line, and
+ * counted. */
 void     it_stub_set_logconfigs(const it_stub *s, const char *json);
-/* The LogConfig LIST answered with this status whatever is seeded -- a role
- * that has lost the verb, say; zero serves it again. And how many LogConfig
- * LISTs were asked for, however they were answered. */
+/* Responds to the LogConfig LIST with `status`, whatever is set, as for a
+ * role that lost the verb. 0 serves it again. it_stub_logconfig_lists()
+ * returns how many LogConfig LISTs were received, whatever the response. */
 void     it_stub_refuse_logconfig_list(const it_stub *s, int status);
 unsigned it_stub_logconfig_lists(const it_stub *s);
-/* The same for the first `times` LISTs the stub is asked for and no more:
- * the ones after are served. For a refusal that has to end between two
- * particular requests, which a case cannot time from outside. */
+/* Like it_stub_refuse_logconfig_list(), but only for the first `times`
+ * LISTs the stub receives. Later ones are served. For a refusal that must end
+ * between two specific requests, which a case cannot time from outside. */
 void     it_stub_refuse_first_logconfig_lists(const it_stub *s, int status, unsigned times);
-/* The LIST with this number, counted from one, is left unanswered until the
- * hold is taken away with zero: the client stays where the answers before it
- * left it, for a case to look at it there. it_stub_logconfig_lists() counts
- * the LIST as soon as it is held. The stub answers nothing else meanwhile. */
+/* Holds LogConfig LIST number `nth`, counted from 1, without a response
+ * until the case calls this again with 0. The client stays in the state the
+ * earlier responses left it in, so the case can inspect it there.
+ * it_stub_logconfig_lists() counts the LIST as soon as it is held. The stub
+ * serves nothing else meanwhile. */
 void     it_stub_hold_logconfig_list(const it_stub *s, unsigned nth);
-/* The fast lane for a mid-run change: the client rewatches within 250ms of
- * a stream ending, where a relist waits for the resync timer. Events are
- * served once and consumed. Keep the list in agreement -- a resync can
- * still land, and the list is what it reads. */
+/* Sets newline-delimited LogConfig watch events. This is the fast way to
+ * change LogConfigs during a run, because the client opens a new watch
+ * within 250 ms of a stream ending, while a relist waits for the resync
+ * timer. Each event is served once, then removed. Keep the list consistent
+ * with the events, because a resync can still happen, and it reads the
+ * list. */
 void     it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson);
 unsigned it_stub_logconfig_statuses(const it_stub *s);
-/* Apiserver mode: every LogConfig status write answered with this status,
- * as a role without patch on logconfigs/status answers. Zero, the default,
- * takes them. */
+/* Apiserver mode: responds with `status` to every LogConfig status write, as
+ * for a role without patch on logconfigs/status. 0, the default, accepts
+ * them. */
 void     it_stub_logconfig_status_refuse(const it_stub *s, int status);
 size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 
-/* gRPC mode: the status to answer with, and an optional google.rpc.Status to
- * attach as grpc-status-details-bin -- which is how Cloud Logging reports the
- * individual entries it refused, and the only way to reach that path from a
- * test. Pass nullptr details to send none.
+/* gRPC mode: sets the gRPC status of the response, and an optional
+ * serialized google.rpc.Status to send as grpc-status-details-bin. Cloud
+ * Logging reports the individual entries it rejected this way, and this is
+ * the only way a test can reach that code path. Pass nullptr details to send
+ * none. A negative status sends no grpc-status.
  *
- * This is the gRPC status, not the HTTP one. it_stub_respond still sets the
- * HTTP status, and setting it to anything but 200 in this mode is how the
- * "a proxy answered instead of the service" path is reached. */
+ * This is the gRPC status, not the HTTP status. it_stub_respond() still sets
+ * the HTTP status. Setting it to anything but 200 in this mode tests the path
+ * where a proxy responded instead of the service. */
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len);
-/* The most details it_stub_grpc_reply sends: past it, the call fails. */
+/* The largest details it_stub_grpc_reply() accepts. More fails the test. */
 static constexpr size_t IT_GRPC_DETAILS_MAX = 1024 * 1024;
 
-/* gRPC mode: a call is answered on the first piece of its message, before
- * the rest has come, and once the answer is out the connection is hung up
- * on with the rest unread. No window is granted past the first 64 KB, so a
- * longer request is still going out when the answer comes. */
+/* gRPC mode: responds to a call when the first part of its message arrives,
+ * before the rest. After the response is sent, the stub closes its side of
+ * the connection without reading the rest. It grants no flow-control window
+ * past the first 64 KB, so a longer request is still being sent when the
+ * response arrives. */
 void it_stub_grpc_early(it_stub *s, bool on);
 
-/* gRPC mode: answer with a Trailers-Only response -- one HEADERS frame
- * carrying :status, grpc-status and nothing else, no body at all. It is what a
- * server sends when it refuses a call outright, and it is a different code
- * path in the client from a status that arrives after a message. */
+/* gRPC mode: sends a Trailers-Only response. That is a single HEADERS frame
+ * with :status, content-type, grpc-status and any status details, and no
+ * body. A server sends this when it rejects a call outright. The client
+ * handles it on a different code path than a status that arrives after a
+ * message. */
 void it_stub_grpc_trailers_only(it_stub *s, bool yes);
 
-/* gRPC mode: one response header, x-long, whose value is `bytes` long on the
- * wire as well as off it. Zero sends none. */
+/* gRPC mode: adds one response header, x-long, whose value is `bytes` long
+ * both on the wire and after decoding. 0 sends none. */
 static constexpr size_t IT_GRPC_LONG_HEADER_MAX = 2 * 1024 * 1024;
 void it_stub_grpc_long_header(it_stub *s, size_t bytes);
 
-/* Sends `headers` filler response headers ahead of the body, so the trailers
- * that carry grpc-status arrive behind them. What a proxy that adds its own
- * headers does to a client with a fixed header table. */
+/* gRPC mode: sends `headers` filler response headers before the body, so
+ * that the trailers with grpc-status arrive after them. This imitates a proxy
+ * that adds its own headers, for a client with a fixed-size header table. */
 void it_stub_grpc_header_pad(it_stub *s, int headers);
 
-/* gRPC mode: a grpc-retry-pushback-ms trailer on every answer, verbatim --
- * the text is the server's, so a scenario can send one that does not fit in
- * any integer. Empty or nullptr sends none. */
+/* gRPC mode: adds a grpc-retry-pushback-ms trailer with `ms_text` to every
+ * response. The text is sent as is, so a scenario can send a value that does
+ * not fit in any integer. Empty or nullptr sends none. */
 void it_stub_grpc_pushback(it_stub *s, const char *ms_text);
 
-/* gRPC mode: answer the stream with RST_STREAM(REFUSED_STREAM) instead of a
- * response, which is what a server does after sending GOAWAY -- the stream
- * ends inside the client's receive callback, with nothing decided. */
+/* gRPC mode: ends the stream with RST_STREAM(REFUSED_STREAM) instead of a
+ * response, as a server does after it sent GOAWAY. The stream ends inside
+ * the client's receive callback, without a result. */
 void it_stub_grpc_reset_stream(it_stub *s, bool yes);
 
-/* gRPC mode: the same with NO_ERROR, which a server may say only once its
- * answer is whole -- here before any of it, as a server or proxy that breaks
- * RFC 9113 does. */
+/* gRPC mode: the same with NO_ERROR. A server may send that only after a
+ * complete response. Here it comes before any response, as from a server or
+ * proxy that violates RFC 9113. */
 void it_stub_grpc_end_unanswered(it_stub *s, bool yes);
 
-/* gRPC mode: takes every call whole and never answers it, and sends the
- * client a PING every `every_ms` while it waits -- a server that keeps the
- * connection lively and says nothing about the call. Zero answers again. */
+/* gRPC mode: reads every call completely and never responds, but sends the
+ * client a PING whenever the connection was idle for `every_ms`. This
+ * imitates a server that keeps the connection alive but never finishes the
+ * call. 0 responds again. */
 void it_stub_grpc_hold_pinging(it_stub *s, int every_ms);
 
-/* gRPC mode: takes the call whole and, instead of an answer, sends a frame
- * the protocol forbids -- a WINDOW_UPDATE of nothing for the connection --
- * then holds the connection open, reading, until the client hangs up. */
+/* gRPC mode: reads the whole call and, instead of a response, sends a frame
+ * the protocol forbids, a connection-level WINDOW_UPDATE with an increment
+ * of 0. Then keeps the connection open and reads until the client closes
+ * it. */
 void it_stub_grpc_bad_frame(it_stub *s, bool yes);
 
-/* Changes what the stub says to *subsequent* requests. A request already
- * being held by IT_STUB_HANG stays held. */
+/* Sets the status the stub sends to later requests. A request already held
+ * by IT_STUB_HANG stays held. */
 void it_stub_respond(it_stub *s, int status);
 
-/* Refuses any request whose body is larger than `bytes` with `status`, the
- * way Loki refuses a push over its message limit: with 500 the body is
- * Loki's own sentence naming the limit, "grpc: received message larger than
- * max (N vs. M)"; with any other status it is the stub's usual placeholder,
- * which names nothing. Smaller requests get the ordinary answer. Zero turns
- * it off. */
+/* Rejects every request with a body larger than `bytes` with `status`, as
+ * Loki rejects a push over its message size limit. With 500, the body is
+ * Loki's own message with the limit, "grpc: received message larger than max
+ * (N vs. M)". With any other status, the body is the stub's usual
+ * placeholder, without the limit. Smaller requests get the usual response. 0
+ * turns this off. */
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
 
-/* HTTP mode: answers carry one more header of `bytes` bytes, and the head
- * arrives in two parts a moment apart, so that a client reading it has more
- * than a head's worth in hand and not yet its end. Zero turns it off. */
+/* HTTP mode: adds one header of `bytes` bytes to responses, and sends the
+ * head in two parts 200 ms apart. A client then holds more than a head's
+ * worth of bytes, but not yet the end of the head. 0 turns this off. */
 void it_stub_header_bytes(it_stub *s, unsigned long bytes);
 
-/* HTTP mode: the next `n` requests that arrive on a connection that has
- * already carried an answer are read, and the connection is closed without
- * one -- a server whose idle timeout closed a kept connection as the
- * client's next request crossed it on the wire. Until then a 204 does not
- * say Connection: close, as every other answer of this stub does, so that a
- * client keeps the connection. it_stub_kept_dropped() says how many were. */
+/* HTTP mode: for the next `n` requests that arrive on a connection that
+ * already carried a response, reads the request and closes the connection
+ * without a response. This imitates a server whose idle timeout closed a
+ * kept connection while the client's next request was on the wire. While
+ * this is active, a 204 response omits the Connection: close that the
+ * stub's other responses send, so that the client keeps the connection.
+ * it_stub_kept_dropped() returns how many requests were dropped. */
 void     it_stub_drop_kept(it_stub *s, unsigned long n);
 unsigned it_stub_kept_dropped(const it_stub *s);
 
-/* HTTP mode: a 204 keeps its connection, as a server does, and a kept
- * connection that carries nothing for `idle_ms` is closed by the stub --
- * saying so beforehand in a Keep-Alive header when `say` is set, in whole
- * seconds. Which side ended each kept connection is counted:
- * it_stub_client_closed() and it_stub_server_closed(). Zero turns it off. */
+/* HTTP mode: a 204 keeps its connection open, as a real server does. The
+ * stub closes a kept connection that is idle for `idle_ms`. If `say` is set,
+ * the response announces this in a Keep-Alive header, in whole seconds.
+ * it_stub_client_closed() and it_stub_server_closed() count which side
+ * closed each kept connection. 0 turns this off. */
 void     it_stub_keep_conns(it_stub *s, unsigned long idle_ms, bool say);
-/* HTTP mode: a 429 or 503 says Retry-After: `seconds` from now on. Zero says
- * nothing, which is where a stub starts. */
+/* HTTP mode: from now on, a 429 or 503 response carries Retry-After:
+ * `seconds`. 0, the default, sends no Retry-After. */
 void     it_stub_retry_after(it_stub *s, unsigned long seconds);
 unsigned it_stub_client_closed(const it_stub *s);
 unsigned it_stub_server_closed(const it_stub *s);
 
-/* IT_STUB_PARALLEL only. How long a request is held before it is answered,
- * applied to requests that arrive from now on. */
+/* IT_STUB_PARALLEL only. Sets how long a request is held before the stub
+ * responds, for requests that arrive from now on. */
 void it_stub_answer_after(const it_stub *s, int ms);
-/* The most requests that were being held at the same moment. */
+/* Returns the largest number of requests held at the same time. */
 unsigned it_stub_most_at_once(const it_stub *s);
-/* Counts occurrences of `needle` in the body of every request answered with
- * a 2xx from now on; it_stub_counted() is the total. For a body that says
- * something once per entry, that is how many entries the destination took
- * -- twice for an entry it was sent twice. */
+/* IT_STUB_PARALLEL only. Counts the occurrences of `needle` in the body of
+ * every request answered with a 2xx from now on. it_stub_counted() returns
+ * the total. If the needle occurs once per entry, the total is the number of
+ * entries the server accepted, and an entry sent twice counts twice. */
 void          it_stub_count(const it_stub *s, const char *needle);
 unsigned long it_stub_counted(const it_stub *s);
 
-/* IT_STUB_PARALLEL only. The first request the stub receives is held this
- * long, whatever the others are: the oldest batch still out while later
- * ones are answered, which is the order a position on disk must survive. */
+/* IT_STUB_PARALLEL only. Holds the first request the stub receives for `ms`,
+ * whatever the delay for the others. The oldest batch is then still pending
+ * while later ones get responses. The position the agent saves on disk must
+ * stay correct when responses arrive in this order. */
 void it_stub_first_takes(const it_stub *s, int ms);
-/* Keeps the body of every request answered with a 2xx from now on, one after
- * another; it_stub_kept() returns all of them, NUL-terminated, for the caller
- * to free, and their length. The parallel stub and the plain one do. */
+/* Saves the body of every request answered with a 2xx from now on, in order.
+ * it_stub_kept() returns all of them, each followed by a newline, as one
+ * NUL-terminated string with its length in *len. The caller frees it. Works
+ * in the parallel stub and in the HTTP, metadata and apiserver modes. */
 void  it_stub_keep(const it_stub *s);
 char *it_stub_kept(const it_stub *s, size_t *len);
-/* The nth body it kept (from 0), alone, in the order they were taken; for
- * the caller to free. nullptr past the last. */
+/* Returns kept body number `n` (from 0) alone, with its length in *len, or
+ * nullptr past the last one. The caller frees it. */
 char *it_stub_kept_body(const it_stub *s, unsigned n, size_t *len);
-/* One header of the request that body came in, as it_stub_last_header
- * reads the last one's. The plain stub only. */
+/* Copies one header of the request that carried kept body `n`, as
+ * it_stub_last_header() does for the last request. Not in the parallel
+ * stub. */
 bool it_stub_kept_header(const it_stub *s, unsigned n, const char *name, char *out, size_t cap);
 
-/* Requests fully received so far, and the total body bytes in them. */
+/* These return the number of requests fully received so far, and the total
+ * body bytes in them. it_stub_wait_requests() polls until at least `want`
+ * have arrived, and fails if the count stays unchanged for timeout_ms. */
 unsigned it_stub_requests(const it_stub *s);
 unsigned long long it_stub_body_bytes(const it_stub *s);
 bool     it_stub_wait_requests(const it_stub *s, unsigned want, int timeout_ms);

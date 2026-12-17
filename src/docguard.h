@@ -1,23 +1,27 @@
-/* docguard.h -- whether to apply a document the control plane pushes.
+/* docguard.h -- decides whether to apply a document that the control plane
+ * pushes.
  *
- * Replicas can lag each other and an agent may connect to any of them, so a
- * document older than the active one (by the resourceVersion it was built
- * from) is held back: applying it would roll the node back.
+ * Control-plane replicas can lag behind each other, and an agent may connect
+ * to any of them. A document is older than the active one if it was built
+ * from an older resourceVersion. The agent delays such a document, because
+ * applying it would roll the node back to older rules.
  *
- * Held back, not dropped: if older documents keep arriving for
- * DOCGUARD_PATIENCE_MS with none as new, the apiserver's history went back
- * (etcd restored from a snapshot) and the newest of them is applied.
- * Otherwise the agent would keep rules nobody holds, across restarts too.
- * The patience restarts while the sending replica says it cannot read the
- * apiserver (it then sends what it last read), and what is held back goes
- * when its subscription ends.
+ * A delayed document is kept, not dropped. If only older documents arrive for
+ * DOCGUARD_PATIENCE_MS, the apiserver's history went back (for example, etcd
+ * was restored from a snapshot). The agent then applies the newest of them.
+ * Otherwise the agent would keep rules that the cluster no longer has, even
+ * across restarts. The wait starts again each time the sending replica
+ * reports that it cannot read the apiserver, because that replica then sends
+ * the last version it read. Delayed documents are dropped when their
+ * subscription ends.
  *
- * An unstamped document (rv 0) is applied as it comes unless unstamped_waits
- * is set. The LogConfig document is unstamped while a replica thinks the CRD
- * is missing, as it briefly does while the apiserver restarts; applied, it
- * would empty every agent's LogConfig rules.
+ * An unstamped document (one with rv 0) is applied at once, unless
+ * unstamped_waits is set. A replica sends the LogConfig document unstamped
+ * while it thinks the CRD is missing. This happens briefly while the
+ * apiserver restarts. Applying that document would empty the LogConfig rules
+ * on every agent.
  *
- * No I/O and no clock of its own: the caller passes the time.
+ * This module does no I/O and has no clock. The caller passes the time.
  */
 #ifndef LOGAGENT_DOCGUARD_H
 #define LOGAGENT_DOCGUARD_H
@@ -25,18 +29,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Far longer than a catch-up (a relist takes seconds), short enough to follow
- * a restored cluster within the hour. */
+/* Much longer than a replica needs to catch up (a relist takes seconds), and
+ * short enough to follow a restored cluster within the hour. */
 static constexpr uint64_t DOCGUARD_PATIENCE_MS = 5u * 60u * 1000u;
 
 typedef struct {
-    /* The active document's resourceVersion; 0 when it had none. */
+    /* The resourceVersion of the active document, or 0 if it had none. */
     uint64_t held;
-    /* Hold back an unstamped document while a stamped one is active; set
-     * after docguard_init. */
+    /* If set, an unstamped document is delayed while a stamped one is active.
+     * The caller sets this after docguard_init. */
     bool unstamped_waits;
-    /* While older documents arrive: since when, and the newest of them (its
-     * version and text; text nullptr when it could not be copied). */
+    /* `behind` is set while older documents arrive, and behind_since_ms is
+     * when the wait started. older_rv, older and older_len hold the version
+     * and text of the newest older document. `older` is nullptr if the copy
+     * failed. */
     bool     behind;
     uint64_t behind_since_ms;
     uint64_t older_rv;
@@ -44,33 +50,38 @@ typedef struct {
     size_t   older_len;
 } docguard;
 
-/* A guard whose active document has version `held` (0 for none). */
+/* Initializes a guard whose active document has version `held` (0 for
+ * none). */
 void docguard_init(docguard *g, uint64_t held);
 void docguard_free(docguard *g);
 
-/* A document arrives, stamped `rv` (0 when unstamped). True: apply it, and
- * call docguard_taken() if it was applied. False: it is older, or unstamped
- * under a stamped one with unstamped_waits; it is held back, and kept if it
- * is the newest held back. */
+/* Checks a new document with resourceVersion `rv` (0 if unstamped). Returns
+ * true if the caller should apply it, and drops any delayed document. The
+ * caller then calls docguard_taken() if it applied the document. Returns
+ * false if the document is older than the active one, or is unstamped while a
+ * stamped one is active and unstamped_waits is set. The document is then
+ * delayed, and the guard keeps a copy if it is the newest delayed one. */
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms);
 
-/* The document stamped `rv` was applied: its version becomes `held`. An
- * unstamped one leaves `held` as is, or with unstamped_waits sets it to 0. A
- * document the agent refused must not be passed here, or every document
- * between the two would count as older. */
+/* Records that the document with version `rv` was applied, so `held` becomes
+ * `rv`. For an unstamped document, `held` stays as it is, unless
+ * unstamped_waits is set, which sets it to 0. Do not call this for a document
+ * the agent rejected. Otherwise every document between the two versions would
+ * count as older. */
 void docguard_taken(docguard *g, uint64_t rv);
 
-/* The sending replica says it cannot read the apiserver: restart the
- * patience for anything held back at `now_ms`. */
+/* Called when the sending replica reports that it cannot read the
+ * apiserver. Restarts the wait for any delayed document at `now_ms`. */
 void docguard_unvouched(docguard *g, uint64_t now_ms);
 
-/* The subscription ended: drop what is held back; the patience starts again
- * with the next document. */
+/* Called when the subscription ends. Drops any delayed document. The wait
+ * starts again with the next older document. */
 void docguard_forget(docguard *g);
 
-/* After the patience ran out: the newest document held back, to apply now.
- * Returns its text (caller frees), length and version; call docguard_taken()
- * once applied. nullptr when there is none, or not yet. */
+/* Returns the newest delayed document once DOCGUARD_PATIENCE_MS has passed,
+ * so that the caller can apply it. Stores its length in *len and its version
+ * in *rv. The caller frees the text and calls docguard_taken() after applying
+ * it. Returns nullptr if no document is delayed or the wait is not over. */
 char *docguard_due(docguard *g, uint64_t now_ms, size_t *len, uint64_t *rv);
 
 #endif /* LOGAGENT_DOCGUARD_H */

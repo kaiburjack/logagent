@@ -45,20 +45,19 @@ void test_filter(const char *substring)
 
 /* ------------------------------------------------------------ parallel --
  *
- * The integration cases spend almost all of their time waiting: for an agent
- * to come up, for a file to be written, for a batch timeout to expire. Run one
- * after another that is minutes of a machine doing nothing, so each case is
- * run in a child of its own and several are in flight at once.
+ * The integration cases spend almost all their time waiting: for an agent to
+ * start, for a file to be written, for a batch timeout to expire. Run one after
+ * another, they would leave the machine idle for minutes. So each case runs in
+ * its own child process, and several run at once.
  *
- * Output stays in submission order regardless of which child finishes first: a
- * child writes to a file, and the parent prints those files in the order the
- * cases were submitted. A test suite whose output order depends on scheduling
- * is a test suite nobody can diff.
+ * Output stays in submission order, whichever child finishes first. A child
+ * writes to a file, and the parent prints those files in the order the cases
+ * were submitted. Output whose order depends on scheduling cannot be diffed.
  *
- * The unit suites run a process a suite: the test binary started again for
- * each (test_run_program) rather than forked, so that what a sanitizer or
- * valgrind checks at a process's exit is checked for each. Within a suite the
- * cases run one after another, in that process.
+ * The unit suites run one process per suite. The test binary is started again
+ * for each suite (test_run_program) instead of forked, so that a sanitizer or
+ * valgrind runs its exit checks for each one. Within a suite the cases run
+ * one after another in that process.
  */
 #define TEST_MAX_JOBS 256
 
@@ -73,12 +72,12 @@ typedef struct {
     bool  reaped;
 } pending;
 
-/* Every case started and not yet printed, in submission order: the ones still
- * running, and the finished ones waiting for an earlier one to finish. Only
- * the running ones take a job. A finished case behind a slow one waits to be
- * printed, not to give up its job: were it to keep the job until printed, one
- * case of twenty seconds at the head would leave every other job idle behind
- * it. */
+/* Every case that was started and not yet printed, in submission order. This
+ * includes running cases, and finished cases that wait for an earlier case to
+ * finish. Only running cases use a job slot. A finished case behind a slow
+ * one is printed later, but it releases its job slot at once. If it kept the
+ * slot until printed, one 20-second case at the head would leave every other
+ * slot idle. */
 static pending *g_pending;
 static unsigned g_pending_count;
 static unsigned g_pending_cap;
@@ -103,8 +102,8 @@ unsigned test_cpus(void)
     if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0)
         n = (unsigned)CPU_COUNT(&set);
 
-    /* The cgroup this process is in, and each one above it as far as the
-     * root this process can see. cgroup v2 only. */
+    /* Check the cgroup of this process, and each cgroup above it up to the
+     * root that this process can see. cgroup v2 only. */
     char  dir[PATH_MAX] = "/sys/fs/cgroup";
     FILE *f             = fopen("/proc/self/cgroup", "re");
     if (f) {
@@ -127,7 +126,7 @@ unsigned test_cpus(void)
         snprintf(quota_file, sizeof(quota_file), "%s/cpu.max", dir);
         FILE *q = fopen(quota_file, "re");
         if (q) {
-            /* "max 100000" where this level sets no quota, which does not
+            /* A level without a quota contains "max 100000", which does not
              * parse as two numbers. */
             unsigned long long quota = 0, period = 0;
             if (fscanf(q, "%llu %llu", &quota, &period) == 2 && period > 0) {
@@ -162,11 +161,12 @@ static bool reap_one(void)
             return true;
         }
     }
-    return true; /* somebody else's child; keep waiting for ours */
+    return true; /* not a case's child. The caller keeps waiting. */
 }
 
-/* Prints one finished child's output and folds its counters into ours. The
- * counts arrive as a trailing line the child writes and the parent strips. */
+/* Prints the output of one finished child and adds its counters to this
+ * process's counters. The child writes the counts as its last line, and the
+ * parent removes that line from the output. */
 static void collect(pending *p)
 {
     while (!p->reaped) {
@@ -195,10 +195,11 @@ static void collect(pending *p)
     }
     unlink(p->path);
 
-    /* A case that ended without reporting still counts as a failure, or a
-     * crashing case would pass by saying nothing. So does one whose exit
-     * status its checks do not account for: a sanitizer or valgrind, at the
-     * process's exit, and what it found is in the output above. */
+    /* A case that ended without reporting counts as a failure. Otherwise a
+     * case that crashed would pass silently. A case whose exit status does
+     * not match its failed checks also counts as a failure. Then a sanitizer
+     * or valgrind failed it at exit, and its findings are in the output
+     * above. */
     if (WIFSIGNALED(status)) {
         printf("  FAIL (the case was killed by signal %d, %s)\n", WTERMSIG(status),
                strsignal(WTERMSIG(status)));
@@ -214,8 +215,8 @@ static void collect(pending *p)
     }
 }
 
-/* Prints what the head of the queue has finished, in order, as far as the
- * first case still running. */
+/* Prints the finished cases at the head of the queue, in order, up to the
+ * first case that is still running. */
 static void print_finished(void)
 {
     unsigned n = 0;
@@ -225,8 +226,9 @@ static void print_finished(void)
     g_pending_count -= n;
 }
 
-/* The queue entry for the next case, once a job is free: nullptr when there
- * is no memory for the entry, and the case is then run where it is. */
+/* Waits until a job slot is free, then returns the queue entry for the next
+ * case. Returns nullptr if there is no memory for the entry. test_run then
+ * runs the case in this process. */
 static pending *next_slot(void)
 {
     while (g_running >= g_jobs) {
@@ -248,9 +250,9 @@ static pending *next_slot(void)
     snprintf(slot->path, sizeof(slot->path), "/tmp/logagent-case-%d-%u", (int)getpid(),
              g_case_index - 1);
 
-    /* Empty the parent's stdio buffer first. A child inherits it and writes
-     * it out again when it reopens stdout, so whatever the parent had printed
-     * and not yet flushed would appear once more for every child forked. */
+    /* Flush the parent's stdio buffers first. A child inherits them and
+     * writes them out again when it reopens stdout, so unflushed output of
+     * the parent would appear once more for every forked child. */
     fflush(nullptr);
     return slot;
 }
@@ -262,9 +264,9 @@ static void mark_running(pending *slot, pid_t pid)
     g_running++;
 }
 
-/* Milliseconds, for the "ok" line. A case that takes seconds is worth seeing
- * without anybody having to go looking for it: the slow ones are where a suite
- * that used to run in a minute came from. */
+/* Returns monotonic milliseconds, for the "ok" line. A case that takes
+ * seconds should be visible without searching for it, because slow cases are
+ * what makes a suite that used to take a minute grow longer. */
 static uint64_t now_ms(void)
 {
     struct timespec ts;
@@ -272,10 +274,11 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/* A case's process dies with the runner. A run cut short -- ^C, a cancelled
- * CI job -- would otherwise leave its cases running on, and what they started
- * holding the ports and files the next run's cases are given. Linux only:
- * the unit suites run on macOS too, where a case starts nothing. */
+/* Makes a case's process die with the runner. Otherwise a run that is cut
+ * short (^C, a cancelled CI job) would leave its cases running, and the
+ * processes they started would hold the ports and files that the next run's
+ * cases get. Linux only. The unit suites also run on macOS, where a case
+ * starts no processes. */
 static void die_with_runner(pid_t runner)
 {
 #ifdef __linux__
@@ -306,8 +309,8 @@ static void run_inline(const char *name, void (*fn)(void))
 
 void test_run(const char *name, void (*fn)(void))
 {
-    /* With ninety-odd scenarios, running the one that is failing beats reading
-     * past the ninety that are not. */
+    /* With about ninety scenarios, it is easier to run only the failing one
+     * than to read past the ninety that pass. */
     if (g_filter && !strstr(name, g_filter))
         return;
 
@@ -322,13 +325,13 @@ void test_run(const char *name, void (*fn)(void))
     pid_t    runner = getpid();
     pid_t    pid    = slot ? fork() : -1;
     if (pid < 0) {
-        run_inline(name, fn); /* no children available: still run the case */
+        run_inline(name, fn); /* no child process, so run the case here */
         return;
     }
     if (pid == 0) {
         die_with_runner(runner);
-        /* Everything the case prints goes to its own file, stderr included, so
-         * that a failure message stays next to the case that produced it. */
+        /* Everything the case prints, stderr included, goes to its own file,
+         * so that a failure message stays next to the case that produced it. */
         FILE *out = freopen(slot->path, "w", stdout);
         if (out)
             dup2(fileno(stdout), fileno(stderr));
@@ -343,8 +346,8 @@ void test_run(const char *name, void (*fn)(void))
 
         printf("#counts %u %u\n", test_checks, test_failures);
         fflush(nullptr);
-        /* _exit, never exit: the child must not run atexit handlers that
-         * belong to the parent's view of the world. */
+        /* Use _exit, never exit, because the child must not run the parent's
+         * atexit handlers. */
         _exit(test_failures ? 1 : 0);
     }
 
@@ -397,9 +400,9 @@ int test_report(void)
 
 /* ------------------------------------------------------------ gzip, read --
  *
- * RFC 1952 for the wrapper and RFC 1951 for the stream, written from those and
- * not from src/deflate.c. An encoder checked only against its own decoder
- * proves the two agree; it does not prove either of them is right.
+ * A gzip reader written from RFC 1952 (the wrapper) and RFC 1951 (the
+ * stream), not from src/deflate.c. An encoder checked only against its own
+ * decoder proves only that the two agree, not that either one is correct.
  */
 
 typedef struct {
@@ -433,8 +436,8 @@ static unsigned br_bits(bitr *r, unsigned count)
     return v;
 }
 
-/* A Huffman code is stored most significant bit first, which is the one place
- * the stream reads the other way round. */
+/* A Huffman code is stored most significant bit first. It is the only part of
+ * the stream that is read in that order. */
 static unsigned br_code(bitr *r, unsigned count)
 {
     unsigned v = 0;
@@ -456,9 +459,10 @@ static const uint8_t  REF_DIST_EXTRA[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3
                                              4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
                                              9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
-/* The fixed literal/length alphabet of RFC 1951 section 3.2.6, read by its
- * code ranges rather than by a built table -- that is what the RFC states, and
- * restating it is the point of this decoder existing. */
+/* Decodes one symbol of the fixed literal/length alphabet of RFC 1951 section
+ * 3.2.6. It uses the code ranges, not a built table, because the RFC states
+ * the ranges, and this decoder exists to restate the RFC. Returns -1 for an
+ * invalid code. */
 static int ref_fixed_symbol(bitr *r)
 {
     unsigned v = br_code(r, 7);
@@ -471,7 +475,7 @@ static int ref_fixed_symbol(bitr *r)
     if (v >= 0xC0 && v <= 0xC7)
         return (int)(280 + (v - 0xC0));
 
-    v = (v << 1) | br_bit(r); /* nine */
+    v = (v << 1) | br_bit(r); /* nine bits now */
     if (v >= 0x190 && v <= 0x1FF)
         return (int)(144 + (v - 0x190));
     return -1;
@@ -496,7 +500,7 @@ bool gzip_ref_uncompress(const char *in, size_t n, buf *out)
         return false;
     if (p[0] != 0x1f || p[1] != 0x8b || p[2] != 8)
         return false;
-    if (p[3] != 0) /* no FLG bits are emitted, so none are accepted */
+    if (p[3] != 0) /* the encoder sets no FLG bits, so none are accepted */
         return false;
 
     bitr r = { .p = p, .n = n - 8, .pos = 10, .bit = 0, .bad = false };

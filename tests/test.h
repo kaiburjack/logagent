@@ -1,9 +1,9 @@
-/* test.h -- a deliberately tiny assert harness.
+/* test.h -- a small assert harness.
  *
- * No framework, no registration macros, no forked test processes: a suite is a
- * function that calls test_run() for each case, and a case is a function full
- * of CHECK()s. Failures are reported and counted, never fatal, so one broken
- * parser does not hide the state of everything after it.
+ * There is no framework and there are no registration macros. A suite is a
+ * function that calls test_run() for each case, and a case is a function with
+ * CHECK()s. Failures are reported and counted, but never stop the run, so one
+ * broken parser does not hide the results of the tests after it.
  */
 #ifndef LOGAGENT_TEST_H
 #define LOGAGENT_TEST_H
@@ -24,39 +24,42 @@ void test_run(const char *name, void (*fn)(void));
 /* Runs only the cases whose name contains `substring`. nullptr runs everything. */
 void test_filter(const char *substring);
 
-/* Runs up to `jobs` cases at once, each in a child process, with output kept
- * in submission order. One -- the default -- runs them in process, which is
- * what a debugger wants. */
+/* Runs up to `jobs` cases at once, each in a child process, and keeps the
+ * output in submission order. 1, the default, runs them in this process,
+ * which suits a debugger. */
 void test_set_jobs(unsigned jobs);
 
-/* Runs `argv` -- this program again, asked for one part of the work -- as a
- * case of its own, in a process of its own once a job is free, its output
- * printed in submission order with every other case's. The program reports
- * with a "#counts <checks> <failures>" line, as a case run in a child does,
- * and exits 1 if any failed, 0 if none did; any other ending is a failure of
- * its own -- a crash, or what a sanitizer or valgrind found at its exit. */
+/* Runs `argv` as a separate case in its own process, once a job slot is
+ * free. `argv` is this program again, with arguments that select one part of
+ * the work. Its output is printed in submission order with the other cases.
+ * The program reports with a "#counts <checks> <failures>" line, as a case in
+ * a child process does, and exits 1 if any check failed, 0 if none did. Any
+ * other exit counts as a failure of its own, such as a crash or a finding of
+ * a sanitizer or valgrind at exit. */
 void test_run_program(const char *name, char *const argv[]);
 
-/* The processors there are to run on: what the affinity mask allows, and no
- * more than the CPU quota of this process's cgroup or of any cgroup above it
- * -- a container's CPU limit, which neither the mask nor sysconf() knows
- * about. scripts/cpus.sh answers the same for make and the scripts. */
+/* Returns the number of CPUs available. That is the count the affinity mask
+ * allows, but no more than the CPU quota of this process's cgroup or of any
+ * cgroup above it. The quota is a container's CPU limit, which neither the
+ * mask nor sysconf() reports. scripts/cpus.sh computes the same number for
+ * make and the scripts. */
 unsigned test_cpus(void);
 
-/* Called in each child before its case runs, with the case's index. The
- * integration suite uses it to give every case a port range of its own. */
+/* Sets a function that each child calls before its case runs, with the
+ * case's index. The integration suite uses it to give every case its own port
+ * range. */
 void test_set_child_init(void (*fn)(unsigned index));
 int  test_report(void);
 [[gnu::format(printf, 3, 4)]] void test_failf(const char *file, int line, const char *fmt, ...);
 
-/* Fixture building, where a failed append is not the thing under test.
+/* For building fixtures, where a failed append is not what the test checks.
  *
  * The buf mutators are [[nodiscard]], so that no error path in the agent can
- * quietly skip one -- which leaves a test that builds its input with them
- * owing an answer too. This is that answer: say so once, with the line that
- * did it, and let the case go on to fail on the input it did not get. Not
- * CHECK, because these appear in loops that run hundreds of times and a check
- * counted per byte appended tells nobody anything.
+ * silently ignore a failure. A test that builds its input with them must
+ * handle the result too. MUST_OK reports a failure once, with its line, and
+ * lets the case continue and fail on the incomplete input. It is not a CHECK,
+ * because it is used in loops that run hundreds of times, and counting a
+ * check per appended byte is not useful.
  */
 #define MUST_OK(expr)                                                   \
     do {                                                                \
@@ -101,16 +104,17 @@ int  test_report(void);
                        #ptr, (int)la_l_, (const char *)(ptr), la_l_, la_e_);           \
     } while (0)
 
-/* The reference snappy decoder, which the compressor's fuzz target shares. */
+/* The reference snappy decoder. The compressor's fuzz target uses it too. */
 #include "snappy_ref.h"
 
-/* The same for src/deflate.c: a gzip member taken apart according to RFC 1952
- * and RFC 1951, not according to the encoder that wrote it. Handles the fixed
- * and stored block types, which are the two that encoder emits, and refuses a
- * dynamic one rather than pretending to read it.
+/* The reference gzip reader for src/deflate.c. It decodes a gzip member as
+ * RFC 1952 and RFC 1951 define it, independent of the encoder that wrote it.
+ * It handles the fixed and stored block types, which are the two that the
+ * encoder writes, and refuses a dynamic block instead of guessing.
  *
- * The CRC and the length in the trailer are both checked, so a stream that
- * inflates to the wrong bytes fails here rather than somewhere quieter. */
+ * It checks both the CRC and the length in the trailer, so a stream that
+ * decompresses to the wrong bytes fails here and not in a less visible
+ * place. */
 bool gzip_ref_uncompress(const char *in, size_t n, buf *out);
 
 #endif /* LOGAGENT_TEST_H */

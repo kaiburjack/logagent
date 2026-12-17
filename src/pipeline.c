@@ -10,8 +10,9 @@
 #include "multiline.h"
 #include "redact.h"
 
-/* The pipeline's families. The dropped_* and bp_* slots share a family with
- * a "reason" label, fixed per call site, so series resolve once per file. */
+/* The pipeline's metric families. The dropped_* and bp_* slots share a
+ * family with a "reason" label. The reason is fixed per call site, so series
+ * are looked up once per file. */
 enum {
     PM_EMITTED,
     PM_JSON,
@@ -32,13 +33,14 @@ struct pipeline {
     sink        **sinks;
     unsigned      sink_count;
 
-    /* Pushed documents, borrowed; nullptr is normal. The overlay is the
-     * operators' override document, lc is compiled from the LogConfig
-     * resources. They meet only in the merge below. */
+    /* Pushed documents, not owned. nullptr is normal. `overlay` is the
+     * operators' override document. `lc` is compiled from the LogConfig
+     * resources. They are combined only in the merged table below. */
     const route_table      *overlay;
     const config_logconfig *lc;
-    /* Whether a pushed multiline/text rule reads pod metadata, set at install,
-     * so resolution reads the pod-cache generation only when needed. */
+    /* Whether a pushed multiline or text rule reads pod metadata. Set when
+     * the document is installed, so that the lookup reads the pod-cache
+     * generation only when needed. */
     bool    lc_ml_needs_meta;
     bool    lc_text_needs_meta;
     bool    cfg_text_needs_meta;
@@ -48,66 +50,75 @@ struct pipeline {
     metric *logconfig_matched;
     metric *lc_unresolved;
 
-    /* The tables merged into one evaluation order, rebuilt when any changes,
-     * so routing is one linear scan wherever an override sits. `merged` points
-     * at `merge_buf`, or at the configured table when the buffer could not
-     * grow: routing then runs without pushed rules, which the metrics show. */
+    /* The tables merged into one evaluation order, rebuilt when any of them
+     * changes. Routing is then one linear scan, wherever an override is
+     * placed. `merged` points to `merge_buf`, or to the configured table if
+     * the buffer could not grow. Routing then runs without pushed rules, and
+     * the metrics show this. */
     route_table merged;
     route_rule *merge_buf;
     uint32_t    merge_cap;
-    /* The edit rules in apply order, rebuilt with `merged`: the
-     * configuration's, then the LogConfig document's. `edits` is the
-     * configuration's own table when the document has none or the buffer could
-     * not grow (logged). */
+    /* The edit rules in the order they apply, rebuilt with `merged`: first
+     * the configuration's, then the LogConfig document's. `edits` is the
+     * configuration's own table if the document has none or the buffer could
+     * not grow (which is logged). */
     const edit_table *edits;
     edit_table        edit_merged;
     edit_rule        *edit_buf;
     uint32_t          edit_cap;
-    /* Where a file's edit program is made before it is the file's. */
+    /* Working memory in which a file's edit program is built before it is
+     * copied to the file. */
     edit_work   edit_work;
-    /* The edit program shared by every file when no rule asks about a pod
-     * (edit_table.per_file), made for generation edit_common_tables. Steps:
-     * 1 does nothing, 0 could not be made. */
+    /* The edit program that every file shares when no rule tests a pod
+     * (edit_table.per_file). Built for generation edit_common_tables.
+     * edit_common_steps is 1 for a program that does nothing, and 0 if the
+     * program could not be built. */
     cond_insn *edit_common;
     uint32_t   edit_common_tables;
     uint16_t   edit_common_steps;
     uint16_t   edit_common_room;
-    /* The routing program shared by every file when no rule names a pod
-     * (!routes_per_file), made for generation route_common_tables. With one
-     * step, route_common_rule is every record's rule, or ROUTE_NO_RULE. */
+    /* The routing program that every file shares when no rule names a pod
+     * (!routes_per_file). Built for generation route_common_tables. If the
+     * program has one step, route_common_rule is the rule for every record,
+     * or ROUTE_NO_RULE. */
     cond_insn *route_common;
     uint32_t   route_common_tables;
     uint32_t   route_common_rule;
     uint16_t   route_common_steps;
     uint16_t   route_common_room;
     bool       routes_per_file;
-    /* Bumped on every rebuild of `merged` and when the pod cache is replaced;
-     * programs are valid for one value. Never 0, which means "no program". */
+    /* Incremented on every rebuild of `merged` and when the pod cache is
+     * replaced. A program is valid for one value. Never 0, which means "no
+     * program". */
     uint32_t    merged_gen;
 
-    /* Our own pod, from the Downward API. */
+    /* The agent's own pod, from the Downward API. */
     const char *self_namespace;
     const char *self_pod;
     bool        self_warned;
 
-    /* Working memory for JSON lifting, reset per line rather than freed. */
+    /* Working memory for JSON lifting, reset for each line instead of
+     * freed. */
     arena scratch;
     buf   rendered;
-    /* Where a masked message is rebuilt; it may point into `rendered`. */
+    /* Where a masked message is rebuilt. The message may point into
+     * `rendered`. */
     buf redacted;
 
-    /* The pod cache (pipeline_set_pod_meta). Until set, every rule that needs
-     * a label or an annotation does not match. */
+    /* The pod cache (pipeline_set_pod_meta). Until it is set, no rule that
+     * needs a label or an annotation matches. */
     pod_meta meta;
 
-    /* Families about records carry the workload labels when enabled. */
+    /* Metric families about records have the workload labels if those are
+     * enabled. */
     metric_family *fam[PM_COUNT];
     metric        *self_skipped; /* about the agent, not about a workload */
-    /* Also about the agent: active edit rules, and programs built. */
+    /* Also about the agent: active edit rules, and the number of programs
+     * built. */
     metric *edit_rules;
     metric *edit_programs;
     metric *route_programs;
-    /* merged_gen when program_made() last logged "no program". */
+    /* The merged_gen at which program_made() last logged "no program". */
     uint32_t edit_unmade_tables;
     uint32_t route_unmade_tables;
     bool     edit_unmade_said;
@@ -115,19 +126,21 @@ struct pipeline {
 
     bool workload_labels;
 
-    /* The file in hand's series, filled on first use from its own table
-     * (source_metric) and cleared when the file changes; the serial catches a
-     * relabelled pod, the inode a new source at a freed one's address. */
+    /* The series of the current file, filled on first use from the file's
+     * own table (source_metric). Cleared when the file changes. The serial
+     * detects a pod whose labels changed, and the inode detects a new source
+     * at the address of a freed one. */
     const source *memo_src;
     ino_t         memo_ino;
     uint32_t      memo_gen;
     uint32_t      memo_epoch;
     metric       *memo[PM_COUNT];
-    /* Record counters also carry "level": series per (file, severity),
-     * filled lazily since a file uses one or two levels. */
+    /* Record counters also have a "level" label. There is one series per
+     * file and severity, filled on first use, because a file usually has one
+     * or two levels. */
     metric *memo_lvl[PM_COUNT][LOG_SEV_FATAL + 1];
 
-    /* The text parser for the file the last record came from. */
+    /* The text parser for the file of the last record. */
     const source *tmemo_src;
     uint32_t      tmemo_serial;
     uint32_t      tmemo_gen;
@@ -135,19 +148,21 @@ struct pipeline {
     uint32_t      tmemo_meta_gen;
     text_mode     tmemo_mode;
 
-    /* The redact rule for that file and the scanner's plan for it. Both point
-     * into the config arena; the generation check remakes them after a
-     * reload. Redact rules are path-only, so no pod-cache generation. */
+    /* The redact rule for that file and the scanner's plan for the rule. Both
+     * point into the config arena. The generation check rebuilds them after a
+     * reload. Redact rules test only the path, so the pod-cache generation is
+     * not checked. */
     const source      *rmemo_src;
     uint32_t           rmemo_serial;
     uint32_t           rmemo_gen;
     const redact_rule *rmemo_rule;
-    /* Made per rule, not per file: most files share a rule. */
+    /* Built per rule, not per file, because most files share a rule. */
     redact_plan        rmemo_plan;
     uint32_t           rmemo_plan_gen;
 };
 
-/* The "reason" a slot counts, or nullptr for a family without one. */
+/* Returns the "reason" label value of a slot, or nullptr for a family
+ * without that label. */
 static const char *reason_of(unsigned which)
 {
     switch (which) {
@@ -160,14 +175,15 @@ static const char *reason_of(unsigned which)
     }
 }
 
-/* The families that count records, the only ones a severity fits. */
+/* Whether a metric family counts records. Only those have a severity label. */
 static bool leveled(unsigned which)
 {
     return which == PM_EMITTED || which == PM_DROPPED_RULE || which == PM_DROPPED_UNROUTED ||
            which == PM_DROPPED_OOM;
 }
 
-/* The configuration's spellings, to match the min_severity users write. */
+/* Returns the level name as the configuration spells it, so that it matches
+ * the min_severity values that users write. */
 static const char *level_label(log_severity sev)
 {
     switch (sev) {
@@ -183,8 +199,9 @@ static const char *level_label(log_severity sev)
     return "unknown";
 }
 
-/* Where a leveled family's series sit in a file's table, after one slot per
- * family: eight per family, one per severity. */
+/* Returns the block of a leveled family's series in a file's table. The
+ * blocks come after one slot per family. Each block has eight slots, one per
+ * severity. */
 static unsigned level_block(unsigned which)
 {
     switch (which) {
@@ -198,9 +215,10 @@ static unsigned level_block(unsigned which)
 static_assert(PM_COUNT + 4 * (LOG_SEV_FATAL + 1) <= SOURCE_SERIES_PIPELINE,
               "the pipeline's families outgrew their share of a file's table");
 
-/* One series of a family: the file's, via its table, when workload labels
- * are on and there is a file; otherwise the family's one series for that
- * reason and level. `sev` is negative for a family without a level. */
+/* Returns one series of a family. If workload labels are on and there is a
+ * file, returns the file's series through its table. Otherwise returns the
+ * family's single series for that reason and level. `sev` is negative for a
+ * family without a level. */
 static metric *resolve(pipeline *p, source *src, unsigned which, int sev)
 {
     const char *lead[2];
@@ -220,9 +238,10 @@ static metric *resolve(pipeline *p, source *src, unsigned which, int sev)
     return source_metric(src, SOURCE_SERIES_TAILER + slot, p->fam[which], lead, n);
 }
 
-/* Points the memo at the file in hand, clearing it when that changes. The
- * first time with a file's current labels, every non-leveled series is made,
- * zeros included; leveled ones wait for a severity. */
+/* Switches the memo to this file, and clears it if the file changed. On
+ * first use with the file's current labels, creates every series that has
+ * no severity label, starting at zero. Series with a severity label are
+ * created when first used. */
 static void memo_for(pipeline *p, source *src)
 {
     uint32_t gen = src ? src->serial : 0;
@@ -246,14 +265,15 @@ static void set_workload_labels(pipeline *p, bool on)
 {
     p->workload_labels = on;
     p->memo_src        = nullptr;
-    p->memo_epoch      = 0; /* no registry has this epoch: the next use empties the memo */
+    /* No registry has this epoch, so the next use clears the memo. */
+    p->memo_epoch      = 0;
     if (!on)
         memo_for(p, nullptr);
 }
 
-/* First decisive match in a pushed list, as in collect_check: an undecidable
- * rule ahead of a match leaves it open. -1: nothing decides this file; -2:
- * not decidable yet. */
+/* Returns the index of the first rule that matches the file, using the same
+ * logic as collect_check. Returns -1 if no rule matches, and -2 if a rule
+ * before the match cannot be decided yet. */
 static int lc_first_match(const match_rule *rules, size_t stride, uint32_t count,
                           const pod_identity *id, const pod_meta *meta)
 {
@@ -281,12 +301,14 @@ static uint32_t meta_generation(const pipeline *p)
     return p->meta.generation ? p->meta.generation(p->meta.ud) : 0;
 }
 
-/* Which text parser this file's lines get, resolved once per file like the
- * multiline rule: it belongs to the container, not the line. */
+/* Returns the text parser for this file's lines. Like the multiline rule,
+ * it is looked up once per file, because it belongs to the container, not to
+ * the line. */
 static text_mode text_mode_for(pipeline *p, const source *src)
 {
-    /* Keyed on the serial as well as the pointer: a new source can land at a
-     * freed one's address and must not inherit its parser. */
+    /* The memo key is the serial as well as the pointer, because a new
+     * source can get the address of a freed one and must not inherit its
+     * parser. */
     uint32_t doc_gen  = config_logconfig_generation(p->lc);
     uint32_t meta_gen = (p->lc_text_needs_meta || p->cfg_text_needs_meta) ? meta_generation(p)
                                                                           : 0;
@@ -306,9 +328,10 @@ static text_mode text_mode_for(pipeline *p, const source *src)
                                     : -1;
         if (at >= 0) {
             p->tmemo_mode = tr[at].mode;
-            /* auto from a resource asks for detection, not to forget a
-             * format: a configured rule naming this container's format still
-             * wins; the ConfigMap's default does not. */
+            /* A resource that sets auto requests detection. It does not
+             * cancel a configured format. A configured rule that names this
+             * container's format still wins, but the ConfigMap's default
+             * does not. */
             if (p->tmemo_mode == TEXT_AUTO) {
                 text_mode named;
                 if (config_text_rule_for_meta(p->cfg, &src->pod, &p->meta, &named))
@@ -323,7 +346,8 @@ static text_mode text_mode_for(pipeline *p, const source *src)
     return p->tmemo_mode;
 }
 
-/* Which redact rule this file's records get, resolved once per file. */
+/* Returns the redact rule for this file's records, looked up once per
+ * file. */
 static const redact_rule *redact_for(pipeline *p, const source *src)
 {
     if (p->rmemo_src != src || p->rmemo_serial != src->serial ||
@@ -340,17 +364,18 @@ static const redact_rule *redact_for(pipeline *p, const source *src)
     return p->rmemo_rule;
 }
 
-/* The sinks a pod's annotation names, as a bitmask; "none" and "" mean
- * nowhere. `src` is for warnings and may be nullptr: the open-file check
- * reads the value here too, before any source exists. *usable is false when
- * only unconfigured sinks are named: a typo must not switch off a workload's
- * logs, so the caller routes by the table. */
+/* Returns the sinks that a pod's annotation names, as a bitmask. "none" and
+ * "" mean no sink. `src` is used for warnings and may be nullptr, because the
+ * open-file check also parses the value here, before any source exists. Sets
+ * *usable to false if the annotation names only sinks that are not
+ * configured. A typo must not turn off a workload's logs, so the caller then
+ * routes by the table. */
 static uint32_t sink_mask_of(const pipeline *p, const char *value, const source *src,
                              const char *key, bool *usable)
 {
     uint32_t mask    = 0;
-    bool     named   = false; /* the value listed something */
-    bool     settled = false; /* ... and at least one of those was an answer */
+    bool     named   = false; /* the value contains a name */
+    bool     settled = false; /* ... and one is "none" or a configured sink */
     for (const char *at = value; *at;) {
         while (*at == ' ' || *at == ',')
             at++;
@@ -400,14 +425,16 @@ static uint32_t sink_mask_of(const pipeline *p, const char *value, const source 
     return mask;
 }
 
-/* A pod may name the sinks for its records. Resolved once per file. */
+/* Applies a pod's sink annotation, which selects the sinks for its records.
+ * Evaluated again only when the pod cache or the configuration changes. */
 static void resolve_sink_override(pipeline *p, source *src)
 {
     const char *key = p->cfg->enrich.sink_annotation;
     if (!key || !*key || !p->meta.annotation) {
-        /* Switched off (an empty key, allowed on reload): open files must
-         * drop an override resolved before. Gated on the config generation,
-         * so the common case is one comparison per record. */
+        /* The annotation is turned off (an empty key, allowed on reload).
+         * Open files must drop an override set earlier. This runs only when
+         * the config generation changed, so the common case costs one
+         * comparison per record. */
         if (src->sink_cfg_gen != p->cfg->generation) {
             src->sink_cfg_gen      = p->cfg->generation;
             src->has_sink_override = false;
@@ -420,10 +447,10 @@ static void resolve_sink_override(pipeline *p, source *src)
     if (src->sink_gen == gen && src->sink_cfg_gen == p->cfg->generation)
         return;
 
-    /* A pod the cache no longer knows has not withdrawn its annotation:
-     * clearing the override would ship the last records of a pod annotated
-     * "none". The mask stands; after a reload it is resolved again from the
-     * saved value, or without one keeps its bit positions. */
+    /* A pod that is no longer in the cache has not removed its annotation.
+     * Clearing the override would send the last records of a pod annotated
+     * "none". So the mask stays. After a reload it is computed again from the
+     * saved value. Without a saved value, the mask keeps its bit positions. */
     const char *value;
     if (p->meta.known && !p->meta.known(p->meta.ud, &src->pod)) {
         if (src->sink_cfg_gen == p->cfg->generation || !src->sink_choice)
@@ -434,16 +461,17 @@ static void resolve_sink_override(pipeline *p, source *src)
         src->sink_gen     = gen;
         src->sink_cfg_gen = p->cfg->generation;
         value             = p->meta.annotation(p->meta.ud, &src->pod, key);
-        /* Saved for when the pod cannot be asked. Without memory for it,
-         * the mask keeps its bit positions across a reload. */
+        /* Save the value for when the pod is no longer in the cache. If there
+         * is no memory for the copy, the mask keeps its bit positions across
+         * a reload. */
         if (!value || !src->sink_choice || strcmp(src->sink_choice, value) != 0) {
             free(src->sink_choice);
             src->sink_choice = value ? strdup(value) : nullptr;
         }
     }
 
-    /* Reset only once the cache has answered, so "no annotation" is a fact
-     * about the pod, not about what the cache knows. */
+    /* Reset only after the cache lookup, so that "no annotation" is a fact
+     * about the pod and not a gap in the cache. */
     src->has_sink_override = false;
     src->sink_override     = 0;
     if (!value)
@@ -453,7 +481,8 @@ static void resolve_sink_override(pipeline *p, source *src)
     uint32_t mask = sink_mask_of(p, value, src, key, &usable);
     char     who[SOURCE_DESCRIBE_MAX];
     if (!usable) {
-        /* Every name was unconfigured (warned above): the table decides. */
+        /* No name is a configured sink (warned above), so route by the
+         * table. */
         log_warn("route: %s: annotation %s names no configured sink; routing by the table",
                  source_describe(src, who, sizeof who), key);
         return;
@@ -465,9 +494,10 @@ static void resolve_sink_override(pipeline *p, source *src)
               key, src->sink_override);
 }
 
-/* The series of a non-leveled family for the record's source; leveled ones
- * are pml()'s. Both trust the memo, which pipeline_emit() points at the
- * record's file after resolving its workload. */
+/* Returns the series of a family without a level for the record's source.
+ * pml() handles the leveled families. Both rely on the memo, which
+ * pipeline_emit() switches to the record's file after looking up its
+ * workload. */
 static metric *pm(pipeline *p, source *src, unsigned which)
 {
     if (leveled(which))
@@ -477,7 +507,8 @@ static metric *pm(pipeline *p, source *src, unsigned which)
     return p->memo[which];
 }
 
-/* pm() for the leveled families: one series per severity seen. */
+/* pm() for the leveled families. There is one series for each severity
+ * that occurs. */
 static metric *pml(pipeline *p, source *src, unsigned which, log_severity sev)
 {
     metric **slot = &p->memo_lvl[which][sev];
@@ -492,18 +523,18 @@ pipeline *pipeline_new(void)
     if (!p)
         return nullptr;
 
-    /* One block fits any log line worth parsing; the arena grows if needed. */
+    /* One block fits any log line worth parsing. The arena grows if needed. */
     arena_init(&p->scratch, 32u * 1024u);
 
-    /* The workload keys in value order; RW puts "reason" first. */
+    /* The workload label keys in value order. RW adds "reason" in front. */
     const char *const *W = SOURCE_LABEL_KEYS;
     static const char *RW[1 + SOURCE_LABEL_COUNT];
     RW[0] = "reason";
     for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
         RW[1 + i] = SOURCE_LABEL_KEYS[i];
-    /* Record counters carry the level ahead of the workload labels:
-     * trailing nullptr labels render as absent, which keeps these usable with
-     * workload_metrics off. */
+    /* Record counters have the level label before the workload labels.
+     * Trailing nullptr labels are left out of the output, so these families
+     * still work with workload_metrics off. */
     static const char *LW[2 + SOURCE_LABEL_COUNT];
     LW[0] = "level";
     for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
@@ -520,8 +551,8 @@ pipeline *pipeline_new(void)
     p->fam[PM_JSON] =
         metrics_definev("logagent_json_parsed_total", METRIC_COUNTER,
                         "Log lines that parsed as a JSON object and were lifted.", W, SOURCE_LABEL_COUNT);
-    /* Its own family, not a label on the JSON one: a text rule that stops
-     * matching shows here as a rate falling to zero. */
+    /* A separate family, not a label on the JSON one, so that a text rule
+     * that stops matching shows here as a rate that falls to zero. */
     p->fam[PM_TEXT] =
         metrics_definev("logagent_text_parsed_total", METRIC_COUNTER,
                         "Log lines a text parser recognised (logfmt, spring, nginx and the rest) and lifted.",
@@ -537,7 +568,7 @@ pipeline *pipeline_new(void)
                         "Fields of records removed, renamed or set by the edit rules.", W,
                         SOURCE_LABEL_COUNT);
 
-    /* This one is about the agent rather than about a workload. */
+    /* This metric is about the agent, not about a workload. */
     p->self_skipped = metrics_series(
         metrics_define("logagent_self_logs_skipped_total", METRIC_COUNTER,
                        "Times the agent declined to collect its own container log.", nullptr),
@@ -569,8 +600,8 @@ pipeline *pipeline_new(void)
                        nullptr),
         nullptr);
 
-    /* A time read from a line far from when it was written: see
-     * believed_time(). */
+    /* Counts times read from a line that are far from when the line was
+     * written. See believed_time(). */
     p->restamped = metrics_series(
         metrics_define("logagent_records_restamped_total", METRIC_COUNTER,
                        "Records whose own time was more than a day before the container "
@@ -579,8 +610,9 @@ pipeline *pipeline_new(void)
                        nullptr),
         nullptr);
 
-    /* An override can be accepted by every agent and still match nothing (a
-     * misspelled label, a renamed namespace); this shows whether it does. */
+    /* An override can be accepted by every agent and still match nothing,
+     * for example because of a misspelled label or a renamed namespace. This
+     * metric shows whether it matches. */
     p->overlay_matched = metrics_series(
         metrics_define("logagent_overlay_matched_total", METRIC_COUNTER,
                        "Records routed by a rule pushed from the control plane rather than by "
@@ -590,8 +622,9 @@ pipeline *pipeline_new(void)
         metrics_define("logagent_logconfig_matched_total", METRIC_COUNTER,
                        "Records routed by a rule compiled from a LogConfig resource.", nullptr),
         nullptr);
-    /* Should stay at zero: deferral at open waits for the metadata. A rise
-     * means the configured fallback chose a join or parse mode instead. */
+    /* This should stay at zero, because a file is delayed at open until the
+     * metadata is available. An increase means that the configured fallback
+     * chose a join or parse mode instead. */
     p->lc_unresolved = metrics_series(
         metrics_define("logagent_logconfig_unresolved_total", METRIC_COUNTER,
                        "Multiline or text resolutions that fell back because pod metadata "
@@ -611,7 +644,7 @@ pipeline *pipeline_new(void)
     p->fam[PM_BP_SINK]     = bp;
     p->fam[PM_BP_INFLIGHT] = bp;
 
-    /* Series are resolved by pipeline_configure(), before the first record. */
+    /* pipeline_configure() looks up the series, before the first record. */
     return p;
 }
 
@@ -638,17 +671,19 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sinks      = sinks;
     p->sink_count = sink_count;
 
-    /* Whether text rules read pod metadata: gates memo and accept deferral. */
+    /* Whether text rules read pod metadata. This controls the memo check and
+     * whether pipeline_accept_file delays files. */
     p->cfg_text_needs_meta = config_text_needs_meta(cfg);
 
-    /* Before anything routes by it. A failure is logged and leaves routing
-     * on the configured table just installed. */
+    /* Build the merged table before anything routes by it. A failure is
+     * logged, and routing then uses the configured table just installed. */
     (void)rebuild_merged(p);
 
     set_workload_labels(p, cfg->enrich.workload_metrics);
 }
 
-/* Room in the merged table's buffer for `want` rules. */
+/* Makes room in the merged table's buffer for `want` rules. Returns false
+ * when out of memory. */
 static bool merged_room(pipeline *p, uint32_t want)
 {
     if (want <= p->merge_cap)
@@ -662,11 +697,13 @@ static bool merged_room(pipeline *p, uint32_t want)
 }
 
 /* Rebuilds the evaluation order. Called only when the configuration, the
- * overrides or the LogConfig document change, or the buffer moves: the table
- * holds rules copied from those documents and borrows their strings. */
+ * overrides or the LogConfig document change, or the buffer moves, because
+ * the table holds rules copied from those documents and points to their
+ * strings. */
 static bool merged_table(pipeline *p);
 
-/* The edit rules in the order they apply. */
+/* Builds the list of edit rules in the order they apply. Returns false when
+ * out of memory. */
 static bool merged_edits(pipeline *p)
 {
     const edit_table *own  = p->cfg ? &p->cfg->edit : nullptr;
@@ -705,7 +742,8 @@ static bool rebuild_merged(pipeline *p)
 {
     bool ok = merged_table(p);
     ok &= merged_edits(p);
-    /* No rule names a pod: one program for every file; else one per file. */
+    /* If no rule names a pod, one program serves every file. Otherwise each
+     * file gets its own. */
     p->routes_per_file = false;
     for (uint32_t i = 0; i < p->merged.count && !p->routes_per_file; i++)
         p->routes_per_file = match_rule_names_pod(&p->merged.rules[i].match);
@@ -714,7 +752,8 @@ static bool rebuild_merged(pipeline *p)
 
 static bool merged_table(pipeline *p)
 {
-    /* Every path below installs a new table, so all programs are stale. */
+    /* Every path below installs a new table, so all programs become
+     * invalid. */
     if (++p->merged_gen == 0)
         p->merged_gen = 1;
 
@@ -726,7 +765,8 @@ static bool merged_table(pipeline *p)
     uint32_t want  = n_cfg + n_lc + n_ov;
 
     if (!n_ov && !n_lc) {
-        /* Nothing to merge: borrow the configured table (also the fallback). */
+        /* Nothing to merge, so use the configured table directly. It is also
+         * the fallback. */
         p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
         return true;
     }
@@ -756,12 +796,14 @@ bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
     if (rebuild_merged(p))
         return true;
 
-    /* Clearing: nothing to restore, the caller is releasing them. */
+    /* The overrides are being cleared. There is nothing to restore, because
+     * the caller is releasing them. */
     if (!overlay)
         return false;
 
-    /* All or nothing: the previous overrides stay active. Left pointing at
-     * the new ones, the pipeline would apply them at the next rebuild. */
+    /* All or nothing, so the previous overrides stay active. If the pipeline
+     * kept pointing to the new ones, it would apply them at the next
+     * rebuild. */
     p->overlay = prev;
     (void)rebuild_merged(p);
     return false;
@@ -772,7 +814,8 @@ bool pipeline_reserve(pipeline *p, uint32_t rules)
     route_rule *was = p->merge_buf;
     if (!merged_room(p, rules))
         return false;
-    /* The buffer moved under the table and the programs: rebuild. */
+    /* The buffer moved, so the merged table and the programs refer to the
+     * old buffer. Rebuild them. */
     if (p->merge_buf != was)
         (void)rebuild_merged(p);
     return true;
@@ -799,19 +842,21 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
         if (match_rule_needs_meta(&tr[i].match))
             p->lc_text_needs_meta = true;
 
-    /* Force the text parser memo: the lists changed even if no generation it
-     * watches did (the needs-meta flags gate the pod-cache generation). */
+    /* Invalidate the text parser memo. The lists changed even if no
+     * generation that the memo checks did. (The needs-meta flags control
+     * whether it checks the pod-cache generation.) */
     p->tmemo_src = nullptr;
 
     if (rebuild_merged(p))
         return true;
 
-    /* Clearing: nothing to restore; routing uses the configured table. */
+    /* The document is being cleared. There is nothing to restore, and
+     * routing uses the configured table. */
     if (!doc)
         return false;
 
-    /* All or nothing: without its routes, the new document's other sections
-     * would apply unreported. The previous document comes back. */
+    /* All or nothing. Without its routes, the new document's other sections
+     * would apply without any report. Restore the previous document. */
     p->lc                = prev;
     p->lc_ml_needs_meta  = prev_ml;
     p->lc_text_needs_meta = prev_text;
@@ -830,9 +875,11 @@ void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod)
     p->self_pod       = pod;
 }
 
-/* The agent's own container log is skipped unless input.collect_self is
- * set: its own messages would feed themselves. By Downward API identity, so
- * only in Kubernetes; the watcher also matches our stdout/stderr inodes. */
+/* Returns whether the file belongs to the agent's own pod. The agent's own
+ * container log is skipped unless input.collect_self is set, because its own
+ * log messages would create a feedback loop. This check uses the Downward API
+ * identity, so it works only in Kubernetes. The watcher also compares the
+ * inodes of the agent's stdout and stderr. */
 static bool is_self(const pipeline *p, const pod_identity *id)
 {
     if (!p->self_namespace || !p->self_pod || !id->namespace_ || !id->pod)
@@ -846,18 +893,19 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
     if (!p->cfg)
         return false;
 
-    /* A pod that names its own sinks bypasses the table. An empty mask
-     * ("none") settles it: the file need not be read. */
+    /* A pod's sink annotation overrides the routing table. If the annotation
+     * is "none", the file is not read. */
     const char *key = p->cfg->enrich.sink_annotation;
     if (key && *key && p->meta.annotation && p->meta.known) {
-        /* An unknown pod's annotation could name a sink: a deleted pod
-         * whose file is still read keeps routing by its last override. */
+        /* The annotation of a pod that is not in the cache could name a
+         * sink. A deleted pod whose file is still read keeps routing by its
+         * last override. */
         if (!p->meta.known(p->meta.ud, id))
             return false;
         const char *value = p->meta.annotation(p->meta.ud, id, key);
         if (value) {
-            /* As on the record path: naming nothing configured is a typo,
-             * and the table decides. */
+            /* As on the record path, an annotation that names no configured
+             * sink is a typo, and the routing table applies. */
             bool     usable;
             uint32_t mask = sink_mask_of(p, value, nullptr, key, &usable);
             if (usable)
@@ -871,13 +919,13 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
         if (a == APPLIES_NEVER)
             continue;
         if (!r->drop && r->sinks != 0)
-            return false; /* this one could deliver something */
+            return false; /* this rule could deliver records */
         if (a == APPLIES_ALWAYS)
-            return true; /* nothing reaches past a certain drop */
+            return true; /* no record gets past a certain drop */
     }
-    /* Nothing matched: records are dropped as unrouted, yet the file is read,
-     * since only reading moves the drop counter (no_matching_route) that
-     * shows a forgotten catch-all. */
+    /* No rule matched. Records are dropped as unrouted, but the file is still
+     * read, because only reading increases the drop counter
+     * (no_matching_route) that shows a missing catch-all rule. */
     return false;
 }
 
@@ -889,8 +937,8 @@ bool pipeline_delivers_now(void *ud, const pod_identity *id)
 
     bool known = p->meta.known && p->meta.known(p->meta.ud, id);
 
-    /* The pod's own answer, where the record path would take it: only from
-     * a cache that knows the pod. */
+    /* Use the pod's sink annotation where the record path would use it,
+     * which is only when the pod is in the cache. */
     const char *key = p->cfg->enrich.sink_annotation;
     if (key && *key && p->meta.annotation && known) {
         const char *value = p->meta.annotation(p->meta.ud, id, key);
@@ -914,8 +962,10 @@ bool pipeline_delivers_now(void *ud, const pod_identity *id)
         }
         if (a == APPLIES_ALWAYS)
             return true;
-        /* Uncertain by the record (some records pass) or by the pod (not
-         * known yet); an expression reading pod metadata asks per record. */
+        /* The rule is uncertain because of the record (only some records
+         * pass) or because of the pod (not in the cache yet). Per-record
+         * conditions count as certain. An expression that reads pod metadata
+         * does so for each record, so it counts only if the pod is known. */
         if (!match_rule_is_file_scoped(&r->match) &&
             match_rule_check_pod(&r->match, id, &p->meta) == MATCH_YES &&
             (known || !expr_needs_meta(r->match.where)))
@@ -930,8 +980,8 @@ bool pipeline_delivery_waits_on_pod(void *ud, const pod_identity *id)
     if (!p->cfg || (p->meta.known && p->meta.known(p->meta.ud, id)))
         return false;
 
-    /* A pod that may name its own destinations is one whose annotation
-     * nobody can read yet either. */
+    /* If pods can name their own sinks, this pod's annotation cannot be read
+     * yet either, so delivery depends on the pod. */
     const char *key = p->cfg->enrich.sink_annotation;
     if (key && *key && p->meta.annotation)
         return true;
@@ -943,7 +993,7 @@ bool pipeline_delivery_waits_on_pod(void *ud, const pod_identity *id)
             continue;
         if (r->drop || r->sinks == 0) {
             if (a == APPLIES_ALWAYS)
-                return false; /* nothing reaches past it, whatever the pod is */
+                return false; /* no record gets past it, for any pod */
             continue;
         }
         if (match_rule_check_pod(&r->match, id, &p->meta) == MATCH_UNKNOWN ||
@@ -970,8 +1020,9 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
         return FILTER_REJECT;
     }
 
-    /* Pushed collect rules come first and can overrule the configured
-     * filters either way. Undecidable defers, as in a filter. */
+    /* Pushed collect rules are checked first and can override the configured
+     * filters in both directions. A rule that cannot be decided yet delays
+     * the file, as in a filter. */
     uint32_t            cn = 0;
     const collect_rule *cr = config_logconfig_collect(p->lc, &cn);
     bool                asked_for = false;
@@ -979,7 +1030,8 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
     case COLLECT_SKIP:
         return FILTER_SUPPRESS;
     case COLLECT_READ:
-        /* Overrules only the filters; how it is read is decided below. */
+        /* This overrides only the filters. The checks below for how the
+         * file is read still apply. */
         asked_for = true;
         break;
     case COLLECT_UNKNOWN:
@@ -994,9 +1046,9 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
             return verdict;
     }
 
-    /* However it was accepted, a file whose pushed multiline or text rule is
-     * undecidable yet is held back: a wrong join from the first line cannot
-     * be undone. */
+    /* However the file was accepted, it is delayed while its pushed
+     * multiline or text rule cannot be decided yet, because a wrong join from
+     * the first line cannot be undone. */
     uint32_t                  n  = 0;
     const multiline_override *mr = config_logconfig_multiline(p->lc, &n);
     if (n && lc_first_match(&mr[0].match, sizeof(*mr), n, id, &p->meta) == -2)
@@ -1004,7 +1056,7 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
     const text_override *tr = config_logconfig_text(p->lc, &n);
     if (n && lc_first_match(&tr[0].match, sizeof(*tr), n, id, &p->meta) == -2)
         return FILTER_UNKNOWN;
-    /* Configured text rules can read metadata too: same reason. */
+    /* Configured text rules can also read metadata, so the same applies. */
     if (p->cfg_text_needs_meta && config_text_undecided(p->cfg, id, &p->meta))
         return FILTER_UNKNOWN;
     return FILTER_ACCEPT;
@@ -1013,7 +1065,8 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
 void pipeline_set_pod_meta(pipeline *p, const pod_meta *meta)
 {
     p->meta = *meta;
-    /* A new cache: its generations mean nothing to existing memos. */
+    /* The generations of a new cache are unrelated to the existing memos,
+     * so invalidate them. */
     if (++p->merged_gen == 0)
         p->merged_gen = 1;
 }
@@ -1046,9 +1099,10 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
 {
     pipeline *p = ud;
 
-    /* Resolved once per file. The generations make reloads safe: the cached
-     * pointer points into the config's or the document's arena. A pushed rule
-     * may also name a label, hence the pod-cache generation. */
+    /* Looked up once per file. The generation checks make reloads safe,
+     * because the cached pointer points into the config's or the document's
+     * arena. A pushed rule may also name a label, so the pod-cache generation
+     * is checked too. */
     uint32_t doc_gen  = config_logconfig_generation(p->lc);
     uint32_t meta_gen = p->lc_ml_needs_meta ? meta_generation(p) : 0;
     if (src->ml_gen != p->cfg->generation || src->ml_doc_gen != doc_gen ||
@@ -1062,16 +1116,18 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
         int at = n ? lc_first_match(&mr[0].match, sizeof(*mr), n, &src->pod, &p->meta) : -1;
         if (at >= 0) {
             src->ml_rule = &mr[at].rule;
-            /* As for the parser: a resource's auto loses to a configured
-             * rule naming this file, never to the configured default. */
+            /* As for the text parser, a resource's auto loses to a
+             * configured rule that names this file, but never to the
+             * configured default. */
             if (src->ml_rule->mode == ML_AUTO) {
                 const multiline_rule *named = config_multiline_rule_for(p->cfg, &src->pod);
                 if (named)
                     src->ml_rule = named;
             }
         } else {
-            /* Undecidable: counted, and the configured rule applies rather
-             * than holding the line. Deferral at open keeps this rare. */
+            /* The rule cannot be decided. Count this, and use the configured
+             * rule instead of delaying the line. Delaying files at open keeps
+             * this rare. */
             if (at == -2)
                 metric_inc(p->lc_unresolved);
             src->ml_rule = config_multiline_for(p->cfg, &src->pod);
@@ -1080,16 +1136,17 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
     return src->ml_rule;
 }
 
-/* Reading has stopped, so nothing more arrives until the sinks drain: any
- * batch held for its timeout should go now. */
+/* Reading has stopped, so no more records arrive until the sinks drain.
+ * Each sink sends its pending batch now instead of at the batch timeout. */
 static void stalled(const pipeline *p)
 {
     for (unsigned i = 0; i < p->sink_count; i++)
         sink_request_flush(p->sinks[i]);
 }
 
-/* Settles an entry that goes nowhere: taking and releasing an in-flight slot
- * moves the safe offset past it, so it is not re-read after a restart. */
+/* Completes an entry that goes to no sink. Taking and releasing an in-flight
+ * slot moves the safe offset past it, so that it is not read again after a
+ * restart. */
 static void settle_dropped(const entry *e)
 {
     uint64_t seq;
@@ -1097,11 +1154,13 @@ static void settle_dropped(const entry *e)
         source_ack(e->src, seq);
 }
 
-/* Keeps the program just made in `*at`, a block of `*room` steps grown as
- * needed. Returns its steps, or 0 (rules as written) when out of memory. */
+/* Copies the program just built into `*at`, a block of `*room` steps that
+ * grows as needed. Returns its step count, or 0 when out of memory, which
+ * means that the rules are evaluated as written. */
 static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
 {
-    /* One step (no rule applies, or one takes all): nothing to keep. */
+    /* A program with one step (no rule applies, or one rule takes every
+     * record) needs no storage. */
     if (n <= 1)
         return n;
     if (n > *room) {
@@ -1115,9 +1174,10 @@ static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint
     return n;
 }
 
-/* Counts a program made. One that could not be (too many fields or steps,
- * or no memory) leaves records to the rules as written: the same result for
- * more work, logged once per table generation. */
+/* Counts a built program. If a program could not be built (too many fields
+ * or steps, or no memory), records are evaluated against the rules as
+ * written. That gives the same result with more work, and is logged once per
+ * table generation. */
 static void program_made(pipeline *p, uint16_t steps, bool edits)
 {
     if (steps) {
@@ -1137,7 +1197,7 @@ static void program_made(pipeline *p, uint16_t steps, bool edits)
              edits ? "them" : "it");
 }
 
-/* What a file had of its own, under tables or rules that named pods. */
+/* Frees a file's own program, built while the table or rules named pods. */
 static void program_dropped(source_program *sp)
 {
     if (!sp->room)
@@ -1149,17 +1209,18 @@ static void program_dropped(source_program *sp)
     sp->tables = 0;
 }
 
-/* The rule the one-step program just made has every record for. */
+/* Returns the rule that the one-step program just built gives every
+ * record. */
 static uint32_t rule_of_all(const pipeline *p)
 {
     const cond_insn *s = &p->edit_work.prog[0];
     return s->op == EDIT_TAKE ? s->len : ROUTE_NO_RULE;
 }
 
-/* A table where no rule names a pod is one program shared by every file,
- * made when the table changes. Otherwise each file gets its own, made on
- * first use and again when the table is rebuilt or the cache's view of the
- * pod changes. */
+/* If no rule in the table names a pod, every file shares one program, built
+ * when the table changes. Otherwise each file gets its own program. It is
+ * built on first use, and again when the table is rebuilt or the cached data
+ * of the pod changes. */
 const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in)
 {
     const route_table *t  = &p->merged;
@@ -1195,18 +1256,19 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
         steps = sp->steps;
         all   = src->route_rule;
     }
-    /* No program: the table as it is written. */
+    /* Without a program, evaluate the table as written. */
     if (steps == 0)
         return route_lookup(t, in, &p->meta);
-    /* The trial state is the file's, even under the shared program. */
+    /* The trial state belongs to the file, even with the shared program. */
     uint32_t rule = steps == 1 ? all : route_run(prog, in, &sp->trial);
     return rule == ROUTE_NO_RULE ? nullptr : &t->rules[rule];
 }
 
-/* The edit program for a record of this file, its step count in *steps.
- * Shared by every file when no rule asks about a pod; otherwise the file's
- * own, made on first use and again when the rules or the cache's view of the
- * pod change. Kept per file: records come from every file in turn. */
+/* Returns the edit program for a record of this file and writes its step
+ * count to *steps. Every file shares one program when no rule tests a pod.
+ * Otherwise the file has its own, built on first use and again when the rules
+ * or the cached data of the pod change. It is stored per file, because
+ * records come from all files in turn. */
 static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
 {
     const edit_table *t = p->edits;
@@ -1234,8 +1296,9 @@ static const cond_insn *edits_for(pipeline *p, source *src, uint16_t *steps)
     return sp->prog;
 }
 
-/* Counts which document a matched rule came from, once per record, after
- * backpressure retries, so a full sink does not inflate it. */
+/* Counts which document a matched rule came from. Called once per record,
+ * after any backpressure retries, so that a full sink does not inflate the
+ * count. */
 static void count_matched(pipeline *p, const route_rule *r)
 {
     if (r && r->source == ROUTE_FROM_OVERRIDE)
@@ -1258,26 +1321,30 @@ uint32_t pipeline_room(void *ud)
         if (r < room)
             room = r;
     }
-    /* No sinks: keep reading; such records are dropped, never queued. */
+    /* With no sinks, keep reading. Those records are dropped, never
+     * queued. */
     return p->sink_count ? room : UINT32_MAX;
 }
 
-/* How far a time read out of a line may be from the runtime's stamp on it:
- * up to a day before it, and up to five minutes after. */
+/* How far a time read from a line may differ from the runtime's timestamp
+ * of the line: up to a day before it, and up to five minutes after it. */
 static constexpr uint64_t BELIEVED_BEFORE_NS = UINT64_C(24) * 3600 * 1000000000;
 static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
 
-/* The time a parser read from the line, unless it is outside the window
- * around the runtime's stamp (the node's clock as the line arrived); then the
- * stamp, with the parsed time kept as a field. Parsers take whatever a time
- * key holds ("t": 3 is 1970), and application clocks can be wrong.
+/* Returns the time that a parser read from the line, unless it is outside
+ * the window around the runtime's timestamp (the node's clock when the line
+ * arrived). In that case it returns the runtime's timestamp and keeps the
+ * parsed time as a field. Parsers accept any value of a time key ("t": 3 is
+ * 1970), and application clocks can be wrong.
  *
- * Lopsided: a line is written before the runtime reads it, by the same
- * clock. A later time is a wrong zone, and Loki drops entries over ten
- * minutes ahead; five minutes is slack for clock skew, below any zone error.
- * A day before covers zone errors and buffered lines. Compared with the stamp,
- * not the clock, so a backlog read late is judged by when it was written.
- * *restamped feeds the counter, moved once the pipeline owns the record. */
+ * The window is not symmetric. A line is written before the runtime reads it,
+ * on the same clock. So a later time means a wrong time zone, and Loki drops
+ * entries more than ten minutes ahead. Five minutes allows for clock skew and
+ * is smaller than any zone error. A day before covers zone errors and
+ * buffered lines. The time is compared with the runtime's timestamp, not with
+ * the current clock, so that a backlog read late is judged by when it was
+ * written. *restamped is for the counter, which is incremented once the
+ * pipeline owns the record. */
 static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool *restamped)
 {
     *restamped = false;
@@ -1295,7 +1362,7 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
         f->key_len   = pl->ts_key_len;
         f->val       = pl->ts_val;
         f->val_len   = pl->ts_val_len;
-        pl->keys_plain = false; /* a name out of the line */
+        pl->keys_plain = false; /* the key comes from the line */
     } else if (pl->ts_key) {
         pl->lift_incomplete = true;
     }
@@ -1308,7 +1375,7 @@ bool pipeline_emit(void *ud, const entry *e)
 
     parsed_line pl;
     if (e->made) {
-        /* A record the agent made about the file: taken as made. */
+        /* A record that the agent created about the file. Use it as it is. */
         parsed_line_reset(&pl);
         pl.severity = e->severity;
         for (uint32_t i = 0; i < e->field_count && i < PARSE_MAX_FIELDS; i++)
@@ -1318,26 +1385,29 @@ bool pipeline_emit(void *ud, const entry *e)
         parse_line(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl);
     }
 
-    /* Read now: the text parsers below set `matched` too. */
+    /* Read this now, because the text parsers below also set `matched`. */
     bool json_matched = pl.matched;
     bool text_matched = false;
 
-    /* Not JSON (tried first: unambiguous, cheap to reject): try text. */
+    /* The line is not JSON, so try the text parsers. JSON is tried first
+     * because it is unambiguous and cheap to reject. */
     if (!pl.matched && !e->made) {
         text_mode mode = text_mode_for(p, e->src);
         if (mode == TEXT_AUTO) {
-            /* Detection, trying the stream's last winner first: one probe
-             * per line on a steady stream. A hint, not a lock: a file can
-             * change format (an istio sidecar opens with one Go-standard
-             * line). A line the hint declines runs the full chain, and its
-             * winner becomes the hint; a line nothing recognises leaves it. */
+            /* Detect the format, and first try the format that last matched
+             * on this stream. On a stream with one format this costs one
+             * attempt per line. The last match is only a hint, because a file
+             * can change format (an istio sidecar starts with one Go-standard
+             * line). If the hinted parser rejects a line, all parsers are
+             * tried, and the one that matches becomes the new hint. A line
+             * that no parser recognises does not change the hint. */
             int       si  = e->stream == LOG_STREAM_STDERR ? 1 : 0;
             text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl,
                                         (text_mode)e->src->text_memo[si]);
             if (won != TEXT_NONE)
                 e->src->text_memo[si] = (uint8_t)won;
             text_matched = pl.matched;
-            mode         = TEXT_NONE; /* this line is already settled */
+            mode         = TEXT_NONE; /* this line is already parsed */
         }
         if (mode != TEXT_NONE) {
             text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
@@ -1348,34 +1418,37 @@ bool pipeline_emit(void *ud, const entry *e)
     bool     restamped = false;
     uint64_t ts_ns     = believed_time(p, &pl, e, &restamped);
 
-    /* A record that opens like a Go runtime dump is the process dying:
-     * checked on the raw head, only when no parser found a level. A dump
-     * joined behind an earlier line (whose program dates its lines) is fatal
-     * too, whatever that line's level. */
+    /* A record that starts like a Go runtime dump means that the process is
+     * dying. This is checked on the raw start of the record, and only if no
+     * parser found a level. A dump joined after an earlier line (from a
+     * program that puts timestamps on its lines) is also fatal, regardless of
+     * the level of that line. */
     if (!e->made &&
         ((pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
          (e->joined && pl.severity != LOG_SEV_FATAL &&
           multiline_go_dump_within(e->msg, e->msg_len))))
         pl.severity = LOG_SEV_FATAL;
 
-    /* Still unknown: a lifted field may hold a level under an unknown key,
-     * or an HTTP status (response_code). Here, so every format agrees. */
+    /* The level is still unknown. A lifted field may hold a level under an
+     * unknown key, or an HTTP status (response_code). This is done here so
+     * that every format gives the same result. */
     if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count && !e->made)
         (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);
 
-    /* Whether a parser named a message rather than using the whole line, so
-     * a sink can omit a message its fields repeat. Compared, not flagged:
-     * parsers set the message to the line when they have no better. */
+    /* Whether a parser extracted a message instead of using the whole line,
+     * so that a sink can omit a message that its fields repeat. This compares
+     * pointers instead of using a flag, because parsers set the message to
+     * the whole line when they have nothing better. */
     bool msg_parsed = e->made || (pl.msg && !(pl.msg == e->msg && pl.msg_len == e->msg_len));
     if (!pl.msg) {
-        /* Nothing recognised it: the line is the message. */
+        /* No parser recognised the line, so the whole line is the message. */
         pl.msg     = e->msg;
         pl.msg_len = e->msg_len;
     }
 
-    /* Masking comes before routing, so rules see what the sinks see. The
-     * rewrite goes to pipeline memory: e->msg is the tailer's, offered again
-     * unchanged if this emit is refused. */
+    /* Masking comes before routing, so that rules see what the sinks see.
+     * The rewritten message goes to pipeline memory, because e->msg belongs
+     * to the tailer and is passed again unchanged if this emit is refused. */
     uint32_t masked = 0;
     const redact_rule *rr = redact_for(p, e->src);
     if (redact_rule_active(rr))
@@ -1387,8 +1460,8 @@ bool pipeline_emit(void *ud, const entry *e)
     source_resolve_fields(e->src, &p->meta, p->cfg->enrich.fields, p->cfg->enrich.field_count,
                           p->cfg->generation);
     resolve_sink_override(p, e->src);
-    /* After the workload: resolving it can give the file a new serial, and
-     * the memo is keyed on that. */
+    /* This must come after the workload lookup, because that lookup can give
+     * the file a new serial, and the memo uses the serial as key. */
     memo_for(p, p->workload_labels ? e->src : nullptr);
 
     route_input in = {
@@ -1397,14 +1470,15 @@ bool pipeline_emit(void *ud, const entry *e)
         .severity    = pl.severity,
         .fields      = pl.fields,
         .field_count = pl.field_count,
-        /* "" for a record with none (an empty line joined alone): nullptr
-         * marks a file-scoped check with no record. */
+        /* "" for a record without a message (an empty line joined alone).
+         * nullptr marks a file-scoped check with no record. */
         .msg         = pl.msg ? pl.msg : (e->msg ? e->msg : ""),
         .msg_len     = pl.msg ? pl.msg_len : e->msg_len,
     };
 
-    /* Edit rules, after masking and before routing. Values a rule sets point
-     * into the configuration; the record made below copies them. */
+    /* Apply the edit rules, after masking and before routing. Values that a
+     * rule sets point into the configuration. The record created below copies
+     * them. */
     uint32_t lifted = pl.field_count;
     uint32_t edited = 0;
     if (p->edits && p->edits->count) {
@@ -1417,17 +1491,19 @@ bool pipeline_emit(void *ud, const entry *e)
             edited = edit_apply(p->edits, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
                                 &pl.keys_plain);
         pl.field_count = in.field_count;
-        /* A rule can have set it. */
+        /* A rule may have changed the severity. */
         pl.severity = in.severity;
     }
-    /* Fields a rule set on a line with nothing lifted do not repeat its text:
-     * a sink that omits a body its fields repeat (OTLP) must keep it. */
+    /* Fields that a rule set on a line with no lifted fields do not repeat
+     * the line's text. A sink that omits a body when its fields repeat it
+     * (OTLP) must keep the body. */
     if (lifted == 0 && pl.field_count > 0)
         pl.lift_incomplete = true;
-    /* A pod's sink annotation replaces the table's decision entirely, as
-     * pipeline_routes_nowhere() assumes. Naming no sink is counted as a rule
-     * drop: discarded on purpose. Otherwise the merged table decides, first
-     * match wins; the rule carries which document it came from. */
+    /* A pod's sink annotation replaces the table's decision completely, as
+     * pipeline_routes_nowhere() assumes. An annotation that names no sink
+     * counts as a rule drop, because the record is discarded on purpose.
+     * Otherwise the merged table decides, and the first match wins. The rule
+     * records which document it came from. */
     const route_rule *r = nullptr;
     uint32_t          sinks;
     if (e->src->has_sink_override) {
@@ -1446,7 +1522,7 @@ bool pipeline_emit(void *ud, const entry *e)
     }
 
     if (sinks == 0) {
-        count_matched(p, r); /* a dropped record matched its rule, once */
+        count_matched(p, r); /* a dropped record counts once for its rule */
         metric_inc(pml(p, e->src, PM_DROPPED_RULE, pl.severity));
         char who[SOURCE_DESCRIBE_MAX];
         if (!r)
@@ -1465,8 +1541,8 @@ bool pipeline_emit(void *ud, const entry *e)
         return true;
     }
 
-    /* Ask every selected sink first: a partial submission would be re-emitted
-     * on retry and duplicate into whichever sink already took it. */
+    /* Check every selected sink first. A partial submission would be emitted
+     * again on retry and duplicated in the sinks that already took it. */
     for (unsigned i = 0; i < p->sink_count; i++) {
         if ((sinks & (1u << i)) && !sink_accepts(p->sinks[i])) {
             metric_inc(pm(p, e->src, PM_BP_SINK));
@@ -1482,9 +1558,9 @@ bool pipeline_emit(void *ud, const entry *e)
         return false;
     }
 
-    /* Past the point of no return: the line is the pipeline's and will not
-     * be offered again, so counting here skips backpressure retries. */
-    count_matched(p, r); /* delivered, and counted here for the same reason */
+    /* From here on, the pipeline owns the line and the tailer will not pass
+     * it again. So counting here does not count backpressure retries. */
+    count_matched(p, r); /* counted here for the same reason */
     if (restamped)
         metric_inc(p->restamped);
     if (json_matched)
@@ -1523,7 +1599,8 @@ bool pipeline_emit(void *ud, const entry *e)
 
     record *rec = record_new(&spec);
     if (!rec) {
-        /* Out of memory: settle the slot and move on rather than spin. */
+        /* Out of memory. Release the slot and continue, instead of retrying
+         * forever. */
         source_ack(e->src, seq);
         metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));
         return true;

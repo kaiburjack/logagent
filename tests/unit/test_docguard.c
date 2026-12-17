@@ -1,10 +1,10 @@
-/* test_docguard.c -- which pushed documents are put in force, and when.
+/* test_docguard.c -- tests for which pushed documents are applied, and when.
  *
- * The guard is what stands between a control-plane replica that is behind
- * and an agent rolled back by it; and, the other way, between an apiserver
- * whose history went back and an agent that never follows it. Both are
- * decided here on a clock the tests hold, which is the only way to see the
- * second at all: in a running agent it takes five minutes.
+ * The guard keeps a control-plane replica that is behind from rolling an
+ * agent back. It also makes sure that the agent follows an apiserver whose
+ * history went back. The tests check both on a clock they control. That is
+ * the only way to see the second case at all, because in a running agent it
+ * takes five minutes.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +13,9 @@
 #include "suites.h"
 #include "test.h"
 
-/* Offered, and put in force when the guard says so, as the client does with
- * a document the agent takes. */
+/* Offers a document to the guard and, if the guard accepts it, marks it as
+ * applied, as the client does with a document the agent accepts. Returns
+ * whether it was applied. */
 static bool offer(docguard *g, uint64_t rv, const char *text, uint64_t now_ms)
 {
     if (!docguard_offer(g, rv, text, strlen(text), now_ms))
@@ -23,8 +24,9 @@ static bool offer(docguard *g, uint64_t rv, const char *text, uint64_t now_ms)
     return true;
 }
 
-/* What is put in force: the same version or a newer one, and one that
- * carries no version at all -- which leaves the version where it was. */
+/* Checks which documents are applied: the same version or a newer one, and a
+ * document without a version. A document without a version leaves the held
+ * version unchanged. */
 static void test_newer_and_unstamped_go_in_force(void)
 {
     docguard g;
@@ -40,16 +42,17 @@ static void test_newer_and_unstamped_go_in_force(void)
     docguard_free(&g);
 }
 
-/* A newer document the agent refuses -- it names a sink this agent does
- * not have -- is not in force, and the version stays that of the one that
- * is: a document between the two is newer than what runs, and goes in force
- * when a replica that has not seen the refused one sends it. */
+/* Checks that a newer document that the agent refuses (it names a sink this
+ * agent does not have) is not applied, and that the held version stays that
+ * of the active document. A document with a version between the two is newer
+ * than the active one, and is applied when a replica that has not seen the
+ * refused one sends it. */
 static void test_a_refused_document_holds_nothing_back(void)
 {
     docguard g;
     docguard_init(&g, 100);
     CHECK(docguard_offer(&g, 300, "names a sink this agent lacks", 3, 0));
-    /* refused: no docguard_taken() */
+    /* refused, so no docguard_taken() */
     CHECK_U64(g.held, 100);
     CHECK(offer(&g, 200, "between", 10));
     CHECK_U64(g.held, 200);
@@ -57,8 +60,8 @@ static void test_a_refused_document_holds_nothing_back(void)
     docguard_free(&g);
 }
 
-/* An older one is held back, from a guard started at a version recalled
- * from disk as much as from one a push set. */
+/* Checks that an older document is delayed. This also holds when the guard
+ * starts with a version loaded from disk instead of one set by a push. */
 static void test_older_is_held_back(void)
 {
     docguard g;
@@ -72,8 +75,8 @@ static void test_older_is_held_back(void)
     docguard_free(&g);
 }
 
-/* A replica that catches up within the patience is what lag looks like:
- * its next document goes in force and nothing held back outlives it. */
+/* Checks that a replica that catches up within the patience is treated as
+ * lag. Its next document is applied, and the delayed document is dropped. */
 static void test_catching_up_ends_the_wait(void)
 {
     docguard g;
@@ -87,7 +90,7 @@ static void test_catching_up_ends_the_wait(void)
     CHECK(docguard_due(&g, 10 * DOCGUARD_PATIENCE_MS, &len, &rv) == nullptr);
     CHECK_U64(g.held, 80);
 
-    /* And an unstamped document is the latest word as much as a newer one. */
+    /* An unstamped document also ends the wait, as a newer one does. */
     CHECK(!offer(&g, 60, "behind again", 3000));
     CHECK(offer(&g, 0, "unstamped", 4000));
     CHECK(docguard_due(&g, 10 * DOCGUARD_PATIENCE_MS, &len, &rv) == nullptr);
@@ -95,10 +98,10 @@ static void test_catching_up_ends_the_wait(void)
     docguard_free(&g);
 }
 
-/* Documents that stay older for the whole patience are a history that went
- * back: the newest of them goes in force, counted from the first, and the
- * guard holds its version -- so what comes after it in that history is put
- * in force as it arrives. */
+/* Checks that documents that stay older for the whole patience are treated
+ * as a history that went back. The patience counts from the first of them.
+ * Then the newest of them is applied, and the guard holds its version, so
+ * later documents in that history are applied as they arrive. */
 static void test_a_history_that_went_back_is_followed(void)
 {
     docguard g;
@@ -128,8 +131,9 @@ static void test_a_history_that_went_back_is_followed(void)
     docguard_free(&g);
 }
 
-/* A document held back and then sent again -- a resubscription to the same
- * replica -- is the same wait, not a new one. */
+/* Checks that a delayed document that is sent again, for example after a
+ * resubscription to the same replica, continues the same wait instead of
+ * starting a new one. */
 static void test_the_wait_is_counted_from_the_first(void)
 {
     docguard g;
@@ -146,11 +150,12 @@ static void test_the_wait_is_counted_from_the_first(void)
     docguard_free(&g);
 }
 
-/* A replica cut off from the apiserver sends what it last read, older than
- * the document in force, and stays ready. Its documents were put in force
- * after the patience, rolling the node back to rules every other replica had
- * moved on from. While it says it cannot read, the wait starts again; once
- * it vouches for its reads again, it is the patience from there. */
+/* Checks a replica that is cut off from the apiserver. It sends the last
+ * documents it read, which are older than the active one, and stays ready.
+ * If the agent applied them after the patience, the node would roll back to
+ * rules that every other replica has replaced. So while the replica reports
+ * that it cannot read the apiserver, the wait restarts. Once it reports that
+ * it can read again, the patience counts from that point. */
 static void test_a_replica_that_cannot_read_is_waited_for(void)
 {
     docguard g;
@@ -170,8 +175,9 @@ static void test_a_replica_that_cannot_read_is_waited_for(void)
     CHECK(t > 1000 + 2 * DOCGUARD_PATIENCE_MS);
     CHECK_U64(g.held, 200);
 
-    /* Vouching again: a history that went back after all, followed on the
-     * patience counted from the last time it said otherwise. */
+    /* The replica can read again, so the history did go back. The agent
+     * follows it after the patience, counted from the last time the replica
+     * reported that it could not read. */
     CHECK(docguard_due(&g, t + DOCGUARD_PATIENCE_MS - 1, &len, &rv) == nullptr);
     char *text = docguard_due(&g, t + DOCGUARD_PATIENCE_MS, &len, &rv);
     CHECK(text != nullptr);
@@ -183,8 +189,8 @@ static void test_a_replica_that_cannot_read_is_waited_for(void)
     docguard_free(&g);
 }
 
-/* An empty document is a real one -- "nothing is overridden any more" -- and
- * is kept and put in force like any other. */
+/* Checks that an empty document is a real document. It means "nothing is
+ * overridden any more", and it is kept and applied like any other. */
 static void test_an_empty_document_is_one(void)
 {
     docguard g;
@@ -202,11 +208,12 @@ static void test_an_empty_document_is_one(void)
     docguard_free(&g);
 }
 
-/* With unstamped_waits, an unstamped document under a stamped one waits as
- * an older one does: a stamped one ends the wait, and one that carries on
- * unstamped for the whole patience is put in force -- and from then on the
- * guard holds no version, and the next unstamped one goes at once. Under no
- * stamped one, it goes at once too. */
+/* Checks unstamped_waits. With it set, an unstamped document is delayed while
+ * a stamped one is active, as an older document is. A stamped document ends
+ * the wait. If documents stay unstamped for the whole patience, the newest of
+ * them is applied. From then on the guard holds no version, and the next
+ * unstamped document is applied at once. When no stamped document is active,
+ * an unstamped one is also applied at once. */
 static void test_unstamped_waits_under_a_stamped_one(void)
 {
     docguard g;

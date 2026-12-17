@@ -1,11 +1,9 @@
-/* The pod cache, on its own.
+/* Unit tests for the pod cache on its own.
  *
- * It used to live inside k8s.c and was only ever exercised through a stub
- * apiserver in the integration suite, which is a slow and indirect way to ask
- * questions about a hash table. Now that two transports fill it, the answers
- * it gives are worth pinning here -- especially the three that fail silently:
- * a generation counter that moves when nothing changed, a "not yet" that reads
- * as "no", and an older update overwriting a newer one.
+ * Two transports fill the cache, so its results are checked here directly,
+ * without an apiserver. The tests focus on three bugs that fail silently: a
+ * generation counter that changes when nothing changed, an unknown pod that
+ * reads as "no", and an older update that overwrites a newer one.
  */
 #include <stdio.h>
 #include <string.h>
@@ -16,7 +14,7 @@
 #include "suites.h"
 #include "test.h"
 
-/* Builds a pod object the way both transports deliver one. */
+/* Builds a pod object in the form that both transports deliver. */
 static json_value *pod(arena *a, const char *uid, const char *ns, const char *name, const char *rv,
                        const char *labels, const char *node, const char *ip)
 {
@@ -34,8 +32,8 @@ static json_value *pod(arena *a, const char *uid, const char *ns, const char *na
         MUST_OK(buf_printf(&b, ",\"status\":{\"podIP\":\"%s\"}", ip));
     MUST_OK(buf_puts(&b, "}"));
 
-    /* The parser borrows from its input, so the text has to outlive the value
-     * -- put it in the same arena. */
+    /* The parser borrows from its input, so the text must live as long as
+     * the value. Put it in the same arena. */
     char *text = arena_calloc(a, b.len);
     memcpy(text, b.p, b.len);
     size_t len = b.len;
@@ -47,8 +45,8 @@ static json_value *pod(arena *a, const char *uid, const char *ns, const char *na
 #define UUID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70812"
 #define UUID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
 #define UUID_D "4d5e6f70-8192-a3b4-c5d6-e7f8091a2b3c"
-/* Thirty-two hex digits and no dashes: what the kubelet names a static pod's
- * directory with, and never a UID the apiserver issued. */
+/* Thirty-two hex digits without dashes. The kubelet names a static pod's
+ * directory with such a hash, and the apiserver never issues such a UID. */
 #define HASH_A "0123456789abcdef0123456789abcdef"
 
 static podcache *fresh(bool track_node)
@@ -62,9 +60,9 @@ static pod_identity id_of(const char *ns, const char *name, const char *uid)
     return (pod_identity){ .namespace_ = (char *)ns, .pod = (char *)name, .pod_uid = (char *)uid };
 }
 
-/* Until a complete snapshot has been seen, every pod is "not yet" rather than
- * "no". That is the whole reason a filter defers instead of guessing, and it
- * is one boolean away from silently collecting nothing for ever. */
+/* Checks that every pod is "unknown", not "no", until a complete snapshot has
+ * been received. This is why a filter waits instead of guessing. A wrong
+ * boolean here would make the agent silently collect nothing forever. */
 static void test_not_yet_is_not_no(void)
 {
     arena a;
@@ -81,7 +79,7 @@ static void test_not_yet_is_not_no(void)
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", nullptr,
                                nullptr)));
 
-    /* In the cache, but nothing has said the picture is complete. */
+    /* The pod is in the cache, but the cache is not synced yet. */
     CHECK(!m.known(m.ud, &id));
 
     podcache_set_synced(pc, true);
@@ -93,10 +91,10 @@ static void test_not_yet_is_not_no(void)
     arena_free(&a);
 }
 
-/* A decoded \u0000 inside a label value would desynchronise the
- * NUL-delimited blob every later pair lives in. Truncated at the NUL
- * instead: the walk and the store stay in agreement and the neighbours keep
- * their values. */
+/* Checks that a decoded \u0000 in a label value cannot shift the label blob.
+ * The blob is NUL-delimited, so an embedded NUL would break every later
+ * pair. The value is truncated at the NUL instead. The walk and the store
+ * then agree, and the other labels keep their values. */
 static void test_embedded_nul_cannot_shift_the_blob(void)
 {
     arena a;
@@ -121,10 +119,11 @@ static void test_embedded_nul_cannot_shift_the_blob(void)
     arena_free(&a);
 }
 
-/* Four memos across the agent key off the generation counter, so it moving
- * when nothing it holds has changed makes every open file re-resolve its
- * labels for the same answer. The apiserver sends MODIFIED for every status
- * change, which is most of what it sends. */
+/* Checks that the generation counter changes only when stored data changes.
+ * Four memos in the agent depend on this counter. If it changed without a
+ * real change, every open file would look up its labels again and get the
+ * same result. The apiserver sends MODIFIED for every status change, and
+ * that is most of what it sends. */
 static void test_generation_moves_only_on_change(void)
 {
     arena a;
@@ -140,7 +139,8 @@ static void test_generation_moves_only_on_change(void)
                                nullptr)));
     uint32_t g1 = m.generation(m.ud);
 
-    /* The same pod again, newer resourceVersion, nothing we store different. */
+    /* The same pod again, with a newer resourceVersion but no change to the
+     * stored data. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "2", "{\"app\":\"checkout\"}", nullptr,
                                nullptr)));
     CHECK_U64(m.generation(m.ud), g1);
@@ -150,8 +150,8 @@ static void test_generation_moves_only_on_change(void)
                                nullptr)));
     CHECK(m.generation(m.ud) != g1);
 
-    /* Being synced is a change: every pod the cache does not hold goes from
-     * unknown to absent. Saying so again is not. */
+    /* Becoming synced is a change, because every pod not in the cache goes
+     * from unknown to absent. Setting synced again is not a change. */
     uint32_t g2 = m.generation(m.ud);
     podcache_set_synced(pc, true);
     uint32_t g3 = m.generation(m.ud);
@@ -163,10 +163,11 @@ static void test_generation_moves_only_on_change(void)
     arena_free(&a);
 }
 
-/* Two control-plane replicas are not at the same point in the apiserver's
- * stream, so a reconnect can be handed something older than what is held.
- * Applying it walks a label backwards, and a label that trips an exclude rule
- * retires a source that watcher.c will not revive. */
+/* Checks that an older update is ignored. Two control-plane replicas are not
+ * at the same point in the apiserver's stream, so after a reconnect the cache
+ * can receive an older version than it has. Applying it would set a label
+ * back to an old value. If that label matches an exclude rule, the source is
+ * retired, and watcher.c does not revive it. */
 static void test_older_update_is_ignored(void)
 {
     arena a;
@@ -184,13 +185,14 @@ static void test_older_update_is_ignored(void)
                                nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "basket");
 
-    /* From a replica that is behind. Accepted as a call -- it is evidence the
-     * pod exists -- but it must not rewrite anything. */
+    /* An update from a replica that is behind. The call succeeds, because
+     * the update shows that the pod exists, but it must not change
+     * anything. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "90", "{\"app\":\"checkout\"}", nullptr,
                                nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "basket");
 
-    /* Newer is applied. */
+    /* A newer update is applied. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "110", "{\"app\":\"checkout\"}", nullptr,
                                nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
@@ -199,9 +201,9 @@ static void test_older_update_is_ignored(void)
     arena_free(&a);
 }
 
-/* The other half of the same rule. A snapshot from a replica that has not
- * caught up is silent about pods it has not seen, and silence from something
- * behind us is not evidence of deletion. */
+/* Checks the other half of the same rule. A snapshot from a replica that is
+ * behind does not contain pods it has not seen yet. A pod missing from such a
+ * snapshot is not proof that the pod was deleted. */
 static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
 {
     arena a;
@@ -218,9 +220,9 @@ static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
     CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "new", "150", nullptr, nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
 
-    /* A snapshot that mentions neither, from a source that had read as far as
-     * 100. "old" predates that and really is gone; "new" does not, and its
-     * absence says nothing. */
+    /* A snapshot that contains neither pod, from a source that had read up to
+     * version 100. "old" is older than that, so it is really gone. "new" is
+     * newer, so its absence means nothing. */
     podcache_mark_unseen(pc);
     CHECK_U64(podcache_sweep(pc, 100), 1);
     CHECK_U64(podcache_count(pc), 1);
@@ -228,8 +230,8 @@ static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
     pod_identity gone = id_of("prod", "old", UUID_A);
     CHECK(!m.known(m.ud, &gone));
 
-    /* An authoritative snapshot -- a LIST straight from the apiserver -- takes
-     * everything with it. */
+    /* A complete snapshot, which is a LIST directly from the apiserver,
+     * removes every pod it does not contain. */
     podcache_mark_unseen(pc);
     CHECK_U64(podcache_sweep(pc, UINT64_MAX), 1);
     CHECK_U64(podcache_count(pc), 0);
@@ -238,9 +240,9 @@ static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
     arena_free(&a);
 }
 
-/* Every pod in a node's own control plane is a static pod, whose log directory
- * carries the kubelet's manifest hash rather than the mirror pod's UID. A
- * UID-only lookup finds none of them. */
+/* Checks the lookup by name for static pods. Every pod of a node's own
+ * control plane is a static pod. Its log directory has the kubelet's manifest
+ * hash, not the mirror pod's UID. A lookup by UID alone finds none of them. */
 static void test_static_pod_falls_back_to_name(void)
 {
     arena a;
@@ -253,8 +255,8 @@ static void test_static_pod_falls_back_to_name(void)
     pod_meta m;
     podcache_pod_meta(pc, &m);
 
-    /* The apiserver gave the mirror pod a UID of its own, which the directory
-     * knows nothing about. */
+    /* The apiserver gives the mirror pod its own UID, which does not appear
+     * in the directory name. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "kube-system", "etcd-node1", "1",
                                "{\"component\":\"etcd\"}", nullptr, nullptr)));
 
@@ -262,11 +264,11 @@ static void test_static_pod_falls_back_to_name(void)
     CHECK(m.known(m.ud, &by_hash));
     CHECK_STR(m.label(m.ud, &by_hash, "component"), "etcd");
 
-    /* And the fallback is only for that case: a directory carrying a real UID
-     * that is not in the cache is a pod we have not been told about -- most
-     * often one just deleted, still draining. Answering with whatever holds
-     * the name now would hand one workload's lines to another, and a
-     * StatefulSet reuses names on every rollout. */
+    /* The lookup by name is only for that case. A directory with a real UID
+     * that is not in the cache belongs to a pod the cache has not received.
+     * Most often that pod was just deleted and its files are still being
+     * read. Using the pod that has the name now would give one workload's
+     * lines to another, and a StatefulSet reuses names on every rollout. */
     pod_identity other_uid = id_of("kube-system", "etcd-node1",
                                    "99999999-9999-9999-9999-999999999999");
     CHECK(!m.known(m.ud, &other_uid));
@@ -275,9 +277,9 @@ static void test_static_pod_falls_back_to_name(void)
     arena_free(&a);
 }
 
-/* The control plane's two extra indexes: which pods a node has, and which node
- * an address belongs to. The second is how a subscriber's node is established
- * from its connection rather than from what it claims. */
+/* Checks the control plane's two extra indexes: the pods of each node, and
+ * the node of each address. The address index finds a subscriber's node from
+ * its connection, not from what the subscriber claims. */
 static void test_node_and_address_indexes(void)
 {
     arena a;
@@ -305,11 +307,11 @@ static void test_node_and_address_indexes(void)
     arena_free(&a);
 }
 
-/* A pod that has ended still carries its address, for as long as the object
- * is kept, and the network gives that address to the next pod that asks.
- * The index answers for the one that is using it: a subscriber connecting
- * from 10.0.0.1 is on the node of the pod that has the address now, however
- * the two happen to be chained. */
+/* Checks that an ended pod gives up its address. A pod that has ended keeps
+ * its address for as long as the object exists, and the network gives that
+ * address to the next pod. The index returns the pod that uses the address
+ * now. A subscriber connecting from 10.0.0.1 is on the node of that pod,
+ * whatever the order of the two pods in the hash chain. */
 #define ENDED(ip, phase) ip "\",\"phase\":\"" phase
 
 static void test_an_ended_pod_gives_up_its_address(void)
@@ -317,8 +319,8 @@ static void test_an_ended_pod_gives_up_its_address(void)
     arena a;
     arena_init(&a, 8192);
 
-    /* Both orders: which of two entries a chain reaches first is an accident
-     * of insertion, and the answer must not be. */
+    /* Try both orders. Which of two entries comes first in a hash chain
+     * depends on the insertion order, but the result must not. */
     for (int order = 0; order < 2; order++) {
         podcache *pc = fresh(true);
         CHECK(pc != nullptr);
@@ -334,8 +336,8 @@ static void test_an_ended_pod_gives_up_its_address(void)
         podcache_free(pc);
     }
 
-    /* A pod that ends while it is in the cache lets go of the address then,
-     * and a failed one the same as one that finished. */
+    /* A pod that ends while it is in the cache gives up the address at that
+     * time. A failed pod does the same as one that succeeded. */
     podcache *pc = fresh(true);
     CHECK(pc != nullptr);
     if (!pc)
@@ -346,17 +348,18 @@ static void test_an_ended_pod_gives_up_its_address(void)
     CHECK(podcache_put(pc, pod(&a, UUID_A, "batch", "job-2-fghij", "2", nullptr, "node-a",
                                ENDED("10.0.0.7", "Failed"))));
     CHECK(podcache_node_of_ip(pc, "10.0.0.7", nullptr) == nullptr);
-    /* It is still the node's pod: only the address went. */
+    /* It is still a pod of the node. Only the address was removed. */
     CHECK(podcache_node_first(pc, "node-a") != nullptr);
 
     podcache_free(pc);
     arena_free(&a);
 }
 
-/* Two live pods holding one address -- one on a node that went down, which
- * keeps it until the object is deleted, and one the network gave it to
- * since -- are told apart by the node the subscriber names, whichever the
- * chain reaches first. */
+/* Checks two running pods with the same address. One is on a node that went
+ * down, and it keeps the address until the object is deleted. The network
+ * has since given the address to the other pod. The node that the
+ * subscriber names decides between them, whatever their order in the hash
+ * chain. */
 static void test_a_shared_address_is_settled_by_the_named_node(void)
 {
     arena a;
@@ -381,7 +384,8 @@ static void test_a_shared_address_is_settled_by_the_named_node(void)
     arena_free(&a);
 }
 
-/* An agent's cache does not track nodes, and must not pretend to. */
+/* Checks that an agent's cache does not track nodes and returns no node
+ * results. */
 static void test_node_index_is_off_by_default(void)
 {
     arena a;
@@ -397,16 +401,17 @@ static void test_node_index_is_off_by_default(void)
     arena_free(&a);
 }
 
-/* A node cannot hold this many pods; something is wrong upstream and growing
- * without bound is not the answer. Existing pods still update. */
-/* What the cache counted in a family of its own: a reason, or nullptr for an
- * unlabelled family. */
+/* Returns the value of the counter `family` for the label `reason`, or of an
+ * unlabelled family if `reason` is nullptr. */
 static uint64_t counted(const char *family, const char *reason)
 {
     return metric_get(metrics_series(
         metrics_define(family, METRIC_COUNTER, "", reason ? "reason" : nullptr), reason));
 }
 
+/* Checks that a full cache refuses new pods. A node cannot run this many
+ * pods, so something is wrong upstream, and the cache must not grow without
+ * limit. Existing pods still update. */
 static void test_full_cache_refuses_new_pods(void)
 {
     metrics_reset();
@@ -424,7 +429,7 @@ static void test_full_cache_refuses_new_pods(void)
     CHECK_U64(podcache_count(pc), 2);
     CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
 
-    /* But one already there is not refused. */
+    /* A pod that is already in the cache is not refused. */
     CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", "{\"app\":\"x\"}", nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
     CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
@@ -434,7 +439,8 @@ static void test_full_cache_refuses_new_pods(void)
     metrics_reset();
 }
 
-/* What the agent says about a deleted pod's files, set by each case. */
+/* g_read is what files_read returns for a deleted pod's files, set by each
+ * test. g_asked counts the calls. */
 static bool     g_read;
 static unsigned g_asked;
 
@@ -448,24 +454,20 @@ static bool files_read(void *ud, const char *ns, const char *name, const char *u
     return g_read;
 }
 
-/* A deleted pod whose files are still read is kept, so that the last of its
- * lines are decided about as the rest were: it answers as it did, by its UID
- * and not by its name, it is not a pod any more as far as the count and the
- * walk go, and the generation does not move until it is let go -- at the
- * first deletion or sweep after nothing reads it. */
-/* The pods the cache has no room for, now. */
+/* Returns the current number of pods the cache has no room for. */
 static uint64_t refused_now(void)
 {
     return metric_get(metrics_series(
         metrics_define("logagent_k8s_pods_refused", METRIC_GAUGE, "", nullptr), nullptr));
 }
 
-/* A pod the cache has no room for goes without its labels for as long as it
- * exists and the cache is full. The count of the refusal is a moment, and
- * one more each time the pod is offered again; the cache also says how many
- * pods are refused now: each of them once, however often it is offered,
- * until it is deleted or held after all. Room alone does not end it -- the
- * pod is unknown until it is offered again. */
+/* Checks the count of refused pods. A pod the cache has no room for has no
+ * labels while it exists and the cache is full.
+ * logagent_k8s_pods_refused_total counts each refusal, also each time the pod
+ * is offered again. logagent_k8s_pods_refused counts each refused pod once,
+ * however often it is offered, until it is deleted or stored after all. Free
+ * room alone does not end the refusal. The pod stays unknown until it is
+ * offered again. */
 static void test_a_refused_pod_is_refused_until_it_is_held_or_gone(void)
 {
     metrics_reset();
@@ -484,23 +486,24 @@ static void test_a_refused_pod_is_refused_until_it_is_held_or_gone(void)
     CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
     CHECK_U64(refused_now(), 1);
 
-    /* Offered again, changed: refused and counted again, and still one pod. */
+    /* The same pod is offered again with a change. It is refused and counted
+     * again, and the gauge still shows one pod. */
     CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "2", nullptr, nullptr, nullptr)));
     CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 2);
     CHECK_U64(refused_now(), 1);
     CHECK(!podcache_put(pc, pod(&a, "uid-4", "prod", "d", "1", nullptr, nullptr, nullptr)));
     CHECK_U64(refused_now(), 2);
 
-    /* One that is held changes, and is no part of it. */
+    /* A change to a stored pod does not affect the gauge. */
     CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", nullptr, nullptr, nullptr)));
     CHECK_U64(refused_now(), 2);
 
-    /* One of the two is deleted, never having been held. */
+    /* One of the two refused pods is deleted. It was never stored. */
     podcache_remove(pc, "uid-4");
     CHECK_U64(refused_now(), 1);
 
-    /* A pod that is held is deleted: there is room, and the refused one is as
-     * unknown as it was. */
+    /* A stored pod is deleted. Now there is room, but the refused pod stays
+     * unknown. */
     podcache_remove(pc, "uid-1");
     CHECK_U64(podcache_count(pc), 1);
     CHECK_U64(refused_now(), 1);
@@ -513,10 +516,11 @@ static void test_a_refused_pod_is_refused_until_it_is_held_or_gone(void)
     arena_free(&a);
 }
 
-/* A list is all the pods there are: a refused one it does not offer again
- * is gone, and one it does is refused still -- at no time less so while the
- * list is read. A snapshot from a source that is behind says nothing of a
- * pod newer than it had read to. */
+/* Checks that a list decides which pods are refused. A list contains all
+ * existing pods. A refused pod that the list does not contain is gone. A
+ * refused pod that the list contains is still refused, and the gauge does
+ * not drop while the list is read. A snapshot from a source that is behind
+ * says nothing about a pod newer than the version it had read up to. */
 static void test_a_list_settles_which_pods_are_refused(void)
 {
     metrics_reset();
@@ -543,8 +547,9 @@ static void test_a_list_settles_which_pods_are_refused(void)
     (void)podcache_sweep(pc, UINT64_MAX);
     CHECK_U64(refused_now(), 1);
 
-    /* uid-5 is newer than the snapshot's author had read to -- at the
-     * version it was last offered at, not the first; uid-3 is not. */
+    /* uid-5 is newer than the version the snapshot's source had read up to.
+     * What counts is the version uid-5 was last offered at, not the first.
+     * uid-3 is not newer. */
     CHECK(!podcache_put(pc, pod(&a, "uid-5", "prod", "e", "50", nullptr, nullptr, nullptr)));
     CHECK(!podcache_put(pc, pod(&a, "uid-5", "prod", "e", "500", nullptr, nullptr, nullptr)));
     CHECK_U64(refused_now(), 2);
@@ -561,8 +566,9 @@ static void test_a_list_settles_which_pods_are_refused(void)
     CHECK_U64(refused_now(), 0);
     CHECK_U64(podcache_count(pc), 2);
 
-    /* One refused with no version to hold against a watermark goes with any
-     * snapshot that does not offer it, as a held pod without one does. */
+    /* A refused pod without a version cannot be compared with the
+     * snapshot's version. Any snapshot that does not contain it removes it,
+     * as for a stored pod without a version. */
     CHECK(!podcache_put(pc, pod(&a, "uid-6", "prod", "f", nullptr, nullptr, nullptr, nullptr)));
     CHECK_U64(refused_now(), 1);
     podcache_mark_unseen(pc);
@@ -575,8 +581,8 @@ static void test_a_list_settles_which_pods_are_refused(void)
     arena_free(&a);
 }
 
-/* More pods refused than the cache keeps a note of are still some: what it
- * says does not fall to nothing because it lost count. */
+/* Checks the gauge when more pods are refused than the cache can record. The
+ * gauge must not drop to zero because the cache lost count. */
 static void test_refused_pods_past_what_is_noted_are_still_said(void)
 {
     metrics_reset();
@@ -596,15 +602,15 @@ static void test_refused_pods_past_what_is_noted_are_still_said(void)
     }
     CHECK(refused_now() >= PODCACHE_REFUSED_NOTED);
 
-    /* Every one that was noted is deleted: the ones that were not are still
-     * there, and still said. */
+    /* Delete every recorded pod. The pods that were not recorded still exist
+     * and are still counted. */
     for (unsigned i = 0; i < PODCACHE_REFUSED_NOTED; i++) {
         snprintf(uid, sizeof(uid), "uid-r%u", i);
         podcache_remove(pc, uid);
     }
     CHECK(refused_now() >= 1);
 
-    /* A list without them is the end of it. */
+    /* A list without them ends the refusal. */
     podcache_mark_unseen(pc);
     CHECK(podcache_put(pc, pod(&a, "uid-held", "prod", "a", "1", nullptr, nullptr, nullptr)));
     (void)podcache_sweep(pc, UINT64_MAX);
@@ -614,6 +620,12 @@ static void test_refused_pods_past_what_is_noted_are_still_said(void)
     arena_free(&a);
 }
 
+/* Checks that a deleted pod is kept while its files are still read, so that
+ * its last lines are handled like the rest. Lookups by its UID return what
+ * they did before, and lookups by its name find nothing. It no longer counts
+ * as a pod for the count and the walk. The generation does not change until
+ * the pod is removed. That happens at the first deletion or sweep after no
+ * file of the pod is read any more. */
 static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
 {
     arena a;
@@ -641,12 +653,13 @@ static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
     CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
     CHECK_U64(m.generation(m.ud), gen);
 
-    /* Not by its name, which the next pod of a StatefulSet takes. */
+    /* It is not found by its name, because the next pod of a StatefulSet
+     * takes that name. */
     pod_identity by_name = id_of("prod", "web-0", HASH_A);
     CHECK(!m.known(m.ud, &by_name));
 
-    /* Deleted once: told again, or left out of a snapshot, it is not
-     * deleted a second time. */
+    /* The pod is deleted only once. Another delete, or a snapshot without
+     * it, does not delete it again. */
     podcache_remove(pc, UUID_A);
     podcache_mark_unseen(pc);
     CHECK_U64(podcache_sweep(pc, UINT64_MAX), 0);
@@ -654,13 +667,13 @@ static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
     CHECK(m.known(m.ud, &id));
     CHECK_U64(m.generation(m.ud), gen);
 
-    /* Its files are done with: the next deletion lets it go. */
+    /* Its files are no longer read, so the next deletion removes it. */
     g_read = false;
     podcache_remove(pc, "some-other-uid");
     CHECK(!m.known(m.ud, &id));
     CHECK(m.generation(m.ud) != gen);
 
-    /* And one nothing reads is not kept at all. */
+    /* A deleted pod whose files are not read is not kept at all. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-1", "7", nullptr, nullptr, nullptr)));
     podcache_remove(pc, UUID_A);
     CHECK(!m.known(m.ud, &id));
@@ -669,9 +682,10 @@ static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
     arena_free(&a);
 }
 
-/* Put again after its deletion -- a control-plane replica that had not seen
- * it -- a pod is a pod again, findable by name and counted, as one put after
- * its removal always was. An older version than the one deleted is not. */
+/* Checks that a deleted pod that is put again is a normal pod again. This
+ * happens when a control-plane replica had not seen the deletion. The pod can
+ * be found by name and is counted, like any pod put after its removal. An
+ * older version than the deleted one is not taken. */
 static void test_a_deleted_pod_put_again_is_a_pod_again(void)
 {
     arena a;
@@ -701,7 +715,8 @@ static void test_a_deleted_pod_put_again_is_a_pod_again(void)
     pod_identity by_name = id_of("prod", "web-0", HASH_A);
     CHECK(m.known(m.ud, &by_name));
 
-    /* And deleted again, with nothing reading it, it goes for good. */
+    /* Deleted again while no file of it is read, the pod is removed for
+     * good. */
     g_read = false;
     podcache_remove(pc, UUID_A);
     CHECK_U64(podcache_count(pc), 0);
@@ -712,14 +727,15 @@ static void test_a_deleted_pod_put_again_is_a_pod_again(void)
     arena_free(&a);
 }
 
-/* At most as many deleted pods are kept as live ones are: past that the
- * longest deleted goes first. And with nobody left to ask, none is kept. */
+/* Checks the limit on kept deleted pods. The cache keeps at most as many
+ * deleted pods as it holds live pods. Past that, the pod deleted first is
+ * removed first. Without an in-use callback, no deleted pod is kept. */
 static void test_deleted_pods_kept_have_a_ceiling(void)
 {
     metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
-    podcache *pc = fresh(false); /* sixteen */
+    podcache *pc = fresh(false); /* max_pods is 16 */
     CHECK(pc != nullptr);
     if (!pc)
         return;
@@ -741,8 +757,8 @@ static void test_deleted_pods_kept_have_a_ceiling(void)
         pod_identity id = id_of("prod", "x", uid[i]);
         CHECK(m.known(m.ud, &id) == (i > 0));
     }
-    /* The one let go while its files were read is counted; the rest, let go
-     * once nothing reads them, are not. */
+    /* The pod removed while its files were still read is counted. Pods
+     * removed after no file of them is read are not counted. */
     CHECK_U64(counted("logagent_k8s_pods_let_go_total", "deleted"), 1);
 
     podcache_set_in_use(pc, nullptr, nullptr);
@@ -760,7 +776,8 @@ static void test_deleted_pods_kept_have_a_ceiling(void)
     metrics_reset();
 }
 
-/* A pod object written out in full, for a case that needs annotations. */
+/* Parses a pod object given as full JSON text, for tests that need
+ * annotations or a status. */
 static json_value *pod_text(arena *a, const char *text)
 {
     size_t len  = strlen(text);
@@ -769,7 +786,7 @@ static json_value *pod_text(arena *a, const char *text)
     return json_parse_object(a, copy, len);
 }
 
-/* An ended pod, as the apiserver lists it. */
+/* Builds an ended pod, as the apiserver lists it. */
 static json_value *ended(arena *a, const char *uid, const char *name, const char *rv,
                          const char *phase)
 {
@@ -782,18 +799,20 @@ static json_value *ended(arena *a, const char *uid, const char *name, const char
     return pod_text(a, text);
 }
 
-/* A pod that has ended stays in the apiserver until somebody deletes it -- a
- * finished Job's, for days -- and a node that runs many Jobs holds more of
- * those than of running pods. At the ceiling a running pod takes the place of
- * one that has ended, which is let go as a deleted pod is: kept by its UID
- * while its files are read. Counted like running pods they would fill the
- * cache, and a running pod past them would be refused its labels. */
+/* Checks that ended pods do not take the places of running pods. A pod that
+ * has ended stays in the apiserver until someone deletes it. The pod of a
+ * finished Job can stay for days, so a node that runs many Jobs has more
+ * ended pods than running ones. At the limit, a running pod takes the place
+ * of an ended one. The ended pod is then handled like a deleted pod: it is
+ * kept by its UID while its files are read. If ended pods counted like
+ * running pods, they would fill the cache, and the next running pod would be
+ * refused and get no labels. */
 static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
 {
     metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
-    podcache *pc = fresh(false); /* sixteen */
+    podcache *pc = fresh(false); /* max_pods is 16 */
     CHECK(pc != nullptr);
     if (!pc)
         return;
@@ -811,8 +830,8 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     }
     CHECK_U64(podcache_count(pc), 16);
 
-    /* Two running pods find room, and every ended pod still answers by its
-     * UID: the two given up are kept while their files are read. */
+    /* Two running pods get room, and every ended pod can still be found by
+     * its UID. The two pods given up are kept while their files are read. */
     CHECK(podcache_put(pc, pod(&a, "live-1", "prod", "api-0", "1", "{\"app\":\"api\"}", nullptr,
                                nullptr)));
     CHECK(podcache_put(pc, pod(&a, "live-2", "prod", "api-1", "1", "{\"app\":\"api\"}", nullptr,
@@ -834,15 +853,16 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     CHECK_U64(counted("logagent_k8s_pods_let_go_total", "ended"), 2);
     CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 0);
 
-    /* An ended pod past the ceiling is refused, as any pod is; the next word
-     * about one given up does not bring it back in. */
+    /* An ended pod past the limit is refused, like any pod. A later update
+     * of a pod that was given up does not bring it back either. */
     CHECK(!podcache_put(pc, ended(&a, "done-99", "job-99", "1", "Succeeded")));
     pod_identity late = id_of("batch", "job-99", "done-99");
     CHECK(!m.known(m.ud, &late));
     CHECK_U64(podcache_count(pc), 16);
     CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
 
-    /* A running pod that ends keeps its place until a running one needs it. */
+    /* A running pod that ends keeps its place until a running pod needs
+     * it. */
     char text[512];
     snprintf(text, sizeof(text),
              "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":\"api-0\","
@@ -851,8 +871,9 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     CHECK(podcache_put(pc, pod_text(&a, text)));
     CHECK(m.known(m.ud, &live));
 
-    /* Once nothing reads them, the ones given up are let go; the ended pods
-     * the cache holds stay until the apiserver says they are gone. */
+    /* Once no file of them is read, the pods that were given up are removed.
+     * The ended pods still in the cache stay until the apiserver reports that
+     * they are deleted. */
     g_read = false;
     podcache_remove(pc, "no-such-pod");
     answering = 0;
@@ -873,14 +894,15 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     metrics_reset();
 }
 
-/* Whether a container writes again: an agent closes the files of one that
- * does not once they are read, rather than holding them for as long as the
- * kubelet keeps them. A pod that has ended writes no more, and nor does a
- * container whose status says it has terminated -- an init container that
- * has run, or one between an exit and its next start, whose next instance
- * writes a file of its own. Only a status that says so is an end: a pod not
- * known, or recalled from what an agent wrote down without its status, is
- * not one. */
+/* Checks pod_meta.finished, which returns whether a container has stopped
+ * writing. The agent closes the files of a finished container once they are
+ * read, instead of keeping them open for as long as the kubelet keeps them.
+ * A pod that has ended writes no more. Neither does a container whose status
+ * says it has terminated. That is an init container that has run, or a
+ * container between an exit and its next start, whose next instance writes
+ * its own file. Only a status that says so counts as an end. A pod that is
+ * not known, or that was recalled from the agent's saved state without its
+ * status, has not ended. */
 static void test_finished_is_said(void)
 {
     metrics_reset();
@@ -921,7 +943,7 @@ static void test_finished_is_said(void)
     CHECK(!m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
     CHECK(!m.finished(m.ud, &whole, POD_INSTANCE_UNKNOWN));
 
-    /* The same again changes nothing anybody memoises. */
+    /* The same status again does not change the generation. */
     uint32_t gen = m.generation(m.ud);
     CHECK(podcache_put(
         pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
@@ -931,8 +953,8 @@ static void test_finished_is_said(void)
                          "{\"running\":{}}},{\"name\":\"proxy\",\"state\":{\"running\":{}}}]}}")));
     CHECK_U64(m.generation(m.ud), gen);
 
-    /* Its app exits: it says so, and the generation moves. Started again, it
-     * is a container that writes. */
+    /* Its app container exits. The status says so, and the generation
+     * changes. Once the container is started again, it writes again. */
     CHECK(podcache_put(
         pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
                          "\"api-0\",\"resourceVersion\":\"3\"},\"status\":{\"phase\":\"Running\","
@@ -954,9 +976,9 @@ static void test_finished_is_said(void)
     CHECK(!m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
     CHECK(!m.finished(m.ud, &init, POD_INSTANCE_UNKNOWN));
 
-    /* A status that says the container terminated says it of the instance
-     * its restartCount names, and not of the next, which the kubelet starts
-     * before that status is read. */
+    /* A terminated state applies to the instance that its restartCount
+     * names. It does not apply to the next instance, which the kubelet starts
+     * before the status is read. */
     CHECK(podcache_put(
         pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
                          "\"api-0\",\"resourceVersion\":\"5\"},\"status\":{\"phase\":\"Running\","
@@ -967,18 +989,18 @@ static void test_finished_is_said(void)
     CHECK(!m.finished(m.ud, &app, 4));
     CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
 
-    /* A running pod that ends says so, for every container. */
+    /* When a running pod ends, every container is finished. */
     CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
                                         "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"6\"},"
                                         "\"status\":{\"phase\":\"Failed\"}}")));
     CHECK(m.finished(m.ud, &app, POD_INSTANCE_UNKNOWN));
     CHECK(m.finished(m.ud, &whole, POD_INSTANCE_UNKNOWN));
 
-    /* Written down and taken back, what has ended has ended: a pod that
+    /* After a save and a recall, what has ended is still ended. A pod that
      * ended does not run again, and an instance that terminated does not
-     * write again. A container said terminated with no restartCount is not
-     * taken back: said of every instance, it may be untrue of the one that
-     * runs after the restart. */
+     * write again. A terminated state without a restartCount is not
+     * recalled. It would apply to every instance, so it may be wrong for the
+     * instance that runs after the restart. */
     CHECK(podcache_put(
         pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-2\",\"namespace\":\"prod\",\"name\":"
                          "\"api-1\",\"resourceVersion\":\"7\"},\"status\":{\"phase\":\"Running\","
@@ -1014,17 +1036,17 @@ static void test_finished_is_said(void)
     metrics_reset();
 }
 
-/* A static pod's mirror pod as the apiserver serves it: a UID of its own,
- * and the hash of the manifest -- which names the pod's log directory -- in
- * an annotation. */
+/* A static pod's mirror pod, as the apiserver serves it. It has its own UID,
+ * and an annotation with the hash of the manifest. The hash names the pod's
+ * log directory. */
 #define HASH_B "fedcba9876543210fedcba9876543210"
 #define MIRROR_ETCD(uid, rv, component, hash)                                                      \
     "{\"metadata\":{\"uid\":\"" uid "\",\"namespace\":\"kube-system\",\"name\":\"etcd-node1\","     \
     "\"resourceVersion\":\"" rv "\",\"labels\":{\"component\":\"" component "\"},"                 \
     "\"annotations\":{\"kubernetes.io/config.mirror\":\"" hash "\"}}}"
 
-/* The agent's answer for one directory: files are read under `g_read_uid`,
- * the UID field of their directory, and under nothing else. */
+/* An in-use callback for one directory. It reports files as read only under
+ * `g_read_uid`, the UID field of their directory. */
 static const char *g_read_uid;
 
 static bool files_read_under(void *ud, const char *ns, const char *name, const char *uid)
@@ -1035,14 +1057,15 @@ static bool files_read_under(void *ud, const char *ns, const char *name, const c
     return g_read_uid && uid && strcmp(uid, g_read_uid) == 0;
 }
 
-/* A static pod's manifest removed while its files are still read -- a sink
- * behind, a backlog: the kubelet stops it and the mirror pod is deleted.
- * Its files are read under the manifest's hash, never the mirror pod's UID,
- * and that is what keeps it: the rest of its lines are routed and parsed by
- * its labels, found by the hash. And a manifest edited is a new mirror pod
- * under the same name: the old directory answers for the old pod while it
- * is kept, and for nobody once it is let go -- not with the new manifest's
- * labels. */
+/* Checks that a deleted static pod is kept by its manifest hash. A static
+ * pod's manifest can be removed while its files are still read, for example
+ * because a sink is behind. The kubelet then stops the pod and the mirror pod
+ * is deleted. The files are read under the manifest's hash, never the mirror
+ * pod's UID, and the hash keeps the pod in the cache. So the rest of its
+ * lines are routed and parsed with its labels, found by the hash. An edited
+ * manifest creates a new mirror pod with the same name. The old directory
+ * returns the old pod while that pod is kept. After the old pod is removed,
+ * the old directory returns nothing, and never the new manifest's labels. */
 static void test_a_deleted_static_pod_is_kept_by_its_hash(void)
 {
     arena a;
@@ -1081,11 +1104,12 @@ static void test_a_deleted_static_pod_is_kept_by_its_hash(void)
     arena_free(&a);
 }
 
-/* A mirror pod deleted while its static pod runs on -- `kubectl delete` on
- * it, which the kubelet answers with a new mirror pod of the same manifest:
- * the directory under the manifest's hash is the new one's to answer for,
- * and the old one is let go. Kept for the directory, it stayed in memory,
- * and in what the agent writes down of its pods, until the static pod went. */
+/* Checks a mirror pod that is deleted while its static pod keeps running,
+ * for example with `kubectl delete`. The kubelet then creates a new mirror
+ * pod for the same manifest. The directory under the manifest's hash now
+ * belongs to the new mirror pod, and the old one is removed. If the old one
+ * were kept for the directory, it would stay in memory, and in the agent's
+ * saved pods, until the static pod stopped. */
 static void test_a_deleted_mirror_pod_gives_way_to_the_next(void)
 {
     arena a;
@@ -1108,7 +1132,8 @@ static void test_a_deleted_mirror_pod_gives_way_to_the_next(void)
     CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_B, "2", "etcd-again", HASH_A))));
     podcache_reap(pc);
     CHECK_STR(m.label(m.ud, &dir, "component"), "etcd-again");
-    /* A buf is not NUL-terminated (util.h): terminated here to be searched. */
+    /* A buf is not NUL-terminated (util.h), so add a NUL before searching
+     * it. */
     buf saved = BUF_INIT;
     CHECK(podcache_save(pc, &saved) == 0);
     MUST_OK(buf_putc(&saved, '\0'));
@@ -1116,8 +1141,8 @@ static void test_a_deleted_mirror_pod_gives_way_to_the_next(void)
     CHECK(!saved.p || strstr(saved.p, UUID_A) == nullptr);
     buf_free(&saved);
 
-    /* And the other way round: the next one first, then word of the old
-     * one's deletion. */
+    /* The other order: the next mirror pod arrives first, then the deletion
+     * of the old one. */
     CHECK(podcache_put(pc, pod_text(&a, MIRROR_ETCD(UUID_C, "3", "etcd-third", HASH_A))));
     podcache_remove(pc, UUID_B);
     saved = (buf)BUF_INIT;
@@ -1132,7 +1157,7 @@ static void test_a_deleted_mirror_pod_gives_way_to_the_next(void)
     arena_free(&a);
 }
 
-/* The directories whose files are still there, two of them. */
+/* The two directories whose files are still on the node. */
 static const char *g_read_uids[2];
 
 static bool files_read_under_either(void *ud, const char *ns, const char *name, const char *uid)
@@ -1146,11 +1171,11 @@ static bool files_read_under_either(void *ud, const char *ns, const char *name, 
     return false;
 }
 
-/* Taken back across a restart, at the deleted pods' ceiling: the pods whose
- * files are still on the node, and not whichever came first in what was
- * written down. A pod whose files are gone is let go at the next reap
- * anyway; taken back first, it took the place of one whose files were
- * there, which were then read without their labels. */
+/* Checks that a recall at the limit for deleted pods keeps the pods whose
+ * files are still on the node, not the ones that come first in the saved
+ * state. A pod whose files are gone is removed at the next reap anyway. If it
+ * were recalled first, it would take the place of a pod whose files are
+ * there, and those files would be read without their labels. */
 static void test_a_recall_takes_the_pods_whose_files_are_there(void)
 {
     arena a;
@@ -1182,10 +1207,10 @@ static void test_a_recall_takes_the_pods_whose_files_are_there(void)
     arena_free(&a);
 }
 
-/* Written down and taken back across a restart, a static pod is kept while
- * its files are read under its hash, and answers for its directory -- the
- * mirror pod's manifest hash written down with it even when its other
- * annotations were too many to keep. */
+/* Checks that a static pod saved and recalled across a restart is kept while
+ * its files are read under its hash, and is found by its directory. The
+ * mirror pod's manifest hash is saved with it, even when the pod has too many
+ * other annotations to keep. */
 static void test_a_recalled_static_pod_answers_for_its_hash(void)
 {
     arena a;
@@ -1225,16 +1250,16 @@ static void test_a_recalled_static_pod_answers_for_its_hash(void)
     arena_free(&a);
 }
 
-/* A deleted pod is kept while its files are read, and let go once they are
- * not: when podcache_reap asks, with no other pod deleted to ask for it. And
- * the ended pods given up to make room are kept the same way, under the same
- * ceiling, which holds as they are given up. */
+/* Checks that a deleted pod is kept while its files are read, and removed
+ * once they are not. podcache_reap checks this even when no other pod is
+ * deleted. Ended pods given up to make room are kept the same way, under the
+ * same limit, and the limit holds while they are given up. */
 static void test_a_deleted_pod_is_let_go_once_done_with(void)
 {
     metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
-    podcache *pc = fresh(false); /* sixteen */
+    podcache *pc = fresh(false); /* max_pods is 16 */
     CHECK(pc != nullptr);
     if (!pc)
         return;
@@ -1250,13 +1275,14 @@ static void test_a_deleted_pod_is_let_go_once_done_with(void)
     CHECK(m.known(m.ud, &gone));
     uint32_t gen = m.generation(m.ud);
 
-    /* Its files are done with; nothing else happens. */
+    /* Its files are no longer read, and nothing else happens. */
     g_read = false;
     podcache_reap(pc);
     CHECK(!m.known(m.ud, &gone));
     CHECK(m.generation(m.ud) != gen);
 
-    /* Sixteen ended pods fill the cache, every one with files still read. */
+    /* Sixteen ended pods fill the cache, and the files of each are still
+     * read. */
     g_read = true;
     for (int i = 0; i < 16; i++) {
         char uid[16], name[16];
@@ -1264,9 +1290,10 @@ static void test_a_deleted_pod_is_let_go_once_done_with(void)
         snprintf(name, sizeof(name), "job-%02d", i);
         CHECK(podcache_put(pc, ended(&a, uid, name, "1", "Succeeded")));
     }
-    /* Running pods take their places, and end in turn, and more take
-     * theirs: thirty-two given up, every one still read -- and no more than
-     * sixteen of them kept at any time, the longest given up going first. */
+    /* Running pods take their places and then end, and more running pods
+     * take theirs. Thirty-two pods are given up, and the files of each are
+     * still read. At most sixteen of them are kept at any time, and the pod
+     * given up first is removed first. */
     for (int i = 0; i < 32; i++) {
         char uid[16], name[16];
         snprintf(uid, sizeof(uid), "run-%02d", i);
@@ -1294,7 +1321,7 @@ static void test_a_deleted_pod_is_let_go_once_done_with(void)
         pod_identity id = id_of("prod", name, uid);
         kept += m.known(m.ud, &id);
     }
-    /* Sixteen live, sixteen deleted. */
+    /* Sixteen live pods and sixteen deleted pods. */
     CHECK_U64(podcache_count(pc), 16);
     CHECK_U64(kept, 32);
 
@@ -1303,12 +1330,13 @@ static void test_a_deleted_pod_is_let_go_once_done_with(void)
     metrics_reset();
 }
 
-/* A pod recalled after a restart is a pod again when a snapshot lists it,
- * at an older version than the one written down too: a control-plane replica
- * further behind than the one the agent last heard from. Left deleted, it
- * was not counted, not found by its name, and let go of by the ceiling on
- * deleted pods or once nothing read its files, a running pod's labels gone
- * with it. */
+/* Checks that a pod recalled after a restart is a normal pod again when a
+ * snapshot lists it, even at an older version than the saved one. This
+ * happens when a control-plane replica is further behind than the one the
+ * agent last received from. If the pod stayed deleted, it would not be
+ * counted or found by name. It would also be removed by the limit on deleted
+ * pods, or once no file of it is read, and a running pod would lose its
+ * labels. */
 static void test_a_recalled_pod_listed_behind_is_a_pod_again(void)
 {
     metrics_reset();
@@ -1346,15 +1374,15 @@ static void test_a_recalled_pod_listed_behind_is_a_pod_again(void)
     pod_identity by_name = id_of("prod", "web-0", HASH_A);
     CHECK(m.known(m.ud, &by_name));
 
-    /* A pod, not a deleted one kept: nothing reading its files right now
-     * does not let it go. */
+    /* It is a normal pod, not a kept deleted pod, so it stays even when none
+     * of its files is read. */
     g_read = false;
     podcache_reap(pc);
     CHECK_U64(podcache_count(pc), 1);
     g_read = true;
 
-    /* Recalled, and then its deletion seen: an older listing after that is
-     * stale, and does not bring it back. */
+    /* A pod is recalled and then its deletion is received. An older listing
+     * after that is stale and does not bring the pod back. */
     static const char one[] = "{\"metadata\":{\"uid\":\"" UUID_B "\",\"namespace\":\"prod\","
                               "\"name\":\"web-1\",\"resourceVersion\":\"9\"}}\n";
     CHECK_U64(podcache_recall(pc, one, sizeof(one) - 1), 1);
@@ -1367,10 +1395,10 @@ static void test_a_recalled_pod_listed_behind_is_a_pod_again(void)
     metrics_reset();
 }
 
-/* A pod recalled after a restart and offered while the cache is full is
- * refused, as any pod is, and is still answered for by its UID. When there
- * is room and a snapshot lists it -- at an older version than the one
- * written down -- it is a pod again, and not a refused one. */
+/* Checks that a recalled pod offered while the cache is full is refused,
+ * like any pod, and can still be found by its UID. When there is room and a
+ * snapshot lists it, even at an older version than the saved one, it is a
+ * normal pod again and no longer refused. */
 static void test_a_recalled_pod_refused_is_not_once_it_is_a_pod_again(void)
 {
     metrics_reset();
@@ -1404,7 +1432,8 @@ static void test_a_recalled_pod_refused_is_not_once_it_is_a_pod_again(void)
                                 nullptr)));
     CHECK_U64(refused_now(), 1);
 
-    /* Room: the recalled pod is still held by its UID alone, and refused. */
+    /* Now there is room. The recalled pod is still kept by its UID only, and
+     * still counts as refused. */
     podcache_remove(pc, "uid-other");
     CHECK_U64(podcache_count(pc), 1);
     CHECK_U64(refused_now(), 1);
@@ -1428,16 +1457,18 @@ static void count_deletes(void *ud, podcache_op op, const pod_entry *e, const ch
     g_deletes += op == PODCACHE_DELETE;
 }
 
-/* A control plane keeps a pod that has ended, and says so to its agents: an
- * agent that was down while a pod ran and ended learns of it from nobody
- * else. At its ceiling it gives an ended pod up for a running one rather than
- * refuse the running pod its labels, and its agents are told that pod was
- * deleted; an ended pod past the ceiling is refused, as any pod was. */
+/* Checks that a control plane gives up an ended pod for a running one. A
+ * control plane keeps ended pods and sends them to its agents, because an
+ * agent that was down while a pod ran and ended cannot learn about it any
+ * other way. At the limit, the control plane gives up an ended pod for a
+ * running one, instead of refusing the running pod and its labels. Its agents
+ * receive a deletion for the ended pod. An ended pod past the limit is
+ * refused, like any pod. */
 static void test_a_control_plane_gives_up_an_ended_pod_for_a_running_one(void)
 {
     arena a;
     arena_init(&a, 1 << 16);
-    podcache *pc = fresh(true); /* sixteen */
+    podcache *pc = fresh(true); /* max_pods is 16 */
     CHECK(pc != nullptr);
     if (!pc)
         return;
@@ -1474,12 +1505,8 @@ static void test_a_control_plane_gives_up_an_ended_pod_for_a_running_one(void)
     arena_free(&a);
 }
 
-/* What an agent writes down and takes back across a restart. Every pod --
- * one deleted and kept for its files too -- comes back deleted, answering as
- * it did, labels and annotations byte for byte; a snapshot that still has it
- * makes it a pod again with what the snapshot says, and one nothing reads
- * goes at the sweep. */
-/* A pod with these ownerReferences and labels, as the apiserver lists it. */
+/* Builds a pod with these ownerReferences and labels, as the apiserver lists
+ * it. */
 static json_value *owned(arena *a, const char *uid, const char *refs, const char *labels)
 {
     char text[1024];
@@ -1501,11 +1528,12 @@ static const char *owner_of_uid(const pod_meta *m, const char *uid)
 #define RS(name) "[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\",\"name\":\"" name "\"," \
                  "\"uid\":\"x\",\"controller\":true}]"
 
-/* The workload a pod belongs to. A Deployment's pod and an Argo Rollout's
- * are owned by a ReplicaSet named after the workload and the template's
- * hash, and the hash is on the pod: the workload's name is read off. Every
- * other controller is the owner its reference names, and only the
- * reference marked as the controller counts. */
+/* Checks how the cache finds the workload that owns a pod. The pods of a
+ * Deployment and of an Argo Rollout are owned by a ReplicaSet whose name is
+ * the workload's name plus the template hash. The hash is also a label on
+ * the pod, so the workload's name is the ReplicaSet name without the hash.
+ * For every other controller, the owner is the one its reference names. Only
+ * the reference marked as the controller counts. */
 static void test_the_owner_is_the_workload(void)
 {
     arena a;
@@ -1531,18 +1559,18 @@ static void test_the_owner_is_the_workload(void)
     } CASES[] = {
         { "dep", RS("web-7d9f8b6c4"), "{\"pod-template-hash\":\"7d9f8b6c4\",\"app\":\"web\"}",
           "Deployment/web" },
-        /* A name with dashes of its own keeps them. */
+        /* A workload name with dashes keeps them. */
         { "dep2", RS("checkout-api-v2-5c4b"), "{\"pod-template-hash\":\"5c4b\"}",
           "Deployment/checkout-api-v2" },
         { "ro", RS("checkout-6b5d4f7c8"), "{\"rollouts-pod-template-hash\":\"6b5d4f7c8\"}",
           "Rollout/checkout" },
-        /* Somebody's own ReplicaSet: no hash on its pods, or a hash its name
-         * does not end in, or the name nothing but the hash. */
+        /* A ReplicaSet that a user created: its pods have no hash, or its
+         * name does not end in the hash, or its name is only the hash. */
         { "rs", RS("plain"), "{\"app\":\"x\"}", "ReplicaSet/plain" },
         { "rs2", RS("web-7d9f8b6c4"), "{\"pod-template-hash\":\"other\"}",
           "ReplicaSet/web-7d9f8b6c4" },
         { "rs3", RS("-7d9f"), "{\"pod-template-hash\":\"7d9f\"}", "ReplicaSet/-7d9f" },
-        /* A ReplicaSet of another API group is not apps/v1's. */
+        /* A ReplicaSet of another API group is not an apps/v1 ReplicaSet. */
         { "rsx", "[{\"apiVersion\":\"example.com/v1\",\"kind\":\"ReplicaSet\",\"name\":\"a-1\","
                  "\"controller\":true}]",
           "{\"pod-template-hash\":\"1\"}", "ReplicaSet/a-1" },
@@ -1557,8 +1585,9 @@ static void test_the_owner_is_the_workload(void)
                  "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"name\":\"backup-1\","
                  "\"controller\":true}]",
           nullptr, "Job/backup-1" },
-        /* Owners, but no controller; no owners; a kind that would break the
-         * spelling; a reference with no name. */
+        /* No owner is found for: owners without a controller, no owners, a
+         * kind that would break the Kind/name form, and a reference without a
+         * name. */
         { "none", "[{\"kind\":\"ConfigMap\",\"name\":\"c\",\"controller\":false}]", nullptr,
           nullptr },
         { "bare", nullptr, nullptr, nullptr },
@@ -1574,8 +1603,8 @@ static void test_the_owner_is_the_workload(void)
             test_failf(__FILE__, __LINE__, "%s: owner %s, wanted none", CASES[i].uid, have);
     }
 
-    /* A pod adopted by a controller -- a ReplicaSet taking an orphan in --
-     * changes what rules match it, so the generation moves. */
+    /* When a controller adopts a pod, for example a ReplicaSet that adopts
+     * an orphan, other rules can match the pod. So the generation changes. */
     uint32_t gen = m.generation(m.ud);
     CHECK(podcache_put(pc, owned(&a, "bare", RS("web-7d9f8b6c4"),
                                  "{\"pod-template-hash\":\"7d9f8b6c4\"}")));
@@ -1590,10 +1619,10 @@ static void test_the_owner_is_the_workload(void)
     arena_free(&a);
 }
 
-/* What the control plane sends and an agent writes down carry the owner
- * resolved, and reading either back gives the same owner -- a Deployment's
- * pod stays the Deployment's even where the hash label is among those a
- * pod with many has had cut. */
+/* Checks that the control plane's messages and the agent's saved state
+ * contain the resolved owner, and that reading either back gives the same
+ * owner. A Deployment's pod keeps the Deployment as its owner, even when the
+ * hash label was cut because the pod has too many labels. */
 static void test_the_owner_travels_resolved(void)
 {
     arena a;
@@ -1627,7 +1656,8 @@ static void test_the_owner_travels_resolved(void)
     CHECK_STR(owner_of_uid(&m, "dep"), "Deployment/web");
     CHECK(owner_of_uid(&m, "bare") == nullptr);
 
-    /* Written as the control plane writes it, it reads back as itself. */
+    /* The owner, written as the control plane writes it, reads back
+     * unchanged. */
     buf frame = BUF_INIT;
     CHECK(podcache_write_owner(&frame, "ReplicaSet/plain") == 0);
     MUST_OK(buf_putc(&frame, '\0'));
@@ -1646,6 +1676,12 @@ static void test_the_owner_travels_resolved(void)
     arena_free(&a);
 }
 
+/* Checks what an agent saves and recalls across a restart. Every pod comes
+ * back as deleted, also one that was deleted and kept for its files.
+ * Lookups return what they did before, with labels and annotations byte for
+ * byte. A snapshot that still contains a pod makes it a normal pod again,
+ * with the snapshot's data. A recalled pod whose files are not read is
+ * removed at the sweep. */
 static void test_what_is_written_down_comes_back(void)
 {
     arena a;
@@ -1671,7 +1707,7 @@ static void test_what_is_written_down_comes_back(void)
                                         "\"logagent.dev/sinks\":\"a, b\"}}}")));
     CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "web-1", "13", "{\"app\":\"x\"}", nullptr,
                                nullptr)));
-    podcache_remove(pc, "uid-2"); /* deleted, kept: its files are read */
+    podcache_remove(pc, "uid-2"); /* still kept, because its files are read */
 
     buf saved = BUF_INIT;
     CHECK(podcache_save(pc, &saved) == 0);
@@ -1690,7 +1726,7 @@ static void test_what_is_written_down_comes_back(void)
     CHECK_STR(m.annotation(m.ud, &id, "logagent.dev/sinks"), "a, b");
     CHECK_STR(m.label(m.ud, &id2, "app"), "x");
 
-    /* Taken back twice, nothing doubles; what is not a pod is passed over. */
+    /* A second recall adds nothing. Lines that are not pods are skipped. */
     CHECK_U64(podcache_recall(back, saved.p, saved.len), 0);
     static const char junk[] = "not json\n{}\n{\"metadata\":{}}\n";
     CHECK_U64(podcache_recall(back, junk, sizeof(junk) - 1), 0);
@@ -1710,21 +1746,21 @@ static void test_what_is_written_down_comes_back(void)
     arena_free(&a);
 }
 
-/* What one pod can cost the cache, which is the term a memory budget is
- * written against.
+/* Checks the limit on how much memory one pod can use in the cache. Memory
+ * budgets are based on this limit.
  *
- * An annotation is user input and some controllers write enormous ones --
- * last-applied-configuration is the whole manifest. Without a byte cap the
- * cache's size is a function of what somebody else's controller decided to
- * annotate with, and the control plane's memory request stops being a bound
- * and becomes a hope. Two shapes get past a cap on the *number* of entries,
- * and both are pinned here: one pair too large on its own, and many pairs
- * that are individually reasonable.
+ * An annotation is user input, and some controllers write very large ones.
+ * last-applied-configuration holds the whole manifest. Without a byte limit,
+ * the cache's size would depend on what other controllers write into
+ * annotations, and the control plane's memory request would no longer be a
+ * real bound. Two cases get past a limit on the *number* of entries, and both
+ * are tested here: one pair that is too large on its own, and many pairs that
+ * are each of normal size.
  */
 static void test_metadata_bytes_are_capped(void)
 {
-    /* Room for far more entries than the byte ceiling allows, so it is the
-     * bytes being tested and not the count. */
+    /* Allow far more entries than the byte limit permits, so that the test
+     * checks the bytes and not the count. */
     podcache_config cfg = { .max_labels_per_pod = 256, .max_pods = 16, .track_node = true };
     podcache       *pc  = podcache_new(&cfg);
     CHECK(pc != nullptr);
@@ -1734,7 +1770,7 @@ static void test_metadata_bytes_are_capped(void)
     arena a;
     arena_init(&a, 1 << 20);
 
-    /* Many pairs, each unremarkable, 25 KB in total. */
+    /* Many pairs of normal size, 25 KB in total. */
     buf ann = BUF_INIT;
     for (int i = 0; i < 250; i++)
         MUST_OK(buf_printf(&ann, "%s\"k%03d\":\"%058d\"", i ? "," : "", i, i));
@@ -1760,22 +1796,21 @@ static void test_metadata_bytes_are_capped(void)
         const char *k, *val;
         while (podcache_blob_next(&pp, &left, &k, &val))
             bytes += strlen(k) + strlen(val) + 2;
-        /* Some of them, and not all of them, and never past the ceiling. */
+        /* Some of them are kept, not all, and never more than the limit. */
         CHECK(bytes > 0);
         CHECK(bytes <= 4096);
         CHECK(e->ann_count < 250);
     }
 
-    /* And one pair that is too large on its own: it is left out rather than
-     * grown to fit, and the pair after it -- which the apiserver's key order
-     * would have put after last-applied-configuration -- is kept. */
+    /* One pair that is too large on its own is left out. The pair after it
+     * is kept. In the apiserver's key order, such a pair comes after
+     * last-applied-configuration. */
     buf huge = BUF_INIT;
     for (int i = 0; i < 262144; i++)
         MUST_OK(buf_putc(&huge, 'v'));
-    /* A buf is not NUL-terminated -- that is the contract in util.h -- and the
-     * "%s" below reads until it finds one. Terminating it here rather than
-     * lengthening the value: the point of the case is a 256KB annotation, and
-     * whether it is followed by a zero byte is not part of it. */
+    /* A buf is not NUL-terminated (see util.h), and the "%s" below reads
+     * until it finds a NUL. So add a NUL here. The test is about a 256 KB
+     * annotation, and the NUL after it does not matter. */
     MUST_OK(buf_putc(&huge, '\0'));
     buf b2 = BUF_INIT;
     MUST_OK(buf_printf(&b2,
@@ -1810,13 +1845,14 @@ static void test_metadata_bytes_are_capped(void)
     arena_free(&a);
 }
 
-/* What is left out of a pod's metadata is chosen, not whatever sorts last.
- * A pod with sixty annotations ahead of the one that names its sinks -- a
- * mesh's, a monitoring agent's, each of them unremarkable -- and a count of
- * thirty-two kept: the sinks annotation is among the thirty-two, because it
- * is the one the agent was told to keep. And of the rest, the short ones are
- * kept before the long: a rule that asks about a tier finds it, behind eight
- * kilobytes of somebody's status. What was left out is counted. */
+/* Checks which metadata is cut when a pod has too much. The cut is chosen,
+ * not just the entries that sort last. Here a pod has sixty annotations that
+ * sort before the one that names its sinks, for example from a mesh or a
+ * monitoring agent, and only thirty-two are kept. The sinks annotation is
+ * among the thirty-two, because keep_first names it. Of the rest, short
+ * entries are kept before long ones. So a rule on a tier annotation still
+ * finds it after six kilobytes of status annotations. The cut entries are
+ * counted. */
 static void test_what_is_cut_is_chosen(void)
 {
     metrics_reset();
@@ -1830,9 +1866,8 @@ static void test_what_is_cut_is_chosen(void)
     arena a;
     arena_init(&a, 1 << 20);
 
-    /* Sixty that sort before "logagent.dev/sinks"; four long ones, each a
-     * kilobyte and a half, that sort before everything; and a short one
-     * that sorts last of all. */
+    /* Sixty that sort before "logagent.dev/sinks", four long ones of 1.5 KB
+     * each that sort before everything, and a short one that sorts last. */
     buf ann = BUF_INIT;
     for (int i = 0; i < 4; i++)
         MUST_OK(buf_printf(&ann, "%s\"a.status/%d\":\"%01500d\"", i ? "," : "", i, i));
@@ -1866,18 +1901,18 @@ static void test_what_is_cut_is_chosen(void)
             longs |= strncmp(k, "a.status/", 9) == 0;
         }
         CHECK(sinks);
-        /* Thirty-two short ones were to be had, so no long one is kept. */
+        /* There are thirty-two short ones, so no long one is kept. */
         CHECK(!longs);
     }
-    /* Sixty-six pairs, thirty-two kept. */
+    /* Sixty-six pairs, thirty-two kept, so thirty-four cut. */
     CHECK_U64(metric_get(metrics_series(
                   metrics_define("logagent_k8s_metadata_cut_total", METRIC_COUNTER, "", nullptr),
                   nullptr)),
               34);
     podcache_free(pc);
 
-    /* With room in the count, the short one that sorts last is kept and the
-     * long ones go in after it, as many as fit in the bytes. */
+    /* With room in the count, the short one that sorts last is kept, and
+     * then as many long ones as fit in the byte limit. */
     cfg.max_labels_per_pod = 256;
     pc = podcache_new(&cfg);
     CHECK(pc != nullptr);
@@ -1896,8 +1931,8 @@ static void test_what_is_cut_is_chosen(void)
                 longs += strncmp(k, "a.status/", 9) == 0;
             }
             CHECK(tier);
-            /* Sixty-two short pairs are some 900 bytes; two long ones fit in
-             * what is left of 4096 and two do not. */
+            /* Sixty-two short pairs take about 900 bytes. Two long ones fit
+             * in the rest of the 4096 bytes, and two do not. */
             CHECK_U64(longs, 2);
         }
         podcache_free(pc);
@@ -1909,14 +1944,15 @@ static void test_what_is_cut_is_chosen(void)
     metrics_reset();
 }
 
-/* How an instance of a container ended is in its pod's status twice over:
- * `state.terminated` says it of the instance the restart count names, and
- * `lastState.terminated` of the one before -- or, while the container waits
- * to be started again, of that same instance, which the status then names
- * by its container ID in both places, and which writes no more either. Each
- * is known by the instance it is of, which names the file it wrote, and by
- * nothing else: a status that gives no exit code or no time says of no
- * instance how it ended. */
+/* Checks how the cache reads how a container instance ended. The pod's
+ * status has this in two places. `state.terminated` describes the instance
+ * that the restart count names. `lastState.terminated` describes the instance
+ * before it. While the container waits to be started again,
+ * `lastState.terminated` describes that same instance instead. The status
+ * then names it by the same container ID in both places, and that instance
+ * writes no more either. Each end is stored for its instance, which names the
+ * file it wrote, and for nothing else. A status without an exit code or
+ * without a time does not say how any instance ended. */
 static void test_how_an_instance_ended(void)
 {
     arena a;
@@ -1952,11 +1988,11 @@ static void test_how_an_instance_ended(void)
     none.container    = (char *)"app";
     pod_termination t;
 
-    /* A pod not heard of may be yet. */
+    /* A pod that is not in the cache may still appear. */
     CHECK(m.terminated(m.ud, &none, 0, &t) == POD_END_NOT_YET);
 
-    /* Exited and not started again: the status says how the instance it
-     * counts ended, and how the one before it did. */
+    /* The container exited and was not started again. The status says how
+     * the counted instance ended, and how the one before it ended. */
     CHECK(podcache_put(
         pc, pod_text(&a, STATUS_POD("1", "\"initContainerStatuses\":[{\"name\":\"init\","
                                          "\"restartCount\":0,\"state\":{\"terminated\":"
@@ -1978,7 +2014,8 @@ static void test_how_an_instance_ended(void)
     CHECK_U64((uint64_t)t.signal, 0);
     CHECK_STR(t.reason, "Error");
     CHECK_U64(t.finished_s, NOON - 3600);
-    /* Of an earlier one no status says any more; of a later one, one may. */
+    /* No status describes an earlier instance any more. A later status may
+     * describe a later instance. */
     CHECK(m.terminated(m.ud, &app, 0, &t) == POD_END_NEVER);
     CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
     CHECK(m.terminated(m.ud, &app, POD_INSTANCE_UNKNOWN, &t) == POD_END_NEVER);
@@ -1987,8 +2024,8 @@ static void test_how_an_instance_ended(void)
     CHECK_STR(t.reason, "Completed");
     CHECK(m.finished(m.ud, &app, 2));
 
-    /* What a control plane tells its agents, and what an agent writes down,
-     * says as much: read back, each instance ended as it did. */
+    /* The control plane's messages and the agent's saved state contain the
+     * same information. Read back, each instance ended as before. */
     buf text = BUF_INIT;
     MUST_OK(podcache_save(pc, &text));
     podcache *again = fresh(false);
@@ -2004,15 +2041,15 @@ static void test_how_an_instance_ended(void)
         CHECK(m2.terminated(m2.ud, &app, 1, &t) == POD_END_KNOWN);
         CHECK_U64((uint64_t)t.exit_code, 1);
         CHECK(m2.terminated(m2.ud, &init, 0, &t) == POD_END_KNOWN);
-        /* A pod taken back may still be listed, with more to say. */
+        /* A recalled pod may still be listed with a newer status. */
         CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_NOT_YET);
         CHECK(m2.finished(m2.ud, &app, 2));
         CHECK(!m2.finished(m2.ud, &app, 3));
         podcache_free(again);
     }
 
-    /* Started again: the status counts the new instance, which runs, and
-     * says how the last one ended. */
+    /* The container is started again. The status counts the new, running
+     * instance, and says how the last one ended. */
     uint32_t gen = m.generation(m.ud);
     CHECK(podcache_put(
         pc, pod_text(&a, STATUS_POD("2", "\"containerStatuses\":[{\"name\":\"app\","
@@ -2024,8 +2061,8 @@ static void test_how_an_instance_ended(void)
     CHECK_U64((uint64_t)t.exit_code, 137);
     CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
     CHECK(m.terminated(m.ud, &app, 1, &t) == POD_END_NEVER);
-    /* An instance that is known to have ended writes no more, and nor does
-     * one before it; the one that runs does. */
+    /* An instance that is known to have ended writes no more, and neither
+     * does an earlier one. The running instance does write. */
     CHECK(m.finished(m.ud, &app, 2));
     CHECK(m.finished(m.ud, &app, 1));
     CHECK(!m.finished(m.ud, &app, 3));
@@ -2046,9 +2083,9 @@ static void test_how_an_instance_ended(void)
         podcache_free(again);
     }
 
-    /* It exits again and waits to be started: the status still counts that
-     * instance and names its container, and says how it ended as the last
-     * state. It writes no more. */
+    /* The container exits again and waits to be started. The status still
+     * counts that instance and names its container, and lastState says how it
+     * ended. It writes no more. */
 #define TERM_AT_FIVE_PAST                                                                         \
     "{\"exitCode\":143,\"signal\":15,\"reason\":\"Error\","                                       \
     "\"finishedAt\":\"2026-12-14T12:05:00Z\",\"containerID\":\"containerd://c3\"}"
@@ -2081,7 +2118,7 @@ static void test_how_an_instance_ended(void)
         podcache_free(again);
     }
 
-    /* The same status again changes nothing anybody memoises. */
+    /* The same status again does not change the generation. */
     gen = m.generation(m.ud);
     CHECK(podcache_put(
         pc, pod_text(&a, STATUS_POD("4", "\"containerStatuses\":[{\"name\":\"app\","
@@ -2091,9 +2128,10 @@ static void test_how_an_instance_ended(void)
                                          TERM_AT_FIVE_PAST "}}]"))));
     CHECK_U64(m.generation(m.ud), gen);
 
-    /* Waiting for a container the runtime has made and not started, or has
-     * none of: the last state is the instance before the one counted, whose
-     * container is another, and the one counted has not ended. */
+    /* The container waits, and the runtime has created it but not started
+     * it, or has not created it yet. lastState is the instance before the
+     * counted one, with another container ID, and the counted instance has
+     * not ended. */
     CHECK(podcache_put(
         pc, pod_text(&a, STATUS_POD("5", "\"containerStatuses\":[{\"name\":\"app\","
                                          "\"restartCount\":4,\"containerID\":"
@@ -2113,10 +2151,10 @@ static void test_how_an_instance_ended(void)
     CHECK(m.terminated(m.ud, &app, 4, &t) == POD_END_NOT_YET);
     CHECK(!m.finished(m.ud, &app, 4));
 
-    /* Terminated with nothing said of how, or at no time -- a container the
-     * runtime lost track of is reported so -- is an instance that writes no
-     * more, and one nothing is known of. A reason is a word: anything else
-     * in it is not passed on. */
+    /* A terminated state without an exit code, or without a time, means the
+     * instance writes no more, but nothing is known about how it ended. The
+     * runtime reports a container it lost track of this way. A reason must be
+     * a single word, and other characters in it are replaced with '_'. */
     CHECK(podcache_put(
         pc, pod_text(&a, STATUS_POD("7", "\"containerStatuses\":[{\"name\":\"app\","
                                          "\"restartCount\":4,\"state\":{\"terminated\":{}}},"
@@ -2144,8 +2182,8 @@ static void test_how_an_instance_ended(void)
     CHECK_U64((uint64_t)t.exit_code, 3);
     CHECK_STR(t.reason, "Not_A_Word");
 
-    /* A pod that has ended has said all it will, and so has one that is
-     * gone and kept for its files. */
+    /* A pod that has ended reports no further status, and neither does a pod
+     * that is deleted and kept for its files. */
     CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
                                         "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"8\"},"
                                         "\"status\":{\"phase\":\"Failed\",\"containerStatuses\":["
@@ -2165,12 +2203,13 @@ static void test_how_an_instance_ended(void)
     arena_free(&a);
 }
 
-/* A container the runtime has lost track of is reported as waiting with no
- * container named, and with the count and the last state the status had.
- * That last state is the counted instance's own where the container had
- * exited and waited to be started, and the one before's where it ran, and
- * the status does not say which: what is known of how the container's
- * instances ended stays as it is, and nothing is learnt from it. */
+/* Checks a container that the runtime has lost track of. Its status is
+ * waiting, without a container ID, and with the restart count and lastState
+ * it had before. That lastState describes the counted instance if the
+ * container had exited and was waiting, or the instance before it if the
+ * container was running. The status does not say which. So what the cache
+ * knows about how the instances ended stays unchanged, and nothing new is
+ * learned. */
 static void test_a_lost_container_says_nothing_new(void)
 {
     arena a;
@@ -2186,7 +2225,8 @@ static void test_a_lost_container_says_nothing_new(void)
     app.container    = (char *)"app";
     pod_termination t;
 
-    /* It had exited, and waited: the last state is instance 3's. */
+    /* The container had exited and was waiting, so lastState describes
+     * instance 3. */
     podcache *pc = fresh(false);
     CHECK(pc != nullptr);
     if (pc) {
@@ -2208,7 +2248,8 @@ static void test_a_lost_container_says_nothing_new(void)
         podcache_free(pc);
     }
 
-    /* Heard of like that first: of neither instance. */
+    /* If this lost status is the first one the cache receives, nothing is
+     * known about either instance. */
     pc = fresh(false);
     CHECK(pc != nullptr);
     if (pc) {
@@ -2228,11 +2269,12 @@ static void test_a_lost_container_says_nothing_new(void)
     arena_free(&a);
 }
 
-/* The annotation kept first can be changed, and a pod stored again is kept by
- * the new one: four short annotations stand ahead of "route", with room for
- * four. Storing it again changes what the cache holds, so the generation
- * moves and files resolve again. With no memory for the new name, the old one
- * stays and nothing changes. */
+/* Checks that the annotation kept first can be changed, and that a pod
+ * stored again keeps the new one. Here four short annotations sort before
+ * "route", and there is room for four. Storing the pod again changes what the
+ * cache holds, so the generation changes and files look up their metadata
+ * again. If there is no memory for the new name, the old name stays and
+ * nothing changes. */
 static void test_the_kept_annotation_can_change(void)
 {
     podcache_config cfg = { .max_labels_per_pod = 4, .max_pods = 16,
@@ -2260,10 +2302,11 @@ static void test_the_kept_annotation_can_change(void)
     CHECK(m.annotation(m.ud, &id, "route") == nullptr);
     uint32_t g1 = m.generation(m.ud);
 
-    /* The same name, or none twice, is no change. */
+    /* The same name, or no name twice, is not a change. */
     CHECK(podcache_keep_first(pc, "logagent.dev/sinks") == 0);
 
-    /* No memory is not "no change": whoever asked is told, and asks again. */
+    /* Out of memory is not the same as "no change". The caller gets an
+     * error and must call again. */
     if (memstat_can_fail()) {
         uint64_t failed = memstat_failed();
         memstat_fail_size(sizeof("route"));
@@ -2275,23 +2318,23 @@ static void test_the_kept_annotation_can_change(void)
 
     CHECK(podcache_keep_first(pc, "route") == 1);
     CHECK(podcache_keep_first(pc, "route") == 0);
-    /* Nothing held changes until the pod is stored again. */
+    /* The stored data does not change until the pod is stored again. */
     CHECK_U64(m.generation(m.ud), g1);
     CHECK(podcache_put(pc, v));
     CHECK(m.generation(m.ud) != g1);
     const char *route = m.annotation(m.ud, &id, "route");
     CHECK_STR(route ? route : "", "cheap");
 
-    /* Several, one a line: each is kept, where the pod has it. */
+    /* Several names, one per line. Each is kept if the pod has it. */
     CHECK(podcache_keep_first(pc, "logagent.dev/sinks\nabsent\nroute") == 1);
     CHECK(podcache_keep_first(pc, "logagent.dev/sinks\nabsent\nroute") == 0);
     CHECK(podcache_put(pc, v));
     route = m.annotation(m.ud, &id, "route");
     CHECK_STR(route ? route : "", "cheap");
     CHECK(m.annotation(m.ud, &id, "absent") == nullptr);
-    CHECK(m.annotation(m.ud, &id, "a/3") != nullptr); /* one kept, and three of the four */
+    CHECK(m.annotation(m.ud, &id, "a/3") != nullptr); /* route plus three of the four */
     CHECK(m.annotation(m.ud, &id, "a/4") == nullptr);
-    /* A line is a whole name: "rout" is not one of them. */
+    /* Each line is a whole name, so "rout" does not keep "route". */
     CHECK(podcache_keep_first(pc, "rout\nroute2") == 1);
     CHECK(podcache_put(pc, v));
     CHECK(m.annotation(m.ud, &id, "route") == nullptr);
@@ -2316,11 +2359,11 @@ static json_value *ns_obj(arena *a, const char *uid, const char *name, const cha
     return pod_text(a, text);
 }
 
-/* What the configuration reads by name is kept of a pod's labels as it is of
- * its annotations, and of its namespace's labels: a pod with more labels
- * than are kept -- a platform's, an operator's, each of them unremarkable --
- * still says the version its records carry, wherever that sorts. Four are
- * kept here; five stand ahead of each name. */
+/* Checks that labels the configuration reads by name are kept first, as for
+ * annotations, and also for namespace labels. A pod can have more labels
+ * than are kept, for example from a platform or an operator. The cache still
+ * keeps the version label that its records carry, wherever that label sorts.
+ * Here four are kept, and five sort before each name. */
 static void test_a_label_that_is_read_is_kept(void)
 {
     arena a;
@@ -2332,8 +2375,8 @@ static void test_a_label_that_is_read_is_kept(void)
         "\"namespaceLabels\":{" FIVE_AHEAD ",\"team\":\"payments\"}}";
     pod_identity id = id_of("prod", "api-0", UUID_A);
 
-    /* An agent's cache under a control plane: the pod says its namespace's
-     * labels itself. */
+    /* An agent's cache under a control plane. The pod object carries its
+     * namespace's labels. */
     podcache_config cfg = { .max_labels_per_pod = 4, .max_pods = 16,
                             .keep_first = "team\nversion" };
     podcache       *pc  = podcache_new(&cfg);
@@ -2351,7 +2394,7 @@ static void test_a_label_that_is_read_is_kept(void)
         podcache_free(pc);
     }
 
-    /* One that is told its namespaces: the namespace's own labels. */
+    /* A cache that receives namespaces reads the namespace's own labels. */
     cfg.namespaces = true;
     pc             = podcache_new(&cfg);
     CHECK(pc != nullptr);
@@ -2370,13 +2413,13 @@ static void test_a_label_that_is_read_is_kept(void)
     arena_free(&a);
 }
 
-/* No memory for what a pod says is not a pod that says nothing. A pod stored
- * with its labels lost to a failed allocation is one a label rule no longer
- * matches and one whose "ship nowhere" was never said: its lines are dropped
- * or shipped on the strength of nothing. So a pod is stored whole or not at
- * all -- not heard of yet, which everything that asks knows how to wait for,
- * or what it was before. Every allocation of a store is made to fail in
- * turn; a namespace's the same. */
+/* Checks that a pod is stored whole or not at all. Out of memory must not
+ * look like a pod without metadata. If a failed allocation lost a pod's
+ * labels, a label rule would no longer match it, and its "ship nowhere"
+ * annotation would be lost. Its lines would then be dropped or shipped for no
+ * reason. So a failed store leaves the pod unknown, which every caller knows
+ * how to wait for, or leaves its previous state. Each allocation of a store
+ * is made to fail in turn, and the same for a namespace. */
 static void test_a_pod_is_stored_whole_or_not_at_all(void)
 {
     if (!memstat_can_fail())
@@ -2413,7 +2456,7 @@ static void test_a_pod_is_stored_whole_or_not_at_all(void)
         pod_meta m;
         podcache_pod_meta(pc, &m);
 
-        /* A pod not heard of before. */
+        /* A pod that is not in the cache yet. */
         uint64_t failed = memstat_failed();
         memstat_fail_nth(k);
         bool stored = podcache_put(pc, one);
@@ -2443,8 +2486,8 @@ static void test_a_pod_is_stored_whole_or_not_at_all(void)
         if (new_done)
             CHECK(stored);
 
-        /* One that is known, saying something new: what it said or what it
-         * says, all of it. */
+        /* A known pod with a change. The cache has either all of the old
+         * data or all of the new data. */
         CHECK(podcache_put(pc, one));
         failed = memstat_failed();
         memstat_fail_nth(k);
@@ -2471,7 +2514,7 @@ static void test_a_pod_is_stored_whole_or_not_at_all(void)
     }
     CHECK(new_done && known_done);
 
-    /* A namespace: its labels, or not known. */
+    /* A namespace has all of its labels, or is unknown. */
     const json_value *ns1 = ns_obj(&a, UUID_B, "prod", "1", "{\"team\":\"payments\"}");
     const json_value *ns2 = ns_obj(&a, UUID_B, "prod", "2", "{\"team\":\"platform\"}");
     const json_value *bare = pod_text(
@@ -2539,9 +2582,10 @@ static void count_upserts(void *ud, podcache_op op, const pod_entry *e, const ch
     }
 }
 
-/* A pod has its namespace's labels: whichever of the two is heard of first,
- * and again when the namespace's change. A pod whose namespace has not been
- * heard of has none that are known, which is not the same as having none. */
+/* Checks that a pod has its namespace's labels, whichever of the two the
+ * cache receives first, and that they follow changes of the namespace. If
+ * the namespace has not been received, the pod's namespace labels are
+ * unknown. That is not the same as having no labels. */
 static void test_a_pod_has_its_namespaces_labels(void)
 {
     arena a;
@@ -2560,15 +2604,16 @@ static void test_a_pod_has_its_namespaces_labels(void)
     pod_identity db   = id_of("data", "db-0", UUID_B);
     pod_identity late = id_of("shop", "web-1", UUID_C);
 
-    /* The pod first: its namespace is not known yet. */
+    /* The pod comes first, so its namespace is not known yet. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "5", "{\"app\":\"web\"}", nullptr,
                                nullptr)));
     CHECK(m.known(m.ud, &web));
     CHECK(!m.namespace_known(m.ud, &web));
     CHECK(m.namespace_label(m.ud, &web, "team") == nullptr);
 
-    /* Then the namespace, in a list that is not complete yet: the pods wait
-     * for the whole of it, and are given theirs in one pass when it is. */
+    /* Then the namespace arrives, in a list that is not complete yet. The
+     * pods wait for the whole list, and get their namespace labels in one
+     * pass when it is complete. */
     g_upserts = 0;
     podcache_set_observer(pc, count_upserts, nullptr);
     uint32_t gen = m.generation(m.ud);
@@ -2579,7 +2624,7 @@ static void test_a_pod_has_its_namespaces_labels(void)
     CHECK_U64(g_upserts, 0);
     podcache_namespace_set_synced(pc);
     CHECK(podcache_namespace_synced(pc));
-    /* The pod has its labels, and that is a change. */
+    /* The pod now has the namespace labels, and that is a change. */
     CHECK(m.namespace_known(m.ud, &web));
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "store");
     CHECK_STR(m.namespace_label(m.ud, &web, "env"), "prod");
@@ -2589,7 +2634,8 @@ static void test_a_pod_has_its_namespaces_labels(void)
     CHECK_STR(g_upsert_uid, UUID_A);
     CHECK_U64(podcache_namespace_count(pc), 1);
 
-    /* The namespace first: a pod put after it has them from the start. */
+    /* When the namespace comes first, a pod put after it has the labels
+     * from the start. */
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "4", "{}")));
     CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "6", nullptr, nullptr, nullptr)));
     CHECK(m.namespace_known(m.ud, &db));
@@ -2597,21 +2643,22 @@ static void test_a_pod_has_its_namespaces_labels(void)
     CHECK(podcache_put(pc, pod(&a, UUID_C, "shop", "web-1", "7", nullptr, nullptr, nullptr)));
     CHECK_STR(m.namespace_label(m.ud, &late, "team"), "store");
 
-    /* Said again as it was -- a relist, a status -- nothing moves and nobody
-     * is told. */
+    /* The same namespace again, for example from a relist, changes nothing
+     * and does not call the observer. */
     gen       = m.generation(m.ud);
     g_upserts = 0;
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "8",
                                             "{\"team\":\"store\",\"env\":\"prod\"}")));
     CHECK_U64(m.generation(m.ud), gen);
     CHECK_U64(g_upserts, 0);
-    /* And a pod put again without a word of its namespace keeps them. */
+    /* A pod put again without namespace data keeps its namespace labels. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "9", "{\"app\":\"web2\"}", nullptr,
                                nullptr)));
     CHECK_STR(m.label(m.ud, &web, "app"), "web2");
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "store");
 
-    /* Relabelled: both of its pods, and only they, change. */
+    /* The namespace's labels change. Both of its pods change, and no other
+     * pod. */
     gen       = m.generation(m.ud);
     g_upserts = 0;
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "10", "{\"team\":\"retail\"}")));
@@ -2622,8 +2669,8 @@ static void test_a_pod_has_its_namespaces_labels(void)
     CHECK(m.generation(m.ud) != gen);
     CHECK_U64(g_upserts, 2);
 
-    /* A list without it: the namespace is gone from the table, and one
-     * newer than the list is not. Its pods keep what they had. */
+    /* A list without the namespace removes it from the table, unless the
+     * namespace is newer than the list. Its pods keep the labels they had. */
     podcache_namespace_mark_unseen(pc);
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-2", "data", "4", "{}")));
     podcache_namespace_sweep(pc, 9);
@@ -2633,13 +2680,15 @@ static void test_a_pod_has_its_namespaces_labels(void)
     podcache_namespace_sweep(pc, UINT64_MAX);
     CHECK_U64(podcache_namespace_count(pc), 1);
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
-    /* Deleted by its UID, and made again under its name. */
+    /* The namespace is deleted by its UID and created again with the same
+     * name. */
     podcache_namespace_remove(pc, "ns-2");
     CHECK_U64(podcache_namespace_count(pc), 0);
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-3", "data", "12", "{\"team\":\"dba\"}")));
     CHECK_STR(m.namespace_label(m.ud, &db, "team"), "dba");
 
-    /* Said complete again, as after every list: nothing to do. */
+    /* Marking the namespaces synced again, as after every list, does
+     * nothing. */
     gen       = m.generation(m.ud);
     g_upserts = 0;
     podcache_namespace_set_synced(pc);
@@ -2661,14 +2710,11 @@ static void write_ns_labels(void *ud, podcache_op op, const pod_entry *e, const 
     g_ns_written = podcache_write_namespace_labels(ud, e) == 0;
 }
 
-/* A cache that is not told the namespaces -- an agent's, behind a control
- * plane -- has a namespace's labels from the pod it is sent, and from what
- * it wrote down when it last ran. A pod that says nothing of them is one
- * whose are unknown: the control plane does not watch namespaces. */
-/* What the cache says of one pod is stamped: the stamp moves when that pod
- * changes, or its namespace's labels, or when it comes or goes, and stays
- * while other pods do. That is what lets what was made of one pod's
- * metadata outlive the changes of the rest of the node. */
+/* Checks the per-pod change stamp, pod_meta.changed. The stamp changes when
+ * the pod changes, when its namespace's labels change, or when the pod is
+ * added or removed. It stays the same when other pods change. So results
+ * computed from one pod's metadata stay valid while other pods on the node
+ * change. */
 static void test_a_pods_stamp_moves_with_that_pod(void)
 {
     arena a;
@@ -2700,14 +2746,16 @@ static void test_a_pods_stamp_moves_with_that_pod(void)
     CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "4", "{\"app\":\"db\"}", nullptr,
                                nullptr)));
 
-    /* Before the whole picture no pod is known, whatever is held of it, and
-     * the picture completing changes that: any change is this pod's. */
+    /* Before the cache is synced, no pod is known, whatever the cache holds.
+     * Syncing changes that, so any change before it counts as a change of
+     * this pod. */
     uint64_t w = m.changed(m.ud, &web);
     CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "5", "{\"app\":\"db2\"}", nullptr,
                                nullptr)));
     CHECK(m.changed(m.ud, &web) != w);
-    /* The pod itself the last to have changed before it: its stamp then is
-     * the cache's generation, and still not what was said before. */
+    /* If the pod itself was the last to change before syncing, its stamp is
+     * the cache's generation. The stamp still changes when the cache is
+     * synced. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "5", "{\"app\":\"web1\"}", nullptr,
                                nullptr)));
     w = m.changed(m.ud, &web);
@@ -2715,9 +2763,9 @@ static void test_a_pods_stamp_moves_with_that_pod(void)
     CHECK(m.known(m.ud, &web));
     CHECK(m.changed(m.ud, &web) != w);
 
-    /* Another pod changes: the generation moves, this pod's stamp does not.
-     * A pod that is not held, and one found by something other than its
-     * UID, have no stamp of their own to stand still. */
+    /* Another pod changes. The generation changes, and this pod's stamp does
+     * not. A pod that is not in the cache, and a pod found by something other
+     * than its UID, have no stamp of their own, so their stamp changes. */
     w              = m.changed(m.ud, &web);
     uint64_t d     = m.changed(m.ud, &db);
     uint64_t none  = m.changed(m.ud, &absent);
@@ -2731,33 +2779,34 @@ static void test_a_pods_stamp_moves_with_that_pod(void)
     CHECK(m.changed(m.ud, &absent) != none);
     CHECK(m.changed(m.ud, &etcd) != named);
 
-    /* Said again as it was, nothing moves. */
+    /* The same pod again changes nothing. */
     d = m.changed(m.ud, &db);
     CHECK(podcache_put(pc, pod(&a, UUID_B, "data", "db-0", "7", "{\"app\":\"db3\"}", nullptr,
                                nullptr)));
     CHECK_U64(m.changed(m.ud, &db), d);
 
-    /* Its own labels. */
+    /* A change to the pod's own labels. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "shop", "web-0", "8", "{\"app\":\"web2\"}", nullptr,
                                nullptr)));
     CHECK(m.changed(m.ud, &web) != w);
     CHECK_U64(m.changed(m.ud, &db), d);
 
-    /* Its namespace's: the pods of that namespace, and only they. */
+    /* A change to its namespace's labels changes the stamps of that
+     * namespace's pods, and no others. */
     w = m.changed(m.ud, &web);
     CHECK(podcache_namespace_put(pc, ns_obj(&a, "ns-1", "shop", "9", "{\"team\":\"retail\"}")));
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
     CHECK(m.changed(m.ud, &web) != w);
     CHECK_U64(m.changed(m.ud, &db), d);
 
-    /* A pod that arrives is a change of what was said of it before. */
+    /* A pod that is added changes its stamp. */
     none = m.changed(m.ud, &absent);
     w    = m.changed(m.ud, &web);
     CHECK(podcache_put(pc, pod(&a, UUID_C, "shop", "web-9", "10", nullptr, nullptr, nullptr)));
     CHECK(m.changed(m.ud, &absent) != none);
     CHECK_U64(m.changed(m.ud, &web), w);
 
-    /* And one that goes. */
+    /* So does a pod that is removed. */
     podcache_remove(pc, UUID_A);
     CHECK(!m.known(m.ud, &web));
     CHECK(m.changed(m.ud, &web) != w);
@@ -2767,6 +2816,12 @@ static void test_a_pods_stamp_moves_with_that_pod(void)
     arena_free(&a);
 }
 
+/* Checks that namespace labels travel with the pod. A cache that does not
+ * receive namespaces, such as an agent's behind a control plane, gets a
+ * namespace's labels from the pod objects it receives, and from the state it
+ * saved in its last run. A pod object without namespace labels means that
+ * they are unknown, for example because the control plane does not watch
+ * namespaces. */
 static void test_namespace_labels_travel_with_the_pod(void)
 {
     arena a;
@@ -2782,7 +2837,7 @@ static void test_namespace_labels_travel_with_the_pod(void)
         arena_free(&a);
         return;
     }
-    /* A cache that is told none has nothing to wait for. */
+    /* A cache that does not receive namespaces has nothing to wait for. */
     CHECK(podcache_namespace_synced(agent));
     CHECK(!podcache_namespace_put(agent, ns_obj(&a, "ns-1", "shop", "3", "{}")));
 
@@ -2796,7 +2851,7 @@ static void test_namespace_labels_travel_with_the_pod(void)
     CHECK(podcache_put(cp, pod(&a, UUID_B, "other", "x-0", "6", nullptr, nullptr, nullptr)));
     podcache_set_observer(cp, nullptr, nullptr);
 
-    /* What the control plane writes of each, as an agent reads it. */
+    /* The control plane's output for each pod, as an agent reads it. */
     podcache_set_synced(agent, true);
     pod_meta m;
     podcache_pod_meta(agent, &m);
@@ -2812,13 +2867,13 @@ static void test_namespace_labels_travel_with_the_pod(void)
     CHECK(podcache_put(agent, pod_text(&a, frame)));
     CHECK(m.namespace_known(m.ud, &web));
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "st\"ore");
-    CHECK_U64(none.len, 0); /* its namespace is not known: nothing is said */
+    CHECK_U64(none.len, 0); /* namespace unknown, nothing written */
     CHECK(podcache_put(agent, pod(&a, UUID_B, "other", "x-0", "6", nullptr, nullptr, nullptr)));
     CHECK(m.known(m.ud, &x));
     CHECK(!m.namespace_known(m.ud, &x));
 
-    /* The same pod again with other labels of its namespace, at the version
-     * it had: the pod did not change, what it is sent with did. */
+    /* The same pod again, at the same version, with other namespace labels.
+     * The pod did not change, but its namespace labels did. */
     uint32_t gen = m.generation(m.ud);
     CHECK(podcache_put(agent,
                        pod_text(&a, "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"shop\","
@@ -2826,7 +2881,7 @@ static void test_namespace_labels_travel_with_the_pod(void)
                                     "\"namespaceLabels\":{\"team\":\"retail\"}}")));
     CHECK_STR(m.namespace_label(m.ud, &web, "team"), "retail");
     CHECK(m.generation(m.ud) != gen);
-    /* And without them: they are not known any more. */
+    /* Without namespace labels, they are no longer known. */
     CHECK(podcache_put(agent, pod(&a, UUID_A, "shop", "web-0", "5", nullptr, nullptr, nullptr)));
     CHECK(!m.namespace_known(m.ud, &web));
     CHECK(podcache_put(agent,
@@ -2834,8 +2889,8 @@ static void test_namespace_labels_travel_with_the_pod(void)
                                     "\"name\":\"web-0\",\"resourceVersion\":\"5\"},"
                                     "\"namespaceLabels\":{\"team\":\"retail\"}}")));
 
-    /* Written down and taken back, by an agent and by one that is told the
-     * namespaces itself and has not been yet. */
+    /* Save and recall, by an agent, and by a cache that receives namespaces
+     * itself but has not received them yet. */
     buf saved = BUF_INIT;
     CHECK(podcache_save(agent, &saved) == 0);
     podcache_set_in_use(back, files_read, nullptr);
@@ -2856,14 +2911,15 @@ static void test_namespace_labels_travel_with_the_pod(void)
         podcache_set_synced(direct, true);
         pod_meta md;
         podcache_pod_meta(direct, &md);
-        /* Listed by the apiserver, which says nothing of namespaces: what
-         * was written down stands until the namespace itself is heard. */
+        /* The pod is listed by the apiserver, which sends no namespace
+         * labels. The saved labels stay until the namespace itself is
+         * received. */
         CHECK(podcache_put(direct, pod(&a, UUID_A, "shop", "web-0", "9", nullptr, nullptr,
                                        nullptr)));
         CHECK(md.namespace_known(md.ud, &web));
         CHECK_STR(md.namespace_label(md.ud, &web, "team"), "retail");
-        /* The namespace as it was written down: the pod gives up its own
-         * copy for the namespace's, and nothing has changed. */
+        /* The namespace arrives with the saved labels. The pod switches from
+         * its own copy to the namespace's labels, and nothing changes. */
         uint32_t dgen = md.generation(md.ud);
         CHECK(podcache_namespace_put(direct, ns_obj(&a, "ns-1", "shop", "11",
                                                     "{\"team\":\"retail\"}")));

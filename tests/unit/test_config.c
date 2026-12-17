@@ -15,8 +15,8 @@ static config *load(const char *text)
     return config_parse(text, strlen(text), g_err, sizeof(g_err));
 }
 
-/* Asserts that a document is rejected and that the message mentions `hint`,
- * because an error nobody can act on is barely better than no error. */
+/* Asserts that a document is refused and that the error mentions `hint`,
+ * because an error that users cannot act on is little better than none. */
 static void reject(const char *text, const char *hint)
 {
     config *c = load(text);
@@ -30,11 +30,11 @@ static void reject(const char *text, const char *hint)
         test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
 }
 
-/* An agent told to take its pods from a control plane and not told where it
- * is has nowhere to subscribe: refused when the document is read, by the
- * configuration check and the reload alike. Taken, every agent started
- * without pod metadata, with the documents it remembered in force for good
- * -- and the check said ok. Turned off, the source asks for nothing. */
+/* Checks that source: control_plane without a control_plane.endpoint is
+ * refused when the document is read, so the configuration check and a
+ * reload refuse it too. If it were accepted, every agent would start without
+ * pod metadata and keep its saved documents active for good, and the check
+ * would still pass. With enrichment off, no endpoint is needed. */
 static void test_a_control_plane_source_needs_an_endpoint(void)
 {
     reject("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n",
@@ -51,10 +51,11 @@ static void test_a_control_plane_source_needs_an_endpoint(void)
     config_free(ok);
 }
 
-/* Credentials in a sink's url are refused when the document is read, and the
- * refusal does not repeat them: the url goes into the agent's log, which is
- * read by more people than a password is meant for. An @ after the host is
- * part of a path and not refused, and neither is an IPv6 literal. */
+/* Checks that credentials in a sink url are refused when the document is
+ * read, and that the error does not repeat them. The url goes into the
+ * agent's log, and more people read that log than should see a password. An
+ * @ after the host is part of the path and is accepted, and so is an IPv6
+ * literal. */
 static void test_url_credentials(void)
 {
     static const char *const REFUSED[] = {
@@ -81,16 +82,18 @@ static void test_url_credentials(void)
     config_free(c);
 }
 
-/* Settings the runtime cannot act on the way they read: a sink the pod
- * annotation could never name, a backoff that runs backwards, a keepalive the
- * agents give up on before it fires, a tenant that is two headers. */
+/* Checks that settings the agent cannot apply as written are refused: a sink
+ * name the pod annotation cannot name, a backoff whose minimum is above its
+ * maximum, a keepalive so long that agents give up on the connection before
+ * it fires, and a tenant that would become two headers. */
 static void test_settings_the_runtime_cannot_honour(void)
 {
     reject("sinks:\n  - {name: none, type: stdout}\nroutes:\n  - {match: {}, sinks: [none]}\n",
            "none");
     reject("sinks:\n  - {name: \"a,b\", type: stdout}\nroutes:\n  - {match: {}, sinks: [\"a,b\"]}\n",
            "letters, digits");
-    /* What a name would do written unquoted into a flow list, or on a line. */
+    /* Names that would change meaning when written unquoted in a flow list
+     * or on a line. */
     reject("sinks:\n  - {name: \"s3]\\n  - match: {}\", type: stdout}\n", "letters, digits");
     reject("sinks:\n  - {name: \"a: b\", type: stdout}\n", "letters, digits");
     reject("sinks:\n  - {name: \"a #b\", type: stdout}\n", "letters, digits");
@@ -108,8 +111,8 @@ static void test_settings_the_runtime_cannot_honour(void)
            "tenant: \"a\\r\\nb\"}\nroutes:\n  - {match: {}, sinks: [l]}\n",
            "tenant");
 
-    /* What is kept of deleted files: a gigabyte unless said, none at all
-     * when said so. */
+    /* input.max_deleted_bytes, the bytes kept of deleted files: 1 GiB by
+     * default, and none when set to 0. */
     config *c = load("input: { max_deleted_bytes: 64KB }\n");
     CHECK(c != nullptr);
     if (c) {
@@ -129,7 +132,8 @@ static void test_settings_the_runtime_cannot_honour(void)
         config_free(c);
     }
 
-    /* JSON parsing reaches as far as a line may be. */
+    /* JSON parsing covers the whole line: json.max_line_bytes follows
+     * input.max_line_bytes. */
     c = load("input: { max_line_bytes: 512KB, max_record_bytes: 1MB }\n");
     CHECK(c != nullptr);
     if (c) {
@@ -137,8 +141,9 @@ static void test_settings_the_runtime_cannot_honour(void)
         config_free(c);
     }
 
-    /* lift_nulls is baked into every sink at construction, so a reload that
-     * flips it is refused by name rather than half applied. */
+    /* lift_nulls is fixed in every sink when the sink is built. A reload that
+     * changes it is refused and the error names it, so that it is not half
+     * applied. */
     config *base = load("parse: { json: { lift_nulls: false } }\n"
                         "sinks:\n  - {name: out, type: stdout}\nroutes:\n  - {match: {}, sinks: [out]}\n");
     config *next = load("parse: { json: { lift_nulls: true } }\n"
@@ -152,7 +157,7 @@ static void test_settings_the_runtime_cannot_honour(void)
     config_free(base);
     config_free(next);
 
-    /* Every control_plane.* setting is startup-only, this one included. */
+    /* Every control_plane.* setting is startup-only, including this one. */
     base = load("control_plane: { restart_when_stale: 15m }\n");
     next = load("control_plane: { restart_when_stale: 30m }\n");
     CHECK(base != nullptr && next != nullptr);
@@ -165,8 +170,8 @@ static void test_settings_the_runtime_cannot_honour(void)
     config_free(next);
 }
 
-/* Routes take a message glob; anything that decides about a whole file
- * refuses it, expression form included. */
+/* Checks that routes accept a message glob, and that filters refuse it, in
+ * expression form too, because filters decide for a whole file. */
 static void test_message_condition_binding(void)
 {
     config *c = load("routes:\n"
@@ -191,8 +196,8 @@ static void test_defaults(void)
 
     CHECK_STR(c->input.pods_dir, "/var/log/pods");
     CHECK(c->input.start_at_end);
-    /* The key lists' index is made with the configuration, or every line
-     * parsed against it pays for making it again. */
+    /* The index of the JSON key lists is built with the configuration, so
+     * that parsing a line does not build it again. */
     CHECK(c->json.indexed);
     CHECK((c->json.message_first & (1u << ('m' & 31u))) != 0);
     CHECK(!c->input.collect_self);
@@ -203,9 +208,9 @@ static void test_defaults(void)
     CHECK(c->json.enabled);
     CHECK(c->multiline.dflt.mode == ML_NONE);
 
-    /* JSON parsing reaches as far as a line may be, with no file as with one
-     * that sets nothing: an agent started without a configuration parses
-     * the lines one started with an empty file does. */
+    /* json.max_line_bytes equals input.max_line_bytes, with no file and with
+     * a file that sets nothing. An agent started without a configuration
+     * parses the same lines as one started with an empty file. */
     CHECK_U64(c->json.max_line_bytes, c->input.max_line_bytes);
     config *unset = load("# nothing set\n");
     CHECK(unset != nullptr);
@@ -215,7 +220,8 @@ static void test_defaults(void)
         config_free(unset);
     }
 
-    /* One stdout sink and a catch-all route: a working agent with no file. */
+    /* One stdout sink and a catch-all route, so the agent works without a
+     * file. */
     CHECK_U64(c->sink_count, 1);
     CHECK_STR(c->sinks[0].name, "stdout");
     CHECK_U64(c->routes.count, 1);
@@ -227,7 +233,7 @@ static void test_defaults(void)
     config_free(c);
 }
 
-/* An empty document is a valid one: it means "the defaults". */
+/* Checks that an empty document is valid and means the defaults. */
 static void test_empty_document(void)
 {
     config *c = load("# nothing here\n");
@@ -238,9 +244,7 @@ static void test_empty_document(void)
     }
 }
 
-/* What a reload makes of a file: one of nothing but blanks is refused, as a
- * writer caught between truncating and writing leaves it; a comment and
- * nothing else is the built-in defaults, as at startup. */
+/* Writes `text` to a temporary file and loads it as a reload does. */
 static config *reload_from(const char *text)
 {
     char tmpl[] = "/tmp/logagent-test-config-XXXXXX";
@@ -257,6 +261,9 @@ static config *reload_from(const char *text)
     return c;
 }
 
+/* Checks that a reload refuses a file of only blanks, which is what a writer
+ * leaves between truncating and writing. A file with only a comment gives the
+ * built-in defaults, as at startup. */
 static void test_reload_refuses_blanks(void)
 {
     static const char *const blank[] = { "", "\n", "  \n\t\r\n" };
@@ -302,7 +309,7 @@ static void test_partial_override(void)
     CHECK_U64(c->input.max_open_files, 512);
     CHECK_U64(c->input.read_interval_ms, 100);
     /* One file may have a whole batch unacknowledged, or it could never
-     * fill one. */
+     * fill a batch. */
     CHECK(c->input.inflight_per_file >= c->sinks[0].batch_entries);
     CHECK_U64(c->sink_count, 1);
 
@@ -364,7 +371,7 @@ static void test_filters(void)
     CHECK_U64(f->exclude_count, 2);
     CHECK_STR(f->include[0].namespace_, "prod-*");
 
-    /* "key=value" splits; a bare key tests presence. */
+    /* "key=value" is split into key and value. A bare key tests presence. */
     CHECK_STR(f->include[1].label.key, "logging");
     CHECK_STR(f->include[1].label.value, "enabled");
     CHECK_STR(f->exclude[1].annotation.key, "logagent.dev/exclude");
@@ -401,7 +408,7 @@ static void test_multiline(void)
                         .container = (char *)"py" };
     const multiline_rule *r = config_multiline_for(c, &py);
     CHECK(r->mode == ML_PYTHON);
-    /* Overrides inherit the guard rails they do not restate. */
+    /* A rule inherits the limits it does not set. */
     CHECK_U64(r->flush_timeout_ms, 2000);
     CHECK_U64(r->max_lines, 200);
 
@@ -440,7 +447,7 @@ static void test_json_parse_section(void)
     CHECK_STR(c->json.severity_keys[0], "lvl");
     CHECK_U64(c->json.time_key_count, 1);
     CHECK_STR(c->json.message_keys[0], "text");
-    /* Indexed for the list as configured, not for the defaults it replaced. */
+    /* The index is built for the configured list, not for the default list. */
     CHECK(c->json.indexed);
     CHECK(c->json.message_first == (1u << ('t' & 31u)));
     CHECK_U64(c->json.max_fields, 8);
@@ -449,8 +456,8 @@ static void test_json_parse_section(void)
     config_free(c);
 }
 
-/* A misspelled setting has to be an error. Silently ignoring it is the
- * configuration bug that takes longest to find. */
+/* Checks that a misspelled setting is an error. A silently ignored typo is
+ * the configuration bug that takes longest to find. */
 static void test_unknown_keys(void)
 {
     reject("inputt:\n  pods_dir: /x\n", "inputt");
@@ -471,9 +478,9 @@ static void test_type_errors(void)
     reject("input:\n  include: {}\n", "must be a list");
 }
 
-/* input.read_interval: off at zero, and held to a second, past which what it
- * holds back is the kernel's event queue for longer than that queue is deep
- * on a busy node. */
+/* Checks input.read_interval: 0 turns it off, and the maximum is 1 s. A longer
+ * interval would delay the kernel's event queue for longer than that queue
+ * can hold on a busy node. */
 static void test_read_interval(void)
 {
     config *off = load("input: { pods_dir: /a, read_interval: 0 }\n");
@@ -497,7 +504,7 @@ static void test_read_interval(void)
     reject("input:\n  read_interval: 2s\n", "between");
     reject("input:\n  read_interval: often\n", "duration");
 
-    /* And it is one of the settings a reload applies. */
+    /* A reload applies it. */
     config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
     config *next = load("input: { pods_dir: /a, read_interval: 100ms }\ncheckpoint: { path: /p }\n");
     CHECK(base != nullptr && next != nullptr);
@@ -511,9 +518,9 @@ static void test_read_interval(void)
         config_free(next);
 }
 
-/* enrich.kubernetes.max_pods said as the default it already was is no
- * change, and a reload that writes it out is applied; a different number is
- * one a restart applies, and is refused. */
+/* Checks that setting enrich.kubernetes.max_pods to its default value is no
+ * change, so a reload that writes it out is accepted. A different value needs
+ * a restart, so a reload refuses it. */
 static void test_max_pods_said_as_its_default_reloads(void)
 {
     config *unsaid = load("input: { pods_dir: /a }\n");
@@ -542,8 +549,10 @@ static void test_max_pods_said_as_its_default_reloads(void)
     "sinks:\n  - { name: l, type: loki, url: \"http://h:3100/loki/api/v1/push\"" extra " }\n" \
     "routes:\n  - { match: {}, sinks: [l] }\n"
 
-/* A reload from cur to next is accepted, and makes their first sink anew for
- * `setting` -- what config_sink_same() names -- or, for nullptr, keeps it. */
+/* Checks that a reload from cur to next is accepted. With `setting` given,
+ * the reload must replace the first sink, and config_sink_same() must name
+ * `setting` as the change. With nullptr, the reload must keep the first
+ * sink. */
 static void check_sink_change(const config *cur, const config *next, const char *setting,
                               const char *file, int line)
 {
@@ -563,9 +572,10 @@ static void check_sink_change(const config *cur, const config *next, const char 
 #define CHECK_SINK_CHANGE(cur, next, setting) \
     check_sink_change(cur, next, setting, __FILE__, __LINE__)
 
-/* How many batches a sink may have sent and not had answered: one unless it
- * is told otherwise, at most sixteen, not something a stdout sink has, and
- * not something a reload can change -- the lanes are made from it. */
+/* Checks batches_in_flight, the number of batches a sink may have sent
+ * without a response yet. It is 1 by default and at most 16, and a stdout
+ * sink has no such setting. A reload that changes it replaces the sink,
+ * because the sink's lanes are built from it. */
 static void test_batches_in_flight(void)
 {
     config *one = load(LOKI_SINK(""));
@@ -590,7 +600,7 @@ static void test_batches_in_flight(void)
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "a stdout sink has no batches");
 
-    /* The sink nobody configured has one as well. */
+    /* The built-in default sink has 1 as well. */
     config *none = load("input: { pods_dir: /a }\n");
     CHECK(none != nullptr);
     if (none) {
@@ -598,8 +608,8 @@ static void test_batches_in_flight(void)
         config_free(none);
     }
 
-    /* The lanes are made from it, so a reload that changes it makes the
-     * sink anew. */
+    /* The lanes are built from it, so a reload that changes it replaces the
+     * sink. */
     config *base = load(LOKI_SINK(", batches_in_flight: 2"));
     config *next = load(LOKI_SINK(", batches_in_flight: 3"));
     CHECK(base != nullptr && next != nullptr);
@@ -611,9 +621,9 @@ static void test_batches_in_flight(void)
         config_free(next);
 }
 
-/* What one file may have in flight, when the file does not say: what the
- * sink that can carry most has room for, and never less than a thousand and
- * twenty-four. Said, it is what was said. */
+/* Checks the default of input.inflight_per_file, the records one file may
+ * have in flight. It is the largest batch_entries * batches_in_flight of all
+ * sinks, and at least 1024. A value set in the file is used as is. */
 static void test_inflight_follows_the_sinks(void)
 {
     static const struct {
@@ -626,9 +636,9 @@ static void test_inflight_follows_the_sinks(void)
         { LOKI_SINK(", batches_in_flight: 4"), 4000 },
         { LOKI_SINK(", batch_entries: 5000"), 5000 },
         { LOKI_SINK(", batch_entries: 500, batches_in_flight: 8"), 4000 },
-        /* No further than the setting itself goes. */
+        /* No more than the setting's own maximum, 65536. */
         { LOKI_SINK(", batch_entries: 100000, batches_in_flight: 16"), 65536 },
-        /* The one that carries most, of several. */
+        /* With several sinks, the one that carries the most decides. */
         { "sinks:\n"
           "  - { name: a, type: loki, url: \"http://h:3100/loki/api/v1/push\" }\n"
           "  - { name: b, type: loki, url: \"http://h:3100/loki/api/v1/push\","
@@ -649,9 +659,10 @@ static void test_inflight_follows_the_sinks(void)
     reject("input: { inflight_per_file: 4 }\n", "between");
     reject("input: { inflight_per_file: 70000 }\n", "between");
 
-    /* A reload applies it, to every file, whether it moved because it was
-     * set, or unset, or because the sink it follows changed -- and that
-     * sink is made anew, for the setting somebody touched. */
+    /* A reload applies the new value to every file, whether it changed
+     * because it was set, because it was unset, or because the sink it
+     * follows changed. In the last case the sink is replaced, and the change
+     * is named after the sink setting that was edited. */
     static const struct {
         const char *cur, *next, *changed;
         uint32_t    want;
@@ -674,7 +685,8 @@ static void test_inflight_follows_the_sinks(void)
         if (next)
             config_free(next);
     }
-    /* Said in so many words what it would have been anyway: nothing moved. */
+    /* Setting it to the value it has anyway is no change, so the reload is
+     * accepted. */
     config *unsaid = load(LOKI_SINK(""));
     config *said   = load("input: { inflight_per_file: 1024 }\n" LOKI_SINK(""));
     CHECK(unsaid != nullptr && said != nullptr);
@@ -688,9 +700,9 @@ static void test_inflight_follows_the_sinks(void)
         config_free(said);
 }
 
-/* How deep a sink's queue is, when nothing says: one of its batches -- a
- * queue of n slots holds n - 1 records, so one more than the batch. Said,
- * for every sink or for one, it is what was said. */
+/* Checks the default of queue_records, a sink's queue depth. It is one batch
+ * plus one, because a queue of n slots holds n - 1 records, and at least 16.
+ * buffer.max_records sets it for every sink, and queue_records for one. */
 static void test_queue_follows_the_batch(void)
 {
     static const struct {
@@ -701,7 +713,7 @@ static void test_queue_follows_the_batch(void)
         { LOKI_SINK(""), 1001 },
         { LOKI_SINK(", batch_entries: 5000"), 5001 },
         { LOKI_SINK(", batch_entries: 4"), 16 },
-        /* Batches in flight are the lanes' to hold, not the queue's. */
+        /* The lanes hold the batches in flight, not the queue. */
         { LOKI_SINK(", batches_in_flight: 4"), 1001 },
         { "buffer: { max_records: 8192 }\n" LOKI_SINK(""), 8192 },
         { "buffer: { max_records: 8192 }\n" LOKI_SINK(", batch_entries: 5000"), 8192 },
@@ -718,7 +730,8 @@ static void test_queue_follows_the_batch(void)
         config_free(c);
     }
 
-    /* And in bytes, which is what bounds a queue of long lines. */
+    /* queue_bytes defaults the same way, from batch_bytes. It is what limits
+     * a queue of long lines. */
     static const struct {
         const char *text;
         uint64_t    want;
@@ -731,18 +744,19 @@ static void test_queue_follows_the_batch(void)
         { "buffer: { max_bytes: 32MB }\n", 32u << 20 },
         { "buffer: { max_bytes: 32MB }\n" LOKI_SINK(", queue_bytes: 2MB"), 2u << 20 },
         { LOKI_SINK(", queue_bytes: 2MB, batch_bytes: 256KB"), 2u << 20 },
-        /* A queue somebody deepened is not cut back to a batch's bytes. */
+        /* A queue set deeper than one batch gets 16 MiB, not one batch's
+         * bytes. */
         { "buffer: { max_records: 32768 }\n" LOKI_SINK(""), 16u << 20 },
         { "buffer: { max_records: 32768 }\n", 16u << 20 },
         { LOKI_SINK(", queue_records: 32768, batch_bytes: 256KB"), 16u << 20 },
-        /* Nor given fewer bytes than one of its batches is. */
+        /* It never gets fewer bytes than one batch. */
         { LOKI_SINK(", queue_records: 65536, batch_bytes: 32MB"), 32u << 20 },
-        /* One made no deeper than a batch has not been deepened. */
+        /* A queue set no deeper than one batch keeps one batch's bytes. */
         { LOKI_SINK(", queue_records: 256"), 1u << 20 },
         { LOKI_SINK(", queue_records: 1001"), 1u << 20 },
 #if LOGAGENT_HAVE_TLS
-        /* Cloud Logging takes four and a half megabytes of batch, whatever
-         * it is told. */
+        /* A Cloud Logging batch is at most 4.5 MiB, whatever batch_bytes
+         * says. */
         { "sinks:\n  - { name: g, type: cloud_logging, batch_bytes: 32MB }\n"
           "routes:\n  - { match: {}, sinks: [g] }\n",
           CLOUD_LOGGING_MAX_REQUEST / 2 },
@@ -758,9 +772,9 @@ static void test_queue_follows_the_batch(void)
     }
 
 #if LOGAGENT_HAVE_TLS
-    /* What a batch is, for a destination with a limit of its own: a Cloud
-     * Logging sink told five thousand entries sends a thousand, and its
-     * queue, and what a file may have in flight for it, are sized for that. */
+    /* sink_batch_entries() applies the destination's own limit. A Cloud
+     * Logging sink set to 5000 entries sends 1000. Its queue and the per-file
+     * in-flight limit are sized for 1000. */
     config *g = load("sinks:\n  - { name: g, type: cloud_logging, batch_entries: 5000,"
                      " batches_in_flight: 4 }\n"
                      "routes:\n  - { match: {}, sinks: [g] }\n");
@@ -781,8 +795,8 @@ static void test_queue_follows_the_batch(void)
         config_free(l);
     }
 
-    /* Saying the depth it would have had anyway changes nothing, and a
-     * reload that does so goes through. */
+    /* Setting queue_records to its default value is no change, so the
+     * reload is accepted. */
     config *unsaid = load(LOKI_SINK(""));
     config *said   = load(LOKI_SINK(", queue_records: 1001"));
     CHECK(unsaid != nullptr && said != nullptr);
@@ -795,9 +809,9 @@ static void test_queue_follows_the_batch(void)
     if (said)
         config_free(said);
 
-    /* An agent started with no file at all, and then given one: its sink is
-     * made anew for what the file says, not for an allowance the file never
-     * mentions. */
+    /* An agent started with no file and then given one replaces its sink.
+     * The change is named after the setting in the file, not after a derived
+     * value the file does not mention. */
     config *none = config_defaults();
     config *file = load("sinks:\n  - { name: stdout, type: stdout, batch_entries: 2000 }\n"
                         "routes:\n  - { match: {}, sinks: [stdout] }\n");
@@ -809,9 +823,9 @@ static void test_queue_follows_the_batch(void)
     if (file)
         config_free(file);
 
-    /* A reload that changes the batch makes the sink anew for the batch, not
-     * for the queue that moved with it; one that changes the queue, for the
-     * queue. */
+    /* A reload that changes the batch names the batch setting as the change,
+     * not the queue that follows it. A reload that changes the queue names
+     * the queue setting. */
     static const struct {
         const char *cur, *next, *changed;
     } reloads[] = {
@@ -848,13 +862,13 @@ static void test_sink_and_route_errors(void)
     reject("sinks:\n  - { name: a, type: stdout }\n  - { name: a, type: stdout }\n",
            "two sinks are named");
 #if LOGAGENT_HAVE_TLS
-    /* A promoted field cannot land on a label this sink already writes. The
-     * entry labels carry the workload and what the agent had to do to the
-     * entry, and label_fields promotes a lifted field in beside them: two of
-     * the same name is a duplicate JSON key one way and a protobuf map entry
-     * that silently wins the other. `app` was already refused, but only
-     * because the default `labels` contains it -- which is a rule about Loki's
-     * stream labels and would stop applying the moment somebody set `labels`. */
+    /* A promoted field cannot use the name of a label this sink already
+     * writes. The entry labels hold the workload and what the agent did to
+     * the entry, and label_fields adds lifted fields next to them. A
+     * duplicate name is a duplicate JSON key over REST, and over gRPC a
+     * protobuf map entry where one value silently wins. The test sets
+     * `labels`, so that `app` is refused by this check and not by the Loki
+     * rule about the default `labels`. */
     static const char *const GCP_TAKEN[] = { "app", "instance", "component",
                                              "truncated", "reassembled", "joined_lines" };
     for (size_t i = 0; i < _Countof(GCP_TAKEN); i++) {
@@ -867,7 +881,7 @@ static void test_sink_and_route_errors(void)
         reject(text, "already writes");
     }
 
-    /* And an ordinary one still goes through. */
+    /* An ordinary field name is accepted. */
     config *ok = load("sinks:\n  - { name: gcp, type: cloud_logging,"
                       " label_fields: [response_code, tenant] }\n"
                       "routes:\n  - { match: {}, sinks: [gcp] }\n");
@@ -885,13 +899,12 @@ static void test_sink_and_route_errors(void)
     reject("routes:\n  - { match: {}, sinks: [] }\n", "empty");
 }
 
-/* The Loki sink has settings the stdout sink does not, and getting one of
- * them wrong should be a startup error rather than a stream that quietly
- * lands somewhere unexpected. */
+/* Checks the Loki sink settings. A wrong setting must be a startup error,
+ * not a stream that silently ends up somewhere unexpected. */
 static void test_loki_sink(void)
 {
     reject("sinks:\n  - { name: a, type: loki }\n", "needs a url");
-    /* A url the sink could not read is refused by -t, not found at startup. */
+    /* A url the sink cannot parse is refused by -t, not found at startup. */
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x:notaport/\" }\n",
            "not one this agent can use");
     reject("sinks:\n  - { name: a, type: loki, url: \"loki:3100/loki/api/v1/push\" }\n",
@@ -901,9 +914,9 @@ static void test_loki_sink(void)
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [] }\n",
            "at least one stream label");
 
-    /* The push ceiling follows Loki's own message limit, so it is a setting
-     * with bounds rather than a constant: a ceiling below one record is a sink
-     * that drops everything, and one past a gigabyte is a typo. */
+    /* max_push_bytes follows Loki's own message limit, so it is a setting
+     * with bounds, not a constant. Below one record the sink would drop
+     * everything, and above 1 GB the value is a typo. */
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", max_push_bytes: 1KB }\n",
            "max_push_bytes");
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", max_push_bytes: 2GB }\n",
@@ -930,20 +943,20 @@ static void test_loki_sink(void)
     CHECK_U64(c->sinks[0].labels, SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER);
     config_free(c);
 
-    /* Unset, it sits under Loki's default limit of 4 MiB. */
+    /* The default, 3 MiB, is below Loki's default limit of 4 MiB. */
     c = load("sinks:\n"
              "  - { name: loki, type: loki, url: \"http://x\" }\n"
              "routes:\n  - { match: {}, sinks: [loki] }\n");
     CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->sinks[0].max_push_bytes, 3u << 20);
-        /* Unset, the clients' own CONN_IDLE_TIMEOUT_MS. */
+        /* 0 when not set, which means the client's CONN_IDLE_TIMEOUT_MS. */
         CHECK_U64(c->sinks[0].idle_timeout_ms, 0);
         config_free(c);
     }
 
-    /* How long a connection may go unused: from a tenth of a second, which
-     * is a tick or two of the loop, to an hour. */
+    /* idle_timeout, how long a connection may stay unused, ranges from
+     * 100 ms (one or two loop ticks) to 1 hour. */
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", idle_timeout: 50ms }\n",
            "idle_timeout");
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", idle_timeout: 2h }\n",
@@ -957,9 +970,9 @@ static void test_loki_sink(void)
         config_free(c);
     }
 
-    /* The default label set is the one documented in docs/config.md: the two
-     * facts worth indexing, with everything else travelling as structured
-     * metadata rather than as a stream identity. */
+    /* The default labels are the ones in docs/config.md: the two values worth
+     * indexing. Everything else goes as structured metadata, not into the
+     * stream identity. */
     c = load("sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\" }\n"
            "routes:\n  - { match: {}, sinks: [l] }\n");
     CHECK_U64(c->sinks[0].labels, SINK_LABEL_APP | SINK_LABEL_CONTAINER);
@@ -967,11 +980,9 @@ static void test_loki_sink(void)
     config_free(c);
 }
 
-/* parse.text has to be accepted whatever else the parse block does or does not
- * contain. It once was not: the binder looked at it only on the path taken by
- * a config that also had multiline *rules*, so every other config was told
- * "unknown setting text" -- which is the worst kind of error, because the
- * setting is right there in the documentation. */
+/* Checks that parse.text is accepted whatever else the parse block contains.
+ * An "unknown setting text" error here would be the worst kind, because the
+ * setting is in the documentation. */
 static void test_text_parsing_section(void)
 {
     config *c = load("parse:\n"
@@ -984,8 +995,7 @@ static void test_text_parsing_section(void)
         config_free(c);
     }
 
-    /* Alongside a multiline block that has no rules of its own -- the exact
-     * shape that used to be rejected. */
+    /* It is also accepted next to a multiline block that has no rules. */
     c = load("parse:\n"
              "  json: { enabled: true }\n"
              "  multiline:\n"
@@ -1016,9 +1026,9 @@ static void test_text_parsing_section(void)
            "cannot use stream, min_severity, a field");
 }
 
-/* What a LogConfig's `auto` yields to: a configured rule that names this
- * container's format -- never the configured default, and not a configured
- * rule that itself says auto. */
+/* Checks what a LogConfig's `auto` gives way to: a configured rule that sets
+ * this container's format. It never gives way to the configured default, nor
+ * to a configured rule that itself says auto. */
 static void test_auto_yields_to_configured_rules(void)
 {
     config *c = load("parse:\n"
@@ -1047,9 +1057,9 @@ static void test_auto_yields_to_configured_rules(void)
 
     text_mode m;
     CHECK(config_text_rule_for_meta(c, &proxy, nullptr, &m) && m == TEXT_ISTIO);
-    /* No rule names this container: the default is not consulted. */
+    /* No rule matches this container, and the default is not used. */
     CHECK(!config_text_rule_for_meta(c, &plain, nullptr, &m));
-    /* The first decisive rule says auto, which is no explicit claim. */
+    /* The first matching rule says auto, which does not set a format. */
     CHECK(!config_text_rule_for_meta(c, &probe, nullptr, &m));
 
     const multiline_rule *r = config_multiline_rule_for(c, &crashy);
@@ -1062,8 +1072,8 @@ static void test_auto_yields_to_configured_rules(void)
 static void test_cloud_logging_sink(void)
 {
 #if LOGAGENT_HAVE_TLS
-    /* Unlike Loki, the endpoint has a correct default -- there is exactly one
-     * Cloud Logging -- so a sink with nothing but a type is valid. */
+    /* Unlike Loki, the endpoint has a correct default, because there is only
+     * one Cloud Logging. So a sink with only a type is valid. */
     config *c = load("sinks:\n  - { name: gcp, type: cloud_logging }\n"
                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
     CHECK_U64(c->sink_count, 1);
@@ -1096,11 +1106,10 @@ static void test_cloud_logging_sink(void)
            "available");
 }
 
-/* An Elasticsearch sink needs somewhere to send and something to call the
- * index. Both are checked here rather than at startup so that -t reports
- * them, and the index template is compiled -- and thrown away -- for the same
- * reason: a template that cannot work should not be found out about by the
- * first record. */
+/* Checks the Elasticsearch sink. It needs a url and an index name. Both are
+ * checked when the file is read, not at startup, so that -t reports them. For
+ * the same reason the index template is compiled and then discarded, so that
+ * a broken template is not first found by the first record. */
 static void test_elasticsearch_sink(void)
 {
     config *c = load("sinks:\n"
@@ -1127,7 +1136,8 @@ static void test_elasticsearch_sink(void)
              "routes:\n  - { match: {}, sinks: [es] }\n");
     CHECK_STR(c->sinks[0].username, "elastic");
     CHECK_STR(c->sinks[0].password_file, "/var/run/es/password");
-    /* On unless it is turned off: a document sent twice is one document. */
+    /* document_ids is on by default, so that a document sent twice is stored
+     * once. */
     CHECK(c->sinks[0].document_ids);
     config_free(c);
 
@@ -1146,8 +1156,8 @@ static void test_elasticsearch_sink(void)
     reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\" }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
            "an index name is required");
-    /* The template's own vocabulary, refused by name so that "namespaces"
-     * cannot quietly become part of a literal index name. */
+    /* A name in %{...} must be one the template knows, so that "namespaces"
+     * does not silently become part of a literal index name. */
     reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
            " index: \"logs-%{namespaces}\" }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
@@ -1156,7 +1166,7 @@ static void test_elasticsearch_sink(void)
            " index: \"Logs\" }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
            "lowercase");
-    /* Half a basic credential authenticates as nobody. */
+    /* A username without a password_file authenticates as nobody. */
     reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
            " index: logs, username: elastic }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
@@ -1167,9 +1177,9 @@ static void test_elasticsearch_sink(void)
            "choose");
 
     /* Promoting a field to a name the encoder already writes makes a document
-     * with the same field twice, which Elasticsearch refuses -- and refuses
-     * the same way every time, so it is not a retry, it is every record from
-     * that sink lost. Caught in the file rather than in production. */
+     * with the same field twice. Elasticsearch refuses it the same way every
+     * time, so a retry does not help and every record from that sink is lost.
+     * This check catches it in the file, not in production. */
     static const char *const TAKEN[] = { "message", "stream", "log", "http", "labels",
                                          "kubernetes", "service", "client" };
     for (size_t i = 0; i < _Countof(TAKEN); i++) {
@@ -1182,8 +1192,8 @@ static void test_elasticsearch_sink(void)
         reject(text, "already writes");
     }
 
-    /* A name that merely looks like one of them is fine: the check is exact,
-     * because `logger` and `messages` are ordinary fields somebody logs. */
+    /* A name that only looks like one of them is accepted. The check is
+     * exact, because `logger` and `messages` are ordinary field names. */
     config *fine = load("sinks:\n  - { name: es, type: elasticsearch,"
                         " url: \"http://es:9200\", index: logs,"
                         " label_fields: [logger, messages] }\n"
@@ -1191,8 +1201,8 @@ static void test_elasticsearch_sink(void)
     CHECK(fine != nullptr);
     config_free(fine);
 
-    /* And the same names are unremarkable on the sinks that do not write
-     * them, so this is a rule about one encoder and not about the setting. */
+    /* The same names are accepted on sinks that do not write them. The rule
+     * belongs to the Elasticsearch encoder, not to the setting. */
     config *loki = load("sinks:\n  - { name: loki, type: loki,"
                         " url: \"http://loki:3100/loki/api/v1/push\","
                         " label_fields: [message] }\n"
@@ -1201,9 +1211,9 @@ static void test_elasticsearch_sink(void)
     config_free(loki);
 }
 
-/* Indexing a value that came out of the log line rather than out of the path.
- * Useful for a status code, dangerous for a request id, so the names are
- * validated and the list is short. */
+/* Checks label_fields, which index a value from the log line instead of from
+ * the path. This is useful for a status code and dangerous for a request id,
+ * so the names are validated and the list is short. */
 static void test_loki_label_fields(void)
 {
     config *c = load("sinks:\n"
@@ -1220,12 +1230,13 @@ static void test_loki_label_fields(void)
         config_free(c);
     }
 
-    /* Loki validates label names and rejects the whole push if one is
-     * malformed, so a name it would refuse is refused here instead. */
+    /* Loki rejects the whole push if one label name is malformed, so such a
+     * name is refused here. */
     reject("sinks:\n"
            "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [\"has-dash\"] }\n",
            "not a usable label name");
-    /* Underscores alone are in the alphabet and are not a name. */
+    /* A name of only underscores uses valid characters but is not a valid
+     * name. */
     reject("sinks:\n"
            "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [\"__\"] }\n",
            "needs a letter or a digit");
@@ -1235,15 +1246,9 @@ static void test_loki_label_fields(void)
            "at most 4");
 }
 
-/* The cluster's name and the static labels are on every record a sink sends:
- * a name or a value the destination refuses is every push refused, so each is
- * held to what it takes when the file is read. */
-/* enrich.fields: a name, and the pod labels or annotations its value is read
- * from. The names are on every record of every sink, so each is held to what
- * all of them take; the annotations named are the ones a pod with too many
- * keeps. */
-/* Whether `key` is one of the names the configuration has a pod keep before
- * its others, and how many there are. */
+/* Returns whether `key` is in enrich.keep_first, the names a pod keeps before
+ * its other labels and annotations. kept_names() returns how many there
+ * are. */
 static bool keeps(const config *c, const char *key)
 {
     size_t klen = strlen(key);
@@ -1265,12 +1270,13 @@ static unsigned kept_names(const config *c)
     return n;
 }
 
-/* A setting that could do nothing, or would say one thing twice, is refused
- * when the file is read: none is taken and then left out. */
+/* Checks that a setting with no effect, or one that would write the same name
+ * twice, is refused when the file is read. No setting may be accepted and
+ * then ignored. */
 static void test_settings_that_cannot_do_what_they_say(void)
 {
-    /* A pod's fields are read from the pods, and with them a Loki sink's
-     * tenant_from. */
+    /* enrich.fields, and a Loki sink's tenant_from that uses one, are read
+     * from the pods, so they need enrich.kubernetes.enabled. */
     reject("enrich:\n  kubernetes: { enabled: false }\n  fields: { team: team }\n",
            "enrich.kubernetes.enabled is false");
     reject("enrich:\n  kubernetes: { enabled: false }\n  fields: { team: team }\n"
@@ -1278,12 +1284,13 @@ static void test_settings_that_cannot_do_what_they_say(void)
            "tenant_from: team }\n",
            "enrich.kubernetes.enabled is false");
 
-    /* A stdout sink writes no cluster. */
+    /* A stdout sink does not write a cluster. */
     reject("sinks:\n  - { name: out, type: stdout, cluster: prod }\n",
            "cluster is for");
 
-    /* An OTLP Resource has each attribute once: what the sink writes of the
-     * pod, of the workload and of the cluster is not also to be given. */
+    /* An OTLP Resource has each attribute once. The attributes the sink
+     * writes for the pod, the workload and the cluster cannot also be set in
+     * resource_attributes. */
     static const char *const WRITTEN[] = {
         "k8s.namespace.name", "k8s.pod.name",      "k8s.pod.uid",         "k8s.container.name",
         "k8s.node.name",      "service.name",      "service.namespace",   "service.instance.id",
@@ -1300,8 +1307,8 @@ static void test_settings_that_cannot_do_what_they_say(void)
     reject("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", cluster: prod, "
            "resource_attributes: { \"k8s.cluster.name\": \"prod\" } }\n",
            "k8s.cluster.name");
-    /* Without `cluster` the attribute is how a cluster is named there, and
-     * what else is true of all of it is the operator's to name. */
+    /* Without `cluster`, k8s.cluster.name may be set as a resource attribute,
+     * and any other attribute may be set too. */
     config *c = load("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318/v1/logs\", "
                      "resource_attributes: { \"k8s.cluster.name\": \"prod\", "
                      "\"deployment.environment.name\": \"live\" } }\n"
@@ -1309,8 +1316,8 @@ static void test_settings_that_cannot_do_what_they_say(void)
     CHECK(c != nullptr);
     config_free(c);
 
-    /* The names a Loki stream of a sink carries, for whoever compares them
-     * with what the server takes. */
+    /* config_stream_label_names() counts the label names on a Loki sink's
+     * streams, to compare with the server's limit. */
     c = load("enrich:\n  fields: { team: team, tier: tier }\n"
              "sinks:\n"
              "  - name: l\n"
@@ -1324,25 +1331,28 @@ static void test_settings_that_cannot_do_what_they_say(void)
              "routes:\n  - { match: {}, sinks: [l, e] }\n");
     CHECK(c != nullptr);
     if (c) {
-        /* service_name is the one Loki does not count. */
+        /* Loki does not count service_name. */
         CHECK_U64(config_stream_label_names(&c->sinks[0]), 4 + 3 + 1 + 2);
         CHECK_U64(config_stream_label_names(&c->sinks[1]), 0);
         config_free(c);
     }
 }
 
+/* Checks enrich.fields. Each field has a name and the pod labels or
+ * annotations its value is read from. The names are on every record of every
+ * sink, so each must be valid for all sinks. A pod with too many annotations
+ * keeps the ones named here. */
 static void test_enrich_fields(void)
 {
     config *c = config_defaults();
     CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->enrich.field_count, 0);
-        /* An agent with no file to read has the defaults for its
-         * configuration, as they are: the annotation a pod names its sinks
-         * by is one a pod with too many keeps, and so are the labels that
-         * say what it is. Each name once, and in an order that is the same
-         * however the file is written: a file whose lists were only put in
-         * another order has every pod read again for nothing. */
+        /* Without a file, keep_first holds the sink annotation and the
+         * workload labels, so that a pod with too many annotations or labels
+         * still keeps them. Each name is listed once and sorted, so that a
+         * file that only reorders its lists gives the same keep_first and
+         * does not make every pod be read again. */
         CHECK_STR(c->enrich.sink_annotation, "logagent.dev/sinks");
         CHECK_STR(c->enrich.keep_first ? c->enrich.keep_first : "(none)",
                   "app\napp.kubernetes.io/component\napp.kubernetes.io/instance\n"
@@ -1375,8 +1385,8 @@ static void test_enrich_fields(void)
         CHECK_STR(en->fields[3].name, "team");
         CHECK_U64(en->fields[3].labels.count, 1);
         CHECK_U64(en->fields[3].annotations.count, 2);
-        /* The annotation a pod names its sinks with, the labels that say
-         * what it is, and every label and annotation read here. */
+        /* keep_first holds the sink annotation, the workload labels, and
+         * every label and annotation that enrich.fields reads. */
         CHECK(keeps(c, "logagent.dev/sinks"));
         CHECK(keeps(c, "app.kubernetes.io/name"));
         CHECK(keeps(c, "example.com/git-commit"));
@@ -1386,15 +1396,15 @@ static void test_enrich_fields(void)
         CHECK(keeps(c, "version"));
         CHECK(keeps(c, "tier"));
         CHECK(keeps(c, "team"));
-        CHECK(!keeps(c, "commit")); /* a field's name is not what is read */
+        CHECK(!keeps(c, "commit")); /* a field name is not a label */
         CHECK_U64(kept_names(c), 15);
         config_free(c);
     } else {
         test_failf(__FILE__, __LINE__, "enrich.fields refused: %s", g_err);
     }
 
-    /* With no sink annotation, none is kept for that; what a field reads
-     * is, a label as an annotation. */
+    /* With an empty sink_annotation, keep_first has no sink annotation. A
+     * label or annotation that a field reads is still kept. */
     c = load("enrich:\n  sink_annotation: \"\"\n  fields: { version: version }\n");
     CHECK(c != nullptr);
     if (c) {
@@ -1418,7 +1428,7 @@ static void test_enrich_fields(void)
         CHECK_U64(kept_names(c), 8);
         config_free(c);
     }
-    /* The same names in another order are the same names. */
+    /* The same names in another order give the same keep_first. */
     {
         config *one = load("enrich:\n  fields:\n    version: [version, rev]\n    team: team\n");
         config *two = load("enrich:\n  fields:\n    team: team\n    version: [rev, version]\n");
@@ -1431,7 +1441,8 @@ static void test_enrich_fields(void)
             config_free(two);
     }
 
-    /* A name no sink could write, and one every record already has. */
+    /* Refused: a field name no sink can write, and a name every record
+     * already has. */
     reject("enrich:\n  fields: { \"app.version\": version }\n", "not a usable field name");
     reject("enrich:\n  fields: { Version: version }\n", "not a usable field name");
     reject("enrich:\n  fields: { namespace: team }\n", "already has");
@@ -1442,7 +1453,7 @@ static void test_enrich_fields(void)
     reject("enrich:\n  fields: { pod_uid: team }\n", "already has");
     reject("enrich:\n  fields: { message: team }\n", "already has");
     reject("enrich:\n  fields: { fields: team }\n", "already has");
-    /* Every member a stdout sink's line is made of. */
+    /* Every member of a stdout sink's line is refused as a field name. */
     static const char *const MEMBERS[] = { "ts",       "stream",   "namespace",   "pod",
                                            "container", "pod_uid", "app",         "instance",
                                            "component", "severity", "truncated",  "reassembled",
@@ -1452,7 +1463,8 @@ static void test_enrich_fields(void)
         snprintf(text, sizeof(text), "enrich:\n  fields: { %s: team }\n", MEMBERS[i]);
         reject(text, "already has");
     }
-    /* Nowhere to read it from, and a setting that is not one. */
+    /* Refused: a field with no label or annotation to read, and malformed
+     * settings. */
     reject("enrich:\n  fields: { version: {} }\n", "names no label and no annotation");
     reject("enrich:\n  fields: { version: [] }\n", "names no label and no annotation");
     reject("enrich:\n  fields: { version: \"\" }\n", "must not be empty");
@@ -1465,7 +1477,8 @@ static void test_enrich_fields(void)
     CHECK(c != nullptr);
     config_free(c);
 
-    /* Named twice on a record of some sink. */
+    /* Refused: a field name that a sink also writes from its own
+     * settings. */
     reject("enrich:\n  fields: { env: environment }\n"
            "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\", "
            "static_labels: { env: live } }\n",
@@ -1478,9 +1491,10 @@ static void test_enrich_fields(void)
            "sinks:\n  - { name: g, type: cloud_logging, url: \"http://x:1/v2/entries:write\", "
            "project: p, location: l, cluster: c, label_fields: [version] }\n",
            "label_fields of sink \"g\"");
-    /* Not twice: an Elasticsearch document has a place for each, an OTLP
-     * Resource a name of its own for the pod's, and label_fields is how a
-     * Loki sink makes a stream label of the pod's field. */
+    /* Accepted, because nothing is written twice. An Elasticsearch document
+     * has a separate place for each, an OTLP Resource uses its own names for
+     * the pod's fields, and label_fields is how a Loki sink makes a pod's
+     * field a stream label. */
     c = load("enrich:\n  fields: { env: environment, version: version }\n"
              "sinks:\n"
              "  - { name: e, type: elasticsearch, url: \"http://es:9200\", index: logs, "
@@ -1496,6 +1510,10 @@ static void test_enrich_fields(void)
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
 }
 
+/* Checks a sink's cluster and static_labels. They are on every record the sink
+ * sends, so a name or value the destination refuses would make every push
+ * fail. Each is checked against the destination's rules when the file is
+ * read. */
 static void test_static_labels(void)
 {
     config *c = load("sinks:\n"
@@ -1526,7 +1544,7 @@ static void test_static_labels(void)
     }
 
 #define LOKI "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\", "
-    /* A name Loki would refuse, and one the sink writes itself. */
+    /* Refused: a name Loki would refuse, and a name the sink writes itself. */
     reject(LOKI "static_labels: { \"has-dash\": v } }\n", "not a usable label name");
     reject(LOKI "static_labels: { Env: v } }\n", "not a usable label name");
     reject(LOKI "static_labels: { namespace: v } }\n", "already writes");
@@ -1534,17 +1552,18 @@ static void test_static_labels(void)
     reject(LOKI "static_labels: { cluster: v } }\n", "already writes");
     reject(LOKI "static_labels: { severity: v } }\n", "already writes");
     reject(LOKI "static_labels: { truncated: v } }\n", "already writes");
-    /* A field promoted to a label of the same name would name it twice. */
+    /* Refused: a promoted field with the same name as a static label or the
+     * cluster label. */
     reject(LOKI "label_fields: [env], static_labels: { env: v } }\n", "named twice");
     reject(LOKI "label_fields: [cluster], cluster: c }\n", "named twice");
-    /* A field called cluster stays one a sink told no cluster may index. */
+    /* A sink with no `cluster` may promote a field called cluster. */
     c = load(LOKI "label_fields: [cluster] }\n");
     CHECK(c != nullptr);
     if (c)
         config_free(c);
 
-    /* Values: an empty one is a label Loki does not keep, and one it cannot
-     * decode is a push it refuses. */
+    /* Refused values: Loki drops a label with an empty value, and refuses a
+     * push with a value it cannot decode. */
     reject(LOKI "static_labels: { env: \"\" } }\n", nullptr);
     reject(LOKI "static_labels: { env: \"a\\tb\" } }\n", "control character");
     reject(LOKI "static_labels: { env: \"\xff\" } }\n", "not UTF-8");
@@ -1555,14 +1574,14 @@ static void test_static_labels(void)
            "longer than 63");
     reject(LOKI "static_labels: { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v, i: v } }\n",
            "at most 8");
-    /* Together they are part of every stream's label set, which is 512
-     * bytes with the pod's own labels in it. */
+    /* Together they are part of every stream's label set, which is limited
+     * to 512 bytes including the pod's own labels. */
 #define V40 "0123456789012345678901234567890123456789"
     reject(LOKI "static_labels: { aaaaaaaaaa: " V40 ", bbbbbbbbbb: " V40 ", cccccccccc: " V40
                 ", dddddddddd: " V40 " } }\n",
            "bytes of every stream's label set");
-    /* An Elasticsearch document has no such budget, and writes them under a
-     * name of its own, where none meets a name the sink writes. */
+    /* An Elasticsearch sink has no such limit. It writes static labels under
+     * a key of their own, so none can collide with a name the sink writes. */
     c = load("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
              "static_labels: { aaaaaaaaaa: " V40 ", bbbbbbbbbb: " V40 ", cccccccccc: " V40
              ", dddddddddd: " V40 ", namespace: n } }\n");
@@ -1572,17 +1591,17 @@ static void test_static_labels(void)
 #undef V40
 #undef LOKI
 
-    /* Elsewhere it would be a setting read and not applied. */
+    /* Other sink types do not use static_labels, so it is refused there. */
     reject("sinks:\n  - { name: o, type: otlp, url: \"http://x:4318\", "
            "static_labels: { env: v } }\n",
            "resource_attributes");
     reject("sinks:\n  - { name: s, type: stdout, static_labels: { env: v } }\n",
            "for a loki or an elasticsearch sink");
-#if LOGAGENT_HAVE_TLS /* without it a Cloud Logging sink is refused for that, first */
+#if LOGAGENT_HAVE_TLS /* without TLS, the cloud_logging type is refused first */
     reject("sinks:\n  - { name: g, type: cloud_logging, static_labels: { env: v } }\n",
            "for a loki or an elasticsearch sink");
 #endif
-    /* A promoted field would be a parent of the sink's own members. */
+    /* Refused: a promoted field named like an object the sink writes. */
     reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", index: i, "
            "label_fields: [fields] }\n",
            "already writes");
@@ -1591,9 +1610,9 @@ static void test_static_labels(void)
            "already writes");
 }
 
-/* Filters decide about a whole file, so they cannot test things that vary per
- * record; multiline rules are consulted per line, so they cannot wait for pod
- * metadata either. Both are worth saying out loud at load time. */
+/* Checks scope errors at load time. Filters decide for a whole file, so they
+ * cannot test values that vary per record. Multiline rules are applied per
+ * line, so they cannot wait for pod metadata. */
 static void test_scope_errors(void)
 {
     reject("input:\n  exclude:\n    - { container: c, stream: stderr }\n", "stream");
@@ -1614,10 +1633,10 @@ static void test_multiline_pattern_errors(void)
     reject("parse:\n  multiline:\n    default: nope\n", "not a mode");
 }
 
-/* Every Elasticsearch setting is startup-only, because a sink is never rebuilt
- * under a batch that is already in flight. A setting that is neither refused
- * here nor applied at runtime is the bug this list exists to prevent, so each
- * one is checked by name rather than by trusting the list to be complete. */
+/* Checks that a reload that changes any Elasticsearch setting replaces the
+ * sink, because a sink is never changed while a batch is in flight. A setting
+ * that a reload accepts but does not apply is the bug this test prevents, so
+ * each setting is checked by name. */
 static void test_elasticsearch_reload_rules(void)
 {
     static const char *const BASE =
@@ -1645,10 +1664,10 @@ static void test_elasticsearch_reload_rules(void)
         { "index", "index: logs\n", "index: other\n" },
         { "pipeline", "pipeline: p1\n", "pipeline: p2\n" },
         { "username", "username: elastic\n", "username: someone\n" },
-        /* The path, not what is in it: a rotated Secret keeps the file name
-         * and is picked up on the next rejection, which is the whole reason
-         * these are files. Pointing at a different file is the change a
-         * running sink cannot make. */
+        /* Only the path counts, not the file's content. A rotated Secret
+         * keeps the file name, and the sink reads the file again after the
+         * next rejected request. That is why these settings are files. A
+         * different path replaces the sink. */
         { "password_file", "password_file: /run/a\n", "password_file: /run/b\n" },
     };
 
@@ -1671,8 +1690,8 @@ static void test_elasticsearch_reload_rules(void)
         config_free(next);
     }
 
-    /* The ids are part of what the sink writes on every action line, and a
-     * sink is not rebuilt under a live batch: it is made anew. */
+    /* The ids are part of every action line the sink writes, so changing
+     * document_ids replaces the sink. */
     config *with_ids = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                             "sinks:\n  - { name: es, type: elasticsearch,"
                             " url: \"http://es:9200\", index: logs }\n"
@@ -1687,8 +1706,8 @@ static void test_elasticsearch_reload_rules(void)
     config_free(with_ids);
     config_free(without);
 
-    /* api_key_file has no place in BASE -- it excludes the username -- so it
-     * gets its own pair. */
+    /* api_key_file cannot go in BASE, because it excludes username. So it is
+     * tested with its own pair of documents. */
     config *keyed = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                          "sinks:\n  - { name: es, type: elasticsearch,"
                          " url: \"http://es:9200\", index: logs, api_key_file: /run/k1 }\n"
@@ -1701,8 +1720,8 @@ static void test_elasticsearch_reload_rules(void)
     CHECK(rekeyed != nullptr);
     if (keyed && rekeyed) {
         CHECK_SINK_CHANGE(keyed, rekeyed, "api_key_file");
-        /* And an unchanged one is kept, so what is seen above is the change
-         * and not the sink type. */
+        /* An unchanged sink is kept. This shows that the replacement above
+         * comes from the change, not from the sink type. */
         config *identical = load(
             "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
             "sinks:\n  - { name: es, type: elasticsearch,"
@@ -1720,13 +1739,13 @@ static void test_elasticsearch_reload_rules(void)
     config_free(base);
 }
 
-/* The instruction counter is asked for in the configuration, because asking
- * for it means a perf_event_open, and a node whose policy would rather that
- * syscall were not attempted should be able to say so. */
+/* Checks telemetry.instructions. The instruction counter is a setting
+ * because it needs perf_event_open, and a node's policy may not want that
+ * syscall attempted. */
 static void test_telemetry_instructions(void)
 {
-    /* On unless said otherwise: where it works it is the best efficiency
-     * number the agent has, and where it does not it costs one syscall. */
+    /* On by default. Where it works, it is the agent's best efficiency
+     * metric. Where it does not, it costs one syscall. */
     config *c = load("telemetry: {}\n");
     CHECK(c != nullptr);
     if (c) {
@@ -1743,8 +1762,8 @@ static void test_telemetry_instructions(void)
 
     reject("telemetry: { instructions: maybe }\n", "instructions");
 
-    /* Opened once, at startup, and the metric is defined from whether that
-     * worked -- so turning it on later would leave a series nothing writes. */
+    /* The counter is opened once, at startup, and the metric is defined only
+     * if that worked. A reload cannot apply a change, so it is refused. */
     config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
     config *off  = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                         "telemetry: { instructions: false }\n");
@@ -1759,7 +1778,7 @@ static void test_telemetry_instructions(void)
     config_free(off);
 }
 
-/* What can and cannot change under a running agent. */
+/* Checks which settings a reload may change. */
 static void test_reload_rules(void)
 {
     config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
@@ -1772,10 +1791,10 @@ static void test_reload_rules(void)
                         "routes:\n  - { match: {}, action: drop }\n");
     CHECK(same != nullptr);
     if (same) {
-        /* Routes are exactly the kind of thing a reload is for. */
+        /* A reload may change routes. */
         CHECK(config_reload_ok(base, same, err, sizeof(err)));
-        /* And each load gets its own generation, which is what invalidates the
-         * per-source caches that point into the old arena. */
+        /* Each load gets a new generation. This invalidates the per-source
+         * caches that point into the old configuration's arena. */
         CHECK(base->generation != same->generation);
         config_free(same);
     }
@@ -1804,7 +1823,7 @@ static void test_reload_rules(void)
         config_free(resized);
     }
 
-    /* The unrouted-file policy is wired into the watcher once, at startup. */
+    /* input.skip_unrouted is set in the watcher once, at startup. */
     config *unrouted = load("input: { pods_dir: /a, skip_unrouted: false }\n"
                             "checkpoint: { path: /p }\n");
     CHECK(unrouted != nullptr);
@@ -1815,10 +1834,10 @@ static void test_reload_rules(void)
         config_free(unrouted);
     }
 
-    /* The drain deadline is read when the shutdown starts, off whichever
-     * configuration is current by then, so a reload applies it. Pinned because
-     * the documented lists claim to be exhaustive: a setting that is on
-     * neither is one the agent accepts and ignores. */
+    /* shutdown.drain_timeout is read from the current configuration when
+     * shutdown starts, so a reload applies it. This is tested because the
+     * docs list every setting as reloadable or startup-only. A setting on
+     * neither list would be accepted and ignored. */
     config *patient = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                            "shutdown: { drain_timeout: 30s }\n");
     CHECK(patient != nullptr);
@@ -1829,7 +1848,7 @@ static void test_reload_rules(void)
         config_free(patient);
     }
 
-    /* Sinks can be added, removed and changed: see config_sink_same. */
+    /* A reload may add, remove and change sinks. See config_sink_same(). */
     config *extra_sink = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                               "sinks:\n  - { name: a, type: stdout }\n"
                               "  - { name: b, type: stdout }\n"
@@ -1845,11 +1864,12 @@ static void test_reload_rules(void)
     config_free(base);
 }
 
-/* Every setting of a sink is one a reload sees change, under the name the
- * file gives it: a setting it did not see would be a change accepted and not
- * applied. Each field of a sink is changed in turn, by hand rather than
- * through a file, so that none can hide behind a default; the size check
- * beside config_sink_same() fails the build when a field is added. */
+/* Checks that config_sink_same() detects a change in every sink setting and
+ * names it as the file does. A missed setting would be a change that a reload
+ * accepts and does not apply. The test changes each field in turn, directly
+ * in the struct and not through a file, so that no default can hide a field.
+ * A size check next to config_sink_same() fails the build when a field is
+ * added. */
 static void test_sink_same_sees_every_setting(void)
 {
     static const sink_kv one_kv[]   = { { "k", "v" } };
@@ -1927,9 +1947,9 @@ static void test_sink_same_sees_every_setting(void)
     }
 }
 
-/* The labels of a pod's namespace: asked about in a rule or read into a
- * field only where the namespaces are watched, which is said, not assumed --
- * it is a permission the agent has to have been given. */
+/* Checks namespace labels. A rule or a field may use them only when
+ * enrich.kubernetes.namespaces is true. This is an explicit setting because
+ * watching namespaces needs a permission the agent may not have. */
 static void test_namespace_labels(void)
 {
     config *c = config_defaults();
@@ -1964,7 +1984,7 @@ static void test_namespace_labels(void)
         CHECK_STR(en->fields[0].namespace_labels.labels[1], "tenant");
         CHECK_U64(en->fields[1].namespace_labels.count, 1);
         CHECK_U64(en->fields[1].labels.count, 1);
-        /* What is read of a namespace's labels is kept of them as well. */
+        /* keep_first also holds the namespace labels that fields read. */
         CHECK(keeps(c, "example.com/team"));
         CHECK(keeps(c, "example.com/tenant"));
         CHECK(keeps(c, "tenant"));
@@ -1983,7 +2003,8 @@ static void test_namespace_labels(void)
         test_failf(__FILE__, __LINE__, "namespace labels refused: %s", g_err);
     }
 
-    /* Asked about and not watched, each way there is to ask. */
+    /* Refused: every way to use namespace labels without the namespace
+     * watch. */
     reject("input:\n  include:\n    - { namespace_label: \"logging=enabled\" }\n",
            "enrich.kubernetes.namespaces: true");
     reject("input:\n  exclude:\n    - { where: \"!namespace_label.logging\" }\n",
@@ -1996,14 +2017,15 @@ static void test_namespace_labels(void)
     reject("enrich:\n  kubernetes: { namespaces: false }\n"
            "  fields: { tenant: { namespace_labels: tenant } }\n",
            "nothing watches the namespaces");
-    /* And watched by nobody when nothing is: enrichment off. */
+    /* Refused: with enrichment off, nothing watches the namespaces. */
     reject("enrich:\n  kubernetes: { enabled: false, namespaces: true }\n"
            "input:\n  include:\n    - { namespace_label: a }\n",
            "nothing watches the namespaces");
     reject(NS_ON "input:\n  include:\n    - { namespace_label: \"\" }\n", "namespace_label");
     reject("enrich:\n  kubernetes: { namespaces: sometimes }\n", "enrich.kubernetes.namespaces");
 
-    /* It is a second watch, started with the process. */
+    /* The namespace watch is a second watch, started at startup, so a reload
+     * cannot change it. */
     config *a = load(NS_ON);
     config *b = load("enrich:\n  kubernetes: { namespaces: false }\n");
     CHECK(a != nullptr && b != nullptr);
@@ -2017,8 +2039,9 @@ static void test_namespace_labels(void)
 #undef NS_ON
 }
 
-/* A Loki sink's tenant taken from each record: its namespace, or a field
- * the pod has. A tenant beside it is for the record without one. */
+/* Checks tenant_from. A Loki sink takes each record's tenant from its
+ * namespace or from an enrich field. `tenant` is the fallback for a record
+ * without one. */
 static void test_loki_tenant_from(void)
 {
 #define LOKI "sinks:\n  - { name: l, type: loki, url: \"http://x:3100/loki/api/v1/push\""
@@ -2056,7 +2079,8 @@ static void test_loki_tenant_from(void)
     reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://x:9200\", "
            "tenant_from: namespace, tenant: t }\n",
            "is for a loki sink");
-    /* A tenant on its own is whatever the operator wrote, as it always was. */
+    /* Without tenant_from, `tenant` is used as written and is not checked
+     * against Loki's tenant id rules. */
     c = load(LOKI ", tenant: \"a|b\" }\n");
     CHECK(c != nullptr);
     config_free(c);
@@ -2080,12 +2104,10 @@ static void test_loki_tenant_from(void)
 #undef LOKI
 }
 
-/* The example from the documentation has to parse; it is the first thing
- * anyone copies. */
-/* A workload has three parts, each resolved from its own ordered list of pod
- * labels. One name was never enough: a cluster runs two Prometheuses, each
- * with a server and an alert manager, and "app: prometheus" says none of that.
- */
+/* Checks the workload labels. A workload has three parts, each resolved from
+ * its own ordered list of pod labels. One name is not enough: a cluster may
+ * run two Prometheus instances, each with a server and an alertmanager, and
+ * "app: prometheus" does not tell them apart. */
 static void test_workload_labels(void)
 {
     config *c = config_defaults();
@@ -2093,14 +2115,14 @@ static void test_workload_labels(void)
     if (c) {
         const label_fallbacks *app = &c->enrich.workload[WL_APP];
 
-        /* "app" stays first: reordering renames every workload in every
-         * cluster that already resolved. */
+        /* "app" stays first, because a new order would rename existing
+         * workloads in every cluster. */
         CHECK(app->count >= 4);
         CHECK_STR(app->labels[0], "app");
 
-        /* The two that a survey of a real cluster showed actually carry the
-         * name when "app" is absent: k8s-app on the add-ons, component on the
-         * static control plane. */
+        /* In a real cluster these two labels carry the name when "app" is
+         * absent: k8s-app on the add-ons, and component on the static control
+         * plane pods. */
         bool has_k8s_app = false, has_component = false, has_recommended = false;
         for (uint32_t i = 0; i < app->count; i++) {
             if (strcmp(app->labels[i], "k8s-app") == 0)
@@ -2114,10 +2136,10 @@ static void test_workload_labels(void)
         CHECK(has_component);
         CHECK(has_recommended);
 
-        /* "tier" must not be in any list. Four distinct control-plane
-         * workloads all say tier=control-plane, so admitting it would file
-         * etcd and the apiserver under one name -- worse than leaving them
-         * unnamed, because it merges their series and their streams. */
+        /* "tier" must not be in any list. Four different control-plane
+         * workloads all have tier=control-plane, so etcd and the apiserver
+         * would get one name. That is worse than no name, because it merges
+         * their metric series and their log streams. */
         for (unsigned d = 0; d < WL_COUNT; d++)
             for (uint32_t i = 0; i < c->enrich.workload[d].count; i++)
                 CHECK(strcmp(c->enrich.workload[d].labels[i], "tier") != 0);
@@ -2129,8 +2151,7 @@ static void test_workload_labels(void)
         config_free(c);
     }
 
-    /* app_label is the older spelling of workload.app and still works: it was
-     * the only dimension there was. */
+    /* app_label is an older name for workload.app and still works. */
     c = load("enrich:\n  app_label: service\n");
     CHECK(c != nullptr);
     if (c) {
@@ -2139,7 +2160,7 @@ static void test_workload_labels(void)
         config_free(c);
     }
 
-    /* One name or a list, per dimension, in the order given. */
+    /* Each part takes one name or a list, used in the given order. */
     c = load("enrich:\n"
              "  workload:\n"
              "    app: [mine, app.kubernetes.io/name, app]\n"
@@ -2167,6 +2188,8 @@ static void test_workload_labels(void)
            "workload.app");
 }
 
+/* Checks that the example from the documentation parses, because it is the
+ * first thing users copy. */
 static void test_documented_example(void)
 {
     config *c = load(
@@ -2208,10 +2231,10 @@ static void test_documented_example(void)
     config_free(c);
 }
 
-/* An empty sink_annotation is the documented way to switch the mechanism off,
- * and an empty scalar is refused everywhere else in the file -- rightly, since
- * `pods_dir: ""` is never what anyone meant. This is the one setting where
- * "nothing" is itself a value. */
+/* Checks that an empty sink_annotation is accepted. It is the documented way
+ * to turn off choosing sinks by annotation. An empty value is refused
+ * everywhere else in the file, because for example `pods_dir: ""` is always a
+ * mistake. */
 static void test_empty_sink_annotation(void)
 {
     config *c = load("enrich: { sink_annotation: \"\" }\n");
@@ -2221,8 +2244,8 @@ static void test_empty_sink_annotation(void)
         config_free(c);
     }
 
-    /* The default is a real annotation name, so an empty one is a change and
-     * not merely the same thing spelled differently. */
+    /* The default is a non-empty annotation name, so an empty one is a real
+     * change. */
     c = config_defaults();
     CHECK(c != nullptr);
     if (c) {
@@ -2230,24 +2253,22 @@ static void test_empty_sink_annotation(void)
         config_free(c);
     }
 
-    /* Everywhere else an empty scalar is still a mistake. */
+    /* Elsewhere an empty value is refused. */
     reject("input: { pods_dir: \"\" }\n", "pods_dir");
 }
 
-/* A stream label can only be named once.
- *
- * Loki rejects a push whose label set repeats a name, and a 4xx is permanent:
- * the sink would drop every batch it ever built and report that the far end
- * did not like it. Caught at load time, by name. */
+/* Checks that a stream label name can appear only once. Loki rejects a push
+ * whose label set repeats a name, and a 4xx is permanent, so the sink would
+ * drop every batch. The check runs at load time and names the label. */
 static void test_duplicate_label_names(void)
 {
     reject("sinks:\n"
            "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [a, b, a] }\n",
            "listed twice");
 
-    /* And against the built-in labels, which are configured in a different
-     * list and end up in the same label set. A flow map has to fit on one
-     * line, so these are written as blocks. */
+    /* A field may not repeat a built-in label either. Those are set in a
+     * different list but end up in the same label set. The parser needs a
+     * flow map on one line, so these documents use block style. */
     reject("sinks:\n"
            "  - name: l\n"
            "    type: loki\n"
@@ -2256,8 +2277,8 @@ static void test_duplicate_label_names(void)
            "    label_fields: [app]\n",
            "already a stream label");
 
-    /* A field named after a label this sink does not carry is fine: there is
-     * no collision, only a name that happens to be spelled like one. */
+    /* A field named like a built-in label that this sink does not use is
+     * accepted, because there is no collision. */
     config *c = load("sinks:\n"
                      "  - name: l\n"
                      "    type: loki\n"
@@ -2272,10 +2293,10 @@ static void test_duplicate_label_names(void)
     }
 
 #if LOGAGENT_HAVE_TLS
-    /* The collision is a Loki stream's: the other sinks write the built-in
-     * names elsewhere than a promoted field lands, so a Cloud Logging sink
-     * may promote a field called container, and the check does not reach it
-     * through the label defaults it never uses. */
+    /* The collision exists only in a Loki stream. Other sinks write the
+     * built-in names in a different place than promoted fields. So a Cloud
+     * Logging sink may promote a field called container, and the check does
+     * not apply the Loki default labels to it. */
     c = load("sinks:\n"
              "  - name: g\n"
              "    type: cloud_logging\n"
@@ -2290,10 +2311,10 @@ static void test_duplicate_label_names(void)
 #endif
 }
 
-/* The whole enrich.kubernetes block, one setting per field, so that a document
- * differing in exactly one of them can be built without writing the key twice
- * -- a duplicate key would silently be ignored and the test would prove
- * nothing. */
+/* The enrich settings that the reload tests change, one field per setting.
+ * A test copies the defaults and changes one field, which builds a document
+ * that differs in exactly one setting. Writing a key twice is not an option,
+ * because the YAML parser refuses duplicate keys. */
 typedef struct {
     const char *annotation, *workload_metrics, *app_label;
     const char *enabled, *resync, *max_pods, *max_labels, *grace;
@@ -2306,8 +2327,8 @@ static const k8s_vars K8S_DEFAULTS = {
     "127.0.0.1:6443", "/etc/ca.crt", "/var/run/token", "false", "false",
 };
 
-/* With no sinks: block the built-in stdout sink stays, and it takes the
- * buffer sizes the file names, as a listed sink would. */
+/* Checks that without a sinks: block the built-in stdout sink stays, and that
+ * it takes the buffer sizes from the file, as a listed sink would. */
 static void test_buffer_seeds_default_sink(void)
 {
     config *c = load("buffer: { max_records: 32768, max_bytes: 64MB }\n");
@@ -2346,8 +2367,8 @@ static config *load_k8s(const k8s_vars *v)
     return load(text);
 }
 
-/* Whether `v` may replace the defaults in a running agent, and what the
- * refusal named. */
+/* Checks whether a reload from `base` to the document built from `v` is
+ * allowed, and that a refusal names `names`. */
 static void reload_of(const config *base, const k8s_vars *v, bool want_ok, const char *names)
 {
     config *next = load_k8s(v);
@@ -2367,10 +2388,10 @@ static void reload_of(const config *base, const k8s_vars *v, bool want_ok, const
     config_free(next);
 }
 
-/* The apiserver watch is built once, at startup. There is no k8s_reconfigure,
- * so a reload that changed any of enrich.kubernetes would be accepted and then
- * quietly ignored -- a setting the agent takes and does not apply, which is
- * the exact failure the whole reload check exists to prevent. */
+/* Checks that a reload refuses any change to enrich.kubernetes. The apiserver
+ * watch is built once, at startup, and there is no k8s_reconfigure. Without
+ * the refusal the change would be accepted and silently ignored, which is the
+ * failure the reload check exists to prevent. */
 static void test_reload_refuses_kubernetes(void)
 {
     config *base = load_k8s(&K8S_DEFAULTS);
@@ -2378,7 +2399,8 @@ static void test_reload_refuses_kubernetes(void)
     if (!base)
         return;
 
-    /* An identical document reloads, or the refusals below prove nothing. */
+    /* An identical document must reload, or the refusals below prove
+     * nothing. */
     reload_of(base, &K8S_DEFAULTS, true, nullptr);
 
     k8s_vars v;
@@ -2404,7 +2426,8 @@ static void test_reload_refuses_kubernetes(void)
     v = K8S_DEFAULTS; v.plaintext = "true";
     reload_of(base, &v, false, "enrich.kubernetes.plaintext");
 
-    /* The control plane's LogConfig watch, same reasoning: built once. */
+    /* The control plane's LogConfig watch is also built once, so changes to
+     * it are refused too. */
     {
 #define WITH_LC                                                                            \
     "sinks:\n  - {name: out, type: stdout}\n"                                              \
@@ -2437,9 +2460,8 @@ static void test_reload_refuses_kubernetes(void)
         }
     }
 
-    /* And the three enrich settings that genuinely do reach a running agent
-     * are still allowed through. Refusing everything would be a correct-looking
-     * test of a useless behaviour. */
+    /* The three enrich settings that a running agent does apply must still
+     * reload. Otherwise a reload check that refuses everything would pass. */
     v = K8S_DEFAULTS; v.annotation = "other.io/sinks";
     reload_of(base, &v, true, nullptr);
     v = K8S_DEFAULTS; v.workload_metrics = "true";
@@ -2450,11 +2472,10 @@ static void test_reload_refuses_kubernetes(void)
     config_free(base);
 }
 
-/* A configured text rule may name a label -- file-scoped was always the
- * restriction, not path-only -- but the resolver ignored the condition and
- * matched too broadly. The meta-aware resolver honors it, three-valuedly:
- * an unanswerable rule does not match, because a parser choice must never
- * hold a line hostage to enrichment. */
+/* Checks that a text rule may test a label, and that config_text_for_meta()
+ * honors the condition. Text rules must be file-scoped, which allows labels.
+ * A rule that cannot be decided does not match, so that the parser choice
+ * never blocks a line on pod metadata. */
 static void test_text_rules_honor_labels(void)
 {
     config *c = load("parse:\n"
@@ -2470,17 +2491,16 @@ static void test_text_rules_honor_labels(void)
     pod_identity id = { .namespace_ = (char *)"prod", .pod = (char *)"p",
                         .container = (char *)"app" };
 
-    /* No cache at all: unanswerable, so the rule does not apply. */
+    /* Without a pod cache the rule cannot be decided, so it does not apply. */
     CHECK(config_text_for_meta(c, &id, nullptr) == TEXT_NONE);
 
-    /* And the pipeline can see both halves of why: the rules read metadata,
-     * and for this container the answer is not in yet -- which is what makes
-     * the accept-time deferral hold the file instead of locking the default
-     * parser in. */
+    /* The pipeline can see both reasons: the rules read metadata, and this
+     * container's metadata is not there yet. So when the file is accepted,
+     * the pipeline delays it instead of fixing the default parser for it. */
     CHECK(config_text_needs_meta(c));
     CHECK(config_text_undecided(c, &id, nullptr));
 
-    /* Path-scoped rules need none of that. */
+    /* Rules that test only the path need no metadata. */
     config *plain = load("parse:\n"
                          "  text:\n"
                          "    rules:\n"
@@ -2493,17 +2513,17 @@ static void test_text_rules_honor_labels(void)
         config_free(plain);
     }
 
-    /* The path-only resolver never could see the condition; the meta-aware
-     * one exists so that it does. (A fake cache lives in test_matching.c;
-     * here the point is only the unanswerable case and the default.) */
+    /* test_matching.c tests label conditions with a fake pod cache. This
+     * test covers only the undecidable case and the default. */
     config_free(c);
 }
 
 #if LOGAGENT_HAVE_TLS
-/* label_fields is not a Loki setting that Cloud Logging borrows: both sinks
- * have an indexed space and a cheaper one, and this is the line between them
- * either way. The validation is shared, so what matters here is that a
- * cloud_logging sink keeps the list and that the shared rules still bite. */
+/* Checks label_fields on a Cloud Logging sink. Both Loki and Cloud Logging
+ * have an indexed space and a cheaper one, and label_fields chooses which
+ * fields go into the indexed space. The validation is shared with Loki, so
+ * this test checks that the sink keeps the list and that the shared rules
+ * still apply. */
 static void test_gcp_label_fields(void)
 {
     config *c = load("sinks:\n"
@@ -2521,7 +2541,7 @@ static void test_gcp_label_fields(void)
         config_free(c);
     }
 
-    /* A name Cloud Logging could not carry, and one asked for twice. */
+    /* Refused: a name Cloud Logging cannot carry, and a name listed twice. */
     reject("sinks:\n  - { name: gcp, type: cloud_logging, label_fields: [\"has-dash\"] }\n"
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "not a usable label name");
@@ -2529,7 +2549,7 @@ static void test_gcp_label_fields(void)
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "listed twice");
 
-    /* The ceiling is four, and the fifth says so rather than being ignored. */
+    /* The limit is 4. A fifth name is refused, not ignored. */
     reject("sinks:\n  - { name: gcp, type: cloud_logging, label_fields: [a, b, c, d, e] }\n"
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "at most");
@@ -2556,13 +2576,13 @@ static void test_redact_section(void)
     CHECK_U64(c->redact.dflt.shapes, REDACT_SHAPE_BEARER | REDACT_SHAPE_JWT);
     CHECK_U64(c->redact.rule_count, 2);
 
-    /* The vault opt-out: empty lists really do empty the inherited rule. */
+    /* Empty lists clear the inherited rule, so vault opts out of masking. */
     pod_identity vault = { .namespace_ = (char *)"vault", .pod = (char *)"p",
                            .container = (char *)"c" };
     const redact_rule *r = config_redact_for(c, &vault);
     CHECK(!redact_rule_active(r));
 
-    /* An override that only restates shapes inherits the keys. */
+    /* An override that sets only shapes inherits the keys. */
     pod_identity gw = { .namespace_ = (char *)"demo", .pod = (char *)"p",
                        .container = (char *)"gateway" };
     r = config_redact_for(c, &gw);
@@ -2577,7 +2597,8 @@ static void test_redact_section(void)
 
     config_free(c);
 
-    /* An absent section is masking off, which is the built-in default. */
+    /* Without a redact section masking is off, which is the built-in
+     * default. */
     config *off = load("input: { pods_dir: /a }\n");
     CHECK(off != nullptr);
     if (off) {
@@ -2608,8 +2629,8 @@ static void test_redact_reload_is_live(void)
     config *masked = load("input: { pods_dir: /a }\nredact: { keys: [password] }\n");
     CHECK(masked != nullptr);
     if (masked) {
-        /* Turning masking on is exactly the kind of change that must not
-         * wait for a restart. */
+        /* A reload may turn masking on, because that must not wait for a
+         * restart. */
         char err[CONFIG_ERROR_MAX];
         CHECK(config_reload_ok(base, masked, err, sizeof(err)));
         config_free(masked);
@@ -2618,11 +2639,11 @@ static void test_redact_reload_is_live(void)
 }
 
 #if !LOGAGENT_HAVE_TLS
-/* A build without TLS refuses what would need it when the configuration is
- * read, so -t says so too: an https endpoint, which it must never quietly
- * reach in the clear, and a Cloud Logging sink at its own endpoint, which is
- * https and nothing else. The Cloud Logging tests above run only where such a
- * sink can exist. */
+/* Checks that a build without TLS refuses anything that needs TLS when the
+ * configuration is read, so that -t reports it too. This covers an https url,
+ * which must never be reached in plain text, and a Cloud Logging sink at its
+ * default endpoint, which is https only. The other Cloud Logging tests run
+ * only in builds with TLS. */
 static void test_no_tls(void)
 {
     reject("sinks:\n  - { name: gcp, type: cloud_logging }\n"
@@ -2635,8 +2656,8 @@ static void test_no_tls(void)
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "no TLS support");
 
-    /* Pointed at a plain-http endpoint -- an emulator -- it is a sink like
-     * any other. */
+    /* With a plain http url, such as an emulator, the Cloud Logging sink is
+     * accepted. */
     config *c = load("sinks:\n  - { name: gcp, type: cloud_logging, url: \"http://127.0.0.1:8085\" }\n"
                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
     CHECK(c != nullptr);
@@ -2645,8 +2666,9 @@ static void test_no_tls(void)
 #endif /* !LOGAGENT_HAVE_TLS */
 
 #if !LOGAGENT_HAVE_H2
-/* gRPC is HTTP/2, and a build without it says so when a configuration asks
- * for it, rather than starting a sink that can never send. */
+/* Checks that a build without HTTP/2 refuses transport: grpc when the file is
+ * read, because gRPC needs HTTP/2. Otherwise the sink would start and never
+ * send. */
 static void test_grpc_needs_http2(void)
 {
 #if LOGAGENT_HAVE_TLS
@@ -2661,9 +2683,8 @@ static void test_grpc_needs_http2(void)
 #endif
 
 #if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
-/* Which of the two spellings of the Cloud Logging API a sink speaks. Named
- * rather than a flag, so a configuration says which transport it means and a
- * typo is refused rather than read as "not grpc". */
+/* Checks the Cloud Logging transport setting, rest or grpc. It is a name and
+ * not a flag, so that a typo is refused instead of read as "not grpc". */
 static void test_gcp_transport(void)
 {
     config *c = load("sinks:\n"
@@ -2677,8 +2698,8 @@ static void test_gcp_transport(void)
         config_free(c);
     }
 
-    /* Spelled out, and the default, which must be the transport with the
-     * evidence behind it rather than the newer one. */
+    /* rest written out, and rest as the default. The default must be the
+     * proven transport, not the newer one. */
     c = load("sinks:\n"
              "  - { name: gcp, type: cloud_logging, transport: rest }\n"
              "routes:\n  - { match: {}, sinks: [gcp] }\n");
@@ -2697,8 +2718,8 @@ static void test_gcp_transport(void)
         config_free(c);
     }
 
-    /* Anything else is a refusal at load, not a silent fallback: a sink that
-     * quietly used the other transport would be delivering, and impossible to
+    /* Any other value is refused at load, with no silent fallback. A sink
+     * that used the other transport would still deliver, so nobody would
      * notice. */
     reject("sinks:\n  - { name: gcp, type: cloud_logging, transport: http2 }\n"
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
@@ -2710,8 +2731,9 @@ static void test_gcp_transport(void)
 #endif /* LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS */
 
 #if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
-/* A sink is never rebuilt under a live batch, and the transport decides which
- * client it was built with -- so changing it makes the sink anew. */
+/* Checks that changing the transport replaces the sink. The transport decides
+ * which client the sink is built with, and a sink is never changed while a
+ * batch is in flight. */
 static void test_reload_remakes_for_transport(void)
 {
     const char *before = "sinks:\n"
@@ -2729,10 +2751,10 @@ static void test_reload_remakes_for_transport(void)
     config_free(a);
     config_free(b);
 }
-#endif /* LOGAGENT_HAVE_H2 */
+#endif /* LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS */
 
-/* The push ceiling is read once, when the sink is built, like every other
- * batch setting -- so a reload that moves it makes the sink anew. */
+/* Checks that changing max_push_bytes replaces the sink. Like every batch
+ * setting, it is read once, when the sink is built. */
 static void test_reload_remakes_for_max_push_bytes(void)
 {
     const char *before = "sinks:\n"
@@ -2752,10 +2774,9 @@ static void test_reload_remakes_for_max_push_bytes(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* An OTLP sink needs a url and nothing else. What is worth checking is the two
- * settings no other sink has: an arbitrary map of headers -- the first
- * configuration in the agent whose keys are not known before the file is read
- * -- and which of three things the record's body should be. */
+/* Checks the OTLP sink. It needs only a url. The test covers the two settings
+ * no other sink has: headers, a map whose keys are not known before the file
+ * is read, and body, which picks one of three things for the record's body. */
 static void test_otlp_sink(void)
 {
     config *c = load("sinks:\n"
@@ -2766,7 +2787,7 @@ static void test_otlp_sink(void)
     CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->sinks[0].type, "otlp");
-        CHECK(!c->sinks[0].grpc); /* http, the transport every build can speak */
+        CHECK(!c->sinks[0].grpc); /* http, which every build supports */
         CHECK_U64(c->sinks[0].body_mode, SINK_BODY_LINE);
         CHECK_U64(c->sinks[0].header_count, 0);
         CHECK_U64(c->sinks[0].resource_attr_count, 0);
@@ -2804,7 +2825,7 @@ static void test_otlp_sink(void)
         config_free(c);
     }
 
-    /* Spelled out, and the same as the default. */
+    /* transport: http written out, which is the default, and body: none. */
     c = load("sinks:\n"
              "  - { name: o, type: otlp, url: \"http://c:4318\", transport: http, body: none }\n"
              "routes:\n  - { match: {}, sinks: [o] }\n");
@@ -2822,17 +2843,18 @@ static void test_otlp_sink(void)
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "\"line\", \"message\" and \"none\" are");
 
-    /* The other spelling is per type: Cloud Logging's alternative to gRPC is a
-     * REST transcoding and OTLP's is its own HTTP binding, so the message has
-     * to name the right one or it sends people to the wrong key. */
+    /* The transport other than gRPC has a different name per sink type: rest
+     * for Cloud Logging and http for OTLP. The error must name the right one,
+     * or it sends users to the wrong value. */
     reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", transport: rest }\n"
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "\"http\" and \"grpc\" are");
 }
 #endif /* LOGAGENT_HAVE_H2 */
 
-/* gzip by default, lz4 or none when asked; lz4 only for an OTLP sink over
- * HTTP, because gRPC receivers and Elasticsearch would refuse every request. */
+/* Checks sink compression: gzip by default, lz4 or none when set. lz4 is
+ * allowed only for an OTLP sink over HTTP, because gRPC receivers and
+ * Elasticsearch would refuse every request. */
 static void test_sink_compression(void)
 {
     static const struct {
@@ -2869,9 +2891,10 @@ static void test_sink_compression(void)
            "lz4 is for transport http");
 }
 
-/* A header name or value carrying a newline splits one request into two.
- * http.c refuses it again when the request is built; refusing it here is what
- * makes `logagent -t` say so before anything is deployed. */
+/* Checks that header names and values are validated when the file is read. A
+ * newline in a header splits one request into two. http.c also refuses it
+ * when it builds the request, but refusing it here makes `logagent -t` report
+ * it before anything is deployed. */
 static void test_otlp_header_hygiene(void)
 {
     static const char *const HEAD = "sinks:\n"
@@ -2889,15 +2912,15 @@ static void test_otlp_header_hygiene(void)
     snprintf(text, sizeof(text), "%s      \"x-bad\": \"a\\rb\"\n%s", HEAD, TAIL);
     reject(text, "carriage return");
 
-    /* A space is not in the token set, and neither is a colon -- which would
-     * be read as the end of the name by anything parsing the header back. */
+    /* A header name must be a token. A space is not allowed, and neither is
+     * a colon, which a parser would read as the end of the name. */
     snprintf(text, sizeof(text), "%s      \"bad name\": v\n%s", HEAD, TAIL);
     reject(text, "header name");
 
     snprintf(text, sizeof(text), "%s      \"x-bad:\": v\n%s", HEAD, TAIL);
     reject(text, "header name");
 
-    /* A tab is field content in RFC 9110 and is left alone. */
+    /* RFC 9110 allows a tab in a field value, so it is accepted. */
     snprintf(text, sizeof(text), "%s      x-ok: \"a\\tb\"\n%s", HEAD, TAIL);
     config *c = load(text);
     CHECK(c != nullptr);
@@ -2906,7 +2929,7 @@ static void test_otlp_header_hygiene(void)
         config_free(c);
     }
 
-    /* A map is a map, not a list, and a value is a value. */
+    /* headers must be a map, and each value must be a scalar. */
     reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", headers: [a, b] }\n"
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "headers must be a map");
@@ -2916,7 +2939,8 @@ static void test_otlp_header_hygiene(void)
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "must be a value");
 
-    /* The cap is what stops a map that should have been a Secret. */
+    /* The limit is 8 headers. A longer list belongs in a Secret, read
+     * through header_file. */
     snprintf(text, sizeof(text),
              "%s      a1: v\n      a2: v\n      a3: v\n      a4: v\n"
              "      a5: v\n      a6: v\n      a7: v\n      a8: v\n      a9: v\n%s",
@@ -2924,9 +2948,9 @@ static void test_otlp_header_hygiene(void)
     reject(text, "at most 8");
 }
 
-/* Every OTLP setting is startup-only, for the reason every other sink's are:
- * the sink is built once, around a client and a batch, and is never rebuilt
- * under a request already in flight. */
+/* Checks that a reload that changes any OTLP setting replaces the sink. A
+ * sink is built once, around a client and a batch, and is never changed while
+ * a request is in flight. */
 static void test_otlp_reload_rules(void)
 {
     static const char *const BASE = "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
@@ -2979,8 +3003,8 @@ static void test_otlp_reload_rules(void)
         config_free(next);
     }
 
-    /* An untouched file keeps the sink, so what is seen above is the change
-     * rather than the sink type. */
+    /* An unchanged file keeps the sink. This shows that the replacements
+     * above come from the changes, not from the sink type. */
     config *identical = load(BASE);
     CHECK(identical != nullptr);
     if (identical) {
@@ -2990,9 +3014,9 @@ static void test_otlp_reload_rules(void)
     config_free(base);
 }
 
-/* A configuration remembers what text it was parsed from, as a hash and a
- * length: the same text is the same pair, another text another, and the
- * built-in defaults, which no text made, are zero and zero. */
+/* Checks text_hash and text_len, which record the text a configuration was
+ * parsed from. The same text gives the same pair, and a different text a
+ * different pair. The built-in defaults have 0 and 0. */
 static void test_a_configuration_knows_its_text(void)
 {
     static const char TEXT[] = "input:\n  start_position: end\n";

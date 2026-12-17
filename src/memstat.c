@@ -10,34 +10,36 @@
 #  include <malloc.h>
 #endif
 
-/* Only when the Makefile links with --wrap; otherwise __real_malloc and the
- * rest are undefined and the link fails. */
+/* Built only when the Makefile links with --wrap. Otherwise __real_malloc
+ * and the other __real_ functions are undefined and the link fails. */
 #if defined(LOGAGENT_WRAP_MALLOC)
 
-/* Plain counters, not metrics: they are bumped a few hundred thousand times
- * a second, and the sampler publishes them once a second.
+/* Plain counters, not metrics, because they are incremented a few hundred
+ * thousand times a second. The sampler publishes them once a second.
  *
- * Not atomic: only the loop's thread is counted. The resolver thread
- * (resolver.c) calls memstat_thread_uncounted(); its blocks live only inside
- * getaddrinfo and freeaddrinfo. */
+ * They are not atomic, because only the loop's thread is counted. The
+ * resolver thread (resolver.c) calls memstat_thread_uncounted(). Its blocks
+ * are allocated in getaddrinfo and freed in freeaddrinfo. */
 static uint64_t g_mallocs;
 static uint64_t g_callocs;
 static uint64_t g_reallocs;
 static uint64_t g_frees;
 
-/* How deep we are inside our own wrappers. Only the outermost call counts:
- * on a static link, libc's calls between its own allocator functions (musl's
- * calloc is malloc plus memset) also go through --wrap and would count one
- * block twice.
+/* Nesting depth of the wrappers. Only the outermost call is counted. In a
+ * static link, calls between libc's own allocator functions also go through
+ * --wrap (musl's calloc is malloc plus memset), and would count one block
+ * twice.
  *
- * Per thread, so the resolver thread's depth never hides the loop's calls. */
+ * The depth is per thread, so that the resolver thread's depth never hides
+ * the loop's calls. */
 static _Thread_local unsigned g_depth;
 
 /* Forced failures for the unit tests (see memstat.h). Only the outermost
- * call fails, as only it is counted. In the agent's build fails() folds away. */
+ * call can fail, because only that call is counted. In the agent's build,
+ * fails() compiles to nothing. */
 #if defined(LOGAGENT_ALLOC_FAULTS)
-static uint64_t g_fail_in;   /* allocations until the one that fails; 0: none */
-static size_t   g_fail_size; /* or the next of exactly this many bytes; 0: none */
+static uint64_t g_fail_in;   /* allocations left before one fails, or 0 */
+static size_t   g_fail_size; /* size of the next allocation to fail, or 0 */
 static uint64_t g_failed;
 
 static bool fails(size_t n)
@@ -61,7 +63,7 @@ static inline bool fails(size_t n)
 
 /* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
  *
- * --wrap fixes these names and needs them external. */
+ * --wrap requires these names, with external linkage. */
 extern void *__real_malloc(size_t n);
 extern void *__real_calloc(size_t n, size_t size);
 extern void *__real_realloc(void *p, size_t n);
@@ -79,7 +81,8 @@ void *__wrap_malloc(size_t n)
     bool outer = g_depth++ == 0;
     void *p    = __real_malloc(n);
     g_depth--;
-    /* A failed call made no block, so it is not counted. Same below. */
+    /* A failed call allocated no block, so it is not counted. The same
+     * applies below. */
     if (outer && p)
         g_mallocs++;
     return p;
@@ -99,17 +102,19 @@ void *__wrap_calloc(size_t n, size_t size)
 
 void *__wrap_realloc(void *p, size_t n)
 {
-    /* Three functions in one: realloc(nullptr, n) allocates; realloc(p, 0)
-     * frees on glibc (musl returns a small live block, but the tree never
-     * asks: buf_grow floors at 64 and buf_compact calls buf_free); the rest
-     * resize, creating nothing. */
+    /* realloc does one of three things. realloc(nullptr, n) allocates a
+     * block. realloc(p, 0) frees the block on glibc. musl returns a small live
+     * block instead, but the agent never calls realloc(p, 0), because buf_grow
+     * allocates at least 64 bytes and buf_compact calls buf_free. Any other
+     * call resizes a block and creates none. It counts as one resize, even if
+     * libc builds it from malloc and free. */
     if (n && fails(n))
         return nullptr;
     bool  outer = g_depth++ == 0;
     void *q     = __real_realloc(p, n);
     g_depth--;
     if (!outer)
-        return q; /* a resize libc built out of malloc and free is still one */
+        return q; /* only the outermost call is counted */
     if (!p)
         g_mallocs += q != nullptr;
     else if (n == 0)
@@ -121,7 +126,7 @@ void *__wrap_realloc(void *p, size_t n)
 
 void __wrap_free(void *p)
 {
-    /* free(nullptr) is a no-op and not counted. */
+    /* free(nullptr) does nothing and is not counted. */
     bool outer = g_depth++ == 0;
     if (outer && p)
         g_frees++;
@@ -129,8 +134,8 @@ void __wrap_free(void *p)
     g_depth--;
 }
 
-/* glibc's strdup calls malloc inside libc, out of --wrap's reach, so strdup
- * is wrapped too and counted as a malloc. */
+/* glibc's strdup calls malloc inside libc, where --wrap does not reach. So
+ * strdup and strndup are wrapped too, and each call counts as a malloc. */
 extern char *__real_strdup(const char *s);
 extern char *__real_strndup(const char *s, size_t n);
 
@@ -172,15 +177,16 @@ void memstat_read(memstat_counts *out)
 
 uint64_t memstat_live_blocks(void)
 {
-    /* Resizes create nothing. Saturates at zero: the counters are not atomic,
-     * and a torn pair must not show as a huge number. */
+    /* Resizes create no blocks. The result stops at zero, because the
+     * counters are not atomic, and an inconsistent pair of reads must not show
+     * as a huge number. */
     uint64_t made = g_mallocs + g_callocs;
     return made > g_frees ? made - g_frees : 0;
 }
 
 bool memstat_live_reliable(void)
 {
-    /* A property of the link: computed once. */
+    /* The result depends only on the link, so it is computed once. */
     static int answer = -1;
     if (answer >= 0)
         return answer == 1;
@@ -188,8 +194,8 @@ bool memstat_live_reliable(void)
     uint64_t made_before  = g_mallocs + g_callocs;
     uint64_t freed_before = g_frees;
 
-    /* opendir allocates and closedir frees, both inside libc; a static link
-     * may count only one half. */
+    /* opendir allocates and closedir frees, both inside libc. A static link
+     * may count only one of the two calls. */
     DIR *d = opendir("/");
     if (d)
         closedir(d);
@@ -197,7 +203,8 @@ bool memstat_live_reliable(void)
     uint64_t made  = (g_mallocs + g_callocs) - made_before;
     uint64_t freed = g_frees - freed_before;
 
-    /* Equal means both halves counted, or neither; either is reliable. */
+    /* Equal counts mean both calls were counted, or neither. Both cases are
+     * reliable. */
     answer = made == freed ? 1 : 0;
     return answer == 1;
 }
@@ -209,11 +216,12 @@ bool memstat_counting(void)
 
 void memstat_thread_uncounted(void)
 {
-    /* As if inside a wrapper for the thread's life: nothing is outermost. */
+    /* Act as if the thread is always inside a wrapper, so that no call is
+     * outermost and none is counted. */
     g_depth = 1;
 }
 
-#else /* the link did not wrap the allocator */
+#else /* the allocator is not wrapped */
 
 void memstat_thread_uncounted(void) {}
 
@@ -229,7 +237,7 @@ uint64_t memstat_live_blocks(void)
 
 bool memstat_live_reliable(void)
 {
-    return false; /* nothing is counted at all, so nothing can be trusted */
+    return false; /* nothing is counted, so the difference means nothing */
 }
 
 bool memstat_counting(void)
@@ -284,7 +292,7 @@ uint64_t memstat_failed(void)
 bool memstat_heap_known(void)
 {
     /* glibc's allocator has an arena or a mapping once anything was
-     * allocated; a replacement allocator leaves both at zero. */
+     * allocated. A replacement allocator leaves both at zero. */
     memstat_heap h;
     memstat_heap_read(&h);
     return h.arena + h.mmapped != 0;
@@ -295,7 +303,8 @@ void memstat_heap_read(memstat_heap *out)
     memset(out, 0, sizeof(*out));
 #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #  if __GLIBC_PREREQ(2, 33)
-    /* Not mallinfo: its int fields truncate past 2 GB. */
+    /* Use mallinfo2, not mallinfo, because mallinfo's int fields overflow
+     * past 2 GB. */
     struct mallinfo2 mi = mallinfo2();
     out->in_use     = mi.uordblks;
     out->heap_free  = mi.fordblks;

@@ -18,19 +18,19 @@ typedef struct {
     cpserver  *cp;
     http_conn *conn;
     char       node[256];
-    /* The LogConfig version the agent holds, while newer than the one this
-     * replica sent it; see lc_catch_up(). */
+    /* The LogConfig version the agent holds, while it is newer than the
+     * version this replica sent. 0 otherwise. See lc_catch_up(). */
     uint64_t   lc_wants;
     bool       in_use;
 } subscriber;
 
-/* The `cause` of logagent_cp_connects_denied_total. */
+/* The values of the `cause` label of logagent_cp_connects_denied_total. */
 typedef enum {
-    DENIED_TOKEN,       /* 401: no bearer token, or not the one held here */
-    DENIED_NOT_READY,   /* 503: nothing is served before the first lists are whole */
-    DENIED_UNKNOWN_POD, /* 409: no pod holds the address asked from */
-    DENIED_OTHER_NODE,  /* 409: the pod that holds it is on another node */
-    DENIED_SLOTS,       /* 503: max_subscribers are taken */
+    DENIED_TOKEN,       /* 401: no bearer token, or the wrong one */
+    DENIED_NOT_READY,   /* 503: first lists or document reads not finished */
+    DENIED_UNKNOWN_POD, /* 409: no pod has the client's address */
+    DENIED_OTHER_NODE,  /* 409: the pod with that address is on another node */
+    DENIED_SLOTS,       /* 503: all max_subscribers slots are taken */
     DENIED_CAUSES
 } denied_cause;
 
@@ -44,7 +44,7 @@ struct cpserver {
     char     token[512];
     bool     check_token;
     char    *token_file;   /* see cpserver_config */
-    bool     token_warned; /* a failed read of it was logged */
+    bool     token_warned; /* a failed read of token_file was logged */
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
 
@@ -60,7 +60,8 @@ struct cpserver {
     uint32_t    sub_cap;
     uint32_t    sub_count;
 
-    /* Each event is serialised once for all subscribers on its node. */
+    /* Each event is serialised once into this buffer and sent to all
+     * subscribers on its node. */
     buf scratch;
 
     http_route route;
@@ -112,7 +113,8 @@ static bool put_blob(buf *b, const char *key, const char *blob, uint32_t count)
     return true;
 }
 
-/* One frame, shaped like an apiserver watch event. */
+/* Writes one pod frame into `b`, in the shape of an apiserver watch event.
+ * Returns false if the buffer cannot grow. */
 static bool emit_pod(buf *b, const pod_entry *e, const char *type)
 {
     buf_reset(b);
@@ -126,33 +128,37 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
     if (e->name && !put_field(b, "name", e->name))
         return false;
     if (e->rv) {
-        /* A string, as the apiserver writes it. */
+        /* Written as a string, as the apiserver does. */
         TRY(buf_printf(b, ",\"resourceVersion\":\"%llu\"", (unsigned long long)e->rv));
     }
     if (!put_blob(b, "labels", e->labels, e->label_count))
         return false;
     if (!put_blob(b, "annotations", e->annotations, e->ann_count))
         return false;
-    /* Already resolved: a Deployment, not its ReplicaSet, whose
-     * pod-template-hash label may have been cut. The agent takes it as is. */
+    /* The owner is already resolved, for example to the Deployment instead
+     * of its ReplicaSet. The agent uses it as is, because the
+     * pod-template-hash label it would need may have been cut. */
     TRY(podcache_write_owner(b, e->owner));
     TRY(buf_puts(b, "}"));
-    /* Whether it ended, and which containers terminated (podcache_put). */
+    /* Whether the pod ended, and which containers terminated (see
+     * podcache_put). */
     TRY(podcache_write_status(b, e, false));
-    /* Its namespace's labels, when namespaces are watched. No apiserver
-     * writes this member, so it tells the agent the labels are known. */
+    /* The labels of the pod's namespace, when namespaces are watched. The
+     * apiserver never writes this member, so its presence means that the
+     * namespace labels are known. */
     TRY(podcache_write_namespace_labels(b, e));
 
     TRY(buf_puts(b, "}}\n"));
     return true;
 }
 
-/* A whole document in one frame, told apart by kind; doc_fits() decides
- * whether it can be sent. The stamp is the resourceVersion it was built
- * from, so an agent moving between replicas can tell an older one. With no
- * ConfigMap or CRD there is no stamp: an agent applies such an override
- * document at once, but holds back such a LogConfig document while it has a
- * stamped one (docguard.h). */
+/* Writes a whole document into one frame, with `kind` naming the document.
+ * doc_fits() decides whether the frame can be sent. `version` stamps the
+ * frame with the resourceVersion the document was built from, so that an
+ * agent that moves between replicas can detect an older document. Without a
+ * ConfigMap or CRD there is no stamp. An agent applies an unstamped override
+ * document at once, but delays an unstamped LogConfig document while it has
+ * a stamped one (docguard.h). */
 static bool emit_doc(buf *b, const char *kind, const char *version, const char *text, size_t len)
 {
     buf_reset(b);
@@ -172,10 +178,12 @@ static const char *logconfig_version(const cpserver *cp)
     return cp->logconfig_watch ? k8s_resource_version(cp->logconfig_watch) : nullptr;
 }
 
-/* The LogConfig stamp: the watch's version once the compiled document covers
- * it, else the last version it covered. The compile lags the watch by a
- * debounce, and the old document stamped with the new version would replace
- * a newer one an agent holds. */
+/* Returns the stamp for the LogConfig document. Once the compiled document
+ * includes every change up to the watch's resourceVersion, the stamp is that
+ * version. While a compile is pending, the stamp stays at the last version
+ * the document included. Compiling lags the watch by a debounce delay. If
+ * the old document were stamped with the new version, an agent would accept
+ * it in place of a newer document it already has. */
 static const char *logconfig_stamp(cpserver *cp)
 {
     const char *watch = logconfig_version(cp);
@@ -188,17 +196,19 @@ static const char *logconfig_stamp(cpserver *cp)
 
 /* ------------------------------------------------------------ delivering -- */
 
-/* Empties the scratch buffer and shrinks it to CPSERVER_SCRATCH_KEEP, so a
- * large document or pod does not keep its memory. */
+/* The capacity the scratch buffer keeps between uses. */
 static constexpr size_t CPSERVER_SCRATCH_KEEP = 64u * 1024u;
 
+/* Empties the scratch buffer and shrinks it to CPSERVER_SCRATCH_KEEP, so that
+ * a large document or pod does not keep its memory. */
 static void scratch_settle(cpserver *cp)
 {
     buf_reset(&cp->scratch);
     buf_shrink(&cp->scratch, CPSERVER_SCRATCH_KEEP);
 }
 
-/* A node name for a log line. A pod that has not been scheduled has none. */
+/* Returns the node name for a log message, or "(unscheduled)" for a pod that
+ * has no node yet. */
 static const char *or_none(const char *s)
 {
     return s && *s ? s : "(unscheduled)";
@@ -210,15 +220,18 @@ static void drop(subscriber *s, const char *why)
         return;
     log_debug("control plane: dropping the subscriber for %s (%s)", s->node, why);
     metric_inc(s->cp->m_drops);
-    /* Closing runs on_subscriber_closed, which clears the slot. */
+    /* Closing the connection runs on_subscriber_closed, which frees the
+     * slot. */
     http_conn_close(s->conn);
 }
 
 static bool send_to(subscriber *s, const char *p, size_t n)
 {
     if (!http_stream_write(s->conn, p, n)) {
-        /* A refused write has already closed the connection and cleared the
-         * slot, so drop() counts nothing: count it here, with the slow ones. */
+        /* If the failed write already closed the connection, the slot is
+         * free and drop() does nothing, so count the drop here. Otherwise,
+         * for example when the subscriber is too far behind, the connection
+         * is still open, and drop() closes it and counts it. */
         if (!s->in_use)
             metric_inc(s->cp->m_drops);
         drop(s, "too far behind, or gone");
@@ -244,9 +257,10 @@ static void announce_change(cpserver *cp, podcache_op op, const pod_entry *e,
 {
     metric_inc(cp->m_events);
 
-    /* A pod's node changes only from unscheduled to scheduled; withdraw it
-     * from the old node first. A change that cannot be serialised is never
-     * resent: those subscribers stay wrong until they reconnect. */
+    /* If the pod's node changed, first send a deletion to the old node. A
+     * pod's node only changes from none to a node. A change that cannot be
+     * serialised is never sent again, so those subscribers stay out of date
+     * until they reconnect. */
     if (prev_node && (!e->node || strcmp(prev_node, e->node) != 0)) {
         if (emit_pod(&cp->scratch, e, "DELETED"))
             broadcast(cp, prev_node, cp->scratch.p, cp->scratch.len);
@@ -275,11 +289,12 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
     scratch_settle(cp);
 }
 
-/* Whether the document frame in the scratch buffer can be sent at all. One
- * larger than a subscriber's whole buffer (down to 64 KB; documents reach
- * four times that) or than CPCLIENT_MAX_FRAME would drop every subscriber,
- * pods and all, on every attempt. So it is not sent, doc_fits() logs the
- * setting to change, and the agents keep their document and subscription. */
+/* Returns whether the document frame in the scratch buffer can be sent at
+ * all. A frame larger than a subscriber's whole buffer or than
+ * CPCLIENT_MAX_FRAME would drop every subscriber on every attempt. The buffer
+ * can be as small as 64 KB, and documents can be four times that. Such a
+ * frame is not sent. doc_fits() logs the setting to change, and the agents
+ * keep their document and subscription. */
 static bool doc_sendable(const cpserver *cp)
 {
     return cp->scratch.len <= cp->max_stream_bytes && cp->scratch.len <= CPCLIENT_MAX_FRAME;
@@ -311,8 +326,9 @@ static void broadcast_all(cpserver *cp, const char *p, size_t n)
     }
 }
 
-/* To every subscriber, not by node: the document is cluster-wide, and
- * routing it would mean evaluating the rules here too, in a second place. */
+/* Sends the override document to every subscriber, not per node. The
+ * document applies to the whole cluster. Filtering it per node would mean
+ * evaluating the rules here too, in a second place. */
 static void push_overrides(cpserver *cp)
 {
     size_t      n    = 0;
@@ -342,7 +358,9 @@ static uint64_t version_number(const char *v)
     return v && *v ? strtoull(v, nullptr, 10) : 0;
 }
 
-/* Like push_overrides: the compiled LogConfig document is cluster-wide too. */
+/* Sends the compiled LogConfig document to every subscriber, like
+ * push_overrides, because it also applies to the whole cluster. Then clears
+ * lc_wants for subscribers whose version the sent stamp has reached. */
 static void push_logconfigs(cpserver *cp)
 {
     size_t      n    = 0;
@@ -372,10 +390,11 @@ static void on_logconfig_change(void *ud)
     scratch_settle(cp);
 }
 
-/* Replicas' LogConfig watches advance at their own pace, so an agent that
- * moves here may hold the same text under a newer stamp and would hold back
- * what it is sent. Once this replica's stamp reaches the one the agent said
- * it holds, the document is sent to it again. */
+/* Each replica's LogConfig watch advances at its own pace. An agent that
+ * connects to this replica may hold the same text under a newer stamp, and
+ * would then delay the document this replica sends. When this replica's
+ * stamp reaches the version the agent reported, the document is sent to
+ * that agent again. */
 static void lc_catch_up(cpserver *cp)
 {
     if (cp->logconfigs_unknown)
@@ -391,7 +410,7 @@ static void lc_catch_up(cpserver *cp)
         if (!built) {
             size_t      n    = 0;
             const char *text = cp->logconfigs ? lcstore_text(cp->logconfigs, &n) : "";
-            /* One that cannot be sent was logged when compiled. */
+            /* doc_fits() already logged a document that cannot be sent. */
             sends = emit_doc(&cp->scratch, "LogConfig", version, text, n) && doc_sendable(cp);
             built = true;
         }
@@ -401,9 +420,9 @@ static void lc_catch_up(cpserver *cp)
     }
 }
 
-/* Whether the LogConfig document sent reflects what the watch has read: not
- * while the watch fails, nor after a failure until the list that ended it is
- * compiled. */
+/* Returns whether the LogConfig document being sent includes everything the
+ * watch has read. Returns false while the watch fails, and after a failure
+ * until the list that ended the failure has been compiled. */
 static bool logconfigs_read(cpserver *cp)
 {
     const k8s *w = cp->logconfig_watch;
@@ -420,21 +439,22 @@ static bool logconfigs_read(cpserver *cp)
     return true;
 }
 
-/* The keepalive as this replica would send it now, and its length. */
+/* Returns the keepalive frame this replica sends now, and its length in
+ * `len`. */
 static const char *keepalive_frame(cpserver *cp, size_t *len)
 {
     static const char ka[]    = "{\"type\":\"KEEPALIVE\"}\n";
     static const char stale[] = "{\"type\":\"KEEPALIVE\",\"current\":false}\n";
 
-    /* The keepalive re-arms the agent's idle deadline, detects a vanished
-     * peer when the write fails, and says whether this replica reads the
-     * apiserver: an agent must not take a cut-off replica's old documents for
-     * a history that went back (docguard.h). The override polls are the
-     * measure, since a healthy watch can be silent for minutes. */
+    /* The keepalive resets the agent's idle timeout, and a failed write
+     * detects a peer that is gone. It also reports whether this replica can
+     * read the apiserver. An agent must not mistake the old documents of a
+     * cut-off replica for a history that went back (docguard.h). The override
+     * polls decide this, because a healthy watch can be silent for minutes. */
     bool current = !cp->overrides || cpstore_current(cp->overrides);
     *len         = current ? sizeof(ka) - 1 : sizeof(stale) - 1;
-    /* The LogConfig watch can fail on its own (its RBAC removed, say), so
-     * it is reported separately. */
+    /* The LogConfig watch can fail by itself, for example when its RBAC is
+     * removed, so it is reported separately. */
     static const char lc_stale[] = "{\"type\":\"KEEPALIVE\",\"logconfigs\":false}\n";
     if (current && !logconfigs_read(cp)) {
         *len = sizeof(lc_stale) - 1;
@@ -446,8 +466,8 @@ static const char *keepalive_frame(cpserver *cp, size_t *len)
 static void keepalive_tick(void *ud)
 {
     cpserver *cp = ud;
-    /* Catch-up documents first: an agent relies on a document only after a
-     * keepalive that follows it. */
+    /* Send catch-up documents first, because an agent trusts a document only
+     * after a keepalive that follows it. */
     lc_catch_up(cp);
     size_t      len = 0;
     const char *say = keepalive_frame(cp, &len);
@@ -471,7 +491,8 @@ static void on_subscriber_closed(void *ud)
     metric_set(s->cp->m_subscribers, s->cp->sub_count);
 }
 
-/* The shared secret as the file holds it now. */
+/* Reads the shared secret from token_file again. If the read fails, keeps the
+ * previous secret and logs a warning once. */
 static void refresh_token(cpserver *cp)
 {
     if (!cp->token_file)
@@ -513,7 +534,8 @@ static bool token_ok(cpserver *cp, const http_request *r)
     size_t want = strlen(cp->token);
     if (vl != want)
         return false;
-    /* Constant time for the compared length; it costs no more code. */
+    /* Compare in constant time over the token's length. It costs no extra
+     * code. */
     unsigned diff = 0;
     for (size_t i = 0; i < want; i++)
         diff |= (unsigned char)v[i] ^ (unsigned char)cp->token[i];
@@ -524,8 +546,8 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
 {
     cpserver *cp = ud;
 
-    /* HEAD cannot ask for a body that never ends, and a stream for it would
-     * waste a subscriber slot. */
+    /* Refuse HEAD. A HEAD request cannot receive a body that never ends, and
+     * a stream for it would waste a subscriber slot. */
     if (r->head_only) {
         (void)http_respond(c, 405, "Method Not Allowed", "text/plain",
                            "subscribe with GET\n", 19, true);
@@ -540,10 +562,11 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         return HTTP_ROUTE_DONE;
     }
 
-    /* Nothing is served before the first lists and document reads finish: a
-     * cold replica would tell agents their node has no pods and nothing is
-     * configured, which they cannot tell from the truth. The Service's
-     * readiness gate covers traffic through it; this covers the rest. */
+    /* Serve nothing until the first lists and document reads are complete.
+     * Otherwise a replica that just started would send agents an empty pod
+     * list and empty documents, and the agents cannot distinguish that from
+     * the real state. The Service's readiness gate covers traffic through the
+     * Service. This check covers all other traffic. */
     if ((cp->overrides && !cpstore_ready(cp->overrides)) ||
         (cp->logconfigs && !lcstore_ready(cp->logconfigs))) {
         metric_inc(cp->m_connects_denied[DENIED_NOT_READY]);
@@ -558,8 +581,9 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
                            "the pod cache is not populated yet\n", 35, false);
         return HTTP_ROUTE_DONE;
     }
-    /* And the namespaces, where watched: a pod sent before its namespace is
-     * listed would carry no namespace labels, which the agent believes. */
+    /* Also wait for the namespace list, if namespaces are watched. A pod sent
+     * before its namespace is listed would have no namespace labels, and the
+     * agent would accept that as correct. */
     if (!podcache_namespace_synced(cp->cache)) {
         metric_inc(cp->m_connects_denied[DENIED_NOT_READY]);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
@@ -567,10 +591,12 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         return HTTP_ROUTE_DONE;
     }
 
-    /* The node comes from the connection; the name the agent sends only
-     * picks among pods sharing its address. If the only such pod is on
-     * another node (a dead node's pod still holding it), refuse, or the
-     * agent would get that node's pods and never its own. A retry works. */
+    /* The node comes from the connection. The node name the agent sends is
+     * only used to choose between pods that share its address. If the only
+     * pod with that address is on another node, for example a pod on a dead
+     * node that still has the address, refuse the subscription. Otherwise the
+     * agent would get that node's pods and never its own. A later retry
+     * succeeds once a pod on the agent's node has the address. */
     char named[256];
     if (!r->query || !url_query_get(r->query, r->query_len, "node", named, sizeof(named)))
         named[0] = '\0';
@@ -636,9 +662,10 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     metric_inc(cp->m_connects_ok);
     http_conn_on_close(c, on_subscriber_closed, s);
 
-    /* The documents go first, so the agent routes by old rules as briefly as
-     * possible. They are sent even when empty: an agent restarted with a
-     * persisted document has to be told it no longer applies. */
+    /* Send the documents first, so that the agent uses old rules for as short
+     * a time as possible. They are sent even when empty, because an agent
+     * that restarted with a saved document must learn that it no longer
+     * applies. */
     if (!cp->overrides_unknown) {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
@@ -647,7 +674,8 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
                      cp->overrides ? cpstore_document_version(cp->overrides) : nullptr, otext,
                      olen);
         if (built && !doc_fits(cp, "override", olen)) {
-            /* Sendable to nobody: dropping this agent would drop them all. */
+            /* The document cannot be sent to any agent. Dropping this agent
+             * for it would mean dropping every agent. */
         } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {
             log_warn("control plane: could not send %s the override document; dropping the "
                      "subscriber rather than letting it run on stale rules",
@@ -657,13 +685,13 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         }
     }
 
-    /* The LogConfig document next, by the same rules. */
+    /* Send the LogConfig document next, by the same rules. */
     if (!cp->logconfigs_unknown) {
         size_t      llen = 0;
         const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
         bool        built = emit_doc(&cp->scratch, "LogConfig", logconfig_stamp(cp), ltext, llen);
         if (built && !doc_fits(cp, "LogConfig", llen)) {
-            /* The same: it can be sent to nobody. */
+            /* Same as above. It cannot be sent to any agent. */
         } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {
             log_warn("control plane: could not send %s the LogConfig document; dropping the "
                      "subscriber rather than letting it run on stale rules",
@@ -673,16 +701,18 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
         }
     }
 
-    /* The snapshot, then SYNCED, in the same ordered buffer as any event
-     * meanwhile, so no event overtakes the snapshot. A pod sent twice is
-     * harmless: the agent's put compares first. */
+    /* Send the snapshot, then SYNCED. They go through the same ordered
+     * buffer as any event sent in the meantime, so no event can overtake the
+     * snapshot. A pod sent twice is harmless, because the agent compares a
+     * pod with the cached one before storing it. */
     uint32_t n = 0;
     for (const pod_entry *e = podcache_node_first(cp->cache, node); e; e = e->next_by_node) {
         if (!e->node || strcmp(e->node, node) != 0)
             continue;
         if (!emit_pod(&cp->scratch, e, "ADDED")) {
-            /* An incomplete snapshot must never end with SYNCED: the agent
-             * would sweep away pods that exist. Drop it to retry. */
+            /* An incomplete snapshot must never end with SYNCED, because the
+             * agent would then remove pods that exist. Drop the subscriber so
+             * that it retries. */
             log_warn("control plane: could not serialise node %s's snapshot past %u pod(s); "
                      "dropping the subscriber rather than claiming it is complete",
                      node, n);
@@ -690,27 +720,30 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
             return HTTP_ROUTE_STREAM;
         }
         if (!send_to(s, cp->scratch.p, cp->scratch.len)) {
-            /* Not a slow reader: the snapshot is written at once, so the
-             * node's slice does not fit a subscriber's buffer and every retry
-             * fails alike. The log names the setting that fixes it. */
+            /* This is not a slow reader. The snapshot is written all at once,
+             * so a failure here means the node's pods do not fit in a
+             * subscriber's buffer, and every retry fails the same way. The
+             * log message names the setting that fixes it. */
             log_warn("control plane: could not send %s the snapshot for node %s: it does not fit "
                      "in %zu byte(s), reached %u pod(s). Raise "
                      "control_plane.subscriber_buffer.",
                      r->peer, node, cp->max_stream_bytes, n);
-            return HTTP_ROUTE_STREAM; /* dropped; the slot is already clear */
+            return HTTP_ROUTE_STREAM; /* already dropped and its slot freed */
         }
         n++;
     }
 
-    /* Stamped with how far this replica has read, so an agent on a replica
-     * that is behind does not take a pod missing here for a deleted one. */
+    /* SYNCED carries the resourceVersion this replica has read up to. An
+     * agent connected to a replica that is behind then keeps pods newer than
+     * that version instead of treating them as deleted. */
     buf_reset(&cp->scratch);
     if (buf_printf(&cp->scratch, "{\"type\":\"SYNCED\",\"kind\":\"Pod\",\"resourceVersion\":\"%s\"}\n",
                    k8s_resource_version(cp->watch)) == 0)
         (void)send_to(s, cp->scratch.p, cp->scratch.len);
 
-    /* A keepalive now, not at the first tick: until one arrives the agent
-     * treats the documents as unconfirmed (cpclient_documents_in_force). */
+    /* Send a keepalive now instead of at the first timer tick. Until a
+     * keepalive arrives, the agent treats the documents as unconfirmed
+     * (cpclient_documents_in_force). */
     size_t      ka_len = 0;
     const char *ka     = keepalive_frame(cp, &ka_len);
     (void)send_to(s, ka, ka_len);
@@ -743,8 +776,8 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->logconfig_watch = cfg->logconfig_watch;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
-    /* For doc_sendable() and the log messages. 0 means the server's
-     * default, which this repeats. */
+    /* Used by doc_sendable() and the log messages. 0 means the HTTP server's
+     * default, which this value repeats. */
     cp->max_stream_bytes = cfg->max_stream_bytes ? cfg->max_stream_bytes : (1u << 20);
     cp->sub_cap      = cfg->max_subscribers ? cfg->max_subscribers : 256;
     cp->scratch      = (buf)BUF_INIT;
@@ -805,7 +838,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
 
     http_server_config scfg = {
         .listen           = cfg->listen,
-        .max_conns        = cp->sub_cap + 8, /* room to send a refusal */
+        .max_conns        = cp->sub_cap + 8, /* spare slots to send refusals */
         .max_stream_bytes = cfg->max_stream_bytes,
         .routes           = &cp->route,
         .route_count      = 1,

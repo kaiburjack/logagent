@@ -1,6 +1,6 @@
-/* yaml.h -- the YAML subset logagent reads its config from.
+/* yaml.h -- the YAML subset that logagent reads its config from.
  *
- * It implements the part of YAML people write in config files:
+ * The parser supports the parts of YAML that config files use:
  *
  *   key: value                 maps, by indentation
  *   - item                     sequences, by indentation
@@ -9,15 +9,16 @@
  *   "quoted"  'quoted'         quoted scalars, with \-escapes in double quotes
  *   # comment                  to end of line, outside quotes
  *
- * A quoted scalar means the same as the text unquoted; quoting only lets it
- * hold what a plain one cannot (` #`, `: `, a leading quote, `{` or `[`).
- * "true" is true where a boolean is expected.
+ * A quoted scalar has the same value as its text without quotes. Quotes are
+ * only needed for text that a plain scalar cannot hold: ` #`, `: `, a leading
+ * quote, `{` or `[`. So "true" is still true where a boolean is expected.
  *
  * Not supported: anchors and aliases, tags, multiple documents, block scalars
- * (| and >), complex keys, multi-line flow collections. Tabs are an error, so
- * a tab-indented file cannot parse differently from how it looks.
+ * (| and >), complex keys, and flow collections over several lines. A tab in
+ * the indentation is an error, so that a file cannot parse differently from
+ * how it looks.
  *
- * Everything is allocated from the caller's arena; nothing here frees.
+ * All memory comes from the caller's arena. Nothing in this module frees.
  */
 #ifndef LOGAGENT_YAML_H
 #define LOGAGENT_YAML_H
@@ -41,7 +42,7 @@ struct yaml_pair {
     yaml_node  *value;
     yaml_pair  *next;
     int         line;
-    bool        used; /* set by yaml_map_get, so unknown keys can be reported */
+    bool        used; /* set by yaml_map_get(), to find unknown keys */
 };
 
 struct yaml_node {
@@ -69,25 +70,27 @@ static constexpr int YAML_ERROR_MAX = 192;
 
 typedef struct {
     char msg[YAML_ERROR_MAX];
-    int  line; /* 1-based; 0 when the problem is not tied to a line */
+    int  line; /* 1-based, or 0 if the error is not on one line */
 } yaml_error;
 
-/* Parses a whole document. Returns nullptr and fills err on failure. An empty
- * or comment-only document gives an empty map. */
+/* Parses a whole document. On failure, returns nullptr and fills err. An
+ * empty or comment-only document gives an empty map. */
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err);
 
-/* Map lookup; marks the pair used. yaml_unused_key() then finds keys the
- * config never asked for, so a typo fails at startup. */
+/* yaml_map_get() returns the value of key in map n, or nullptr, and marks the
+ * pair used. yaml_unused_key() then finds the first pair of n that no caller
+ * looked up, so that a misspelled key fails at startup. It checks n only, not
+ * the maps nested in it. */
 yaml_node *yaml_map_get(yaml_node *n, const char *key);
 bool       yaml_unused_key(const yaml_node *n, const char **out_key, int *out_line);
 
-/* Scalar conversions. Each returns false, leaving *out alone, if the node is
- * the wrong kind or the text does not convert. */
+/* Scalar conversions. Each returns false and leaves *out unchanged if the
+ * node is not a scalar or its text does not convert. */
 bool yaml_as_string(const yaml_node *n, const char **out);
 bool yaml_as_bool(const yaml_node *n, bool *out);
 bool yaml_as_u64(const yaml_node *n, uint64_t *out);
 bool yaml_as_size(const yaml_node *n, uint64_t *out);      /* "64KB" -> bytes */
-bool yaml_as_duration(const yaml_node *n, uint64_t *out);  /* "5s" -> milliseconds */
+bool yaml_as_duration(const yaml_node *n, uint64_t *out);  /* "5s" -> ms */
 
 const char *yaml_kind_name(yaml_kind k);
 

@@ -1,17 +1,17 @@
-/* test_matching.c -- the matching machinery as a whole.
+/* test_matching.c tests rule matching as a whole.
  *
  * test_route.c covers the fixed conditions and test_expr.c covers the
- * expression language. What is left, and what this is for, is everything that
- * only goes wrong where they meet:
+ * expression language. This file covers the bugs that only show up where the
+ * two meet:
  *
- *   - a match block carrying both, which must require both;
- *   - the two ways to ask a rule about a pod, one of which evaluates the
- *     expression and one of which must not;
- *   - undecidable metadata travelling through a filter that has an expression
- *     in it;
- *   - priorities merging two rule tables into one order;
- *   - and the proof that a container's every record is discarded, which is the
- *     only part of this machinery whose being wrong loses logs silently.
+ *   - A match block with both must require both.
+ *   - There are two ways to check a rule against a pod. One evaluates the
+ *     expression and one must not.
+ *   - Unknown metadata must stay unknown through a filter that has an
+ *     expression.
+ *   - Priorities merge two rule tables into one order.
+ *   - The proof that every record of a container is dropped. This is the only
+ *     part of rule matching where a bug loses logs silently.
  */
 #include <stdio.h>
 #include <string.h>
@@ -37,7 +37,7 @@ typedef struct {
     const char *ann_key;
     const char *ann_value;
     bool        known;
-    uint32_t    generation; /* moved by a test that changes any of the above */
+    uint32_t    generation; /* a test increments it after changing a field */
 } fake_cache;
 
 static bool fake_known(void *ud, const pod_identity *id)
@@ -92,11 +92,11 @@ static const expr *ex(const char *text)
     return e;
 }
 
-/* --------------------------------------------- the fixed part and the expression -- */
+/* -------------------------------------- fixed conditions and expressions -- */
 
-/* A match block carrying both has to require both. Getting this wrong in
- * either direction is a rule that fires when it should not or never fires at
- * all, and both look like the rule simply not working. */
+/* Checks that a match block with fixed conditions and an expression requires
+ * both. A bug here makes a rule match when it should not, or never match.
+ * Both look like the rule simply not working. */
 static void test_fixed_and_expression_both_hold(void)
 {
     fake_cache cache = { .known = true };
@@ -112,22 +112,22 @@ static void test_fixed_and_expression_both_hold(void)
     m.where      = ex("response_code >= 500");
     CHECK(match_rule_matches(&m, &in, &meta));
 
-    /* The fixed half failing is enough on its own... */
+    /* A failing fixed condition alone makes the match fail. */
     m.container = "sidecar";
     CHECK(!match_rule_matches(&m, &in, &meta));
 
-    /* ...and so is the expression half. */
+    /* So does a failing expression. */
     m.container = "app";
     m.where     = ex("response_code >= 600");
     CHECK(!match_rule_matches(&m, &in, &meta));
 
-    /* No expression at all leaves the fixed conditions deciding alone. */
+    /* Without an expression, the fixed conditions decide alone. */
     m.where = nullptr;
     CHECK(match_rule_matches(&m, &in, &meta));
 }
 
-/* An expression is a condition, so a rule carrying one is not a catch-all --
- * which is what stops an override that only says `where:` from being refused
+/* Checks that an expression is a condition, so a rule with one is not a
+ * catch-all. Because of this, an override with only `where:` is not refused
  * as matching everything. */
 static void test_an_expression_makes_a_rule_specific(void)
 {
@@ -137,10 +137,9 @@ static void test_an_expression_makes_a_rule_specific(void)
     CHECK(match_rule_is_specific(&m));
 }
 
-/* Whether a rule needs the pod cache, and whether it can decide about a file,
- * both have to see through the expression. A filter whose expression asks
- * about a label but whose fixed conditions do not would otherwise never wait
- * for the cache. */
+/* Checks that match_rule_needs_meta and match_rule_is_file_scoped look into
+ * the expression. Otherwise a filter that has a label condition only in its
+ * expression would never wait for the pod cache. */
 static void test_scope_and_meta_see_through_the_expression(void)
 {
     match_rule m = { 0 };
@@ -163,14 +162,15 @@ static void test_scope_and_meta_see_through_the_expression(void)
     CHECK(!match_rule_is_file_scoped(&m));
 }
 
-/* The two ways to ask a rule about a pod, and the difference between them.
+/* Checks the two ways to check a rule against a pod, and how they differ.
  *
- * match_rule_check evaluates the expression against an input carrying the pod
- * and nothing else, which is sound only for a file-scoped expression -- and a
- * filter's is, because the binder refuses anything else. Anything holding a
- * rule that may not be file-scoped has to use the other one, because asking
- * about severity with no record in hand does not answer "cannot tell", it
- * answers confidently about a record that does not exist. */
+ * match_rule_check evaluates the expression against an input that has only
+ * the pod. That is correct only for a file-scoped expression. A filter's
+ * expression is always file-scoped, because the config binder refuses any
+ * other. Code that holds a rule that may not be file-scoped must use
+ * match_rule_check_pod instead. A severity check without a record does not
+ * return "unknown". It returns a definite result for a record that does not
+ * exist. */
 static void test_pod_check_leaves_the_expression_alone(void)
 {
     fake_cache cache = { .known = true };
@@ -180,17 +180,17 @@ static void test_pod_check_leaves_the_expression_alone(void)
     m.container  = "app";
     m.where      = ex("severity >= error");
 
-    /* The pod-only question: the container matches, so yes. */
+    /* Checks only the pod. The container matches, so the result is yes. */
     CHECK(match_rule_check_pod(&m, &ID, &meta) == MATCH_YES);
 
-    /* The whole question, against an absent record: severity zero is below
-     * everything, so no. Both answers are right for what was asked -- which is
-     * exactly why the caller has to ask the right one. */
+    /* Checks the whole rule against a missing record. Severity zero is below
+     * every threshold, so the result is no. Each result is correct for what
+     * its function checks, so the caller must call the right function. */
     CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
 }
 
-/* Undecidable metadata inside an expression has to reach the filter as
- * undecidable, so the file is deferred rather than collected or skipped. */
+/* Checks that unknown metadata in an expression makes the filter result
+ * unknown. The file then waits, instead of being collected or skipped. */
 static void test_filter_defers_on_an_expression(void)
 {
     fake_cache cache = { .label_key = "collect", .label_value = "true", .known = false };
@@ -208,8 +208,8 @@ static void test_filter_defers_on_an_expression(void)
     cache.label_value = "false";
     CHECK(filter_check(&f, &ID, &meta) == FILTER_REJECT);
 
-    /* And an exclude that cannot be decided must block acceptance rather than
-     * being read as "does not exclude". */
+    /* An exclude that cannot be decided must block acceptance. It must not
+     * be treated as "does not exclude". */
     match_rule exclude = { 0 };
     exclude.where      = ex("label.collect = false");
     filter_set g       = { .exclude = &exclude, .exclude_count = 1 };
@@ -217,8 +217,8 @@ static void test_filter_defers_on_an_expression(void)
     CHECK(filter_check(&g, &ID, &meta) == FILTER_UNKNOWN);
 }
 
-/* An "either" in a filter, which is the reason the expression exists: two
- * ways for a file to qualify, only one of which need hold. */
+/* Checks an "or" in a filter, which is the main reason expressions exist. A
+ * file can qualify in two ways, and only one of them must hold. */
 static void test_filter_with_an_or(void)
 {
     fake_cache cache = { .label_key = "team", .label_value = "payments", .known = true };
@@ -232,7 +232,7 @@ static void test_filter_with_an_or(void)
     cache.label_value = "search";
     CHECK(filter_check(&f, &ID, &meta) == FILTER_REJECT);
 
-    /* The other half carries it on its own. */
+    /* The other half of the "or" is enough on its own. */
     pod_identity infra = { .namespace_ = (char *)"infra", .pod = (char *)"x",
                            .container = (char *)"y" };
     CHECK(filter_check(&f, &infra, &meta) == FILTER_ACCEPT);
@@ -250,9 +250,9 @@ static route_rule cfg_rule(uint32_t pos, const char *ns, bool drop)
     return r;
 }
 
-/* Merging does not change what a rule means, only when it is asked. A rule
- * that lands after a catch-all is unreachable, and that has to be visible in
- * the merged order rather than surprising somebody later. */
+/* Checks that merging changes only when a rule is checked, not what it means.
+ * A rule placed after a catch-all is never reached. This must be visible in
+ * the merged order, so that it does not surprise anyone later. */
 static void test_merge_can_place_a_rule_out_of_reach(void)
 {
     route_rule  base[] = { cfg_rule(0, "prod", false), cfg_rule(1, nullptr, false) };
@@ -267,8 +267,8 @@ static void test_merge_can_place_a_rule_out_of_reach(void)
     CHECK(route_merge(&cfg, &o, out, _Countof(out), &n));
     CHECK_U64(n, 3);
 
-    /* The catch-all at 200 is reached first, so the override at 999 never is.
-     * Legal, and the reason the interface shows the merged order. */
+    /* The catch-all at priority 200 is reached first, so the override at 999
+     * is never reached. This is allowed. */
     route_input in = { .id = &ID };
     const route_rule *hit = route_lookup(&(route_table){ out, n }, &in, nullptr);
     CHECK(hit != nullptr);
@@ -276,7 +276,7 @@ static void test_merge_can_place_a_rule_out_of_reach(void)
         CHECK(!hit->drop);
 }
 
-/* -------------------------------------------- the proof that nothing escapes -- */
+/* ------------------------------------ proving that a file routes nowhere -- */
 
 typedef struct {
     config   *cfg;
@@ -310,7 +310,7 @@ static void rig_down(rig *r)
     config_free(r->cfg);
 }
 
-/* A sink that keeps what it is given, in its queue. */
+/* A sink that keeps the records it receives in its queue. */
 static const sink_vtable keeps = { .type = "keeps" };
 
 static bool emit_line(pipeline *p, source *src, uint64_t end, const char *msg)
@@ -326,13 +326,14 @@ static bool emit_line(pipeline *p, source *src, uint64_t end, const char *msg)
     return pipeline_emit(p, &e);
 }
 
-/* A pod's own choice of sinks is a choice of names, and stays one across a
- * reload. It is kept for the file as the sinks' places in the list; a reload
- * may put them in other places, and the places are found again by the names
- * -- from the pod's annotation where the cache still has the pod, and from
- * what the annotation last said where it has not: a pod that is gone while
- * its file is still read. Left at the old places, the rest of that file went
- * to whichever sinks stood there now. */
+/* Checks that a pod's sink annotation selects sinks by name, also across a
+ * reload. The file stores the chosen sinks as their positions in the sink
+ * list. A reload may move the sinks, so the positions are looked up again by
+ * name. If the pod is still in the cache, the names come from its
+ * annotation. If it is not, the names come from the last value of the
+ * annotation. This is the case for a pod that is gone while its file is still
+ * read. If the old positions were kept, the rest of that file would go to
+ * whichever sinks are now at those positions. */
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 {
 #define OWN_SINKS(first, second)                                       \
@@ -364,8 +365,8 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
         CHECK_U64(rqueue_len(&b.q), 1);
         CHECK_U64(rqueue_len(&a.q), 0);
 
-        /* The pod is gone from the cache, and a reload lists the sinks the
-         * other way round. */
+        /* The pod is gone from the cache, and a reload lists the sinks in
+         * reverse order. */
         cache.known = false;
         char    err[CONFIG_ERROR_MAX] = { 0 };
         config *turned = config_parse(OWN_SINKS("b", "a"), strlen(OWN_SINKS("b", "a")), err,
@@ -378,7 +379,8 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
             CHECK_U64(rqueue_len(&b.q), 2);
             CHECK_U64(rqueue_len(&a.q), 0);
 
-            /* And back, with the pod known again: asked, as ever. */
+            /* Reload with the first order, with the pod in the cache again.
+             * The annotation is read as usual. */
             cache.known = true;
             cache.generation++;
             pipeline_configure(r.pipe, r.cfg, as_made, 2);
@@ -386,9 +388,9 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
             CHECK_U64(rqueue_len(&b.q), 3);
             CHECK_U64(rqueue_len(&a.q), 0);
 
-            /* A sink the pod named that a reload took away is one nobody
-             * configured: the table's answer stands, as for a pod that is
-             * known. */
+            /* If a reload removes the sink the pod named, that name is no
+             * longer a configured sink. The routing table decides, as it does
+             * for a known pod. */
             cache.known = false;
             config *less = config_parse(
                 "enrich:\n  sink_annotation: logagent/sinks\n"
@@ -409,7 +411,8 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
                 config_free(less);
             }
 
-            /* What is kept is what the annotation said last, not first. */
+            /* The file keeps the last value of the annotation, not the
+             * first. */
             cache.known     = true;
             cache.ann_value = "a";
             cache.generation++;
@@ -422,7 +425,8 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
             CHECK_U64(rqueue_len(&b.q), 3);
             pipeline_configure(r.pipe, r.cfg, as_made, 2);
 
-            /* A choice withdrawn is none, and nothing of it is kept. */
+            /* When the annotation is removed, the pod names no sinks, and
+             * nothing of the old value is kept. */
             cache.known     = true;
             cache.ann_value = "b";
             cache.generation++;
@@ -449,7 +453,8 @@ static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 #undef OWN_SINKS
 }
 
-/* Whether the record at the head of a sink's queue has the field. */
+/* Returns whether the record at the head of the sink's queue has the field
+ * `key` with the value `val`. */
 static bool head_has(const sink *s, const char *key, const char *val)
 {
     const record *r = rqueue_peek(&s->q);
@@ -464,10 +469,11 @@ static bool head_has(const sink *s, const char *key, const char *val)
     return false;
 }
 
-/* Rules that cannot be made into a program are still the rules: each
- * record is run through them as they are written. That is what they then
- * cost, so it is said, once for the rules that are in force, and no program
- * is counted as made. Here: more names than a program holds. */
+/* Checks that edit rules that do not fit into a program still apply. Each
+ * record is run through the rules as written. That is slower, so the agent
+ * logs one warning for the active rules, and
+ * logagent_edit_programs_built_total does not count a program. Here the
+ * rules name more fields than a program can hold. */
 static void test_rules_no_program_holds_are_run_as_written(void)
 {
     static char yaml[96 * 1024];
@@ -482,8 +488,8 @@ static void test_rules_no_program_holds_are_run_as_written(void)
                                    k);
         at += (size_t)snprintf(yaml + at, sizeof(yaml) - at, "]\n");
     }
-    /* And one that asks about the pod, so that each file has rules of its
-     * own to be made a program of. */
+    /* Add one rule that matches on the pod, so that each file has its own
+     * set of rules to compile into a program. */
     snprintf(yaml + at, sizeof(yaml) - at,
              "  - match: { namespace: prod }\n    remove: [gone]\n    set: { marked: \"1\" }\n");
 
@@ -512,8 +518,8 @@ static void test_rules_no_program_holds_are_run_as_written(void)
         CHECK_U64(metric_get(made), made_was);
         CHECK_U64(log_said_count(LOG_WARN), warned + 1);
 
-        /* Said for the rules, not for each record of them nor for each
-         * file. */
+        /* The warning is logged once for the rules, not once per record or
+         * per file. */
         CHECK(emit_line(r.pipe, src, 20, "{\"msg\":\"two\"}"));
         CHECK_U64(rqueue_len(&a.q), 2);
         other = source_new("/var/log/pods/prod_web-1_uid-2/web/0.log", 1, 8, 64);
@@ -551,19 +557,20 @@ static bool nowhere(const char *routes, fake_cache *cache, const pod_identity *i
 
 static void test_proof_needs_a_certain_drop(void)
 {
-    /* A rule that certainly applies and drops: nothing can get past it. */
+    /* A drop rule that certainly applies. No record can get past it. */
     CHECK(nowhere("routes:\n"
                   "  - { match: {container: app}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
                   nullptr, nullptr));
 
-    /* The same rule about a different container decides nothing here. */
+    /* The same rule for another container decides nothing here. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: sidecar}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
                    nullptr, nullptr));
 
-    /* A rule that only discards *some* records is not a proof: the rest ship. */
+    /* A rule that drops only *some* records is not a proof, because the
+     * other records are shipped. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, min_severity: error}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
@@ -577,24 +584,25 @@ static void test_proof_needs_a_certain_drop(void)
                    "  - { match: {}, sinks: [out] }\n",
                    nullptr, nullptr));
 
-    /* A deliverable rule *before* the drop settles it the other way, whatever
+    /* A delivering rule *before* the drop decides the other way, whatever
      * follows. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
                    nullptr, nullptr));
 
-    /* Globs count as certainty when they match. */
+    /* A glob that matches counts as certain. */
     CHECK(nowhere("routes:\n"
                   "  - { match: {pod: \"api-*\"}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
                   nullptr, nullptr));
 }
 
-/* The bug this file exists for. A rule whose expression is about a record must
- * never be decided against a record that does not exist: doing so makes it
- * look inapplicable, and the drop rule behind it then "proves" a file
- * worthless whose error records would have shipped. */
+/* Checks the main bug this file guards against. A rule whose expression reads
+ * the record must never be evaluated against a missing record. That would
+ * make the rule look like it does not apply. The drop rule after it would then
+ * "prove" that the file can be skipped, although its error records would
+ * have been shipped. */
 static void test_proof_never_judges_a_record_scoped_expression(void)
 {
     CHECK(!nowhere("routes:\n"
@@ -610,14 +618,15 @@ static void test_proof_never_judges_a_record_scoped_expression(void)
                    "  - { match: {container: app}, action: drop }\n",
                    nullptr, nullptr));
 
-    /* Nor may a record-scoped expression make a *drop* rule look certain. */
+    /* A record-scoped expression also must not make a *drop* rule look
+     * certain. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, where: \"severity >= trace\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
                    nullptr, nullptr));
 
-    /* A file-scoped expression, on the other hand, is decidable from the pod
-     * alone and is allowed to prove the case. */
+    /* A file-scoped expression can be decided from the pod alone, so it may
+     * prove the case. */
     CHECK(nowhere("routes:\n"
                   "  - { match: {where: \"container = app\"}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
@@ -628,27 +637,27 @@ static void test_proof_never_judges_a_record_scoped_expression(void)
                    nullptr, nullptr));
 }
 
-/* Anything the pod cache cannot answer counts as "could apply", in both
- * directions: it cannot rule a deliverable rule out, and it cannot make a drop
- * rule certain. */
+/* Checks that a condition the pod cache cannot decide yet counts as "may
+ * apply", in both directions. It cannot rule out a delivering rule, and it
+ * cannot make a drop rule certain. */
 static void test_proof_is_conservative_about_unknown_metadata(void)
 {
     fake_cache unknown = { .label_key = "tier", .label_value = "debug", .known = false };
 
-    /* The drop rule might apply and might not, so nothing is proved. */
+    /* The drop rule may or may not apply, so nothing is proved. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {label: \"tier=debug\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
                    &unknown, nullptr));
 
-    /* And a deliverable rule that might apply keeps the file being read even
-     * behind a certain drop. */
+    /* A delivering rule that may apply keeps the file being read, even when
+     * a certain drop follows it. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {label: \"tier=debug\"}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
                    &unknown, nullptr));
 
-    /* Once the cache answers, the same configurations decide. */
+    /* Once the pod is in the cache, the same configurations are decided. */
     fake_cache known = { .label_key = "tier", .label_value = "debug", .known = true };
     CHECK(nowhere("routes:\n"
                   "  - { match: {label: \"tier=debug\"}, action: drop }\n"
@@ -662,9 +671,9 @@ static void test_proof_is_conservative_about_unknown_metadata(void)
                    &other, nullptr));
 }
 
-/* Falling off the end of the table is deliberately not a proof. Those records
- * are dropped as unrouted, and the counter that says so only moves while they
- * are being read -- which is the signal that somebody forgot a catch-all. */
+/* Checks that matching no rule is not a proof, on purpose. Such records are
+ * dropped as unrouted. Their counter only grows while the file is read, and
+ * that counter shows that someone forgot a catch-all rule. */
 static void test_no_matching_route_is_not_a_proof(void)
 {
     CHECK(!nowhere("routes:\n"
@@ -687,36 +696,37 @@ static bool delivers_now(const char *routes, fake_cache *cache)
     return v;
 }
 
-/* The question asked while nobody has said the rules in force still hold:
- * whether a file is delivered from by what is known of its pod now. Falling
- * off the end of the table delivers nothing; a rule that waits on the cache
- * is no answer; the record's own conditions do not stand in the way. */
+/* Checks pipeline_delivers_now. While the active rules are not final, a file
+ * is read only if this returns true. It returns whether the file's records
+ * reach a sink, based on what is known about the pod now. A record that
+ * matches no rule is not delivered. A rule that waits for the pod cache does
+ * not count. Conditions on the record itself do not prevent delivery. */
 static void test_delivers_now_by_what_is_known(void)
 {
     CHECK(delivers_now("routes:\n"
                        "  - { match: {}, sinks: [out] }\n",
                        nullptr));
-    /* Some records pass a severity floor, so the file is delivered from. */
+    /* Some records pass a minimum severity, so the file is delivered. */
     CHECK(delivers_now("routes:\n"
                        "  - { match: {container: app, min_severity: warn}, sinks: [out] }\n",
                        nullptr));
-    /* Off the end of the table: the records would be dropped unrouted. */
+    /* No rule matches, so the records would be dropped as unrouted. */
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {namespace: kube-system}, sinks: [out] }\n",
                         nullptr));
-    /* A certain drop ahead of everything. */
+    /* A certain drop before all other rules. */
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {namespace: prod}, action: drop }\n"
                         "  - { match: {}, sinks: [out] }\n",
                         nullptr));
-    /* A drop that may not apply takes nothing for certain. */
+    /* A drop that may not apply does not drop anything for certain. */
     CHECK(delivers_now("routes:\n"
                        "  - { match: {namespace: prod, min_severity: warn}, action: drop }\n"
                        "  - { match: {}, sinks: [out] }\n",
                        nullptr));
 
-    /* A label the cache cannot answer yet is no answer, in front of a
-     * certain drop or of the end of the table... */
+    /* A label the cache cannot decide yet does not count, whether a certain
+     * drop or the end of the table follows it. */
     fake_cache unknown = { .label_key = "app", .label_value = "checkout", .known = false };
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n"
@@ -725,12 +735,13 @@ static void test_delivers_now_by_what_is_known(void)
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n",
                         &unknown));
-    /* ... nor an expression that reads the pod's labels, record by record. */
+    /* Neither does an expression that reads the pod's labels for each
+     * record. */
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {where: \"label.app = checkout && severity >= warn\"}, "
                         "sinks: [out] }\n",
                         &unknown));
-    /* Once the cache answers, the label decides. */
+    /* Once the pod is in the cache, the label decides. */
     fake_cache known = { .label_key = "app", .label_value = "checkout", .known = true };
     CHECK(delivers_now("routes:\n"
                        "  - { match: {label: \"app=checkout\"}, sinks: [out] }\n",
@@ -740,8 +751,9 @@ static void test_delivers_now_by_what_is_known(void)
                        "sinks: [out] }\n",
                        &known));
 
-    /* A known pod's own destinations settle it either way; an unknown
-     * pod's are not consulted, as the record path does not consult them. */
+    /* A known pod's sink annotation decides the result either way. An
+     * unknown pod's annotation is not used, because the record path does not
+     * use it either. */
     fake_cache none = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = true };
     CHECK(!delivers_now("routes:\n"
                         "  - { match: {}, sinks: [out] }\n",
@@ -757,9 +769,10 @@ static void test_delivers_now_by_what_is_known(void)
                         &named_unknown));
 }
 
-/* A pod that asked to ship nowhere settles it without the table being
- * consulted, and one that named a sink settles it the other way -- because the
- * annotation beats the table either way. */
+/* Checks that the proof follows the sink annotation. If a pod's annotation is
+ * "none", the result is decided without the routing table. If the annotation
+ * names a sink, the result is decided the other way. The annotation overrides
+ * the table in both cases. */
 static void test_proof_follows_the_sink_annotation(void)
 {
     fake_cache none = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = true };
@@ -774,9 +787,8 @@ static void test_proof_follows_the_sink_annotation(void)
                    &named, nullptr));
 
     /* A name that is not a configured sink is a typo, not a request to ship
-     * nowhere: the table decides, exactly as it does on the record path. With
-     * a table that delivers the file is read; with one that drops, it is
-     * not. */
+     * nowhere. The table decides, exactly as on the record path. With a table
+     * that delivers, the file is read. With a table that drops, it is not. */
     fake_cache bogus = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere", .known = true };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {}, sinks: [out] }\n",
@@ -785,18 +797,18 @@ static void test_proof_follows_the_sink_annotation(void)
                   "  - { match: {}, action: drop }\n",
                   &bogus, nullptr));
 
-    /* A typo beside a real name is only a typo: the real name settles it. */
+    /* A typo next to a real name is ignored. The real name decides. */
     fake_cache mixed = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere, out",
                          .known   = true };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {}, action: drop }\n",
                    &mixed, nullptr));
 
-    /* An unknown pod cannot be asked, and what it would answer could name a
-     * destination: no drop in the table is proof about it. A pod deleted
-     * while its file is still being read is one the cache no longer knows,
-     * and the annotation it had is still what routes the rest of the file
-     * (the record path keeps the override it last read). */
+    /* An unknown pod's annotation cannot be read, and it could name a sink.
+     * So no drop in the table proves anything about the pod. A pod deleted
+     * while its file is still read is no longer in the cache. Its last
+     * annotation still routes the rest of the file, because the record path
+     * keeps the last override it read. */
     fake_cache unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = false };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {}, sinks: [out] }\n",
@@ -810,8 +822,8 @@ static void test_proof_follows_the_sink_annotation(void)
                    &unknown, nullptr));
 }
 
-/* An override changes the answer, which is the point: pushing a drop rule from
- * the control plane has to be able to stop a file being read. */
+/* Checks that an override changes the result. A drop rule pushed from the
+ * control plane must be able to stop a file from being read. */
 static void test_proof_sees_overrides(void)
 {
     char yaml[2048];
@@ -830,7 +842,7 @@ static void test_proof_sees_overrides(void)
         CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(o)));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
 
-        /* And clearing it puts the file back. */
+        /* Clearing the override makes the file deliverable again. */
         CHECK(pipeline_set_overlay(r.pipe, nullptr));
         CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
         config_overlay_free(o);
@@ -838,9 +850,9 @@ static void test_proof_sees_overrides(void)
     rig_down(&r);
 }
 
-/* An override at a priority *behind* a delivering rule proves nothing, because
- * the delivering rule is reached first. Priority is not a shortcut past the
- * order it defines. */
+/* Checks that an override with a priority *after* a delivering rule proves
+ * nothing, because the delivering rule is reached first. Priority only sets
+ * the order in which rules are checked. */
 static void test_proof_respects_priority(void)
 {
     char yaml[2048];
@@ -855,7 +867,7 @@ static void test_proof_respects_priority(void)
         return;
 
     char err[CONFIG_ERROR_MAX] = { 0 };
-    /* Behind the delivering rule at 100. */
+    /* After the delivering rule, which has priority 100. */
     static const char BEHIND[] =
         "overrides:\n  - match: {container: app}\n    priority: 150\n    action: drop\n";
     config_overlay *late = config_overlay_parse(r.cfg, BEHIND, sizeof(BEHIND) - 1, err,
@@ -867,7 +879,8 @@ static void test_proof_respects_priority(void)
         config_overlay_free(late);
     }
 
-    /* In front of it, the default, and the answer changes. */
+    /* With the default priority, the override comes first and the result
+     * changes. */
     static const char FRONT[] = "overrides:\n  - match: {container: app}\n    action: drop\n";
     config_overlay *early = config_overlay_parse(r.cfg, FRONT, sizeof(FRONT) - 1, err,
                                                  sizeof(err));
@@ -880,10 +893,10 @@ static void test_proof_respects_priority(void)
     rig_down(&r);
 }
 
-/* Overrides that cannot be put in force change nothing. The ones in force
- * stay in force, as a LogConfig document does, and the next table built for
- * a reason of its own is built from them: the ones refused do not come in
- * by that door either. */
+/* Checks that overrides that cannot be activated change nothing. The active
+ * overrides stay active, as for a LogConfig document. The next table built
+ * for another reason is built from the active overrides, so the refused ones
+ * do not get in that way either. */
 static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
 {
     if (!memstat_can_fail())
@@ -908,8 +921,8 @@ static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
         CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(in_force)));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
 
-        /* One configured rule and two overrides: three, one more than the
-         * table has room for. */
+        /* One configured rule and two overrides make three rules, one more
+         * than the table has room for. */
         uint64_t failed = memstat_failed();
         memstat_fail_size(3 * sizeof(route_rule));
         CHECK(!pipeline_set_overlay(r.pipe, config_overlay_routes(refused)));
@@ -920,8 +933,9 @@ static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
         CHECK(pipeline_set_logconfig(r.pipe, nullptr));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
 
-        /* Room had beforehand is room a table that fits it takes without
-         * asking for any: the table moved to it routes as it did. */
+        /* After pipeline_reserve, a table that fits the reserved room is
+         * built without allocating. The current table moves into that room
+         * and routes as before. */
         CHECK(pipeline_reserve(r.pipe, 64));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
         failed = memstat_failed();
@@ -937,9 +951,10 @@ static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
     rig_down(&r);
 }
 
-/* The meta-aware text resolver, against the fake cache: a label condition on
- * a configured text rule is honored, three-valuedly. Its path-only sibling
- * ignored the condition and matched too broadly -- the bug this exists for. */
+/* Checks config_text_for_meta against the fake cache. A label condition on a
+ * configured text rule is applied, and its result can be yes, no or unknown.
+ * A resolver that looks only at the path would ignore the condition and
+ * match too broadly. This test guards against that bug. */
 static void test_text_for_meta_honors_labels(void)
 {
     static const char *YAML = "parse:\n"
@@ -961,20 +976,21 @@ static void test_text_for_meta_honors_labels(void)
     cache.label_value = "json";
     CHECK(config_text_for_meta(c, &ID, &meta) == TEXT_NONE);
 
-    /* Not known yet: the rule cannot be answered, so it does not apply. */
+    /* The pod is not known yet. The rule cannot be decided, so it does not
+     * apply. */
     cache.known = false;
     CHECK(config_text_for_meta(c, &ID, &meta) == TEXT_NONE);
 
     config_free(c);
 }
 
-/* ------------------------------------------ what each file remembers of it -- */
+/* --------------------------------------------- per-file routing programs -- */
 
-/* Every kind of condition in one table, in an order where each can be the
- * one that decides: the path, a label (and so a pod the cache may not know),
- * an annotation, a file-scoped expression, and then everything that varies by
- * record -- severity, stream, a lifted field, the message, a record-scoped
- * expression -- ahead of a catch-all. */
+/* A table with every kind of condition, in an order where each one can
+ * decide the result. First come the path, a label (so the pod may not be in
+ * the cache), an annotation and a file-scoped expression. Then come the
+ * conditions that vary by record: severity, stream, a lifted field, the
+ * message and a record-scoped expression. A catch-all rule is last. */
 static const char *PROGRAM_ROUTES =
     "routes:\n"
     "  - { match: {namespace: \"kube-*\"}, sinks: [other] }\n"
@@ -996,11 +1012,11 @@ static source *file_source(const char *path)
     return src;
 }
 
-/* A file's routing program is the table as its records meet it, so the
- * table itself is the oracle: for every file, every state of its pod and
- * every record, the two must name the same rule. With only configured rules
- * the pipeline routes on the configured table itself, which is what makes
- * the pointers comparable. */
+/* Checks that a file's routing program picks the same rule as the table. The
+ * program is the table compiled for the file, so the table is the reference.
+ * For every file, every state of its pod and every record, both must pick
+ * the same rule. With only configured rules, the pipeline routes with the
+ * configured table itself, so the rule pointers can be compared. */
 static void test_route_program_agrees_with_the_table(void)
 {
     char yaml[4096];
@@ -1036,8 +1052,8 @@ static void test_route_program_agrees_with_the_table(void)
         source *src = file_source(PATHS[pi]);
         if (!src)
             continue;
-        /* One file through every state of its pod, the cache's generation
-         * moving with each, as the real one's does. */
+        /* Run one file through every state of its pod. The cache's
+         * generation changes with each state, as in the real cache. */
         for (int known = 0; known <= 1; known++)
             for (size_t ti = 0; ti < _Countof(TIERS); ti++)
                 for (size_t ai = 0; ai < _Countof(TEAMS); ai++) {
@@ -1075,8 +1091,8 @@ static void test_route_program_agrees_with_the_table(void)
     rig_down(&r);
 }
 
-/* A label that changes under an open file is seen by its next record: the
- * pod cache's generation is what the file's program is good for. */
+/* Checks that a label change for an open file applies to its next record. A
+ * file's program is valid only for one generation of the pod cache. */
 static void test_route_program_follows_the_pod(void)
 {
     char yaml[2048];
@@ -1102,7 +1118,8 @@ static void test_route_program_follows_the_pod(void)
         cache.generation++;
         CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[0]);
 
-        /* Gone from the cache: unknown, and routing does not wait for it. */
+        /* The pod is gone from the cache. The label is unknown, and routing
+         * does not wait for it. */
         cache.known = false;
         cache.generation++;
         CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[1]);
@@ -1111,11 +1128,11 @@ static void test_route_program_follows_the_pod(void)
     rig_down(&r);
 }
 
-/* An override pushed while a file is open reaches its next record, ahead of
- * the rule the file had settled on -- which is no longer at the place the
- * file's program has it: the override moves every rule behind it one place
- * on. A rule that was not made ready, as this one is not, is one the table
- * is tried as written for. */
+/* Checks that an override pushed while a file is open applies to the file's
+ * next record, before the rule the file used so far. That rule is no longer
+ * at the position stored in the file's program, because the override moves
+ * every later rule down by one. The override here was not prepared with
+ * route_rule_ready, so the table is checked rule by rule as written. */
 static void test_route_program_sees_an_override(void)
 {
     char yaml[2048];
@@ -1149,8 +1166,8 @@ static void test_route_program_sees_an_override(void)
     rig_down(&r);
 }
 
-/* A rule a field, a dozen of them: every record is the rule's the table
- * has it for, the last of them as the first. */
+/* Checks a table of twelve rules, each on its own field. Each record must get
+ * the rule the table has for it, the last rule as well as the first. */
 static void test_route_program_of_a_rule_a_field(void)
 {
     char yaml[4096];
@@ -1179,10 +1196,11 @@ static void test_route_program_of_a_rule_a_field(void)
     rig_down(&r);
 }
 
-/* A table that names no pod in any rule is one program, and every file's:
- * no file keeps one of its own. An override for a namespace makes it a
- * program a file, with what the file's pod settles settled in it, and with
- * the override gone the files have none of their own again. */
+/* Checks that a table with no pod conditions is one program shared by every
+ * file, so no file keeps a program of its own. An override for a namespace
+ * makes the agent build one program per file, with the pod's conditions
+ * already resolved in it. Once the override is gone, the files have no
+ * programs of their own again. */
 static void test_route_one_program_where_no_rule_names_a_pod(void)
 {
     char yaml[2048];
@@ -1215,9 +1233,9 @@ static void test_route_one_program_where_no_rule_names_a_pod(void)
         CHECK(prod->route.prog == nullptr && prod->route.room == 0);
         CHECK(dev->route.prog == nullptr && dev->route.room == 0);
 
-        /* An override for one namespace: every record of that file's is
-         * its, which is no program at all, and the other file has the rest
-         * of the table as a program of its own. */
+        /* Add an override for one namespace. Every record of the prod file
+         * matches that override, so that file needs no program. The other
+         * file gets the rest of the table as its own program. */
         route_rule over[] = { { .match = { .namespace_ = "prod" }, .drop = true,
                                 .source = ROUTE_FROM_OVERRIDE } };
         CHECK(route_rule_ready(&over[0], &g_arena));
@@ -1232,7 +1250,7 @@ static void test_route_one_program_where_no_rule_names_a_pod(void)
         kept = pipeline_route(r.pipe, dev, &quiet);
         CHECK(kept != nullptr && !kept->drop && kept->sinks == r.cfg->routes.rules[2].sinks);
 
-        /* And without it. */
+        /* Remove the override again. */
         CHECK(pipeline_set_overlay(r.pipe, nullptr));
         CHECK(pipeline_route(r.pipe, dev, &loud) == &r.cfg->routes.rules[1]);
         CHECK(pipeline_route(r.pipe, prod, &failed) == &r.cfg->routes.rules[0]);
@@ -1246,9 +1264,10 @@ static void test_route_one_program_where_no_rule_names_a_pod(void)
     rig_down(&r);
 }
 
-/* A table that asks nothing of a record either -- one rule for
- * everything, or none that any record meets -- is no program at all, and
- * the one rule every file's; with another table it is that table's. */
+/* Checks a table that does not depend on the record either: one rule for
+ * everything, or no rule that any record can match. Such a table needs no
+ * program, and its one result applies to every file. When overrides change
+ * the table, the result follows the new table. */
 static void test_route_a_table_that_asks_nothing(void)
 {
     char yaml[1024];
@@ -1264,8 +1283,8 @@ static void test_route_a_table_that_asks_nothing(void)
         CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[0]);
         CHECK(src->route.prog == nullptr && src->route.room == 0);
 
-        /* Overrides ahead of it that drop everything: the first of them
-         * is every record's now, and the configured rule no longer. */
+        /* Overrides before it drop everything. The first override now
+         * applies to every record, and the configured rule to none. */
         route_rule over[] = { { .drop = true, .source = ROUTE_FROM_OVERRIDE },
                               { .match = { .min_severity = LOG_SEV_ERROR },
                                 .drop = true, .source = ROUTE_FROM_OVERRIDE } };
@@ -1280,9 +1299,9 @@ static void test_route_a_table_that_asks_nothing(void)
     }
     rig_down(&r);
 
-    /* A first rule no record can meet -- for one stream and, in its where,
-     * for the other -- leaves the second every record's; and alone, no
-     * rule any record's. */
+    /* The first rule matches no record, because it requires one stream and
+     * its where requires the other. With a second rule, every record gets
+     * the second rule. With the first rule alone, no record gets a rule. */
     for (unsigned alone = 0; alone < 2; alone++) {
         snprintf(yaml, sizeof(yaml),
                  "%sroutes:\n"

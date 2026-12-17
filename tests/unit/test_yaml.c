@@ -13,7 +13,8 @@ static yaml_node *parse(const char *text)
     return yaml_parse(&g_arena, text, strlen(text), &g_err);
 }
 
-/* Asserts that a document is rejected, and that the message points at a line. */
+/* Checks that a document is rejected, and that the error names line
+ * `want_line` if it is not negative. */
 static void reject(const char *text, int want_line)
 {
     yaml_node *n = parse(text);
@@ -44,7 +45,7 @@ static void test_flat_map(void)
     CHECK_U64(n->u.map.count, 3);
     CHECK_STR(scalar_of(n, "a"), "1");
     CHECK_STR(scalar_of(n, "b"), "two");
-    /* A plain scalar owns the rest of its line, spaces and all. */
+    /* A plain scalar takes the rest of its line, including spaces. */
     CHECK_STR(scalar_of(n, "c"), "three words here");
     CHECK(yaml_map_get(n, "missing") == nullptr);
 }
@@ -68,7 +69,7 @@ static void test_nested_map(void)
     CHECK(deep && deep->kind == YAML_MAP);
     CHECK_STR(scalar_of(deep, "deep"), "yes");
 
-    /* Dedenting back to column zero resumes the outer map. */
+    /* Going back to column zero continues the outer map. */
     CHECK_STR(scalar_of(n, "other"), "1");
 }
 
@@ -88,8 +89,8 @@ static void test_block_sequence(void)
     CHECK_STR(s->u.seq.items[2]->u.scalar.s, "three");
 }
 
-/* "- key: value" with more keys aligned under it: the shape every list of
- * sinks or routes is written in. */
+/* Checks "- key: value" with more keys aligned under it. Every list of sinks
+ * or routes uses this form. */
 static void test_sequence_of_maps(void)
 {
     yaml_node *n = parse("sinks:\n"
@@ -194,10 +195,11 @@ static void test_quoting_and_comments(void)
     CHECK_STR(scalar_of(n, "single"), "it's here");
     /* '' is an escaped apostrophe, so the scalar is still open at the '#'. */
     CHECK_STR(scalar_of(n, "paired"), "it's # inside");
-    /* An apostrophe mid-scalar is a character, not an opener; the comment
-     * after it still comes off. */
+    /* An apostrophe inside a plain scalar is a normal character, not a
+     * quote. The comment after it is still removed. */
     CHECK_STR(scalar_of(n, "apo"), "don't-match-*");
-    /* The first ':' followed by a space is the separator, so a URL survives. */
+    /* The first ':' followed by a space is the separator, so a URL stays
+     * intact. */
     CHECK_STR(scalar_of(n, "url"), "http://loki.loki-dev:3100/loki/api/v1/push");
     CHECK_STR(scalar_of(n, "after"), "1");
 }
@@ -217,7 +219,7 @@ static void test_conversions(void)
     CHECK(yaml_as_bool(yaml_map_get(n, "f"), &b) && !b);
     CHECK(yaml_as_u64(yaml_map_get(n, "num"), &v));
     CHECK_U64(v, 1000);
-    /* Underscores alone are not a number, let alone zero. */
+    /* Underscores alone are not a number, so they do not parse as zero. */
     CHECK(!yaml_as_u64(yaml_map_get(n, "und"), &v));
     CHECK(yaml_as_size(yaml_map_get(n, "size"), &v));
     CHECK_U64(v, 65536);
@@ -260,8 +262,8 @@ static void test_empty_documents(void)
     n = parse("# only a comment\n\n   \n");
     CHECK(n != nullptr && n->kind == YAML_MAP && n->u.map.count == 0);
 
-    /* A leading document marker is tolerated even though multiple documents
-     * are not. */
+    /* A leading document marker is accepted, but multiple documents are
+     * not. */
     n = parse("---\na: 1\n");
     CHECK(n != nullptr);
     if (n)
@@ -278,23 +280,23 @@ static void test_rejections(void)
     reject("a: { b: 1\n", 1);                    /* open flow map */
     reject("a: [1, 2\n", 1);                     /* open flow sequence */
     reject("a: \"bad \\q escape\"\n", 1);        /* unknown escape */
-    reject("a: \"embedded \\0 nul\"\n", 1);      /* a NUL by way of an escape */
+    reject("a: \"embedded \\0 nul\"\n", 1);      /* a NUL through an escape */
     reject("a: 1\n---\nb: 2\n", 2);              /* second document */
     reject("a: [1, 2] trailing\n", 1);           /* text after a flow value */
     reject("a:\n  - x\n  y: 1\n", 3);            /* map entry inside a sequence */
-    /* Anchors, aliases and tags: read as text they would be a URL of "*loki"
-     * that -t accepts and the sink refuses to start with. */
+    /* Anchors, aliases and tags are refused. Read as text, they would give a
+     * URL of "*loki" that -t accepts but the sink refuses at startup. */
     reject("a: *loki\n", 1);
     reject("a: &loki http://x\n", 1);
     reject("a: !!int 5\n", 1);
     reject("a: [*x]\n", 1);
 }
 
-/* A NUL in the document. Found by fuzzing, and refused rather than parsed,
- * because a scalar carries both a length and a terminator and a NUL makes
- * those two describe different strings from that byte onwards -- which is a
- * way to hide a key from the unknown-setting check that reads it one way while
- * the duplicate check reads it the other. */
+/* Checks that a NUL byte in the document is refused. Fuzzing found this case.
+ * A scalar has both a length and a terminator, and a NUL makes the two
+ * describe different strings from that byte on. A key could then hide from
+ * the unknown-setting check, which reads it one way, while the duplicate
+ * check reads it the other way. */
 static void test_nul_byte(void)
 {
     static const char doc[] = "a: 1\nb\0hidden: 2\n";
@@ -304,15 +306,15 @@ static void test_nul_byte(void)
     CHECK(strstr(g_err.msg, "NUL") != nullptr);
     CHECK_U64((uint64_t)g_err.line, 2);
 
-    /* A NUL as the very last byte counts too: a document is its length, not
-     * the string a reader might mistake it for. */
+    /* A NUL as the last byte is also refused, because the document is
+     * defined by its length, not by a terminator. */
     static const char tail[] = "a: 1\n\0";
     arena_reset(&g_arena);
     CHECK(yaml_parse(&g_arena, tail, sizeof(tail) - 1, &g_err) == nullptr);
 }
 
-/* A pattern that reaches deep enough to hit the nesting cap must be refused
- * rather than parsed with a stack that keeps growing. */
+/* Checks that a document nested past the nesting limit is refused, instead
+ * of parsed with a stack that keeps growing. */
 static void test_depth_limit(void)
 {
     buf b = BUF_INIT;
@@ -334,13 +336,13 @@ static void test_depth_limit(void)
     buf_free(&doc);
 }
 
-/* A byte-order mark at the start of the document.
+/* Checks that a byte-order mark at the start of the document is removed.
  *
- * Windows editors add one and then never show it again. Left in place it
- * becomes part of the first key, so the entire first section is reported as an
- * unrecognised setting whose name renders perfectly in the error message:
- * "input" is not a known key, says the agent, about a document whose first
- * word is input. */
+ * Windows editors add one and then never show it. If it stayed, it would
+ * become part of the first key, and the whole first section would be reported
+ * as an unknown setting. The name looks correct in the error message, so the
+ * agent would report that "input" is not a known key in a document whose
+ * first word is input. */
 static void test_byte_order_mark(void)
 {
     yaml_node *n = parse("\xEF\xBB\xBF" "input:\n  pods_dir: /a\n");
@@ -352,9 +354,9 @@ static void test_byte_order_mark(void)
             CHECK_STR(scalar_of(in, "pods_dir"), "/a");
     }
 
-    /* Only at the very start, and only one of them: a BOM anywhere else is
-     * content, and stripping a second would corrupt a value that legitimately
-     * begins with U+FEFF. */
+    /* Only one BOM is removed, and only at the very start. A BOM anywhere
+     * else is content, and removing a second one would corrupt a value that
+     * really begins with U+FEFF. */
     n = parse("a: \xEF\xBB\xBF" "b\n");
     CHECK(n != nullptr);
     if (n)
@@ -365,8 +367,8 @@ static void test_byte_order_mark(void)
     if (n)
         CHECK_STR(scalar_of(n, "\xEF\xBB\xBF" "a"), "1");
 
-    /* A document that is nothing but a BOM is an empty document, not a parse
-     * error and not a one-key map named "". */
+    /* A document that contains only a BOM is an empty document, not a parse
+     * error and not a map with one key named "". */
     n = parse("\xEF\xBB\xBF");
     CHECK(n != nullptr);
     if (n) {
@@ -374,7 +376,7 @@ static void test_byte_order_mark(void)
         CHECK_U64(n->u.map.count, 0);
     }
 
-    /* And a truncated one is left alone rather than half-eaten. */
+    /* A truncated BOM is left unchanged, not partly removed. */
     n = parse("\xEF\xBB" "a: 1\n");
     CHECK(n != nullptr);
     if (n)

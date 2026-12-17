@@ -1,11 +1,12 @@
-/* test_logconfig.c -- the compiled LogConfig document.
+/* test_logconfig.c -- tests for the compiled LogConfig document.
  *
- * The document is machine-written by the control plane, which changes what
- * strictness means: an overlay tolerates what a person plausibly leaves out,
- * this parser refuses it, because an omission here is a compiler bug on the
- * other end of a socket. The cases mirror test_overlay.c where the two share
- * a binder and diverge exactly where the documents do -- version, mandatory
- * priorities, the collect list, and multiline rules that may name labels.
+ * The control plane writes this document, not a person, so this parser is
+ * stricter than the overlay parser. The overlay accepts what a person may
+ * plausibly leave out. This parser refuses it, because a missing field here is
+ * a bug in the compiler on the other end of the socket. The cases follow
+ * test_overlay.c where the two parsers share a binder, and differ where the
+ * documents differ: the version, required priorities, the collect list, and
+ * multiline rules that may name labels.
  */
 #include <stdio.h>
 #include <string.h>
@@ -65,7 +66,8 @@ static void test_empty_is_the_cleared_document(void)
         return;
 
     /* Deleting the last LogConfig in the cluster pushes an empty document,
-     * and it must apply -- silence cannot tell an agent its rules are gone. */
+     * and it must be applied. Without it, the agent could not learn that its
+     * rules are gone. */
     const char *blank[] = { "", "\n", "   \n\t\n" };
     for (size_t i = 0; i < _Countof(blank); i++) {
         config_logconfig *d = parse(base, blank[i]);
@@ -88,8 +90,8 @@ static void test_version_is_mandatory_and_exact(void)
         return;
 
     reject(base, "routes: []\n", "version");
-    /* A version 2 document means the meaning changed. Applying the parts this
-     * parser recognises would run a policy nobody wrote. */
+    /* A version 2 document has a different meaning. Applying only the parts
+     * this parser supports would run a policy that nobody wrote. */
     reject(base,
            "version: 2\n"
            "routes:\n"
@@ -163,8 +165,8 @@ static void test_all_four_sections_bind(void)
     CHECK_U64(n, 1);
     if (n == 1) {
         CHECK(ml[0].rule.mode == ML_JAVA);
-        /* The built-in guard rails, not any configuration file's: one
-         * document must mean the same thing on every node. */
+        /* The built-in limits apply, not those of a configuration file,
+         * because one document must mean the same thing on every node. */
         CHECK_U64(ml[0].rule.flush_timeout_ms, 1000);
         CHECK_U64(ml[0].rule.max_lines, 500);
         CHECK_U64(ml[0].rule.max_bytes, 64u * 1024u);
@@ -187,8 +189,9 @@ static void test_routes_are_strict(void)
     if (!base)
         return;
 
-    /* No priority: a compiled rule that does not say its tier is a compiler
-     * bug, and defaulting to zero would jump it into the override band. */
+    /* A rule without a priority is refused. A compiled rule without its tier
+     * is a compiler bug, and a default of zero would move it into the
+     * override band. */
     reject(base,
            "version: 1\n"
            "routes:\n"
@@ -196,8 +199,8 @@ static void test_routes_are_strict(void)
            "    sinks: [loki]\n",
            "priority");
 
-    /* Match-everything is still refused: the compiler spells a deliberate
-     * cluster-wide rule namespace: "*". */
+    /* An empty match is still refused. The compiler writes a deliberate
+     * cluster-wide rule as namespace: "*". */
     reject(base,
            "version: 1\n"
            "routes:\n"
@@ -209,11 +212,11 @@ static void test_routes_are_strict(void)
     config_free(base);
 }
 
-/* A resource that names a sink this agent does not have is left out here --
- * every rule it has, in every section -- and the rest of the document is in
- * force: what the control plane does itself when it can check the names,
- * and what it cannot do when it has nothing to check them against. One
- * team's typo is that team's problem, not every team's. */
+/* Checks that a resource that names a sink this agent does not have is left
+ * out, with every rule it has in every section, and that the rest of the
+ * document is applied. The control plane does the same when it can check the
+ * sink names, but it cannot when it has nothing to check them against. So one
+ * team's typo affects only that team. */
 static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
 {
     config *base = base_config();
@@ -281,7 +284,7 @@ static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
         CHECK(x[0].mode == TEXT_NGINX);
     CHECK_U64(config_logconfig_rule_count(d), 3);
 
-    /* What was left out, and why: the first sink each one named that this
+    /* The resources left out, each with the first sink it named that this
      * agent does not have. */
     const char *origin[4] = { 0 }, *sink[4] = { 0 };
     CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 2);
@@ -289,11 +292,12 @@ static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
     CHECK_STR(sink[0] ? sink[0] : "", "nowhere");
     CHECK_STR(origin[1] ? origin[1] : "", "ops/typo");
     CHECK_STR(sink[1] ? sink[1] : "", "elsewhere");
-    /* Counted past what there is room to name. */
+    /* The count includes resources that do not fit in the arrays. */
     CHECK_U64(config_logconfig_left_out(d, origin, sink, 1), 2);
     config_logconfig_free(d);
 
-    /* A rule that says no resource is its own, alone. */
+    /* A rule without an origin counts as its own resource and is left out
+     * alone. */
     d = parse(base,
               "version: 1\n"
               "routes:\n"
@@ -312,8 +316,8 @@ static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
         config_logconfig_free(d);
     }
 
-    /* A document that is wrong in shape is still refused whole, whatever
-     * resource the fault is in. */
+    /* A document with a structural error is still refused as a whole,
+     * whichever resource has the error. */
     reject(base,
            "version: 1\n"
            "routes:\n"
@@ -324,8 +328,8 @@ static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
            "    colour: blue\n",
            "colour");
 
-    /* Without a base -- the control plane checking its own output -- sink
-     * names are taken on trust and nothing is left out. */
+    /* Without a base, as when the control plane checks its own output, sink
+     * names are accepted unchecked and nothing is left out. */
     d = parse(nullptr,
               "version: 1\n"
               "routes:\n"
@@ -348,15 +352,15 @@ static void test_collect_is_strict(void)
     if (!base)
         return;
 
-    /* The verdict itself is not optional. */
+    /* The collect value is required. */
     reject(base,
            "version: 1\n"
            "collect:\n"
            "  - match: {namespace: a}\n",
            "collect");
 
-    /* An unconditional collect: false is the collection analogue of the
-     * shadow-everything override. */
+    /* An unconditional collect: false is refused, like an override that
+     * shadows everything. */
     reject(base,
            "version: 1\n"
            "collect:\n"
@@ -364,7 +368,7 @@ static void test_collect_is_strict(void)
            "    collect: false\n",
            "matches everything");
 
-    /* Record-scoped conditions cannot decide whether to read a file. */
+    /* Conditions on records cannot decide whether to read a file. */
     reject(base,
            "version: 1\n"
            "collect:\n"
@@ -372,7 +376,8 @@ static void test_collect_is_strict(void)
            "    collect: false\n",
            "stream");
 
-    /* Labels are fine: the watcher defers until the pod cache can answer. */
+    /* Labels are allowed, because the watcher waits until the pod cache has
+     * the pod's labels. */
     config_logconfig *d = parse(base,
                                 "version: 1\n"
                                 "collect:\n"
@@ -391,9 +396,9 @@ static void test_multiline_may_name_labels_but_not_records(void)
     if (!base)
         return;
 
-    /* The relaxation: a configured multiline rule is path-only because the
-     * tailer cannot wait, but this list is resolved in the pipeline against
-     * pod metadata, so labels are allowed... */
+    /* A multiline rule in the configuration file may only match on the path,
+     * because the tailer cannot wait. This list is resolved in the pipeline
+     * against pod metadata, so labels are allowed here. */
     config_logconfig *d = parse(base,
                                 "version: 1\n"
                                 "multiline:\n"
@@ -404,7 +409,8 @@ static void test_multiline_may_name_labels_but_not_records(void)
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
     config_logconfig_free(d);
 
-    /* ...record conditions are still not: a join rule is per file. */
+    /* Conditions on records are still refused, because a join rule applies to
+     * a whole file. */
     reject(base,
            "version: 1\n"
            "multiline:\n"
@@ -412,14 +418,15 @@ static void test_multiline_may_name_labels_but_not_records(void)
            "    mode: java\n",
            "min_severity");
 
-    /* And a rule with no mode does nothing, which nobody compiled on purpose. */
+    /* A rule without a mode does nothing, so it must be a compiler mistake,
+     * and it is refused. */
     reject(base,
            "version: 1\n"
            "multiline:\n"
            "  - match: {namespace: a}\n",
            "mode");
 
-    /* Pattern rules keep bind_multiline_rule's own checks. */
+    /* Pattern rules are still checked by bind_multiline_rule. */
     reject(base,
            "version: 1\n"
            "multiline:\n"
@@ -452,8 +459,8 @@ static void test_text_needs_a_mode(void)
     config_free(base);
 }
 
-/* The edit section: rules as the ConfigMap's edit section takes them, each
- * with the resource it came from, in the order they apply. */
+/* Checks the edit section. It has the same rules as the ConfigMap's edit
+ * section, each with the resource it came from, in the order they apply. */
 static void test_edit_rules_bind_with_their_origin(void)
 {
     config *base = base_config();
@@ -494,15 +501,15 @@ static void test_edit_rules_bind_with_their_origin(void)
             const edit_text *v = t->rules[1].acts[3].arg;
             CHECK_STR(v ? v->s : "", "pay \"ments\"");
         }
-        /* What the rules need of the pods, made ready as the ConfigMap's
-         * are. */
+        /* needs_meta and adds are set as for the ConfigMap's edit rules. */
         CHECK(t->needs_meta);
         CHECK_U64(t->adds, 1);
     }
     CHECK_U64(config_logconfig_rule_count(d), 2);
     config_logconfig_free(d);
 
-    /* Held to what the ConfigMap's rules are held to, and refused whole. */
+    /* The checks for the ConfigMap's rules apply here too, and a failure
+     * refuses the whole document. */
     reject(base, "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n", "does nothing");
     reject(base,
            "version: 1\nedit:\n  - origin: a/b\n    match: {namespace: a}\n"
@@ -519,8 +526,8 @@ static void test_edit_rules_bind_with_their_origin(void)
     config_free(base);
 }
 
-/* A resource left out for naming a sink this agent lacks loses its edit
- * rules with the rest. */
+/* Checks that a resource left out for naming a sink that this agent lacks
+ * also loses its edit rules. */
 static void test_a_foreign_sink_leaves_out_its_edit_rules(void)
 {
     config *base = base_config();
@@ -555,7 +562,8 @@ static void test_a_foreign_sink_leaves_out_its_edit_rules(void)
     config_free(base);
 }
 
-/* A pod the rules below ask nothing of. */
+/* Reports every pod as known. The rules below need nothing else from the
+ * pod. */
 static bool any_pod(void *ud, const pod_identity *id)
 {
     (void)ud;
@@ -563,7 +571,7 @@ static bool any_pod(void *ud, const pod_identity *id)
     return true;
 }
 
-/* The fields of a record, after the edit rules, as "key=value ...". */
+/* Formats a record's fields as "key=value ..." in a static buffer. */
 static const char *fields_shown(const log_field *f, uint32_t n)
 {
     static char out[512];
@@ -575,10 +583,12 @@ static const char *fields_shown(const log_field *f, uint32_t n)
     return out;
 }
 
-/* What edited() makes the file's program in; the test that asks frees it. */
+/* The work area where edited() builds the file's program. The test that
+ * calls edited() frees it. */
 static edit_work g_edited_work;
 
-/* One record through the file's program, or through the rules as written. */
+/* Runs one record through the file's compiled program, or through the rules
+ * as written if `written` is true. Returns the resulting fields as text. */
 static const char *edited(const edit_table *t, bool written, const char *msg, const char *kind)
 {
     static pod_identity id   = { (char *)"shop", (char *)"web-0", (char *)"u", (char *)"app" };
@@ -606,9 +616,9 @@ static const char *edited(const edit_table *t, bool written, const char *msg, co
     return fields_shown(f, in.field_count);
 }
 
-/* The rules after a resource that is left out move up in the table, and
- * each keeps its own patterns: a record meets the program made of them as
- * it meets the rules as they are written. */
+/* Checks that the rules after a left-out resource move up in the table and
+ * keep their own patterns. A record gets the same result from the compiled
+ * program as from the rules as written. */
 static void test_edit_rules_after_one_left_out_keep_their_patterns(void)
 {
     config *base = base_config();
@@ -660,12 +670,13 @@ static void test_edit_rules_after_one_left_out_keep_their_patterns(void)
     config_free(base);
 }
 
-/* What the rules can add to a record, the ConfigMap's and the resources'
- * together, has to fit beside what a line can have lifted, and a value
- * they set has to be one a line could have. A resource whose edit rules
- * would take a record past it is left out, every rule of it, and every
- * resource that fits is in force, after it too. In the order the rules
- * apply: the first that fit are kept. */
+/* Checks the limits on what edit rules add to a record. The fields that the
+ * ConfigMap's and the resources' rules add together must fit next to the
+ * fields parsed from a line, and each value they set must be one that a line
+ * could have. A resource whose edit rules would exceed this is left out with
+ * all its rules. Every resource that fits is applied, including those after
+ * it. Resources are checked in the order the rules apply, so the first ones
+ * that fit are kept. */
 static void test_edit_rules_past_a_records_room_are_left_out(void)
 {
     static const char *const ROOMY =
@@ -688,9 +699,9 @@ static void test_edit_rules_past_a_records_room_are_left_out(void)
         test_failf(__FILE__, __LINE__, "the base did not load: %s", err);
         return;
     }
-    /* 120 lifted and 2 the ConfigMap sets: 6 more fit. The cluster's
-     * default adds two (a is the ConfigMap's already), shop/wide five more,
-     * which is past it, and web/narrow one. */
+    /* 120 parsed fields and 2 set by the ConfigMap leave room for 6 more.
+     * The cluster default adds two (the ConfigMap already sets a), shop/wide
+     * adds five more, which exceeds the room, and web/narrow adds one. */
     config_logconfig *d = parse(base,
                                 "version: 1\n"
                                 "routes:\n"
@@ -723,7 +734,7 @@ static void test_edit_rules_past_a_records_room_are_left_out(void)
             CHECK_STR(t->rules[0].origin ? t->rules[0].origin : "", "logagent-dev/default");
             CHECK_STR(t->rules[1].origin ? t->rules[1].origin : "", "web/narrow");
         }
-        /* Its route goes with them. */
+        /* The route of shop/wide is left out with its edit rules. */
         CHECK_U64(config_logconfig_routes(d)->count, 0);
         const char *origin[4] = { 0 }, *sink[4] = { 0 };
         CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 2);
@@ -734,8 +745,7 @@ static void test_edit_rules_past_a_records_room_are_left_out(void)
         config_logconfig_free(d);
     }
 
-    /* Without a base nothing is known of the room, and nothing is left
-     * out. */
+    /* Without a base the room is unknown, so nothing is left out. */
     d = parse(nullptr,
               "version: 1\n"
               "edit:\n"
@@ -791,8 +801,8 @@ static void test_the_document_outlives_the_configuration(void)
         return;
     }
 
-    /* A reload frees the configuration this was parsed against. Nothing in
-     * the document may point into that arena. */
+    /* A reload frees the configuration that this document was parsed
+     * against. Nothing in the document may point into that arena. */
     config_free(base);
 
     const route_table *t = config_logconfig_routes(d);
@@ -803,9 +813,9 @@ static void test_the_document_outlives_the_configuration(void)
         CHECK_U64(t->rules[0].sinks, 1u);
     }
     CHECK(strstr(config_logconfig_document(d), "payments") != nullptr);
-    /* The sink names: the one thing here that would still be pointing into
-     * the freed arena if they were borrowed rather than copied, and the one
-     * thing nothing above reads. */
+    /* The sink names are the only data that would still point into the
+     * freed arena if they were borrowed instead of copied, and nothing above
+     * reads them. */
     CHECK_STR(config_logconfig_sink_name(d, 0), "loki");
     CHECK(config_logconfig_sink_name(d, 99) == nullptr);
     config_logconfig_free(d);
@@ -813,9 +823,9 @@ static void test_the_document_outlives_the_configuration(void)
 
 static void test_shape_check_without_a_base(void)
 {
-    /* The control plane validating its own compiled output has no agent
-     * configuration; a nullptr base takes sink names on trust, like the
-     * overlay's. */
+    /* The control plane checks its own compiled output without an agent
+     * configuration. With a nullptr base, sink names are accepted unchecked,
+     * as in the overlay parser. */
     config_logconfig *d = parse(nullptr,
                                 "version: 1\n"
                                 "routes:\n"
@@ -834,9 +844,9 @@ static void test_shape_check_without_a_base(void)
 
 /* -------------------------------------------------------- collect_check -- */
 
-/* pod_identity's fields are mutable because they normally point into buffers
- * the watcher owns; a test's literals need the same cast the podcache suite
- * uses. */
+/* Builds a pod_identity from string literals. Its fields are not const
+ * because they normally point into buffers that the watcher owns, so the
+ * literals need the same cast that the podcache suite uses. */
 static pod_identity id_of(const char *ns, const char *pod, const char *container)
 {
     return (pod_identity){ .namespace_ = (char *)ns, .pod = (char *)pod,
@@ -853,7 +863,7 @@ static void test_collect_check_first_match_wins(void)
 
     pod_identity id = id_of("payments", "p", "istio-proxy");
 
-    /* The first rule decides; the second never speaks. */
+    /* The first matching rule decides. The second rule is not checked. */
     CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_SKIP);
 
     id = id_of("payments", "p", "app");
@@ -865,9 +875,9 @@ static void test_collect_check_first_match_wins(void)
 
 static void test_collect_check_unknown_poisons(void)
 {
-    /* A label rule with no pod cache is undecidable. In front of a decisive
-     * match it leaves the answer open -- it might have decided differently --
-     * and behind one it is never consulted. */
+    /* A label rule without a pod cache cannot be decided. Before a matching
+     * rule, it makes the result unknown, because it might match and change
+     * the result. After a matching rule, it is never checked. */
     collect_rule rules[2] = { 0 };
     rules[0].match.label.key = "noisy";
     rules[0].collect         = false;
@@ -877,11 +887,13 @@ static void test_collect_check_unknown_poisons(void)
     pod_identity id = id_of("payments", "p", "c");
     CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_UNKNOWN);
 
-    /* Swapped, the decisive rule is first and the pending one is shadowed. */
+    /* With the order swapped, the matching rule comes first and hides the
+     * undecidable one. */
     collect_rule swapped[2] = { rules[1], rules[0] };
     CHECK(collect_check(swapped, 2, &id, nullptr) == COLLECT_READ);
 
-    /* Undecidable with nothing decisive after it: still unknown. */
+    /* An undecidable rule with no matching rule after it still gives an
+     * unknown result. */
     id = id_of("other", "p", "c");
     CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_UNKNOWN);
 }

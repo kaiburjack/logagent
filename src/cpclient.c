@@ -13,12 +13,15 @@
 #include "podcache.h"
 #include "util.h"
 
-/* Well above the control plane's keepalive: a quiet node sends nothing else,
- * so a missing keepalive is what tells a wedged connection from a quiet one. */
+/* The idle timeout of a subscription. It is well above the control plane's
+ * keepalive interval. A quiet node sends nothing but keepalives, so a missing
+ * keepalive is how the agent distinguishes a stuck connection from a quiet
+ * one. */
 static constexpr unsigned CP_IDLE_MS = 90000u;
 
-/* A subscription that ends this soon after its snapshot was dropped as too
- * slow, so the next one backs off rather than start at the floor. */
+/* A subscription that ends within this time after its snapshot is treated as
+ * dropped for being too slow. The next attempt then backs off instead of
+ * starting at the minimum delay. */
 static constexpr uint64_t CP_SHORT_SUBSCRIPTION_MS = 30000u;
 
 typedef enum {
@@ -37,7 +40,7 @@ struct cpclient {
     char  auth[640];
     bool  have_auth;
     char *token_file;   /* see cpclient_config */
-    bool  token_warned; /* a failed read of it was logged */
+    bool  token_warned; /* a failed read of token_file was logged */
 
     cp_state state;
     unsigned attempt;
@@ -45,16 +48,18 @@ struct cpclient {
     uint64_t min_ms;
     uint64_t max_ms;
     uint64_t last_good_ms;
-    /* Whether this connection's snapshot completed. A stream dropped before
-     * SYNCED also ends with a 200, but is a failure, not a clean close. */
+    /* Whether this connection received a complete snapshot (SYNCED). A
+     * stream that drops before SYNCED also ends with status 200, but it is a
+     * failure, not a clean close. */
     bool     synced_this_conn;
-    /* The replica's last keepalive said it cannot read the apiserver, or
-     * only the LogConfig resources. */
+    /* The replica's last keepalive reported that it cannot read the
+     * apiserver (replica_unread), or cannot read only the LogConfig
+     * resources (replica_lc_unread). */
     bool     replica_unread;
     bool     replica_lc_unread;
-    uint64_t synced_ms; /* when it did */
+    uint64_t synced_ms; /* when SYNCED arrived */
 
-    /* The stream, reassembled into whole lines. */
+    /* Received stream bytes, split into whole lines. */
     buf   stream;
     arena events;
 
@@ -75,16 +80,19 @@ struct cpclient {
     metric *m_pods;
     metric *m_docs_ignored;
 
-    /* Which override and LogConfig documents are applied. Kept across
-     * reconnects and seeded with the saved versions, since reconnects and
-     * restarts are when a lagging replica's document arrives. */
+    /* The versions of the applied override and LogConfig documents. They are
+     * kept across reconnects and start from the versions saved on disk,
+     * because a lagging replica's document arrives after a reconnect or a
+     * restart. */
     docguard override;
     docguard logconfig;
-    /* See cpclient_documents_in_force(). */
+    /* Set once the document was confirmed in this run. See
+     * cpclient_documents_in_force(). */
     bool override_heard;
     bool logconfig_heard;
-    /* A document applied on this subscription, waiting for a keepalive
-     * saying the replica reads its source. */
+    /* A document was applied on this subscription and is not confirmed yet.
+     * A keepalive that reports the replica can read the document's source
+     * confirms it. */
     bool override_owed;
     bool logconfig_owed;
 };
@@ -96,8 +104,9 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms);
 LA_PRINTF(4, 5)
 static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt, ...);
 
-/* The wait before the next attempt, growing with failures. Jittered: when a
- * replica restarts, every agent notices at once and would return in step. */
+/* Returns the delay before the next attempt. It doubles with each failure, up
+ * to max_ms. It is jittered because every agent notices a replica restart at
+ * the same moment, and they would otherwise all reconnect together. */
 static uint64_t backoff_ms(const cpclient *cc)
 {
     unsigned shift = cc->attempt > 7 ? 7 : cc->attempt;
@@ -117,9 +126,11 @@ static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt
     metric_inc(cc->m_failures[(unsigned)cause < API_ERR_CAUSES ? cause : API_ERR_LOCAL]);
     metric_set(cc->m_connected, 0);
 
-    /* A subscription that ran well past its snapshot had worked, so its end
-     * starts a new outage: retry from the floor and warn. Only a clean end
-     * resets the streak, and a dead node or a partition never sends one. */
+    /* A subscription that ran for CP_SHORT_SUBSCRIPTION_MS or more after its
+     * snapshot was working, so its end starts a new outage. Reset the backoff
+     * to the minimum and warn again. Without this, only a clean end would
+     * reset the backoff, and a dead node or a network partition never ends a
+     * stream cleanly. */
     if (cc->synced_this_conn && now_ms - cc->synced_ms >= CP_SHORT_SUBSCRIPTION_MS) {
         cc->attempt  = 0;
         cc->have_err = false;
@@ -132,7 +143,8 @@ static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt
     cc->state   = CP_BACKOFF;
     cc->next_ms = now_ms + delay;
 
-    /* Warn once, then debug: enrichment is stale, but records still ship. */
+    /* Log the first failure as a warning and later ones at debug level.
+     * Enrichment is stale, but records are still shipped. */
     if (!cc->have_err)
         log_warn("control plane: %s (enrichment is stale; retrying in %llums)", cc->err,
                  (unsigned long long)delay);
@@ -145,8 +157,9 @@ static void fail(cpclient *cc, uint64_t now_ms, api_error cause, const char *fmt
 
 typedef bool (*document_fn)(void *ud, const char *text, size_t len, uint64_t rv);
 
-/* A pushed document's resourceVersion, 0 for none: no ConfigMap, no CRD (or
- * a replica that thinks so), or a control plane that does not stamp. */
+/* Returns the resourceVersion of a pushed document. Returns 0 if there is
+ * none: no ConfigMap, no CRD (or a replica that thinks there is none), or a
+ * control plane that does not send versions. */
 static uint64_t stamp_of(const json_value *ev)
 {
     char rv[24];
@@ -157,8 +170,9 @@ static uint64_t stamp_of(const json_value *ev)
     return end && *end == '\0' ? v : 0;
 }
 
-/* Applies a document through `fn`. If applied, it waits for the next
- * keepalive to confirm it (cpclient_documents_in_force). */
+/* Applies a document through `fn`. If `fn` accepts it, records its version
+ * and marks it as not confirmed until the next keepalive
+ * (cpclient_documents_in_force). */
 static void document_apply(docguard *g, bool *owed, document_fn fn, void *ud, const char *text,
                            size_t len, uint64_t rv)
 {
@@ -169,8 +183,9 @@ static void document_apply(docguard *g, bool *owed, document_fn fn, void *ud, co
 }
 
 /* Applies a pushed document unless it is older than the active one
- * (docguard.h). Then it is held back, counted and logged, and confirms
- * nothing: a lagging replica cannot say whether the active one still holds. */
+ * (docguard.h). An older document is delayed, counted and logged. It does
+ * not confirm the active document, because a lagging replica cannot confirm
+ * that the active document is still current. */
 static void document_pushed(cpclient *cc, docguard *g, bool *owed, const char *what,
                             const json_value *ev, document_fn fn, void *ud)
 {
@@ -186,8 +201,9 @@ static void document_pushed(cpclient *cc, docguard *g, bool *owed, const char *w
     document_apply(g, owed, fn, ud, t.s ? t.s : "", t.len, rv);
 }
 
-/* A document held back for the whole patience with nothing as new since:
- * the history went back, so it is applied. */
+/* Applies the newest delayed document once DOCGUARD_PATIENCE_MS has passed
+ * without a document as new as the active one. That means the apiserver's
+ * history went back, for example after an etcd restore. */
 static void document_due(docguard *g, bool *owed, const char *what, uint64_t now_ms,
                          document_fn fn, void *ud)
 {
@@ -220,8 +236,9 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
     cc->last_good_ms = now_mono_ms();
 
     if (JSTR_IS(type, "KEEPALIVE")) {
-        /* A replica that cannot read the apiserver sends what it last read:
-         * the patience for anything held back from it restarts. */
+        /* A replica that cannot read the apiserver keeps sending the
+         * documents it last read. While it reports that, restart the
+         * patience for delayed documents. */
         const json_value *cur       = json_object_get(ev, "current");
         const json_value *lcv       = json_object_get(ev, "logconfigs");
         bool              unread    = cur && cur->kind == JSON_BOOL && !cur->u.b;
@@ -237,8 +254,8 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
                      "force while it says so");
         else if (!unread && cc->replica_unread)
             log_info("control plane: this replica reads the apiserver again");
-        /* With the apiserver unreadable, the LogConfig flag means nothing
-         * and its last value stands. */
+        /* While the replica cannot read the apiserver, the logconfigs flag
+         * has no meaning, so keep its last value. */
         if (!unread) {
             if (lc_unread && !cc->replica_lc_unread)
                 log_warn("control plane: this replica cannot read the LogConfig resources; the "
@@ -249,8 +266,8 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
             cc->replica_lc_unread = lc_unread;
         }
         cc->replica_unread = unread;
-        /* A keepalive saying the replica reads their sources confirms the
-         * documents applied before it. */
+        /* A keepalive that reports the replica can read the documents'
+         * sources confirms the documents applied before it. */
         if (!unread && cc->override_owed) {
             cc->override_heard = true;
             cc->override_owed  = false;
@@ -262,20 +279,20 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         return;
     }
 
-    /* An unknown kind is skipped, not an error, so the control plane can add
-     * a kind without every agent being updated at once. */
+    /* A frame of an unknown kind is skipped, not treated as an error, so that
+     * the control plane can add a kind before every agent is updated. */
     jstr kind = jstr_of(json_object_get(ev, "kind"));
 
     if (JSTR_IS(kind, "Override")) {
-        /* The whole document every time. An absent or empty text is the
-         * cleared overlay and is delivered like any other. */
+        /* Each frame carries the whole document. A missing or empty text
+         * means no overrides, and it is passed on like any other document. */
         document_pushed(cc, &cc->override, &cc->override_owed, "override", ev, cc->on_override,
                         cc->on_override_ud);
         return;
     }
 
     if (JSTR_IS(kind, "LogConfig")) {
-        /* The compiled LogConfig document, the same way. */
+        /* The compiled LogConfig document is handled the same way. */
         document_pushed(cc, &cc->logconfig, &cc->logconfig_owed, "LogConfig", ev,
                         cc->on_logconfig, cc->on_logconfig_ud);
         return;
@@ -285,9 +302,10 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         return;
 
     if (JSTR_IS(type, "SYNCED")) {
-        /* The snapshot is complete: pods it did not mention are gone, except
-         * those newer than its stamp, which this replica has not seen yet.
-         * Without a stamp, every pod it did not mention goes. */
+        /* The snapshot is complete. Remove the pods it did not include,
+         * except pods newer than its resourceVersion, because this replica
+         * has not seen those yet. Without a resourceVersion, remove every
+         * pod the snapshot did not include. */
         uint64_t below = UINT64_MAX;
         char     rv[24];
         if (jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(ev, "resourceVersion")))) {
@@ -322,12 +340,12 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         return;
     }
 
-    /* ADDED and MODIFIED are both "this is the pod now". */
+    /* ADDED and MODIFIED both carry the pod's current state. */
     podcache_put(cc->cache, obj);
 }
 
-/* What the subscription's line buffer keeps between frames: a pod's is a
- * few KiB, a rules document's up to CPCLIENT_MAX_FRAME. */
+/* The capacity the stream's line buffer keeps between frames. A pod frame is
+ * a few KiB. A rules document frame can be up to CPCLIENT_MAX_FRAME. */
 static constexpr size_t CPCLIENT_STREAM_KEEP = 64u * 1024u;
 
 static bool on_chunk(void *ud, const char *data, size_t len)
@@ -337,7 +355,8 @@ static bool on_chunk(void *ud, const char *data, size_t len)
     if (buf_append(&cc->stream, data, len) != 0)
         return false;
 
-    /* One JSON object per line; a partial line waits for the rest. */
+    /* Each line is one JSON object. A partial line stays in the buffer until
+     * the rest arrives. */
     size_t start = 0;
     for (size_t i = 0; i < cc->stream.len; i++) {
         if (cc->stream.p[i] != '\n')
@@ -350,7 +369,7 @@ static bool on_chunk(void *ud, const char *data, size_t len)
         memmove(cc->stream.p, cc->stream.p + start, cc->stream.len - start);
         cc->stream.len -= start;
     }
-    /* The stream lives as long as the process: give back unused room. */
+    /* The buffer lives as long as the process, so release unused capacity. */
     buf_compact(&cc->stream, CPCLIENT_STREAM_KEEP);
     return cc->stream.len <= CPCLIENT_MAX_FRAME;
 }
@@ -360,7 +379,8 @@ static void on_done(void *ud, const http_response *r)
     cpclient *cc  = ud;
     uint64_t  now = now_mono_ms();
 
-    /* Nothing held back from a closed stream is applied later (docguard.h). */
+    /* Drop the documents delayed on this stream. A delayed document is never
+     * applied after its stream closes (docguard.h). */
     docguard_forget(&cc->override);
     docguard_forget(&cc->logconfig);
     buf_reset(&cc->stream);
@@ -392,11 +412,12 @@ static void on_done(void *ud, const http_response *r)
         return;
     }
 
-    /* A clean end is not a failure: replicas close every subscription on
-     * shutdown, and a rolling restart would otherwise warn on every agent.
-     * It still waits the jittered floor, so a replica that closes at once
-     * cannot cause a connect storm. An end soon after the snapshot is a slow
-     * agent being dropped, and climbs the backoff like a failure. */
+    /* A clean end is not a failure. Replicas close every subscription when
+     * they shut down, and a rolling restart must not log a warning on every
+     * agent. The agent still waits the jittered minimum delay, so that a
+     * replica that closes streams at once cannot cause a connect storm. An
+     * end soon after the snapshot means the replica dropped this agent as too
+     * slow, so the backoff grows as for a failure. */
     cc->state    = CP_BACKOFF;
     cc->have_err = false;
     if (now - cc->synced_ms < CP_SHORT_SUBSCRIPTION_MS) {
@@ -412,7 +433,9 @@ static void on_done(void *ud, const http_response *r)
     }
 }
 
-/* The shared secret as the file holds it now. */
+/* Reads the shared secret from token_file again and updates the
+ * Authorization header. If the read fails, keeps the previous secret and
+ * logs a warning once. */
 static void refresh_auth(cpclient *cc)
 {
     if (!cc->token_file)
@@ -441,13 +464,15 @@ static void refresh_auth(cpclient *cc)
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms)
 {
-    /* Escaped: a node name is a DNS subdomain, but nothing here checks it. */
+    /* Escape the node name. It should be a DNS subdomain, but nothing here
+     * checks that. */
     char node_q[sizeof(cc->node) * 3];
     if (!url_escape_query(node_q, sizeof(node_q), cc->node))
         str_copy(node_q, sizeof(node_q), "");
 
-    /* And the LogConfig version held, so a lagging replica resends the
-     * document once it catches up (cpserver.c, lc_catch_up). */
+    /* Also send the version of the active LogConfig document, so that a
+     * lagging replica sends the document again once it catches up
+     * (lc_catch_up in cpserver.c). */
     char path[2048];
     if (cc->logconfig.held)
         snprintf(path, sizeof(path), "/v1/subscribe?node=%s&logconfig=%llu", node_q,
@@ -462,16 +487,17 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     if (cc->have_auth)
         hdrs[nh++] = (http_header){ "Authorization", cc->auth };
 
-    /* Everything is unseen until the snapshot mentions it; SYNCED sweeps
-     * the rest, which is how a reconnect reconciles. */
+    /* Mark every cached pod unseen. The snapshot marks the pods that exist,
+     * and SYNCED removes the rest. This is how a reconnect reconciles the
+     * cache. */
     podcache_mark_unseen(cc->cache);
     buf_reset(&cc->stream);
     buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     cc->synced_this_conn  = false;
     cc->replica_unread    = false;
     cc->replica_lc_unread = false;
-    /* The new subscription sends its documents again first, so nothing from
-     * the earlier one stays pending. */
+    /* The new subscription sends both documents again first, so clear
+     * everything pending from the previous subscription. */
     cc->override_owed  = false;
     cc->logconfig_owed = false;
     docguard_forget(&cc->override);
@@ -479,8 +505,9 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);
-    /* Set before the call: a request that fails inside it (a name that does
-     * not resolve) completes through on_done, which clears the gauge. */
+    /* Set the gauge before the call. A request that fails inside the call,
+     * for example because the name does not resolve, completes through
+     * on_done, which clears the gauge. */
     metric_set(cc->m_connected, 1);
     if (!http_request_stream(cc->http, "GET", path, hdrs, nh, nullptr, 0, on_chunk, on_done, cc))
         fail(cc, now_ms, API_ERR_LOCAL, "could not start the subscription");
@@ -518,15 +545,16 @@ void cpclient_pod_meta(cpclient *cc, pod_meta *out)
     podcache_pod_meta(cc->cache, out);
 }
 
-/* A new subscription, at once: the control plane sends everything again. */
+/* Closes the current subscription so that the next tick starts a new one
+ * without a backoff. The control plane then sends everything again. */
 static void subscribe_again(cpclient *cc)
 {
     if (cc->state != CP_STREAMING) {
-        /* The next subscription will use them anyway. */
+        /* No subscription is open. The next one sends every pod anyway. */
         return;
     }
-    /* http_disconnect() runs no completion, so no failure is counted; the
-     * next tick subscribes. */
+    /* http_disconnect() does not run the completion callback, so no failure
+     * is counted. The next tick subscribes. */
     http_disconnect(cc->http);
     buf_reset(&cc->stream);
     buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
@@ -577,8 +605,8 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         return nullptr;
 
     cc->loop = l;
-    /* From creation, or an agent that never reached a control plane would
-     * show 0 stale seconds, like a healthy one. */
+    /* Count staleness from creation. Otherwise an agent that never reached a
+     * control plane would show 0 stale seconds, like a healthy one. */
     cc->last_good_ms = now_mono_ms();
     cc->min_ms       = cfg->reconnect_min_ms ? cfg->reconnect_min_ms : 250;
     cc->max_ms = cfg->reconnect_max_ms ? cfg->reconnect_max_ms : 30000;
@@ -588,8 +616,9 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->on_logconfig_ud = cfg->on_logconfig_ud;
     docguard_init(&cc->override, cfg->override_rv);
     docguard_init(&cc->logconfig, cfg->logconfig_rv);
-    /* A replica can briefly take the CRD for absent and send an unstamped
-     * document (docguard.h). */
+    /* A replica can briefly think the CRD is missing and send a LogConfig
+     * document without a version. Delay such a document while a versioned
+     * one is active (docguard.h). */
     cc->logconfig.unstamped_waits = true;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
     arena_init(&cc->events, 16 * 1024);
@@ -641,7 +670,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->m_synced = metrics_series(
         metrics_define("logagent_cp_client_synced", METRIC_GAUGE,
                        "Whether a complete snapshot has ever been received.", nullptr), nullptr);
-    /* The one to alert on: otherwise stale metadata looks healthy. */
+    /* Alert on this metric. Without it, stale metadata looks healthy. */
     cc->m_stale = metrics_series(
         metrics_define("logagent_cp_client_stale_seconds", METRIC_GAUGE,
                        "Seconds since anything was last received from the control plane.", nullptr),
@@ -670,7 +699,8 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         .port               = port,
         .tls                = false,
         .connect_timeout_ms = 5000,
-        /* Streaming, so this is an idle deadline re-armed by every byte. */
+        /* For a stream, this is an idle timeout that every received byte
+         * resets. */
         .request_timeout_ms = CP_IDLE_MS,
         .max_response_bytes = CPCLIENT_MAX_FRAME,
     };

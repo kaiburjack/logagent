@@ -1,18 +1,19 @@
-/* memstat.h -- what the allocator is doing, as numbers.
+/* memstat.h -- allocator statistics.
  *
- * Churn: counts of malloc, calloc, realloc, strdup and free, from wrappers
- * the linker puts in front of the real functions. A log agent's memory
- * problem is rarely a leak but churn: many small short-lived blocks that
- * fragment the heap, which a resident-size gauge shows only as a result.
- * Allocations minus frees is also a cheap leak alarm: it should stay flat
- * once the file set settles (see memstat_counts).
+ * Churn: counts of malloc, calloc, realloc, strdup and free calls. Wrappers
+ * that the linker puts in front of the real functions count them. A log
+ * agent's memory problem is rarely a leak. It is usually churn: many small,
+ * short-lived blocks that fragment the heap. A resident-size gauge shows only
+ * the result of that. Allocations minus frees is also a cheap leak alarm. It
+ * should stay flat once the set of files stops changing (see
+ * memstat_counts).
  *
- * Holdings: glibc's accounting of bytes in use, free inside the heap, in
- * mmap'd blocks, and what malloc_trim could return. The gap between in use
- * and resident size explains the footprint.
+ * Heap usage: glibc's figures for bytes in use, bytes free inside the heap,
+ * bytes in mmap'd blocks, and bytes that malloc_trim could return. The
+ * difference between bytes in use and resident size explains the footprint.
  *
- * Only the counts are portable. The rest is glibc's mallinfo2 and reads zero
- * elsewhere; musl (`make static`) has no equivalent.
+ * Only the counts are portable. The heap figures come from glibc's mallinfo2
+ * and read zero elsewhere. musl (`make static`) has no equivalent.
  */
 #ifndef LOGAGENT_MEMSTAT_H
 #define LOGAGENT_MEMSTAT_H
@@ -20,71 +21,76 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Call counts since the process started; never reset. */
+/* Call counts since the process started. They are never reset. */
 typedef struct {
     uint64_t mallocs;  /* malloc + strdup + strndup */
     uint64_t callocs;
-    /* Resizes of an existing block only. realloc(nullptr, n) counts as a
-     * malloc and realloc(p, 0) as a free, so `mallocs + callocs - frees` is
-     * the number of blocks held. */
+    /* Counts only resizes of an existing block. realloc(nullptr, n) counts as
+     * a malloc and realloc(p, 0) as a free, so `mallocs + callocs - frees` is
+     * the number of live blocks. */
     uint64_t reallocs;
     uint64_t frees; /* free() of a non-nullptr pointer, and realloc(p, 0) */
 } memstat_counts;
 
 void memstat_read(memstat_counts *out);
 
-/* Stops counting the calling thread's allocations, so the counts stay the
- * loop's. For a thread whose blocks never outlive its own work. */
+/* Stops counting the calling thread's allocations, so that the counts cover
+ * only the loop's thread. Use it only in a thread that frees every block it
+ * allocates before its work ends. */
 void memstat_thread_uncounted(void);
 
-/* Blocks allocated and not yet freed (a count, not bytes). Computed here, not
- * in a query: each counter folds separately at METRIC_COUNTER_WRAP, and a
- * restart resets them at different scrapes. */
+/* Returns the number of blocks allocated and not yet freed (a count, not
+ * bytes). It is computed here, not in a query, because each counter wraps at
+ * METRIC_COUNTER_WRAP on its own, and after a restart a query may see the
+ * counters reset at different scrapes. */
 uint64_t memstat_live_blocks(void);
 
-/* Whether the wrappers are linked in. False without --wrap; the counts then
- * stay zero and must not be read as an agent that never allocates. */
+/* Returns whether the wrappers are linked in. Returns false without --wrap.
+ * The counts then stay zero, and must not be read as an agent that never
+ * allocates. */
 bool memstat_counting(void);
 
-/* Whether allocations minus frees is the number of blocks held, or only the
- * two counters are meaningful on their own.
+/* Returns whether allocations minus frees equals the number of live blocks.
+ * If not, only each counter on its own is meaningful.
  *
- * --wrap rewrites only references the linker resolves. Dynamically linked,
- * libc's internal calls are invisible, so the difference holds. Statically
- * linked (the shipping musl image), libc's objects link like ours, and if
- * only one half of a libc pair goes through the wrappers, the difference
- * grows for ever. So this runs one libc allocate-and-free (opendir) and
- * checks that both halves were counted. */
+ * --wrap rewrites only the references that the linker resolves. In a dynamic
+ * link, libc's internal calls are not counted at all, so the difference is
+ * correct. In a static link (the shipped musl image), libc's objects are
+ * linked like ours. If only one call of a libc allocate and free pair goes
+ * through the wrappers, the difference grows for ever. So this function runs
+ * one libc allocate and free (opendir and closedir) and checks that both
+ * calls were counted, or neither. */
 bool memstat_live_reliable(void);
 
-/* glibc's view of the heap, in bytes. All zero without mallinfo2. */
+/* Heap figures from glibc, in bytes. All are zero without mallinfo2. */
 typedef struct {
-    uint64_t in_use;     /* handed out and not yet freed */
-    uint64_t heap_free;  /* free chunks inside the heap: what fragmentation costs */
-    uint64_t mmapped;    /* in blocks the allocator took straight from mmap */
-    uint64_t releasable; /* what malloc_trim could give back right now */
-    uint64_t arena;      /* the heap itself, as the allocator sees it */
+    uint64_t in_use;     /* allocated and not yet freed */
+    uint64_t heap_free;  /* free chunks inside the heap (fragmentation) */
+    uint64_t mmapped;    /* in blocks allocated directly with mmap */
+    uint64_t releasable; /* what malloc_trim could return now */
+    uint64_t arena;      /* total heap size, as the allocator counts it */
 } memstat_heap;
 
 void memstat_heap_read(memstat_heap *out);
 
-/* Whether the allocator in use keeps that account: only glibc's (2.33+)
- * when it is the one allocating, not musl's, a sanitizer's, valgrind's or a
- * preloaded one, whose zeroes mean nothing. Call once something has been
- * allocated. */
+/* Returns whether the active allocator provides these figures. Only glibc's
+ * allocator (2.33 or later) does, and only when it is the one allocating.
+ * musl, sanitizers, valgrind and preloaded allocators report zeroes that mean
+ * nothing. Call this after something has been allocated. */
 bool memstat_heap_known(void);
 
 /* Forced allocation failures for the unit tests, which build this file with
- * LOGAGENT_ALLOC_FAULTS. Elsewhere these do nothing and memstat_can_fail() is
- * false. A failed allocation returns nullptr and leaves errno alone; a failed
- * realloc leaves its block in place. */
+ * LOGAGENT_ALLOC_FAULTS. In other builds these functions do nothing and
+ * memstat_can_fail() returns false. A forced failure returns nullptr and does
+ * not change errno. A failed realloc leaves its block in place. */
 bool memstat_can_fail(void);
-/* The n-th allocation from now fails, counting from 1; 0 stops it. */
+/* Makes the n-th allocation from now fail, counting from 1. 0 cancels it. */
 void memstat_fail_nth(uint64_t n);
-/* The next allocation of exactly `bytes` fails (calloc: the product; strdup:
- * length plus terminator); 0 stops it. */
+/* Makes the next allocation of exactly `bytes` fail. For calloc the size is
+ * the product of its arguments, for strdup the length plus the terminator.
+ * 0 cancels it. */
 void memstat_fail_size(size_t bytes);
-/* How many allocations have been made to fail. */
+/* Returns how many allocations were forced to fail. */
 uint64_t memstat_failed(void);
 
 #endif /* LOGAGENT_MEMSTAT_H */
