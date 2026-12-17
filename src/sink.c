@@ -896,6 +896,22 @@ void netsink_recovered(const netsink *ns, uint32_t count)
                  count, ns->kind->items, ns->kind->taken);
 }
 
+void netsink_carry(netsink *ns, uint32_t kept, uint32_t from, uint8_t *beside)
+{
+    uint32_t n = ns->rec_count - from;
+    memmove(ns->recs + kept, ns->recs + from, n * sizeof(*ns->recs));
+    if (beside)
+        memmove(beside + kept, beside + from, n);
+    ns->rec_count = kept + n;
+}
+
+void netsink_recount(netsink *ns)
+{
+    ns->rec_bytes = 0;
+    for (uint32_t i = 0; i < ns->rec_count; i++)
+        ns->rec_bytes += record_footprint(ns->recs[i]);
+}
+
 void netsink_put_down(sink *s)
 {
     netsink *ns = (netsink *)s;

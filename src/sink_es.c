@@ -690,12 +690,8 @@ static int fit_document(es_sink *es, buf *b, const record *r, size_t before, siz
  * record exactly once, or the caller's release would free one twice. */
 static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
 {
-    for (uint32_t j = from; j < es->ns.rec_count; j++) {
-        es->faults[written] = es->faults[j];
-        es->ns.recs[written++] = es->ns.recs[j];
-    }
-    es->ns.rec_count = written;
-    es->enc_count    = 0;
+    netsink_carry(&es->ns, written, from, es->faults);
+    es->enc_count = 0;
     return false;
 }
 
@@ -765,16 +761,9 @@ static bool encode_batch(es_sink *es)
     if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
         return encode_gave_up(es, written, carry_from);
 
-    uint32_t held = written;
-    for (uint32_t j = carry_from; j < es->ns.rec_count; j++) {
-        es->faults[held] = es->faults[j];
-        es->ns.recs[held++] = es->ns.recs[j];
-    }
-    es->enc_count    = written;
-    es->ns.rec_count = held;
-    es->ns.rec_bytes = 0;
-    for (uint32_t j = 0; j < held; j++)
-        es->ns.rec_bytes += record_footprint(es->ns.recs[j]);
+    netsink_carry(&es->ns, written, carry_from, es->faults);
+    netsink_recount(&es->ns);
+    es->enc_count = written;
     return true;
 }
 
@@ -817,17 +806,11 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
         }
         record_release(es->ns.recs[i]);
     }
-    uint32_t carry = es->ns.rec_count - es->enc_count;
-    memmove(es->ns.recs + kept, es->ns.recs + es->enc_count, carry * sizeof(*es->ns.recs));
-    memmove(es->faults + kept, es->faults + es->enc_count, carry);
-
-    es->ns.rec_count = kept + carry;
-    es->enc_count    = 0;
-    es->enc_limit    = 0;
-    es->ns.rec_bytes = 0;
-    es->id.src       = nullptr;
-    for (uint32_t i = 0; i < es->ns.rec_count; i++)
-        es->ns.rec_bytes += record_footprint(es->ns.recs[i]);
+    netsink_carry(&es->ns, kept, es->enc_count, es->faults);
+    netsink_recount(&es->ns);
+    es->enc_count = 0;
+    es->enc_limit = 0;
+    es->id.src    = nullptr;
     buf_reset(&es->body);
     buf_reset(&es->packed);
 }

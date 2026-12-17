@@ -1660,10 +1660,8 @@ static bool encode_said_once(gcp_sink *gs, const record *lead)
  * caller's batch_release frees exactly those. */
 static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
 {
-    for (uint32_t j = from; j < gs->ns.rec_count; j++)
-        gs->ns.recs[written++] = gs->ns.recs[j];
-    gs->ns.rec_count = written;
-    gs->enc_count    = 0;
+    netsink_carry(&gs->ns, written, from, nullptr);
+    gs->enc_count = 0;
     return false;
 }
 
@@ -1815,15 +1813,9 @@ static bool encode_batch(gcp_sink *gs)
         /* Compact in place; enc_count is what a response settles. */
         gs->ns.recs[written++] = gs->ns.recs[i];
     }
-    uint32_t held = written;
-    for (uint32_t j = carry_from; j < gs->ns.rec_count; j++)
-        gs->ns.recs[held++] = gs->ns.recs[j];
-    gs->enc_count    = written;
-    gs->ns.rec_count = held;
-    /* rec_bytes describes what is held, encoded and carried alike. */
-    gs->ns.rec_bytes = 0;
-    for (uint32_t j = 0; j < held; j++)
-        gs->ns.rec_bytes += record_footprint(gs->ns.recs[j]);
+    netsink_carry(&gs->ns, written, carry_from, nullptr);
+    netsink_recount(&gs->ns); /* encoded and carried alike */
+    gs->enc_count = written;
 
     if (is_grpc(gs))
         return true; /* nothing to close: the entries are top-level fields */
@@ -1851,14 +1843,10 @@ static void batch_settled(gcp_sink *gs)
         metric_add(gs->ns.base.m.fields_cut, gs->fcut[i]);
         record_release(gs->ns.recs[i]);
     }
-    uint32_t carry = gs->ns.rec_count - gs->enc_count;
-    memmove(gs->ns.recs, gs->ns.recs + gs->enc_count, carry * sizeof(*gs->ns.recs));
-    gs->ns.rec_count = carry;
-    gs->enc_count    = 0;
-    gs->enc_limit    = 0;
-    gs->ns.rec_bytes = 0;
-    for (uint32_t i = 0; i < carry; i++)
-        gs->ns.rec_bytes += record_footprint(gs->ns.recs[i]);
+    netsink_carry(&gs->ns, 0, gs->enc_count, nullptr);
+    netsink_recount(&gs->ns);
+    gs->enc_count = 0;
+    gs->enc_limit = 0;
     /* Keep room for recent requests and return the rest, so a backlog's large
      * batch does not pin its capacity (see buf_recent). */
     size_t keep = 2 * buf_recent_most(&gs->sent, gs->body.len);

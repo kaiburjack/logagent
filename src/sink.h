@@ -604,6 +604,15 @@ void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const 
  * attempt. */
 void netsink_recovered(const netsink *ns, uint32_t count);
 
+/* Moves recs[from, rec_count) down to follow the first `kept` records, and
+ * sets rec_count. If `beside` is not nullptr, moves its byte for each record
+ * the same way. The Elasticsearch and Cloud Logging sinks use this for the
+ * records a request did not carry, which lead the next request. */
+void netsink_carry(netsink *ns, uint32_t kept, uint32_t from, uint8_t *beside);
+
+/* Sets rec_bytes to the footprint of the records in recs. */
+void netsink_recount(netsink *ns);
+
 /* Returns to idle after the batch in flight is finished. */
 static inline void netsink_idle(netsink *ns)
 {
