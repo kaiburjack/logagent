@@ -614,21 +614,23 @@ static bool decode_chunked(http_client *hc, bool *complete)
         }
 
         /* Against the cap before any arithmetic on it: a size near 2^64
-         * wraps both sums below, and would slip past the cap into an
-         * allocation failure reported as running out of memory. */
-        if (hc->out_body.len > hc->max_response_bytes ||
-            size > hc->max_response_bytes - hc->out_body.len) {
+         * wraps the sum below, and would slip past the cap into an
+         * allocation failure reported as running out of memory.
+         *
+         * The cap counts what the client holds of the body. A whole body is
+         * held entire. A streamed one goes to its reader after every read,
+         * so what it holds is the chunk alone: the chunks decoded ahead of
+         * it in the same read are handed over before any more can arrive.
+         * Counted with them, the verdict on a chunk would depend on where
+         * the network split the reads. */
+        size_t held = hc->on_chunk ? 0 : hc->out_body.len;
+        if (held > hc->max_response_bytes || size > hc->max_response_bytes - held) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
             hc->too_long = true;
             return false;
         }
         if (data + size + 2 > n)
             return true; /* need more */
-        if (hc->out_body.len + size > hc->max_response_bytes) {
-            str_copy(hc->err, sizeof(hc->err), "response body too large");
-            hc->too_long = true;
-            return false;
-        }
         if (buf_append(&hc->out_body, p + data, (size_t)size) != 0) {
             str_copy(hc->err, sizeof(hc->err), "out of memory");
             hc->err_why = NET_FAIL_LOCAL;

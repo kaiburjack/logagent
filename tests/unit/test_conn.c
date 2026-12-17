@@ -746,6 +746,109 @@ static void test_an_answer_that_came_during_a_freeze_is_read(void)
     mini_stop(&m);
 }
 
+typedef struct {
+    answer a;
+    char   got[256];
+    size_t len;
+} streamed;
+
+static bool on_streamed(void *ud, const char *data, size_t len)
+{
+    streamed *s = ud;
+    if (len > sizeof(s->got) - s->len)
+        return false;
+    memcpy(s->got + s->len, data, len);
+    s->len += len;
+    return true;
+}
+
+static void on_streamed_done(void *ud, const http_response *r)
+{
+    streamed *s = ud;
+    on_answer(&s->a, r);
+}
+
+/* A streamed body goes to its reader one read at a time, so the cap holds
+ * each chunk to it alone. It does not add the chunks that came ahead of it
+ * in the same read, which the reader has by the time any more arrives.
+ * Counted together, a chunk under the cap was refused when a short one
+ * arrived in the same read, and taken when the read ended between them:
+ * whether a watch failed depended on how the network split the bytes. A
+ * chunk over the cap is refused either way. Sent in one write, both chunks
+ * arrive in one read. */
+static void test_a_streamed_chunk_is_held_to_the_cap_alone(void)
+{
+    char xs[65];
+    memset(xs, 'x', sizeof(xs));
+    for (unsigned over = 0; over < 2; over++) {
+        uint16_t port = 0;
+        int      l    = listen_at("127.0.0.1", &port);
+        CHECK(l >= 0);
+        if (l < 0)
+            return;
+        (void)fcntl(l, F_SETFL, O_NONBLOCK);
+        evloop      *loop = loop_new();
+        http_config  cfg  = { .host               = "127.0.0.1",
+                              .port               = port,
+                              .request_timeout_ms = 1000,
+                              .max_response_bytes = 64 };
+        http_client *hc   = loop ? http_new(loop, &cfg) : nullptr;
+        CHECK(hc != nullptr);
+        streamed s  = { 0 };
+        int      fd = -1;
+        if (hc) {
+            CHECK(http_request_stream(hc, "GET", "/", nullptr, 0, nullptr, 0, on_streamed,
+                                      on_streamed_done, &s));
+            char   req[1024];
+            size_t have = 0;
+            bool   asked = false;
+            for (int k = 0; k < 500 && !asked && !s.a.done; k++) {
+                loop_run_once(loop, 2);
+                if (fd < 0 && (fd = accept(l, nullptr, nullptr)) >= 0)
+                    (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+                if (fd < 0)
+                    continue;
+                ssize_t r = recv(fd, req + have, sizeof(req) - 1 - have, 0);
+                if (r > 0) {
+                    have += (size_t)r;
+                    req[have] = '\0';
+                    asked     = strstr(req, "\r\n\r\n") != nullptr;
+                }
+            }
+            CHECK(asked);
+            /* 10 bytes, then 60 (under the cap of 64) or 65 (over it). */
+            unsigned big = over ? 65 : 60;
+            char     resp[512];
+            int      n   = snprintf(resp, sizeof(resp),
+                                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                           "a\r\n0123456789\r\n%x\r\n%.*s\r\n0\r\n\r\n",
+                                    big, (int)big, xs);
+            CHECK(n > 0 && (size_t)n < sizeof(resp));
+            if (fd >= 0 && n > 0)
+                CHECK(send(fd, resp, (size_t)n, MSG_NOSIGNAL) == n);
+            for (int k = 0; k < 500 && !s.a.done; k++)
+                loop_run_once(loop, 2);
+            CHECK(s.a.done);
+            if (over) {
+                CHECK_U64((uint64_t)(int64_t)s.a.status, (uint64_t)(int64_t)-1);
+                CHECK_STR(s.a.error, "response body too large");
+            } else {
+                CHECK_U64((uint64_t)s.a.status, 200);
+                CHECK_STR(s.a.error, "");
+                CHECK_U64(s.len, 70);
+                CHECK(s.len == 70 && memcmp(s.got, "0123456789", 10) == 0 &&
+                      memcmp(s.got + 10, xs, 60) == 0);
+            }
+            http_free(hc);
+        }
+        if (fd >= 0)
+            close(fd);
+        if (loop)
+            loop_free(loop);
+        close(l);
+    }
+}
+
 /* The same for a connect the kernel finished while the agent was frozen:
  * not timed out, and the address not marked failed. */
 static void test_a_connect_that_finished_during_a_freeze_is_kept(void)
@@ -1257,6 +1360,8 @@ void suite_conn(void)
              test_a_worn_connection_is_let_go_between_requests);
     test_run("conn/an-answer-that-came-during-a-freeze-is-read",
              test_an_answer_that_came_during_a_freeze_is_read);
+    test_run("conn/a-streamed-chunk-is-held-to-the-cap-alone",
+             test_a_streamed_chunk_is_held_to_the_cap_alone);
     test_run("conn/a-connect-that-finished-during-a-freeze-is-kept",
              test_a_connect_that_finished_during_a_freeze_is_kept);
     test_run("conn/attempts-are-counted-by-how-they-end",
