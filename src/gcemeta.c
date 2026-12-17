@@ -57,22 +57,15 @@ static const fact_spec FACTS[GM_FACT_COUNT] = {
 
 #define GM_TOKEN_PATH "/computeMetadata/v1/instance/service-accounts/default/token"
 
-typedef enum {
-    GM_WANT_FACTS,
-    GM_WANT_TOKEN,
-    GM_INFLIGHT,
-    GM_SETTLED, /* everything in hand; waiting for the refresh deadline */
-} gm_state;
-
 struct gcemeta {
     http_client *http;
     char         host[128];
     uint16_t     port;
 
-    gm_state state;
-    unsigned step;    /* which fact is next, while state is GM_WANT_FACTS */
-    unsigned attempt; /* consecutive failures, for the backoff curve */
-    uint64_t next_ms; /* earliest monotonic time to act again */
+    bool     inflight; /* a request is in progress */
+    unsigned step;     /* which fact is next, until facts_done */
+    unsigned attempt;  /* consecutive failures, for the backoff curve */
+    uint64_t next_ms;  /* earliest monotonic time to act again */
 
     char     *raw[GM_FACT_COUNT];
     gce_facts facts;
@@ -229,7 +222,7 @@ static void done(void *ud, const http_response *r)
     bool     token_request = g->facts_done;
     unsigned step          = g->step;
 
-    g->state = token_request ? GM_WANT_TOKEN : GM_WANT_FACTS;
+    g->inflight = false;
 
     if (!r->ok) {
         fail(g, now, "%s: %s", token_request ? GM_TOKEN_PATH : FACTS[step].path, r->error);
@@ -278,9 +271,9 @@ static void start(gcemeta *g, uint64_t now_ms)
      * or a request-forgery bug from reading credentials out of it. */
     http_header hdrs[1] = { { "Metadata-Flavor", "Google" } };
 
-    g->state = GM_INFLIGHT;
+    g->inflight = true;
     if (!http_request(g->http, "GET", path, hdrs, 1, nullptr, 0, done, g)) {
-        g->state = token_request ? GM_WANT_TOKEN : GM_WANT_FACTS;
+        g->inflight = false;
         fail(g, now_ms, "could not start a request for %s", path);
     }
 }
@@ -323,8 +316,6 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
         free(g);
         return nullptr;
     }
-
-    g->state = GM_WANT_FACTS;
     return g;
 }
 
@@ -351,7 +342,7 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
         g->token = nullptr;
     }
 
-    if (g->state == GM_INFLIGHT)
+    if (g->inflight)
         return 100;
 
     if (now_ms < g->next_ms)
@@ -365,8 +356,6 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
         start(g, now_ms);
         return 100;
     }
-
-    g->state = GM_SETTLED;
     return g->token_refresh_ms - now_ms;
 }
 

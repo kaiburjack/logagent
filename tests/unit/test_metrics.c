@@ -99,11 +99,8 @@ static void test_gauge_semantics(void)
                                               "Queued bytes.", nullptr),
                                nullptr);
     metric_set(g, 100);
-    metric_sub(g, 30);
-    CHECK_U64(metric_get(g), 70);
-
-    /* Gauges are unsigned; subtracting past zero must clamp, not wrap. */
-    metric_sub(g, 1000);
+    CHECK_U64(metric_get(g), 100);
+    metric_set(g, 0);
     CHECK_U64(metric_get(g), 0);
 
     const char *text = render();
@@ -120,7 +117,6 @@ static void test_null_metric_is_safe(void)
     metric_inc(nullptr);
     metric_add(nullptr, 5);
     metric_set(nullptr, 5);
-    metric_sub(nullptr, 5);
     CHECK_U64(metric_get(nullptr), 0);
 }
 

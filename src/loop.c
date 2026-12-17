@@ -200,8 +200,9 @@ size_t loop_fds_watched(const evloop *l)
     return n;
 }
 
-/* The lowest free slot, keeping the walks short; else the table grows. */
-static loop_timer *timer_claim(evloop *l)
+/* Claims the lowest free slot for a disarmed timer, keeping the walks short;
+ * else the table grows. */
+static loop_timer *timer_claim(evloop *l, loop_timer_fn cb, void *ud, bool manual)
 {
     size_t i = 0;
     while (i < l->timer_top && timer_at(l, i)->used)
@@ -219,34 +220,24 @@ static loop_timer *timer_claim(evloop *l)
         l->timer_top = i + 1;
     }
     loop_timer *t = timer_at(l, i);
-    memset(t, 0, sizeof(*t));
-    t->used = true;
+    *t            = (loop_timer){ .cb = cb, .ud = ud, .used = true, .manual = manual };
     return t;
 }
 
 loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loop_timer_fn cb,
                            void *ud)
 {
-    loop_timer *t = timer_claim(l);
-    if (!t)
-        return nullptr;
-    t->cb          = cb;
-    t->ud          = ud;
-    t->deadline_ms = l->now_ms + delay_ms;
-    t->repeat_ms   = repeat_ms;
-    t->active      = true;
+    loop_timer *t = timer_claim(l, cb, ud, false);
+    if (t) {
+        t->repeat_ms = repeat_ms;
+        loop_timer_set(l, t, delay_ms);
+    }
     return t;
 }
 
 loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud)
 {
-    loop_timer *t = timer_claim(l);
-    if (!t)
-        return nullptr;
-    t->cb     = cb;
-    t->ud     = ud;
-    t->manual = true;
-    return t;
+    return timer_claim(l, cb, ud, true);
 }
 
 void loop_timer_set(evloop *l, loop_timer *t, uint64_t delay_ms)

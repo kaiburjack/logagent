@@ -138,12 +138,6 @@ static inline void metric_set(metric *m, uint64_t value)
         m->value = value;
 }
 
-static inline void metric_sub(metric *m, uint64_t delta)
-{
-    if (m)
-        m->value = m->value > delta ? m->value - delta : 0;
-}
-
 static inline uint64_t metric_get(const metric *m)
 {
     return m ? m->value : 0;
