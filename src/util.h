@@ -24,7 +24,6 @@
 #define LA_VPRINTF(fmt_idx)         [[gnu::format(printf, fmt_idx, 0)]]
 
 #define LA_MIN(a, b)    ((a) < (b) ? (a) : (b))
-#define LA_MAX(a, b)    ((a) > (b) ? (a) : (b))
 
 /* ---------------------------------------------------------------- arena --
  *
@@ -36,7 +35,6 @@ typedef struct arena_block arena_block;
 typedef struct {
     arena_block *head;
     size_t       block_size; /* size of a fresh block, in bytes */
-    size_t       total;      /* bytes obtained from malloc */
 } arena;
 
 static constexpr unsigned ARENA_DEFAULT_BLOCK = 64u * 1024u;
@@ -48,7 +46,7 @@ void  arena_init(arena *a, size_t block_size);
 [[nodiscard]] char *arena_strndup(arena *a, const char *s, size_t n);
 void  arena_reset(arena *a); /* recycle: keeps one block, frees the rest */
 void  arena_free(arena *a);
-size_t arena_bytes(const arena *a);
+size_t arena_bytes(const arena *a); /* bytes obtained from malloc */
 
 /* ------------------------------------------------------------------ buf --
  *
@@ -257,26 +255,10 @@ static inline size_t u64_decimal(char *p, uint64_t v)
     /* Digit count from the bit length (1233/4096 ~ log10 2) and one compare,
      * then two digits per division, right to left. */
     static const uint64_t POW10[20] = {
-        1u,
-        10u,
-        100u,
-        1000u,
-        10000u,
-        100000u,
-        1000000u,
-        10000000u,
-        100000000u,
-        1000000000u,
-        10000000000u,
-        100000000000u,
-        1000000000000u,
-        10000000000000u,
-        100000000000000u,
-        1000000000000000u,
-        10000000000000000u,
-        100000000000000000u,
-        1000000000000000000u,
-        10000000000000000000u,
+        1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u,
+        10000000000u, 100000000000u, 1000000000000u, 10000000000000u, 100000000000000u,
+        1000000000000000u, 10000000000000000u, 100000000000000000u, 1000000000000000000u,
+        10000000000000000000u
     };
     if (v < 10) {
         p[0] = (char)('0' + v);
@@ -503,26 +485,6 @@ static inline size_t swar_skip_byte(const char *s, size_t i, size_t len, unsigne
     return i;
 }
 
-/* The index of the first byte c at or after i, or len. For short distances
- * such as a token, where memchr's setup costs more. */
-static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigned char c)
-{
-    while (len - i >= sizeof(uint64_t)) {
-        uint64_t v;
-        memcpy(&v, s + i, sizeof(v));
-        /* Resume the byte loop at the lit lane (exact on little-endian). */
-        uint64_t m = swar_has_byte(v, c);
-        if (m) {
-            i += swar_first(m);
-            break;
-        }
-        i += sizeof(uint64_t);
-    }
-    while (i < len && (unsigned char)s[i] != c)
-        i++;
-    return i;
-}
-
 /* Whether n bytes at a and b are equal. Inline and a word at a time, the last
  * word read from the end: compared names are about a dozen bytes, and musl's
  * memcmp is a call plus a byte loop. */
@@ -738,6 +700,13 @@ static inline int glob_plan_first(const glob_plan *g)
  * every line's newline: 16 bytes a step from any start, ending on the last 16
  * rather than a byte loop. Reads nothing outside s[0..n). */
 const char *mem_find(const char *s, int c, size_t n);
+
+/* Returns the index of the first byte c at or past i, or len. */
+static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigned char c)
+{
+    const char *p = mem_find(s + i, c, len - i);
+    return p ? (size_t)(p - s) : len;
+}
 
 /* Eight ASCII digits as a number, or false if any byte is not a digit. Adding
  * 0x46 sets the high bit of a byte above '9'; subtracting '0' sets it for one

@@ -462,22 +462,22 @@ static void test_declining_still_resets_the_scratch(void)
     setup();
     parsed_line pl;
     CHECK(run("{\"msg\":\"hi\"}", &pl));
-    size_t base = g_arena.total;
+    size_t base = arena_bytes(&g_arena);
     CHECK(base > 0);
 
     /* What a later stage leaves behind: a block of its own. */
     CHECK(arena_alloc(&g_arena, 256 * 1024) != nullptr);
-    CHECK(g_arena.total > base);
+    CHECK(arena_bytes(&g_arena) > base);
     g_cfg.enabled = false;
     CHECK(!run("{\"msg\":\"hi\"}", &pl));
-    CHECK_U64(g_arena.total, base);
+    CHECK_U64(arena_bytes(&g_arena), base);
 
     setup();
     CHECK(arena_alloc(&g_arena, 256 * 1024) != nullptr);
-    CHECK(g_arena.total > base);
+    CHECK(arena_bytes(&g_arena) > base);
     g_cfg.max_line_bytes = 4;
     CHECK(!run("{\"msg\":\"hi\"}", &pl));
-    CHECK_U64(g_arena.total, base);
+    CHECK_U64(arena_bytes(&g_arena), base);
 }
 
 /* The message key has to be a string. A "msg" that is an object is not a

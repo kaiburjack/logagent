@@ -168,10 +168,9 @@ void arena_init(arena *a, size_t block_size)
 {
     a->head       = nullptr;
     a->block_size = block_size ? block_size : ARENA_DEFAULT_BLOCK;
-    a->total      = 0;
 }
 
-static arena_block *arena_new_block(arena *a, size_t cap)
+static arena_block *arena_new_block(size_t cap)
 {
     arena_block *b = malloc(sizeof(*b) + cap);
     if (!b)
@@ -179,7 +178,6 @@ static arena_block *arena_new_block(arena *a, size_t cap)
     b->next = nullptr;
     b->cap  = cap;
     b->used = 0;
-    a->total += sizeof(*b) + cap;
     return b;
 }
 
@@ -201,16 +199,15 @@ void *arena_alloc(arena *a, size_t n)
     /* A large request gets its own block, linked behind the head so the head's
      * free space stays usable for small allocations. */
     if (need > a->block_size / 2) {
-        arena_block *big = arena_new_block(a, need);
+        arena_block *big = arena_new_block(need);
         if (!big)
             return nullptr;
         big->used = need;
         if (!b) {
             /* No head yet: add an ordinary one, so a reset frees the big block
              * (as the head it would be kept for the arena's life). */
-            arena_block *first = arena_new_block(a, a->block_size);
+            arena_block *first = arena_new_block(a->block_size);
             if (!first) {
-                a->total -= sizeof(*big) + big->cap;
                 free(big);
                 return nullptr;
             }
@@ -222,7 +219,7 @@ void *arena_alloc(arena *a, size_t n)
         return big->data;
     }
 
-    arena_block *nb = arena_new_block(a, a->block_size);
+    arena_block *nb = arena_new_block(a->block_size);
     if (!nb)
         return nullptr;
     nb->next = a->head;
@@ -258,13 +255,10 @@ char *arena_strdup(arena *a, const char *s)
 void arena_reset(arena *a)
 {
     arena_block *b = a->head;
-    if (!b) {
-        a->total = 0;
+    if (!b)
         return;
-    }
     for (arena_block *n = b->next; n;) {
         arena_block *next = n->next;
-        a->total -= sizeof(*n) + n->cap;
         free(n);
         n = next;
     }
@@ -279,13 +273,15 @@ void arena_free(arena *a)
         free(b);
         b = next;
     }
-    a->head  = nullptr;
-    a->total = 0;
+    a->head = nullptr;
 }
 
 size_t arena_bytes(const arena *a)
 {
-    return a->total;
+    size_t n = 0;
+    for (const arena_block *b = a->head; b; b = b->next)
+        n += sizeof(*b) + b->cap;
+    return n;
 }
 
 /* ------------------------------------------------------------------ buf -- */
