@@ -202,6 +202,7 @@ void    source_ref(source *src);
 void    source_release(source *src);
 
 bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq);
+void source_settle_dropped(source *src, uint64_t safe_end);
 
 bool source_set_workload(source *src, workload_dim dim, const char *value);
 

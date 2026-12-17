@@ -265,6 +265,38 @@ static bool emit_line(pipeline *p, source *src, uint64_t end, const char *msg)
     return pipeline_emit(p, &e);
 }
 
+static void test_drops_behind_a_full_ring(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks:\n"
+                    "  - { name: a, type: stdout, path: /dev/null }\n"
+                    "routes:\n"
+                    "  - { match: { message: 'drop' }, action: drop }\n",
+                nullptr))
+        return;
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        uint64_t seq[64] = { 0 };
+        for (unsigned i = 0; i < _Countof(seq); i++)
+            CHECK(source_track(src, 10 * (i + 1), &seq[i]));
+        CHECK(source_ring_full(src));
+        CHECK(emit_line(r.pipe, src, 650, "drop"));
+        source_ack(src, seq[63]);
+        CHECK(emit_line(r.pipe, src, 660, "unrouted"));
+        for (unsigned i = 1; i < 63; i++)
+            source_ack(src, seq[i]);
+        CHECK_U64(src->safe_offset, 0);
+        source_ack(src, seq[0]);
+        CHECK_U64(src->safe_offset, 660);
+        CHECK_U64(source_inflight(src), 0);
+        CHECK(emit_line(r.pipe, src, 670, "drop"));
+        CHECK_U64(src->safe_offset, 670);
+        source_release(src);
+    }
+    rig_down(&r);
+}
+
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 {
 #define OWN_SINKS(first, second)                                       \
@@ -1124,6 +1156,7 @@ void suite_matching(void)
     test_run("matching/filter-defers-on-expression", test_filter_defers_on_an_expression);
     test_run("matching/filter-with-an-or", test_filter_with_an_or);
     test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
+    test_run("matching/drops-behind-a-full-ring", test_drops_behind_a_full_ring);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("matching/rules-no-program-holds-are-run-as-written",

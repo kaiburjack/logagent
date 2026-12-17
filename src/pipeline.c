@@ -932,13 +932,6 @@ static void stalled(const pipeline *p)
         sink_request_flush(p->sinks[i]);
 }
 
-static void settle_dropped(const entry *e)
-{
-    uint64_t seq;
-    if (source_track(e->src, e->safe_end, &seq))
-        source_ack(e->src, seq);
-}
-
 static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
 {
     if (n <= 1)
@@ -1213,7 +1206,7 @@ bool pipeline_emit(void *ud, const entry *e)
             char who[SOURCE_DESCRIBE_MAX];
             log_debug("route: %s: no rule matched, record dropped",
                       source_describe(e->src, who, sizeof who));
-            settle_dropped(e);
+            source_settle_dropped(e->src, e->safe_end);
             return true;
         }
         sinks = r->drop ? 0 : r->sinks;
@@ -1235,7 +1228,7 @@ bool pipeline_emit(void *ud, const entry *e)
             log_debug("route: %s: dropped by the rule on %s line %d",
                       source_describe(e->src, who, sizeof who),
                       r->source == ROUTE_FROM_OVERRIDE ? "override" : "config", r->line);
-        settle_dropped(e);
+        source_settle_dropped(e->src, e->safe_end);
         return true;
     }
 

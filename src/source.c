@@ -531,6 +531,19 @@ static void ring_decay(source *src)
     src->ring_cap = want;
 }
 
+void source_settle_dropped(source *src, uint64_t safe_end)
+{
+    if (src->ring_head == src->ring_tail) {
+        if (safe_end > src->safe_offset)
+            src->safe_offset = safe_end;
+        return;
+    }
+
+    inflight_slot *last = &src->ring[(src->ring_tail - 1) & (src->ring_cap - 1)];
+    if (safe_end > (*last & INFLIGHT_OFFSET))
+        *last = (*last & ~INFLIGHT_OFFSET) | (safe_end & INFLIGHT_OFFSET);
+}
+
 void source_ack(source *src, uint64_t seq)
 {
     if (seq < src->ring_head || seq >= src->ring_tail)
