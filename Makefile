@@ -401,19 +401,19 @@ MBEDTLS_CFLAGS ?= -Os -std=c11 -Wall -fno-common
 # LIB_CFLAGS holds the flags that the release builds add to both libraries
 # (see RELEASE_MAKE).
 ifeq ($(ASAN),1)
-  # AddressSanitizer yes, because we want to find buffer bugs inside a TLS
-  # library. UBSan no, because the bignum code wraps unsigned arithmetic on
-  # purpose and -fno-sanitize-recover would abort on it.
-  MBEDTLS_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
+  # The same sanitizers as our own code, to find buffer bugs and undefined
+  # behaviour inside the TLS library too. Only -Wall, because we build the
+  # library but do not maintain it.
+  MBEDTLS_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer \
+                    -fsanitize=address,undefined -fno-sanitize-recover=all
 endif
 override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
 
 NGHTTP2_CFLAGS ?= -Os -std=c11 -Wall -fno-common
 ifeq ($(ASAN),1)
-  # The same split as for Mbed TLS. ASan on a protocol library's buffer
-  # arithmetic is useful. We build the library but do not maintain it, so its
-  # style does not cause build errors here.
-  NGHTTP2_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
+  # The same as for Mbed TLS: both sanitizers, and only -Wall.
+  NGHTTP2_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer \
+                    -fsanitize=address,undefined -fno-sanitize-recover=all
 endif
 override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
 
