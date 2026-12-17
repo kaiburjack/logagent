@@ -510,6 +510,8 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
             break;
         i = end + 1;
     }
+    if (n == 0)
+        return false;
     /* Drop the empty chunk a trailing tab leaves. */
     if (n > 1 && chunk[n - 1].len == 0)
         n--;
@@ -1448,8 +1450,10 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
     for (int part = 0; part < 3; part++) {
         size_t d = i;
         i        = skip_digits(line, i, len);
-        if (i == d || i - d > 2 || i >= len || (part < 2 && line[i++] != ':'))
+        if (i == d || i - d > 2 || i >= len || (part < 2 && line[i] != ':'))
             return false;
+        if (part < 2)
+            i++;
     }
     if (i + 3 < len && line[i] == '\xe2' && line[i + 1] == '\x80' && line[i + 2] == '\xaf')
         i += 3; /* the narrow no-break space ICU 72 writes */
