@@ -1326,6 +1326,46 @@ static void test_utf8_cut(void)
     CHECK_U64(utf8_cut(BINARY, 10, 8), 5); /* three back at the most */
 }
 
+/* Checks text_ascii and utf8_valid at every length up to 17, with one high
+ * byte at each position, so that every word-size branch and every overlap is
+ * covered. Also checks the cases utf8_valid rejects. */
+static void test_utf8_valid(void)
+{
+    char s[17];
+    for (size_t n = 0; n <= sizeof(s); n++) {
+        memset(s, 'a', sizeof(s));
+        CHECK(text_ascii(s, n));
+        CHECK(utf8_valid(s, n));
+        for (size_t at = 0; at < n; at++) {
+            memset(s, 'a', sizeof(s));
+            s[at] = (char)0xE9;
+            CHECK(!text_ascii(s, n));
+            CHECK(!utf8_valid(s, n));
+        }
+    }
+    CHECK(utf8_valid("caf\xC3\xA9 ok", 8));
+    CHECK(utf8_valid("ab\xF0\x9F\x94\xA5" "cd", 8));
+    CHECK(!utf8_valid("ab\xF0\x9F\x94" "cd", 7));  /* truncated */
+    CHECK(!utf8_valid("\xC0\xAF", 2));              /* overlong */
+    CHECK(!utf8_valid("\xED\xA0\x80", 3));         /* surrogate */
+}
+
+/* Checks that buf_append_utf8_fixed appends valid text as it is, and
+ * replaces each byte that does not start a valid sequence with U+FFFD. */
+static void test_buf_append_utf8_fixed(void)
+{
+    buf b = {};
+    CHECK(buf_append_utf8_fixed(&b, "caf\xC3\xA9", 5) == 0);
+    CHECK_MEM(b.p, b.len, "caf\xC3\xA9");
+    buf_reset(&b);
+    CHECK(buf_append_utf8_fixed(&b, "a\xE9z\xF0\x9F", 5) == 0);
+    CHECK_MEM(b.p, b.len, "a\xEF\xBF\xBDz\xEF\xBF\xBD\xEF\xBF\xBD");
+    buf_reset(&b);
+    CHECK(buf_append_utf8_fixed(&b, "", 0) == 0);
+    CHECK_U64(b.len, 0);
+    buf_free(&b);
+}
+
 /* The query string is what an agent uses to tell the control plane which sinks
  * it has, and a sink name is whatever the ConfigMap called it -- so this has to
  * survive the characters nobody thought about. */
@@ -1890,6 +1930,8 @@ void suite_util(void)
     test_run("buf/compact", test_buf_compact);
     test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
+    test_run("utf8_valid", test_utf8_valid);
+    test_run("buf_append_utf8_fixed", test_buf_append_utf8_fixed);
     test_run("mem_find/agrees-with-a-byte-loop", test_mem_find);
     test_run("mem_eq/agrees-with-memcmp", test_mem_eq);
     test_run("url/roundtrip", test_url_roundtrip);

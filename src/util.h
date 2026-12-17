@@ -122,6 +122,49 @@ typedef struct {
  * truncated, overlong, surrogate, above U+10FFFF). */
 [[nodiscard]] size_t utf8_seq_len(const unsigned char *p, size_t avail);
 
+/* Returns true if none of the n bytes has its top bit set. Most log text is
+ * ASCII, and the sinks call this for every value, often only a few bytes
+ * long. So it reads whole words. When n is not a multiple of the word size,
+ * the last word overlaps the one before it, which reads some bytes twice. */
+static inline bool text_ascii(const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (n >= 8) {
+        uint64_t w, any = 0;
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            memcpy(&w, p + i, sizeof(w));
+            any |= w;
+        }
+        memcpy(&w, p + (n - 8), sizeof(w));
+        return !((any | w) & UINT64_C(0x8080808080808080));
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, sizeof(a));
+        memcpy(&b, p + (n - 4), sizeof(b));
+        return !((a | b) & UINT32_C(0x80808080));
+    }
+    if (n >= 2) {
+        uint16_t a, b;
+        memcpy(&a, p, sizeof(a));
+        memcpy(&b, p + (n - 2), sizeof(b));
+        return !((a | b) & 0x8080u);
+    }
+    return n == 0 || p[0] < 0x80;
+}
+
+/* Returns true if the n bytes are valid UTF-8. utf8_valid checks for ASCII
+ * inline, and calls utf8_valid_walk only for text that is not ASCII. */
+[[nodiscard]] bool utf8_valid_walk(const char *s, size_t n);
+static inline bool utf8_valid(const char *s, size_t n)
+{
+    return text_ascii(s, n) || utf8_valid_walk(s, n);
+}
+
+/* Appends the n bytes to b, and replaces each byte that does not start a
+ * valid UTF-8 sequence with U+FFFD. Returns 0, or -1 if out of memory. */
+[[nodiscard]] int buf_append_utf8_fixed(buf *b, const char *s, size_t n);
+
 void buf_reset(buf *b); /* keeps capacity */
 void buf_free(buf *b);
 

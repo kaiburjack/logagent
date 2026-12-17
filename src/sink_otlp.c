@@ -310,87 +310,16 @@ static void refresh_grpc_metadata(otlp_sink *os)
 
 /* --------------------------------------------------------------- encoder -- */
 
-/* Whether text can be a proto3 string as it stands: one invalid byte makes a
- * strict parser reject the whole request. ASCII is checked first; up to 16
- * bytes takes two overlapping loads and no loop. */
-static inline bool text_is_ascii(const char *s, size_t n)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    if (n >= 8) {
-        uint64_t w, any = 0;
-        for (size_t i = 0; i + 8 <= n; i += 8) {
-            memcpy(&w, p + i, sizeof(w));
-            any |= w;
-        }
-        memcpy(&w, p + (n - 8), sizeof(w)); /* the last eight, whatever is left of them */
-        return !((any | w) & UINT64_C(0x8080808080808080));
-    }
-    if (n >= 4) {
-        uint32_t a, b;
-        memcpy(&a, p, sizeof(a));
-        memcpy(&b, p + (n - 4), sizeof(b));
-        return !((a | b) & UINT32_C(0x80808080));
-    }
-    if (n >= 2) {
-        uint16_t a, b;
-        memcpy(&a, p, sizeof(a));
-        memcpy(&b, p + (n - 2), sizeof(b));
-        return !((a | b) & 0x8080u);
-    }
-    return n == 0 || p[0] < 0x80;
-}
+/* Every string in the request must be valid UTF-8, because one invalid byte
+ * makes a strict parser reject the whole request. So the encoder checks every
+ * field with utf8_valid. A field that fails is copied with text_repair. */
 
-/* Whether text that is not all ASCII is well-formed UTF-8. */
-static bool text_is_utf8_walk(const char *s, size_t n)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    size_t               i = 0;
-
-    for (;;) {
-        while (i < n && p[i] < 0x80)
-            i++;
-        if (i >= n)
-            return true;
-        size_t seq = utf8_seq_len(p + i, n - i);
-        if (seq == 0)
-            return false;
-        i += seq;
-    }
-}
-
-static inline bool text_is_utf8(const char *s, size_t n)
-{
-    return text_is_ascii(s, n) || text_is_utf8_walk(s, n);
-}
-
-/* The bytes with each invalid sequence replaced by U+FFFD. */
+/* Copies the n bytes to out, which is reset first, with each invalid byte
+ * replaced by U+FFFD. */
 static bool text_repair(buf *out, const char *s, size_t n)
 {
-    const unsigned char *p = (const unsigned char *)s;
-
     buf_reset(out);
-    for (size_t k = 0; k < n;) {
-        if (p[k] < 0x80) {
-            size_t run = k;
-            while (run < n && p[run] < 0x80)
-                run++;
-            if (buf_append(out, p + k, run - k) != 0)
-                return false;
-            k = run;
-            continue;
-        }
-        size_t seq = utf8_seq_len(p + k, n - k);
-        if (seq == 0) {
-            if (buf_append(out, "\xEF\xBF\xBD", 3) != 0)
-                return false;
-            k++;
-            continue;
-        }
-        if (buf_append(out, p + k, seq) != 0)
-            return false;
-        k += seq;
-    }
-    return true;
+    return buf_append_utf8_fixed(out, s, n) == 0;
 }
 
 /* An attribute cut to fit, for the record being encoded. */
@@ -408,7 +337,7 @@ static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key
         vlen = utf8_cut(val, vlen, OTLP_ATTR_MAX);
         field_cut(os);
     }
-    if (!text_is_utf8(val, vlen)) {
+    if (!utf8_valid(val, vlen)) {
         if (!text_repair(&os->fixup_val, val, vlen))
             return -1;
         val  = os->fixup_val.p;
@@ -426,7 +355,7 @@ static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size
         klen = utf8_cut(key, klen, OTLP_ATTR_MAX);
         field_cut(os);
     }
-    if (!text_is_utf8(key, klen)) {
+    if (!utf8_valid(key, klen)) {
         if (!text_repair(&os->fixup_key, key, klen))
             return -1;
         key  = os->fixup_key.p;
@@ -833,7 +762,7 @@ static uint64_t record_estimate(const record *r, bool *repair)
 {
     uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
     /* Repair writes three bytes for each invalid one. */
-    *repair = !text_is_utf8(r->msg, r->msg_len);
+    *repair = !utf8_valid(r->msg, r->msg_len);
     if (*repair)
         est += 2 * (uint64_t)r->msg_len;
     return est;

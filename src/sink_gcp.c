@@ -891,32 +891,6 @@ static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn
     return i == an && j == bn;
 }
 
-/* Whether any byte is past ASCII. A word at a time, the last word overlapping
- * the one before; under eight bytes, as two overlapping halves. */
-static inline bool past_ascii(const char *s, size_t n)
-{
-    if (n >= sizeof(uint64_t)) {
-        uint64_t v;
-        for (size_t i = 0; n - i > sizeof(v); i += sizeof(v)) {
-            memcpy(&v, s + i, sizeof(v));
-            if (v & SWAR_HIGHS)
-                return true;
-        }
-        memcpy(&v, s + (n - sizeof(v)), sizeof(v));
-        return (v & SWAR_HIGHS) != 0;
-    }
-    if (n >= sizeof(uint32_t)) {
-        uint32_t a, b;
-        memcpy(&a, s, sizeof(a));
-        memcpy(&b, s + (n - sizeof(b)), sizeof(b));
-        return ((a | b) & 0x80808080u) != 0;
-    }
-    unsigned char any = 0;
-    for (size_t i = 0; i < n; i++)
-        any |= (unsigned char)s[i];
-    return any >= 0x80;
-}
-
 /* Whether an earlier payload field has the name field `idx` would be written
  * as: "caf\xE9" and "caf\xE8" both become "caf" and U+FFFD, and a repeated
  * Struct key fails the whole request. The first wins, as at the lift. Only
@@ -924,13 +898,13 @@ static inline bool past_ascii(const char *s, size_t n)
 static bool name_already_sent(const record *r, field_mask consumed, unsigned idx,
                               const log_field *f)
 {
-    if (!past_ascii(f->key, f->key_len))
+    if (text_ascii(f->key, f->key_len))
         return false;
     record_field_iter it;
     log_field         e;
     unsigned          i = 0;
     for (record_fields_begin(r, &it); i < idx && record_field_next(&it, &e); i++) {
-        if (field_mask_get(consumed, i) || e.key_len == 0 || !past_ascii(e.key, e.key_len))
+        if (field_mask_get(consumed, i) || e.key_len == 0 || text_ascii(e.key, e.key_len))
             continue;
         if (same_name_as_sent(e.key, e.key_len, f->key, f->key_len))
             return true;
@@ -982,7 +956,7 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask cons
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
         /* Checked here so only a name that could collide costs a call. */
-        if (past_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
+        if (!text_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
@@ -1063,47 +1037,11 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r);
  * only a malformed one is rewritten. */
 static int put_text_pb(buf *b, uint32_t field, const char *s, uint32_t n)
 {
-    const unsigned char *p = (const unsigned char *)s;
-    uint32_t             i = 0;
-
-    while (i < n && p[i] < 0x80)
-        i++;
-    if (i == n)
-        return pb_bytes(b, field, s, n); /* ASCII, which is almost every line */
-
-    for (uint32_t j = i; j < n;) {
-        size_t seq = utf8_seq_len(p + j, n - j);
-        if (seq == 0)
-            goto rewrite;
-        j += (uint32_t)seq;
-    }
-    return pb_bytes(b, field, s, n); /* not ASCII, but valid: still no copy */
-
-rewrite:;
+    if (utf8_valid(s, n))
+        return pb_bytes(b, field, s, n); /* no copy */
     size_t m;
-    if (pb_begin(b, field, &m) != 0)
+    if (pb_begin(b, field, &m) != 0 || buf_append_utf8_fixed(b, s, n) != 0)
         return -1;
-    for (uint32_t k = 0; k < n;) {
-        if (p[k] < 0x80) {
-            uint32_t run = k;
-            while (run < n && p[run] < 0x80)
-                run++;
-            if (buf_append(b, p + k, run - k) != 0)
-                return -1;
-            k = run;
-            continue;
-        }
-        size_t seq = utf8_seq_len(p + k, n - k);
-        if (seq == 0) {
-            if (buf_append(b, "\xEF\xBF\xBD", 3) != 0)
-                return -1;
-            k++;
-            continue;
-        }
-        if (buf_append(b, p + k, seq) != 0)
-            return -1;
-        k += (uint32_t)seq;
-    }
     return pb_end(b, m);
 }
 
@@ -1389,7 +1327,7 @@ static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask c
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
         /* Checked here so only a name that could collide costs a call. */
-        if (past_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
+        if (!text_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
             continue;
         if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len, lift_nulls) != 0)
             return -1;

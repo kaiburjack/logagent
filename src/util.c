@@ -666,6 +666,43 @@ size_t utf8_cut(const char *s, size_t len, size_t cap)
     return n;
 }
 
+bool utf8_valid_walk(const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0;;) {
+        while (i < n && p[i] < 0x80)
+            i++;
+        if (i >= n)
+            return true;
+        size_t seq = utf8_seq_len(p + i, n - i);
+        if (seq == 0)
+            return false;
+        i += seq;
+    }
+}
+
+int buf_append_utf8_fixed(buf *b, const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t k = 0; k < n;) {
+        size_t run = k;
+        while (run < n && p[run] < 0x80)
+            run++;
+        if (run > k) {
+            if (buf_append(b, p + k, run - k) != 0)
+                return -1;
+            k = run;
+            continue;
+        }
+        size_t seq = utf8_seq_len(p + k, n - k);
+        int    rc  = seq ? buf_append(b, p + k, seq) : buf_append(b, "\xEF\xBF\xBD", 3);
+        if (rc != 0)
+            return -1;
+        k += seq ? seq : 1;
+    }
+    return 0;
+}
+
 void buf_shrink(buf *b, size_t keep)
 {
     if (b->len == 0 && b->cap > keep)
