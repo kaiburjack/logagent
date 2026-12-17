@@ -21,7 +21,7 @@ static void test_parse_path(void)
     CHECK_STR(id.container, "app");
     pod_identity_free(&id);
 
-    /* Pod names contain hyphens and digits; the namespace may too. */
+    /* Pod names contain hyphens and digits. Namespaces can too. */
     CHECK(source_parse_path("/var/log/pods/kube-system_kube-proxy-abc_uid-1/kube-proxy/3.log",
                             &id));
     CHECK_STR(id.namespace_, "kube-system");
@@ -30,7 +30,7 @@ static void test_parse_path(void)
     CHECK_STR(id.container, "kube-proxy");
     pod_identity_free(&id);
 
-    /* A relative path with the same shape still parses. */
+    /* A relative path with the same layout also parses. */
     CHECK(source_parse_path("pods/ns_pod_uid/ctr/0.log", &id));
     CHECK_STR(id.namespace_, "ns");
     CHECK_STR(id.container, "ctr");
@@ -42,20 +42,21 @@ static void test_parse_path_rejects(void)
     pod_identity id = { 0 };
     CHECK(!source_parse_path("", &id));
     CHECK(!source_parse_path("/var/log/pods/ns_pod_uid/ctr/0.txt", &id));   /* not .log */
-    CHECK(!source_parse_path("/var/log/pods/ns_pod_uid/ctr/.log", &id));    /* no stem */
+    CHECK(!source_parse_path("/var/log/pods/ns_pod_uid/ctr/.log", &id));    /* empty name */
     CHECK(!source_parse_path("/var/log/pods/nopoduid/ctr/0.log", &id));     /* no underscores */
-    CHECK(!source_parse_path("/var/log/pods/ns_pod/ctr/0.log", &id));       /* only one */
+    CHECK(!source_parse_path("/var/log/pods/ns_pod/ctr/0.log", &id));       /* one underscore */
     CHECK(!source_parse_path("/var/log/pods/_pod_uid/ctr/0.log", &id));     /* empty namespace */
     CHECK(!source_parse_path("/var/log/pods/ns__uid/ctr/0.log", &id));      /* empty pod */
     CHECK(!source_parse_path("/var/log/pods/ns_pod_/ctr/0.log", &id));      /* empty uid */
     CHECK(!source_parse_path("0.log", &id));                                /* no directories */
     CHECK(!source_parse_path("ctr/0.log", &id));                            /* one directory */
 
-    /* A rotated file is not a current log and must not be adopted by name. */
+    /* A rotated file is not a current log, so the agent must not pick it up
+     * by its name. */
     CHECK(!source_parse_path("/var/log/pods/ns_pod_uid/ctr/0.log.20260821-120000", &id));
 }
 
-/* --- the in-flight ring, which is what makes at-least-once delivery work --- */
+/* --- the in-flight ring, which makes at-least-once delivery possible --- */
 
 static source *make_source(uint32_t ring)
 {
@@ -84,10 +85,12 @@ static void test_ring_in_order(void)
     source_release(s);
 }
 
-/* The serial is what the memos key on: unique per source, so a freed
- * source's address and inode coming back do not bring its identity with
- * them, and moved whenever the workload strings change, so a relabelled pod
- * or a reload of enrich.workload reaches records already flowing. */
+/* Checks that each source gets its own serial, and that the serial changes
+ * whenever a workload string changes. The memos are keyed on the serial. A
+ * unique serial keeps a new source from using an old source's memos when the
+ * address and inode are reused. A new serial on each change makes a relabelled
+ * pod or a reload of enrich.workload apply to records already in the
+ * pipeline. */
 static void test_serial_moves_with_the_workload(void)
 {
     source *a = make_source(8);
@@ -100,15 +103,15 @@ static void test_serial_moves_with_the_workload(void)
     CHECK(source_set_workload(a, WL_APP, "checkout"));
     CHECK(a->serial != was);
     was = a->serial;
-    CHECK(source_set_workload(a, WL_APP, "checkout")); /* the same value: unchanged */
+    CHECK(source_set_workload(a, WL_APP, "checkout")); /* same value, same serial */
     CHECK_U64(a->serial, was);
     CHECK(source_set_workload(a, WL_APP, "payments"));
     CHECK(a->serial != was);
     was = a->serial;
-    CHECK(source_set_workload(a, WL_APP, nullptr)); /* cleared: changed */
+    CHECK(source_set_workload(a, WL_APP, nullptr)); /* cleared, new serial */
     CHECK(a->serial != was);
     was = a->serial;
-    CHECK(source_set_workload(a, WL_APP, nullptr)); /* still nothing: unchanged */
+    CHECK(source_set_workload(a, WL_APP, nullptr)); /* still cleared, same serial */
     CHECK_U64(a->serial, was);
 
     source_release(a);
@@ -124,14 +127,16 @@ static void test_ring_out_of_order(void)
     CHECK(source_track(s, 200, &b));
     CHECK(source_track(s, 300, &c));
 
-    /* A later record finishing first must NOT move the checkpoint: the gap in
-     * front of it has not been delivered. This is the whole point of the ring. */
+    /* Acknowledging a later record must NOT move the safe offset, because
+     * the records before it are not delivered yet. This is the purpose of the
+     * ring. */
     source_ack(s, c);
     CHECK_U64(s->safe_offset, 0);
     source_ack(s, b);
     CHECK_U64(s->safe_offset, 0);
 
-    /* Closing the gap releases the entire prefix at once. */
+    /* Acknowledging the first record moves the safe offset past all
+     * three. */
     source_ack(s, a);
     CHECK_U64(s->safe_offset, 300);
     CHECK_U64(source_inflight(s), 0);
@@ -149,40 +154,41 @@ static void test_ring_full_is_backpressure(void)
 
     CHECK(source_ring_full(s));
     uint64_t extra;
-    CHECK(!source_track(s, 999, &extra)); /* refused: this is the stop signal */
+    CHECK(!source_track(s, 999, &extra)); /* refused, so reading stops */
 
     source_ack(s, seq[0]);
     CHECK(!source_ring_full(s));
-    CHECK(source_track(s, 50, &extra)); /* room again once one is settled */
+    CHECK(source_track(s, 50, &extra)); /* room again after one ack */
 
     source_release(s);
 }
 
-/* A ring grown by a deep backlog decays once it drains: the cycle right
- * after the burst still remembers the burst's depth and keeps the capacity,
- * and the first quiet cycle after that shrinks it to twice its actual need.
- * A ring already sized to its flow never shrinks below where it started. */
+/* Checks that a ring grown by a backlog shrinks again after it drains. Each
+ * time the ring drains, it shrinks to twice the deepest it ran since the last
+ * drain, but not below SOURCE_RING_MIN, its starting size. So the drain of
+ * the burst keeps the large ring, and the next drain shrinks it. */
 static void test_ring_decays_after_a_burst(void)
 {
     source  *s = make_source(8192);
     uint64_t seq[2048];
 
-    /* The burst: a sink outage's worth of unacknowledged records. */
+    /* The burst is 2048 unacknowledged records, as during a sink outage. */
     for (int i = 0; i < 2048; i++)
         CHECK(source_track(s, (uint64_t)(i + 1) * 10, &seq[i]));
     CHECK(s->ring_cap >= 2048);
     for (int i = 0; i < 2048; i++)
         source_ack(s, seq[i]);
-    /* Drained, but this cycle's high-water was the burst itself. */
+    /* The ring is empty, but its high-water mark for this cycle is the
+     * burst, so it keeps its size. */
     CHECK(s->ring_cap >= 2048);
 
-    /* One quiet cycle later the capacity follows the actual need down. */
+    /* After one quiet cycle, the ring shrinks to what that cycle needed. */
     uint64_t one;
     CHECK(source_track(s, 99999, &one));
     source_ack(s, one);
     CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
 
-    /* And never below its floor: quiet cycles keep a small ring put. */
+    /* More quiet cycles do not shrink it below SOURCE_RING_MIN. */
     CHECK(source_track(s, 100009, &one));
     source_ack(s, one);
     CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
@@ -190,11 +196,12 @@ static void test_ring_decays_after_a_burst(void)
     source_release(s);
 }
 
-/* A file that has its burst and then says nothing more. The decay above
- * waits for one more record to come and go, and this file never sends one,
- * so the timer that visits every file is what takes the ring back down --
- * on the second visit that finds it empty and untouched, not the first, and
- * never while anything is in flight. */
+/* Checks that source_rest() frees the ring of a file that stops writing
+ * after a burst. The shrink in source_ack() needs one more record, which this
+ * file never writes. So the checkpoint timer, which calls source_rest() on
+ * every file, frees the ring instead. It does so on the second call that finds
+ * the ring empty and unused, not the first, and never while records are in
+ * flight. */
 static void test_ring_rests_when_the_file_goes_quiet(void)
 {
     source  *s = make_source(8192);
@@ -202,7 +209,8 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
 
     for (int i = 0; i < 2048; i++)
         CHECK(source_track(s, (uint64_t)(i + 1) * 10, &seq[i]));
-    /* In flight: a visit changes nothing, however many there are. */
+    /* While records are in flight, source_rest() changes nothing, however
+     * often it is called. */
     source_rest(s);
     source_rest(s);
     CHECK(s->ring_cap >= 2048);
@@ -213,29 +221,30 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     CHECK(s->ring_cap >= 2048);
     CHECK_U64(s->safe_offset, 20480);
 
-    /* A line begun and not ended is held in a buffer that is not empty, and
-     * a buffer that has been used and emptied is only capacity. */
+    /* Puts half a line in `pending`. Leaves `joined` empty, with its memory
+     * still allocated. */
     CHECK(buf_puts(&s->pending, "half a li") == 0);
     CHECK(buf_puts(&s->joined, "a whole group, long since flushed") == 0);
     buf_reset(&s->joined);
 
-    /* The first visit after the drain only notes that it is empty. */
+    /* The first call after the drain only records that the ring is
+     * empty. */
     source_rest(s);
     CHECK(s->ring_cap >= 2048);
     CHECK(s->joined.cap != 0);
-    /* The second finds nothing happened in between: the ring goes, and the
-     * empty buffer with it; the line in progress stays where it is. */
+    /* The second call finds no activity since the first. It frees the ring
+     * and the empty buffer, and keeps the half line. */
     source_rest(s);
     CHECK_U64(s->ring_cap, 0);
     CHECK(s->ring == nullptr);
     CHECK_U64(s->joined.cap, 0);
     CHECK_MEM(s->pending.p, s->pending.len, "half a li");
-    /* And visits after that find nothing left to give back. */
+    /* Later calls find nothing more to free. */
     source_rest(s);
     CHECK_U64(s->ring_cap, 0);
 
-    /* The next record makes the ring again, at the size a file starts with,
-     * and is tracked and acknowledged as any other. */
+    /* The next record allocates the ring again at SOURCE_RING_MIN, and is
+     * tracked and acknowledged as usual. */
     uint64_t one;
     CHECK(source_track(s, 30000, &one));
     CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
@@ -243,7 +252,8 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     source_ack(s, one);
     CHECK_U64(s->safe_offset, 30000);
 
-    /* A record between two visits is activity: the count starts again. */
+    /* A record between two calls counts as activity, so the ring is freed
+     * only after two more quiet calls. */
     source_rest(s);
     CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
     CHECK(source_track(s, 30005, &one));
@@ -253,8 +263,9 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     source_rest(s);
     CHECK_U64(s->ring_cap, 0);
 
-    /* Out-of-order acknowledgements still move the safe offset only over a
-     * finished prefix, with the flags sharing the word the offset is in. */
+    /* Out-of-order acknowledgements still move the safe offset only past
+     * records that are acknowledged from the head of the ring on. Each slot
+     * keeps its flags in the same word as the offset. */
     uint64_t a = 0, b = 0, c = 0;
     CHECK(source_track(s, 30010, &a));
     CHECK(source_track(s, 30020, &b));
@@ -264,7 +275,7 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     CHECK_U64(s->safe_offset, 30005);
     source_ack(s, a);
     CHECK_U64(s->safe_offset, 30030);
-    source_ack(s, a); /* late and repeated: harmless */
+    source_ack(s, a); /* a repeated late acknowledgement is ignored */
     CHECK_U64(source_inflight(s), 0);
 
     source_release(s);
@@ -274,7 +285,7 @@ static void test_ring_wraps(void)
 {
     source *s = make_source(4);
 
-    /* Cycle well past the ring size so the modular indexing is exercised. */
+    /* Goes well past the ring size, so that the slot index wraps around. */
     for (int i = 1; i <= 100; i++) {
         uint64_t seq;
         CHECK(source_track(s, (uint64_t)i * 10, &seq));
@@ -295,8 +306,8 @@ static void test_late_ack_is_harmless(void)
     source_ack(s, a);
     CHECK_U64(s->safe_offset, 100);
 
-    /* A duplicate acknowledgement, or one for a sequence that was discarded,
-     * must not move anything. */
+    /* A repeated acknowledgement, or one for a discarded sequence number,
+     * must not change the safe offset. */
     source_ack(s, a);
     CHECK_U64(s->safe_offset, 100);
     source_ack(s, 9999);
@@ -313,13 +324,14 @@ static void test_seek_discards_inflight(void)
     CHECK(source_track(s, 100, &a));
     CHECK(source_track(s, 200, &b));
 
-    /* Truncation: the offsets those records referred to no longer exist. */
+    /* A seek after a truncation. The offsets of the tracked records no
+     * longer exist. */
     source_seek(s, 0);
     CHECK_U64(s->safe_offset, 0);
     CHECK_U64(s->read_offset, 0);
     CHECK_U64(source_inflight(s), 0);
 
-    /* Their acknowledgements must not resurrect the old offsets. */
+    /* Their acknowledgements must not bring back the old offsets. */
     source_ack(s, a);
     source_ack(s, b);
     CHECK_U64(s->safe_offset, 0);
@@ -332,7 +344,7 @@ static void test_seek_discards_inflight(void)
     source_release(s);
 }
 
-/* --- records, whose last reference is what acknowledges the source --- */
+/* --- records, acknowledged when the last reference is released --- */
 
 static void test_record_release_acks(void)
 {
@@ -353,7 +365,8 @@ static void test_record_release_acks(void)
     CHECK_U64(record_live_count(), 1);
     CHECK_U64(s->safe_offset, 0);
 
-    /* Two sinks hold it; the first one finishing must not settle the record. */
+    /* Two sinks hold the record. The first release must not acknowledge
+     * it. */
     record_ref(r);
     record_release(r);
     CHECK_U64(s->safe_offset, 0);
@@ -374,8 +387,8 @@ static void test_record_keeps_source_alive(void)
     record     *r    = record_new(&spec);
     CHECK(r != nullptr);
 
-    /* The watcher lets go while a record is still queued. The record must
-     * still be able to reach the source to acknowledge it. */
+    /* The watcher releases the source while a record is still queued. The
+     * record must still be able to reach the source to acknowledge it. */
     source_release(s);
     CHECK_STR(r->src->pod.container, "app");
     record_release(r);
@@ -400,10 +413,12 @@ static void test_record_accounting(void)
     source_release(s);
 }
 
-/* Where malloc is musl's, a released record's block is kept for the next
- * record of about its length, while records and the cache together stay
- * under what records held lately; see record.c. Forced on here whatever the
- * build, and put back after. */
+/* Returns a new record whose message is `len` bytes of `fill`.
+ *
+ * With musl's malloc, the block of a released record is kept for the next
+ * record of about the same length. Live records and kept blocks together stay
+ * below the most that records used recently (see record.c). The cache test
+ * turns the cache on for every build and restores the default at the end. */
 static record *cached_record(source *s, size_t len, char fill)
 {
     static char msg[6000];
@@ -424,21 +439,21 @@ static void test_record_cache_keeps_blocks_for_the_next(void)
         r[i]   = cached_record(s, 100, 'a');
         had[i] = r[i];
     }
-    record *big = cached_record(s, 5000, 'z'); /* past the sizes that are kept */
-    CHECK(!record_cache_use(false));           /* refused while any is live */
+    record *big = cached_record(s, 5000, 'z'); /* larger than any kept size */
+    CHECK(!record_cache_use(false));           /* refused while records live */
     record_release(big);
     CHECK_U64(record_cache_bytes(), 0);
 
-    /* A wave released is kept whole, each block at its size class -- at
-     * most a quarter more than the record. */
+    /* All 30 released blocks are kept. Each block has its size class, which
+     * is at most a quarter larger than the record. */
     for (int i = 0; i < N; i++)
         record_release(r[i]);
     uint64_t wave = record_cache_bytes();
     CHECK(wave >= N * (sizeof(record) + 100));
     CHECK(wave <= N * ((sizeof(record) + 100) * 5 / 4 + 16));
 
-    /* The next wave of that length takes those blocks, holding what it was
-     * given rather than what was there before. */
+    /* The next 30 records of that length reuse those blocks. Each holds its
+     * own new message, not the old content. */
     for (int i = 0; i < N; i++) {
         r[i]       = cached_record(s, 100, (char)('A' + i));
         bool known = false;
@@ -453,10 +468,10 @@ static void test_record_cache_keeps_blocks_for_the_next(void)
         record_release(r[i]);
     CHECK_U64(record_cache_bytes(), wave);
 
-    /* Records of another length want memory of their own. The kept blocks
-     * are let go as they need it: the two together never pass the most the
-     * records held, so with the new ones holding more than the old wave did,
-     * nothing of the old wave is left. */
+    /* Records of another length need new memory. The kept blocks are freed
+     * as the new records are allocated, because records and kept blocks
+     * together never exceed the most that records held. The new records use
+     * more than the old wave did, so none of the old blocks are left. */
     for (int i = 0; i < N; i++)
         r[i] = cached_record(s, 3000, 'c');
     CHECK_U64(record_cache_bytes(), 0);
@@ -465,15 +480,16 @@ static void test_record_cache_keeps_blocks_for_the_next(void)
     uint64_t wide = record_cache_bytes();
     CHECK(wide >= N * (sizeof(record) + 3000));
 
-    /* Nothing held through two intervals, nothing kept: the first trim
-     * still remembers the wave, the second does not. */
+    /* After two intervals with no live records, nothing is kept. The first
+     * trim keeps the blocks because the wave was recent. The second frees
+     * them. */
     record_cache_trim();
     CHECK_U64(record_cache_bytes(), wide);
     record_cache_trim();
     CHECK_U64(record_cache_bytes(), 0);
 
-    /* A wave larger than what is kept: a quarter of a megabyte of it stays,
-     * the rest goes back to malloc as it is released. */
+    /* A wave larger than the cache limit. The cache keeps 256 KB of it, and
+     * the rest goes back to malloc on release. */
     enum { MANY = 400 };
     static record *many[MANY];
     for (int i = 0; i < MANY; i++)
@@ -494,14 +510,14 @@ static void test_record_cache_keeps_blocks_for_the_next(void)
 #endif
 }
 
-/* --- workload resolution, which is cached and therefore has to be keyed --- */
+/* --- workload resolution, which is cached, so the cache key matters --- */
 
-/* A pod cache the test drives directly: what it knows, what it says, and which
- * generation it is on. */
+/* A fake pod cache that the test controls: whether it knows the pod, the
+ * pod's labels and annotations, and the cache generation. */
 typedef struct {
     uint32_t    generation;
     bool        known;
-    const char *keys[8]; /* a label's, or "ann:" and an annotation's */
+    const char *keys[8]; /* a label key, or "ann:" and an annotation key */
     const char *vals[8];
     unsigned    count;
 } fake_cache;
@@ -539,8 +555,8 @@ static uint32_t fake_generation(void *ud)
     return ((fake_cache *)ud)->generation;
 }
 
-/* The labels of the pod's namespace are the keys that start "ns:", and are
- * known when the cache says so. */
+/* The namespace labels are the keys that start with "ns:". They are known
+ * only while g_ns_known is set. */
 static bool g_ns_known;
 
 static bool fake_ns_known(void *ud, const pod_identity *id)
@@ -561,8 +577,8 @@ static const char *fake_ns_label(void *ud, const pod_identity *id, const char *k
     return nullptr;
 }
 
-/* Two enrich.workload settings that disagree about which label names the
- * application, so that a configuration change is visible in the result. */
+/* Two enrich.workload settings that take the application from different
+ * labels, so that a configuration change shows in the result. */
 static const label_fallbacks FB_APP[WL_COUNT] = {
     { { "app" }, 1 },
     { { nullptr }, 0 },
@@ -574,10 +590,11 @@ static const label_fallbacks FB_K8S_APP[WL_COUNT] = {
     { { nullptr }, 0 },
 };
 
-/* A file's edit program is made again when its rules change, or when what
- * the pod cache said of its own pod does -- and only if making it asked the
- * cache anything. Another pod's change moves the cache's generation and
- * nothing else: that is looked into once, and not for every record. */
+/* Checks when a file's edit program is rebuilt. It is rebuilt when its rules
+ * change. It is also rebuilt when the pod cache's data for the file's own pod
+ * changes, but only if building the program read the pod cache. A change to
+ * another pod only moves the cache generation. The program checks that once,
+ * not for every record. */
 static uint64_t g_pod_stamp;
 static uint32_t g_stamp_asks;
 static uint32_t g_gen_asks;
@@ -607,24 +624,26 @@ static void test_a_program_is_made_again_for_its_own_pod(void)
                      .ud         = &f };
     g_pod_stamp  = 10;
     g_stamp_asks = g_gen_asks = 0;
-    /* Either of the file's programs, each by itself. */
+    /* The file has two programs, and each is tracked on its own. Builds the
+     * route program first. */
     source_program *sp = &s->edit;
     CHECK(source_program_stale(s, &s->route, &m, 1));
     source_program_made(s, &s->route, &m, false);
 
-    /* None made yet; then one that asked the cache about its pod. */
+    /* No edit program yet. Then one is built that read the pod cache. */
     CHECK(source_program_stale(s, sp, &m, 1));
     source_program_made(s, sp, &m, true);
     CHECK(!source_program_stale(s, sp, &m, 1));
 
-    /* A record that finds nothing changed costs one number. */
+    /* When nothing changed, each record costs one generation read. */
     uint32_t stamps = g_stamp_asks, gens = g_gen_asks;
     for (unsigned i = 0; i < 100; i++)
         CHECK(!source_program_stale(s, sp, &m, 1));
     CHECK_U64(g_stamp_asks, stamps);
     CHECK_U64(g_gen_asks, gens + 100);
 
-    /* Another pod changed: found out once. */
+    /* Another pod changed. The pod stamp is read once, and the program is
+     * not rebuilt. */
     f.generation = 2;
     CHECK(!source_program_stale(s, sp, &m, 1));
     CHECK_U64(g_stamp_asks, stamps + 1);
@@ -632,15 +651,15 @@ static void test_a_program_is_made_again_for_its_own_pod(void)
         CHECK(!source_program_stale(s, sp, &m, 1));
     CHECK_U64(g_stamp_asks, stamps + 1);
 
-    /* This pod changed. */
+    /* This pod changed, so the program is rebuilt. */
     f.generation = 3;
     g_pod_stamp  = 11;
     CHECK(source_program_stale(s, sp, &m, 1));
     source_program_made(s, sp, &m, true);
     CHECK(!source_program_stale(s, sp, &m, 1));
 
-    /* The rules changed, and the program made of them asked the cache
-     * nothing: whatever the cache comes to say, it is not asked again. */
+    /* The rules changed, and the new program did not read the pod cache.
+     * Later cache changes cause no cache reads. */
     CHECK(source_program_stale(s, sp, &m, 2));
     source_program_made(s, sp, &m, false);
     stamps = g_stamp_asks;
@@ -652,8 +671,8 @@ static void test_a_program_is_made_again_for_its_own_pod(void)
     CHECK_U64(g_stamp_asks, stamps);
     CHECK_U64(g_gen_asks, gens);
 
-    /* A cache that cannot tell one pod's change from another's: any change
-     * is a reason. */
+    /* A cache without the `changed` callback cannot tell which pod changed.
+     * Then any change rebuilds the program. */
     m.changed = nullptr;
     CHECK(source_program_stale(s, sp, &m, 3));
     source_program_made(s, sp, &m, true);
@@ -663,11 +682,11 @@ static void test_a_program_is_made_again_for_its_own_pod(void)
     source_program_made(s, sp, &m, true);
     CHECK(!source_program_stale(s, sp, &m, 3));
 
-    /* The other program was made of rules of its own, and is as it was. */
+    /* The route program has its own rules and is not affected. */
     CHECK(!source_program_stale(s, &s->route, &m, 1));
     CHECK(source_program_stale(s, &s->route, &m, 2));
 
-    /* And no cache at all: the rules alone. */
+    /* With no pod cache, only the rules matter. */
     CHECK(source_program_stale(s, sp, nullptr, 4));
     source_program_made(s, sp, nullptr, false);
     CHECK(!source_program_stale(s, sp, nullptr, 4));
@@ -675,15 +694,13 @@ static void test_a_program_is_made_again_for_its_own_pod(void)
     source_release(s);
 }
 
-/* A pod the cache cannot answer for must not overwrite an identity it has
- * already given.
+/* Checks that a pod unknown to the cache keeps the workload it already has.
  *
- * A rollout, an eviction or a trimmed cache all end with every label lookup
- * returning nullptr for a pod that still has an open log file. Reading that as
- * "the pod carries no such label" strips the labels off records this file has
- * already produced and that are still queued -- a record holds a pointer to
- * its source, not a copy of what it was called. A log file belongs to one pod
- * for its whole life. */
+ * After a rollout, an eviction or a cache trim, every label lookup returns
+ * nullptr for a pod that still has an open log file. Treating that as "the pod
+ * has no such label" would strip the labels from this file's queued records,
+ * because a record points to its source and does not copy its names. A log
+ * file belongs to one pod for its whole life. */
 static void test_workload_survives_a_deleted_pod(void)
 {
     source    *s = make_source(8);
@@ -700,17 +717,17 @@ static void test_workload_survives_a_deleted_pod(void)
     source_resolve_workload(s, &m, FB_APP, 1);
     CHECK_STR(s->workload[WL_APP], "checkout");
 
-    /* The pod object is gone: the cache answers nullptr for everything, and its
-     * generation has moved because something changed. */
+    /* The pod object is gone. The cache returns nullptr for every lookup,
+     * and its generation has moved because something changed. */
     f.known      = false;
     f.vals[0]    = nullptr;
     f.generation = 2;
     source_resolve_workload(s, &m, FB_APP, 1);
     CHECK_STR(s->workload[WL_APP], "checkout");
 
-    /* Which is not the same as never resolving again. Once the cache can
-     * answer for this pod, what it says wins -- including a pod that really
-     * has lost the label. */
+    /* The workload is still resolved again later. Once the cache knows the
+     * pod again, its data wins, also when the pod really has lost the
+     * label. */
     f.known      = true;
     f.generation = 3;
     source_resolve_workload(s, &m, FB_APP, 1);
@@ -719,12 +736,13 @@ static void test_workload_survives_a_deleted_pod(void)
     source_release(s);
 }
 
-/* The resolved workload is cached against the pod cache's generation, and a
- * reload does not touch that counter -- but enrich.workload, which decides
- * which labels to even look at, is a setting. Keyed on the cache alone, a file
- * open at the time of the reload kept the old answer for the rest of its life
- * while a file opened after it got the new one: two containers of one pod
- * reporting different applications, indefinitely. */
+/* Checks that a reload of enrich.workload resolves the workload again. The
+ * resolved workload is cached by the pod cache's generation, and a reload
+ * does not change that counter. But enrich.workload decides which labels are
+ * read. With only the cache generation as the key, a file open during the
+ * reload would keep the old value for its whole life, and a file opened later
+ * would get the new one. Two containers of one pod would then report
+ * different applications. */
 static void test_workload_reresolves_on_reload(void)
 {
     source    *s = make_source(8);
@@ -741,13 +759,13 @@ static void test_workload_reresolves_on_reload(void)
     source_resolve_workload(s, &m, FB_APP, 1);
     CHECK_STR(s->workload[WL_APP], "from-app");
 
-    /* Same pod, same cache generation, a configuration that now names a
+    /* Same pod and cache generation, with a configuration that now lists a
      * different label first. */
     source_resolve_workload(s, &m, FB_K8S_APP, 2);
     CHECK_STR(s->workload[WL_APP], "from-k8s-app");
 
-    /* And the cache generation still short-circuits on its own: nothing has
-     * moved, so this must not walk the label list again. */
+    /* Neither generation has changed, so the labels must not be read
+     * again. */
     f.vals[1] = "changed-underneath";
     source_resolve_workload(s, &m, FB_K8S_APP, 2);
     CHECK_STR(s->workload[WL_APP], "from-k8s-app");
@@ -755,8 +773,8 @@ static void test_workload_reresolves_on_reload(void)
     source_release(s);
 }
 
-/* enrich.fields, as three of them: a version from either of two labels, a
- * commit from an annotation, a team from a label or failing that an
+/* An enrich.fields setting with three fields: version from either of two
+ * labels, commit from an annotation, and team from a label, or else from an
  * annotation. */
 static const pod_field FIELDS[] = {
     { .name = "version", .labels = { { "app.kubernetes.io/version", "version" }, 2 } },
@@ -772,9 +790,9 @@ static const char *field_of(const source *s, const char *name)
     return v ? v : "(none)";
 }
 
-/* A field read from the namespace's labels: after the pod's own labels and
- * annotations, when the namespace is known, and never from a pod label of
- * the same key. */
+/* Checks fields read from namespace labels. They are used after the pod's
+ * own labels and annotations, only when the namespace is known, and never
+ * from a pod label with the same key. */
 static void test_pod_fields_from_the_namespace(void)
 {
     static const pod_field NS_FIELDS[] = {
@@ -795,11 +813,12 @@ static void test_pod_fields_from_the_namespace(void)
                      .generation = fake_generation,
                      .ud         = &f };
 
-    /* Nothing to ask the namespace with: neither field has a value. */
+    /* The pod_meta has no namespace callbacks, so neither field has a
+     * value. */
     source_resolve_fields(s, &m, NS_FIELDS, _Countof(NS_FIELDS), 1);
     CHECK_U64(s->field_count, 0);
 
-    /* Asked, and not known yet. */
+    /* The callbacks are set, but the namespace is not known yet. */
     m.namespace_known = fake_ns_known;
     m.namespace_label = fake_ns_label;
     g_ns_known        = false;
@@ -816,7 +835,7 @@ static void test_pod_fields_from_the_namespace(void)
     CHECK_STR(field_of(s, "team"), "platform");
     CHECK(s->serial != serial);
 
-    /* The pod's own label comes first where the field names one. */
+    /* The pod's own label wins when the field lists one. */
     f.keys[0]    = "team";
     f.vals[0]    = "checkout";
     f.generation = 4;
@@ -827,10 +846,10 @@ static void test_pod_fields_from_the_namespace(void)
     source_release(s);
 }
 
-/* A file whose pod the cache can no longer answer for keeps what it was
- * told -- of the fields there still are. One a reload took out of the
- * configuration is no field of any file's from then on, whether or not its
- * pod can be asked. */
+/* Checks that a file whose pod is no longer in the cache keeps its field
+ * values, but only for fields that are still configured. A field removed by a
+ * reload is dropped from every file, whether or not the pod is in the
+ * cache. */
 static void test_pod_fields_follow_the_configuration_without_the_pod(void)
 {
     static const pod_field BOTH[] = {
@@ -854,8 +873,8 @@ static void test_pod_fields_follow_the_configuration_without_the_pod(void)
     source_resolve_fields(s, &m, BOTH, _Countof(BOTH), 1);
     CHECK_U64(s->field_count, 2);
 
-    /* The pod is let go of, and nothing else changes: the file says what it
-     * said. */
+    /* The cache drops the pod and nothing else changes. The file keeps its
+     * fields and its serial. */
     f.known      = false;
     f.generation = 2;
     uint64_t serial = s->serial;
@@ -863,14 +882,14 @@ static void test_pod_fields_follow_the_configuration_without_the_pod(void)
     CHECK_U64(s->field_count, 2);
     CHECK(s->serial == serial);
 
-    /* A reload has no `version` any more. */
+    /* A reload removes `version`. */
     source_resolve_fields(s, &m, TEAM_ONLY, _Countof(TEAM_ONLY), 2);
     CHECK_U64(s->field_count, 1);
     CHECK_STR(field_of(s, "version"), "(none)");
     CHECK_STR(field_of(s, "team"), "payments");
     CHECK(s->serial != serial);
 
-    /* And once more changes nothing. */
+    /* The same call again changes nothing. */
     serial = s->serial;
     source_resolve_fields(s, &m, TEAM_ONLY, _Countof(TEAM_ONLY), 2);
     CHECK_U64(s->field_count, 1);
@@ -879,9 +898,9 @@ static void test_pod_fields_follow_the_configuration_without_the_pod(void)
     source_release(s);
 }
 
-/* A file carries the fields its pod has something for, from the first place
- * named that has it, and its records are encoded again when one changes --
- * and only then. */
+/* Checks that a file gets each field its pod has a value for, from the first
+ * listed place that has one. The serial changes, so that records are encoded
+ * again, only when a field value changes. */
 static void test_pod_fields_resolve(void)
 {
     source    *s = make_source(8);
@@ -898,7 +917,8 @@ static void test_pod_fields_resolve(void)
                      .generation = fake_generation,
                      .ud         = &f };
 
-    /* Nothing configured is nothing done, whatever there is to ask. */
+    /* With no fields configured, nothing is resolved, even with a pod
+     * cache. */
     uint64_t serial = s->serial;
     source_resolve_fields(s, nullptr, nullptr, 0, 1);
     source_resolve_fields(s, &m, nullptr, 0, 1);
@@ -907,14 +927,14 @@ static void test_pod_fields_resolve(void)
 
     source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
     CHECK_U64(s->field_count, 3);
-    CHECK_STR(field_of(s, "version"), "1.4.2");   /* the second label named */
+    CHECK_STR(field_of(s, "version"), "1.4.2");   /* the second listed label */
     CHECK_STR(field_of(s, "commit"), "9f3c2ab");  /* the annotation, not the label of that name */
-    CHECK_STR(field_of(s, "team"), "payments");   /* no label: the annotation */
+    CHECK_STR(field_of(s, "team"), "payments");   /* no label, so the annotation */
     CHECK_STR(field_of(s, "tea"), "(none)");
     CHECK(s->serial != serial);
     serial = s->serial;
 
-    /* In the order they were configured, for whoever walks them. */
+    /* source_field_at() returns the fields in configuration order. */
     const char *k, *v;
     size_t      kl, vl;
     CHECK(source_field_at(s, 0, &k, &kl, &v, &vl));
@@ -930,21 +950,21 @@ static void test_pod_fields_resolve(void)
     CHECK_U64(vl, 8);
     CHECK(!source_field_at(s, 3, &k, &kl, &v, &vl));
 
-    /* Nothing has moved, so nothing is asked. */
+    /* The generation has not moved, so the cache is not read. */
     f.vals[0] = "changed-underneath";
     source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
     CHECK_STR(field_of(s, "version"), "1.4.2");
     CHECK_U64(s->serial, serial);
 
-    /* Some other pod changed: asked, the same answer, and nothing to encode
-     * again. */
+    /* Another pod changed. The cache is read, the values are the same, and
+     * the serial does not change. */
     f.vals[0]    = "1.4.2";
     f.generation = 2;
     source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
     CHECK_U64(s->serial, serial);
 
-    /* A label is taken before an annotation, and the first label before the
-     * second. A value that is empty is a field the pod does not have. */
+    /* A label wins over an annotation, and the first label over the second.
+     * An empty value counts as missing. */
     f.keys[5]    = "team";
     f.vals[5]    = "checkout";
     f.keys[6]    = "app.kubernetes.io/version";
@@ -960,7 +980,8 @@ static void test_pod_fields_resolve(void)
     CHECK(s->serial != serial);
     serial = s->serial;
 
-    /* A pod the cache cannot answer for is not a pod without labels. */
+    /* A pod unknown to the cache keeps its fields. It is not treated as a
+     * pod without labels. */
     f.known      = false;
     f.count      = 0;
     f.generation = 4;
@@ -968,7 +989,8 @@ static void test_pod_fields_resolve(void)
     CHECK_STR(field_of(s, "version"), "2.0.0");
     CHECK_U64(s->serial, serial);
 
-    /* One that it can, and that has lost them, is. */
+    /* A pod that the cache knows and that has lost its labels loses its
+     * fields. */
     f.known      = true;
     f.generation = 5;
     source_resolve_fields(s, &m, FIELDS, _Countof(FIELDS), 1);
@@ -979,8 +1001,8 @@ static void test_pod_fields_resolve(void)
     source_release(s);
 }
 
-/* A reload that names other fields, or none, is taken up by a file that is
- * open, whatever the pod cache's generation. */
+/* Checks that an open file picks up a reload that configures other fields,
+ * or none, even when the pod cache's generation has not changed. */
 static void test_pod_fields_reresolve_on_reload(void)
 {
     source    *s = make_source(8);
@@ -1016,16 +1038,18 @@ static void test_pod_fields_reresolve_on_reload(void)
     source_release(s);
 }
 
-/* A label's value is a few plain characters. An annotation's is whatever
- * somebody wrote, and it is on every record of the pod: no more than 256
- * bytes of it travel, cut between characters, and what a destination would
- * refuse a whole push over -- a byte that is not UTF-8, a control character,
- * U+FFFD -- is an underscore. */
+/* Checks that field values are cleaned. A label value is a few plain
+ * characters, but an annotation can hold anything, and the value goes on
+ * every record of the pod. So at most 256 bytes are kept, cut between
+ * characters. Invalid UTF-8, control characters and U+FFFD become
+ * underscores, because a destination rejects a whole push for one of
+ * them. */
 static void test_pod_field_values_are_made_safe(void)
 {
     source *s = make_source(8);
 
-    /* 254 bytes, then a three-byte character that straddles the limit. */
+    /* 254 bytes, then a 3-byte character that crosses the 256-byte
+     * limit. */
     char long_value[400];
     memset(long_value, 'x', 254);
     memcpy(long_value + 254, "\xE2\x82\xAC", 3);
@@ -1059,13 +1083,14 @@ static void test_pod_field_values_are_made_safe(void)
     source_release(s);
 }
 
-/* A pod with no application label and a pod the cache has never seen are the
- * same thing to a dashboard, so both say "unknown" rather than nothing.
+/* Checks that metric label values are never empty. To a dashboard, a pod
+ * without an application label and a pod the cache has never seen are the
+ * same, so both get "unknown".
  *
- * The subtler half is a label that is present but empty. It is deliberately
- * treated as carried when it resolves -- a workload that set app="" said
- * something -- but Prometheus drops an empty label rather than storing it, so
- * emitting one silently changes the shape of the series. */
+ * The harder case is a label that is present but empty. Records keep the
+ * empty value on purpose, because a workload that sets app="" means it. But
+ * Prometheus drops an empty label instead of storing it, so an empty value
+ * would change the label set of the series without notice. */
 static void test_label_values_never_empty(void)
 {
     source     *s = make_source(8);
@@ -1077,9 +1102,9 @@ static void test_label_values_never_empty(void)
     CHECK_STR(v[3], "unknown"); /* never resolved */
 
     CHECK(source_set_workload(s, WL_APP, ""));
-    CHECK_STR(s->workload[WL_APP], ""); /* the record path keeps what was said */
+    CHECK_STR(s->workload[WL_APP], ""); /* records keep the empty value */
     source_label_values(s, v);
-    CHECK_STR(v[3], "unknown"); /* the metric path cannot */
+    CHECK_STR(v[3], "unknown"); /* metrics cannot */
 
     CHECK(source_set_workload(s, WL_APP, "checkout"));
     source_label_values(s, v);
@@ -1088,16 +1113,17 @@ static void test_label_values_never_empty(void)
     source_release(s);
 }
 
-/* --- seeking, which is what a truncation looks like from in here --- */
+/* --- seeking, which is how a source handles a truncation --- */
 
-/* A seek ends one generation of a file's content and starts another, and
- * everything describing a position in the old one goes with it.
+/* Checks that a seek resets all line assembly state. A seek starts new file
+ * content, so all state that describes a position in the old content is
+ * cleared.
  *
- * `skipping` is the easy one to miss: it means "discarding the tail of a line
- * longer than max_line_bytes, until the next newline". After a truncation
- * there is no such line any more, so leaving it set discards the first real
- * line of the new content instead -- and silently, because a skipped tail is
- * not counted as anything at all. */
+ * `skipping` is easy to miss. It means "discard the rest of a line longer
+ * than max_line_bytes, up to the next newline". After a truncation that line
+ * no longer exists. If `skipping` stayed set, the first real line of the new
+ * content would be discarded without notice, because a skipped tail is not
+ * counted anywhere. */
 static void test_seek_resets_line_assembly(void)
 {
     source *s = make_source(8);
@@ -1128,17 +1154,17 @@ static void test_seek_resets_line_assembly(void)
     source_release(s);
 }
 
-/* Two records at the same offset in the same file, either side of a
- * truncation, must not look like the same record -- and the same record read
- * again, by any run, must.
+/* Checks that two records at the same offset of the same file, before and
+ * after a truncation, get different stamps. The same record read again, in
+ * any run, must get the same stamp.
  *
- * Elasticsearch's _id and Cloud Logging's insertId are built out of the
- * file's inode and the record's end offset. A container that truncates its own
- * log in place -- logrotate copytruncate, a test fixture, an application that
- * reopens with O_TRUNC -- produces offset 42 twice with entirely different
- * content, and the second one is then taken for the first and dropped. The
- * runtime's time on each is what tells them apart: the line after the
- * truncation was written later. */
+ * Elasticsearch's _id and Cloud Logging's insertId are built from the file's
+ * inode, the record's end offset and the stamp. A container that truncates its
+ * own log in place (logrotate copytruncate, a test fixture, an application
+ * that reopens with O_TRUNC) produces offset 42 twice with different content.
+ * Without the stamp, the sink would drop the second record as a copy of the
+ * first. The stamp comes from the runtime's timestamp on the line, and the
+ * line after the truncation was written later. */
 static void test_a_record_is_told_apart_by_its_stamp(void)
 {
     source  *s = make_source(8);
@@ -1166,7 +1192,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     record_spec spec2 = { .src        = s,
                           .seq        = seq,
                           .end_offset = 42,
-                          .ts_ns      = 7, /* a time the line states, the same */
+                          .ts_ns      = 7, /* the time in the line, unchanged */
                           .stamp_ns   = 1000000002,
                           .msg        = "after",
                           .msg_len    = 5 };
@@ -1178,7 +1204,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
         record_release(after);
     }
 
-    /* The first one again, as a replay reads it: the same. */
+    /* The first record read again, as in a replay, gets the same stamp. */
     CHECK(source_track(s, 42, &seq));
     spec.seq     = seq;
     record *again = record_new(&spec);
@@ -1187,7 +1213,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
         CHECK_U64(again->stamp, before->stamp);
         record_release(again);
     }
-    /* With no runtime time given, the record's own stands in. */
+    /* Without a runtime timestamp, the stamp comes from ts_ns. */
     CHECK(source_track(s, 50, &seq));
     record_spec spec3 = { .src = s, .seq = seq, .end_offset = 50, .ts_ns = 7, .msg = "x",
                           .msg_len = 1 };
@@ -1202,8 +1228,8 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     source_release(s);
 }
 
-/* And the offset a record carries is the one it was created with, not one
- * looked up afterwards out of a ring slot that a seek recycles. */
+/* Checks that a record keeps the end offset it was created with. The offset
+ * is not read later from a ring slot, which a seek reuses. */
 static void test_record_keeps_its_own_offset(void)
 {
     source  *s = make_source(8);
@@ -1222,7 +1248,7 @@ static void test_record_keeps_its_own_offset(void)
     CHECK(rb != nullptr);
 
     if (ra && rb) {
-        /* The truncation both records are now on the wrong side of. */
+        /* A truncation after both records were read. */
         source_seek(s, 0);
         CHECK_U64(ra->end_offset, 10);
         CHECK_U64(rb->end_offset, 20);
@@ -1234,9 +1260,10 @@ static void test_record_keeps_its_own_offset(void)
     source_release(s);
 }
 
-/* Fields ride the record as a length-prefixed blob after the message; the
- * iterator must hand back exactly what went in, in order, and the live
- * accounting must return to zero when the record dies. */
+/* Checks the fields stored in a record, as a length-prefixed blob after the
+ * message. The iterator must return exactly the fields given, in order. The
+ * live record count and bytes must return to their earlier values when the
+ * record is freed. */
 static void test_record_field_blob_round_trip(void)
 {
     source  *s = make_source(8);
@@ -1276,8 +1303,8 @@ static void test_record_field_blob_round_trip(void)
     source_release(s);
 }
 
-/* Every name the wire knows, and the three numeric families applications
- * actually write: syslog 0-7, bunyan 10-60, Cloud Logging 100-800. */
+/* Checks the name of every severity, and the three numeric scales that
+ * applications write: syslog 0-7, bunyan 10-60 and Cloud Logging 100-800. */
 static void test_severity_names_and_numbers(void)
 {
     CHECK_STR(log_severity_name(LOG_SEV_TRACE), "TRACE");
@@ -1301,22 +1328,23 @@ static void test_severity_names_and_numbers(void)
     CHECK(log_severity_parse("200", 3, &v) && v == LOG_SEV_INFO);
     CHECK(log_severity_parse("400", 3, &v) && v == LOG_SEV_WARN);
     CHECK(log_severity_parse("500", 3, &v) && v == LOG_SEV_ERROR);
-    /* 600 CRITICAL and 700 ALERT land where the words do. */
+    /* 600 (CRITICAL) and 700 (ALERT) map to the same level as those
+     * words. */
     CHECK(log_severity_parse("600", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("700", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("800", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(!log_severity_parse("99", 2, &v));
-    CHECK(log_severity_parse("999999", 6, &v) && v == LOG_SEV_FATAL); /* >=800 is open-ended */
-    CHECK(!log_severity_parse("9999999", 7, &v)); /* the runaway guard */
+    CHECK(log_severity_parse("999999", 6, &v) && v == LOG_SEV_FATAL); /* no upper bound */
+    CHECK(!log_severity_parse("9999999", 7, &v)); /* too many digits */
     CHECK(!log_severity_parse("12a", 3, &v));
 }
 
-/* Every word in the table, in both cases, plus the shapes that must not
- * match. The lookup is indexed by folded first letter, so a word reached
- * through the wrong run would be silently unrecognised -- and an
- * unrecognised severity is not an error anywhere, it is just a record that
- * arrives at the sink with no level on it. Only walking the whole vocabulary
- * catches that. */
+/* Checks every word in the severity table, in lower and upper case, and
+ * inputs that must not match. The lookup is indexed by the lowercased first
+ * letter. A word filed under the wrong letter would not be recognized, and
+ * nothing would report it, because an unknown severity is not an error. The
+ * record would just reach the sink without a level. Only a test of every
+ * word catches that. */
 static void test_severity_vocabulary(void)
 {
     static const struct {
@@ -1344,15 +1372,15 @@ static void test_severity_vocabulary(void)
 
         CHECK(log_severity_parse(w, n, &v) && v == WORDS[i].sev);
 
-        /* Upper case, which is how most of these are actually written. */
+        /* Upper case, which is how most logs write them. */
         char up[32];
         CHECK(n < sizeof(up));
         for (size_t j = 0; j < n; j++)
             up[j] = (char)toupper((unsigned char)w[j]);
         CHECK(log_severity_parse(up, n, &v) && v == WORDS[i].sev);
 
-        /* Surrounding blanks are trimmed, and a trailing slog offset keeps
-         * the word's own level. */
+        /* Leading and trailing blanks are trimmed, and a slog offset such as
+         * "+3" keeps the word's level. */
         char pad[40];
         int  m = snprintf(pad, sizeof(pad), "  %s\t", w);
         CHECK(m > 0 && (size_t)m < sizeof(pad));
@@ -1362,8 +1390,8 @@ static void test_severity_vocabulary(void)
         CHECK(m > 0 && (size_t)m < sizeof(pad));
         CHECK(log_severity_parse(pad, (size_t)m, &v) && v == WORDS[i].sev);
 
-        /* The word with something stuck to it is not the word; it would
-         * match if the length were not part of the comparison. */
+        /* The word with an extra character does not match. It would match if
+         * the comparison ignored the length. */
         char longer[40];
         m = snprintf(longer, sizeof(longer), "%sx", w);
         CHECK(m > 0 && (size_t)m < sizeof(longer));
@@ -1374,16 +1402,16 @@ static void test_severity_vocabulary(void)
     CHECK(!log_severity_parse("", 0, &v));
     CHECK(!log_severity_parse("   ", 3, &v));
     CHECK(!log_severity_parse("nope", 4, &v));
-    CHECK(!log_severity_parse("_info", 5, &v)); /* the run for '_' is empty */
-    CHECK(!log_severity_parse("zebra", 5, &v)); /* so is the one for 'z' */
-    /* "error" and "emerg" share a first letter and a length; only the
-     * compare separates them. */
+    CHECK(!log_severity_parse("_info", 5, &v)); /* no word starts with '_' */
+    CHECK(!log_severity_parse("zebra", 5, &v)); /* or with 'z' */
+    /* "error" and "emerg" have the same first letter and length. Only the
+     * string comparison tells them apart. */
     CHECK(log_severity_parse("error", 5, &v) && v == LOG_SEV_ERROR);
     CHECK(log_severity_parse("emerg", 5, &v) && v == LOG_SEV_FATAL);
 
-    /* Words that are prefixes of other words, where the length is the only
-     * thing that keeps them apart -- and where getting it wrong would be
-     * quiet, because both answers are a severity. */
+    /* Words that are prefixes of other words. Only the length tells them
+     * apart, and a mistake would go unnoticed, because both results are valid
+     * severities. */
     CHECK(log_severity_parse("fine", 4, &v) && v == LOG_SEV_DEBUG);
     CHECK(log_severity_parse("finest", 6, &v) && v == LOG_SEV_TRACE);
     CHECK(log_severity_parse("err", 3, &v) && v == LOG_SEV_ERROR);
@@ -1393,11 +1421,11 @@ static void test_severity_vocabulary(void)
     CHECK(log_severity_parse("warning", 7, &v) && v == LOG_SEV_WARN);
 }
 
-/* A file's lines are counted in series that carry its labels, and the file
- * remembers which: by number, in a table it holds while it is active. What
- * the table must never do is answer with a series that is not the one a
- * lookup by labels would find -- after the labels move, after the file has
- * rested and the table is gone, after the registry itself has been emptied. */
+/* Checks the per-file table of metric series. A file's lines are counted in
+ * series with the file's labels. While the file is active, it keeps the
+ * series numbers in a table. The table must always return the series that a
+ * lookup by labels would find: after the labels change, after source_rest()
+ * freed the table, and after the registry was emptied. */
 static void test_series_are_remembered_per_file(void)
 {
     metrics_reset();
@@ -1412,20 +1440,21 @@ static void test_series_are_remembered_per_file(void)
     CHECK(a != nullptr);
     if (!a)
         return;
-    CHECK(a->series == nullptr); /* a file that has counted nothing holds no table */
+    CHECK(a->series == nullptr); /* no table before the first count */
 
     const char *labels[SOURCE_LABEL_COUNT];
     source_label_values(a, labels);
     metric *by_labels = metrics_seriesv(lines, labels, SOURCE_LABEL_COUNT);
     CHECK(by_labels != nullptr);
 
-    /* The first call looks it up, the second reads its number: one series. */
+    /* The first call looks the series up by labels, and the second uses the
+     * stored number. Both return the same series. */
     CHECK(source_metric(a, 0, lines, nullptr, 0) == by_labels);
     CHECK(a->series != nullptr);
     CHECK_U64(a->series[0], metric_number(by_labels));
     CHECK(source_metric(a, 0, lines, nullptr, 0) == by_labels);
 
-    /* A family with a label in front of the file's own. */
+    /* A family with an extra label before the file's labels. */
     const char *reason[] = { "too_noisy" };
     const char *all[5]   = { "too_noisy", labels[0], labels[1], labels[2], labels[3] };
     metric     *drop     = metrics_seriesv(drops, all, 5);
@@ -1433,7 +1462,7 @@ static void test_series_are_remembered_per_file(void)
     CHECK(source_metric(a, 9, drops, reason, 1) == drop);
     CHECK(drop != by_labels);
 
-    /* The labels move: what was remembered was for the old ones. */
+    /* The labels change. The stored numbers were for the old labels. */
     CHECK(source_set_workload(a, WL_APP, "billing"));
     source_label_values(a, labels);
     metric *relabelled = metrics_seriesv(lines, labels, SOURCE_LABEL_COUNT);
@@ -1441,16 +1470,16 @@ static void test_series_are_remembered_per_file(void)
     CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
     CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
 
-    /* The file rests: the table goes, and the next line finds its series
-     * again by label. */
+    /* Two source_rest() calls free the table. The next line finds its series
+     * again by labels. */
     source_rest(a);
     source_rest(a);
     CHECK(a->series == nullptr);
     CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
     CHECK(a->series != nullptr);
 
-    /* The registry is emptied and filled again, another family first so
-     * that the numbers no longer mean what they did. */
+    /* The registry is emptied and filled again, with another family first,
+     * so that the old series numbers now belong to other series. */
     metrics_reset();
     metric_family *other = metrics_define("logagent_test_other_total", METRIC_COUNTER, "t", nullptr);
     CHECK(metrics_series(other, nullptr) != nullptr);
@@ -1462,8 +1491,8 @@ static void test_series_are_remembered_per_file(void)
     metric_inc(again);
     CHECK_U64(metric_get(metrics_series(other, nullptr)), 0);
 
-    /* A series that is not to be had is not asked for on every line: the
-     * slot says so, and says it again. */
+    /* A series that cannot be created is not looked up again on every line.
+     * The slot is set to SOURCE_SERIES_NONE and keeps that value. */
     CHECK(source_metric(a, 3, nullptr, nullptr, 0) == nullptr);
     CHECK_U64(a->series[3], SOURCE_SERIES_NONE);
     CHECK(source_metric(a, 3, lines, nullptr, 0) == nullptr);
@@ -1472,9 +1501,11 @@ static void test_series_are_remembered_per_file(void)
     metrics_reset();
 }
 
-/* Each of the two that count a file's lines makes all of its series when the
- * file's first line arrives, and is told once that it has that to do: again
- * when the labels change, and not when the table merely comes and goes. */
+/* Checks source_series_claim(). The tailer and the pipeline both count a
+ * file's lines, and each creates all its series when the file's first line
+ * arrives. The claim returns true once per caller and label set. It returns
+ * true again when the labels change, but not when the table is freed and
+ * made again. */
 static void test_series_are_claimed_once_per_labels(void)
 {
     metrics_reset();
@@ -1485,7 +1516,7 @@ static void test_series_are_claimed_once_per_labels(void)
 
     CHECK(source_series_claim(a, 0));
     CHECK(!source_series_claim(a, 0));
-    CHECK(source_series_claim(a, 1)); /* the other of the two has its own turn */
+    CHECK(source_series_claim(a, 1)); /* the pipeline has its own claim */
     CHECK(!source_series_claim(a, 1));
 
     source_rest(a);
@@ -1497,7 +1528,7 @@ static void test_series_are_claimed_once_per_labels(void)
     CHECK(!source_series_claim(a, 0));
 
     metrics_reset();
-    CHECK(source_series_claim(a, 0)); /* a registry with nothing in it yet */
+    CHECK(source_series_claim(a, 0)); /* true again after metrics_reset() */
 
     source_release(a);
     metrics_reset();

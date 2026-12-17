@@ -13,15 +13,17 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
 {
     const char *end = line + len;
 
-    /* Fast path for the fixed shape the runtime writes: a 30-byte UTC
-     * timestamp, " stdout F " or a sibling, then the message. The general
-     * parse below handles the rest (offset zones, tags with attributes,
-     * hand-written lines). The timestamp is still parsed in full, and a
-     * failure falls through to the general parse.
+    /* Fast path for the fixed layout the runtime writes: a 30-byte UTC
+     * timestamp, then " stdout F " or one of its three variants, then the
+     * message. The general parse below handles all other lines, such as
+     * offset time zones, tags with attributes and hand-written lines. The fast
+     * path still parses the whole timestamp, and falls through to the general
+     * parse if that fails.
      *
-     * 'T' is required because rfc3339_parse also accepts a space there, where
-     * the general parse would split the fields and refuse the line; both
-     * paths must decide every line the same way. */
+     * The fast path requires a 'T' at offset 10 because rfc3339_parse also
+     * accepts a space there. The general parse would split the line at that
+     * space and reject it. Both paths must accept and reject the same
+     * lines. */
     if (len >= 39 && line[10] == 'T' && line[19] == '.' && line[30] == ' ' &&
         line[37] == ' ' && (len == 39 || line[39] == ' ')) {
         const char *st = line + 31;

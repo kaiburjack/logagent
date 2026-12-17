@@ -1,13 +1,14 @@
-/* test_checkpoint.c -- the position file.
+/* test_checkpoint.c -- tests for the position file.
  *
- * Three kinds of entry live in it and the difference is the point of most of
- * what follows: a position says "resume here", a skip mark says "there is
- * nothing here worth resuming to, start at the end", and a stop says "this
- * much was read before the rules stopped the file, and is owed". The mark exists because
- * the watcher's own memory of that decision dies with the process, so every
- * case below that reopens the file is asking the same question -- does the
- * decision survive a restart, or does the next start read the file from byte
- * zero and deliver exactly the backlog the decision refused.
+ * The file holds three kinds of entry, and most tests here are about the
+ * difference between them. A position means "resume here". A skip mark means
+ * "nothing in this file is delivered, so start at the end". A stop means "this
+ * much was read before the rules stopped the file, and it is not delivered
+ * yet". The mark is needed because the watcher keeps its decision only in
+ * memory, which is lost when the process exits. So every test below that
+ * reopens the file checks the same thing: the decision survives a restart, and
+ * the next start does not read the file from byte zero and deliver the backlog
+ * that the rules rejected.
  */
 #include <fcntl.h>
 #include <signal.h>
@@ -33,15 +34,17 @@
 #define PATH_A "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/app/0.log"
 #define PATH_B "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/sidecar/0.log"
 
-/* A scratch position file, removed by scratch_done(). */
+/* Writes a unique name for a scratch position file to `out`. The file does
+ * not exist yet. scratch_done() removes it and its side files. */
 static void scratch_path(char *out, size_t n)
 {
     char tmpl[] = "/tmp/logagent-test-cp-XXXXXX";
     int  fd     = mkstemp(tmpl);
     CHECK(fd >= 0);
     close(fd);
-    /* mkstemp created it; the checkpoint must open a *missing* file to behave
-     * like a first run, so the name is taken and the file is not. */
+    /* mkstemp created the file. Remove it and keep only the unique name,
+     * because the checkpoint must open a missing file to behave like a first
+     * run. */
     unlink(tmpl);
     snprintf(out, n, "%s", tmpl);
 }
@@ -58,7 +61,7 @@ static void scratch_done(const char *path)
     unlink(tmp);
 }
 
-/* A source carrying just what checkpoint_update() reads out of one. */
+/* Returns a source with only the fields that checkpoint_update() reads. */
 static source *src_at(const char *path, dev_t dev, ino_t ino, uint64_t safe)
 {
     source *s = source_new(path, dev, ino, 8);
@@ -77,8 +80,8 @@ static void update_at(checkpoint *cp, const char *path, dev_t dev, ino_t ino, ui
     source_release(s);
 }
 
-/* The whole file as text, so a case can assert on how a line is spelled and
- * not merely on what this build reads back. */
+/* Returns the whole file as text, so that a test can check the exact format
+ * of a line and not only what this build reads back. The buffer is static. */
 static char *slurp(const char *path)
 {
     FILE *f = fopen(path, "re");
@@ -106,10 +109,12 @@ static unsigned line_count(const char *text)
 
 /* ------------------------------------------------------------ positions -- */
 
-/* The filesystem hands a freed inode number to the next file it creates, at
- * the same path the next 0.log. The birth time tells that file from the one
- * before it; an unknown birth on either side, as a version 1 file or a
- * filesystem without them gives, matches as the number alone did. */
+/* Checks that the birth time distinguishes two files with the same inode
+ * number. The filesystem gives a freed inode number to the next file it
+ * creates, which at the same path is often the next 0.log. An unknown birth
+ * time (0) on either side matches any birth time, so only the number is
+ * compared. Version 1 files and filesystems without birth times give an
+ * unknown birth time. */
 static void test_birth_tells_a_reused_inode_apart(void)
 {
     char path[512];
@@ -141,13 +146,14 @@ static void test_birth_tells_a_reused_inode_apart(void)
     CHECK(checkpoint_skipped(cp, 64, 101, 7, PATH_B));
     CHECK(checkpoint_skipped(cp, 64, 101, 0, PATH_B));
     CHECK(!checkpoint_skipped(cp, 64, 101, 8, PATH_B));
-    /* A recorded unknown learns the birth it is next met with. */
+    /* An entry recorded with an unknown birth time takes the birth time of
+     * the next update. */
     update_at(cp, PATH_B, 64, 102, 1);
     CHECK(checkpoint_update_position(cp, 64, 102, 9, 2));
     CHECK(!checkpoint_lookup(cp, 64, 102, 10, PATH_B, &off));
     CHECK(checkpoint_lookup(cp, 64, 102, 9, PATH_B, &off));
     CHECK_U64(off, 2);
-    /* Forgetting is as exact as looking up. */
+    /* checkpoint_forget() matches the birth time the same way a lookup does. */
     checkpoint_forget(cp, 64, 100, 6);
     CHECK(checkpoint_lookup(cp, 64, 100, 5, PATH_A, &off));
     checkpoint_forget(cp, 64, 100, 5);
@@ -156,7 +162,8 @@ static void test_birth_tells_a_reused_inode_apart(void)
     scratch_done(path);
 }
 
-/* `text`, in place of what the file at `path` holds: the same inode. */
+/* Replaces the content of the file at `path` with `text`. The inode stays the
+ * same. */
 static void write_file(const char *path, const char *text)
 {
     FILE *f = fopen(path, "we");
@@ -167,7 +174,8 @@ static void write_file(const char *path, const char *text)
     }
 }
 
-/* Whether the entry for the file at `path` disowns it, as a start asks. */
+/* Opens the file at `path` and returns checkpoint_disowns() for it, called the
+ * way a start calls it. */
 static bool disowned(checkpoint *cp, const char *path, uint64_t *at)
 {
     struct stat st;
@@ -183,14 +191,15 @@ static bool disowned(checkpoint *cp, const char *path, uint64_t *at)
     return d;
 }
 
-/* A guard is the bytes a run read before an offset, kept beside the
- * positions: a file that holds them there is the one recorded, and one that
- * holds others is not -- its entry starts over at 0, and takes the next guard
- * from it. A file not as long as the guard's offset or the position says
- * nothing. The guard
- * goes from disk with its entry, before a position for another file handed
- * the number is written: left behind, it would disown that file at the next
- * start and replay it whole. */
+/* Checks that a guard identifies the file a position belongs to. A guard is a
+ * copy of the bytes a run read just before an offset, stored beside the
+ * positions. A file with the same bytes at that offset is the recorded file. A
+ * file with other bytes there is not, so its entry restarts at 0 and takes its
+ * next guard from the new file. A file shorter than both the guard's offset
+ * and the position proves nothing. A dropped entry's guard is removed from
+ * disk before a position for another file with the same inode number is
+ * written. A guard left behind would disown that file at the next start, and
+ * the file would be read again in full. */
 static void test_a_guard_says_whose_position_it_is(void)
 {
     char path[512];
@@ -231,8 +240,9 @@ static void test_a_guard_says_whose_position_it_is(void)
     uint64_t at = 0, off = 0;
     CHECK(!disowned(cp, log, &at));
 
-    /* Shorter than the guard's offset and the position: nothing to say
-     * here -- the start settles a position past the end. */
+    /* The file is shorter than the guard's offset and the position, so the
+     * guard proves nothing. A start handles a position past the end of the
+     * file in another way. */
     write_file(log, "2026");
     CHECK(!disowned(cp, log, &at));
 
@@ -241,7 +251,7 @@ static void test_a_guard_says_whose_position_it_is(void)
     CHECK_U64(at, len);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
     CHECK_U64(off, 0);
-    /* Started over, it has no guard until a run reads the file again. */
+    /* The restarted entry has no guard until a run reads the file again. */
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
     cp = checkpoint_open(path);
@@ -253,8 +263,9 @@ static void test_a_guard_says_whose_position_it_is(void)
     write_file(log, twice);
     CHECK(!disowned(cp, log, &at));
 
-    /* A guard taken again, and its entry gone: the file is deleted, and the
-     * next file handed the number is recorded without a guard yet. */
+    /* Takes a guard again, then drops the entry as if the file were deleted.
+     * The next file with the same inode number is recorded without a guard,
+     * and the old guard must not disown it. */
     write_file(log, TWO);
     s = src_at(log, st.st_dev, st.st_ino, sizeof(TWO) - 1);
     if (s) {
@@ -282,7 +293,8 @@ static void test_a_guard_says_whose_position_it_is(void)
     scratch_done(path);
 }
 
-/* A source for `log` that has read `text` to its end, its guard the last of it. */
+/* Records a position for `log` as if a source had read `text` to its end. The
+ * guard is the last bytes of `text`. */
 static void update_read(checkpoint *cp, const char *log, dev_t dev, ino_t ino, const char *text)
 {
     size_t  len = strlen(text);
@@ -312,14 +324,14 @@ static bool disowns_as(checkpoint *cp, const char *log, dev_t dev, ino_t ino)
     return d;
 }
 
-/* A guard is taken where the reading is, and the position is where the
- * sinks have acknowledged up to, which can be short of it. Without birth
- * times, a file at the recorded number and name that is shorter than the
- * guard's offset and longer than the position is another one -- two
- * rotations while the agent was down, and the number handed on -- or the
- * file with its tail lost. Resumed at the position, the other file lost
- * everything before it; read from the start, the same file sends again what
- * was acknowledged. */
+/* Checks that, without birth times, a file shorter than its guard's offset is
+ * disowned. The guard is taken at the read offset. The position is the offset
+ * the sinks acknowledged, which can be lower. A file with the recorded inode
+ * number and name that is shorter than the guard's offset but longer than the
+ * position is either another file or the same file with its tail lost. Another
+ * file can appear there after two rotations while the agent was down. Resuming
+ * another file at the position would lose everything before it. Reading the
+ * same file from the start only sends acknowledged lines again. */
 static void test_a_file_short_of_its_guard_is_not_vouched_for(void)
 {
     char path[512];
@@ -367,14 +379,15 @@ static void test_a_file_short_of_its_guard_is_not_vouched_for(void)
     scratch_done(path);
 }
 
-/* A file cut in place and written again while the agent runs is read from
- * its start, and the guard taken from the new content goes with positions
- * in it. The positions on disk are the old content's until the next are
- * written -- and a restart before then, the positions write failing or the
- * node going down, found the new guard beside the old position: it vouched
- * for it, and the new content was resumed there, everything before it never
- * read. The old guard stays on disk until the positions after the cut are,
- * and disowns the old position. */
+/* Checks that a guard taken after a cut is not written before its position.
+ * When a file is truncated and written again while the agent runs, the agent
+ * reads it from the start and takes a new guard from the new content. The
+ * positions on disk belong to the old content until the next write. The agent
+ * can restart before then, because the write failed or the node went down. A
+ * new guard beside the old position would then match the new content, the new
+ * content would resume at the old position, and the lines before it would
+ * never be read. So the old guard stays on disk until the positions after the
+ * cut are written, and it disowns the old position. */
 static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
 {
     char path[512], tmp[540];
@@ -401,7 +414,8 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
     update_read(cp, a, st.st_dev, st.st_ino, old_text);
     CHECK_U64(checkpoint_flush(cp), 0);
 
-    /* Cut and written again; read again from the start, 40 bytes so far. */
+    /* The file is truncated and written again. The agent reads it again from
+     * the start and has read 40 bytes so far. */
     write_file(a, new_text);
     source *s = src_at(a, st.st_dev, st.st_ino, 40);
     if (s) {
@@ -412,10 +426,10 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
         checkpoint_update(cp, s);
         source_release(s);
     }
-    CHECK(mkdir(tmp, 0700) == 0); /* the positions cannot be written */
+    CHECK(mkdir(tmp, 0700) == 0); /* makes the positions write fail */
     CHECK(checkpoint_flush(cp) != 0);
     CHECK(rmdir(tmp) == 0);
-    checkpoint_close(cp); /* and the agent is killed */
+    checkpoint_close(cp); /* stands for the agent being killed */
 
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
@@ -426,8 +440,8 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
         checkpoint_close(cp);
     }
 
-    /* And once the positions after the cut are written, the new guard is
-     * the one on disk: it vouches for them. */
+    /* Once the positions after the cut are written, the new guard is on disk
+     * and matches the file. */
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
     if (cp) {
@@ -459,7 +473,8 @@ static void test_a_guard_taken_after_a_cut_waits_for_its_position(void)
 static uint64_t unlabelled(const char *name, metric_kind kind);
 static void     fresh_copy_texts(void);
 
-/* Writes that failed, under one cause and under any. */
+/* Returns logagent_checkpoint_write_failures_total for one cause.
+ * write_failures_in_all() returns the sum over all causes. */
 static uint64_t write_failures(const char *cause)
 {
     return metric_get(metrics_series(
@@ -477,13 +492,13 @@ static uint64_t write_failures_in_all(void)
     return n;
 }
 
-/* The guard taken after a cut goes to disk once the positions that go with
- * it are there. Where it cannot -- the guards file neither written nor
- * removed -- that is a write that failed, and it is made again. Until it
- * is, the positions on disk are the new content's and the guard beside
- * them the old content's, which disowns the file at a start and has all
- * that was read of it read and sent again; the gauge of positions waiting
- * says for how long. */
+/* Checks that a guard that could not follow its positions to disk is written
+ * again. The guard taken after a cut is written once its positions are on
+ * disk. If the guards file can be neither written nor removed, the write
+ * counts as failed and is retried. Until then, the positions on disk belong to
+ * the new content and the guard beside them to the old content. That guard
+ * disowns the file at a start, so everything read from it is read and sent
+ * again. logagent_checkpoint_stale_seconds shows how long this lasts. */
 static void test_a_guard_that_could_not_follow_its_positions_is_written_again(void)
 {
     char path[512], tmp[540], guards[540];
@@ -512,8 +527,9 @@ static void test_a_guard_that_could_not_follow_its_positions_is_written_again(vo
     update_read(cp, a, st.st_dev, st.st_ino, old_text);
     CHECK_U64(checkpoint_flush(cp), 0);
 
-    /* Cut and written again, and the first write of the positions after it
-     * fails: the old content's guard is on disk, and stays. */
+    /* The file is truncated and written again, and the first write of the
+     * positions after that fails. The old content's guard is on disk and
+     * stays there. */
     write_file(a, new_text);
     source *s = src_at(a, st.st_dev, st.st_ino, 40);
     if (s) {
@@ -528,9 +544,9 @@ static void test_a_guard_that_could_not_follow_its_positions_is_written_again(vo
     CHECK(checkpoint_flush(cp) != 0);
     CHECK(rmdir(tmp) == 0);
 
-    /* Now the positions can be written and the guards cannot: a directory
-     * is where their file was, which no rename replaces and no unlink
-     * removes. */
+    /* Now the positions can be written but the guards cannot. A directory
+     * takes the place of the guards file, and neither rename() nor unlink()
+     * can remove it. */
     CHECK(unlink(guards) == 0);
     CHECK(mkdir(guards, 0o700) == 0);
     CHECK(checkpoint_flush(cp) != 0);
@@ -538,9 +554,9 @@ static void test_a_guard_that_could_not_follow_its_positions_is_written_again(vo
     mono_advance(60 * 1000);
     checkpoint_sample_gauges(cp);
     CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 60);
-    CHECK(checkpoint_flush(cp) != 0); /* and again, for as long as it is so */
+    CHECK(checkpoint_flush(cp) != 0); /* fails while the directory is there */
 
-    /* The first write that can be made puts the new content's guard there. */
+    /* The first write that succeeds stores the new content's guard. */
     CHECK(rmdir(guards) == 0);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_sample_gauges(cp);
@@ -563,11 +579,13 @@ static void test_a_guard_that_could_not_follow_its_positions_is_written_again(vo
     scratch_done(path);
 }
 
-/* Without birth times an entry outlives its file by up to a minute, and the
- * filesystem hands its number to the next file it makes, at another name.
- * Found by the number, the entry follows that file -- and its guard has to
- * be that file's too: kept from the file before, it disowned the new one at
- * the next start, and everything read of it was read and sent again. */
+/* Checks that a guard is taken again when an entry moves to a file at another
+ * name. Without birth times, an entry can stay up to a minute after its file
+ * is gone. In that time the filesystem can give the inode number to a new
+ * file at another name. The entry is found by the number and moves to that
+ * file, so its guard must also come from that file. A guard kept from the old
+ * file would disown the new one at the next start, and everything read from
+ * it would be read and sent again. */
 static void test_a_guard_is_taken_again_at_another_name(void)
 {
     char path[512];
@@ -594,7 +612,7 @@ static void test_a_guard_is_taken_again_at_another_name(void)
         return;
     update_read(cp, a, st.st_dev, st.st_ino, ONE);
     CHECK_U64(checkpoint_flush(cp), 0);
-    /* The number is b's now. */
+    /* The inode number now belongs to b. */
     update_read(cp, b, st.st_dev, st.st_ino, TWO);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
@@ -610,9 +628,10 @@ static void test_a_guard_is_taken_again_at_another_name(void)
     scratch_done(path);
 }
 
-/* A guard on disk names the file it was taken from. One whose entry is now
- * another file's -- left by a version that forgot and made its entries
- * again while it ran -- says nothing about that file. */
+/* Checks that a guard on disk records the path of the file it was taken from.
+ * If its entry now names another file, the guard does not apply to that file.
+ * An older version could leave such a guard, because it dropped entries and
+ * created them again while it ran. */
 static void test_a_guard_on_disk_names_its_file(void)
 {
     char path[512];
@@ -636,8 +655,8 @@ static void test_a_guard_on_disk_names_its_file(void)
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
-    /* The positions as the other version left them: the entry is a file at
-     * another name now. */
+    /* Rewrites the positions as the older version would leave them, with the
+     * entry at another name. */
     const char *p = slurp(path);
     CHECK(p != nullptr && strstr(p, a) != nullptr);
     if (p && strstr(p, a)) {
@@ -660,10 +679,10 @@ static void test_a_guard_on_disk_names_its_file(void)
     scratch_done(path);
 }
 
-/* The guards go from disk before the positions that no longer need them are
- * written: a guard left behind disowns the next file handed its number at
- * the next start. When the guards cannot be written, the old ones are taken
- * away all the same. */
+/* Checks that an unused guard is removed from disk even when the guards
+ * cannot be written. Guards are removed before the positions that no longer
+ * need them are written. A guard left behind would disown, at the next start,
+ * the next file that gets its inode number. */
 static void test_a_guard_that_cannot_be_written_is_not_left_behind(void)
 {
     char path[512];
@@ -688,12 +707,12 @@ static void test_a_guard_that_cannot_be_written_is_not_left_behind(void)
     snprintf(guards, sizeof(guards), "%s.guards", path);
     snprintf(tmp, sizeof(tmp), "%s.tmp", guards);
     CHECK(access(guards, F_OK) == 0);
-    CHECK(mkdir(tmp, 0o700) == 0); /* the guards cannot be written */
+    CHECK(mkdir(tmp, 0o700) == 0); /* makes the guards write fail */
     checkpoint_forget(cp, st.st_dev, st.st_ino, 0);
     update_at(cp, a, st.st_dev, st.st_ino, 4);
     (void)checkpoint_flush(cp);
     if (access(guards, F_OK) == 0) {
-        /* There, it holds no guard: the magic line alone. */
+        /* If the guards file is still there, it holds only the magic line. */
         const char *g  = slurp(guards);
         const char *nl = g ? strchr(g, '\n') : nullptr;
         CHECK(nl != nullptr && nl[1] == '\0');
@@ -704,12 +723,14 @@ static void test_a_guard_that_cannot_be_written_is_not_left_behind(void)
     scratch_done(path);
 }
 
-/* A disk that comes back under another device number, with a file on it that
- * rotated while the agent was down: the birth says the rotated file is the
- * one recorded, whatever the device is called now, and the collector follows
- * it there -- position and mark alike -- under the device's new number.
- * Dropped, the position read the rotated file again from its first byte, and
- * the mark shipped the whole of a file the rules discarded. */
+/* Checks that checkpoint_gc() follows a rotation on a device with a new
+ * number. The disk comes back with another device number, and a file on it
+ * rotated while the agent was down. The birth time shows that the rotated file
+ * is the recorded one, regardless of the device number. checkpoint_gc()
+ * moves both the position and the mark to the rotated file, under the
+ * device's new number. If the entries were dropped, the rotated file would be
+ * read again from its first byte, and the marked file would be sent in full
+ * although the rules discard it. */
 static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
 {
     char path[512];
@@ -738,7 +759,8 @@ static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
     }
     uint64_t born = path_birth_ns(current), born_m = path_birth_ns(marked);
     if (born == 0 || born_m == 0) {
-        /* Without births another device is another file: nothing to follow. */
+        /* Without birth times, a file on another device is another file, so
+         * there is nothing to follow. */
         unlink(current);
         unlink(marked);
         rmdir(dir);
@@ -760,7 +782,8 @@ static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
-    /* Down: both rotate, and new files take the names. */
+    /* While the agent is down, both files rotate and new files take their
+     * names. */
     CHECK(rename(current, rotated) == 0);
     CHECK(rename(marked, marked_rotated) == 0);
     f = fopen(current, "w");
@@ -779,7 +802,8 @@ static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, rotated, &off));
     CHECK_U64(off, 4);
     CHECK(checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, born_m, marked_rotated));
-    /* Written back under the number the device goes by now. */
+    /* The entries are written back under the device's new number. */
+
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
     cp = checkpoint_open(path);
@@ -798,11 +822,11 @@ static void test_gc_follows_a_rotation_on_a_renumbered_device(void)
     scratch_done(path);
 }
 
-/* A disk that comes back under another device number: its files are the ones
- * the positions were taken from, which their births say, and the positions
- * answer for them, survive the collector, and are written back under the
- * number the device goes by now. Without a birth to say so, another device
- * is another file. */
+/* Checks that positions survive a disk that comes back with another device
+ * number. The birth times show that its files are the ones the positions were
+ * taken from. So the positions apply to them, checkpoint_gc() keeps them, and
+ * they are written back under the device's new number. Without a birth time,
+ * a file on another device is another file. */
 static void test_a_renumbered_device_keeps_its_positions(void)
 {
     char path[512];
@@ -815,8 +839,9 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     CHECK(stat(log, &st) == 0);
     uint64_t born = path_birth_ns(log);
     CHECK(born != 0);
-    /* And one recorded before births were: under another device number the
-     * number and the name are all it has, and they are not enough. */
+    /* Also records a file without a birth time. On another device number,
+     * only its inode number and name are left, and they are not enough to
+     * match it. */
     char unborn[] = "/tmp/logagent-test-cp-log-XXXXXX";
     fd            = mkstemp(unborn);
     CHECK(fd >= 0);
@@ -834,7 +859,7 @@ static void test_a_renumbered_device_keeps_its_positions(void)
         checkpoint_update(cp, s);
         source_release(s);
     }
-    update_at(cp, PATH_A, 64, 100, 77); /* no birth on record */
+    update_at(cp, PATH_A, 64, 100, 77); /* recorded without a birth time */
     update_at(cp, unborn, ust.st_dev + 7, ust.st_ino, 99);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
@@ -854,8 +879,9 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK(!checkpoint_birth_confirmed(cp, 64, 100, 0));
 
-    /* The collector finds the file where it was, under the device's new
-     * number, and keeps its position; PATH_A names nothing and goes. */
+    /* checkpoint_gc() finds the file at its path, under the device's new
+     * number, and keeps its position. PATH_A names no existing file, so its
+     * entry is dropped. */
     checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
     CHECK_U64(off, 4096);
@@ -875,15 +901,7 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     scratch_done(path);
 }
 
-/* A rotation the filesystem did not keep: the positions were written after
- * the kubelet renamed 0.log to 0.log.<stamp>, and a power cut took the
- * rename back -- a filesystem that does not put a rename in one directory
- * on disk before a write in another, or the two directories on two
- * filesystems. The file is at its old name again, with the number and birth
- * its entry names, and the collector follows it there. Dropped, the file
- * was read again from its first byte. Another file at that name is not
- * this one. */
-/* `text` gzipped into `path`, as the kubelet compresses a rotation. */
+/* Writes `text` gzipped to `path`, as the kubelet compresses a rotated log. */
 static void write_gz(const char *path, const char *text)
 {
     gzip_ctx *ctx = gzip_new();
@@ -910,21 +928,23 @@ static bool held_always(void *ud, dev_t dev, ino_t ino, uint64_t birth)
     return true;
 }
 
-/* The entries the positions hold, as the gauge says them. */
+/* Returns the number of entries, as the logagent_checkpoint_positions gauge
+ * reports it. */
 static uint64_t unlabelled_entries(checkpoint *cp)
 {
     checkpoint_sample_gauges(cp);
     return unlabelled("logagent_checkpoint_positions", METRIC_GAUGE);
 }
 
-/* A rotated log read part of the way, then compressed by the kubelet at the
- * next rotation and deleted, while the agent was down or had let go of it:
- * its position follows it into the copy whose bytes before the guard are the
- * ones read -- not into the copy of another rotation beside it -- and stays
- * where it was, in what the copy decodes to. A copy that holds nothing past
- * the position is not followed: the file was read to its end, and its
- * position was kept as evidence of that. With no copy at all the position
- * goes. */
+/* Checks that checkpoint_gc() moves the position of a deleted file to its
+ * compressed copy. A rotated log was read part of the way. Then the kubelet
+ * compressed it at the next rotation and deleted it, while the agent was down
+ * or had closed the file. The position moves to the copy whose bytes before
+ * the guard match the bytes read, not to the copy of another rotation beside
+ * it. The offset stays the same and applies to the decompressed content. A
+ * copy that holds nothing past the position does not get the entry, because
+ * the file was read to its end and the position only recorded that. Without
+ * any copy, the position is dropped. */
 static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
 {
     static const char TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
@@ -961,7 +981,8 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
         CHECK_U64(checkpoint_flush(cp), 0);
         checkpoint_close(cp);
 
-        /* The kubelet: the copy, then the plain file deleted. */
+        /* Acts as the kubelet: writes the compressed copy, then deletes the
+         * plain file. */
         write_gz(decoy, OTHER);
         write_gz(gz, round == 1 ? "2026-12-12T16:01:03.000000001Z stdout F {" : TEXT);
         if (round == 2)
@@ -981,7 +1002,7 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
             CHECK(checkpoint_lookup_rotated(cp, gst.st_dev, gst.st_ino, path_birth_ns(gz), gz,
                                             &off));
             CHECK_U64(off, half);
-            /* Written down so, and found so by the next start. */
+            /* After a flush, the next start finds the same position. */
             CHECK_U64(checkpoint_flush(cp), 0);
             checkpoint_close(cp);
             cp = checkpoint_open(path);
@@ -993,7 +1014,8 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
                                             &off));
             CHECK_U64(off, half);
         } else {
-            /* Round 1: a copy as long as the position at most. Round 2: none. */
+            /* Round 1: the copy is no longer than the position. Round 2: there
+             * is no copy. */
             CHECK(!have_gz || !checkpoint_lookup_rotated(cp, gst.st_dev, gst.st_ino,
                                                          path_birth_ns(gz), gz, &off));
             CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
@@ -1009,8 +1031,8 @@ static void test_gc_follows_a_gone_file_into_its_compressed_copy(void)
     rmdir(dir);
 }
 
-/* An entry for `log`, read as far as `at` of `text`, with the guard a
- * reading takes there. */
+/* Records an entry for `log` as if it were read up to offset `at` of `text`,
+ * with the guard a read takes at that offset. */
 static void read_as_far_as(checkpoint *cp, const char *log, const struct stat *st,
                            const char *text, uint64_t at)
 {
@@ -1025,7 +1047,7 @@ static void read_as_far_as(checkpoint *cp, const char *log, const struct stat *s
     source_release(s);
 }
 
-/* Whether the file at `path` has a mark. */
+/* Returns whether the file at `path` has a skip mark. */
 static bool has_mark(const checkpoint *cp, const char *path)
 {
     struct stat st;
@@ -1033,8 +1055,8 @@ static bool has_mark(const checkpoint *cp, const char *path)
            checkpoint_skipped_rotated(cp, st.st_dev, st.st_ino, path_birth_ns(path), path);
 }
 
-/* Where the position on the file at `path` says its reading goes on, or
- * UINT64_MAX when it has none. */
+/* Returns the offset of the position for the file at `path`, or UINT64_MAX
+ * if the file has no position. */
 static uint64_t owed_from(const checkpoint *cp, const char *path)
 {
     struct stat st;
@@ -1045,24 +1067,27 @@ static uint64_t owed_from(const checkpoint *cp, const char *path)
     return off;
 }
 
-/* Their lines stamped with the moment a case writes them, by
- * fresh_copy_texts(): a line is written after the file it is in was made,
- * and a copy whose line at a guard says otherwise is not that file's. */
+/* File contents for the copy tests. fresh_copy_texts() sets each line's
+ * timestamp to the time a test writes them. A line is always written after
+ * its file was created, so a copy whose line at a guard is older than that is
+ * not the file's copy. */
 static char COPY_TEXT[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
                           "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n";
-/* A rotation that began as that one did, and went on. */
+/* A rotation that starts like COPY_TEXT and has one more line. */
 static char COPY_LONGER[] = "2026-12-12T16:01:03.000000001Z stdout F {\"seq\":153880}\n"
                             "2026-12-12T16:01:03.000000002Z stdout F {\"seq\":153881}\n"
                             "2026-12-12T16:01:03.000000003Z stdout F {\"seq\":153882}\n";
 
-/* Every line's stamp in `text` made `stamp`, but for its last digit. */
+/* Sets the timestamp of every line in `text` to `stamp`. The last digit of
+ * each timestamp is kept. */
 static void stamp_lines(char *text, const char *stamp)
 {
     for (char *line = text; *line; line = strchr(line, '\n') + 1)
         memcpy(line, stamp, 28);
 }
 
-/* COPY_TEXT and COPY_LONGER stamped now, alike as far as the first goes. */
+/* Stamps COPY_TEXT and COPY_LONGER with the current time. They stay identical
+ * up to the length of COPY_TEXT. */
 static void fresh_copy_texts(void)
 {
     struct timespec now;
@@ -1076,14 +1101,17 @@ static void fresh_copy_texts(void)
     stamp_lines(COPY_LONGER, stamp);
 }
 
-/* A file read to its end, then compressed by the kubelet and removed: its
- * entry follows it into the copy as a mark, which says of the copy, for as
- * long as it is on the node, that it was read -- what a start goes by, for
- * which a copy no entry names is one nobody read. Found by the rotated name
- * the entry had; or, for an entry at the log's own name, by its guard among
- * the copies, the one that ends where the position is and none that goes on
- * past it; and by the watcher's own asking about a file it read through its
- * descriptor. */
+/* Checks that a file read to its end leaves a skip mark on its compressed
+ * copy. After the kubelet compresses and removes the file, its entry moves to
+ * the copy as a mark. The mark records that the copy was read, for as long as
+ * the copy is on the node. A start needs it, because a start treats a copy
+ * with no entry as never read. Each round finds the copy in another way:
+ *   0: by the rotated name in the entry.
+ *   1: for an entry at the log's own name, by its guard among the copies.
+ *      The copy that ends at the position is taken, not one that goes on
+ *      past it.
+ *   2: through checkpoint_leave_to_copy(), which the watcher calls for a file
+ *      it read through its descriptor. */
 static void test_a_file_read_to_its_end_marks_its_copy(void)
 {
     uint64_t len = sizeof(COPY_TEXT) - 1;
@@ -1109,7 +1137,7 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
             cp = nullptr;
         }
 
-        /* The kubelet: the copies, then the file removed. */
+        /* Acts as the kubelet: writes the copies, then removes the file. */
         size_t decoys = round == 1 ? sizeof(decoy) / sizeof(decoy[0]) : 0;
         for (size_t i = 0; i < decoys; i++) {
             snprintf(decoy[i], sizeof(decoy[i]), "%s/5.log.20261212-15%02zu00.gz", dir, i);
@@ -1133,12 +1161,12 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
             CHECK(!has_mark(cp, decoy[i]));
             CHECK_U64(owed_from(cp, decoy[i]), UINT64_MAX);
         }
-        /* Nothing a scan has to look at copies for. */
+        /* No entry needs a scan to look at compressed copies. */
         CHECK(!checkpoint_names_compressed(cp));
         CHECK_U64(unlabelled_entries(cp), 1);
 
-        /* Written down so, found so by the next start, and left as it is by
-         * that start's look at the copy. */
+        /* After a flush, the next start finds the same mark, and
+         * checkpoint_copy_found() leaves it unchanged. */
         CHECK_U64(checkpoint_flush(cp), 0);
         checkpoint_close(cp);
         cp = checkpoint_open(path);
@@ -1152,7 +1180,7 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
         CHECK(has_mark(cp, gz));
         CHECK(!checkpoint_names_compressed(cp));
 
-        /* And gone with the copy. */
+        /* The mark is dropped when the copy is removed. */
         unlink(gz);
         checkpoint_gc(cp, nullptr);
         CHECK_U64(unlabelled_entries(cp), 0);
@@ -1164,13 +1192,14 @@ static void test_a_file_read_to_its_end_marks_its_copy(void)
     }
 }
 
-/* A mark follows its file into the copy as well: nothing was wanted of the
- * file, and nothing is of what the kubelet made of it. At the rotated name
- * it was last seen at, that is. At the log's own name the mark goes with the
- * file: nothing says which copy is its file's -- or a guard does, from a
- * reading before the rules turned the file away, and then the copy holds
- * what was written to it since, which is for the start that finds it and
- * its rules to say. */
+/* Checks that a skip mark moves to the compressed copy only from a rotated
+ * name. Nothing in the file was delivered, so nothing in its copy is either.
+ * This works only when the mark is at the rotated name the file last had. A
+ * mark at the log's own name is dropped with the file, because nothing shows
+ * which copy belongs to the file. A guard from a read before the rules
+ * rejected the file could show it (round 2). But the copy then also holds the
+ * lines written since, and the start that finds the copy decides about those
+ * with its own rules. */
 static void test_a_mark_follows_its_file_into_the_copy(void)
 {
     for (int round = 0; round < 3; round++) {
@@ -1208,13 +1237,15 @@ static void test_a_mark_follows_its_file_into_the_copy(void)
     }
 }
 
-/* Lines of one length that end alike: the guard's thirty-two bytes are the
- * same at the same offset in every rotation of the container. */
+/* The tail of every line in the "alike" tests. All lines have the same length
+ * and end the same way, so the guard's 32 bytes are the same at the same
+ * offset in every rotation of the container. */
 #define ALIKE " stdout F GET /healthz 200 from the kubelet probe\n"
 
-/* "<time>" ALIKE three times, the first two lines at `first` and the
- * third, the one a guard taken at the second's end does not reach, a second
- * later; times in nanoseconds on the wall clock. */
+/* Writes three lines of "<time>" ALIKE to `out`. The first line is stamped
+ * `first`, the second `second`, and the third one second after `second`. A
+ * guard taken at the end of the second line does not reach the third. Times
+ * are wall-clock nanoseconds. */
 static void alike_text(char *out, size_t cap, uint64_t first, uint64_t second)
 {
     size_t         at      = 0;
@@ -1229,8 +1260,9 @@ static void alike_text(char *out, size_t cap, uint64_t first, uint64_t second)
     }
 }
 
-/* The guards file beside the positions at `path` as the format before the
- * one with each guard's time wrote it: the file's time is every guard's. */
+/* Rewrites the guards file beside the positions at `path` in format 2, which
+ * has no time per guard. Format 2 uses the file's modification time for every
+ * guard, so this function sets that time to `written`. */
 static void guards_as_format_2(const char *path, uint64_t written)
 {
     char guards[600];
@@ -1271,39 +1303,42 @@ static void guards_as_format_2(const char *path, uint64_t written)
     CHECK(utimensat(AT_FDCWD, guards, when, 0) == 0);
 }
 
-/* Thirty-two bytes can be the same in two files at one offset. A copy that
- * holds them where the guard does, but whose line there was written after
- * the guard was taken, is a later rotation and not the file; one whose line
- * there was written before the file was made is an earlier one. The
- * position follows into neither, and the copy is left for a start to read
- * whole. Whether the guard was taken by this run or loaded: the guards file
- * says when each was taken, however much later the file was written -- and
- * one written by the version before, which did not say, is taken at the
- * file's time. A copy whose line was written in between is the file, as it
- * was; and the copy at the file's own rotated name is its copy whatever its
- * lines say. */
+/* Checks that a copy with the guard's bytes is not taken for the file when
+ * its line times do not fit. Two files can have the same 32 bytes at the same
+ * offset. A copy with the guard's bytes at the guard's offset is a later
+ * rotation, not the file, if its line there was written after the guard was
+ * taken. It is an earlier rotation if that line was written before the file
+ * was created. The position moves to neither copy, and a start reads the copy
+ * in full. This holds whether this run took the guard or loaded it. The
+ * guards file records when each guard was taken, however much later the
+ * guards file itself was written. A guards file in format 2 has no such
+ * times, so its guards count as taken at the file's modification time. A copy
+ * whose line was written between those times is the file. The copy at the
+ * file's own rotated name is always its copy, regardless of its lines. */
 static void test_a_later_copy_ending_alike_is_not_the_file(void)
 {
     static const char OWN[] = "2026-12-12T16:01:03.000000001Z" ALIKE
                               "2026-12-12T16:01:04.000000001Z" ALIKE;
     uint64_t          day;
     CHECK(rfc3339_parse("2026-12-12T16:01:03Z", 20, &day));
-    /* The guards file written an hour after the guard was taken. */
+    /* The guards file is written an hour after the guard was taken. */
     const uint64_t SEC = 1000000000ull, now = now_real_ns(), written = now + 3600 * SEC;
-    /* What the line a guard ends in says of when it was written, in a
-     * copy: from the moment the guard was taken, or the guards file of
-     * the version before written. */
+    /* The time of the copy's line at the guard is set relative to one of two
+     * moments: when the guard was taken (TAKEN), or when the format 2 guards
+     * file was written (WRITTEN_2). */
     enum { TAKEN, WRITTEN_2 };
     static constexpr int64_t YEAR_MS = 365ll * 24 * 3600 * 1000;
     static const struct {
-        int64_t at_ms; /* after the moment, or before it */
+        int64_t at_ms; /* offset from `from`, negative for before it */
+
         int     from;
-        int     loaded; /* 0: this run's guard; 2 or 3: that guards format's */
+        int     loaded; /* 0: taken by this run. 2, 3: loaded in that format */
         bool    exact, follows;
     } ROUNDS[] = {
         { YEAR_MS, TAKEN, 0, false, false },
         { 0, TAKEN, 0, false, true },
-        /* A day before the file was made: it was, as the guard was taken. */
+        /* A day before the guard was taken. The file was created at about
+         * that moment, so the line is older than the file. */
         { -YEAR_MS / 365, TAKEN, 0, false, false },
         { 5 * 60 * 1000, TAKEN, 3, false, false },
         { 500, TAKEN, 3, false, true },
@@ -1366,11 +1401,13 @@ static void test_a_later_copy_ending_alike_is_not_the_file(void)
     }
 }
 
-/* A file at the log's own name whose rotation was compressed while no
- * agent ran, beside the copy of an earlier rotation read to its end, both
- * ending alike: the earlier copy's lines were written before the file was
- * made, and it is not the file's, in whichever order the directory lists
- * the two. It stays a mark; the file's copy is read from the position. */
+/* Checks that an earlier copy with the same tail is not taken for the file. A
+ * file at the log's own name was rotated and compressed while no agent ran.
+ * Beside it is the copy of an earlier rotation that was read to its end, and
+ * both end with the same bytes. The earlier copy's lines were written before
+ * the file was created, so it is not the file's copy, in either order of the
+ * directory listing. The earlier copy keeps its mark, and the file's
+ * copy is read from the position. */
 static void test_an_earlier_copy_ending_alike_is_not_the_file(void)
 {
     uint64_t earlier;
@@ -1393,7 +1430,7 @@ static void test_an_earlier_copy_ending_alike_is_not_the_file(void)
         CHECK(cp != nullptr);
         if (!cp)
             return;
-        /* The earlier rotation read to its end, compressed and marked. */
+        /* The earlier rotation is read to its end, compressed and marked. */
         write_file(old, old_text);
         struct stat st;
         CHECK(stat(old, &st) == 0);
@@ -1424,10 +1461,11 @@ static void test_an_earlier_copy_ending_alike_is_not_the_file(void)
     }
 }
 
-/* A rotation whose own copy is gone does not take a later one that its own
- * entry names: that copy is its file's by its name, whatever bytes it has
- * in common with the gone one's, and is read from that entry's position.
- * The gone one's are counted gone. */
+/* Checks that a rotation without a copy does not take a later copy that
+ * another entry names. That copy belongs to the entry that names it, even if
+ * it shares bytes with the gone file, and it is read from that entry's
+ * position. The gone rotation's entry is dropped. That file was read to its
+ * end, so logagent_files_gone_undelivered_total does not change. */
 static void test_a_copy_named_by_its_entry_is_not_taken_by_another(void)
 {
     static const char ONE[] = "2026-12-12T16:01:03.000000001Z" ALIKE
@@ -1454,7 +1492,7 @@ static void test_a_copy_named_by_its_entry_is_not_taken_by_another(void)
     uint64_t line = (sizeof(ONE) - 1) / 2;
     read_as_far_as(cp, one, &st1, ONE, 2 * line);
     read_as_far_as(cp, two, &st2, TWO, line);
-    /* Both rotations' files gone; the first's copy as well. */
+    /* Both rotated files are deleted. Only the second has a compressed copy. */
     write_gz(gz, TWO);
     unlink(one);
     unlink(two);
@@ -1471,9 +1509,10 @@ static void test_a_copy_named_by_its_entry_is_not_taken_by_another(void)
     scratch_done(path);
 }
 
-/* A stop that still owes follows its file into the copy as the stop it
- * is, whether or not anything was written to the file after the rules
- * stopped it: what it owes was read before they did, and is in the copy. */
+/* Checks that a stop with bytes not yet delivered moves to the compressed
+ * copy as a stop. This holds whether or not lines were written to the file
+ * after the rules stopped it. The pending bytes were read before the stop,
+ * and the copy holds them. */
 static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
 {
     fresh_copy_texts();
@@ -1518,10 +1557,12 @@ static void test_a_stop_that_owes_is_no_copy_read_to_its_end(void)
     }
 }
 
-/* A stop is made by a decision, which may come before any position of its
- * file was written: it takes the guard of the reading then, and its file's
- * copy is told by it. With nothing read to take one from, the stop goes
- * with the file. */
+/* Checks that a stop takes the source's guard, so that its copy can be found.
+ * A stop is recorded when the rules change, which can happen before any
+ * position for the file was written. checkpoint_take_guard() then gives it the
+ * source's guard, and checkpoint_gc() finds the file's copy by that guard. If
+ * nothing was read, there is no guard, and the stop is dropped with the
+ * file. */
 static void test_a_stop_takes_the_guard_its_copy_is_told_by(void)
 {
     fresh_copy_texts();
@@ -1551,12 +1592,12 @@ static void test_a_stop_takes_the_guard_its_copy_is_told_by(void)
                 s->guard_len = SOURCE_GUARD;
             }
             checkpoint_take_guard(cp, s);
-            /* Once: the entry keeps the guard it has. */
+            /* A second call does not replace the guard the entry has. */
             s->read_offset = half;
             checkpoint_take_guard(cp, s);
             source_release(s);
         }
-        /* The file went on after the stop, rotated, and was compressed. */
+        /* The file grew after the stop, then rotated and was compressed. */
         write_gz(gz, COPY_LONGER);
         unlink(log);
 
@@ -1579,18 +1620,21 @@ static void test_a_stop_takes_the_guard_its_copy_is_told_by(void)
     }
 }
 
-/* What the first look of a start makes of a compressed copy no entry names.
- * Where the positions it loaded record copies, nobody read it: it is
- * entered at its first byte. So it is where they could not be loaded, which
- * is a replay. Where they do not record copies -- none yet, or an older
- * version's -- it may have been read, and is marked: what this start writes
- * does record them, and the start after would otherwise read it. Not while
- * its file is still beside it, not a copy that has an entry, and nothing
- * that is no copy. */
+/* Checks what checkpoint_copy_found() does at a start with a compressed copy
+ * that no entry names. If the loaded positions record copies, the copy was
+ * never read, so it is entered at its first byte. The same happens if the
+ * positions could not be loaded, which means a replay. If the positions do
+ * not record copies, because there are none yet or an older version wrote
+ * them, the copy may have been read, so it is marked. The positions this
+ * start writes do record copies, so without the mark the next start would
+ * read the copy. Nothing is entered while the copy's plain file is still
+ * beside it, for a copy that has an entry, or for a file that is not a
+ * copy. */
+
 static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
 {
     static const struct {
-        const char *positions; /* as the start finds them; nullptr for none */
+        const char *positions; /* positions file a start loads, or nullptr */
         bool        records, read;
     } CASES[] = {
         { nullptr, false, false },
@@ -1622,7 +1666,8 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
         CHECK(checkpoint_records_copies(cp) == CASES[k].records);
         checkpoint_gc(cp, nullptr);
 
-        /* The kubelet has named the copy and not yet removed the file. */
+        /* The kubelet has created the copy but not yet removed the plain
+         * file. */
         write_file(plain, COPY_TEXT);
         checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
         CHECK_U64(unlabelled_entries(cp), 0);
@@ -1636,15 +1681,16 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
         CHECK_U64(owed_from(cp, gz), CASES[k].read ? 0 : UINT64_MAX);
         CHECK(checkpoint_names_compressed(cp) == CASES[k].read);
         if (CASES[k].read) {
-            /* Read some way: the entry it has is the one that says. */
+            /* Once the copy has an entry, checkpoint_copy_found() keeps that
+             * entry's offset. */
             checkpoint_place(cp, gst.st_dev, gst.st_ino, born, 7, gz);
             checkpoint_copy_found(cp, gst.st_dev, gst.st_ino, born, gz);
             CHECK_U64(owed_from(cp, gz), 7);
         }
 
-        /* Whatever this start found, what it writes records copies: at the
-         * start after, a copy no entry names is one nobody read, and the
-         * one judged here is as it was left. */
+        /* The positions this start writes record copies, in every case.
+         * At the next start, a copy that no entry names was never read, and
+         * the copy handled here keeps the entry it was given. */
         CHECK_U64(checkpoint_flush(cp), 0);
         checkpoint_close(cp);
         cp = checkpoint_open(path);
@@ -1671,10 +1717,11 @@ static void test_a_copy_no_entry_names_is_judged_at_a_start(void)
     }
 }
 
-/* What a positions file says of itself after its format's number: a word
- * among others, whole, and only of a format that has it. A version that
- * does not know a word reads the number, which is what this one writes
- * first. */
+/* Checks how the words after the format number in the first line are read.
+ * "copies" counts only as a whole word, anywhere among other words, and only
+ * in format 2. A version that does not recognize a word reads only the
+ * number, so this version writes the number first. A new file starts with
+ * "logagent-positions 2 copies". */
 static void test_the_format_line_says_what_the_file_records(void)
 {
     static const struct {
@@ -1722,13 +1769,16 @@ static void test_the_format_line_says_what_the_file_records(void)
     scratch_done(path);
 }
 
-/* A mark on a copy says that nothing was wanted of it when the mark was
- * made. A position whose file went into that copy with bytes not delivered
- * says what is: the mark takes what the position holds, the position's own
- * entry goes, and nothing is counted as gone with the file. A position that
- * owes nothing leaves the mark as it is. At a start's collection, and when
- * the watcher asks about a file it read through its descriptor, which is
- * told that the bytes are in the copy. */
+/* Checks that a mark on a copy is replaced by a position with bytes not yet
+ * delivered. A mark on a copy means that nothing in it was wanted when the
+ * mark was made. If the copy holds a file whose position still has bytes to
+ * deliver, the position is more recent. The copy's entry takes the position's
+ * offset, the position's own entry is dropped, and nothing is counted as gone
+ * with the file. A position with nothing left to deliver leaves the mark
+ * unchanged. This happens in checkpoint_gc() at a start (rounds 0 and 1), and
+ * in checkpoint_leave_to_copy() (round 2), which the watcher calls for a file
+ * it read through its descriptor. That call returns true, meaning the bytes
+ * are in the copy. */
 static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
 {
     fresh_copy_texts();
@@ -1775,7 +1825,7 @@ static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
             CHECK_U64(unlabelled("logagent_files_gone_undelivered_total", METRIC_COUNTER), gone);
             if (look == 1)
                 break;
-            /* And written so. */
+            /* The result survives a flush and a restart. */
             CHECK_U64(checkpoint_flush(cp), 0);
             checkpoint_close(cp);
             cp = checkpoint_open(path);
@@ -1791,8 +1841,9 @@ static void test_a_mark_on_a_copy_gives_way_to_what_is_owed(void)
     }
 }
 
-/* A file the agent still reads through its descriptor is not gone, whatever
- * its names: its entry is the reading's to move and to drop. */
+/* Checks that checkpoint_gc() leaves the entry of a held file alone. A file
+ * the agent still reads through its descriptor is not gone, even if it has no
+ * name left. The reader moves or drops its entry. */
 static void test_gc_leaves_a_held_file_alone(void)
 {
     char dir[] = "/tmp/logagent-test-cp-held-XXXXXX";
@@ -1824,8 +1875,8 @@ static void test_gc_leaves_a_held_file_alone(void)
     rmdir(dir);
 }
 
-/* What the agent reads under a number: the file born then, and no other
- * that had the number before it. */
+/* The file the agent reads under an inode number: the file with this birth
+ * time, and not an earlier file that had the same number. */
 typedef struct {
     dev_t    dev;
     ino_t    ino;
@@ -1838,12 +1889,13 @@ static bool held_if_born_then(void *ud, dev_t dev, ino_t ino, uint64_t birth)
     return r->dev == dev && r->ino == ino && (!r->birth || !birth || r->birth == birth);
 }
 
-/* A freed number goes to the next file made, and at a log that is rotated
- * every few seconds that is the next 0.log. The entry of the file that had
- * the number before is not held by the reading of the one that has it now:
- * held by it, one such entry is kept at every collection that finds the
- * number being read, and the positions grow by them for as long as the
- * agent runs. */
+/* Checks that checkpoint_gc() drops the entries of earlier files with the
+ * inode number of a file being read. A freed inode number goes to the next
+ * file created, and for a log rotated every few seconds that is the next
+ * 0.log. Reading the current file does not hold the entries of earlier files
+ * with its number. Otherwise every checkpoint_gc() that finds the number in
+ * use would keep one more such entry, and the positions would grow for as
+ * long as the agent runs. */
 static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
 {
     char dir[] = "/tmp/logagent-test-cp-number-XXXXXX";
@@ -1865,8 +1917,8 @@ static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    /* Three files had the number before, a minute apart, each read to its
-     * end and gone; and the one there now is being read. */
+    /* Three earlier files had the number, a minute apart. Each was read to its
+     * end and is gone. The file there now is being read. */
     static const uint64_t MINUTE = UINT64_C(60000000000);
     for (unsigned i = 3; i >= 1; i--)
         checkpoint_place(cp, st.st_dev, st.st_ino, born - i * MINUTE, 4096 * i, log);
@@ -1883,8 +1935,8 @@ static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
     CHECK_U64(off, 10);
     CHECK_U64(unlabelled_entries(cp), 1);
 
-    /* A file read through its descriptor after its last name went is held
-     * as before: by its number and its birth. */
+    /* A file read through its descriptor after its last name is gone is still
+     * held, matched by its inode number and birth time. */
     unlink(log);
     checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
@@ -1896,7 +1948,8 @@ static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
     rmdir(dir);
 }
 
-/* The offset `path`'s entry has, or UINT64_MAX when it has none. */
+/* Returns the offset of the position for `path`, or UINT64_MAX if it has
+ * none. */
 static uint64_t entry_offset(const checkpoint *cp, const char *path)
 {
     struct stat st;
@@ -1906,13 +1959,15 @@ static uint64_t entry_offset(const checkpoint *cp, const char *path)
     return off;
 }
 
-/* Copies a container wrote after a copy that still owes, which no entry
- * names, are entered at their first byte: later in the instance by their
- * stamps, and of any later instance. Earlier copies, plain files, another
- * container's, a copy with an entry of its own and one whose file is still
- * beside it -- the kubelet between naming the copy and removing the file,
- * which is read as it is -- are left as they are; a copy read to its end,
- * or one the rules stopped, enters nothing. */
+/* Checks that checkpoint_owe_later_copies() enters later copies at their
+ * first byte. These are the copies of a container that no entry names and
+ * that were written after a copy with bytes not yet delivered. Later means a
+ * later stamp in the same instance, or any later instance. These are left
+ * unchanged: earlier copies, plain files, another container's copies, a copy
+ * with its own entry, and a copy whose plain file is still beside it. The
+ * last case is the kubelet between creating the copy and removing the file,
+ * and the plain file is read as usual. A copy read to its end (round 1), or
+ * one the rules stopped (round 2), enters nothing. */
 static void test_later_copies_are_owed_from_their_first_byte(void)
 {
     for (int round = 0; round < 3; round++) {
@@ -1958,7 +2013,8 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
             checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(owing),
                              round == 0 ? 10 : len, owing);
         }
-        /* Read to its end: an entry of its own, which owes nothing. */
+        /* A copy read to its end has its own entry, with nothing left to
+         * deliver. */
         CHECK(stat(known, &st) == 0);
         checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(known), len, known);
 
@@ -1975,13 +2031,14 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
         CHECK_U64(entry_offset(cp, half), UINT64_MAX);
         CHECK_U64(entry_offset(cp, half_plain), UINT64_MAX);
 
-        /* Again: nothing more, and what was entered is where it was. */
+        /* A second call enters nothing more and leaves the entries
+         * unchanged. */
         checkpoint_owe_later_copies(cp);
         CHECK_U64(entry_offset(cp, later), owes ? 0 : UINT64_MAX);
         CHECK(checkpoint_flush(cp) == 0);
         checkpoint_close(cp);
 
-        /* Written down: a start after this one finds them entered. */
+        /* After a flush, the next start finds the same entries. */
         cp = checkpoint_open(path);
         CHECK(cp != nullptr);
         if (cp) {
@@ -2001,11 +2058,12 @@ static void test_later_copies_are_owed_from_their_first_byte(void)
     }
 }
 
-/* Where births are not known, a file can have the number a gone one had,
- * and a copy is no other name of a log: a position at the log's own name
- * is not the copy's that has its number, nor follows it there; and a copy's
- * entry is not taken back to the log's own name when the live file there
- * has its number. */
+/* Checks that a compressed copy is never taken for the log under another
+ * name. Without birth times, a file can get the inode number of a deleted
+ * file. A position at the log's own name does not apply to a copy with its
+ * number, and checkpoint_gc() does not move it there. A copy's entry is not
+ * moved back to the log's own name when the live file there has its
+ * number. */
 static void test_a_copy_is_never_the_log_renamed(void)
 {
     for (int round = 0; round < 3; round++) {
@@ -2022,7 +2080,7 @@ static void test_a_copy_is_never_the_log_renamed(void)
             return;
         struct stat st;
         if (round < 2) {
-            /* The log gone, and its number the copy's. */
+            /* The log is gone and the copy has its inode number. */
             write_gz(gz, COPY_TEXT);
             CHECK(stat(gz, &st) == 0);
             checkpoint_place(cp, st.st_dev, st.st_ino, 0, 10, log);
@@ -2033,7 +2091,7 @@ static void test_a_copy_is_never_the_log_renamed(void)
             CHECK_U64(owed_from(cp, gz), UINT64_MAX);
             CHECK(!has_mark(cp, gz));
         } else {
-            /* The copy gone, and its number the live log's. */
+            /* The copy is gone and the live log has its inode number. */
             write_file(log, COPY_TEXT);
             CHECK(stat(log, &st) == 0);
             checkpoint_skip(cp, st.st_dev, st.st_ino, 0, gz);
@@ -2049,6 +2107,15 @@ static void test_a_copy_is_never_the_log_renamed(void)
     }
 }
 
+/* Checks that checkpoint_gc() follows a rotation that the filesystem lost.
+ * The positions were written after the kubelet renamed 0.log to
+ * 0.log.<stamp>, and then a power cut undid the rename. This happens on a
+ * filesystem that does not write a rename in one directory to disk before a
+ * write in another, or when the two directories are on different
+ * filesystems. The file is at its old name again, with the inode number and
+ * birth time its entry names, and checkpoint_gc() moves the entry back to it.
+ * If the entry were dropped, the file would be read again from its first
+ * byte. A different file at the old name does not get the entry. */
 static void test_gc_follows_a_rotation_the_filesystem_lost(void)
 {
     char dir[] = "/tmp/logagent-test-cp-rot-XXXXXX";
@@ -2078,7 +2145,8 @@ static void test_gc_follows_a_rotation_the_filesystem_lost(void)
     if (f) {
         fprintf(f, "logagent-positions 2\n%llu %llu 10 %llu %s\n", (unsigned long long)st.st_dev,
                 (unsigned long long)st.st_ino, (unsigned long long)born, rotated);
-        /* 1.log's number, at a rotated name of 2.log: 1.log is not it. */
+        /* An entry with 1.log's inode number at a rotated name of 2.log.
+         * 1.log is not that file. */
         fprintf(f, "%llu %llu 7 %llu %s/2.log.20261212-000000\n", (unsigned long long)ost.st_dev,
                 (unsigned long long)ost.st_ino, (unsigned long long)path_birth_ns(other), dir);
         fclose(f);
@@ -2099,12 +2167,13 @@ static void test_gc_follows_a_rotation_the_filesystem_lost(void)
     scratch_done(path);
 }
 
-/* An entry recorded without a birth, met by the collector at its name with
- * its number: the file there is the one recorded, or a later one the
- * filesystem gave the freed number to, and nothing the collector sees says
- * which. It keeps the entry and does not vouch for it: the birth it would
- * take is whichever file's is there. Whoever reads the file and records a
- * position for it says what the file is. */
+/* Checks that checkpoint_gc() does not confirm the birth time of an entry
+ * recorded without one. checkpoint_gc() finds a file with the entry's name
+ * and inode number. It may be the recorded file, or a later file that got the
+ * freed number, and checkpoint_gc() cannot determine which. So it keeps the
+ * entry but does not confirm it, because the birth time it would store is
+ * that of the file that is there now. The birth time is confirmed when a
+ * reader records a position for the file. */
 static void test_gc_does_not_vouch_for_an_unknown_birth(void)
 {
     char path[512];
@@ -2143,9 +2212,10 @@ static void test_gc_does_not_vouch_for_an_unknown_birth(void)
     scratch_done(path);
 }
 
-/* A hold is for a file the table knows nothing of. One it does know -- a
- * position, a mark -- already says where the file starts, and is left as it
- * is: one line for the file, saying what it said. */
+/* Checks that checkpoint_hold() does not replace an existing entry. A hold is
+ * only for a file the table has no entry for. A position or a mark already
+ * sets where the file starts, so it stays unchanged, and the file keeps one
+ * line in the positions file. */
 static void test_a_hold_leaves_what_is_there(void)
 {
     char path[512];
@@ -2162,7 +2232,7 @@ static void test_a_hold_leaves_what_is_there(void)
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
-    CHECK_U64(line_count(slurp(path)), 4); /* the header and one line each */
+    CHECK_U64(line_count(slurp(path)), 4); /* format line and one line per file */
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
     if (!cp)
@@ -2182,11 +2252,15 @@ static uint64_t unlabelled(const char *name, metric_kind kind)
     return metric_get(metrics_series(metrics_define(name, kind, "", nullptr), nullptr));
 }
 
-/* What writing the positions costs and whether it is keeping up are said:
- * a write is counted when everything that had changed is on disk, the time
- * of every write is summed whether it succeeded or not, the positions held
- * are a gauge, and so is for how long a write has left something unwritten
- * -- from the first that did, and back to zero at the first that does not. */
+/* Checks the metrics for writing the positions:
+ * - logagent_checkpoint_writes_total counts a write once everything that
+ *   changed is on disk.
+ * - logagent_checkpoint_write_ms_total sums the time of every write,
+ *   successful or not.
+ * - logagent_checkpoint_positions is the number of entries.
+ * - logagent_checkpoint_stale_seconds is how long writes have left something
+ *   unwritten. It counts from the first write that did, and goes back to 0 at
+ *   the first write that does not. */
 static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
 {
     char path[512], tmp[540];
@@ -2199,8 +2273,8 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     if (!cp)
         return;
 
-    /* A first run writes its file, empty as it is; after that, nothing
-     * changed is nothing written. */
+    /* A first run writes its file even when it is empty. After that, a flush
+     * with no changes writes nothing. */
     CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 0);
     CHECK_U64(checkpoint_flush(cp), 0);
     struct stat st;
@@ -2215,16 +2289,16 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     update_at(cp, PATH_A, 64, 100, 4096);
     update_at(cp, PATH_B, 64, 101, 17);
     CHECK_U64(checkpoint_flush(cp), 0);
-    CHECK_U64(checkpoint_flush(cp), 0); /* and nothing since */
+    CHECK_U64(checkpoint_flush(cp), 0); /* no changes since the last flush */
     checkpoint_sample_gauges(cp);
     CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 2);
     CHECK_U64(unlabelled("logagent_checkpoint_positions", METRIC_GAUGE), 2);
     CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
 
-    /* The name the write goes to first is a pipe that nobody opens for
-     * eighty milliseconds: opening it waits that long, and a pipe cannot be
-     * synced, so the write fails. Its time is counted all the same -- by
-     * the kernel's clock, which the suite otherwise runs without. */
+    /* The temporary file is replaced by a pipe that no reader opens for 80
+     * ms. Opening it blocks that long, and a pipe cannot be synced, so the
+     * write fails. Its time is still counted. This part uses the real
+     * monotonic clock, while the rest of the suite uses the fake one. */
     mono_real();
     CHECK(mkfifo(tmp, 0o600) == 0);
     pid_t reader = fork();
@@ -2239,7 +2313,8 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     }
     CHECK(reader > 0);
     if (reader <= 0) {
-        /* Nobody will open the pipe, and a write to it would wait for ever. */
+        /* No process will open the pipe, so a write to it would block
+         * forever. */
         unlink(tmp);
         metrics_reset();
         checkpoint_close(cp);
@@ -2252,9 +2327,9 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     uint64_t took   = now_mono_ms() - began;
     int      status = 0;
     CHECK(waitpid(reader, &status, 0) == reader);
-    /* The writes before this one were on the stopped clock and took none of
-     * it: what is counted is this one's, as long as it was seen to take
-     * here, less the little either side of it. */
+    /* The earlier writes ran on the fake clock and added no time. So the
+     * counted time is this write's alone. It matches the time measured here,
+     * minus a little before and after the call. */
     uint64_t spent = unlabelled("logagent_checkpoint_write_ms_total", METRIC_COUNTER);
     CHECK(spent <= took && spent + 10 >= took);
     CHECK(took >= 20 && took < 60000);
@@ -2262,14 +2337,15 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     CHECK_U64(write_failures_in_all(), 1);
     unlink(tmp);
 
-    /* The next one writes what that one did not. */
+    /* The next flush writes what the failed one did not. */
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_sample_gauges(cp);
     CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 3);
     CHECK_U64(unlabelled("logagent_checkpoint_stale_seconds", METRIC_GAUGE), 0);
 
-    /* A directory in the way of that name: every write fails while it is
-     * there, and what is on disk is as old as the first that did. */
+    /* A directory at the temporary name makes every write fail while it is
+     * there. logagent_checkpoint_stale_seconds counts from the first failed
+     * write. */
     CHECK(mono_fake());
     CHECK(mkdir(tmp, 0o700) == 0);
     update_at(cp, PATH_B, 64, 101, 34);
@@ -2306,7 +2382,7 @@ static void test_roundtrip(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    /* Nothing on disk: this node has never been collected. */
+    /* No file on disk means the agent never ran on this node. */
     CHECK(!checkpoint_existed(cp));
 
     update_at(cp, PATH_A, 64, 100, 4096);
@@ -2325,7 +2401,8 @@ static void test_roundtrip(void)
     CHECK_U64(off, 4096);
     CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 17);
-    /* An inode nobody recorded, and the same inode on another device. */
+    /* An inode that was never recorded, and the same inode on another
+     * device, have no position. */
     CHECK(!checkpoint_lookup(cp, 64, 999, 0, PATH_A, &off));
     CHECK(!checkpoint_lookup(cp, 65, 100, 0, PATH_A, &off));
 
@@ -2333,11 +2410,12 @@ static void test_roundtrip(void)
     scratch_done(path);
 }
 
-/* A voices file that could not be written is written at the next flush,
- * whether or not a position moved since: the lock it holds is taken once in
- * a file's life, and the positions already stand past the line that took
- * it. And it is written before them, so that no positions file stands past
- * a lock the voices file does not have. */
+/* Checks that a voices file that could not be written is written at the next
+ * flush, even if no position changed since. The voices file holds the
+ * multiline auto lock of each stream. A lock is set once in a file's life,
+ * and the positions are already past the line that set it. The voices file
+ * is written before the positions, so that a positions file is never past a
+ * lock that the voices file lacks. */
 static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
 {
     char path[512], tmp[540];
@@ -2347,7 +2425,7 @@ static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(mkdir(tmp, 0700) == 0); /* the voices file cannot be written */
+    CHECK(mkdir(tmp, 0700) == 0); /* makes the voices write fail */
     source *a = src_at(PATH_A, 64, 100, 500);
     if (a) {
         a->ml_auto[0]    = 2;
@@ -2378,11 +2456,12 @@ static void test_a_failed_voices_write_is_written_at_the_next_flush(void)
     unlink(voices);
 }
 
-/* A voices file that cannot be written holds the positions back with it: a
- * restart between the failed flush and the next one finds the positions as
- * they were before the lock, not past a lock no file holds -- which would
- * read on with the voice to learn again, and group what it reads again
- * otherwise than the first run did. */
+/* Checks that a failed voices write also delays the positions. A restart
+ * between the failed flush and the next one finds the positions from before
+ * the lock. It does not find positions past a lock that no file holds. From
+ * such a position, the restart would read on, have to detect the multiline
+ * format again, and could group the lines differently than the first run
+ * did. */
 static void test_a_failed_voices_write_holds_the_positions_back(void)
 {
     char path[512], tmp[540];
@@ -2398,7 +2477,7 @@ static void test_a_failed_voices_write_holds_the_positions_back(void)
         source_release(a);
     }
     CHECK(checkpoint_flush(cp) == 0);
-    CHECK(mkdir(tmp, 0700) == 0); /* the voices file cannot be written */
+    CHECK(mkdir(tmp, 0700) == 0); /* makes the voices write fail */
     a = src_at(PATH_A, 64, 100, 500);
     if (a) {
         a->ml_auto[0]    = 2;
@@ -2407,7 +2486,7 @@ static void test_a_failed_voices_write_holds_the_positions_back(void)
         source_release(a);
     }
     CHECK(checkpoint_flush(cp) != 0);
-    checkpoint_close(cp); /* and the agent is killed */
+    checkpoint_close(cp); /* stands for the agent being killed */
     CHECK(rmdir(tmp) == 0);
 
     cp = checkpoint_open(path);
@@ -2426,13 +2505,14 @@ static void test_a_failed_voices_write_holds_the_positions_back(void)
     unlink(voices);
 }
 
-/* The voices are written before the positions. A flush that dies in the
- * middle -- here by a file size limit the positions file is past and the
- * voices file is not -- has written the voices: a positions file stands
- * past the line that took a lock only once the voices file has it. Written
- * after the positions, a crash between the two left positions past a lock
- * no file held, and the restart read on from there with the voice to learn
- * again. */
+/* Checks that the voices file is written before the positions. Here a flush
+ * is killed in the middle by a file size limit that the positions file
+ * exceeds and the voices file does not. The voices file is already written at
+ * that point. So a positions file is past the line that set a lock only after
+ * the voices file has the lock. If the voices file were written after the
+ * positions, a crash between the two would leave positions past a lock that
+ * no file holds. The restart would then read on from there and have to
+ * detect the multiline format again. */
 static void test_voices_are_written_before_the_positions(void)
 {
     char path[512], voices[540];
@@ -2449,7 +2529,7 @@ static void test_voices_are_written_before_the_positions(void)
         checkpoint_update(cp, a);
         source_release(a);
     }
-    /* Positions to fill several kilobytes; one voice. */
+    /* Adds enough positions to fill several kilobytes, and one lock. */
     for (int k = 0; k < 64; k++) {
         char p[160];
         snprintf(p, sizeof(p),
@@ -2474,10 +2554,10 @@ static void test_voices_are_written_before_the_positions(void)
     int status = 0;
     if (pid > 0)
         (void)waitpid(pid, &status, 0);
-    /* Killed in the middle of it, or the case proves nothing. */
+    /* The flush must be killed in the middle, or the test proves nothing. */
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ);
     struct stat st;
-    CHECK(stat(path, &st) != 0); /* no positions */
+    CHECK(stat(path, &st) != 0); /* no positions file */
     char *held = nullptr;
     FILE *f    = fopen(voices, "re");
     if (f) {
@@ -2487,15 +2567,16 @@ static void test_voices_are_written_before_the_positions(void)
         held          = text;
         fclose(f);
     }
-    CHECK(held && strstr(held, " 100 ") != nullptr); /* and the voice */
+    CHECK(held && strstr(held, " 100 ") != nullptr); /* the lock is on disk */
     checkpoint_close(cp);
     scratch_done(path);
 }
 
-/* What multiline auto settled on for each stream, and where, comes back with
- * the positions -- and goes with them: a file forgotten takes its voices
- * along, rather than lending them to the next file to get its inode. A
- * voices file that is not one says nothing. */
+/* Checks that multiline auto locks are saved and loaded with the positions.
+ * For each stream, the lock and the offset of the line that set it come back
+ * after a restart. They are dropped with the position, so the next file with
+ * the same inode number does not get a forgotten file's locks. A voices file
+ * in an unknown format is ignored. */
 static void test_voices_come_back(void)
 {
     char path[512];
@@ -2527,11 +2608,11 @@ static void test_voices_come_back(void)
         CHECK_U64(at[0], 300);
         CHECK_U64(lock[1], 1);
         CHECK_U64(at[1], 0);
-        /* Nothing settled: nothing to say. */
+        /* A file with no lock has no voices entry. */
         CHECK(!checkpoint_voices(cp, 64, 101, 0, lock, at));
 
-        /* Forgotten, and the inode taken again by a file that settled on
-         * nothing: the voices file must not hand it the first one's. */
+        /* The file is forgotten, and a file with no lock gets the same inode.
+         * The voices file must not give it the first file's locks. */
         checkpoint_forget(cp, 64, 100, 0);
         update_at(cp, PATH_A, 64, 100, 5);
         CHECK_U64(checkpoint_flush(cp), 0);
@@ -2569,8 +2650,9 @@ static void test_voices_come_back(void)
     scratch_done(path);
 }
 
-/* An empty flush still creates the file: its existence is what tells the next
- * start that a crash is not a fresh install. */
+/* Checks that a flush with no entries still creates the file. The next start
+ * uses the file's existence to distinguish a restart after a crash from a
+ * fresh install. */
 static void test_empty_file_is_written(void)
 {
     char path[512];
@@ -2606,13 +2688,14 @@ static void test_skip_survives_a_reload(void)
     checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
 
-    /* In this process already: a mark is not a position. */
+    /* In the same process, a mark is not returned as a position. */
     uint64_t off = 12345;
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
 
-    /* And after a restart, which is the whole reason it is written down. */
+    /* The same holds after a restart, which is why the mark is written to
+     * disk. */
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
     if (!cp)
@@ -2623,8 +2706,8 @@ static void test_skip_survives_a_reload(void)
     scratch_done(path);
 }
 
-/* The mark replaces whatever position was there: keeping the offset would
- * resume in the middle of what the rule was discarding. */
+/* Checks that a mark replaces the file's position. Keeping the offset would
+ * resume in the middle of lines that the rule discards. */
 static void test_skip_replaces_a_position(void)
 {
     char path[512];
@@ -2647,7 +2730,7 @@ static void test_skip_replaces_a_position(void)
     uint64_t off = 0;
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
-    /* Its neighbour is untouched. */
+    /* The other file's position is unchanged. */
     CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 900);
     CHECK(!checkpoint_skipped(cp, 64, 101, 0, PATH_B));
@@ -2655,10 +2738,11 @@ static void test_skip_replaces_a_position(void)
     scratch_done(path);
 }
 
-/* A marked file is not open, so nothing pins its inode: the number can be
- * handed to the next container's log, and the mark must not be honoured for
- * it. Answering on the pair alone would start that new file at its end and
- * silently swallow everything already in it. */
+/* Checks that a mark matches on the path as well as the device and inode. A
+ * marked file is not open, so nothing keeps its inode number in use. The
+ * number can go to the next container's log, and the mark must not apply to
+ * that log. Matching on device and inode alone would start the new file at
+ * its end and silently drop everything already in it. */
 static void test_skip_is_matched_on_the_path(void)
 {
     char path[512];
@@ -2679,15 +2763,16 @@ static void test_skip_is_matched_on_the_path(void)
     CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_B));
     CHECK(!checkpoint_skipped(cp, 64, 100, 0, nullptr));
-    /* Right name, wrong file. */
+    /* The right name with another inode or device does not match. */
     CHECK(!checkpoint_skipped(cp, 64, 101, 0, PATH_A));
     CHECK(!checkpoint_skipped(cp, 65, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
 
-/* The inode reached a new name while it was marked -- a rotation the agent was
- * not reading through. The mark follows the name, or it stops answering. */
+/* Checks that a mark moves to the new name of its inode. The file was renamed
+ * while it was marked, by a rotation the agent was not reading. If the mark
+ * kept the old name, it would no longer match the file. */
 static void test_skip_follows_a_rename(void)
 {
     char path[512];
@@ -2703,14 +2788,15 @@ static void test_skip_follows_a_rename(void)
 
     CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_B));
     CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
-    /* One entry, not two. */
-    CHECK_U64(line_count(slurp(path)), 2); /* magic + one mark */
+    /* The file has one entry, not two. */
+    CHECK_U64(line_count(slurp(path)), 2); /* the format line and one mark */
     checkpoint_close(cp);
     scratch_done(path);
 }
 
-/* Marking twice is what a scan does every interval while the rule stands. It
- * must not grow the file. */
+/* Checks that marking a file again does not add entries. A scan marks the
+ * file again at every interval while the rule is active, and the file must
+ * not grow. */
 static void test_skip_is_idempotent(void)
 {
     char path[512];
@@ -2735,8 +2821,9 @@ static void test_skip_is_idempotent(void)
     scratch_done(path);
 }
 
-/* Reading resumes: the mark has done its work and becomes an ordinary
- * position, or every later restart would keep jumping to the end. */
+/* Checks that an update replaces a mark with a position. Once reading
+ * resumes, the mark is no longer needed. If it stayed, every later restart
+ * would jump to the end of the file. */
 static void test_update_clears_a_mark(void)
 {
     char path[512];
@@ -2754,8 +2841,8 @@ static void test_update_clears_a_mark(void)
     CHECK_U64(off, 500);
     CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
 
-    /* And a later update still moves it, which the early return in the mark
-     * branch could plausibly have broken. */
+    /* A later update still moves the position. This guards against an early
+     * return in the code that replaces the mark. */
     update_at(cp, PATH_A, 64, 100, 700);
     CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 700);
@@ -2776,10 +2863,10 @@ static void test_update_clears_a_mark(void)
 
 /* ---------------------------------------------------------- the format -- */
 
-/* A mark is spelled with a word where a position spells a number, so an older
- * agent counts the line as malformed and ignores it -- reading the file from
- * the start, which is the safe answer -- rather than reading "skip" as an
- * offset it should seek to. */
+/* Checks the format of a mark line. A mark starts with the word "skip" where
+ * a position has a number. An older agent then treats the line as malformed
+ * and ignores it, so it reads the file from the start, which is safe. It does
+ * not read "skip" as an offset to seek to. */
 static void test_mark_is_spelled_with_a_word(void)
 {
     char path[512];
@@ -2802,11 +2889,12 @@ static void test_mark_is_spelled_with_a_word(void)
         CHECK(strncmp(text, "logagent-positions 2 copies\n", 28) == 0);
         CHECK_U64(line_count(text), 3);
     }
-    checkpoint_close(nullptr); /* a no-op, and proof it is one */
+    checkpoint_close(nullptr); /* checks that closing nullptr does nothing */
     scratch_done(path);
 }
 
-/* Positions written by a build that had never heard of marks still load. */
+/* Checks that a positions file written by a version without marks still
+ * loads. */
 static void test_reads_a_file_without_marks(void)
 {
     char path[512];
@@ -2832,8 +2920,8 @@ static void test_reads_a_file_without_marks(void)
     scratch_done(path);
 }
 
-/* A truncated or corrupt mark is a line to ignore, not a reason to lose the
- * rest of the file. */
+/* Checks that a truncated or corrupt mark line is ignored and the rest of the
+ * file still loads. */
 static void test_malformed_marks_are_skipped(void)
 {
     char path[512];
@@ -2843,13 +2931,13 @@ static void test_malformed_marks_are_skipped(void)
     CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 1\n");
-        fprintf(f, "skip\n");             /* nothing at all */
+        fprintf(f, "skip\n");             /* no fields */
         fprintf(f, "skip 64\n");          /* no inode */
         fprintf(f, "skip 64 100\n");      /* no path */
         fprintf(f, "skip 64 100 \n");     /* empty path */
         fprintf(f, "skipping 64 100 x\n") /* not the keyword */;
-        fprintf(f, "skip 64 100 %s\n", PATH_A); /* the good one */
-        fprintf(f, "64 101 42 %s\n", PATH_B);   /* and an ordinary position */
+        fprintf(f, "skip 64 100 %s\n", PATH_A); /* a valid mark */
+        fprintf(f, "64 101 42 %s\n", PATH_B);   /* a valid position */
         fclose(f);
     }
 
@@ -2862,17 +2950,19 @@ static void test_malformed_marks_are_skipped(void)
     CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 42);
 
-    /* Rewriting drops the noise and keeps the two real entries. */
+    /* Writing the file again drops the invalid lines and keeps the valid
+     * entries. */
     checkpoint_skip(cp, 64, 102, 0, PATH_B);
     CHECK_U64(checkpoint_flush(cp), 0);
-    CHECK_U64(line_count(slurp(path)), 4); /* magic + mark + position + mark */
+    CHECK_U64(line_count(slurp(path)), 4); /* format, mark, position, mark */
     checkpoint_close(cp);
     scratch_done(path);
 }
 
-/* A stop is written down with what it owes and where the reading goes on,
- * spelled with a word, and read back as itself: neither a mark -- it is not
- * adopted at the end of the file -- nor a position. */
+/* Checks that a stop survives a restart. A stop line starts with the word
+ * "stop" and holds the range not yet delivered and the offset where reading
+ * resumes. It loads back as a stop. It is not a mark, which would start the
+ * file at its end, and not a position. */
 static void test_a_stop_survives_a_reload(void)
 {
     char path[512];
@@ -2909,8 +2999,8 @@ static void test_a_stop_survives_a_reload(void)
     uint64_t off = 0;
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
-    /* Matched on the path, as a mark is -- or on the name it had before a
-     * rotation, when asked about one. */
+    /* A stop matches on the path, like a mark. With `rotated` set, it also
+     * matches the name the file had before the rotation. */
     CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_B, false, &owed));
     CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_A ".20260821-120000", false, &owed));
     CHECK(checkpoint_owes(cp, 64, 100, 0, PATH_A ".20260821-120000", true, &owed));
@@ -2919,8 +3009,10 @@ static void test_a_stop_survives_a_reload(void)
     scratch_done(path);
 }
 
-/* A stop that owes nothing is what it comes to: a mark, or a position where
- * the reading goes on. And a position replaces a mark or a stop alike. */
+/* Checks that a stop with nothing left to deliver becomes a mark, or a
+ * position at `resume` if that is set. Also checks that checkpoint_place()
+ * replaces a mark or a stop with a position. */
+
 static void test_a_stop_owing_nothing_is_what_it_comes_to(void)
 {
     char path[512];
@@ -2953,11 +3045,12 @@ static void test_a_stop_owing_nothing_is_what_it_comes_to(void)
     scratch_done(path);
 }
 
-/* A decision -- a mark, a stop, a lift, or where a stop goes on -- is
- * urgent: the watcher writes it at once. Where the acknowledgements have
- * got to is not, nor a position moving. Any flush clears it, one that
- * cannot write too, so that a failing disk is not asked again on every
- * pass. */
+/* Checks which changes make checkpoint_urgent() true. A decision is urgent,
+ * and the watcher writes it at once. Decisions are a mark, a stop, a lift (a
+ * position placed over a mark or a stop), and a change of where a stop
+ * resumes. A new acknowledged offset or a moved position is not urgent. Any
+ * flush clears the flag, even one that cannot write, so that a failing disk
+ * is not retried on every pass. */
 static void test_decisions_are_urgent(void)
 {
     char path[512];
@@ -2996,7 +3089,7 @@ static void test_decisions_are_urgent(void)
     checkpoint_close(cp);
     scratch_done(path);
 
-    /* A flush that cannot write clears it as well. */
+    /* A flush that cannot write also clears the flag. */
     cp = checkpoint_open("/nonexistent-logagent-dir/positions");
     CHECK(cp != nullptr);
     if (!cp)
@@ -3008,8 +3101,9 @@ static void test_decisions_are_urgent(void)
     checkpoint_close(cp);
 }
 
-/* A stop with a field missing is a line to ignore like any malformed one,
- * and a version 1 file has no stops to read: the word there is not one. */
+/* Checks that a stop line with a missing field is ignored like any malformed
+ * line. A version 1 file has no stops, so a "stop" line in it is ignored
+ * too. */
 static void test_malformed_stops_are_skipped(void)
 {
     char path[512];
@@ -3019,9 +3113,9 @@ static void test_malformed_stops_are_skipped(void)
     CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 2\n");
-        fprintf(f, "stop 64 100 10 50 0 %s\n", PATH_A); /* no birth */
+        fprintf(f, "stop 64 100 10 50 0 %s\n", PATH_A); /* no birth time */
         fprintf(f, "stop 64 101 10 50 0 0 \n");          /* empty path */
-        fprintf(f, "stop 64 102 10 50 0 0 %s\n", PATH_B); /* the good one */
+        fprintf(f, "stop 64 102 10 50 0 0 %s\n", PATH_B); /* a valid stop */
         fclose(f);
     }
     checkpoint *cp = checkpoint_open(path);
@@ -3058,15 +3152,15 @@ static void test_malformed_stops_are_skipped(void)
 
 /* ------------------------------------------------------------------ gc -- */
 
-/* Marks are collected like positions: the file they name is what keeps them
- * alive, so a node that churns through excluded containers does not grow a
- * position file without end. */
+/* Checks that checkpoint_gc() drops marks like positions. A mark stays only
+ * while its file exists, so a node that runs many excluded containers does
+ * not grow the positions file without limit. */
 static void test_gc_collects_marks(void)
 {
     char path[512];
     scratch_path(path, sizeof(path));
 
-    /* Two real files, so stat() has something to agree with. */
+    /* Two real files, so that stat() finds them. */
     char kept[] = "/tmp/logagent-test-cp-kept-XXXXXX";
     char gone[] = "/tmp/logagent-test-cp-gone-XXXXXX";
     int  fd_k   = mkstemp(kept);
@@ -3092,7 +3186,7 @@ static void test_gc_collects_marks(void)
     CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
     CHECK(checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, 0, gone));
 
-    /* The container is deleted and its log with it. */
+    /* The container and its log are deleted. */
     unlink(gone);
     checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
@@ -3106,10 +3200,10 @@ static void test_gc_collects_marks(void)
     scratch_done(path);
 }
 
-/* An inode number is only an identity while its file exists. The position
- * recorded for the file that had the number answers for that file at its
- * name and for nothing else: the next file the filesystem gives the number
- * to, at another name, starts as the unknown file it is. */
+/* Checks that a position matches on the path as well as the inode. An inode
+ * number identifies a file only while the file exists. The position applies
+ * to the recorded file at its name and to nothing else. The next file that
+ * gets the number at another name starts as an unknown file. */
 static void test_lookup_is_matched_on_the_path(void)
 {
     char path[512];
@@ -3127,8 +3221,8 @@ static void test_lookup_is_matched_on_the_path(void)
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_B, &off));
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, nullptr, &off));
 
-    /* Being read at the other name takes the entry over: one inode, one
-     * position, at the name it is now known by. */
+    /* An update at the other name takes over the entry. Each inode has one
+     * position, under its current name. */
     update_at(cp, PATH_B, 64, 100, 7);
     CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_B, &off));
     CHECK_U64(off, 7);
@@ -3137,10 +3231,13 @@ static void test_lookup_is_matched_on_the_path(void)
     scratch_done(path);
 }
 
-/* A rotated file is the same inode under the old name with a suffix -- the
- * kubelet renames rather than copies -- and its position answers for it at
- * that name. The position moves without the name, because the source that
- * moves it knows the file by the name it was adopted at. */
+/* Checks that a position matches the rotated name of its file. The kubelet
+ * rotates by renaming, so a rotated file is the same inode under the old name
+ * plus a suffix. The position applies to the file at that name.
+ * checkpoint_update_position() moves the offset without changing the name,
+ * because the source that calls it identifies the file by the name it was
+ * first opened at. */
+
 static void test_lookup_follows_a_rotated_name(void)
 {
     char path[512];
@@ -3156,17 +3253,17 @@ static void test_lookup_follows_a_rotated_name(void)
     CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
     CHECK_U64(off, 4096);
     CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A, &off));
-    /* A suffix has to start at a dot, and the inode has to agree. */
+    /* The suffix must start with a dot, and the inode must match. */
     CHECK(!checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A "2", &off));
     CHECK(!checkpoint_lookup_rotated(cp, 64, 101, 0, PATH_A ".20260821-120000", &off));
 
     CHECK(checkpoint_update_position(cp, 64, 100, 0, 8192));
     CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
     CHECK_U64(off, 8192);
-    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off)); /* still known by its name */
-    CHECK(!checkpoint_update_position(cp, 64, 999, 0, 1));  /* nothing recorded: nothing moved */
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off)); /* still found under its name */
+    CHECK(!checkpoint_update_position(cp, 64, 999, 0, 1));  /* no entry, so nothing moves */
 
-    /* A skip mark is not a position, at either name. */
+    /* A skip mark is not a position under either name. */
     checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK(!checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
     CHECK(!checkpoint_update_position(cp, 64, 100, 0, 1));
@@ -3175,12 +3272,13 @@ static void test_lookup_follows_a_rotated_name(void)
     scratch_done(path);
 }
 
-/* The collector follows an inode to its rotated name rather than dropping the
- * entry with the name, writes it out under the new name so a restart finds
- * it there, and drops it once the file itself is gone. A skip mark follows
- * the same way: it says nothing in the file is owed, and a rotated file with
- * no entry at all reads as one nobody ever saw. The name it left belongs to
- * a new file, which the mark does not answer for. */
+/* Checks that checkpoint_gc() moves an entry to its file's rotated name
+ * instead of dropping it with the old name. The entry is written under the
+ * new name so that a restart finds it there, and it is dropped once the file
+ * is gone. A skip mark moves the same way. The mark means that nothing in the
+ * file is to be delivered, and a rotated file with no entry would count as
+ * never seen. The old name now belongs to a new file, and the mark does not
+ * apply to it. */
 static void test_gc_follows_a_rotation(void)
 {
     char path[512];
@@ -3218,8 +3316,8 @@ static void test_gc_follows_a_rotation(void)
     CHECK(rename(current, rotated) == 0);
     CHECK(rename(marked, marked_rotated) == 0);
 
-    /* Before the collector has looked, the old name answers for the rotated
-     * one on its own. */
+    /* Before checkpoint_gc() runs, the entry under the old name already
+     * matches the rotated name. */
     uint64_t off = 0;
     CHECK(checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, 4);
@@ -3230,10 +3328,11 @@ static void test_gc_follows_a_rotation(void)
     CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, current, &off));
     CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, 0, marked));
     CHECK(checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
-    /* A mark is not a position, under either name. */
+    /* A mark is not a position under either name. */
     CHECK(!checkpoint_lookup_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated, &off));
 
-    /* Under the new name on disk, which is where the next start looks. */
+    /* On disk the entries are under the new names, where the next start
+     * looks. */
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
     cp = checkpoint_open(path);
@@ -3243,7 +3342,8 @@ static void test_gc_follows_a_rotation(void)
         CHECK_U64(off, 4);
         CHECK(checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
 
-        /* The kubelet deletes them in the end, and the entries go with them. */
+        /* When the kubelet finally deletes the files, their entries are
+         * dropped. */
         unlink(rotated);
         unlink(marked_rotated);
         checkpoint_gc(cp, nullptr);
@@ -3257,9 +3357,9 @@ static void test_gc_follows_a_rotation(void)
     scratch_done(path);
 }
 
-/* A mark answers for its file under the name it was recorded at and under
- * that name with a rotation suffix, before the collector has renamed it --
- * and for no other file that happens to carry the number. */
+/* Checks that a mark matches its file under the recorded name, and under that
+ * name with a rotation suffix before checkpoint_gc() renames the entry. It
+ * matches no other file with the same inode number. */
 static void test_a_mark_answers_for_the_rotated_name(void)
 {
     char path[512];
@@ -3284,18 +3384,20 @@ static void test_a_mark_answers_for_the_rotated_name(void)
     scratch_done(path);
 }
 
-/* Only a file that is not there says this node was never collected. One that
- * is there and cannot be opened -- a permission somebody changed, a
- * descriptor table that was full -- holds positions this start cannot have:
- * taken for a first run, every log would start at its end and what was
- * written while the agent was down would be skipped, and the first flush
- * would write an empty table over the positions a later start could read. */
+/* Checks that a positions file that exists but cannot be opened is not taken
+ * for a first run. Only a missing file means the agent never ran on this
+ * node. A file that exists but cannot be opened, because of a changed
+ * permission or a full descriptor table, holds positions this start cannot
+ * load. If it were taken for a first run, every log would start at its end,
+ * and the lines written while the agent was down would be skipped. The first
+ * flush would also overwrite, with an empty table, positions that a later
+ * start could read. */
 static void test_an_unreadable_file_is_not_a_first_run(void)
 {
     char path[512];
     scratch_path(path, sizeof(path));
 
-    /* A link to itself: there, and impossible to open, whoever asks. */
+    /* A symlink to itself exists but cannot be opened by any user. */
     CHECK(symlink(path, path) == 0);
 
     metrics_reset();
@@ -3305,8 +3407,8 @@ static void test_an_unreadable_file_is_not_a_first_run(void)
         return;
     CHECK(checkpoint_existed(cp));
 
-    /* And every checkpoint that leaves it so is one whose positions were
-     * not kept: counted as a write that failed, which is what it costs. */
+    /* Every flush that leaves the file unchanged did not save the positions,
+     * so it counts as a failed write with the cause "unread". */
     update_at(cp, PATH_A, 64, 100, 4096);
     CHECK(checkpoint_flush(cp) != 0);
     CHECK(checkpoint_flush(cp) != 0);
@@ -3314,10 +3416,10 @@ static void test_an_unreadable_file_is_not_a_first_run(void)
     CHECK_U64(write_failures_in_all(), 2);
     metrics_reset();
     struct stat st;
-    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); /* left as it was */
+    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); /* left unchanged */
     checkpoint_close(cp);
 
-    /* A file that does not exist is still the first run it always was. */
+    /* A missing file still means a first run. */
     unlink(path);
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
@@ -3329,9 +3431,9 @@ static void test_an_unreadable_file_is_not_a_first_run(void)
     scratch_done(path);
 }
 
-/* A drained file's position is dropped, and stays dropped across a restart:
- * nothing more will be read from it, and left behind it would answer for the
- * next file to be given the inode number at that path. */
+/* Checks that checkpoint_forget() drops a position, also across a restart.
+ * Nothing more is read from a drained file. A position left behind would
+ * apply to the next file that gets the inode number at that path. */
 static void test_forget_drops_a_position(void)
 {
     char path[512];
@@ -3344,7 +3446,7 @@ static void test_forget_drops_a_position(void)
     update_at(cp, PATH_A, 64, 100, 4096);
     update_at(cp, PATH_B, 64, 101, 17);
     checkpoint_forget(cp, 64, 100, 0);
-    checkpoint_forget(cp, 64, 999, 0); /* nothing there: nothing happens */
+    checkpoint_forget(cp, 64, 999, 0); /* no entry, so nothing changes */
 
     uint64_t off = 0;
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
@@ -3360,18 +3462,18 @@ static void test_forget_drops_a_position(void)
     CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 17);
-    CHECK_U64(line_count(slurp(path)), 2); /* magic + the one that stayed */
+    CHECK_U64(line_count(slurp(path)), 2); /* format line and the remaining entry */
     checkpoint_close(cp);
     scratch_done(path);
 }
 
-/* The collector does not take "I cannot see it" for "it is gone". The tree
- * the positions are about is missing -- a volume that was not mounted, a
- * path that was mistyped -- or is there and empty, which on a node it never
- * is: every position is kept. Collected, the agent wrote an empty positions
- * file within its first second, and the next start, with the tree back, found
- * that none of its files had ever been read. With the tree in sight, a file
- * that is gone is believed to be. */
+/* Checks that checkpoint_gc() keeps every entry when it cannot see the log
+ * tree. The tree can be missing, for example a volume that was not mounted or
+ * a mistyped path. It can also be empty, which never happens on a real node.
+ * If the entries were dropped, the agent would write an empty positions file
+ * within its first second. The next start, with the tree back, would then
+ * treat every file as never read. When the tree is visible, a missing file
+ * counts as gone. */
 static void test_gc_does_not_take_unseen_for_gone(void)
 {
     char path[512];
@@ -3404,24 +3506,24 @@ static void test_gc_does_not_take_unseen_for_gone(void)
     update_at(cp, file, st.st_dev, st.st_ino, 4);
     uint64_t off = 0;
 
-    /* Not there at all. */
+    /* The tree is missing. */
     CHECK(rename(root, away) == 0);
     checkpoint_gc(cp, root);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
     CHECK_U64(off, 4);
 
-    /* There, and nothing in it. */
+    /* The tree exists but is empty. */
     CHECK(mkdir(root, 0o755) == 0);
     checkpoint_gc(cp, root);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
     CHECK(rmdir(root) == 0);
 
-    /* Back, and the file with it. */
+    /* The tree and the file are back. */
     CHECK(rename(away, root) == 0);
     checkpoint_gc(cp, root);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
 
-    /* And then really gone. */
+    /* The file is deleted, so its entry is dropped. */
     CHECK(unlink(file) == 0);
     checkpoint_gc(cp, root);
     CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
@@ -3433,8 +3535,9 @@ static void test_gc_does_not_take_unseen_for_gone(void)
     unlink(path);
 }
 
-/* The directory has to be there, be one, and take new files; the answer
- * names it and says which of those it is not. */
+/* Checks checkpoint_dir_usable(). The directory must exist, be a directory,
+ * and allow new files. On failure, the error message names the path and the
+ * reason. */
 static void test_the_directory_must_be_usable(void)
 {
     char dir[] = "/tmp/logagent-test-cpdir-XXXXXX";
@@ -3464,8 +3567,9 @@ static void test_the_directory_must_be_usable(void)
     rmdir(dir);
 }
 
-/* A positions file that cannot be written is counted, not only logged: what
- * it costs is paid at the next restart, by whoever was not reading the log. */
+/* Checks that a failed positions write is counted in a metric, not only
+ * logged. Its cost shows only at the next restart, when lines are sent again,
+ * and an operator who does not read the log must still be able to see it. */
 static void test_a_failed_write_is_counted(void)
 {
     metrics_reset();
@@ -3481,7 +3585,7 @@ static void test_a_failed_write_is_counted(void)
     metrics_reset();
 }
 
-/* -------------------------------------------- how long a file was seen -- */
+/* ----------------------------------------------------- seen file sizes -- */
 
 static uint64_t counted(const char *name)
 {
@@ -3494,11 +3598,12 @@ static ino_t inode_of(const char *path)
     return stat(path, &st) == 0 ? st.st_ino : 0;
 }
 
-/* A file longer than what was delivered of it is written down with how
- * long, on a line of its own after its position's, and one that is not says
- * nothing: most files at most looks. The line is read back, and goes once
- * the position has come to where the file was seen to end. Every write is a
- * rename over the file, so the file's number says whether one was made. */
+/* Checks the "seen" line for a file longer than its position. The size of
+ * such a file is written on its own line after its position. A file whose
+ * position is at its end gets no such line, which is the case for most files
+ * most of the time. The line is loaded back, and is removed once the position
+ * reaches the size that was seen. Every write renames a new file over the old
+ * one, so a changed inode number shows that a write happened. */
 static void test_a_file_longer_than_its_position_says_how_long(void)
 {
     char path[512];
@@ -3511,7 +3616,7 @@ static void test_a_file_longer_than_its_position_says_how_long(void)
     update_at(cp, PATH_B, 64, 101, 17);
     checkpoint_seen(cp, 64, 100, 0, 5000);
     checkpoint_seen(cp, 64, 101, 0, 17); /* read and delivered to its end */
-    checkpoint_seen(cp, 64, 999, 0, 1);  /* nobody's */
+    checkpoint_seen(cp, 64, 999, 0, 1);  /* no entry for this inode */
     CHECK_U64(checkpoint_flush(cp), 0);
     const char *text = slurp(path);
     CHECK(text && strstr(text, "64 100 4096 0 " PATH_A "\nseen 64 100 0 5000\n"));
@@ -3519,14 +3624,15 @@ static void test_a_file_longer_than_its_position_says_how_long(void)
     CHECK(text && !strstr(text, "seen 64 101"));
     CHECK_U64(line_count(text), 4);
 
-    /* A look that changes nothing that is written writes nothing ... */
+    /* A checkpoint_seen() call that changes nothing on disk causes no
+     * write. */
     ino_t was = inode_of(path);
     checkpoint_seen(cp, 64, 100, 0, 5000);
     checkpoint_seen(cp, 64, 101, 0, 12);
     CHECK_U64(checkpoint_flush(cp), 0);
     CHECK(inode_of(path) == was);
-    /* ... and one that does is written, though no position moved: a file
-     * that grows while nothing of it is delivered. */
+    /* A call that changes the size causes a write, even though no position
+     * moved. This covers a file that grows while none of it is delivered. */
     checkpoint_seen(cp, 64, 100, 0, 6000);
     CHECK_U64(checkpoint_flush(cp), 0);
     CHECK(inode_of(path) != was);
@@ -3548,15 +3654,15 @@ static void test_a_file_longer_than_its_position_says_how_long(void)
     text = slurp(path);
     CHECK(text && strstr(text, "64 100 4096 0 " PATH_A "\nseen 64 100 0 6000\n"));
 
-    /* Delivered to where it was seen to end. */
+    /* The position reaches the size that was seen. */
     update_at(cp, PATH_A, 64, 100, 6000);
     CHECK_U64(checkpoint_flush(cp), 0);
     text = slurp(path);
     CHECK(text && !strstr(text, "seen "));
     CHECK_U64(line_count(text), 3);
 
-    /* And a position put somewhere else says nothing of the file as it was
-     * seen before. */
+    /* A position moved by checkpoint_cut() or replaced by a mark drops the
+     * size seen before. */
     checkpoint_seen(cp, 64, 100, 0, 9000);
     checkpoint_cut(cp, 64, 100, 0, 100);
     checkpoint_seen(cp, 64, 101, 0, 9000);
@@ -3568,14 +3674,15 @@ static void test_a_file_longer_than_its_position_says_how_long(void)
     scratch_done(path);
 }
 
-/* A size that names no position, or a mark, or is not one, says nothing,
- * and the positions around it are read. */
+/* Checks that a "seen" line is ignored if it names no position, names a
+ * mark, or is malformed. The positions around it still load. */
 static void test_a_size_without_its_position_says_nothing(void)
 {
     char path[512];
     scratch_path(path, sizeof(path));
     write_file(path, "logagent-positions 2\n"
-                     "seen 64 100 0 5000\n" /* before its position: nobody's yet */
+                     "seen 64 100 0 5000\n" /* before its position, so it matches nothing */
+
                      "64 100 4096 0 " PATH_A "\n"
                      "seen 64 777 0 5000\n"
                      "seen 64 100 0\n"
@@ -3599,12 +3706,14 @@ static void test_a_size_without_its_position_says_nothing(void)
     scratch_done(path);
 }
 
-/* What a start cannot ask a file that is gone: whether it held more than was
- * delivered of it. The run before wrote down how long it was, and the first
- * collection counts what that leaves past the position -- for a stop, what
- * it owed. A file never seen longer than its position, one read to its end,
- * a mark and a file that is there count nothing; and neither does a file
- * that goes later, which the run that has it counts as it goes. */
+/* Checks that a file deleted with bytes not yet delivered is counted. A start
+ * cannot check a deleted file for lines that were not delivered. So the
+ * previous run wrote down the file's size, and the first checkpoint_gc()
+ * counts the bytes past the position. For a stop, it counts the range not yet
+ * delivered. Nothing is counted for a file never seen longer than its
+ * position, a file read to its end, a mark, or a file that still exists. A
+ * file deleted later is not counted here either, because the running agent
+ * counts it when it is deleted. */
 static void test_a_file_gone_with_bytes_not_delivered_is_counted(void)
 {
     metrics_reset();
@@ -3656,8 +3765,8 @@ static void test_a_file_gone_with_bytes_not_delivered_is_counted(void)
     CHECK_U64(counted("logagent_files_gone_undelivered_total"), 2);
     CHECK_U64(counted("logagent_bytes_gone_undelivered_total"), 60);
 
-    /* Nor is anything counted twice: what was counted is not on the record
-     * the next start reads. */
+    /* Nothing is counted twice, because the counted entries are not in the
+     * file the next start loads. */
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
     cp = checkpoint_open(path);
@@ -3672,10 +3781,11 @@ static void test_a_file_gone_with_bytes_not_delivered_is_counted(void)
     metrics_reset();
 }
 
-/* A file at its name with its number, on a device that goes by another
- * number, and no birth to say whether it is the one recorded: read from its
- * first byte as another file -- and so not known to be gone, whatever the
- * record says the one before it held. */
+/* Checks that a file on a renumbered device is not counted as gone. The file
+ * has the recorded name and inode number, but the device number differs, and
+ * no birth time shows whether it is the recorded file. It is read from its
+ * first byte as another file. So the recorded file is not counted as gone,
+ * regardless of the size recorded for it. */
 static void test_a_file_on_a_renumbered_device_is_not_called_gone(void)
 {
     metrics_reset();
@@ -3709,11 +3819,12 @@ static void test_a_file_on_a_renumbered_device_is_not_called_gone(void)
     metrics_reset();
 }
 
-/* A positions file written by a newer version is set aside, not read as
- * nothing and written over. It is what that version finds its files by when
- * the roll back is rolled forward again; and this version, which cannot
- * read it, knows from its being there that the node has been collected
- * before, and reads from the start rather than from the end. */
+/* Checks that a positions file from a newer version is kept under another
+ * name, not treated as empty and overwritten. The newer version needs that
+ * file to find its positions when a rollback is rolled forward again. This
+ * version cannot read the file, but its presence shows that the agent ran on
+ * this node before. So this version reads files from the start, not from the
+ * end. */
 static void test_a_newer_file_is_set_aside(void)
 {
     char path[512], aside[540];
@@ -3735,7 +3846,7 @@ static void test_a_newer_file_is_set_aside(void)
     const char *kept = slurp(aside);
     CHECK(kept != nullptr && strcmp(kept, newer) == 0);
 
-    /* And it writes its own, beside it. */
+    /* This version writes its own file next to the kept one. */
     CHECK(checkpoint_flush(cp) == 0);
     const char *own = slurp(path);
     CHECK(own != nullptr && strncmp(own, "logagent-positions 2 copies\n", 28) == 0);
@@ -3747,10 +3858,9 @@ static void test_a_newer_file_is_set_aside(void)
     unlink(aside);
 }
 
-/* However its format is numbered: a number too long to be told is still
- * that of a later version, not whatever is left of it in thirty-two bits --
- * 2, for the one here, which would be read as this version's own file and
- * written over. */
+/* Checks that a format number too large to parse still marks a newer version.
+ * The number must not be cut to 32 bits. Here that would give 2, and the file
+ * would be read as this version's own file and overwritten. */
 static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
 {
     char path[512], aside[540];
@@ -3781,10 +3891,12 @@ static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
     unlink(aside);
 }
 
-/* Set aside, the newer file stays where it is until this start's own file
- * replaces it. A start that ends before its first flush -- a sink that cannot
- * be built, a probe that kills it in the grace -- leaves the next one what it
- * found, not a node that looks as if it was never collected. */
+/* Checks that a newer file survives a start that writes nothing. The newer
+ * file gets a second name, and the original stays in place until this
+ * start's first write replaces it. A start can exit before its first flush,
+ * for example when a sink cannot be created or a probe kills it during the
+ * grace period. The next start then finds the same files, not a node that
+ * looks as if the agent never ran there. */
 static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 {
     fresh_copy_texts();
@@ -3799,7 +3911,8 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
         fclose(f);
     }
 
-    checkpoint *died = checkpoint_open(path); /* and never flushes */
+    checkpoint *died = checkpoint_open(path); /* never flushes */
+
     CHECK(died != nullptr);
     checkpoint *next = checkpoint_open(path);
     CHECK(next != nullptr);

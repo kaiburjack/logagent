@@ -1,8 +1,8 @@
-/* The tailer's line-assembly layer, driven end to end through real files:
- * CRI partial reassembly and its per-stream separation, the malformed-line
- * path, the multiline group caps, and what ML_AUTO may and may not lock on.
- * The classifier grammars themselves are test_multiline's subject; here it
- * is the state machine around them. */
+/* Tests for the tailer's line assembly, run end to end through real files.
+ * They cover CRI partial reassembly and keeping the two streams apart,
+ * malformed lines, the multiline group limits, and what ML_AUTO may lock on.
+ * test_multiline tests the classifier grammars. These tests cover the state
+ * machine around them. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,8 +22,8 @@ enum { SINK_MAX = 64, SINK_MSG = 768 };
 
 typedef struct {
     char msg[SINK_MAX][SINK_MSG];
-    /* What the record actually measured, which is not what msg[] holds: the
-     * copy above is cut to fit, and the caps are about the real length. */
+    /* The real message length. msg[] holds a copy cut to fit, and the limits
+     * apply to the real length. */
     size_t msg_len[SINK_MAX];
     char stream[SINK_MAX]; /* 'o' or 'e' */
     bool truncated[SINK_MAX];
@@ -33,7 +33,7 @@ typedef struct {
     uint64_t end[SINK_MAX]; /* end_offset */
     uint64_t safe[SINK_MAX]; /* safe_end */
     int  n;
-    int  refuse; /* refuse this many emits first, like a full queue */
+    int  refuse; /* refuses this many emits first, as a full queue does */
 } sink;
 
 static bool collect(void *ud, const entry *e)
@@ -73,9 +73,10 @@ static void pump_dry(tailer *t, source *src)
         ;
 }
 
-/* Writes `content` to a scratch file; `path_out` (when given) receives the
- * file's name so a test can shrink or grow it later: an array of
- * sizeof(FEED_PATH). */
+/* Writes `content` to a scratch file, opens it as a new source and pumps it
+ * dry through `t`. If `path_out` is given, it receives the file's name, so
+ * that the test can shrink or grow the file later. It must hold
+ * sizeof(FEED_PATH) bytes. Without `path_out`, the file is deleted. */
 #define FEED_PATH "/tmp/logagent-test-tailer-XXXXXX"
 static source *feed_file(tailer *t, const char *content, char *path_out)
 {
@@ -100,7 +101,8 @@ static source *feed_file(tailer *t, const char *content, char *path_out)
     return src;
 }
 
-/* Writes `content` to a scratch file and pumps it dry through `t`. */
+/* Writes `content` to a scratch file and pumps it dry through `t`. The file
+ * is deleted. */
 static source *feed(tailer *t, const char *content)
 {
     return feed_file(t, content, nullptr);
@@ -114,7 +116,7 @@ static void tailer_for(tailer *t, sink *s, const multiline_rule *r)
         tailer_set_multiline(t, rule_ret, (void *)(uintptr_t)r);
 }
 
-/* --- resuming part-way ------------------------------------------------ */
+/* --- resuming in the middle of a file --------------------------------- */
 
 static uint64_t ns_of(const char *ts)
 {
@@ -130,7 +132,8 @@ typedef struct {
     uint64_t last_cri_ns;
 } resumed;
 
-/* What a source over `content` positioned at `at` and resumed there knows. */
+/* Returns the `skipping` flag and the last CRI time of a source over
+ * `content`, after source_seek() to `at` and tailer_resume(). */
 static resumed resume_at(const char *content, size_t len, uint64_t at, bool recorded)
 {
     resumed r       = { 0 };
@@ -158,8 +161,9 @@ static resumed resume_at(const char *content, size_t len, uint64_t at, bool reco
     return r;
 }
 
-/* A resume that cannot read back from its position says so: it may be inside
- * a line, whose rest is then sent as a record of its own. */
+/* Checks that tailer_resume() logs a warning when it cannot read the bytes
+ * before its position. The position may be inside a line, and the rest of
+ * that line is then sent as a separate record. */
 static void test_resume_that_cannot_read_back_says_so(void)
 {
     char log_path[] = "/tmp/logagent-test-resume-log-XXXXXX";
@@ -193,13 +197,14 @@ static void test_resume_that_cannot_read_back_says_so(void)
     unlink(log_path);
 }
 
-/* What a resume reads back from before its position: whether it is inside a
- * line, and the time of the nearest line before it that has one -- the line
- * it ends, the line it is inside, or further back past a line with none. A
- * neighbour out of reach, or a position at byte zero, gives nothing. Only a
- * recorded position inside a line is a cut whose rest is thrown away: one
- * put at the end of a file that lost its tail is followed by what is
- * written next. */
+/* Checks what tailer_resume() reads from the bytes before its position. It
+ * finds whether the position is inside a line, and the time of the nearest
+ * line with a time. That is the line the position ends or is inside, or an
+ * earlier one if those have no time. A line that starts before the look-back
+ * window, or a position at byte 0, gives no time. Only a recorded position
+ * inside a line marks a cut line whose rest is dropped. A position set at the
+ * end of a file that lost its tail is no cut, and the bytes written there
+ * next are read as usual. */
 static void test_resume_reads_back_its_neighbour(void)
 {
     static const char T1[] = "2026-08-21T09:00:01.000000000Z";
@@ -208,7 +213,7 @@ static void test_resume_reads_back_its_neighbour(void)
     int n = snprintf(text, sizeof(text), "%s stdout F one\n%s stdout F two\nno time\n", T1, T2);
     size_t len = (size_t)n;
     size_t one = strlen(T1) + strlen(" stdout F one\n");
-    /* Inside the second line's message, where a cut is. */
+    /* Inside the second line's message, where a cut can be. */
     size_t cut = one + strlen(T2) + strlen(" stdout F t");
 
     resumed r = resume_at(text, len, one, true); /* at a line's end */
@@ -219,14 +224,15 @@ static void test_resume_reads_back_its_neighbour(void)
     CHECK(r.skipping);
     CHECK_U64(r.last_cri_ns, ns_of(T2));
 
-    /* The same place, not recorded there: the end of a file that lost the
-     * rest of the line it had delivered. */
+    /* The same position, but not a recorded one. It is the end of a file
+     * that lost the rest of a line that was already delivered. */
     r = resume_at(text, len, cut, false);
     CHECK(!r.skipping);
     CHECK_U64(r.last_cri_ns, ns_of(T2));
 
-    /* Inside its time, where nothing but a write racing the scan can be:
-     * not a line yet, so the one before it answers. */
+    /* Inside the second line's timestamp. Only a write that races the scan
+     * can leave a position there. The bytes there are not a line yet, so the
+     * time comes from the line before. */
     r = resume_at(text, len, one + 10, true);
     CHECK(r.skipping);
     CHECK_U64(r.last_cri_ns, ns_of(T1));
@@ -239,8 +245,8 @@ static void test_resume_reads_back_its_neighbour(void)
     CHECK(!r.skipping);
     CHECK_U64(r.last_cri_ns, 0);
 
-    /* One line longer than the look back: its start is out of reach, and
-     * the bytes that are in reach are not a line. */
+    /* One line longer than the look-back window. Its start is out of reach,
+     * and the bytes in reach are not a whole line. */
     size_t big   = 20 * 1024;
     char  *large = malloc(big);
     CHECK(large != nullptr);
@@ -254,8 +260,9 @@ static void test_resume_reads_back_its_neighbour(void)
         free(large);
     }
 
-    /* One line just as long as the look back, after another: it begins
-     * where the look back does, which the byte before it says. */
+    /* A line exactly as long as the look-back window, after another line.
+     * It starts where the window starts, and the newline in the byte before
+     * the window shows that. */
     size_t span = 16 * 1024 + 64;
     size_t lead = strlen(T1) + strlen(" stdout F one\n");
     char  *two  = malloc(lead + span);
@@ -272,8 +279,8 @@ static void test_resume_reads_back_its_neighbour(void)
         free(two);
     }
 
-    /* A file shorter than its position was cut since: nothing is read back,
-     * and the read that follows starts it again. */
+    /* A file shorter than the position was truncated. Nothing is read back,
+     * and the next read starts the file again. */
     r = resume_at(text, len, len + 100, true);
     CHECK(!r.skipping);
     CHECK_U64(r.last_cri_ns, 0);
@@ -297,11 +304,11 @@ static void test_partial_reassembles_across_reads(void)
     tailer_free(&t);
 }
 
-/* A read that comes back with less than was asked for is the end of the
- * file, and the file is known to be at its end without being asked again:
- * one pass reads the lines and leaves it so. What is appended later is read
- * by the next pass, and a file cut short in place is still found by the read
- * that returns nothing. */
+/* Checks that a short read marks the end of the file. A read that returns
+ * fewer bytes than requested means the file is at its end, so no extra read
+ * is needed to confirm it. One pass reads the lines and sets `eof`. Data
+ * appended later is read by the next pass. A file truncated in place is
+ * detected by the read that returns nothing. */
 static void test_a_short_read_is_the_end(void)
 {
     tailer t;
@@ -329,7 +336,8 @@ static void test_a_short_read_is_the_end(void)
     CHECK(src->eof);
     CHECK(!src->maybe_more);
 
-    /* More arrives; the file is not at its end any longer, and then is. */
+    /* More data arrives. The next pass reads it and reaches the end
+     * again. */
     const char *third = TS " stdout F three\n";
     CHECK(write(fd, third, strlen(third)) == (ssize_t)strlen(third));
     src->maybe_more = true;
@@ -338,8 +346,8 @@ static void test_a_short_read_is_the_end(void)
     CHECK_STR(s.msg[2], "three");
     CHECK(src->eof);
 
-    /* A read that fills what it asked for says nothing about the end: the
-     * budget is one line's worth, and the line after it is still there. */
+    /* A read that returns all the bytes requested does not show the end.
+     * The budget here is one line, and the next line is still unread. */
     const char *more = TS " stdout F four\n" TS " stdout F five\n";
     CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
     src->maybe_more = true;
@@ -351,8 +359,8 @@ static void test_a_short_read_is_the_end(void)
     CHECK_U64((uint64_t)s.n, 5);
     CHECK(src->eof);
 
-    /* Cut short in place: the next read returns nothing, and that is where
-     * it is noticed. */
+    /* The file is truncated in place. The next read returns nothing, and
+     * that read detects the truncation. */
     CHECK(ftruncate(fd, 0) == 0);
     src->maybe_more = true;
     CHECK(tailer_pump(&t, src, 4096, &blocked) == 0);
@@ -364,10 +372,10 @@ static void test_a_short_read_is_the_end(void)
     tailer_free(&t);
 }
 
-/* The buffer every read goes through exists while files are being read and
- * not otherwise: it is made by the first read, kept while each checkpoint
- * interval sees bytes come through it, returned when two in a row see none,
- * and made again by the next read -- which reads exactly as the first did. */
+/* Checks that the read buffer exists only while files are being read. The
+ * first read allocates it. It is kept while bytes pass through it in each
+ * checkpoint interval, and freed after two intervals in a row with none. The
+ * next read allocates it again and reads the same way as the first. */
 static void test_read_buffer_rests_and_comes_back(void)
 {
     tailer t;
@@ -380,19 +388,20 @@ static void test_read_buffer_rests_and_comes_back(void)
     CHECK_U64((uint64_t)s.n, 2);
     CHECK(t.chunk != nullptr);
 
-    /* Bytes came through since the last look: kept, and the count restarts. */
+    /* Bytes were read since the last call, so the buffer is kept and the
+     * count starts over. */
     tailer_rest(&t);
     CHECK(t.chunk != nullptr);
-    /* A look that finds none only notes it. */
+    /* A call that finds no reads only records that. */
     tailer_rest(&t);
     CHECK(t.chunk != nullptr);
-    /* The next one returns the buffer. */
+    /* The next call frees the buffer. */
     tailer_rest(&t);
     CHECK(t.chunk == nullptr);
-    tailer_rest(&t); /* and again changes nothing */
+    tailer_rest(&t); /* another call changes nothing */
     CHECK(t.chunk == nullptr);
 
-    /* The file grows; reading it makes the buffer again. */
+    /* The file grows. Reading it allocates the buffer again. */
     int fd = open(path, O_WRONLY | O_APPEND);
     CHECK(fd >= 0);
     const char *more = TS " stdout F three\n";
@@ -410,9 +419,10 @@ static void test_read_buffer_rests_and_comes_back(void)
     tailer_free(&t);
 }
 
-/* The runtime copies stdout and stderr independently, so another stream's
- * complete line lands between a fragment and its close. Each stream keeps
- * its own partial; nothing is spliced. */
+/* The runtime copies stdout and stderr separately, so a complete line of one
+ * stream can appear between a fragment of the other stream and its last
+ * piece. Each stream keeps its own partial line, and lines of different
+ * streams are never joined. */
 static void test_partial_streams_stay_apart(void)
 {
     tailer t;
@@ -431,8 +441,9 @@ static void test_partial_streams_stay_apart(void)
     tailer_free(&t);
 }
 
-/* Two half-open partials at retirement: both are flushed, each on its own
- * stream, both marked truncated -- the file ended without their F lines. */
+/* Checks that retiring a file flushes the open partial line of each stream
+ * as a record of that stream. Both are marked truncated, because the file
+ * ended without their F lines. */
 static void test_flush_emits_each_streams_partial(void)
 {
     tailer t;
@@ -452,11 +463,12 @@ static void test_flush_emits_each_streams_partial(void)
     tailer_free(&t);
 }
 
-/* A file nothing will be written to again -- an earlier instance's, once
- * the next has one -- ends in a partial line when the container's last
- * output had no newline: containerd and CRI-O write it so at the exit.
- * Nothing will close it, and nothing cut it. At the file's end it is the
- * line it is, whole: not truncated, not counted as cut by the size limit. */
+/* Checks the partial line at the end of a finished file. The file of an
+ * earlier container instance gets no more writes once the next instance has
+ * a file. It ends in a P line when the container's last output had no
+ * newline, because containerd and CRI-O write it that way at exit. Nothing
+ * will complete that line, and nothing cut it. So it ships as a whole line,
+ * not marked truncated and not counted as cut by the size limit. */
 static void test_a_finished_files_partial_line_is_whole(void)
 {
     tailer t;
@@ -476,8 +488,7 @@ static void test_a_finished_files_partial_line_is_whole(void)
     source_release(src);
     tailer_free(&t);
 
-    /* And closed first -- the file let go of before its end was flushed --
-     * the same. */
+    /* The same when the file was closed before its end was flushed. */
     tailer_for(&t, &s, nullptr);
     src = feed(&t, TS " stdout P last words\n");
     src->finished = true;
@@ -493,10 +504,11 @@ static void test_a_finished_files_partial_line_is_whole(void)
     tailer_free(&t);
 }
 
-/* An open group on a file that is *not* going away -- the shutdown flush over
- * a live source -- stays open: the head of a trace whose frames are not read
- * yet. Shipped, it went out alone and the frames after the restart as a
- * record of their own; kept, the group goes on as if no flush had come. */
+/* Checks that the shutdown flush keeps an open group on a file that is *not*
+ * going away. The group may be the first line of a trace whose frames are not
+ * read yet. If it were shipped, it would go out alone, and the frames would
+ * arrive after the restart as a separate record. Kept, the group continues
+ * as if no flush had happened. */
 static void test_flush_keeps_a_live_files_group(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -526,12 +538,13 @@ static void test_flush_keeps_a_live_files_group(void)
     tailer_free(&t);
 }
 
-/* The same two fragments on a file that is *not* going away -- the shutdown
- * flush over a live source -- stay where they are, like the torn residue in
- * `pending` does. Emitted, they would ship a truncated head now and the
- * closing fragment as a second, unmarked record after the restart; kept, the restart
- * re-reads the record whole, because no acknowledgement can have carried the
- * position past a fragment's first byte (see the safe_end case below). */
+/* Checks that the shutdown flush keeps the two open fragments of a file that
+ * is *not* going away, as it keeps an unfinished line in `pending`. If they
+ * were emitted, a truncated first part would ship now, and the closing
+ * fragment would ship after the restart as a second record without a mark.
+ * Kept, the record is read again whole after the restart, because no
+ * acknowledgement can move the position past a fragment's first byte (see
+ * the safe_end tests below). */
 static void test_flush_keeps_a_live_files_partials(void)
 {
     tailer t;
@@ -546,13 +559,8 @@ static void test_flush_keeps_a_live_files_partials(void)
     tailer_free(&t);
 }
 
-/* An acknowledgement must not carry the position past an open fragment on
- * the other stream. Here stdout's P is followed by a complete stderr line:
- * that line's entry ends after the fragment, but what it may settle is
- * bounded by the fragment's first byte, or a crash between its
- * acknowledgement and stdout's F would resume after the fragment and ship
- * the record without its head. The closing F, which carries the fragment,
- * settles everything. */
+/* Records the last entry of each stream: seen[0] and seen[1] get the
+ * safe_end of stdout and stderr, seen[2] and seen[3] their end_offset. */
 static bool capture_safe_end(void *ud, const entry *e)
 {
     uint64_t *seen = ud;
@@ -561,6 +569,13 @@ static bool capture_safe_end(void *ud, const entry *e)
     return true;
 }
 
+/* Checks that an acknowledgement cannot move the position past an open
+ * fragment on the other stream. Here stdout's P line is followed by a
+ * complete stderr line. That line's entry ends after the fragment, but its
+ * safe_end is the fragment's first byte. Otherwise a crash between its
+ * acknowledgement and stdout's F line would resume after the fragment and
+ * ship the record without its first part. The closing F line contains the
+ * fragment, so its safe_end is its own end. */
 static void test_safe_end_stops_at_an_open_fragment(void)
 {
     tailer   t;
@@ -571,30 +586,32 @@ static void test_safe_end_stops_at_an_open_fragment(void)
     const char *mid  = TS " stderr F interloper\n";
     source     *src  = feed(&t, TS " stdout F before\n");
     uint64_t    before_end = seen[2];
-    CHECK_U64(seen[0], before_end); /* nothing open: its own end */
+    CHECK_U64(seen[0], before_end); /* no open fragment, so its own end */
     source_release(src);
 
     src = feed(&t, TS " stdout P big-head \n" TS " stderr F interloper\n" TS
                    " stdout F big-tail\n");
-    /* The interloper ends past the fragment; what it may settle is where
-     * the fragment began, which is byte zero here. */
+    /* The stderr line ends after the fragment, but its safe_end is where
+     * the fragment starts, byte 0 here. */
     CHECK_U64(seen[3], strlen(head) + strlen(mid));
     CHECK_U64(seen[1], 0);
-    /* The reassembled record settles through its own end. */
+    /* The safe_end of the reassembled record is its own end. */
     CHECK_U64(seen[0], seen[2]);
     CHECK(seen[2] > seen[3]);
     source_release(src);
     tailer_free(&t);
 }
 
-/* A group on the fragment's own stream -- a line that is no CRI line, which
- * the runtime never writes inside a fragment's run but a damaged or torn file
- * holds -- flushed from inside the delivery of the closing fragment. It ended
- * after the fragment began and shipped none of it, so it is bounded by the
- * fragment's start as the other stream's group is. Unbounded, its
- * acknowledgement settled the fragment's head before anything had shipped
- * it, and a restart in between read the closing piece alone. Both ways a
- * fragment closes: by its last piece, and by its file going away. */
+/* Checks a group on the fragment's own stream that is flushed while the
+ * closing fragment is delivered. The group is a line that is not in CRI
+ * format. The runtime never writes one between a fragment's pieces, but a
+ * damaged or torn file can contain one. The group ends after the fragment
+ * starts and contains none of it, so its safe_end is the fragment's start,
+ * as for a group on the other stream. Otherwise its acknowledgement would
+ * move the position past the fragment's first part before anything shipped
+ * it, and a restart at that point would read the closing piece alone. The
+ * test covers both ways a fragment closes: by its last piece, and by its
+ * file going away. */
 static void test_safe_end_bounds_a_group_on_the_fragments_stream(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -630,10 +647,11 @@ static void test_safe_end_bounds_a_group_on_the_fragments_stream(void)
     tailer_free(&t);
 }
 
-/* The same interloper, but with a rule that keeps it open as a group until
- * the stream switches back: it is then flushed from inside the delivery of
- * the closing fragment. The fragment is still open at that moment, so the
- * group is bounded by its start exactly as the plain line above was. */
+/* The same stderr line, but with a rule that keeps it open as a group until
+ * the stream switches back. The group is then flushed while the closing
+ * fragment is delivered. The fragment is still open at that moment, so the
+ * group's safe_end is the fragment's start, as for the single line in
+ * test_safe_end_stops_at_an_open_fragment. */
 static void test_safe_end_bounds_a_group_flushed_by_the_close(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -656,8 +674,9 @@ static void test_safe_end_bounds_a_group_flushed_by_the_close(void)
     tailer_free(&t);
 }
 
-/* A fragment flushed from a file that is going away carries itself: what its
- * acknowledgement may settle is its own end, not its own start. */
+/* Checks that a fragment flushed from a file that is going away has its own
+ * end as safe_end, not its start, because the record contains the
+ * fragment. */
 static void test_flushed_fragment_settles_itself(void)
 {
     tailer   t;
@@ -672,8 +691,8 @@ static void test_flushed_fragment_settles_itself(void)
     tailer_free(&t);
 }
 
-/* Collects, and settles what it collected at once, as an acknowledgement
- * would: the source's safe offset is then where a restart would resume. */
+/* Collects the entry and acknowledges it at once, up to its safe_end. The
+ * source's safe offset is then where a restart would resume. */
 static bool collect_and_settle(void *ud, const entry *e)
 {
     if (!collect(ud, e))
@@ -684,13 +703,13 @@ static bool collect_and_settle(void *ud, const entry *e)
     return true;
 }
 
-/* A record's end offset is its identity: Elasticsearch's _id and Cloud
- * Logging's insertId are built from it, and a second record under the same
- * one is taken for the first sent again and dropped. A fragment flushed from
- * a file going away -- a container that died part-way through a long line,
- * its last words on the other stream -- ends where its own last piece did,
- * not where the file does: there, the file's last line ends too. And the
- * position still reaches the end of what was read. */
+/* Checks the end offset of a fragment flushed from a file that is going
+ * away. Elasticsearch's _id and Cloud Logging's insertId are built from the
+ * end offset, so a second record with the same end offset is dropped as a
+ * duplicate. Here the container died in the middle of a long line and wrote
+ * its last line on the other stream. The fragment's end offset is the end of
+ * its own last piece, not the end of the file, where that last line ends.
+ * The position still reaches the end of what was read. */
 static void test_a_flushed_fragment_has_an_identity_of_its_own(void)
 {
     sink s;
@@ -716,7 +735,8 @@ static void test_a_flushed_fragment_has_an_identity_of_its_own(void)
     CHECK_U64(src->safe_offset, strlen(head) + strlen(last));
     source_release(src);
 
-    /* Both streams cut short: two fragments, two identities. */
+    /* Both streams end in a fragment. Each fragment gets its own end
+     * offset. */
     const char *out = TS " stdout P out-head \n";
     const char *err = TS " stderr P err-head \n";
     snprintf(both, sizeof(both), "%s%s", out, err);
@@ -733,10 +753,10 @@ static void test_a_flushed_fragment_has_an_identity_of_its_own(void)
     tailer_free(&t);
 }
 
-/* A pino head opens with a bracketed clock, which the timestamp test also
- * takes; the lock that follows decides whether an Error line and its frames
- * are a record of their own (Node) or the tail of the line before
- * (timestamp). Node's evidence is weighed first. */
+/* A pino line starts with a bracketed time, which the timestamp classifier
+ * also accepts. The mode that ML_AUTO locks decides whether an Error line and
+ * its frames form their own record (node) or join the line before
+ * (timestamp). ML_AUTO checks for node first. */
 static void test_auto_pino_head_locks_node(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -758,17 +778,16 @@ static void test_auto_pino_head_locks_node(void)
     tailer_free(&t);
 }
 
-/* A P fragment the reader had to cut at max_line_bytes ends the record's
- * text where it was cut; the flag must survive to the emit even though the
- * F line itself is whole, and the F line's text is not glued on after the
- * gap. */
+/* Checks a P fragment that the reader cut at max_line_bytes. The record's
+ * text ends at the cut. The record must still be marked truncated when it is
+ * emitted, although the F line is whole, and the F line's text must not be
+ * appended after the gap. */
 static void test_cut_fragment_marks_the_record(void)
 {
     tailer t;
     sink   s;
-    /* A line is cut only when it outgrows the buffer between reads, so the
-     * read chunk must be smaller than the line: 128-byte reads, a 100-byte
-     * line cap, and a ~360-byte P line. */
+    /* 128-byte reads, a 100-byte line limit and a P line of about 360
+     * bytes, so the line is cut and spans several reads. */
     memset(&s, 0, sizeof(s));
     CHECK(tailer_init(&t, 128, 100, 512, collect, &s));
     char big[321];
@@ -785,9 +804,10 @@ static void test_cut_fragment_marks_the_record(void)
     tailer_free(&t);
 }
 
-/* What redaction goes by can be in the gap a cut fragment leaves: here the
- * key, with its value going on in the closing piece. Glued on after the gap,
- * that value shipped as ordinary text; the record is its head alone. */
+/* Checks that a record from a cut fragment ends at the cut. The gap can hold
+ * what redaction matches on, here the key "password", while the value goes on
+ * in the later pieces. If those pieces were appended after the gap, the value
+ * would ship as ordinary text. So the record holds only the first part. */
 static void test_cut_fragment_ships_nothing_past_the_gap(void)
 {
     tailer t;
@@ -812,11 +832,12 @@ static void test_cut_fragment_ships_nothing_past_the_gap(void)
     tailer_free(&t);
 }
 
-/* --- ML_AUTO and the malformed path ---------------------------------- */
+/* --- ML_AUTO and malformed lines -------------------------------------- */
 
-/* A torn line ships raw -- runtime bytes, CRI clock first. ML_AUTO must not
- * read that clock as the file's own voice and lock timestamp joining, or a
- * JSON file starts gluing its records together. */
+/* A torn line is shipped raw, so it starts with the runtime's CRI timestamp.
+ * ML_AUTO must not take that timestamp as the application's format and lock
+ * timestamp joining. Otherwise the records of a JSON file would be joined
+ * together. */
 static void test_malformed_line_never_locks_auto(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -834,11 +855,11 @@ static void test_malformed_line_never_locks_auto(void)
     tailer_free(&t);
 }
 
-/* A line that is not CRI has no time of its own, and takes its neighbour's:
- * the last line of the file that had one. That is when it was written, near
- * enough, and it is the same however late and however often the file is
- * read. Only a file whose first line read is such a line has nothing to go
- * by but the clock. */
+/* Checks that a line that is not in CRI format gets the time of the last
+ * earlier line in the file that has one. That time is close to when the line
+ * was written, and it is the same however late and however often the file is
+ * read. Only when such a line is the first line read from the file does it
+ * get the current clock time. */
 static void test_a_malformed_line_takes_its_neighbours_time(void)
 {
     tailer t;
@@ -863,9 +884,10 @@ static void test_a_malformed_line_takes_its_neighbours_time(void)
     tailer_free(&t);
 }
 
-/* The stdout stream locks node joining on a pino clock head and joins its
- * indented field line; a klog header locks indented joining for the tab-led
- * continuation detail. Per stream, through the whole machine. */
+/* Checks that ML_AUTO locks a mode per stream. On stdout, a pino line locks
+ * node joining, and the indented field line after it joins it. On stderr, a
+ * klog header locks indented joining, and the tab-indented detail line joins
+ * it. */
 static void test_auto_locks_node_and_klog(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -889,10 +911,11 @@ static void test_auto_locks_node_and_klog(void)
     tailer_free(&t);
 }
 
-/* A stream that opens with a PostgreSQL line locks postgres joining, ahead
- * of the timestamp lock the same line would also take: the error's DETAIL
- * and STATEMENT ride behind it, a statement's tab-led lines behind theirs,
- * and the next severity-tagged line is its own record. */
+/* Checks that a stream starting with a PostgreSQL line locks postgres
+ * joining, not timestamp joining, which the same line would also match. The
+ * error's DETAIL and STATEMENT lines join the error, a statement's
+ * tab-indented lines join the statement, and the next line with a severity
+ * tag starts a new record. */
 static void test_auto_locks_postgres(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -927,10 +950,10 @@ static void test_auto_locks_postgres(void)
     tailer_free(&t);
 }
 
-/* A stream that opens a Go runtime dump locks go joining: the dump under
- * the panic head -- blank line, goroutine header, frames, the exit status
- * that closes it -- is one record, and the next column-zero line starts its
- * own. */
+/* Checks that a stream starting with a Go panic locks go joining. The whole
+ * dump after the panic line is one record: the blank line, the goroutine
+ * header, the frames and the closing exit status. The next line that starts
+ * in column zero starts a new record. */
 static void test_auto_locks_go_on_a_panic_head(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -953,9 +976,10 @@ static void test_auto_locks_go_on_a_panic_head(void)
     tailer_free(&t);
 }
 
-/* First evidence wins: a stream that dated its lines keeps timestamp
- * joining, and a later panic joins the record before it the way every other
- * undated line does -- the dump still arrives whole, under that head. */
+/* Checks that the first match decides the mode. A stream whose first line
+ * has a timestamp keeps timestamp joining. A later panic joins the record
+ * before it, as every line without a timestamp does, so the dump still
+ * arrives whole under that line. */
 static void test_auto_timestamp_outranks_a_later_panic(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -975,8 +999,9 @@ static void test_auto_timestamp_outranks_a_later_panic(void)
     tailer_free(&t);
 }
 
-/* console.error(err) with own properties: frames, the object literal, and
- * the closing brace arrive as one record; the brace closes it. */
+/* Checks the output of console.error(err) for an error with its own
+ * properties. The frames, the object literal and the closing brace form one
+ * record, and the brace ends it. */
 static void test_node_error_dump_is_one_record(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -999,20 +1024,17 @@ static void test_node_error_dump_is_one_record(void)
     tailer_free(&t);
 }
 
-/* --- group caps ------------------------------------------------------ */
+/* --- group limits ---------------------------------------------------- */
 
-/* max_lines: 1 means every group closes at its opening line; the cap holds
- * from the first line, not one line late. And a group of one closed by its
- * cap is not a cut -- each line ships whole -- so the counter stays put. */
-/* A line longer than max_line_bytes is cut wherever it is found. Whether its
- * newline has come yet is a matter of where a read happened to end: a long
- * line read whole in one go is the same line as one read in two, and shipping
- * it uncut because it fitted in a read made the cap a cap on reads. */
+/* Checks that a line longer than max_line_bytes is cut even when one read
+ * returns all of it. Whether the newline is in the same read depends only on
+ * where the read ends. If such a line were shipped whole, the limit would
+ * apply to reads, not to lines. */
 static void test_a_long_line_read_whole_is_cut(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, nullptr); /* lines of 256 at most, reads of 4096 */
+    tailer_for(&t, &s, nullptr); /* 256-byte line limit, 4096-byte reads */
 
     char text[2048];
     int  n = snprintf(text, sizeof(text), TS " stdout F ");
@@ -1024,8 +1046,9 @@ static void test_a_long_line_read_whole_is_cut(void)
     CHECK_U64((uint64_t)s.n, 2);
     CHECK(s.truncated[0]);
     CHECK(s.msg_len[0] < 256);
-    /* And it ends where the line does: acknowledged, the position is past
-     * all of it, and nothing of its rest is read again as a line. */
+    /* The record's end offset is the end of the whole line. Once it is
+     * acknowledged, the position is past the line, and its rest is not read
+     * again as a new line. */
     CHECK_U64(s.end[0], strlen(TS " stdout F ") + 1000 + 1);
     CHECK_STR(s.msg[1], "next");
     CHECK(!s.truncated[1]);
@@ -1033,12 +1056,12 @@ static void test_a_long_line_read_whole_is_cut(void)
     tailer_free(&t);
 }
 
-/* An empty line opens a group as any other line does, and the lines that
- * continue it are classified against it. Its text is nothing -- which, for a
- * buffer that had never held anything, was no buffer at all, and the
- * classifier took a missing first line for "no group open": what followed
- * began a record of its own in a file's first group and joined it in any
- * later one. */
+/* Checks that an empty line opens a group like any other line, and that the
+ * next lines are classified against it. The group's text is empty. If the
+ * buffer has never held anything, it has no memory, and the classifier must
+ * not read that as "no group open". Otherwise the indented line after an
+ * empty first line would start its own record in the file's first group, but
+ * join the group in later ones. */
 static void test_an_empty_first_line_is_a_group_like_any_other(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1047,7 +1070,8 @@ static void test_an_empty_first_line_is_a_group_like_any_other(void)
     sink   s;
     tailer_for(&t, &s, &r);
 
-    /* As the file's first group, and again after another. */
+    /* An empty line as the file's first group, and again after another
+     * group. */
     source *src = feed(&t, TS " stdout F \n" TS " stdout F   indented\n" TS " stdout F head\n" TS
                            " stdout F   cont\n" TS " stdout F \n" TS " stdout F   again\n" TS
                            " stdout F last\n");
@@ -1061,12 +1085,14 @@ static void test_an_empty_first_line_is_a_group_like_any_other(void)
     tailer_free(&t);
 }
 
-/* The rest of a line cut at max_line_bytes is settled when its newline comes:
- * acknowledged, so that a restart does not read it as lines of its own. But
- * the cut head may have gone into a group that is still open, and settling
- * past that group's first line moves the position over lines nothing has
- * shipped yet -- a restart before the group's flush would lose them. The
- * position stays at the open group's start, as it does at an open fragment. */
+/* Checks that the dropped rest of a cut line does not move the position past
+ * an open group. The rest of a line cut at max_line_bytes is acknowledged
+ * when its newline arrives, so that a restart does not read it as new lines.
+ * But the first part of the cut line may be in a group that is still open.
+ * Moving the position past the group's first line would skip lines that are
+ * not shipped yet, and a restart before the group is flushed would lose them.
+ * So the position stays at the open group's start, as it does at an open
+ * fragment. */
 static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
 {
     multiline_rule r   = multiline_rule_defaults();
@@ -1078,7 +1104,7 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
 
     char text[1024];
     int  n = snprintf(text, sizeof(text), TS " stdout F head\n" TS " stdout F   ");
-    memset(text + n, 'x', 300); /* the newline has not come yet */
+    memset(text + n, 'x', 300); /* no newline yet */
     text[n + 300] = '\0';
     char    path[sizeof(FEED_PATH)];
     source *src = feed_file(&t, text, path);
@@ -1094,7 +1120,7 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     pump_dry(&t, src);
 
     CHECK_U64((uint64_t)s.n, 0);      /* the group is still open */
-    CHECK_U64(src->safe_offset, 0);   /* and its first line is still owed */
+    CHECK_U64(src->safe_offset, 0);   /* its first line is not shipped yet */
 
     CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 1);
@@ -1104,6 +1130,9 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     tailer_free(&t);
 }
 
+/* Checks that max_lines: 1 closes every group at its first line. The limit
+ * applies from the first line, not one line later. A one-line group closed
+ * by the limit is not counted as a cut, because each line ships whole. */
 static void test_group_capped_at_its_first_line(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1126,23 +1155,23 @@ static void test_group_capped_at_its_first_line(void)
     tailer_free(&t);
 }
 
-/* input.max_record_bytes caps a joined record, and every line of the group
- * still ships.
+/* Checks that input.max_record_bytes limits a joined record, and that every
+ * line of the group still ships.
  *
- * The configuration that reaches this is an ordinary one: a multiline rule
- * sized for long stack traces sits under a record cap sized for everything
- * else, so the group reaches max_record_bytes long before the rule's own
- * max_bytes would close it. The line that would take it past the cap closes
- * it, as max_bytes would, and opens the next group: the trace arrives in
- * records that each fit. Cut instead, the record lost the end of that line,
- * and every line after it until the rule closed the group was consumed into
- * a record with no room left. */
+ * This happens with an ordinary configuration. A multiline rule sized for
+ * long stack traces runs under a record limit sized for everything else, so
+ * the group reaches max_record_bytes long before the rule's max_bytes would
+ * close it. The line that would take the group past the limit closes it, as
+ * max_bytes would, and starts the next group. So the trace arrives in
+ * records that each fit. If the record were cut instead, it would lose the
+ * end of that line, and every later line until the rule closed the group
+ * would go into a record with no room left. */
 static void test_record_cap_holds_across_a_group(void)
 {
     multiline_rule r = multiline_rule_defaults();
     r.mode           = ML_INDENTED;
     r.max_lines      = 1000;
-    r.max_bytes      = 64u * 1024u; /* far past the harness's 512-byte record cap */
+    r.max_bytes      = 64u * 1024u; /* far above the 512-byte record limit */
     tailer t;
     sink   s;
     tailer_for(&t, &s, &r);
@@ -1165,27 +1194,29 @@ static void test_record_cap_holds_across_a_group(void)
     size_t      gn = 0;
     for (int i = 0; i < s.n; i++) {
         CHECK(!s.truncated[i]);
-        /* 512 is what tailer_for passes as max_record_bytes. */
+        /* tailer_for() passes 512 as max_record_bytes. */
         if (s.msg_len[i] > 512)
             test_failf(__FILE__, __LINE__, "a record of %zu bytes under a 512-byte cap",
                        s.msg_len[i]);
         gn += (size_t)snprintf(got + gn, sizeof(got) - gn, "%s%s", i ? "\n" : "", s.msg[i]);
     }
-    /* Every line, in order, each once. */
+    /* Every line arrives once, in order. */
     CHECK_STR(got, want);
-    /* A limit ended each group but the last, which the flush closed. */
+    /* The limit closed every group except the last, which the flush
+     * closed. */
     CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + (uint64_t)s.n - 1);
 
     source_release(src);
     tailer_free(&t);
 }
 
-/* --- backpressure: a refused entry is presented again, exactly once --- */
+/* --- backpressure, where a refused entry is emitted again exactly once --- */
 
-/* A refused line waits in the source's buffer with the rest of its chunk
- * behind it. A file excluded while it waits is never pumped again, so the
- * flush that closes it must split those lines itself rather than ship the
- * buffer as one record. */
+/* Checks that a flush splits a refused chunk into lines. A refused line stays
+ * in the source's buffer, followed by the rest of its chunk. A file excluded
+ * while the line is held there is never pumped again, so the flush that
+ * closes it must split those lines itself, not ship the buffer as one
+ * record. */
 static void test_flush_splits_a_refused_chunk(void)
 {
     tailer t;
@@ -1240,8 +1271,8 @@ static void test_refused_line_arrives_exactly_once(void)
     tailer_free(&t);
 }
 
-/* A refused group flush rolls the just-appended closer back; the retry must
- * not stack a second copy of it into the record. */
+/* A refused group flush removes the closing line it just appended. The
+ * retry must not add a second copy of that line to the record. */
 static void test_refused_group_flush_keeps_the_join(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1249,7 +1280,7 @@ static void test_refused_group_flush_keeps_the_join(void)
     tailer t;
     sink   s;
     tailer_for(&t, &s, &r);
-    s.refuse    = 1; /* hits the ML_END flush of the dump */
+    s.refuse    = 1; /* refuses the ML_END flush of the dump */
     source *src = feed(&t, TS " stdout F Error: boom\n" TS
                            " stdout F     at f (a.js:1:1)\n" TS " stdout F }\n" TS
                            " stdout F after\n");
@@ -1262,8 +1293,8 @@ static void test_refused_group_flush_keeps_the_join(void)
     tailer_free(&t);
 }
 
-/* Same for a refused partial close: the F fragment's bytes must appear once
- * in the reassembled record, not once per retry. */
+/* The same for a refused partial close. The F fragment's bytes must appear
+ * once in the reassembled record, not once per retry. */
 static void test_refused_partial_close_not_doubled(void)
 {
     tailer t;
@@ -1279,8 +1310,8 @@ static void test_refused_partial_close_not_doubled(void)
     tailer_free(&t);
 }
 
-/* The flush timer: not due, nothing happens; due but refused, the group
- * survives; due and accepted, the group ships. */
+/* Checks the flush timer. Before the deadline, nothing happens. After the
+ * deadline, a refused flush keeps the group, and an accepted one ships it. */
 static void test_flush_expired_timing(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1306,8 +1337,8 @@ static void test_flush_expired_timing(void)
     tailer_free(&t);
 }
 
-/* The timeout closing a group of one line ships a complete record and cuts
- * nothing; only a joined group -- more than one line -- counts. */
+/* Checks that a timeout counts a cut only for a joined group of more than
+ * one line. A one-line group closed by the timeout is a complete record. */
 static void test_flush_expired_counts_only_joined_groups(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1334,12 +1365,14 @@ static void test_flush_expired_counts_only_joined_groups(void)
     tailer_free(&t);
 }
 
-/* Lines written while the loop did not run -- a resolver outage blocking it,
- * a paused VM -- are what the timer finds past the deadline when it comes
- * back, still in the file: the inotify events of the stall say there is
- * more, and the pass reads it after the timer. The group waits for them;
- * closed by the timeout first, the trace shipped as its head, counted as
- * a cut, and its frames as a record of their own. */
+/* Checks that the timeout keeps a group open while its lines are still in the
+ * file. Lines can be written while the event loop is stalled, for example by
+ * a resolver outage or a paused VM. When the loop runs again, the timer finds
+ * the group past its deadline. The inotify events from the stall mark the
+ * file as having more data, and the read pass runs after the timer. The group
+ * stays open until those lines are read. If the timeout closed it first, the
+ * trace would ship as its first line alone, counted as a cut, and its frames
+ * as a separate record. */
 static void test_flush_expired_waits_for_lines_still_in_the_file(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1358,7 +1391,7 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     const char *more = TS " stdout F   frame\n";
     CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
     close(fd);
-    src->maybe_more = true; /* what the inotify handler says */
+    src->maybe_more = true; /* as the inotify handler sets it */
 
     CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
     CHECK_U64((uint64_t)s.n, 0);
@@ -1368,7 +1401,7 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     CHECK_STR(s.msg[0], "head\n  frame");
     CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
 
-    /* Nothing more to read: the timeout closes the group it holds. */
+    /* With nothing more to read, the timeout closes the group. */
     source_release(src);
     src = feed(&t, TS " stdout F alone\n" TS " stdout F   and its frame\n");
     CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
@@ -1379,10 +1412,11 @@ static void test_flush_expired_waits_for_lines_still_in_the_file(void)
     tailer_free(&t);
 }
 
-/* The same with no event read yet: the loop runs the work pass before it
- * reads inotify, so after a stall -- a timer callback that waited on the
- * disk -- the frame is in the file and nothing has said so. The file says
- * so: it is longer than what was read of it. */
+/* The same case before any inotify event is read. The loop runs the work
+ * pass before it reads inotify. So after a stall, such as a timer callback
+ * that waited on the disk, the frame is in the file and no event has reported
+ * it yet. The tailer finds it because the file is longer than what was
+ * read. */
 static void test_flush_expired_asks_the_file(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1415,11 +1449,12 @@ static void test_flush_expired_asks_the_file(void)
     tailer_free(&t);
 }
 
-/* max_lines 1 makes every line a record, refused or not. The flush that
- * closes the group as it opens is refused: the next line, a continuation,
- * ships that group first and opens its own, rather than joining it past
- * the cap. And the refused group is due at once, so the timer tries again
- * on its next pass. */
+/* Checks that a group at its limit takes no more lines. With max_lines 1,
+ * every line is a record, even when a flush is refused. Here the flush that
+ * closes the group at its first line is refused. The next line, an indented
+ * continuation, ships that group first and opens its own, instead of joining
+ * it past the limit. A refused group at its limit is due at once, so the
+ * timer retries it on its next pass. */
 static void test_a_group_at_its_caps_takes_no_line(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1452,12 +1487,12 @@ static void test_a_group_at_its_caps_takes_no_line(void)
     tailer_free(&t);
 }
 
-/* The line that starts the next group was read, and refused: the sink is
- * full. A group whose next line is waiting has not timed out -- its
- * container did not fall silent, its sink did -- and closing it by the
- * timeout counted a cut for every open group of every outage longer than
- * flush_timeout, or split a group whose waiting line was more of it. It waits
- * for that line, which ends it as it would have. */
+/* Checks that the timeout does not close a group whose next line was already
+ * read. Here that line was refused because the sink is full. The container
+ * is still writing, and only the sink is blocked. Closing the group by the
+ * timeout would count a cut for every open group in every sink outage longer
+ * than flush_timeout, or split a group whose held line belongs to it. So the
+ * group stays open until that line is emitted, which ends it as usual. */
 static void test_flush_expired_waits_for_a_line_already_read(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1474,7 +1509,8 @@ static void test_flush_expired_waits_for_a_line_already_read(void)
     CHECK_U64((uint64_t)s.n, 0);
     CHECK(src->join_active);
 
-    /* Room again, past the deadline: the first to run is the timeout. */
+    /* The sink has room again, and the deadline has passed. The timeout
+     * runs first. */
     s.refuse = 0;
     CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
     CHECK_U64((uint64_t)s.n, 0);
@@ -1486,8 +1522,9 @@ static void test_flush_expired_waits_for_a_line_already_read(void)
     CHECK_STR(s.msg[1], "next\n  more of next");
     CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
 
-    /* A torn line is not one read: a container that stops mid-line has
-     * fallen silent, and its group goes at the deadline. */
+    /* A torn line does not count as a line already read. A container that
+     * stops in the middle of a line has stopped writing, so its group is
+     * closed at the deadline. */
     source_release(src);
     src = feed(&t, TS " stdout F head\n" TS " stdout F   one\n" TS " stdout F tor");
     CHECK(src->pending.len > 0);
@@ -1498,9 +1535,10 @@ static void test_flush_expired_waits_for_a_line_already_read(void)
     tailer_free(&t);
 }
 
-/* A file nothing will write to again -- its container has terminated, or
- * its pod has ended -- read to its end: a group the timeout closes ended with
- * the file, as one in a rotated-away file did, and is no cut. */
+/* Checks a file that nothing will write to again, because its container
+ * terminated or its pod ended, and that is read to its end. A group the
+ * timeout closes there ended with the file, as in a rotated file, so it is
+ * not counted as a cut. */
 static void test_flush_expired_in_a_finished_file_is_no_cut(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1523,10 +1561,10 @@ static void test_flush_expired_in_a_finished_file_is_no_cut(void)
     tailer_free(&t);
 }
 
-/* A rotated-away file drained to its end: tailer_flush_eof ships the group at
- * once -- joined and whole -- and the cut counter stays put, because the
- * record ended with the file. A refused emission leaves the group for the
- * caller to come back to, like every other flush here. */
+/* Checks a rotated file read to its end. tailer_flush_eof() ships the joined
+ * group at once and whole, and does not count a cut, because the record ended
+ * with the file. A refused emit keeps the group for the caller to retry, as
+ * every flush here does. */
 static void test_flush_eof_ships_the_group_without_a_cut(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1538,10 +1576,10 @@ static void test_flush_eof_ships_the_group_without_a_cut(void)
     uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
 
     source *src = feed(&t, TS " stdout F head\n" TS " stdout F   under it\n");
-    CHECK_U64((uint64_t)s.n, 0); /* the group is open, waiting */
+    CHECK_U64((uint64_t)s.n, 0); /* the group is still open */
 
     s.refuse = 1;
-    CHECK(!tailer_flush_eof(&t, src)); /* refused: the group survives */
+    CHECK(!tailer_flush_eof(&t, src)); /* refused, so the group is kept */
     CHECK(tailer_has_buffered(src));
 
     CHECK(tailer_flush_eof(&t, src));
@@ -1553,10 +1591,10 @@ static void test_flush_eof_ships_the_group_without_a_cut(void)
     tailer_free(&t);
 }
 
-/* The straggler path: the deadline passes on a file that rotated away and
- * drained -- the flush at drain time was refused -- and the timer ships the
- * joined group without counting a cut, because the file ending is not a
- * limit acting. */
+/* Checks a rotated file that was read to its end, but whose flush at that
+ * time was refused. When the deadline passes, the timer ships the joined
+ * group without counting a cut, because the end of the file is not a
+ * limit. */
 static void test_flush_expired_on_a_finished_file(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1569,7 +1607,7 @@ static void test_flush_expired_on_a_finished_file(void)
 
     source *src = feed(&t, TS " stdout F head\n" TS " stdout F   under it\n");
     src->retired = true;
-    CHECK(src->eof); /* feed() drains, so the file has ended */
+    CHECK(src->eof); /* feed() reads the file to its end */
 
     CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
     CHECK_U64((uint64_t)s.n, 1);
@@ -1579,8 +1617,9 @@ static void test_flush_expired_on_a_finished_file(void)
     tailer_free(&t);
 }
 
-/* A file that shrank was truncated in place; reading restarts from zero and
- * the content written after the truncation is not lost. */
+/* Checks that reading restarts at offset 0 after a file shrinks, because it
+ * was truncated in place, and that the content written after the truncation
+ * is not lost. */
 static void test_shrunken_file_restarts(void)
 {
     tailer t;
@@ -1597,27 +1636,28 @@ static void test_shrunken_file_restarts(void)
     close(fd);
     unlink(path);
 
-    pump_dry(&t, src); /* notices the shrink */
-    pump_dry(&t, src); /* reads from the top */
+    pump_dry(&t, src); /* detects the shrink */
+    pump_dry(&t, src); /* reads from offset 0 */
     CHECK_U64((uint64_t)s.n, 3);
     CHECK_STR(s.msg[2], "after truncation");
     source_release(src);
     tailer_free(&t);
 }
 
-/* Lines are split from the read chunk where it was read; what a source keeps
- * between reads is the residue of a line, not the chunk. A file that fills
- * several chunks with whole lines therefore holds a buffer a few bytes wide,
- * every line arrives once and in order, and a line cut by a chunk boundary
- * arrives whole. */
+/* Checks that lines are split directly from the read chunk, and that a
+ * source keeps only the unfinished part of a line between reads, not the
+ * chunk. A file that fills several chunks with whole lines therefore keeps a
+ * small buffer. Every line arrives once and in order, and a line split by a
+ * chunk boundary arrives whole. */
 static void test_busy_file_keeps_a_residue_not_a_chunk(void)
 {
     tailer t;
     sink   s;
     tailer_for(&t, &s, nullptr);
 
-    /* Sixty lines of about a hundred bytes: six read chunks of 4096, with
-     * boundaries falling inside lines. */
+    /* Sixty lines of 111 bytes each. Reads are limited to the room in the
+     * source's 8-slot ring, so the file takes several reads, and the read
+     * boundaries fall inside lines. */
     buf content = BUF_INIT;
     for (int i = 0; i < 60; i++)
         MUST_OK(buf_printf(&content,
@@ -1633,8 +1673,8 @@ static void test_busy_file_keeps_a_residue_not_a_chunk(void)
         CHECK_U64(s.msg_len[i], 70);
     }
 
-    /* Every line ended in a newline, so nothing is pending -- and the buffer
-     * never grew to hold a chunk on the way through. */
+    /* Every line ended with a newline, so nothing is pending. The buffer
+     * never grew to the size of a read. */
     CHECK_U64(src->pending.len, 0);
     CHECK(src->pending.cap < 1024);
 
