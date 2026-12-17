@@ -82,8 +82,8 @@ python3 - $TAINT/src <<'PY'
 import os, re, sys
 d = sys.argv[1]
 fns = ["cri_parse", "parse_line", "text_parse", "text_detect", "json_parse", "json_parse_object",
-       "json_scan_begin", "multiline_classify", "redact_apply", "redact_scan", "httplog_slots",
-       "es_bulk_read", "otlp_response_read", "pb_read_init"]
+       "json_scan_begin", "multiline_classify", "redact_apply", "redact_may_mask",
+       "redact_scan_all", "httplog_slots", "es_bulk_read", "otlp_response_read", "pb_read_init"]
 for f in os.listdir(d):
     if f.endswith(".h"):
         p = os.path.join(d, f)
