@@ -56,10 +56,10 @@ binary on it: absolute numbers move with the workstation's load.
   five line shapes; `parse/cg.sh` is the same under callgrind (builder).
 - `redact/run.sh [src dir] [tag] [arch]` -- the masking of allocdrill's JSON
   line, and its parts.
-- `gzip/run.sh [src dir] [rounds] [cflags]` -- gzip_compress on the captured
-  bodies in `data/bodies`: size and best-of-rounds time per body, the
-  checksum's share apart; `BENCH_OUT=<dir>` keeps the outputs, to compare two
-  builds byte for byte. cflags set deflate.c's tunables (`-DDF_MAX_CHAIN=4`).
+- `gzip/run.sh [src dir] [rounds] [cflags]` -- the gzip stream, fed each
+  captured body in `data/bodies` in one piece: size and best-of-rounds time
+  per body, the checksum's share apart; `BENCH_OUT=<dir>` keeps the outputs,
+  to compare two builds byte for byte. cflags set deflate.c's tunables (`-DDF_MAX_CHAIN=4`).
   `CC=` picks the compiler. Judge a change of code by the builder's compiler
   (`CC=clang`, in the builder), which is the one that ships: Homebrew clang on
   the workstation compiles deflate.c's bit writer differently, and a change

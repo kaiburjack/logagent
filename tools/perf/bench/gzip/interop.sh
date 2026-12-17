@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks that the real gzip decodes what src/deflate.c writes, byte for byte,
-# both from one call and from the stream, and prints what each input
+# from the stream fed in one piece and in many, and prints what each input
 # compresses to. The inputs are every captured body in tools/perf/data/bodies
 # and generated inputs larger than the stream's window. Runs on the
 # workstation.

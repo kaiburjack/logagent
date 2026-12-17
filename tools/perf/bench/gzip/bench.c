@@ -1,10 +1,10 @@
-/* gzip_compress on captured request bodies, natively: per body the bytes in
- * and out, and the best of several timed rounds in microseconds and GB/s,
- * with the checksum's own share. Built by run.sh against any src/ tree.
- * BENCH_SNAPPY=1 times snappy_compress instead, the Loki sink's codec, and
- * BENCH_LZ4=1 lz4_compress, the OTLP sink's other one. BENCH_STREAM=1 times
- * gzip's or lz4's stream instead, fed 16 KB at a time as the OTLP sink feeds
- * it, or snappy's, against a tree that has one (run.sh says).
+/* Compresses captured request bodies natively: per body the bytes in and out,
+ * and the best of several timed rounds in microseconds and GB/s, with the
+ * checksum's own share. Built by run.sh against any src/ tree. Each body goes
+ * to the gzip stream in one piece, or in one call on a tree that has the
+ * one-shot compressors. BENCH_SNAPPY=1 times snappy instead, the Loki sink's
+ * codec, and BENCH_LZ4=1 lz4, the OTLP sink's other one. BENCH_STREAM=1 feeds
+ * the stream 16 KB at a time, as the OTLP sink does.
  *   bench <rounds> <body>...                                               */
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,14 +82,24 @@ int main(int argc, char **argv)
         for (int r = 0; r < rounds; r++) {
             buf_reset(&out);
             double t0 = now_us();
-            if (stream) {
+#ifdef BENCH_HAVE_ONESHOT
+            if (!stream) {
+                if ((lz4      ? lz4_compress(&out, in, n)
+                     : snappy ? snappy_compress(&out, in, n)
+                              : gzip_compress(gz, &out, in, n)) != 0)
+                    return 1;
+                goto timed;
+            }
+#endif
+            {
 #ifdef BENCH_HAVE_STREAM
+                size_t piece = stream ? 16384 : n ? n : 1;
 #ifdef BENCH_HAVE_SNAPPY_STREAM
                 if (snappy) {
                     if (snappy_stream_begin(&sns, &out, n) != 0)
                         return 1;
-                    for (size_t at = 0; at < n; at += 16384) {
-                        size_t take = n - at < 16384 ? n - at : 16384;
+                    for (size_t at = 0; at < n; at += piece) {
+                        size_t take = n - at < piece ? n - at : piece;
                         if (buf_append(&sn_in, in + at, take) != 0 ||
                             snappy_stream_take(&sns, &out, &sn_in) != 0)
                             return 1;
@@ -101,8 +111,8 @@ int main(int argc, char **argv)
 #endif
                 if ((lz4 ? lz4_stream_begin(lz, &out, n) : gzip_stream_begin(gz, &out, n)) != 0)
                     return 1;
-                for (size_t at = 0; at < n; at += 16384) {
-                    size_t take = n - at < 16384 ? n - at : 16384;
+                for (size_t at = 0; at < n; at += piece) {
+                    size_t take = n - at < piece ? n - at : piece;
                     if ((lz4 ? lz4_stream_feed(lz, &out, in + at, take)
                              : gzip_stream_feed(gz, &out, in + at, take)) != 0)
                         return 1;
@@ -110,14 +120,8 @@ int main(int argc, char **argv)
                 if ((lz4 ? lz4_stream_end(lz, &out) : gzip_stream_end(gz, &out)) != 0)
                     return 1;
 #endif
-            } else if ((lz4      ? lz4_compress(&out, in, n)
-                        : snappy ? snappy_compress(&out, in, n)
-                                 : gzip_compress(gz, &out, in, n)) != 0) {
-                return 1;
             }
-#ifdef BENCH_HAVE_SNAPPY_STREAM
         timed:;
-#endif
             double t1 = now_us();
             sink ^= gzip_crc32(in, n);
             double t2 = now_us();

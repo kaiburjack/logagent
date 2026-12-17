@@ -1,6 +1,7 @@
 /* Writes src/lz4.c's frames of each input file, for the real lz4 to decode
- * (interop.sh): <out dir>/<name>.lz4 in one call, and <name>.s.lz4 as a
- * stream fed in pieces of 1 to 40000 bytes.   frames <out dir> <file>...   */
+ * (interop.sh): <out dir>/<name>.lz4 from the stream fed in one piece, and
+ * <name>.s.lz4 from the stream fed in pieces of 1 to 40000 bytes.
+ *   frames <out dir> <file>...                                              */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +23,11 @@ int main(int argc, char **argv)
             return 1;
         fclose(f);
         buf z = BUF_INIT, s = BUF_INIT;
-        if (lz4_compress(&z, in, (size_t)n) != 0)
-            return 1;
         static lz4_ctx *ctx;
         if (!ctx && !(ctx = lz4_new()))
+            return 1;
+        if (lz4_stream_begin(ctx, &z, (size_t)n) != 0 ||
+            lz4_stream_feed(ctx, &z, in, (size_t)n) != 0 || lz4_stream_end(ctx, &z) != 0)
             return 1;
         static uint32_t seed = 1;
         if (lz4_stream_begin(ctx, &s, (size_t)n) != 0)

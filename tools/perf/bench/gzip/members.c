@@ -1,6 +1,7 @@
 /* Writes src/deflate.c's gzip members of each input file, for the real gzip
- * to decode (interop.sh): <out dir>/<name>.gz in one call, and <name>.s.gz as
- * a stream fed in pieces of 1 to 40000 bytes.   members <out dir> <file>... */
+ * to decode (interop.sh): <out dir>/<name>.gz from the stream fed in one
+ * piece, and <name>.s.gz from the stream fed in pieces of 1 to 40000 bytes.
+ *   members <out dir> <file>...                                             */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +27,9 @@ int main(int argc, char **argv)
             return 1;
         fclose(f);
         buf z = BUF_INIT, s = BUF_INIT;
-        if (gzip_compress(ctx, &z, in, (size_t)n) != 0 || gzip_stream_begin(ctx, &s, (size_t)n) != 0)
+        if (gzip_stream_begin(ctx, &z, (size_t)n) != 0 ||
+            gzip_stream_feed(ctx, &z, in, (size_t)n) != 0 || gzip_stream_end(ctx, &z) != 0 ||
+            gzip_stream_begin(ctx, &s, (size_t)n) != 0)
             return 1;
         for (size_t at = 0; at < (size_t)n;) {
             seed        = seed * 1103515245u + 12345u;
