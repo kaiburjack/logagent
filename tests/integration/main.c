@@ -26567,6 +26567,52 @@ static void scenario_gcp_application_labels_that_sanitise_alike(void)
     env_done(&e);
 }
 
+static const char BROKEN_MEMBERS[] =
+    "{\"message\":\"odd\","
+    "\"logging.googleapis.com/sourceLocation\":\"{broken}\","
+    "\"logging.googleapis.com/operation\":\"{bad}\","
+    "\"logging.googleapis.com/labels\":\"{oops}\"}";
+
+static void scenario_gcp_keeps_unusable_fields(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "parse:\n  json: { max_field_bytes: 16 }\n  text: { default: logfmt }\n");
+    env_start_config(&e);
+
+    static char body[64 * 1024];
+    it_append_cri(log, TS, "stdout", "F", BROKEN_MEMBERS);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"logging.googleapis.com/sourceLocation\":\"{broken}\"") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/operation\":\"{bad}\"") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/labels\":\"{oops}\"") != nullptr);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"checkout\","
+                  "\"logging.googleapis.com/trace\":\"0af7651916cd43dd8448eb211c80319c\","
+                  "\"logging.googleapis.com/spanId\":\"b7ad6b7169203331\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"trace\":") == nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/trace\":\"0af7651916cd4...\"") != nullptr);
+    CHECK(strstr(body, "\"spanId\":\"b7ad6b7169203331\"") != nullptr);
+
+    it_append_cri(log, TS, "stdout", "F", "time=3 time=4 msg=testing");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK_U64(count_substr(body, "\"time\":"), 1);
+    CHECK(strstr(body, "\"time\":3") != nullptr);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_gcp_lifts_structured_logging_members(void)
 {
     env e;
@@ -26625,7 +26671,7 @@ static void scenario_gcp_grpc_lifts_structured_logging_members(void)
     grpc_gcp gg;
     grpc_gcp_start(&gg, &e);
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    grpc_gcp_config(&e, &gg, "    label_fields: [tier]\n");
+    grpc_gcp_config(&e, &gg, "    label_fields: [tier]\n    project: configured-project\n");
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F", SPECIAL_LINE);
@@ -26635,7 +26681,7 @@ static void scenario_gcp_grpc_lifts_structured_logging_members(void)
     pb_field entry, f, m;
     CHECK(grpc_entry(0, &entry));
     CHECK(pb_first(entry.data, entry.len, 22, &f) &&
-          pb_str_is(&f, "projects/it-project/traces/0af7651916cd43dd8448eb211c80319c"));
+          pb_str_is(&f, "projects/configured-project/traces/0af7651916cd43dd8448eb211c80319c"));
     CHECK(pb_first(entry.data, entry.len, 27, &f) && pb_str_is(&f, "b7ad6b7169203331"));
     CHECK(pb_first(entry.data, entry.len, 30, &f) && f.wire == PB_WIRE_VARINT && f.varint == 1);
 
@@ -26656,6 +26702,15 @@ static void scenario_gcp_grpc_lifts_structured_logging_members(void)
     CHECK(pb_first(entry.data, entry.len, 6, &f));
     CHECK(memmem(f.data, f.len, "logging.googleapis.com/", 23) == nullptr);
     CHECK(memmem(f.data, f.len, "A-1234", 6) != nullptr);
+
+    it_append_cri(log, TS, "stdout", "F", BROKEN_MEMBERS);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(grpc_last_request(&gg.api));
+    CHECK(grpc_entry(0, &entry));
+    CHECK(!pb_first(entry.data, entry.len, 23, &f));
+    CHECK(!pb_first(entry.data, entry.len, 15, &f));
+    CHECK(pb_first(entry.data, entry.len, 6, &f) &&
+          memmem(f.data, f.len, "{broken}", 8) != nullptr);
 
     env_stop(&e);
     grpc_gcp_stop(&gg);
@@ -32149,6 +32204,7 @@ int main(int argc, char **argv)
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("otlp sink body message keeps a line a rule gave a field",
              scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field);
+    test_run("cloud logging keeps unusable fields", scenario_gcp_keeps_unusable_fields);
     test_run("cloud logging lifts the structured-logging members",
              scenario_gcp_lifts_structured_logging_members);
     test_run("cloud logging application labels that sanitise alike",

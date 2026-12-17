@@ -441,22 +441,36 @@ typedef struct {
     field_mask  consumed;
 } gcp_special;
 
-static bool special_shape(gcp_special_kind k, const char *v, uint32_t n)
+static bool special_shape(gcp_sink *gs, gcp_special_kind k, const char *v, uint32_t n)
 {
     if (n == 0)
         return false;
     switch (k) {
     case SP_TRACE:
     case SP_SPAN:
-        return v[0] != '{' && v[0] != '[';
+        return v[0] != '{' && v[0] != '[' &&
+               !(n >= CUT_MARKER_LEN && memcmp(v + n - CUT_MARKER_LEN, CUT_MARKER,
+                                              CUT_MARKER_LEN) == 0);
     case SP_SAMPLED:
         return (n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0);
     default:
-        return v[0] == '{' && v[n - 1] == '}';
+        if (v[0] != '{' || v[n - 1] != '}')
+            return false;
+        arena_reset(&gs->scratch);
+        json_scan sc;
+        if (!json_scan_begin(&sc, &gs->scratch, v, n))
+            return false;
+        json_scan_member members[4];
+        uint32_t         count;
+        int              rc;
+        do {
+            rc = json_scan_batch(&sc, members, _Countof(members), &count);
+        } while (rc > 0);
+        return rc == 0;
     }
 }
 
-static void special_fields(const gcp_sink *gs, const record *r, gcp_special *sp)
+static void special_fields(gcp_sink *gs, const record *r, gcp_special *sp)
 {
     static const struct {
         const char *name;
@@ -482,7 +496,7 @@ static void special_fields(const gcp_sink *gs, const record *r, gcp_special *sp)
             if (f.key_len - PREFIX != NAMES[k].len ||
                 memcmp(f.key + PREFIX, NAMES[k].name, NAMES[k].len) != 0)
                 continue;
-            if (!sp->val[k] && special_shape((gcp_special_kind)k, f.val, f.val_len)) {
+            if (!sp->val[k] && special_shape(gs, (gcp_special_kind)k, f.val, f.val_len)) {
                 sp->val[k] = f.val;
                 sp->len[k] = f.val_len;
                 field_mask_set(&sp->consumed, idx);
@@ -514,12 +528,12 @@ static bool special_members(gcp_sink *gs, const char *text, size_t len, const ch
 
 static size_t special_trace(const gcp_sink *gs, const gcp_special *sp, char *out, size_t cap)
 {
-    const gce_facts *f = gcemeta_facts(gs->meta);
-    const char      *v = sp->val[SP_TRACE];
-    uint32_t         n = sp->len[SP_TRACE];
-    if ((n > 9 && memcmp(v, "projects/", 9) == 0) || !f || !f->project_id)
+    const char *project = project_of(gs);
+    const char *v       = sp->val[SP_TRACE];
+    uint32_t    n       = sp->len[SP_TRACE];
+    if ((n > 9 && memcmp(v, "projects/", 9) == 0) || !project)
         return 0;
-    int w = snprintf(out, cap, "projects/%s/traces/%.*s", f->project_id, (int)n, v);
+    int w = snprintf(out, cap, "projects/%s/traces/%.*s", project, (int)n, v);
     return w > 0 && (size_t)w < cap ? (size_t)w : 0;
 }
 

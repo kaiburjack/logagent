@@ -1079,6 +1079,33 @@ uint32_t pipeline_room(void *ud)
 static constexpr uint64_t BELIEVED_BEFORE_NS = UINT64_C(24) * 3600 * 1000000000;
 static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
 
+static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
+{
+    if (!cfg->lift_fields || pl->ts_val_len > cfg->max_field_bytes) {
+        pl->lift_incomplete = true;
+        return;
+    }
+
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        log_field *f = &pl->fields[i];
+        if (f->key_len == pl->ts_key_len && memcmp(f->key, pl->ts_key, f->key_len) == 0) {
+            f->val     = pl->ts_val;
+            f->val_len = pl->ts_val_len;
+            pl->lift_incomplete = true;
+            return;
+        }
+    }
+    if (pl->field_count >= PARSE_MAX_FIELDS || pl->field_count >= cfg->max_fields) {
+        pl->lift_incomplete = true;
+        return;
+    }
+    pl->fields[pl->field_count++] = (log_field){ .key     = pl->ts_key,
+                                                 .key_len = pl->ts_key_len,
+                                                 .val     = pl->ts_val,
+                                                 .val_len = pl->ts_val_len };
+    pl->keys_plain = false;
+}
+
 static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool *restamped)
 {
     *restamped = false;
@@ -1089,17 +1116,8 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
     if (within)
         return pl->ts_ns;
     *restamped = true;
-    if (pl->ts_key && p->cfg->json.lift_fields && pl->field_count < PARSE_MAX_FIELDS &&
-        pl->field_count < p->cfg->json.max_fields && pl->ts_val_len <= p->cfg->json.max_field_bytes) {
-        log_field *f = &pl->fields[pl->field_count++];
-        f->key       = pl->ts_key;
-        f->key_len   = pl->ts_key_len;
-        f->val       = pl->ts_val;
-        f->val_len   = pl->ts_val_len;
-        pl->keys_plain = false;
-    } else if (pl->ts_key) {
-        pl->lift_incomplete = true;
-    }
+    if (pl->ts_key)
+        restore_time_field(pl, &p->cfg->json);
     return e->ts_ns;
 }
 

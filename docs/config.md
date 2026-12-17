@@ -1787,7 +1787,7 @@ members that Google documents for its own logging agent where that agent places 
 
 | member of the line | becomes |
 |---|---|
-| `logging.googleapis.com/trace` | `trace`. A bare id becomes `projects/<project>/traces/<id>`, the name that opens the trace. A full name stays as it is |
+| `logging.googleapis.com/trace` | `trace`. A bare id becomes `projects/<project>/traces/<id>` using the sink's `project`, falling back to the project from metadata. A full name stays as it is |
 | `logging.googleapis.com/spanId` | `spanId` |
 | `logging.googleapis.com/trace_sampled` | `traceSampled` |
 | `logging.googleapis.com/sourceLocation` | `sourceLocation`: its `file`, `line` and `function` |
