@@ -41,37 +41,19 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
 
 /* ------------------------------------------------------------------ DNS --
  *
- * getaddrinfo() blocks, so it is asked only when a connection is actually
- * being established, and its answer is remembered for a minute. A resolver's
- * failure is remembered too, for less long, because a failure is the
- * expensive answer: a resolver that is down is a lookup that blocks for its
- * full timeout across every search domain -- ten seconds a name in a pod --
- * and a sink reconnecting on its backoff would otherwise pay that on every
- * attempt. A kube-dns outage then costs one lookup per host per ten seconds
- * rather than one per reconnect, and a name that starts resolving is picked
- * up within the same ten seconds.
+ * Lookups happen only when connecting. Results are cached for a minute,
+ * failures for ten seconds: with DNS down a lookup takes its full timeout
+ * (ten seconds per name in a pod), which a reconnecting sink would otherwise
+ * pay every attempt. They run on the resolver's thread (below), with the
+ * waiting connections CONN_CONNECTING until dns_answered(); connections
+ * waiting on one name share one lookup. Without the thread they block the
+ * loop (logagent_dns_block_ms_total).
  *
- * Once the agent runs, the lookups are not made on the loop at all: the
- * resolver's thread (below) makes them, and a connection whose name is
- * being looked up is connecting, against its connect timeout, until the
- * answer comes back through the loop (dns_answered). Every connection
- * waiting on one name waits on the one lookup. They are made on the loop
- * only where the thread is not running: a configuration check, a test, a
- * start that could not start it. logagent_dns_block_ms_total counts what
- * those cost the loop: a lookup the cluster's DNS does not answer -- a node
- * that comes up before it is reachable -- holds the loop ten seconds a name,
- * with nothing read or sent and the kubelet's probes unanswered.
- *
- * A name keeps every address it was given, in the resolver's order, and a
- * connection goes through them: refused at one, it goes straight on to the
- * next. localhost is ::1 and then 127.0.0.1 wherever IPv6 is configured, and
- * a server bound to 0.0.0.0 refuses the first; a load balancer's name has
- * several, and one of them may be down. The address a connection was last
- * established to is the one tried first; one that failed sends the next
- * connection to the one after it -- a connect that times out has used the
- * attempt up, and the next attempt starts there. A name every address of
- * which has failed in a row is asked again soon, since its answer is then
- * what is most likely wrong.
+ * A name keeps all its addresses, in the resolver's order. A connection
+ * refused at one tries the next (localhost is ::1 then 127.0.0.1; one of a
+ * load balancer's addresses may be down). The address last connected to is
+ * tried first, a failure moves the next connection on, and a name whose
+ * addresses all failed in a row is looked up again soon.
  */
 
 static constexpr int DNS_CACHE_SIZE            = 8;
@@ -162,6 +144,16 @@ static uint32_t dns_addrs_of(const dns_entry *e, dns_addr *out)
     return e->count;
 }
 
+/* Returns the cache entry for host:port, or nullptr. A name has at most one
+ * entry, so it has one count of live connections. */
+static dns_entry *dns_entry_of(const char *host, uint16_t port)
+{
+    for (unsigned i = 0; i < DNS_CACHE_SIZE; i++)
+        if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
+            return &g_dns[i];
+    return nullptr;
+}
+
 /* What the cache knows of host:port: 1 with its addresses in out, 0 with the
  * cached failure in err, -1 if the name must be looked up. */
 static int dns_cached(const char *host, uint16_t port, dns_addr *out, uint32_t *out_count,
@@ -169,23 +161,17 @@ static int dns_cached(const char *host, uint16_t port, dns_addr *out, uint32_t *
 {
     dns_metrics_init();
 
-    uint64_t now = now_mono_ms();
-    for (unsigned i = 0; i < DNS_CACHE_SIZE; i++) {
-        dns_entry *e = &g_dns[i];
-        if (!e->used || e->port != port || strcmp(e->host, host) != 0)
-            continue;
-        if (e->expires_ms <= now && !(e->live && e->count && !e->doubted))
-            continue;
-        if (e->count) {
-            *out_count = dns_addrs_of(e, out);
-            metric_inc(g_dns_metrics.hit);
-            return 1;
-        }
-        str_copy(err, errcap, e->err);
-        metric_inc(g_dns_metrics.negative);
-        return 0;
+    dns_entry *e = dns_entry_of(host, port);
+    if (!e || (e->expires_ms <= now_mono_ms() && !(e->live && e->count && !e->doubted)))
+        return -1;
+    if (e->count) {
+        *out_count = dns_addrs_of(e, out);
+        metric_inc(g_dns_metrics.hit);
+        return 1;
     }
-    return -1;
+    str_copy(err, errcap, e->err);
+    metric_inc(g_dns_metrics.negative);
+    return 0;
 }
 
 /* Stores a lookup's result (getaddrinfo's code and addresses) for host:port.
@@ -196,12 +182,10 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
 {
     dns_metrics_init();
 
-    /* This name's entry if any, so a name has one entry and one live count;
-     * else the next in turn with no live connections. */
-    dns_entry *e = nullptr;
-    for (unsigned i = 0; i < DNS_CACHE_SIZE && !e; i++)
-        if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
-            e = &g_dns[i];
+    /* This name's entry if any; else the next in turn with no live
+     * connections. */
+    dns_entry *e     = dns_entry_of(host, port);
+    bool       known = e != nullptr;
     for (unsigned tries = 0; tries < DNS_CACHE_SIZE && !e; tries++) {
         dns_entry *next = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
         if (!next->used || !next->live)
@@ -211,7 +195,7 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
         e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
     /* The address tried first is kept if the new result still has it. */
     dns_addr was_first = { 0 };
-    if (!e->used || e->port != port || strcmp(e->host, host) != 0) {
+    if (!known) {
         str_copy(e->host, sizeof(e->host), host);
         e->port  = port;
         e->live  = 0;
@@ -276,8 +260,8 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
     return true;
 }
 
-/* A lookup of host:port: what is asked, and what it came to -- getaddrinfo's
- * return code and the TCP addresses it gave, in its order. */
+/* One lookup of host:port: the request and its result. The result is
+ * getaddrinfo's return code and the TCP addresses it returned, in its order. */
 typedef struct {
     char                   host[CONN_HOST_MAX];
     uint16_t               port;
@@ -289,6 +273,7 @@ typedef struct {
     uint64_t               spent_ms;
 } dns_job;
 
+/* Looks up j->host and j->port with j->fn and fills in the result. */
 static void dns_resolve(dns_job *j)
 {
     char service[8];
@@ -331,14 +316,6 @@ static bool dns_lookup_here(const char *host, uint16_t port, dns_addr *out, uint
         log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host,
                  j.spent_ms);
     return dns_store(host, port, j.rc, j.addr, j.count, out, out_count, err, errcap);
-}
-
-static dns_entry *dns_entry_of(const char *host, uint16_t port)
-{
-    for (unsigned i = 0; i < DNS_CACHE_SIZE; i++)
-        if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
-            return &g_dns[i];
-    return nullptr;
 }
 
 /* A connection to a, an address of host, failed: the next goes to the one
@@ -393,39 +370,36 @@ static void at_address(const dns_addr *a, uint32_t i, uint32_t n, char *out, siz
 
 /* --------------------------------------------------- lookups, threaded --
  *
- * getaddrinfo blocks, and a resolver that does not answer blocks it for its
- * whole timeout across every search domain. On the loop that is ten seconds
- * a name of nothing read, nothing sent and no probe answered -- which is what
- * a node coming back up looks like, with the cluster's DNS not reachable yet,
- * and what the kubelet's probes take for a dead agent.
+ * With DNS unreachable, getaddrinfo blocks ten seconds per name in a pod (its
+ * timeout for every search domain). On the loop nothing would be read or
+ * sent and probes would go unanswered, so the kubelet would take the agent
+ * for dead, as on a node coming back up before cluster DNS.
  *
- * So the lookups are made on a thread of their own. It is started once,
- * before the seccomp filter forbids starting one (sandbox_apply's
- * on_confined) and after the Landlock rules are in force, which it inherits;
- * the filter then covers it too. It blocks every signal, writes no log and
- * touches nothing of the loop's: it takes a name, asks the C library, copies
- * the addresses out and hands the answer back through a pipe the loop
- * watches. The cache, the connections waiting and what a failure means stay
- * on the loop's thread.
+ * Lookups run on one thread, started after Landlock applies (it inherits the
+ * rules) and before seccomp forbids new threads (sandbox_apply's
+ * on_confined); the filter then covers it too. It blocks all signals, logs
+ * nothing and shares no loop state: it calls the C library, copies the
+ * addresses out and sends the result through a pipe the loop watches.
+ * Caching and failure handling stay on the loop's thread.
  *
- * The names asked and not yet handed back are a ring under g_mu, in the
- * order they were asked: [g_head, g_taken) answered, [g_taken, g_asked)
- * still to be looked up. At most DNS_PENDING_MAX: a name each, and there
- * are only as many names as destinations. */
+ * Queued lookups form a ring under g_mu, in the order they were queued:
+ * [g_head, g_taken) have a result, [g_taken, g_asked) are not done yet. At
+ * most DNS_PENDING_MAX: one per name, and there are only as many names as
+ * destinations. */
 static constexpr unsigned DNS_PENDING_MAX = 16;
-/* The thread's stack: getaddrinfo and the C library's DNS code under it keep
- * a few kilobytes of buffers there; a sanitizer's frames are larger. Only
- * what is touched is resident. */
+/* The thread's stack: getaddrinfo and the C library's DNS code keep a few KB
+ * of buffers there, and sanitizer frames are larger. Only touched pages are
+ * resident. */
 static constexpr size_t DNS_STACK = 512u * 1024u;
 
 static pthread_mutex_t g_mu   = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_work = PTHREAD_COND_INITIALIZER;
 static dns_job         g_job[DNS_PENDING_MAX];
 static unsigned        g_head, g_taken, g_asked;
-static unsigned        g_gen;  /* bumped by every stop: a thread of an older one leaves */
+static unsigned        g_gen;  /* incremented by every stop; an older thread then exits */
 static bool            g_busy; /* inside a lookup */
 
-/* The loop's alone. */
+/* Used only on the loop's thread. */
 static evloop   *g_loop;
 static pthread_t g_thread;
 static bool      g_running;
@@ -892,38 +866,24 @@ static void tls_pump_handshake(conn *c)
 {
     char at[96];
     int  ret = mbedtls_ssl_handshake(&c->ssl);
+    c->io_want_read  = ret == MBEDTLS_ERR_SSL_WANT_READ;
+    c->io_want_write = ret == MBEDTLS_ERR_SSL_WANT_WRITE;
+    if (c->io_want_read || c->io_want_write)
+        return;
     if (ret == 0) {
-        c->io_want_read  = false;
-        c->io_want_write = false;
-        if (c->alpn && *c->alpn) {
-            const char *agreed = mbedtls_ssl_get_alpn_protocol(&c->ssl);
-            if (!agreed) {
-                /* Offered and refused: fail here rather than with a
-                 * framing error three layers up. */
-                attempt_failed_here(c, at, sizeof(at));
-                fail(c, NET_FAIL_TLS, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0],
-                     at);
-                return;
-            }
-            log_debug("conn: TLS established with %s (%s, %s, alpn %s)", c->host,
-                      mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl),
-                      agreed);
-            now_ready(c);
+        bool        offered = c->alpn && *c->alpn;
+        const char *agreed  = offered ? mbedtls_ssl_get_alpn_protocol(&c->ssl) : nullptr;
+        if (offered && !agreed) {
+            /* Offered and refused: fail here rather than with a
+             * framing error three layers up. */
+            attempt_failed_here(c, at, sizeof(at));
+            fail(c, NET_FAIL_TLS, "%s did not agree to %s over ALPN%s", c->host, c->alpn[0], at);
             return;
         }
+        log_debug("conn: TLS established with %s (%s, %s%s%s)", c->host,
+                  mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl),
+                  agreed ? ", alpn " : "", agreed ? agreed : "");
         now_ready(c);
-        log_debug("conn: TLS established with %s (%s, %s)", c->host,
-                  mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl));
-        return;
-    }
-    if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
-        c->io_want_read  = true;
-        c->io_want_write = false;
-        return;
-    }
-    if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-        c->io_want_read  = false;
-        c->io_want_write = true;
         return;
     }
 
@@ -1172,18 +1132,10 @@ static bool set_socket_options(conn *c)
  * error (with the address, if the name has several) and tells the cache. */
 static void addr_failed(conn *c, int err)
 {
-    const dns_addr *a = &c->addrs[c->addr_at];
-    dns_failed(c->host, c->port, a);
-    if (c->addr_count < 2) {
-        fail(c, NET_FAIL_CONNECT, "connect to %s:%u: %s", c->host, (unsigned)c->port,
-             strerror(err));
-        return;
-    }
-    char at[INET6_ADDRSTRLEN];
-    addr_text(a, at, sizeof(at));
-    fail(c, NET_FAIL_CONNECT, "connect to %s:%u: %s at %s (address %u of %u)", c->host,
-         (unsigned)c->port, strerror(err), at, (unsigned)c->addr_at + 1,
-         (unsigned)c->addr_count);
+    char at[96];
+    attempt_failed_here(c, at, sizeof(at));
+    fail(c, NET_FAIL_CONNECT, "connect to %s:%u: %s%s", c->host, (unsigned)c->port, strerror(err),
+         at);
 }
 
 /* Connects to the addresses from the i-th on, skipping any that refuse at
@@ -1324,8 +1276,8 @@ static void dns_answered(const dns_job *a)
     }
 }
 
-/* The answers the thread has, each handed to dns_answered in turn. The name
- * is no longer out once its answer is taken. */
+/* Passes each result from the thread to dns_answered, in order. A name stays
+ * queued until its result is taken here. */
 static void dns_woken(void *ud, uint32_t events)
 {
     (void)ud;
@@ -1365,8 +1317,9 @@ bool conn_resolver_start(evloop *l)
     g_busy                     = false;
     pthread_mutex_unlock(&g_mu);
 
-    /* Every signal blocked from its first instruction: the loop takes them
-     * through a signalfd, which sees only what no thread lets through. */
+    /* The thread blocks every signal from its first instruction, because
+     * the loop receives signals through a signalfd, which only sees signals
+     * that no thread accepts. */
     pthread_attr_t attr;
     sigset_t       all, was;
     sigfillset(&all);
@@ -1481,11 +1434,28 @@ bool conn_has_news(const conn *c)
     return poll(&p, 1, 0) == 1 && p.revents != 0;
 }
 
+/* Fails the attempt in progress because it ran out of time. `how` is "timed
+ * out after" or "did not finish within", and `ms` is the time. */
+static void give_up(conn *c, const char *how, uint32_t ms)
+{
+    if (c->resolving) {
+        /* The lookup goes on, and its result is kept for the next attempt. */
+        wait_remove(c);
+        fail(c, NET_FAIL_RESOLVE, "resolving %s %s %ums", c->host, how, ms);
+    } else {
+        /* Out of time at this address: the next attempt starts at the next one. */
+        bool connecting = c->state == CONN_CONNECTING;
+        char at[96];
+        attempt_failed_here(c, at, sizeof(at));
+        fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS, "%s to %s:%u %s %ums%s",
+             connecting ? "connect" : "TLS handshake", c->host, (unsigned)c->port, how, ms, at);
+    }
+    attempt_settle(c);
+}
+
 void conn_tick(conn *c, uint64_t now_ms)
 {
-    if (c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING)
-        return;
-    if (now_ms < c->deadline_ms)
+    if ((c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING) || now_ms < c->deadline_ms)
         return;
     /* Data that arrived while the process was not running is read after
      * this check: put the deadline off once so the loop can read it. */
@@ -1494,26 +1464,7 @@ void conn_tick(conn *c, uint64_t now_ms)
         c->deadline_ms = now_ms + c->connect_timeout_ms;
         return;
     }
-
-    if (c->resolving) {
-        /* The lookup goes on, and its result is kept for the next attempt. */
-        wait_remove(c);
-        fail(c, NET_FAIL_RESOLVE, "resolving %s timed out after %ums", c->host,
-             c->connect_timeout_ms);
-        attempt_settle(c);
-        if (c->cb)
-            c->cb(c->ud);
-        return;
-    }
-
-    /* Out of time at this address: the next attempt starts at the next one. */
-    bool connecting = c->state == CONN_CONNECTING;
-    char at[96];
-    attempt_failed_here(c, at, sizeof(at));
-    fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS, "%s to %s:%u timed out after %ums%s",
-         connecting ? "connect" : "TLS handshake", c->host, (unsigned)c->port,
-         c->connect_timeout_ms, at);
-    attempt_settle(c);
+    give_up(c, "timed out after", c->connect_timeout_ms);
     if (c->cb)
         c->cb(c->ud);
 }
@@ -1522,19 +1473,7 @@ bool conn_give_up(conn *c, uint32_t waited_ms)
 {
     if (c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING)
         return false;
-    if (c->resolving) {
-        wait_remove(c);
-        fail(c, NET_FAIL_RESOLVE, "resolving %s did not finish within %ums", c->host, waited_ms);
-        attempt_settle(c);
-        return true;
-    }
-    bool connecting = c->state == CONN_CONNECTING;
-    char at[96];
-    attempt_failed_here(c, at, sizeof(at));
-    fail(c, connecting ? NET_FAIL_CONNECT : NET_FAIL_TLS,
-         "%s to %s:%u did not finish within %ums%s", connecting ? "connect" : "TLS handshake",
-         c->host, (unsigned)c->port, waited_ms, at);
-    attempt_settle(c);
+    give_up(c, "did not finish within", waited_ms);
     return true;
 }
 
