@@ -665,18 +665,6 @@ static const envoy_field ENVOY_FIELDS[] = {
 #undef EF
 #undef EF_SKIP
 
-uint32_t text_access_log_fields(const char **out, uint32_t cap)
-{
-    uint32_t n = 0;
-    for (size_t i = 0; i < _Countof(ENVOY_REQUEST_FIELDS) && n < cap; i++)
-        out[n++] = ENVOY_REQUEST_FIELDS[i].name;
-    for (size_t i = 0; i < _Countof(ENVOY_FIELDS) && n < cap; i++) {
-        if (ENVOY_FIELDS[i].name)
-            out[n++] = ENVOY_FIELDS[i].name;
-    }
-    return n;
-}
-
 static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
 {

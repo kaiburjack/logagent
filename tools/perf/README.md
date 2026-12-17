@@ -165,6 +165,14 @@ included. `data/coverage/`: `summary.txt` per file, `uncovered.txt`
 test ran, `lcov/` one export per binary, `html/`. Run is not checked:
 `drills/mutate*` are for what the tests assert.
 
+## comments-only.py -- an edit that changes only comments (workstation)
+
+`tools/perf/comments-only.py [--base REV] [FILE...]` -- compares each C file's
+tokens with the file at `REV` (default `HEAD`; files: every changed `.c`/`.h`
+under `src/` and `tests/`) and exits 1 on any difference. It also refuses new
+lines over 100 columns and trailing whitespace, and prints the comment lines
+before and after.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

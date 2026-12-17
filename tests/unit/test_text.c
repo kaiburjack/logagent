@@ -1929,19 +1929,6 @@ static void test_mode_names_round_trip(void)
     CHECK_STR(text_mode_name(TEXT_NONE), "none");
 }
 
-static void test_access_log_field_export(void)
-{
-    const char *names[32];
-    uint32_t    n = text_access_log_fields(names, 32);
-    CHECK(n >= 10);
-    CHECK_STR(names[0], "method");
-    bool has_code = false;
-    for (uint32_t i = 0; i < n; i++)
-        if (strcmp(names[i], "response_code") == 0)
-            has_code = true;
-    CHECK(has_code);
-}
-
 /* nats-server, which argo-events' eventbus pods run verbatim. */
 static void test_nats_console(void)
 {
@@ -2483,7 +2470,6 @@ void suite_text(void)
     test_run("text/winston-minor-levels", test_winston_minor_levels);
     test_run("text/traefik-unquoted-service", test_traefik_unquoted_service_url);
     test_run("text/mode-name-round-trip", test_mode_names_round_trip);
-    test_run("text/access-field-export", test_access_log_field_export);
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/istio-trailing-tab", test_istio_trailing_tab);

@@ -57,11 +57,6 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out, text_mode hint);
 
-/* Writes every field name the access log parser can produce into `out` (at
- * most `cap`) and returns the count. Read from the parser's own tables so the
- * list cannot drift. */
-uint32_t text_access_log_fields(const char **out, uint32_t cap);
-
 /* Whether a line starts like a PostgreSQL or Pgpool-II line: a timestamp,
  * then within the log_line_prefix a tag followed by ":  ". If so, `*part` is
  * set when the tag is a part of the message above (DETAIL, HINT, STATEMENT,
