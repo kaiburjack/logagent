@@ -280,6 +280,47 @@ static int append_label(char *out, size_t cap, size_t at, bool *first, const cha
     return (int)at;
 }
 
+/* One fact about a record's pod that can be a stream label. A fact that is
+ * not a label goes into the entry's structured metadata instead (see
+ * identity_metadata). */
+typedef struct {
+    uint32_t    bit; /* the SINK_LABEL_* that makes it a label */
+    const char *name;
+    size_t      name_len;
+    const char *value; /* nullptr or "" when unknown */
+} loki_fact;
+
+typedef struct {
+    loki_fact f[9];
+} loki_facts;
+
+/* Returns the facts about a record's pod, in the order the labels are
+ * written. The key lengths are constants, so that nothing measures them per
+ * record.
+ *
+ * app comes from the pod's label, not from the path. app, instance and
+ * component are labels only when configured, because a rollout changes
+ * them and every Loki stream label is an index entry. When they are not
+ * labels, they still reach Loki as structured metadata. */
+static loki_facts facts_of(const loki_sink *ls, const record *r)
+{
+    const source *src = r->src;
+    return (loki_facts){ {
+        { SINK_LABEL_NAMESPACE, "namespace", sizeof("namespace") - 1, src->pod.namespace_ },
+        { SINK_LABEL_POD, "pod", sizeof("pod") - 1, src->pod.pod },
+        { SINK_LABEL_CONTAINER, "container", sizeof("container") - 1, src->pod.container },
+        { SINK_LABEL_POD_UID, "pod_uid", sizeof("pod_uid") - 1, src->pod.pod_uid },
+        { SINK_LABEL_APP, WORKLOAD_KEYS[WL_APP], WORKLOAD_KEY_LENS[WL_APP],
+          src->workload[WL_APP] },
+        { SINK_LABEL_INSTANCE, WORKLOAD_KEYS[WL_INSTANCE], WORKLOAD_KEY_LENS[WL_INSTANCE],
+          src->workload[WL_INSTANCE] },
+        { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], WORKLOAD_KEY_LENS[WL_COMPONENT],
+          src->workload[WL_COMPONENT] },
+        { SINK_LABEL_NODE, "node", sizeof("node") - 1, ls->node },
+        { SINK_LABEL_STREAM, "stream", sizeof("stream") - 1, log_stream_name(r->stream) },
+    } };
+}
+
 static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len,
                          bool *none, bool *from_fields, uint32_t *cut)
 {
@@ -299,55 +340,11 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
         first = false;
     }
 
-    if (ls->label_mask & SINK_LABEL_NAMESPACE) {
-        if ((v = append_label(out, cap, at, &first, "namespace", r->src->pod.namespace_)) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_POD) {
-        if ((v = append_label(out, cap, at, &first, "pod", r->src->pod.pod)) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_CONTAINER) {
-        if ((v = append_label(out, cap, at, &first, "container", r->src->pod.container)) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_POD_UID) {
-        if ((v = append_label(out, cap, at, &first, "pod_uid", r->src->pod.pod_uid)) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    /* The app, from the pod's label, not the path. Left out until the pod
-     * cache knows it (see append_label). */
-    if (ls->label_mask & SINK_LABEL_APP) {
-        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_APP],
-                              r->src->workload[WL_APP])) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    /* Instance and component too, only if asked: rollouts churn them and a
-     * stream label is indexed for good. Otherwise they go as metadata. */
-    if (ls->label_mask & SINK_LABEL_INSTANCE) {
-        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_INSTANCE],
-                              r->src->workload[WL_INSTANCE])) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_COMPONENT) {
-        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_COMPONENT],
-                              r->src->workload[WL_COMPONENT])) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_NODE) {
-        if ((v = append_label(out, cap, at, &first, "node", ls->node)) < 0)
-            return false;
-        at = (size_t)v;
-    }
-    if (ls->label_mask & SINK_LABEL_STREAM) {
-        if ((v = append_label(out, cap, at, &first, "stream", log_stream_name(r->stream))) < 0)
+    const loki_facts facts = facts_of(ls, r);
+    for (size_t i = 0; i < _Countof(facts.f); i++) {
+        if (!(ls->label_mask & facts.f[i].bit))
+            continue;
+        if ((v = append_label(out, cap, at, &first, facts.f[i].name, facts.f[i].value)) < 0)
             return false;
         at = (size_t)v;
     }
@@ -857,39 +854,19 @@ static bool put_severity(loki_sink *ls, buf *w, log_severity sev)
  * per entry tell which pod it was, without a stream per pod. */
 static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 {
-    /* Key lengths are compile-time constants (literals here, WORKLOAD_KEY_LENS
-     * for the rest), so no strlen per entry. */
-    const struct {
-        uint32_t    bit;
-        const char *name;
-        size_t      name_len;
-        const char *value;
-    } FACTS[] = {
-        { SINK_LABEL_NAMESPACE, "namespace", sizeof("namespace") - 1, r->src->pod.namespace_ },
-        { SINK_LABEL_POD, "pod", sizeof("pod") - 1, r->src->pod.pod },
-        { SINK_LABEL_CONTAINER, "container", sizeof("container") - 1, r->src->pod.container },
-        { SINK_LABEL_POD_UID, "pod_uid", sizeof("pod_uid") - 1, r->src->pod.pod_uid },
-        { SINK_LABEL_APP, WORKLOAD_KEYS[WL_APP], WORKLOAD_KEY_LENS[WL_APP],
-          r->src->workload[WL_APP] },
-        { SINK_LABEL_INSTANCE, WORKLOAD_KEYS[WL_INSTANCE], WORKLOAD_KEY_LENS[WL_INSTANCE],
-          r->src->workload[WL_INSTANCE] },
-        { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], WORKLOAD_KEY_LENS[WL_COMPONENT],
-          r->src->workload[WL_COMPONENT] },
-        { SINK_LABEL_NODE, "node", sizeof("node") - 1, ls->node[0] ? ls->node : nullptr },
-        { SINK_LABEL_STREAM, "stream", sizeof("stream") - 1, log_stream_name(r->stream) },
-    };
-
     if (ls->id_src != r->src || ls->id_ino != r->src->ino ||
         ls->id_serial != r->src->serial || ls->id_stream != r->stream) {
         ls->id_src      = nullptr; /* poisoned until the build below succeeds */
         ls->id_memo.len = 0;
-        for (size_t i = 0; i < _Countof(FACTS); i++) {
-            if (ls->label_mask & FACTS[i].bit)
+        const loki_facts facts = facts_of(ls, r);
+        for (size_t i = 0; i < _Countof(facts.f); i++) {
+            const loki_fact *f = &facts.f[i];
+            if (ls->label_mask & f->bit)
                 continue; /* already a stream label */
-            if (!FACTS[i].value || !*FACTS[i].value)
+            if (!f->value || !*f->value)
                 continue;
-            if (!put_metadata_raw_to(&ls->id_memo, FACTS[i].name, FACTS[i].name_len,
-                                     FACTS[i].value, strlen(FACTS[i].value)))
+            if (!put_metadata_raw_to(&ls->id_memo, f->name, f->name_len, f->value,
+                                     strlen(f->value)))
                 return false;
         }
         /* Then the pod's fields, except those label_fields made stream
