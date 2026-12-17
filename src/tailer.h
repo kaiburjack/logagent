@@ -138,9 +138,6 @@ static constexpr uint32_t TAILER_SHARE_MIN = 64;
  * file has written lately. */
 static constexpr uint32_t TAILER_MEAN_OVER = 2048;
 
-/* The recent mean line length of this file, in bytes. */
-size_t tailer_mean_line_bytes(const source *src);
-
 /* Bytes of `src` to read in a pass where `among` files have data: an equal
  * share of the downstream room, at this file's mean line length. A lone file
  * is not limited. Without this the first file takes all the room, and every

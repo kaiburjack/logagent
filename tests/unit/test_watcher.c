@@ -5039,6 +5039,11 @@ static void test_waiting_files_take_turns(void)
  * thousand short lines and then twenty-five hundred long ones: the mean the
  * next read is sized by is the long lines', not something between that the
  * file has not written for thousands of lines. */
+static size_t mean_line(const source *src)
+{
+    return src->line_count ? (size_t)(src->line_bytes / src->line_count) : 0;
+}
+
 static void test_the_mean_line_is_a_recent_one(void)
 {
     env v;
@@ -5055,7 +5060,7 @@ static void test_the_mean_line_is_a_recent_one(void)
         env_done(&v);
         return;
     }
-    size_t shortly = tailer_mean_line_bytes(v.last_src);
+    size_t shortly = mean_line(v.last_src);
     CHECK(shortly > 30 && shortly < 60);
 
     static char longer[401];
@@ -5066,7 +5071,7 @@ static void test_the_mean_line_is_a_recent_one(void)
     CHECK_U64((uint64_t)v.n, 5500);
     /* A long line with its envelope is some 450 bytes, a short one 45, and
      * the mean of all fifty-five hundred is 225. */
-    CHECK(tailer_mean_line_bytes(v.last_src) > 350);
+    CHECK(mean_line(v.last_src) > 350);
     env_done(&v);
 }
 

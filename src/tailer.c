@@ -435,35 +435,28 @@ static bool deliver(tailer *t, source *src, entry *e)
     bool     saved_reasm = src->join_reassembled;
     uint64_t saved_dl    = src->join_deadline_ms;
 
-    if (!group_append(t, src, e)) {
-        /* Restore, or a retry stacks up stray separators. */
-        src->joined.len       = saved_len;
-        src->join_lines       = saved_lines;
-        src->join_end_offset  = saved_end;
-        src->join_truncated   = saved_trunc;
-        src->join_reassembled = saved_reasm;
-        src->join_deadline_ms = saved_dl;
-        return false;
-    }
-
-    bool at_limit = group_at_caps(src, r);
-
-    if (act == ML_END || at_limit) {
-        if (!flush_group(t, src)) {
-            /* Undo the append: the refused line comes again exactly once. */
-            src->joined.len       = saved_len;
-            src->join_lines       = saved_lines;
-            src->join_end_offset  = saved_end;
-            src->join_truncated   = saved_trunc;
-            src->join_reassembled = saved_reasm;
-            src->join_deadline_ms = saved_dl;
-            return false;
+    if (group_append(t, src, e)) {
+        bool at_limit = group_at_caps(src, r);
+        if (act != ML_END && !at_limit)
+            return true;
+        if (flush_group(t, src)) {
+            /* Count the limit only after the flush succeeds. A refused
+             * flush restores the state below, and the line comes back. */
+            if (at_limit && act != ML_END)
+                metric_inc(tm(t, src, TM_JOIN_LIMIT));
+            return true;
         }
-        /* Only after the flush, as a refusal restores everything above. */
-        if (at_limit && act != ML_END)
-            metric_inc(tm(t, src, TM_JOIN_LIMIT));
     }
-    return true;
+    /* The append or the flush failed. Undo the append so that the line is
+     * presented again exactly once. A failed append can leave its separator
+     * behind, and each retry would add another one. */
+    src->joined.len       = saved_len;
+    src->join_lines       = saved_lines;
+    src->join_end_offset  = saved_end;
+    src->join_truncated   = saved_trunc;
+    src->join_reassembled = saved_reasm;
+    src->join_deadline_ms = saved_dl;
+    return false;
 }
 
 bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
@@ -545,13 +538,6 @@ static void count_line(tailer *t, source *src, bool malformed, size_t len)
     }
 }
 
-static size_t mean_line_bytes(const source *src);
-
-size_t tailer_mean_line_bytes(const source *src)
-{
-    return mean_line_bytes(src);
-}
-
 /* A line's recent cost, for sizing reads: 256 with no data yet, at least 16
  * so a file of empty lines cannot shrink reads to nothing. */
 static size_t mean_line_bytes(const source *src)
@@ -630,6 +616,29 @@ void tailer_resume(source *src, bool recorded)
     }
 }
 
+/* Delivers `e`, the record built from one stream's fragments, and clears
+ * those fragments. Returns false if the pipeline refuses the record.
+ *
+ * t->closing_pi marks the stream for emit_entry during the delivery. The
+ * record contains the fragment, so the fragment's start must not hold the
+ * checkpoint back for this record. It still holds the checkpoint back for a
+ * group on the other stream that the delivery flushes. The other stream's
+ * fragment also still holds it back. */
+static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
+{
+    t->closing_pi  = pi;
+    t->closing_end = e->end_offset;
+    bool taken     = deliver(t, src, e);
+    t->closing_pi  = -1;
+    if (!taken)
+        return false;
+    src->partial_active[pi]    = false;
+    src->partial_truncated[pi] = false;
+    buf_reset(&src->partial[pi]);
+    buf_shrink(&src->partial[pi], 2 * e->msg_len);
+    return true;
+}
+
 /* One physical line, `len` bytes at `line`, from file offset `start` and
  * consumed to `end_offset` (its newline, or the cut). `cut`: it is the head
  * of a longer line. */
@@ -693,22 +702,11 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         e.msg_len      = src->partial[pi].len;
         e.truncated    = src->partial_truncated[pi] || cut;
         e.reassembled  = true;
-
-        /* Open through the emit: emit_entry exempts this entry (closing_pi),
-         * while a group flushed during delivery is still bounded by it. */
-        t->closing_pi  = pi;
-        t->closing_end = e.end_offset;
-        bool taken     = deliver(t, src, &e);
-        t->closing_pi  = -1;
-        if (!taken) {
+        if (!deliver_fragment(t, src, pi, &e)) {
             src->partial[pi].len       = saved_len;
             src->partial_truncated[pi] = saved_truncated;
             return false;
         }
-        src->partial_active[pi]    = false;
-        src->partial_truncated[pi] = false;
-        buf_reset(&src->partial[pi]);
-        buf_shrink(&src->partial[pi], 2 * e.msg_len);
         count_line(t, src, false, len);
         return true;
     }
@@ -876,6 +874,21 @@ static void handle_eof(tailer *t, source *src)
         restart_cut_file(t, src);
 }
 
+/* Limits a read so that it stops at `end`. Returns true, and marks the file
+ * as read to its end, if the read offset is already at `end`. Otherwise
+ * shortens *want so that the read does not go past `end`. */
+static bool read_to(source *src, uint64_t end, size_t *want)
+{
+    if (src->read_offset >= end) {
+        src->eof        = true;
+        src->maybe_more = false;
+        return true;
+    }
+    if ((uint64_t)*want > end - src->read_offset)
+        *want = (size_t)(end - src->read_offset);
+    return false;
+}
+
 size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
 {
     size_t consumed     = 0;
@@ -926,26 +939,12 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             want = room_bytes;
 
         /* A file delivering what a stop left is read to the stop only. */
-        if (src->forget_position) {
-            if (src->read_offset >= src->stop_at) {
-                src->eof        = true;
-                src->maybe_more = false;
-                return consumed;
-            }
-            if ((uint64_t)want > src->stop_at - src->read_offset)
-                want = (size_t)(src->stop_at - src->read_offset);
-        }
+        if (src->forget_position && read_to(src, src->stop_at, &want))
+            return consumed;
         /* At shutdown, to where the file ended when the stop began; later
          * lines wait for the next start. */
-        if (src->drain_capped) {
-            if (src->read_offset >= src->drain_to) {
-                src->eof        = true;
-                src->maybe_more = false;
-                return consumed;
-            }
-            if ((uint64_t)want > src->drain_to - src->read_offset)
-                want = (size_t)(src->drain_to - src->read_offset);
-        }
+        if (src->drain_capped && read_to(src, src->drain_to, &want))
+            return consumed;
 
         /* The read buffer is made here, as tailer_rest() frees it when idle.
          * Without memory the file waits, as on a full sink. */
@@ -1115,20 +1114,24 @@ static bool flush_fragments(tailer *t, source *src)
             .truncated    = !src->finished || src->partial_truncated[pi],
             .reassembled  = true,
         };
-        /* Open through the emit, as in handle_line. */
-        t->closing_pi  = pi;
-        t->closing_end = e.end_offset;
-        bool taken     = deliver(t, src, &e);
-        t->closing_pi  = -1;
-        if (!taken)
+        if (!deliver_fragment(t, src, pi, &e))
             return false;
-        src->partial_active[pi]    = false;
-        src->partial_truncated[pi] = false;
-        buf_reset(&src->partial[pi]);
-        buf_shrink(&src->partial[pi], 2 * e.msg_len);
         /* Settle only up to `pending`: a torn tail there is left to be read
          * again, and settling past it would record bytes never shipped. */
         src->settle_owed = src->read_offset - src->pending.len;
+    }
+    return true;
+}
+
+/* Acknowledges the bytes read up to the offset in settle_owed, if one is
+ * set. These bytes will never be part of an entry. flush_fragments() and a
+ * cut line set the offset. Returns false if the in-flight ring has no room. */
+static bool settle(source *src)
+{
+    if (src->settle_owed) {
+        if (!settle_discarded(src, src->settle_owed))
+            return false;
+        src->settle_owed = 0;
     }
     return true;
 }
@@ -1172,11 +1175,8 @@ bool tailer_flush(tailer *t, source *src)
     /* Likewise a live file's group is re-read whole after the restart. */
     if (going_away(src) && !flush_group(t, src))
         return false;
-    if (src->settle_owed) {
-        if (!settle_discarded(src, src->settle_owed))
-            return false;
-        src->settle_owed = 0;
-    }
+    if (!settle(src))
+        return false;
     if (paused(src)) {
         /* Released only now: until the group was handed over, the fragments
          * kept its acknowledgement from moving the position past them. */
@@ -1243,10 +1243,5 @@ bool tailer_flush_eof(tailer *t, source *src)
         return false;
     if (!flush_group(t, src))
         return false;
-    if (src->settle_owed) {
-        if (!settle_discarded(src, src->settle_owed))
-            return false;
-        src->settle_owed = 0;
-    }
-    return true;
+    return settle(src);
 }
