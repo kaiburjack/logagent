@@ -35689,7 +35689,7 @@ out:
 }
 
 /* Checks a server that reads the request and never responds. Only the request
- * deadline ends the call, and h2_tick enforces it. */
+ * deadline ends the call, and grpc_tick enforces it. */
 static void scenario_grpc_times_out(void)
 {
     env e;

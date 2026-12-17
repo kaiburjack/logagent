@@ -1,9 +1,18 @@
-/* grpc.h -- unary gRPC calls over an h2 client.
+/* grpc.h -- unary gRPC calls over HTTP/2, one at a time.
  *
- * Adds the required headers, the 5-byte length prefix on each message, and
- * the status, which arrives in a trailer after the body. The gRPC status is
- * the result, not the HTTP status: a rejected call is HTTP 200 with
- * `grpc-status: 7`.
+ * gRPC is a thin thing sitting on HTTP/2, and this is the thin part: a set of
+ * required headers, a five-byte length prefix in front of every message, and a
+ * status that arrives *after* the body in a trailer. What it adds over HTTP/2
+ * is the last of those -- turning "the stream closed" into "the server accepted
+ * it", "the token is stale", or "come back later" -- because those are three
+ * different things to a sink and HTTP/2 has one word for all of them.
+ *
+ * Only unary calls. Streaming is a real part of gRPC and no part of writing
+ * log entries: the API method here takes one request and gives one response.
+ *
+ * The status code is the answer, not the HTTP status. A refused call is
+ * HTTP 200 with `grpc-status: 7` in its trailers, and a client that read the
+ * HTTP status would call that a success.
  */
 #ifndef LOGAGENT_GRPC_H
 #define LOGAGENT_GRPC_H
@@ -39,6 +48,8 @@ typedef struct {
     const char *host;
     uint16_t    port;
 
+    /* With TLS the client offers "h2" by ALPN and requires it. Without TLS it
+     * uses HTTP/2 with prior knowledge, as the test stubs do. */
     bool        tls;
     const char *ca_file;
     const char *ca_pem;
@@ -46,7 +57,11 @@ typedef struct {
 
     uint32_t connect_timeout_ms;
     uint32_t request_timeout_ms;
-    uint32_t idle_timeout_ms; /* see h2_config */
+    /* How long a session may stay without a call before the client closes
+     * it. 0 means CONN_IDLE_TIMEOUT_MS. */
+    uint32_t idle_timeout_ms;
+    /* The largest response message the client keeps. A longer one is
+     * dropped, but the status after it is still read. 0 means 256 KiB. */
     size_t   max_response_bytes;
 } grpc_config;
 
