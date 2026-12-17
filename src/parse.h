@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdint.h>
 
+#include "json.h"
 #include "record.h"
 #include "util.h"
 
@@ -49,7 +50,7 @@ static inline field_mask field_mask_without(field_mask a, field_mask b)
     return a;
 }
 
-enum { PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY };
+enum { PARSE_ROLE_FIELD, PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY };
 static constexpr uint8_t PARSE_SLOT_WALK = 0xff;
 
 typedef struct {
@@ -149,5 +150,20 @@ static inline log_severity http_status_severity(char first)
 
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
+
+static constexpr uint32_t PARSE_LAYOUT_MAX = 32;
+
+typedef struct {
+    uint64_t        key_bloom;
+    uint32_t        count;
+    uint8_t         prefix_count;
+    uint8_t         skip;
+    bool            plain;
+    uint8_t         roles[PARSE_LAYOUT_MAX];
+    json_key_prefix columns[PARSE_LAYOUT_MAX];
+} parse_layout;
+
+bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *cfg,
+                       const char *line, size_t len, parsed_line *out, parse_layout *layout);
 
 #endif

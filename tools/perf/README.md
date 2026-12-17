@@ -5,6 +5,39 @@ root; "builder" means `scripts/devpod.sh run '...'`, "workstation" the macOS
 checkout. Whatever the tools collect -- corpora taken from pods, a node's pod
 list, request bodies, build products -- goes to `data/`, which git ignores.
 
+## Linux task-clock samples on a Mac
+
+Use the local Podman machine with an existing toolchain image. Run this
+from the checkout on the Mac. It builds an unstripped static PIE in the
+container and prints the busiest functions in the agent's main thread.
+
+```sh
+python3 tools/perf/podman-profile.py localhost/logagent-toolchain:2026-12-14 sh -ec '
+  make -s -j8 static-arm64 BUILD=/tmp/build RELEASE_OPT="-O3 -g -flto=thin" \
+    CROSS_LDFLAGS="-static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none"
+  BIN=/tmp/build/arm64/logagent PROF="python3 tools/perf/task-clock.py /tmp/report" \
+    N=16 LINES=80000 SINK=loki FORMAT=json SHAPE=gke sh scripts/allocdrill.sh > /tmp/drill
+  grep -E "lines read|sent so far" /tmp/drill
+  head -25 /tmp/report
+'
+```
+
+`podman-profile.py` takes the VM's seccomp profile and changes only
+`perf_event_open`, allowing it with pid zero (the calling thread). The
+VM's SELinux container label also blocks perf events. This one disposable
+container runs with labeling disabled, all capabilities dropped, the
+checkout read-only and no external network. Use a trusted local image and
+command. The VM's settings and the cluster stay unchanged.
+
+`task-clock.py` starts the agent with the event disabled, maps its sample
+buffer and enables user-space instruction pointer sampling every 100 µs
+of CPU time. It skips startup before the buffer is ready. It reports self
+samples by symbol after shutdown. The drill's own CPU and RSS lines
+measure the wrapper. The AppleHV VM tested here offers
+software events only. Use the native parser benchmark below for hardware
+cycles and retired instructions, and Callgrind for whole-agent instruction
+counts. Compare CPU seconds and peak RSS in separate runs without a sampler.
+
 ## callgrind/ -- instructions, the referee for a code path (builder)
 
 - `cg.sh <tag> [callgrind flags]` -- `scripts/allocdrill.sh` under callgrind;
@@ -52,8 +85,10 @@ binary on it: absolute numbers move with the workstation's load.
 
 ## bench/ -- pure modules, natively (workstation)
 
-- `parse/run.sh [src dir] [tag] [arch]` -- instructions per `parse_line` for
-  five line shapes; `parse/cg.sh` is the same under callgrind (builder).
+- `parse/run.sh [src dir] [tag] [arch]` reports instructions and cycles per
+  line for five shapes using macOS `/usr/bin/time -l`. Each shape repeats
+  200,000 times with one shared layout on versions with `parse_line_cached`.
+  `parse/cg.sh` counts instructions under Callgrind (builder).
 - `redact/run.sh [src dir] [tag] [arch]` -- the masking of allocdrill's JSON
   line, and its parts.
 - `gzip/run.sh [src dir] [rounds] [cflags]` -- the gzip stream, fed each
@@ -73,8 +108,11 @@ binary on it: absolute numbers move with the workstation's load.
   made for the rules could come to), the rules applied as they are written,
   and what making the program costs. `edit/cg.sh <tag> <scenario> [mode]`
   says where one scenario's go, by function.
-- `parse-diff/run.sh [rev] [arch] [secs]` -- differential fuzzer: `parse_line`
-  at a revision against the tree's, every field compared, under ASan.
+- `parse-diff/run.sh [rev] [arch] [secs]` compares `parse_line` at a revision
+  with the working tree's parser under ASan. It feeds the current parser
+  each input twice to exercise layout reuse, then compares every field.
+  When an input cannot teach a layout, a fixed object primes the cache
+  before the second parse to exercise fallback on malformed input.
 - `size/variants.sh [arch...]` (builder) -- the release binary, and beside it
   the same build with one of its size settings undone or taken further (unwind
   tables, packed relocations, the libraries' -Os, the -Oz modules, LTO), each
@@ -243,6 +281,29 @@ The drill reads a backlog, hundreds of lines from one file at a time. On a
 running node a line often is the only one in its read pass and comes from
 another file than the line before; it then costs about a third more.
 `trickledrill.sh` measures that case.
+
+For the repeated-key JSON case, run
+`N=8 LINES=5000 SINK=loki FORMAT=json SHAPE=gke sh tools/perf/callgrind/cgprof.sh <binary> <tag>`
+on each unstripped static arm64 build. Against `97f9744`, caching field roles,
+recognising common severities a word at a time and writing short Loki metadata
+pairs directly reduced the total from 182.3 to 164.9 million instructions.
+Checking compact keys together with their punctuation brought it to 158.9
+million. All runs delivered all 40,000 records. This workload repeats the
+same keys in the same order throughout.
+
+On the M4 Max running the arm64 Linux VM, ten runs per release binary
+and shape processed 1.28 million records each from 16 files with varying
+CRI timestamps. The table compares median agent CPU time with `97f9744`
+using the GKE parsing and masking settings and a local Loki receiver.
+The changing-key case varies the last name among 37 names. The layout
+uses 1,232 bytes per pipeline, including 128 bytes for the latest change.
+
+| Input | CPU before | CPU after | Median peak RSS before | Median peak RSS after |
+|---|---:|---:|---:|---:|
+| Repeated JSON keys | 276 ms | 233 ms | 1,740 KiB | 1,748 KiB |
+| JSON access logs | 636 ms | 503 ms | 1,996 KiB | 2,108 KiB |
+| Changing last key | 302 ms | 288 ms | 1,740 KiB | 1,748 KiB |
+| Plain text | 216 ms | 217 ms | 1,740 KiB | 1,748 KiB |
 
 ## experiments/
 

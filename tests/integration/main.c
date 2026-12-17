@@ -25461,6 +25461,8 @@ static void scenario_loki_a_failed_attempt_says_what_the_server_said(void)
     env_done(&e);
 }
 
+static bool loki_metadata_is(const char *body, size_t len, const char *name, const char *value);
+
 static void scenario_loki_structured_metadata_keys(void)
 {
     env e;
@@ -25524,6 +25526,18 @@ static void scenario_loki_structured_metadata_keys(void)
     CHECK(has_key(&keys, k127));
     CHECK(has_key(&keys, want128));
     CHECK(!has_key(&keys, k128));
+
+    char small[123], large[124];
+    memset(small, 's', sizeof(small) - 1);
+    small[sizeof(small) - 1] = '\0';
+    memset(large, 'l', sizeof(large) - 1);
+    large[sizeof(large) - 1] = '\0';
+    snprintf(line, sizeof(line), "{\"msg\":\"boundary\",\"a\":\"%s\",\"b\":\"%s\"}", small, large);
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+    blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0 && loki_metadata_is(body, blen, "a", small));
+    CHECK(blen > 0 && loki_metadata_is(body, blen, "b", large));
 
     for (size_t i = 0; i < keys.len; i++) {
         char c = keys.p[i];

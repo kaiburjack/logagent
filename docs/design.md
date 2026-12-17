@@ -67,6 +67,18 @@ log files become the buffer: already sized, already rotated, and not the agent's
 emitted. But a group's bytes always sit *after* the end offset of every acknowledged record, so
 the safe offset cannot pass them. After a crash, the agent re-reads the group from its first line.
 
+**Repeated JSON keys can share one layout.** The pipeline uses 1,232 bytes on a 64-bit build
+to remember the ordered names and roles of a complete, flat object with fewer than 32 members.
+Each name must fit in 32 bytes and be safe to write between quotes without escaping. The scanner
+compares each key together with its quotes, colon and opening brace or comma. It parses every
+value anew. If a comparison fails, ordinary scanning resumes at that member. This also handles
+extra whitespace and escaped keys.
+
+The pipeline reuses roles only if all decoded names match in order and the values still qualify.
+Otherwise it selects fields normally and waits 64 eligible lines before learning another layout.
+During that wait the scanner can still match the leading keys shared by successive records.
+Reloading the configuration discards the layout.
+
 **The network never blocks, and never buffers without a bound.** A sink hands its batch to a
 non-blocking connection and gets "not now" until epoll reports it ready. A TLS handshake that must
 read during a write suspends itself instead of spinning. Failed batches are retried indefinitely

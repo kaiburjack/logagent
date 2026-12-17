@@ -607,8 +607,8 @@ static bool key_is_label(const char *k, size_t len)
     return true;
 }
 
-static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
-                                size_t val_len)
+[[gnu::noinline]] static bool put_large_metadata(buf *b, const char *key, size_t key_len,
+                                               const char *val, size_t val_len)
 {
     size_t body = 1 + pb_varint_size(key_len) + key_len + 1 + pb_varint_size(val_len) + val_len;
     size_t need = 1 + pb_varint_size(body) + body;
@@ -625,6 +625,28 @@ static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const c
     p += pb_varint_put(p, val_len);
     mem_copy(p, val, val_len);
     b->len += need;
+    return true;
+}
+
+static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
+                                size_t val_len)
+{
+    if (key_len > 123 || val_len > 123 - key_len)
+        return put_large_metadata(b, key, key_len, val, val_len);
+    size_t body = 4 + key_len + val_len;
+    if (buf_reserve(b, body + 2) != 0)
+        return false;
+    char *p = b->p + b->len;
+    p[0] = (char)((PB_ENTRY_METADATA << 3) | PB_WIRE_LEN);
+    p[1] = (char)body;
+    p[2] = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
+    p[3] = (char)key_len;
+    mem_copy(p + 4, key, key_len);
+    p += 4 + key_len;
+    p[0] = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
+    p[1] = (char)val_len;
+    mem_copy(p + 2, val, val_len);
+    b->len += body + 2;
     return true;
 }
 

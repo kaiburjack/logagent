@@ -31,12 +31,19 @@ int main(int argc, char **argv)
     static parsed_line pl;
     unsigned long sink = 0;
     size_t count = sizeof(LINES) / sizeof(LINES[0]);
+#ifdef CACHED
+    parse_layout layout = { 0 };
+#endif
     for (long k = 0; k < n; k++) {
         for (size_t i = 0; i < count; i++) {
             if (which >= 0 && (size_t)which != i)
                 continue;
             const char *l = LINES[i];
+#ifdef CACHED
+            bool ok = parse_line_cached(a, &rendered, &cfg, l, strlen(l), &pl, &layout);
+#else
             bool ok = parse_line(a, &rendered, &cfg, l, strlen(l), &pl);
+#endif
             sink += ok + pl.field_count + pl.msg_len + (unsigned long)pl.severity;
         }
     }

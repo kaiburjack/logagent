@@ -65,9 +65,10 @@ struct pipeline {
     const char *self_pod;
     bool        self_warned;
 
-    arena scratch;
-    buf   rendered;
-    buf redacted;
+    arena        scratch;
+    parse_layout layout;
+    buf          rendered;
+    buf          redacted;
 
     pod_meta meta;
 
@@ -536,6 +537,7 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->cfg        = cfg;
     p->sinks      = sinks;
     p->sink_count = sink_count;
+    p->layout     = (parse_layout){ 0 };
 
     p->cfg_text_needs_meta = config_text_needs_meta(cfg);
 
@@ -1133,7 +1135,8 @@ bool pipeline_emit(void *ud, const entry *e)
             pl.fields[pl.field_count++] = e->fields[i];
         pl.keys_plain = true;
     } else {
-        parse_line(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl);
+        parse_line_cached(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl,
+                          &p->layout);
     }
 
     bool json_matched = pl.matched;

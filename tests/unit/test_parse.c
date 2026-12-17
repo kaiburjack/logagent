@@ -433,6 +433,125 @@ static void test_custom_keys(void)
     check_field(&pl, "msg", "decoy");
 }
 
+static void check_cached(parse_layout *layout, const char *line)
+{
+    parsed_line pl;
+    bool ok = parse_line(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl);
+    describe(&walked_text, ok, &pl, line);
+    ok = parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl, layout);
+    describe(&indexed_text, ok, &pl, line);
+    if (indexed_text.len != walked_text.len ||
+        memcmp(indexed_text.p, walked_text.p, walked_text.len) != 0)
+        test_failf(__FILE__, __LINE__, "cached parse differs for %s", line);
+    if (pl.keys_plain)
+        for (uint32_t i = 0; i < pl.field_count; i++)
+            CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
+}
+
+static void test_repeated_json_keys(void)
+{
+    setup();
+    g_cfg.max_field_bytes = 8;
+    parse_config_index(&g_cfg);
+    static const char first[] = "{\"level\":\"info\",\"msg\":\"first\",\"t\":1,\"key\":1}";
+    static const char *const next[] = {
+        "{\"level\":\"WaRn\",\"msg\":\"second\",\"t\":2,\"key\":\"changed\"}",
+        "{\"level\":3,\"msg\":\"escaped\\nmessage\",\"t\":\"3\",\"k\\u0065y\":true}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":0,\"key\":1}",
+        "{\"level\":\"nope\",\"msg\":\"x\",\"t\":3,\"key\":1}",
+        "{\"level\":\"err\",\"msg\":false,\"t\":3,\"key\":1}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"key\":null}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"key\":{\"n\":1}}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"key\":\"oversized\"}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"k.y\":2}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"msg\":\"y\"}",
+        "{\"msg\":\"x\",\"level\":\"warn\",\"key\":3,\"t\":4}",
+        "{\"msg\":\"x\"}",
+        "{\"level\":\"err\",\"msg\":\"x\",\"t\":3,\"key\":1} trailing",
+    };
+    for (size_t i = 0; i < _Countof(next); i++) {
+        parse_layout layout = { 0 };
+        check_cached(&layout, first);
+        CHECK(layout.count == 4 && layout.plain);
+        check_cached(&layout, next[i]);
+        if (i < 2)
+            CHECK_U64(layout.count, 4);
+    }
+
+    parse_layout layout = { 0 };
+    check_cached(&layout, "{\"a\":1,\"b\":2}");
+    check_cached(&layout, "{\"a\":3,\"b\":4}");
+    check_cached(&layout, "{\"a\":3,\"a\":4}");
+    CHECK(layout.count == 0 && layout.skip > 0);
+    for (unsigned i = 0; i < 100; i++)
+        check_cached(&layout, "{\"a.b\":3,\"c\":4}");
+    CHECK(layout.count == 2 && !layout.plain);
+
+    setup();
+    g_cfg.message_keys[0] = "level";
+    parse_config_index(&g_cfg);
+    layout = (parse_layout){ 0 };
+    check_cached(&layout, "{\"level\":\"info\",\"x\":1}");
+    CHECK_U64(layout.count, 0);
+    setup();
+}
+
+static void test_json_prefix_fallback(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const char first[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
+    static const char *const next[] = {
+        " \t{\"level\":\"warn\",\"msg\":\"test\",\"a\":2} \n",
+        "{\"level\": \"info\", \"msg\":\"ok\",\"a\":1}",
+        "{\"level\":\"info\",\"msg\" :\"ok\",\"a\":1}",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,\"b\":2}",
+        "{\"level\":\"info\",\"msg\":\"a\\tb\",\"a\":-1.25e-2}",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":[1,2],\"b\":true}",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":01}",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":}",
+        "{\"level\":\"info\",\"msg\":\"ok\" \"a\":1}",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,}",
+        "{\"level\":\"info\",\"msg\":\"unfinished",
+        "{\"level\":\"info\",\"msg\":",
+        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1",
+    };
+    for (size_t i = 0; i < _Countof(next); i++) {
+        parse_layout layout = { 0 };
+        check_cached(&layout, first);
+        CHECK_U64(layout.prefix_count, 3);
+        check_cached(&layout, next[i]);
+    }
+
+    parse_layout layout = { 0 };
+    check_cached(&layout, first);
+    check_cached(&layout, "{\"level\":\"info\",\"msg\":\"ok\",\"b\":2}");
+    CHECK(layout.count == 0 && layout.prefix_count == 2);
+    check_cached(&layout, "{\"level\":\"warn\",\"msg\":\"err\",\"level\":\"info\"}");
+    CHECK_U64(layout.prefix_count, 2);
+    check_cached(&layout, "{\"level\":\"warn\",\"x\":3}");
+    CHECK_U64(layout.prefix_count, 1);
+    check_cached(&layout, "{\"y\":4}");
+    CHECK_U64(layout.prefix_count, 0);
+
+    static const char *const escaped[] = { "{\"a\\\"b\":1}", "{\"a\\\\b\":2}", "{\"a\\tb\":3}" };
+    for (size_t i = 0; i < _Countof(escaped); i++) {
+        layout = (parse_layout){ 0 };
+        check_cached(&layout, escaped[i]);
+        CHECK_U64(layout.prefix_count, 0);
+    }
+
+    layout = (parse_layout){ 0 };
+    check_cached(&layout, first);
+    check_cached(&layout, "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,"
+                          "\"a1\":1,\"a2\":2,\"a3\":3,\"a4\":4,\"a5\":5,\"a6\":6,"
+                          "\"a7\":7,\"a8\":8,\"a9\":9,\"b1\":1,\"b2\":2,\"b3\":3,"
+                          "\"b4\":4,\"b5\":5,\"b6\":6,\"b7\":7,\"b8\":8,\"b9\":9,"
+                          "\"c1\":1,\"c2\":2,\"c3\":3,\"c4\":4,\"c5\":5,\"c6\":6,"
+                          "\"c7\":7,\"c8\":8,\"c9\":9,\"d1\":1,\"d2\":2,\"d3\":3}");
+    setup();
+}
+
 static void test_indexed_config_agrees(void)
 {
     static const char *const LINE[] = {
@@ -779,6 +898,8 @@ void suite_parse(void)
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);
     test_run("parse/custom-keys", test_custom_keys);
     test_run("parse/indexed-config-agrees", test_indexed_config_agrees);
+    test_run("parse/repeated-json-keys", test_repeated_json_keys);
+    test_run("parse/json-prefix-fallback", test_json_prefix_fallback);
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);

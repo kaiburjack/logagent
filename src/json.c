@@ -828,6 +828,62 @@ malformed:
     return -1;
 }
 
+bool json_key_prefix_init(json_key_prefix *prefix, const char *key, size_t len, bool first)
+{
+    if (!len || len > sizeof(prefix->text) - 4)
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)key[i] < 0x20 || key[i] == '"' || key[i] == '\\')
+            return false;
+    prefix->len     = (uint8_t)len;
+    prefix->text[0] = first ? '{' : ',';
+    prefix->text[1] = '"';
+    mem_copy(prefix->text + 2, key, len);
+    prefix->text[len + 2] = '"';
+    prefix->text[len + 3] = ':';
+    return true;
+}
+
+int json_scan_prefixed(json_scan *sc, json_scan_member *out, uint32_t max, uint32_t *count,
+                       const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched)
+{
+    *matched = 0;
+    if (!sc->open || !sc->first || !expected || expected >= max)
+        return json_scan_batch(sc, out, max, count);
+
+    const char *s = sc->s;
+    size_t      i = sc->i - 1;
+    uint32_t    n = 0;
+    for (; n < expected; n++) {
+        const json_key_prefix *prefix = &prefixes[n];
+        size_t                 width  = (size_t)prefix->len + 4;
+        if (sc->len - i <= width || !mem_eq(prefix->text, s + i, width) ||
+            (unsigned char)s[i + width] <= ' ')
+            break;
+        out[n].key     = s + i + 2;
+        out[n].key_len = prefix->len;
+        if (!scan_value_at(sc, i + width, &out[n].val, &i)) {
+            sc->open = false;
+            *count   = n;
+            return -1;
+        }
+    }
+    if (n) {
+        *matched  = n;
+        sc->first = false;
+        sc->i     = i;
+        if (n == expected && sc->len - i == 1 && s[i] == '}') {
+            sc->open = false;
+            sc->i++;
+            *count = n;
+            return 0;
+        }
+    }
+    int rc = json_scan_batch(sc, out + n, max - n, count);
+    *count += n;
+    return rc;
+}
+
 int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val)
 {
     json_scan_member m;

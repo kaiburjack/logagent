@@ -39,7 +39,18 @@ void RUN(const dcfg *c, const char *line, size_t len, dres *r)
     static buf         rendered;
     static parsed_line pl;
     memset(r, 0, sizeof(*r));
-    r->ok              = parse_line(&a, &rendered, &cfg, line, len, &pl);
+#ifdef CACHED
+    parse_layout layout = { 0 };
+    parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
+    if (!layout.count) {
+        static const char seed[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
+        layout = (parse_layout){ 0 };
+        parse_line_cached(&a, &rendered, &cfg, seed, sizeof(seed) - 1, &pl, &layout);
+    }
+    r->ok = parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
+#else
+    r->ok = parse_line(&a, &rendered, &cfg, line, len, &pl);
+#endif
     r->matched         = pl.matched;
     r->has_ts          = pl.has_ts;
     r->lift_incomplete = pl.lift_incomplete;

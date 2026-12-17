@@ -332,6 +332,14 @@ static bool ieq(const char *s, size_t len, const char *want)
 
 bool log_severity_parse(const char *s, size_t len, log_severity *out)
 {
+    if (len == 4) {
+        uint32_t word = load_u32(s) | UINT32_C(0x20202020);
+        if (word == load_u32("info") || word == load_u32("warn")) {
+            *out = word == load_u32("info") ? LOG_SEV_INFO : LOG_SEV_WARN;
+            return true;
+        }
+    }
+
     static const struct {
         const char  *name;
         uint8_t      len;

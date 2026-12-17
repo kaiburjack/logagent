@@ -183,7 +183,8 @@ typedef struct {
     size_t   off;
 } copied_ref;
 
-static constexpr uint32_t SCAN_BATCH = 32;
+static constexpr uint32_t SCAN_BATCH = PARSE_LAYOUT_MAX;
+static constexpr uint8_t LAYOUT_RETRY_LINES = 64;
 
 typedef struct {
     const char *msg;
@@ -257,8 +258,81 @@ typedef struct {
     return true;
 }
 
-bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
-                size_t len, parsed_line *out)
+[[gnu::noinline]] static void remember_layout(parse_layout *layout, const json_parse_config *cfg,
+                                              const json_scan_member *batch, uint32_t n,
+                                              const parsed_line *out)
+{
+    bool plain = true;
+    for (uint32_t i = 0; i < n; i++) {
+        const json_scan_member *m = &batch[i];
+        if (!m->val.s || !json_key_prefix_init(&layout->columns[i], m->key, m->key_len, i == 0))
+            return;
+        const parse_role_slot *slot = &cfg->role_slot[role_slot_of(m->key, m->key_len)];
+        if (slot->count == PARSE_SLOT_WALK)
+            return;
+        layout->roles[i] = PARSE_ROLE_FIELD;
+        for (uint8_t r = 0; r < slot->count; r++) {
+            if (slot->len[r] != m->key_len || !mem_eq(slot->name[r], m->key, m->key_len))
+                continue;
+            if (layout->roles[i] != PARSE_ROLE_FIELD)
+                return;
+            layout->roles[i] = slot->role[r];
+        }
+        if (layout->roles[i] == PARSE_ROLE_FIELD)
+            plain &= record_name_is_plain(m->key, m->key_len);
+    }
+    layout->key_bloom    = out->key_bloom;
+    layout->plain        = plain;
+    layout->count        = n;
+    layout->prefix_count = (uint8_t)n;
+    layout->skip         = 0;
+}
+
+static bool apply_layout(const parse_layout *layout, const json_scan_member *batch,
+                         const json_parse_config *cfg, size_t cap, parsed_line *out, bool verified)
+{
+    uint32_t field = 0;
+    for (uint32_t i = 0; i < layout->count; i++) {
+        const json_key_prefix  *col = &layout->columns[i];
+        const json_scan_member *m   = &batch[i];
+        const json_scalar      *v   = &m->val;
+        if (!verified && (m->key_len != col->len || !mem_eq(col->text + 2, m->key, m->key_len)))
+            return false;
+        switch (layout->roles[i]) {
+        case PARSE_ROLE_FIELD:
+            if (!v->s || v->len > cap || (v->kind == JSON_NULL && !cfg->lift_nulls))
+                return false;
+            out->fields[field++] = (log_field){ m->key, col->len, v->s, (uint32_t)v->len };
+            break;
+        case PARSE_ROLE_MESSAGE:
+            if (v->kind != JSON_STRING)
+                return false;
+            out->msg     = v->s;
+            out->msg_len = v->len;
+            break;
+        case PARSE_ROLE_SEVERITY:
+            if (!sev_from_scalar(v, &out->severity))
+                return false;
+            break;
+        case PARSE_ROLE_TIME:
+            if (!ts_from_scalar(v, &out->ts_ns) || !out->ts_ns)
+                return false;
+            out->has_ts     = true;
+            out->ts_key     = m->key;
+            out->ts_key_len = col->len;
+            out->ts_val     = v->s;
+            out->ts_val_len = (uint32_t)v->len;
+            break;
+        }
+    }
+    out->field_count = field;
+    out->key_bloom   = layout->key_bloom;
+    out->keys_plain  = layout->plain;
+    return true;
+}
+
+bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *cfg,
+                       const char *line, size_t len, parsed_line *out, parse_layout *layout)
 {
     parsed_line_reset(out);
 
@@ -289,14 +363,46 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     }
 
     json_scan_member batch[SCAN_BATCH];
+    uint32_t         columns = 0;
     for (int more = 1; more > 0;) {
         uint32_t n;
-        more = json_scan_batch(&sc, batch, SCAN_BATCH, &n);
+        uint32_t verified = 0;
+        if (layout && layout->prefix_count && lifting && !walk)
+            more = json_scan_prefixed(&sc, batch, SCAN_BATCH, &n, layout->columns,
+                                      layout->prefix_count, &verified);
+        else
+            more = json_scan_batch(&sc, batch, SCAN_BATCH, &n);
         if (more < 0) {
             parsed_line_reset(out);
             return false;
         }
 
+        if (more)
+            layout = nullptr;
+        if (layout && n && lifting && !walk) {
+            if (layout->skip) {
+                layout->skip--;
+                layout->prefix_count = (uint8_t)verified;
+            } else if (layout->count == n &&
+                       apply_layout(layout, batch, cfg, cap, out, verified == n)) {
+                if (!out->msg) {
+                    out->msg     = line;
+                    out->msg_len = len;
+                }
+                out->matched = true;
+                return true;
+            } else {
+                layout->skip = LAYOUT_RETRY_LINES;
+                if (layout->count) {
+                    layout->count        = 0;
+                    layout->prefix_count = (uint8_t)verified;
+                    parsed_line_reset(out);
+                } else {
+                    layout->prefix_count = 0;
+                    columns              = n;
+                }
+            }
+        }
         for (uint32_t b = 0; b < n; b++) {
             const char        *key     = batch[b].key;
             size_t             key_len = batch[b].key_len;
@@ -382,7 +488,16 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     for (uint32_t i = 0; i < ref_count; i++)
         out->fields[refs[i].field].val = rendered->p + refs[i].off;
 
+    if (columns && !out->lift_incomplete && !ref_count && columns == out->field_count + rs.members)
+        remember_layout(layout, cfg, batch, columns, out);
+
     return true;
+}
+
+bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
+                size_t len, parsed_line *out)
+{
+    return parse_line_cached(scratch, rendered, cfg, line, len, out, nullptr);
 }
 
 bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out)
