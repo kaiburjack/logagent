@@ -861,7 +861,7 @@ VALGRIND ?= valgrind
 # Measures the redactor's cost per line in nanoseconds, at the release
 # optimization level. Built from sources instead of $(OBJ_LIB), so that a
 # sanitizer build directory cannot give it instrumented objects.
-bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
+bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c src/mono.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_redact $^
 	$(BUILD)/bench_redact
@@ -869,14 +869,14 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 # Measures the compressor that the OTLP sink applies to every request. Built
 # from sources like bench-redact, so that it is measured on its own and not
 # with whatever a build directory contains.
-bench-gzip: tests/bench/bench_gzip.c src/deflate.c src/util.c
+bench-gzip: tests/bench/bench_gzip.c src/deflate.c src/util.c src/mono.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_gzip $^
 	$(BUILD)/bench_gzip
 
 # Measures the cost of protobuf length prefixes. Built from sources like
 # bench-redact, for the same reason.
-bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c
+bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c src/mono.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^
 	$(BUILD)/bench_proto
