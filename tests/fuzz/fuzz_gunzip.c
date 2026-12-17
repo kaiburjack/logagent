@@ -50,7 +50,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         ctx = gzip_new();
     FUZZ_ASSERT(ctx != nullptr, "out of memory");
     buf gz = { 0 }, back = { 0 };
-    FUZZ_ASSERT(gzip_compress(ctx, &gz, (const char *)data, size) == 0, "compress failed");
+    FUZZ_ASSERT(gzip_stream_begin(ctx, &gz, size) == 0 &&
+                    gzip_stream_feed(ctx, &gz, data, size) == 0 && gzip_stream_end(ctx, &gz) == 0,
+                "compress failed");
     taken r = { .keep = &back };
     st      = gunzip(gz.p, gz.len, take, &r, nullptr);
     FUZZ_ASSERT(st == GUNZIP_OK, "the writer's member does not decode");

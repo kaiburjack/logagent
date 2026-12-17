@@ -17,9 +17,6 @@ static constexpr size_t   LZ_MAX_DISTANCE  = 65535u;
 
 /* Blocks of up to 4 MB, the most the descriptor can name: an OTLP request is
  * under 3 MB, so it is one block and the finder sees all of it. */
-static constexpr size_t  LZ_BLOCK    = (size_t)4 << 20;
-static constexpr uint8_t LZ_FLG      = 0x60; /* version 01, independent blocks */
-static constexpr uint8_t LZ_BD       = 0x70; /* blocks of up to 4 MB */
 static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31; /* a block size: kept as it was */
 
 /* The match table: 8192 entries, 32 KB. On captured OTLP requests 64 KB was
@@ -162,10 +159,10 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-/* Compresses n bytes at `base` in `win` (win[i] is stream position
- * win_base + i, as the table holds). Matches start from `lo` on (the block
- * when independent, the last 64 KB when linked), at most LZ_MAX_DISTANCE
- * back. Always inlined, so an independent block pays nothing for streaming. */
+/* Compresses the block of n bytes at `base`, which lies in `win`. win[i] is
+ * stream position win_base + i, and the table holds stream positions. A match
+ * may name any byte from `lo` on, and goes back at most LZ_MAX_DISTANCE. The
+ * end rules are the block's own. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
                                                           uint64_t win_base, const char *base,
                                                           size_t n, const char *lo,
@@ -240,65 +237,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     }
 #undef POS
 #undef PTR
-}
-
-size_t lz4_max_compressed_len(size_t n)
-{
-    size_t blocks = n / LZ_BLOCK + 1;
-    /* The descriptor, the end mark, and per block its size and the larger of
-     * storing it raw and compress_block's worst case (a token and a length
-     * byte per 255 literals). */
-    return 7 + 4 + n + n / 255 + blocks * (4 + 16);
-}
-
-int lz4_compress(buf *out, const char *in, size_t n)
-{
-    uint32_t table[1u << LZ_MAX_HASH_BITS];
-
-    /* Reserve the whole frame once: everything below writes through `op`
-     * unchecked, relying on this bound. */
-    if (buf_reserve(out, lz4_max_compressed_len(n)) != 0)
-        return -1;
-
-    char               *op  = out->p + out->len;
-    const unsigned char d[] = { LZ_FLG, LZ_BD };
-    put32le(op, 0x184D2204u);
-    op[4] = (char)LZ_FLG;
-    op[5] = (char)LZ_BD;
-    static_assert(sizeof(d) < 4, "xxh32_under4 has no word-at-a-time part");
-    op[6] = (char)((xxh32_under4(d, sizeof(d)) >> 8) & 0xff);
-    op += 7;
-
-    for (size_t off = 0; off < n; off += LZ_BLOCK) {
-        size_t len = n - off < LZ_BLOCK ? n - off : LZ_BLOCK;
-
-        /* Sized to the block, as in snappy.c: a request of a few KB neither
-         * clears nor spreads over the table a megabyte needs. */
-        uint32_t bits = LZ_MIN_HASH_BITS;
-        while (bits < LZ_MAX_HASH_BITS && ((size_t)1 << bits) < len)
-            bits++;
-        memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
-
-        char  *size_at = op;
-        char  *data    = op + 4;
-        const char *blk = in + off;
-        char       *end = compress_block(data, blk, 0, blk, len, blk, table, 32 - bits);
-        size_t packed  = (size_t)(end - data);
-        if (packed >= len) {
-            /* Nothing gained: the block goes as it is, which the size says. */
-            memcpy(data, in + off, len);
-            put32le(size_at, (uint32_t)len | LZ_STORED);
-            op = data + len;
-        } else {
-            put32le(size_at, (uint32_t)packed);
-            op = end;
-        }
-    }
-
-    put32le(op, 0); /* the end mark */
-    op += 4;
-    out->len = (size_t)(op - out->p);
-    return 0;
 }
 
 /* -------------------------------------------------------------- stream -- */

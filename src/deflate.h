@@ -27,18 +27,15 @@ void      gzip_free(gzip_ctx *ctx);
 gzip_ctx *gzip_shared(void);
 void      gzip_shared_free(void);
 
-/* Upper bound on what gzip_compress() appends for `n` input bytes. */
-size_t gzip_max_compressed_len(size_t n);
-
-/* Appends one complete, self-contained gzip member for `in`; an empty input
- * gives a valid empty member. Returns 0, or -1 if `out` could not grow. */
-int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
-
-/* One member written in pieces: begin, feed, end. The input is never held
- * whole, only a 128 KB window kept with the context; the member is what
- * gzip_compress() would write while the input fits in that window. `hint`
- * (the expected input size) sizes the hash table. Each returns 0, or -1 if
- * `out` or the window could not grow. */
+/* Writes one gzip member a piece at a time, as its input is made: begin, feed
+ * any number of pieces, end. The member is the same however the input is cut
+ * into pieces, byte for byte while the input fits the window. The input is
+ * never held whole. The stream keeps a 128 KB window of it, made at the first
+ * stream and kept with the context. `hint` is about how much input is coming,
+ * and sizes the match table. Each returns 0, or -1 if `out` or the window
+ * could not grow. `out` holds the member once gzip_stream_end() has returned
+ * 0. An empty input gives a valid empty member. Members are independent:
+ * nothing of one is used to compress the next. */
 int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint);
 int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n);
 int gzip_stream_end(gzip_ctx *ctx, buf *out);

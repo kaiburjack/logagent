@@ -72,18 +72,24 @@ static void stream_check(const uint8_t *data, size_t size, bool cut)
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    buf packed = { 0 }, back = { 0 };
+    buf packed = { 0 }, back = { 0 }, in = { 0 };
 
-    /* A buffer of exactly the bound, so that writing one byte past it is a
-     * heap overflow the sanitiser sees rather than slack it does not. */
-    size_t bound = snappy_max_compressed_len(size);
-    packed.p     = malloc(bound ? bound : 1);
+    /* A buffer of the length's varint and exactly the bound, so that writing
+     * one byte past it is a heap overflow the sanitiser sees rather than
+     * slack it does not. A run of the whole input reserves exactly the bound,
+     * so the buffer does not grow. */
+    size_t bound = 5 + snappy_max_compressed_len(size);
+    packed.p     = malloc(bound);
     FUZZ_ASSERT(packed.p != nullptr, "out of memory");
     packed.cap = bound;
 
-    FUZZ_ASSERT(snappy_compress(&packed, (const char *)data, size) == 0,
+    snappy_stream ss;
+    FUZZ_ASSERT(snappy_stream_begin(&ss, &packed, size) == 0 &&
+                    buf_append(&in, data, size) == 0 &&
+                    snappy_stream_end(&ss, &packed, &in) == 0,
                 "compress failed with the bound reserved");
-    FUZZ_ASSERT(packed.len <= bound, "output exceeds snappy_max_compressed_len");
+    FUZZ_ASSERT(packed.cap == bound, "the run reserved more than the bound");
+    buf_free(&in);
 
     FUZZ_ASSERT(snappy_ref_uncompress(packed.p, packed.len, &back),
                 "the reference decoder refused the output");

@@ -9,11 +9,25 @@
 
 /* ------------------------------------------------------------- checks -- */
 
+/* Compresses all of `data` into `out` as one run of a stream. Returns 0, or
+ * -1 on failure. */
+static int sn_whole(buf *out, const char *data, size_t n)
+{
+    snappy_stream ss;
+    buf           in = BUF_INIT;
+    int           rc = snappy_stream_begin(&ss, out, n) != 0 || buf_append(&in, data, n) != 0 ||
+                     snappy_stream_end(&ss, out, &in) != 0
+                           ? -1
+                           : 0;
+    buf_free(&in);
+    return rc;
+}
+
 static void round_trip(const char *what, const char *data, size_t n)
 {
     buf packed = BUF_INIT, back = BUF_INIT;
 
-    if (snappy_compress(&packed, data, n) != 0) {
+    if (sn_whole(&packed, data, n) != 0) {
         test_failf(__FILE__, __LINE__, "%s: compress failed", what);
         goto out;
     }
@@ -47,7 +61,7 @@ static void test_empty_and_tiny(void)
 
     /* An empty input is a single zero-length varint and nothing else. */
     buf b = BUF_INIT;
-    CHECK(snappy_compress(&b, "", 0) == 0);
+    CHECK(sn_whole(&b, "", 0) == 0);
     CHECK_U64(b.len, 1);
     CHECK_U64((unsigned char)b.p[0], 0);
     buf_free(&b);
@@ -104,7 +118,7 @@ static void test_repetitive(void)
      * bytes in three, so 21:1 is the format's ceiling and anything near it
      * means the matcher is extending runs properly. */
     buf b = BUF_INIT;
-    CHECK(snappy_compress(&b, data, sizeof(data)) == 0);
+    CHECK(sn_whole(&b, data, sizeof(data)) == 0);
     CHECK(b.len < sizeof(data) / 15);
     buf_free(&b);
 
@@ -128,7 +142,7 @@ static void test_log_lines(void)
     round_trip("log lines", lines.p, lines.len);
 
     buf b = BUF_INIT;
-    CHECK(snappy_compress(&b, lines.p, lines.len) == 0);
+    CHECK(sn_whole(&b, lines.p, lines.len) == 0);
     /* Loki's push path lives or dies on this ratio. */
     CHECK(b.len < lines.len / 5);
     buf_free(&b);
@@ -174,8 +188,8 @@ static void test_short_literals(void)
     round_trip("digits between copies", data, n);
 }
 
-/* Input larger than one 64 KB block, so the encoder resets its table and the
- * offsets stay inside sixteen bits. */
+/* Input longer than 64 KB in one run, so the encoder must keep every offset
+ * inside sixteen bits. */
 static void test_multiple_blocks(void)
 {
     size_t n    = 200 * 1024;
@@ -371,33 +385,13 @@ static void test_stream_literal_past_64k(void)
     buf_free(&want);
 }
 
-/* Fed a quarter-block at a time, the stream is the one-shot, byte for byte:
- * its runs are exactly the one-shot's blocks. */
-static void test_stream_is_the_one_shot(void)
-{
-    buf b = BUF_INIT, whole = BUF_INIT, z = BUF_INIT, in = BUF_INIT;
-    for (unsigned i = 0; i < 5000; i++)
-        CHECK_U64(buf_printf(&b, "{\"seq\":%u,\"msg\":\"answered %u in %ums\"}\n", i,
-                             200 + i % 3, i % 17),
-                  0);
-    snappy_stream ss;
-    CHECK_U64(snappy_compress(&whole, b.p, b.len), 0);
-    CHECK_U64(snappy_stream_begin(&ss, &z, b.len), 0);
-    CHECK(sn_feed(&ss, &z, &in, b.p, b.len));
-    CHECK_U64(snappy_stream_end(&ss, &z, &in), 0);
-    CHECK(z.len == whole.len && memcmp(z.p, whole.p, z.len) == 0);
-    buf_free(&b);
-    buf_free(&whole);
-    buf_free(&z);
-    buf_free(&in);
-}
-
-/* The same when more than a quarter of a block is written between takes, as
- * the Loki sink writes it: pieces it closes once they reach 16 KB, so each
- * one past that by the entry that crossed the line -- 32 KB here, a stack
- * trace joined into one -- after the short last pieces of other streams have
- * left a block less a byte waiting. Log lines, which compress well, so that
- * the output of the run does not pay for its own reserve. */
+/* Checks that snappy_stream_slack() is enough when more than a quarter of a
+ * block is written between takes, as the Loki sink writes it. The sink closes
+ * pieces once they reach 16 KB, so each piece passes that by the entry that
+ * crossed the line. Here that entry is 32 KB, a stack trace joined into one,
+ * and it comes after the short last pieces of other streams left a block less
+ * a byte waiting. The input is log lines, which compress well, so that the
+ * run's output does not use up its own reserve. */
 static void test_stream_slack_holds_past_a_quarter_block(void)
 {
     static constexpr size_t PIECES[] = { 16896, 16896, 16896, 14847, 16384 + 32768 };
@@ -497,7 +491,6 @@ void suite_snappy(void)
     test_run("snappy/stream-round-trips", test_stream_round_trips);
     test_run("snappy/stream-region-reach", test_stream_region_reach);
     test_run("snappy/stream-literal-past-64k", test_stream_literal_past_64k);
-    test_run("snappy/stream-is-the-one-shot", test_stream_is_the_one_shot);
     test_run("snappy/stream-slack-is-enough", test_stream_slack_is_enough);
     test_run("snappy/stream-slack-holds-past-a-quarter-block",
              test_stream_slack_holds_past_a_quarter_block);

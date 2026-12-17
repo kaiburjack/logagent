@@ -70,20 +70,28 @@ static void build_plain(buf *b, unsigned records)
 
 static gzip_ctx *g_ctx;
 
+static int compress_whole(buf *out, const buf *in)
+{
+    if (gzip_stream_begin(g_ctx, out, in->len) != 0 ||
+        gzip_stream_feed(g_ctx, out, in->p, in->len) != 0)
+        return -1;
+    return gzip_stream_end(g_ctx, out);
+}
+
 static void run(const char *what, const buf *in, unsigned iters)
 {
     buf out = BUF_INIT;
 
     /* One pass first, so the report is about steady state rather than about
      * the first touch of a cold table. */
-    if (gzip_compress(g_ctx, &out, in->p, in->len) != 0)
+    if (compress_whole(&out, in) != 0)
         exit(1);
     size_t packed = out.len;
 
     uint64_t t0 = now_ns();
     for (unsigned i = 0; i < iters; i++) {
         buf_reset(&out);
-        if (gzip_compress(g_ctx, &out, in->p, in->len) != 0)
+        if (compress_whole(&out, in) != 0)
             exit(1);
     }
     uint64_t ns = now_ns() - t0;

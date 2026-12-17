@@ -636,11 +636,22 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
     head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
 }
 
-/* The match finder over win[0..end): writes each match from ctx->pos up to
- * `limit`, with the literals before it. A stream holds back a longest match
- * so each position sees as much ahead as in one call. A stream's win[] starts
- * at a multiple of the window (stream_slide()), so offsets keep the tables'
- * low bits. Always inlined, so a one-shot call pays nothing for streaming. */
+/* The match finder, over win[0..end). It looks at every position from
+ * ctx->pos up to `limit` and writes each match with the literals before it.
+ * Until the stream ends, `limit` stays a longest match short of `end`, so
+ * that each position is looked at with as much input ahead of it as if the
+ * whole input were there.
+ *
+ * Positions are offsets into win[]. The tables keep them modulo the window,
+ * and a stream's win[] begins at a multiple of the window -- see
+ * stream_slide() -- so an offset has the low bits of the stream position it
+ * stands for, which are all the tables hold, and nothing needs translating
+ * when the window moves. A match reaches back at most the window, so win[]
+ * need hold no more than the window before the first position looked at.
+ *
+ * Inlined, so that the bit writer, the tables and the finder's position are
+ * locals for the loop's duration and nothing of them goes back to memory per
+ * byte. */
 [[gnu::always_inline]] static inline void df_find(gzip_ctx *ctx, bitw *wp,
                                                   const unsigned char *win, size_t end,
                                                   size_t limit, unsigned shift)
@@ -793,69 +804,6 @@ void gzip_free(gzip_ctx *ctx)
     free(ctx->prev);
     buf_free(&ctx->own);
     free(ctx);
-}
-
-size_t gzip_max_compressed_len(size_t n)
-{
-    /* Nine bits a byte at worst, plus the ten-byte header, the eight-byte
-     * trailer, the three-bit block header and a byte of flush slack. */
-    return n + n / 8 + 32;
-}
-
-int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
-{
-    if (!ctx)
-        return -1;
-    if (!g_tables_ready)
-        tables_init();
-
-    /* Reserve the worst case once; nothing below asks again. */
-    if (buf_reserve(out, gzip_max_compressed_len(n)) != 0)
-        return -1;
-
-    /* RFC 1952: magic, deflate, no flags, no mtime, no extra flags, unknown OS.
-     * Nothing identifies the machine that wrote it. */
-    static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
-    unsigned char *start = (unsigned char *)out->p + out->len;
-    memcpy(start, HDR, sizeof(HDR));
-
-    bitw w = { .out = start + sizeof(HDR) };
-
-    /* One fixed-Huffman block for the whole input: BFINAL=1, BTYPE=01. */
-    bw_put(&w, 1, 1);
-    bw_put(&w, 1, 2);
-
-    const unsigned char *p = (const unsigned char *)in;
-    /* ctx->anchor: where unwritten literals begin. They wait for the next
-     * match, which may extend backwards over them. */
-    ctx->pos = ctx->anchor = 0;
-    ctx->rep                = 0;
-    if (n >= DF_MIN_MATCH) {
-        /* As many heads as the input has bytes, up to all. Every call
-         * starts empty: a stale match would still be verified, but it
-         * wastes chain steps and makes the output depend on earlier input. */
-        unsigned bits = DF_HASH_BITS_MIN;
-        while (bits < DF_HASH_BITS && ((size_t)1 << bits) < n)
-            bits++;
-        const unsigned shift = 32u - bits;
-        memset(ctx->head, 0xff, ((size_t)1 << bits) * sizeof(*ctx->head));
-        df_find(ctx, &w, p, n, n, shift);
-    }
-    for (size_t i = ctx->anchor; i < n; i++)
-        emit_literal(&w, p[i]);
-
-    bw_put(&w, g_end_of_block & 0xffffffu, g_end_of_block >> 24);
-    bw_flush(&w);
-
-    uint32_t crc   = gzip_crc32(p, n);
-    uint32_t isize = (uint32_t)(n & 0xffffffffu);
-    for (int i = 0; i < 4; i++)
-        *w.out++ = (unsigned char)(crc >> (8 * i));
-    for (int i = 0; i < 4; i++)
-        *w.out++ = (unsigned char)(isize >> (8 * i));
-
-    out->len = (size_t)(w.out - (unsigned char *)out->p);
-    return 0;
 }
 
 /* -------------------------------------------------------------- stream -- */

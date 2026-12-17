@@ -280,7 +280,9 @@ static void test_the_writers_members(void)
         buf in = BUF_INIT, gz = BUF_INIT;
         for (size_t j = 0; j < lens[i]; j++)
             MUST_OK(buf_putc(&in, (char)(i % 2 ? next(&r) : 'a' + next(&r) % 4)));
-        MUST_OK(gzip_compress(ctx, &gz, in.p ? in.p : "", in.len));
+        MUST_OK(gzip_stream_begin(ctx, &gz, in.len));
+        MUST_OK(gzip_stream_feed(ctx, &gz, in.p, in.len));
+        MUST_OK(gzip_stream_end(ctx, &gz));
         got g;
         CHECK(decode(gz.p, gz.len, &g) == GUNZIP_OK);
         CHECK(same(&g, &in, in.len));

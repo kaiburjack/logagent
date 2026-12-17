@@ -194,7 +194,8 @@ static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
 }
 
 /* The same bytes as a stream, cut where the input says. Within the window it
- * keeps, a stream writes the member gzip_compress() does, byte for byte. */
+ * keeps, the stream writes the same member as when all of the input is fed at
+ * once, byte for byte. */
 static void stream_check(gzip_ctx *ctx, const uint8_t *data, size_t size, const buf *whole)
 {
     buf      gz = BUF_INIT, back = BUF_INIT;
@@ -261,15 +262,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     buf gz = BUF_INIT, back = BUF_INIT;
 
-    if (gzip_compress(ctx, &gz, (const char *)data, size) != 0) {
+    if (gzip_stream_begin(ctx, &gz, size) != 0 || gzip_stream_feed(ctx, &gz, data, size) != 0 ||
+        gzip_stream_end(ctx, &gz) != 0) {
         /* Only an allocation may fail; there is no input it refuses. */
         buf_free(&gz);
         return 0;
     }
-
-    /* The caller reserves on this before compressing, so exceeding it is a
-     * heap overflow waiting for the right input rather than a size mistake. */
-    FUZZ_ASSERT(gz.len <= gzip_max_compressed_len(size), "past the stated bound");
 
     /* A member always has the wrapper, whatever is between. */
     FUZZ_ASSERT(gz.len >= 18, "shorter than a header and a trailer");

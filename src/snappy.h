@@ -15,17 +15,13 @@
 /* Worst-case output for n bytes of input: the preamble plus all literals. */
 size_t snappy_max_compressed_len(size_t n);
 
-/* Appends the compressed form of in[0..n) to out. Returns 0, or -1 if the
- * buffer could not grow. */
-int snappy_compress(buf *out, const char *in, size_t n);
-
-/* The same format, written piece by piece from the caller's buffer `in`:
- * begin; then write to `in` and take, repeatedly; then end. A take compresses
- * and empties `in` once it holds 64 KB or more; until then the caller may
- * still cut it back. No history is kept between takes. `hint` is the expected
- * input length and sizes the leading length varint; a wrong guess costs one
- * move of the output at the end. Each returns 0, or -1 if `out` could not
- * grow; `out` is complete once snappy_stream_end() returns 0. */
+/* The format, written piece by piece from the caller's buffer `in`: begin;
+ * then write to `in` and take, repeatedly; then end. A take compresses and
+ * empties `in` once it holds 64 KB or more; until then the caller may still
+ * cut it back. No history is kept between takes. `hint` is the expected input
+ * length and sizes the leading length varint; a wrong guess costs one move of
+ * the output at the end. Each returns 0, or -1 if `out` could not grow; `out`
+ * is complete once snappy_stream_end() returns 0. */
 typedef struct {
     uint64_t total; /* compressed so far */
     size_t   at;    /* where in `out` the length begins */

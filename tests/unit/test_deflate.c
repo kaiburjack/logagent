@@ -21,19 +21,25 @@
  * independent -- every case below round-trips through the same tables. */
 static gzip_ctx *g_ctx;
 
+/* Compresses all of `in` into `out` as one member, fed to the stream at once.
+ * Returns 0, or -1 on failure. */
+static int gzip_whole(buf *out, const char *in, size_t n)
+{
+    if (gzip_stream_begin(g_ctx, out, n) != 0 || gzip_stream_feed(g_ctx, out, in, n) != 0)
+        return -1;
+    return gzip_stream_end(g_ctx, out);
+}
+
 static size_t round_trip(const char *in, size_t n, int line)
 {
     buf gz = BUF_INIT, back = BUF_INIT;
 
     test_checks++;
-    if (gzip_compress(g_ctx, &gz, in, n) != 0) {
-        test_failf(__FILE__, line, "gzip_compress failed for %zu byte(s)", n);
+    if (gzip_whole(&gz, in, n) != 0) {
+        test_failf(__FILE__, line, "compression failed for %zu byte(s)", n);
         buf_free(&gz);
         return 0;
     }
-    if (gz.len > gzip_max_compressed_len(n))
-        test_failf(__FILE__, line, "%zu byte(s) compressed to %zu, past the stated bound %zu", n,
-                   gz.len, gzip_max_compressed_len(n));
 
     test_checks++;
     if (!gzip_ref_uncompress(gz.p, gz.len, &back)) {
@@ -128,48 +134,6 @@ static void test_incompressible(void)
         noise[i] = (char)((s >> 16) & 0xff);
     }
     round_trip(noise, 65536, __LINE__);
-    free(noise);
-}
-
-/* The worst case into exactly the room the bound promises, with a guard past
- * it, at every length to six hundred and some beyond: bytes that fixed codes
- * spend nine bits on, with nothing to match -- random bytes are not the worst
- * case, being mostly eight-bit literals. The bit writer stores several bytes
- * at a time, and none of its stores may reach past the room either. */
-static void test_stays_inside_its_reserve(void)
-{
-    enum { GUARD = 16 };
-    char *noise = malloc(70000);
-    CHECK(noise != nullptr);
-    if (!noise)
-        return;
-    uint32_t s = 777;
-    for (size_t i = 0; i < 70000; i++) {
-        s        = s * 1103515245u + 12345u;
-        noise[i] = (char)(144 + (s >> 16) % 112);
-    }
-    unsigned trampled = 0, wrong = 0;
-    for (size_t n = 0; n <= 70000; n = n < 600 ? n + 1 : n * 3 + 1) {
-        size_t room = gzip_max_compressed_len(n);
-        buf    gz   = { .p = malloc(room + GUARD), .len = 0, .cap = room };
-        if (!gz.p) {
-            CHECK(gz.p != nullptr);
-            break;
-        }
-        memset(gz.p + room, 0xA5, GUARD);
-        buf back = BUF_INIT;
-        if (gzip_compress(g_ctx, &gz, noise, n) != 0 || gz.cap != room)
-            wrong++;
-        for (size_t i = 0; i < GUARD; i++)
-            trampled += (unsigned char)gz.p[room + i] != 0xA5;
-        if (!gzip_ref_uncompress(gz.p, gz.len, &back) || back.len != n ||
-            (n && memcmp(back.p, noise, n) != 0))
-            wrong++;
-        free(gz.p);
-        buf_free(&back);
-    }
-    CHECK_U64(trampled, 0);
-    CHECK_U64(wrong, 0);
     free(noise);
 }
 
@@ -448,8 +412,8 @@ static void test_odd_sizes(void)
 }
 
 /* A member written in pieces: begin, feed, end. Up to the stream's window,
- * however the input is cut, it is the member gzip_compress() writes for it
- * whole, byte for byte -- the finder holds a longest match back at every cut,
+ * however the input is cut, it is the member written when all of it is fed at
+ * once, byte for byte -- the finder holds a longest match back at every cut,
  * so it decides everything as it would have; past the window it is one that
  * decodes to the input, a hair longer at most for the literals a slide writes
  * early. And the context goes back and forth between the two. */
@@ -488,7 +452,7 @@ static void test_a_stream_is_the_member_whole(void)
         size_t len = n < body.len ? n : body.len;
         for (unsigned r = 0; r < 4; r++, rounds++) {
             buf_reset(&whole);
-            if (gzip_compress(g_ctx, &whole, body.p, len) != 0 ||
+            if (gzip_whole(&whole, body.p, len) != 0 ||
                 !stream_in_pieces(body.p, len, len, &pieces)) {
                 bad++;
                 continue;
@@ -537,7 +501,7 @@ static void test_a_stream_is_the_member_whole(void)
 /* Written in the stream's own window and taken from there, some documents
  * cut back before they were taken, takes now after one document and now after
  * several, and now and then a document far larger than the window: the member
- * is the one gzip_compress() writes for what was kept -- byte for byte inside
+ * is the one written when what was kept is fed at once -- byte for byte inside
  * the window -- and decodes to it. The same documents are made twice from one
  * seed, once to learn what is kept, so that the stream is given the hint the
  * whole call sizes its table by. */
@@ -596,7 +560,7 @@ static void test_a_stream_written_in_place(void)
             bad++;
         if (kept.len <= 128 * 1024) {
             buf_reset(&whole);
-            if (gzip_compress(g_ctx, &whole, kept.p, kept.len) != 0)
+            if (gzip_whole(&whole, kept.p, kept.len) != 0)
                 bad++;
             differ += whole.len != z.len || memcmp(whole.p, z.p, z.len) != 0;
         }
@@ -679,7 +643,6 @@ void suite_deflate(void)
     test_run("deflate/every-byte-value", test_every_byte_value);
     test_run("deflate/runs", test_runs);
     test_run("deflate/incompressible", test_incompressible);
-    test_run("deflate/stays-inside-its-reserve", test_stays_inside_its_reserve);
     test_run("deflate/past-the-window", test_past_the_window);
     test_run("deflate/repetitive-records", test_repetitive_records);
     test_run("deflate/the-checksum-every-way", test_the_checksum_every_way);

@@ -7,22 +7,14 @@
  *
  * Frames (lz4_Frame_format.md) carry only the descriptor's checksum: the
  * content checksum is optional and would cost about as much as compressing.
- * lz4_compress() writes independent blocks of up to 4 MB, a stream linked
- * blocks of 64 KB. No decompressor (see snappy.h); tests/lz4_ref.c and the
- * real lz4 decode this output. */
+ * The blocks are linked and 64 KB each. No decompressor (see snappy.h);
+ * tests/lz4_ref.c and the real lz4 decode this output. */
 #ifndef LOGAGENT_LZ4_H
 #define LOGAGENT_LZ4_H
 
 #include <stddef.h>
 
 #include "util.h"
-
-/* The largest frame for `n` input bytes: all blocks stored, plus framing. */
-size_t lz4_max_compressed_len(size_t n);
-
-/* Appends a frame holding in[0..n) to out. Returns 0, or -1 if the buffer
- * could not grow. */
-int lz4_compress(buf *out, const char *in, size_t n);
 
 /* One frame written in pieces, like gzip_stream_begin() (deflate.h): begin,
  * feed, end. Blocks are 64 KB and linked; the context keeps a 256 KB window

@@ -906,8 +906,10 @@ static void write_gz(const char *path, const char *text)
 {
     gzip_ctx *ctx = gzip_new();
     buf       gz  = BUF_INIT;
+    size_t    n   = strlen(text);
     CHECK(ctx != nullptr);
-    if (ctx && gzip_compress(ctx, &gz, text, strlen(text)) == 0) {
+    if (ctx && gzip_stream_begin(ctx, &gz, n) == 0 && gzip_stream_feed(ctx, &gz, text, n) == 0 &&
+        gzip_stream_end(ctx, &gz) == 0) {
         FILE *f = fopen(path, "we");
         CHECK(f != nullptr);
         if (f) {

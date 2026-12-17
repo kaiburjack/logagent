@@ -40,8 +40,10 @@ static uint32_t hash4(uint32_t bytes, uint32_t shift)
     return (bytes * 0x1e35a7bdu) >> shift;
 }
 
-/* Output goes through a raw cursor, not buf_putc: the caller reserves
- * snappy_max_compressed_len() up front, so the loop has no capacity checks. */
+/* Everything below writes through a raw cursor rather than through buf_putc.
+ * stream_run reserves the worst case for its whole output first, using
+ * snappy_max_compressed_len(), so the inner loop needs no capacity check and
+ * no call per byte. */
 
 static uint64_t load64(const char *p)
 {
@@ -181,15 +183,15 @@ static char *emit_copy(char *op, size_t offset, size_t len)
 static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
 
-/* `far` is for a region longer than a block, which a stream compresses whole
- * (see SN_RUN_AT). The table holds positions modulo 65536; with `far` a
- * candidate is that distance back, modulo 65536, so always within a two-byte
- * offset. A stale entry then names some other position in reach, which the
- * four-byte compare checks like any candidate; a distance of zero is none.
- * Always inlined, so the one-shot pays nothing for `far`. */
+/* Compresses n bytes at `base`, which may be longer than a block (see
+ * SN_RUN_AT). The table holds positions modulo 65536, and a candidate is read
+ * as that far back, modulo 65536, so it is never further than a two-byte
+ * offset reaches. Within the first 64 KB that is the position the table
+ * names. Past it, an older entry is read as some position within reach
+ * instead. The four bytes compared next confirm it as a match or not. A
+ * distance of zero is no candidate. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
-                                                          uint16_t *table, uint32_t shift,
-                                                          bool far)
+                                                          uint16_t *table, uint32_t shift)
 {
     const char *ip        = base;
     const char *next_emit = base;
@@ -219,9 +221,9 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
                     goto remainder;
                 next_hash = hash4(load32(next_ip), shift);
                 uint32_t at = (uint32_t)(ip - base);
-                candidate   = far ? ip - ((at - table[h]) & SN_MAX_OFFSET) : base + table[h];
+                candidate   = ip - ((at - table[h]) & SN_MAX_OFFSET);
                 table[h]    = (uint16_t)at;
-            } while ((far && candidate == ip) || load32(ip) != load32(candidate));
+            } while (candidate == ip || load32(ip) != load32(candidate));
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
@@ -240,9 +242,9 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
                 table[hash4(load32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
                 uint32_t cur = hash4(load32(ip), shift);
                 uint32_t at  = (uint32_t)(ip - base);
-                candidate    = far ? ip - ((at - table[cur]) & SN_MAX_OFFSET) : base + table[cur];
+                candidate    = ip - ((at - table[cur]) & SN_MAX_OFFSET);
                 table[cur]   = (uint16_t)at;
-            } while (!(far && candidate == ip) && load32(ip) == load32(candidate));
+            } while (candidate != ip && load32(ip) == load32(candidate));
 
             next_hash = hash4(load32(++ip), shift);
         }
@@ -254,42 +256,15 @@ remainder:
     return op;
 }
 
-int snappy_compress(buf *out, const char *in, size_t n)
-{
-    uint16_t table[1u << SN_MAX_HASH_BITS];
-
-    /* Reserve the whole output once; `op` then writes with no bounds checks.
-     * A copy is at most 3 bytes for 4 or more input bytes, so all-literal is
-     * the worst case, and 32 + n + n/6 covers each block's framing. */
-    if (buf_reserve(out, snappy_max_compressed_len(n)) != 0)
-        return -1;
-
-    char *op = out->p + out->len;
-    op       = put_varint(op, n);
-
-    for (size_t off = 0; off < n; off += SN_BLOCK) {
-        size_t len = n - off < SN_BLOCK ? n - off : SN_BLOCK;
-
-        /* Size the table to the block: zeroing 16384 slots for a 200-byte
-         * block costs more than the search saves. */
-        uint32_t bits = SN_MIN_HASH_BITS;
-        while (bits < SN_MAX_HASH_BITS && ((size_t)1 << bits) < len)
-            bits++;
-        memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
-
-        op = compress_block(op, in + off, len, table, 32 - bits, false);
-    }
-
-    out->len = (size_t)(op - out->p);
-    return 0;
-}
-
 /* -------------------------------------------------------------- stream -- */
 
-/* A stream compresses from the caller's buffer once a block's worth is there,
- * then empties it; runs never refer to each other, so it keeps no history. A
- * run is one region, a block plus up to one piece, kept within 16-bit offsets
- * by `far`. Fed quarter blocks, it matches snappy_compress() byte for byte. */
+/* A stream compresses from the caller's own buffer, once a block's worth has
+ * been written to it, and empties it; nothing of one run is named by the
+ * next, so a stream keeps no history and owns no buffer.
+ *
+ * The buffer is compressed as one region of a block and up to a piece more.
+ * The format's blocks matter only to an encoder. A decoder only needs each
+ * copy's offset to fit sixteen bits, which compress_block ensures. */
 static constexpr size_t SN_RUN_AT = SN_BLOCK;
 
 static unsigned varint_width(uint64_t v)
@@ -329,7 +304,7 @@ static int stream_run(snappy_stream *ss, buf *out, buf *in)
     while (bits < SN_MAX_HASH_BITS && ((size_t)1 << bits) < n)
         bits++;
     memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
-    char *op = compress_block(out->p + out->len, in->p, n, table, 32 - bits, true);
+    char *op = compress_block(out->p + out->len, in->p, n, table, 32 - bits);
     out->len = (size_t)(op - out->p);
     ss->total += n;
     in->len = 0;

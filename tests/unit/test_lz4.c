@@ -11,18 +11,29 @@
 #include "suites.h"
 #include "test.h"
 
+/* A context for round_trip, freed at the end of the suite. */
+static lz4_ctx *g_wctx;
+
+/* Compresses all of `in` into `out` as one frame, fed to a stream at once.
+ * Returns 0, or -1 on failure. */
+static int lz4_whole(buf *out, const char *in, size_t n)
+{
+    if (!g_wctx && !(g_wctx = lz4_new()))
+        return -1;
+    if (lz4_stream_begin(g_wctx, out, n) != 0 || lz4_stream_feed(g_wctx, out, in, n) != 0)
+        return -1;
+    return lz4_stream_end(g_wctx, out);
+}
+
 static size_t round_trip(const char *in, size_t n, int line)
 {
     buf z = BUF_INIT, back = BUF_INIT;
     test_checks++;
-    if (lz4_compress(&z, in, n) != 0) {
-        test_failf(__FILE__, line, "lz4_compress failed for %zu byte(s)", n);
+    if (lz4_whole(&z, in, n) != 0) {
+        test_failf(__FILE__, line, "compression failed for %zu byte(s)", n);
         buf_free(&z);
         return 0;
     }
-    if (z.len > lz4_max_compressed_len(n))
-        test_failf(__FILE__, line, "%zu byte(s) became %zu, past the stated bound %zu", n, z.len,
-                   lz4_max_compressed_len(n));
     test_checks++;
     if (!lz4_ref_uncompress(z.p, z.len, &back)) {
         test_failf(__FILE__, line, "the reference decoder refused %zu byte(s) from %zu", z.len, n);
@@ -52,21 +63,6 @@ static void test_xxh32_vectors(void)
     CHECK_U64(lz4_ref_xxh32("abc", 3), 0x32D153FFu);
     const char *s = "Nobody inspects the spammish repetition";
     CHECK_U64(lz4_ref_xxh32(s, strlen(s)), 0xE2293B2Fu);
-}
-
-/* Magic, version 01 with independent blocks and no checksums, blocks of up to
- * 4 MB, and the descriptor's checksum; then nothing but the end mark for an
- * empty input. */
-static void test_frame_header(void)
-{
-    buf z = BUF_INIT;
-    CHECK_U64(lz4_compress(&z, "", 0), 0);
-    static const unsigned char d[] = { 0x60, 0x70 };
-    unsigned char want[] = { 0x04, 0x22, 0x4D, 0x18, 0x60, 0x70,
-                             (unsigned char)((lz4_ref_xxh32(d, 2) >> 8) & 0xff), 0, 0, 0, 0 };
-    CHECK_U64(z.len, sizeof(want));
-    CHECK(z.len == sizeof(want) && memcmp(z.p, want, sizeof(want)) == 0);
-    buf_free(&z);
 }
 
 static void test_short_inputs(void)
@@ -144,7 +140,7 @@ static void test_offsets_at_the_window(void)
     free(b);
 }
 
-/* Bytes with nothing to match: the block goes as it is, and says so. */
+/* Bytes with nothing to match: each block goes as it is, and says so. */
 static void test_incompressible(void)
 {
     size_t n = 100000;
@@ -155,7 +151,7 @@ static void test_incompressible(void)
     for (size_t i = 0; i < n; i++)
         b[i] = (char)rnd(256);
     size_t z = round_trip(b, n, __LINE__);
-    CHECK(z > n && z <= n + 15); /* stored: the input and the framing, no more */
+    CHECK(z > n && z <= n + 19); /* stored: the input, two block sizes and the framing */
     free(b);
 }
 
@@ -172,56 +168,6 @@ static void test_records(void)
     size_t z = round_trip(b.p, b.len, __LINE__);
     CHECK(z * 8 < b.len);
     buf_free(&b);
-}
-
-/* More than one block: 4 MB each, the last one short. */
-static void test_several_blocks(void)
-{
-    size_t n = ((size_t)9 << 20) + 12345;
-    char  *b = malloc(n);
-    CHECK(b != nullptr);
-    if (!b)
-        return;
-    for (size_t i = 0; i < n; i++)
-        b[i] = (char)(i % 251 < 200 ? 'a' + i % 26 : rnd(256));
-    round_trip(b, n, __LINE__);
-    free(b);
-}
-
-/* The worst case into exactly the room the bound promises, with a guard past
- * it: the compressor writes through a cursor with no check of its own. */
-static void test_stays_inside_its_reserve(void)
-{
-    enum { GUARD = 16 };
-    char *noise = malloc(70000);
-    CHECK(noise != nullptr);
-    if (!noise)
-        return;
-    for (size_t i = 0; i < 70000; i++)
-        noise[i] = (char)rnd(256);
-    unsigned trampled = 0, wrong = 0;
-    for (size_t n = 0; n <= 70000; n = n < 600 ? n + 1 : n * 3 + 1) {
-        size_t room = lz4_max_compressed_len(n);
-        buf    z    = { .p = malloc(room + GUARD), .len = 0, .cap = room };
-        if (!z.p) {
-            CHECK(z.p != nullptr);
-            break;
-        }
-        memset(z.p + room, 0xA5, GUARD);
-        buf back = BUF_INIT;
-        if (lz4_compress(&z, noise, n) != 0 || z.cap != room)
-            wrong++;
-        for (size_t i = 0; i < GUARD; i++)
-            trampled += (unsigned char)z.p[room + i] != 0xA5;
-        if (!lz4_ref_uncompress(z.p, z.len, &back) || back.len != n ||
-            (n && memcmp(back.p, noise, n) != 0))
-            wrong++;
-        free(z.p);
-        buf_free(&back);
-    }
-    CHECK_U64(trampled, 0);
-    CHECK_U64(wrong, 0);
-    free(noise);
 }
 
 /* Random mixtures of every kind of piece, at random lengths. */
@@ -364,9 +310,9 @@ static void test_stream_round_trips(void)
     free(b);
 }
 
-/* What the sink sends, a request of many blocks: written in pieces it is
- * within a few per cent of one block of everything, because each block's
- * matches reach into the 64 KB before it. */
+/* Checks that a request of many blocks, as the sink sends it, is the same
+ * frame however it is cut into pieces. Blocks always start every 64 KB of
+ * input, and the window keeps the 64 KB a match can reach. */
 static void test_stream_records(void)
 {
     buf b = BUF_INIT, whole = BUF_INIT, z = BUF_INIT;
@@ -376,9 +322,9 @@ static void test_stream_records(void)
                              i, 200 + i % 3, i % 17),
                   0);
     stream_round_trip(b.p, b.len, __LINE__);
-    CHECK_U64(lz4_compress(&whole, b.p, b.len), 0);
+    CHECK_U64(lz4_whole(&whole, b.p, b.len), 0);
     CHECK(stream_pieces(b.p, b.len, b.len, &z));
-    CHECK(z.len <= whole.len + whole.len / 20);
+    CHECK(z.len == whole.len && memcmp(z.p, whole.p, z.len) == 0);
     buf_free(&b);
     buf_free(&whole);
     buf_free(&z);
@@ -498,7 +444,6 @@ static void test_stream_slack_is_enough(void)
 void suite_lz4(void)
 {
     test_run("lz4/xxh32-vectors", test_xxh32_vectors);
-    test_run("lz4/frame-header", test_frame_header);
     test_run("lz4/short-inputs", test_short_inputs);
     test_run("lz4/every-byte-value", test_every_byte_value);
     test_run("lz4/runs", test_runs);
@@ -506,12 +451,12 @@ void suite_lz4(void)
     test_run("lz4/offsets-at-the-window", test_offsets_at_the_window);
     test_run("lz4/incompressible", test_incompressible);
     test_run("lz4/records", test_records);
-    test_run("lz4/several-blocks", test_several_blocks);
-    test_run("lz4/stays-inside-its-reserve", test_stays_inside_its_reserve);
     test_run("lz4/mixtures", test_mixtures);
     test_run("lz4/stream-header", test_stream_header);
     test_run("lz4/stream-round-trips", test_stream_round_trips);
     test_run("lz4/stream-records", test_stream_records);
     test_run("lz4/stream-written-in-place", test_stream_written_in_place);
     test_run("lz4/stream-slack-is-enough", test_stream_slack_is_enough);
+    lz4_free(g_wctx);
+    g_wctx = nullptr;
 }

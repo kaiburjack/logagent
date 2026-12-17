@@ -1042,7 +1042,8 @@ static bool compress_like_the_kubelet(const char *path)
     size_t n = strlen(raw); /* log lines contain no NUL */
     gzip_ctx *ctx = gzip_new();
     buf       gz  = BUF_INIT;
-    bool      ok  = ctx && gzip_compress(ctx, &gz, raw, n) == 0;
+    bool      ok  = ctx && gzip_stream_begin(ctx, &gz, n) == 0 &&
+               gzip_stream_feed(ctx, &gz, raw, n) == 0 && gzip_stream_end(ctx, &gz) == 0;
     char      to[PATH_MAX];
     snprintf(to, sizeof(to), "%s.gz", path);
     FILE *f = ok ? fopen(to, "we") : nullptr;

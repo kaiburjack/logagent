@@ -501,7 +501,8 @@ static void compress_away(const char *path)
     gzip_ctx *ctx = gzip_new();
     buf       out = BUF_INIT;
     CHECK(ctx != nullptr);
-    if (ctx && gzip_compress(ctx, &out, text, len) == 0) {
+    if (ctx && gzip_stream_begin(ctx, &out, len) == 0 &&
+        gzip_stream_feed(ctx, &out, text, len) == 0 && gzip_stream_end(ctx, &out) == 0) {
         FILE *f = fopen(gz, "we");
         CHECK(f != nullptr);
         if (f) {
