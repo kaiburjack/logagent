@@ -936,15 +936,14 @@ static void recall_voices(watcher *w, source *src, uint64_t offset)
 /* Where a file opened at a recorded position is read from: the position, or
  * byte zero when the position belongs to another file that got the same
  * inode at the same name (checkpoint_disowns). */
-static uint64_t vouched_offset(watcher *w, const source *src, const struct stat *opened,
-                               uint64_t offset, bool *recorded)
+static uint64_t vouched_offset(watcher *w, const source *src, uint64_t size, uint64_t offset,
+                               bool *recorded)
 {
     uint64_t at = 0;
     if (!*recorded || !w->cp ||
-        !checkpoint_disowns(w->cp, src->dev, src->ino, src->birth_ns, src->fd,
-                            (uint64_t)opened->st_size, &at))
+        !checkpoint_disowns(w->cp, src->dev, src->ino, src->birth_ns, src->fd, size, &at))
         return offset;
-    if ((uint64_t)opened->st_size < at)
+    if (size < at)
         log_warn("checkpoint for %s may have been taken from another file: it is shorter than "
                  "byte %llu, where the position's guard was read, and nothing says it is the "
                  "same file; reading it from the start",
@@ -953,44 +952,58 @@ static uint64_t vouched_offset(watcher *w, const source *src, const struct stat 
         log_warn("checkpoint for %s was taken from another file: what it holds before byte "
                  "%llu is not what was read there, reading it from the start",
                  src->path, (unsigned long long)at);
-    read_again_from_start(w, REREAD_ANOTHER_FILE, (uint64_t)opened->st_size);
+    read_again_from_start(w, REREAD_ANOTHER_FILE, size);
     *recorded = false;
     return 0;
 }
 
-/* Opens a found file and starts a pushed, watched source at `offset`; with
- * `rotated`, under its log's identity. nullptr on failure; *failed is set
- * unless the file was simply gone (the rotation race). */
-static source *start_source(watcher *w, const char *path, const struct stat *st, uint64_t offset,
-                            bool recorded, bool rotated, bool *failed)
+/* Opens the file a scan found at `path` and checks that it is still the
+ * file the scan saw (`st`). A rotation between the stat and the open would
+ * put the new file behind the descriptor. The next scan picks that file up.
+ * Returns the descriptor, or -1. A failed open is logged and counted, and
+ * sets *failed, unless the file is gone (ENOENT). That is the normal race
+ * with rotation. With `once`, the warning is logged once per run of
+ * failures, because hitting the descriptor limit with hundreds of logs would
+ * log it for every file. */
+static int open_found(watcher *w, const char *path, const struct stat *st, struct stat *opened,
+                      bool once, bool *failed)
 {
     *failed = false;
     int fd  = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        /* ENOENT is the rotation race. Other errors are logged once per run
-         * of failures, so a descriptor limit does not flood the log. */
         int err = errno;
-        if (err != ENOENT) {
-            if (!w->open_error_warned) {
-                w->open_error_warned = true;
-                log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
-                         strerror(err));
-            }
-            open_refused(w, err);
-            *failed = true;
-        }
-        return nullptr;
+        if (err == ENOENT)
+            return -1;
+        if (!once)
+            log_warn("watcher: cannot open %s: %s", path, strerror(err));
+        else if (!w->open_error_warned)
+            log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
+                     strerror(err));
+        w->open_error_warned |= once;
+        open_refused(w, err);
+        *failed = true;
+        return -1;
     }
-    w->open_error_warned = false;
-
-    /* A rotation between the scan's stat and this open put the successor
-     * behind the descriptor: step back; the next scan finds it. */
-    struct stat opened;
-    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
+    if (once)
+        w->open_error_warned = false;
+    if (fstat(fd, opened) != 0 || opened->st_dev != st->st_dev || opened->st_ino != st->st_ino) {
         close(fd);
-        return nullptr;
+        return -1;
     }
+    return fd;
+}
 
+/* Creates a source on `fd` for the file a scan found at `path` (`st`). The
+ * file has birth time `birth` and is `size` bytes long. Seeks the source to
+ * `offset`, or to 0 if vouched_offset() finds the position belongs to
+ * another file. Then adds the source to the list and sets an inotify watch.
+ * With `rotated`, the source takes the pod identity of the log the file was
+ * before rotation. With `undefer`, removes the file from the deferred table.
+ * Returns nullptr, and closes `fd`, if the source cannot be created. */
+static source *start_on(watcher *w, const char *path, const struct stat *st, int fd,
+                        uint64_t birth, uint64_t size, uint64_t offset, bool recorded,
+                        bool rotated, bool undefer)
+{
     source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
     if (!src) {
         close(fd);
@@ -998,26 +1011,50 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     }
     src->fd       = fd;
     src->seen     = true;
-    src->birth_ns = file_birth_ns(fd);
+    src->birth_ns = birth;
     if (rotated)
         adopt_identity_of_the_log_it_was(src, path);
     warn_if_unidentified(src);
-
-    deferred_remove(w, st->st_dev, st->st_ino);
-    offset = vouched_offset(w, src, &opened, offset, &recorded);
+    if (undefer)
+        deferred_remove(w, st->st_dev, st->st_ino);
+    offset = vouched_offset(w, src, size, offset, &recorded);
     source_seek(src, offset);
     tailer_resume(src, recorded);
     if (recorded)
         recall_voices(w, src, offset);
-
     if (!push_source(w, src)) {
         source_release(src);
         return nullptr;
     }
-
     src->wd = add_file_watch(w, src);
     metric_inc(w->m.files_discovered);
     return src;
+}
+
+/* Opens a file a scan found and starts a source on it at `offset`. With
+ * `rotated`, the file was found under a rotated name, and the source takes
+ * the pod identity of the log it was. */
+static source *start_source(watcher *w, const char *path, const struct stat *st, uint64_t offset,
+                            bool recorded, bool rotated, bool *failed)
+{
+    struct stat opened;
+    int         fd = open_found(w, path, st, &opened, true, failed);
+    return fd < 0 ? nullptr
+                  : start_on(w, path, st, fd, file_birth_ns(fd), (uint64_t)opened.st_size, offset,
+                             recorded, rotated, true);
+}
+
+/* Marks a source as retired and starts its idle time at `now`. A retired
+ * source is read to its end and closed once idle. With `exclude`, it is not
+ * read any further. */
+static void retire(source *src, bool exclude, uint64_t now)
+{
+    src->retired = true;
+    if (exclude)
+        src->excluded = true;
+    else
+        src->maybe_more = true;
+    src->idle_since_ms = now;
 }
 
 /* Logs once that the file limit holds files back, until a scan meets none. */
@@ -1076,11 +1113,8 @@ static void adopt_owing(watcher *w, const char *path, const struct stat *st, uin
     src->stop_at         = owed.until;
     src->revive          = owed.resume != 0;
     src->revive_at       = owed.resume;
-    if (rotated) {
-        src->retired       = true;
-        src->maybe_more    = true;
-        src->idle_since_ms = now_mono_ms();
-    }
+    if (rotated)
+        retire(src, false, now_mono_ms());
     log_info("watcher: reading %llu byte(s) of %s again: read before the rules stopped it, and "
              "not acknowledged",
              (unsigned long long)(owed.until - owed.from), path);
@@ -1572,45 +1606,16 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
         return false;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) {
-        int err = errno;
-        if (err != ENOENT) {
-            log_warn("watcher: cannot open %s: %s", path, strerror(err));
-            open_refused(w, err);
-        }
-        return false;
-    }
+    bool        failed;
     struct stat opened;
-    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
-        close(fd);
+    int         fd  = open_found(w, path, st, &opened, false, &failed);
+    source     *src = fd < 0 ? nullptr
+                             : start_on(w, path, st, fd, file_birth_ns(fd),
+                                        (uint64_t)opened.st_size, offset, named, true, false);
+    if (!src)
         return false;
-    }
-
-    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
-    if (!src) {
-        close(fd);
-        return false;
-    }
-    src->fd       = fd;
-    src->seen     = true;
-    src->birth_ns = file_birth_ns(fd);
-    adopt_identity_of_the_log_it_was(src, path);
-    warn_if_unidentified(src);
-    offset = vouched_offset(w, src, &opened, offset, &named);
-    source_seek(src, offset);
-    tailer_resume(src, named);
-    if (named)
-        recall_voices(w, src, offset);
-    if (!push_source(w, src)) {
-        source_release(src);
-        return false;
-    }
-    src->wd            = add_file_watch(w, src);
-    src->retired       = true;
-    src->maybe_more    = true;
-    src->idle_since_ms = now_mono_ms();
-    metric_inc(w->m.files_discovered);
+    retire(src, false, now_mono_ms());
+    offset        = src->read_offset;
     uint64_t left = (uint64_t)st->st_size > offset ? (uint64_t)st->st_size - offset : 0;
     metric_inc(w->m.rotated_files[ROTATED_PLAIN]);
     metric_add(w->m.rotated_bytes[ROTATED_PLAIN], left);
@@ -1870,20 +1875,11 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         return;
     }
 
-    int gz = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (gz < 0) {
-        int err = errno;
-        if (err != ENOENT) {
-            log_warn("watcher: cannot open %s: %s", path, strerror(err));
-            open_refused(w, err);
-        }
-        return;
-    }
+    bool        open_failed;
     struct stat opened;
-    if (fstat(gz, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
-        close(gz);
+    int         gz = open_found(w, path, st, &opened, false, &open_failed);
+    if (gz < 0)
         return;
-    }
     /* Decoded copies plus held deleted files stay within max_deleted_bytes;
      * past it the copy waits for a later scan. One is read whatever its size. */
     uint64_t in_use = decoded_held(w);
@@ -1932,32 +1928,12 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         return;
     }
 
-    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
-    if (!src) {
-        close(fd);
+    source *src = start_on(w, path, st, fd, born, size, offset, true, true, false);
+    if (!src)
         return;
-    }
-    src->fd         = fd;
-    src->seen       = true;
-    src->birth_ns   = born;
     src->compressed = true;
-    adopt_identity_of_the_log_it_was(src, path);
-    warn_if_unidentified(src);
-    bool named = true;
-    offset     = vouched_offset(w, src, &plain, offset, &named);
-    source_seek(src, offset);
-    tailer_resume(src, named);
-    if (named)
-        recall_voices(w, src, offset);
-    if (!push_source(w, src)) {
-        source_release(src);
-        return;
-    }
-    src->wd            = add_file_watch(w, src);
-    src->retired       = true;
-    src->maybe_more    = true;
-    src->idle_since_ms = now_mono_ms();
-    metric_inc(w->m.files_discovered);
+    retire(src, false, now_mono_ms());
+    offset       = src->read_offset;
     uint64_t end = stopped ? owed.until : size;
     if (stopped) {
         src->forget_position = true;
@@ -2469,12 +2445,10 @@ static void scan_pod_dir(watcher *w, const char *dir)
  * is, saved at once so a restart rereads only the unacknowledged part. */
 static void stop_by_rule(watcher *w, source *src)
 {
-    src->retired         = true;
-    src->excluded        = true;
+    retire(src, true, now_mono_ms());
     src->forget_position = true;
     src->stop_at         = src->read_offset;
     src->revive          = false;
-    src->idle_since_ms   = now_mono_ms();
     checkpoint_stopped(w, src);
 }
 
@@ -2558,9 +2532,7 @@ void watcher_scan(watcher *w)
         source *src = w->sources[i];
         if (src->seen || src->retired || scan_missed(w, src->path))
             continue;
-        src->retired       = true;
-        src->maybe_more    = true;
-        src->idle_since_ms = now_mono_ms();
+        retire(src, false, now_mono_ms());
         char who[SOURCE_DESCRIBE_MAX];
         log_debug("watcher: %s rotated away at offset %llu, draining what is left (%s)",
                   source_describe(src, who, sizeof who), (unsigned long long)src->read_offset,
@@ -2600,9 +2572,7 @@ void watcher_scan(watcher *w)
             if (v != FILTER_REJECT)
                 continue;
             log_info("watcher: %s no longer passes the input filter, stopping it", src->path);
-            src->retired       = true;
-            src->excluded      = true;
-            src->idle_since_ms = now_mono_ms();
+            retire(src, true, now_mono_ms());
             metric_inc(w->m.retired_by_filter);
         }
     }
@@ -3008,11 +2978,8 @@ static void reap(watcher *w)
         source *src = w->sources[i];
 
         /* Reading a stop's due bytes and read up to the stop: stop again. */
-        if (src->forget_position && !src->excluded && src->read_offset >= src->stop_at) {
-            src->retired       = true;
-            src->excluded      = true;
-            src->idle_since_ms = now;
-        }
+        if (src->forget_position && !src->excluded && src->read_offset >= src->stop_at)
+            retire(src, true, now);
 
         /* Deleted (no links) and renamed can only be told apart while the
          * descriptor is open; a compressed copy's own file says nothing. Bytes
