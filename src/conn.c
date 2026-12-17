@@ -988,20 +988,19 @@ static void attempt_metrics(conn *c)
 
     metric_family *ended = metrics_definev(
         "logagent_connections_total", METRIC_COUNTER,
-        "Attempts to open a connection that have ended, by the peer's host and port and by "
-        "how: `opened`, connected and, over TLS, the handshake done; `failed`, a name that "
-        "did not resolve, a connect or a handshake that was refused or ran out of time, or "
-        "one this process could not begin, for want of a socket or of its CA certificates. "
-        "An attempt its owner gives up on the way is neither. A connection that is kept is "
-        "one attempt for all of its requests, so `opened` rising with the requests is "
-        "connections that do not last.",
+        "Finished attempts to open a connection, by peer (host and port) and result. `opened`: "
+        "connected, with the TLS handshake done where TLS is used. `failed`: the name did not "
+        "resolve, the connect or handshake was refused or timed out, or the process could not "
+        "start the attempt (no socket, or no CA certificates). An attempt its owner abandons "
+        "counts as neither. A kept connection is one attempt for all its requests, so `opened` "
+        "rising with the requests means connections are not kept.",
         (const char *[]){ "peer", "result" }, 2);
     metric_family *took = metrics_definev(
         "logagent_connect_ms_total", METRIC_COUNTER,
-        "Milliseconds the attempts that opened a connection took, summed, in two steps: "
-        "`connect`, from the start to the TCP connection, the name's lookup included, and "
-        "`tls`, the handshake. Divided by logagent_connections_total{result=\"opened\"} over "
-        "the same interval, what a new connection costs.",
+        "Milliseconds that successful connection attempts took, summed, in two steps: `connect`, "
+        "from the start to the TCP connection, name lookup included, and `tls`, the handshake. "
+        "Divided by logagent_connections_total{result=\"opened\"} over the same interval, it is "
+        "the cost of a new connection.",
         (const char *[]){ "peer", "step" }, 2);
     c->m.opened     = metrics_seriesv(ended, (const char *[]){ peer, "opened" }, 2);
     c->m.failed     = metrics_seriesv(ended, (const char *[]){ peer, "failed" }, 2);

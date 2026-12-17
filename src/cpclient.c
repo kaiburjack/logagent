@@ -690,13 +690,13 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
                        "Subscriptions started.", nullptr), nullptr);
     metric_family *failures = metrics_define(
         "logagent_cp_client_failures_total", METRIC_COUNTER,
-        "Subscriptions to the control plane that failed or ended early, by cause. No answer, "
-        "by how far the attempt came: resolve, connect, tls, timeout, connection -- which is "
-        "also a stream closed before its snapshot was whole. An answer: unauthorized (401) or "
-        "forbidden (403), the shared secret; conflict (409), the control plane cannot tell "
-        "this pod's node from its address yet; server (5xx), a control plane that is not "
-        "ready or has no subscriber slot left; throttled (429), not_found (404) and rejected "
-        "(any other status). Neither: answer, local. token is never counted here.",
+        "Control plane subscriptions that failed or ended early, by cause. No response, by how far "
+        "the attempt got: resolve, connect, tls, timeout, connection (also a stream closed before "
+        "its snapshot was complete). A response: unauthorized (401) or forbidden (403), the shared "
+        "secret; conflict (409), the control plane cannot yet tell this pod's node from its "
+        "address; server (5xx), a control plane that is not ready or has no free subscriber slot; "
+        "throttled (429), not_found (404) and rejected (any other status). Neither: answer, local. "
+        "token is never counted here.",
         "cause");
     for (unsigned i = 0; i < API_ERR_CAUSES; i++)
         cc->m_failures[i] = metrics_series(failures, api_error_name((api_error)i));
@@ -714,15 +714,15 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
      * invisible without this. */
     cc->m_stale = metrics_series(
         metrics_define("logagent_cp_client_stale_seconds", METRIC_GAUGE,
-                       "Seconds since anything was last heard from the control plane.", nullptr),
+                       "Seconds since anything was last received from the control plane.", nullptr),
         nullptr);
     cc->m_pods = metrics_series(
         metrics_define("logagent_k8s_pods", METRIC_GAUGE, "Pods on this node in the cache.", nullptr),
         nullptr);
     cc->m_docs_ignored = metrics_series(
         metrics_define("logagent_cp_client_documents_ignored_total", METRIC_COUNTER,
-                       "Pushed override and LogConfig documents older than the one in force, and "
-                       "so held back: a control-plane replica behind another.",
+                       "Pushed override and LogConfig documents older than the one applied, and so "
+                       "ignored: a control plane replica that is behind another.",
                        nullptr),
         nullptr);
 

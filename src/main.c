@@ -2143,13 +2143,14 @@ static k8s *namespaces_watch_new(agent *a)
             metrics_define("logagent_k8s_namespace_events_total", METRIC_COUNTER,
                            "Namespace watch events received.", nullptr), nullptr),
         .errors = metrics_define("logagent_k8s_namespace_errors_total", METRIC_COUNTER,
-                                 "Failed apiserver requests for namespaces, by cause. "
-                                 "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
-                                 "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
-                                 "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
-                                 "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
-                                 "file could not be read; answer, an answer that could not be used; local, a request "
-                                 "that could not be built or started.",
+                                 "Failed apiserver requests for namespaces, by cause. No response, "
+                                 "by how far the attempt got: resolve, connect, tls, timeout, "
+                                 "connection. A response: unauthorized (401, the token), forbidden "
+                                 "(403, the service account's role), not_found (404, a resource "
+                                 "the apiserver does not serve), conflict (409), throttled (429), "
+                                 "server (5xx), rejected (any other status). Neither: token (the "
+                                 "token file could not be read), answer (a response that could not "
+                                 "be used), local (a request that could not be built or started).",
                                  "cause"),
         .m_stale = metrics_series(
             metrics_define("logagent_k8s_namespace_stale_seconds", METRIC_GAUGE,
@@ -2305,10 +2306,10 @@ static bool enter_sandbox(agent *a)
      * that was chosen or is what the node had to offer. */
     metric_family *info = metrics_definev(
         "logagent_sandbox_info", METRIC_GAUGE,
-        "The state of each layer of the process sandbox, always 1. `in_force`; `off`, turned "
-        "off under security in the configuration; or `unavailable`, asked for and not to be "
-        "had from this kernel or under this container runtime, so that the process runs "
-        "without it. `abi` is the Landlock ABI in force, which decides what Landlock restricts.",
+        "The state of each layer of the process sandbox, always 1. `in_force`: active. `off`: "
+        "turned off under security in the configuration. `unavailable`: requested, but this kernel "
+        "or container runtime does not provide it, so the process runs without it. `abi` is the "
+        "Landlock ABI in use, which decides what Landlock restricts.",
         (const char *[]){ "layer", "state", "abi" }, 3);
     char abi[12];
     snprintf(abi, sizeof(abi), "%d", r.landlock_abi);
@@ -2547,13 +2548,15 @@ static int run_control_plane(agent *a)
                 metrics_define("logagent_cp_logconfig_events_total", METRIC_COUNTER,
                                "LogConfig watch events received.", nullptr), nullptr),
             .errors = metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
-                                     "Failed apiserver requests for LogConfigs, by cause. "
-                                     "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
-                                     "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
-                                     "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
-                                     "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
-                                     "file could not be read; answer, an answer that could not be used; local, a request "
-                                     "that could not be built or started.",
+                                     "Failed apiserver requests for LogConfigs, by cause. No "
+                                     "response, by how far the attempt got: resolve, connect, tls, "
+                                     "timeout, connection. A response: unauthorized (401, the "
+                                     "token), forbidden (403, the service account's role), "
+                                     "not_found (404, a resource the apiserver does not serve), "
+                                     "conflict (409), throttled (429), server (5xx), rejected (any "
+                                     "other status). Neither: token (the token file could not be "
+                                     "read), answer (a response that could not be used), local (a "
+                                     "request that could not be built or started).",
                                      "cause"),
             .m_stale = metrics_series(
                 metrics_define("logagent_cp_logconfig_stale_seconds", METRIC_GAUGE,
@@ -3193,13 +3196,12 @@ static void register_instruction_metric(agent *a)
         return;
     a->m.instructions = metrics_series(
         metrics_define("logagent_instructions_total", METRIC_COUNTER,
-                       "Instructions this process has retired in user space, from the CPU's "
-                       "own performance counter: what the kernel does for it in system calls "
-                       "is not in the count, as it is in logagent_cpu_ms_total. Unlike CPU time "
-                       "this does not move when the clock speed does, "
-                       "which is what makes two measurements of the same work comparable -- it "
-                       "is the number the profiling drills compare. Absent where the machine "
-                       "exposes no performance counters, or the sandbox forbids reading them.",
+                       "Instructions this process retired in user space, from the CPU's "
+                       "performance counter. Work the kernel does for it in system calls is not "
+                       "included; logagent_cpu_ms_total includes it. Unlike CPU time, the count "
+                       "does not change with clock speed, so it compares two measurements of the "
+                       "same work; the profiling drills use it. Absent where the machine has no "
+                       "performance counters or the sandbox forbids reading them.",
                        nullptr),
         nullptr);
 }
@@ -3235,19 +3237,18 @@ static void register_metrics(agent *a)
         nullptr);
     a->m.loop_stalled = metrics_series(
         metrics_define("logagent_loop_stalled_ms_total", METRIC_COUNTER,
-                       "Milliseconds the process was not running when its event loop expected "
-                       "to be: each gap of over a second between two of the loop's looks at the "
-                       "clock that neither its work nor its wait accounts for -- a call that "
-                       "blocked, a process stopped or frozen, a node that gave it no CPU. "
-                       "Nothing is read, sent or answered in that time, a probe included.",
+                       "Milliseconds the process did not run when its event loop expected to: each "
+                       "gap of over a second between two clock readings of the loop that neither "
+                       "its work nor its wait explains. Causes: a call that blocked, a stopped or "
+                       "frozen process, a node that gave it no CPU. Nothing is read, sent or "
+                       "answered during that time, probes included.",
                        nullptr),
         nullptr);
     metric_family *slow = metrics_define(
         "logagent_loop_slow_turns_total", METRIC_COUNTER,
-        "Times the event loop ran for longer than `over` between two waits for events: its "
-        "callbacks, timers and reading in one stretch, in which no connection is answered -- "
-        "a destination's, a scrape's, the kubelet's probe. One past 1s is counted under "
-        "100ms as well.",
+        "Times the event loop ran longer than `over` between two waits for events: callbacks, "
+        "timers and reading in one stretch. No connection is served meanwhile: a destination's, a "
+        "scrape, the kubelet's probe. A turn over 1s also counts under 100ms.",
         "over");
     /* Asked of the bounds by name: an element of an array is not a constant
      * to every compiler this is built by. */
@@ -3258,11 +3259,9 @@ static void register_metrics(agent *a)
     a->m.loop_slow[1] = metrics_series(slow, "1s");
     metric_family *phases = metrics_define(
         "logagent_phase_ms_total", METRIC_COUNTER,
-        "Milliseconds the event loop spent in each part of itself. The parts are "
-        "sequential -- one thread doing one thing at a time -- so these sum to the wall "
-        "clock, and `idle` is the share of it spent waiting in epoll rather than working. "
-        "Divided by the records that went through, each one is where the cost of a log line "
-        "actually went.",
+        "Milliseconds the event loop spent in each phase. The phases run one at a time on one "
+        "thread, so they sum to the wall clock, and `idle` is the share spent waiting in epoll. "
+        "Divided by the records processed, they show where the cost of a log line goes.",
         "phase");
     for (int p = 0; p < PHASE_COUNT; p++)
         a->m.phase[p] = metrics_series(phases, PHASE_NAMES[p]);
@@ -3290,35 +3289,35 @@ static void register_metrics(agent *a)
      * from nothing and not a series that begins with it. */
     metric_family *said = metrics_define(
         "logagent_log_messages_total", METRIC_COUNTER,
-        "Messages the agent has logged about itself, by level -- error, warn, info, debug -- "
-        "those its rate limiter dropped included (logagent_log_suppressed_total), and under "
-        "warn the line the limiter writes of how many it dropped. A message below the "
-        "configured level is not counted.",
+        "Messages the agent logged about itself, by level (error, warn, info, debug), including "
+        "those its rate limiter dropped (logagent_log_suppressed_total) and, under warn, the "
+        "limiter's own line saying how many it dropped. Messages below the configured level are "
+        "not counted.",
         "level");
     for (size_t i = 0; i < _Countof(a->m.log_said); i++)
         a->m.log_said[i] = metrics_series(said, log_level_name((log_level)i));
 
     a->m.loop_turns = metrics_series(
         metrics_define("logagent_loop_turns_total", METRIC_COUNTER,
-                       "Turns of the event loop: each is one wait for events and what was "
-                       "done about what came. Against the lines read, how many lines a turn "
-                       "carries; a turn for every line is an agent being woken line by line, "
-                       "which costs more than the reading does.",
+                       "Turns of the event loop: one wait for events plus the work it brought. "
+                       "Compared with the lines read, it shows how many lines a turn carries. A "
+                       "turn per line means the agent is woken line by line, which costs more than "
+                       "the reading.",
                        nullptr),
         nullptr);
     metric_family *switches = metrics_define(
         "logagent_context_switches_total", METRIC_COUNTER,
-        "Times the process gave up the CPU, by kind: `voluntary`, to wait -- for events, "
-        "nearly always -- and `involuntary`, taken from it by the scheduler while it had "
-        "work to do, which is a node with no CPU to spare or a CPU limit being enforced.",
+        "Times the process gave up the CPU, by kind. `voluntary`: to wait, nearly always for "
+        "events. `involuntary`: the scheduler took the CPU while the process had work, which means "
+        "a node with no spare CPU or an enforced CPU limit.",
         "kind");
     a->m.switches[0] = metrics_series(switches, "voluntary");
     a->m.switches[1] = metrics_series(switches, "involuntary");
     metric_family *faults = metrics_define(
         "logagent_page_faults_total", METRIC_COUNTER,
-        "Page faults the process has taken, by kind: `minor`, answered from memory -- the "
-        "heap growing, a page touched for the first time -- and `major`, read from disk, "
-        "which for this process is its own code evicted under memory pressure.",
+        "Page faults the process took, by kind. `minor`: served from memory, such as the heap "
+        "growing or a page touched for the first time. `major`: read from disk, which for this "
+        "process means its own code was evicted under memory pressure.",
         "kind");
     a->m.faults[0] = metrics_series(faults, "minor");
     a->m.faults[1] = metrics_series(faults, "major");
@@ -3352,30 +3351,30 @@ static void register_metrics(agent *a)
         nullptr);
     a->m.series_refused = metrics_series(
         metrics_define("logagent_metrics_series_refused_total", METRIC_COUNTER,
-                       "Times a series was asked for and could not be made, the registry "
-                       "having no room for it or for its label values: what it would have "
-                       "counted is not counted. Workload metrics on a node of very many "
-                       "containers is how it fills.",
+                       "Times a series could not be created because the registry had no room for "
+                       "it or its label values; what it would have counted is not counted. "
+                       "Workload metrics on a node with very many containers is how the registry "
+                       "fills.",
                        nullptr),
         nullptr);
     a->m.series_refused_now = metrics_series(
         metrics_define("logagent_metrics_series_refused", METRIC_GAUGE,
-                       "Series asked for and not made, and missing now: what they would "
-                       "count is not counted. A workload's is missing until it is made -- the "
-                       "workload asks again when series of workloads, sinks or peers that are "
-                       "gone are retired, a quiet one at its next line -- or the workload has "
-                       "left the node; any other until the registry next has room to give.",
+                       "Series that were requested but not created, and are missing now: what they "
+                       "would count is not counted. A workload's series is missing until it is "
+                       "created or the workload leaves the node. The workload requests it again "
+                       "when series of workloads, sinks or peers that are gone are removed, a "
+                       "quiet workload at its next line. Any other series is missing until the "
+                       "registry has room again.",
                        nullptr),
         nullptr);
 
     metric_family *identity = metrics_define(
         "logagent_config_hash", METRIC_GAUGE,
-        "What is in force, as a number made of its bytes: `file`, the configuration file, "
-        "and on an agent `overrides` and `logconfig`, the documents the control plane "
-        "sends. Processes on the same text show the same number, so more than one value "
-        "across the agents is agents on different texts -- a change on its way, or an agent "
-        "that kept what it had. Zero where there is none: the built-in defaults, or no "
-        "document yet.",
+        "A hash of the bytes of each active document: `file`, the configuration file, and on an "
+        "agent `overrides` and `logconfig`, the documents the control plane sends. Processes with "
+        "the same text show the same value, so several values across the agents mean agents on "
+        "different texts: a change rolling out, or an agent that kept its previous one. Zero when "
+        "there is no document: the built-in defaults, or none received yet.",
         "document");
     a->m.config_hash[0] = metrics_series(identity, "file");
     if (!a->control_plane) {
@@ -3390,10 +3389,9 @@ static void register_metrics(agent *a)
     a->m.reload_errors = metrics_series(reloads, "rejected");
     a->m.reload_ok     = metrics_series(
         metrics_define("logagent_config_last_reload_successful", METRIC_GAUGE,
-                       "Whether the latest reload of the configuration was applied: 0 from a "
-                       "reload that was refused until one is applied, while the process runs "
-                       "on an older configuration than its file; 1 otherwise, and from the "
-                       "start.",
+                       "Whether the latest configuration reload was applied: 0 from a refused "
+                       "reload until one is applied, while the process runs an older configuration "
+                       "than its file; 1 otherwise, and from startup.",
                        nullptr),
         nullptr);
     metric_set(a->m.reload_ok, 1);
@@ -3405,12 +3403,12 @@ static void register_metrics(agent *a)
     };
     metric_family *refused = metrics_define(
         "logagent_config_reload_refused", METRIC_GAUGE,
-        "Why the latest reload of the configuration was refused: 1 under its cause from the "
-        "refusal until a reload is applied, 0 otherwise. invalid: the file does not load -- it "
-        "does not parse, or sets what may not be set. restart_needed: it changes something "
-        "only a start can set. conflict: it does not fit what is in force -- sinks still "
-        "delivering what an earlier reload left them, pushed rules that would not apply under "
-        "it. unreadable: the sandbox does not let the process read the file where it is now.",
+        "Why the latest configuration reload was refused: 1 under its cause from the refusal until "
+        "a reload is applied, 0 otherwise. invalid: the file does not load (it does not parse, or "
+        "sets something not allowed). restart_needed: it changes a setting only a restart applies. "
+        "conflict: it does not fit the running state, such as sinks still delivering for an "
+        "earlier reload, or pushed rules that would not apply under it. unreadable: the sandbox "
+        "does not let the process read the file at its current path.",
         "cause");
     for (unsigned i = 0; i < RELOAD_CAUSES; i++)
         a->m.reload_refused[i] = metrics_series(refused, REFUSED[i]);
@@ -3445,10 +3443,10 @@ static void register_metrics(agent *a)
             nullptr);
         metric_family *out_of_force = metrics_define(
             "logagent_pushed_document_refused", METRIC_GAUGE,
-            "Whether the document this agent was last given -- sent by the control plane, or "
-            "kept from its last run -- is one it could not apply: `overrides`, and `logconfig`. "
-            "1 from the refusal until a document is in force that it was given, and for all "
-            "that time the agent runs the rules it had before.",
+            "Whether the last document this agent received, from the control plane or kept from "
+            "its last run, could not be applied: `overrides` and `logconfig`. 1 from the refusal "
+            "until a received document is applied; meanwhile the agent keeps the rules it had "
+            "before.",
             "document");
         a->m.document_refused[DOC_OVERRIDES] = metrics_series(out_of_force, "overrides");
         a->m.document_refused[DOC_LOGCONFIG] = metrics_series(out_of_force, "logconfig");
@@ -3471,9 +3469,9 @@ static void register_metrics(agent *a)
             nullptr);
         a->m.logconfig_left_out = metrics_series(
             metrics_define("logagent_logconfig_resources_left_out", METRIC_GAUGE,
-                           "LogConfig resources this agent leaves out of the document in force, "
-                           "each for naming a sink it does not have or for edit rules a record "
-                           "has no room for.",
+                           "LogConfig resources this agent leaves out of the applied document, "
+                           "each because it names a sink the agent does not have, or because a "
+                           "record has no room for its edit rules.",
                            nullptr),
             nullptr);
     }
@@ -3527,9 +3525,9 @@ static void register_metrics(agent *a)
      * nothing would read. */
     metric_family *heap = metrics_define(
         "logagent_heap_bytes", METRIC_GAUGE,
-        "The allocator's own accounting of the heap, by state. Published where the allocator "
-        "keeps one: glibc's does, musl's -- the static image -- and one preloaded in glibc's "
-        "place do not.",
+        "The allocator's own accounting of the heap, by state. Published only where the allocator "
+        "keeps one: glibc's does; musl's (the static image) and an allocator preloaded in place of "
+        "glibc's do not.",
         "state");
     if (memstat_heap_known()) {
         a->m.heap_in_use     = metrics_series(heap, "in_use");

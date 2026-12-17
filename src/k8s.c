@@ -1155,13 +1155,15 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
             metrics_define("logagent_k8s_events_total", METRIC_COUNTER,
                            "Watch events received.", nullptr), nullptr);
         error_series(k, metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
-                                       "Failed apiserver requests for pods, by cause. "
-                                       "No answer, by how far the attempt came: resolve, connect, tls, timeout, connection. An "
-                                       "answer: unauthorized (401, the token), forbidden (403, what the service account's role "
-                                       "may do), not_found (404, a resource the apiserver does not serve), conflict (409), "
-                                       "throttled (429), server (5xx), rejected (any other status). Neither: token, the token "
-                                       "file could not be read; answer, an answer that could not be used; local, a request "
-                                       "that could not be built or started.",
+                                       "Failed apiserver requests for pods, by cause. No response, "
+                                       "by how far the attempt got: resolve, connect, tls, "
+                                       "timeout, connection. A response: unauthorized (401, the "
+                                       "token), forbidden (403, the service account's role), "
+                                       "not_found (404, a resource the apiserver does not serve), "
+                                       "conflict (409), throttled (429), server (5xx), rejected "
+                                       "(any other status). Neither: token (the token file could "
+                                       "not be read), answer (a response that could not be used), "
+                                       "local (a request that could not be built or started).",
                                        "cause"));
         /* One name for both roles, unlike the pods gauge below: how long the
          * apiserver has been unreachable is the same quantity whoever is

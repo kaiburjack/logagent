@@ -939,12 +939,12 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     };
     metric_family *denied = metrics_define(
         "logagent_cp_connects_denied_total", METRIC_COUNTER,
-        "Subscriptions refused, by cause. token: a bearer token that is missing or not the "
-        "one this control plane has. not_ready: this replica has not listed the pods, the "
-        "namespaces or the pushed documents yet. unknown_pod: no pod holds the address the "
-        "agent asks from, which every agent meets once as it starts. other_node: the pod "
-        "holding that address is on another node than the one asked for. slots: "
-        "control_plane.max_subscribers are all taken.",
+        "Subscriptions refused, by cause. token: the bearer token is missing or not this control "
+        "plane's. not_ready: this replica has not yet listed the pods, the namespaces or the "
+        "pushed documents. unknown_pod: no pod holds the address the agent connects from; every "
+        "agent meets this once as it starts. other_node: the pod holding that address is on a "
+        "different node than the one requested. slots: all control_plane.max_subscribers slots are "
+        "taken.",
         "cause");
     for (unsigned i = 0; i < DENIED_CAUSES; i++)
         cp->m_connects_denied[i] = metrics_series(denied, DENIED[i]);

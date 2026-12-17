@@ -157,9 +157,9 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                             "Records confirmed delivered by a sink.", s->name);
     s->m.unverified =
         series("logagent_sink_sent_unverified_total", METRIC_COUNTER,
-               "Records counted as sent on an answer that was not read in full, or could not be "
-               "read: the destination took the request, and which of them it refused, if any, is "
-               "not known.",
+               "Records counted as sent on a response that was not read in full, or could not be "
+               "read: the destination took the request, but which records it refused, if any, is "
+               "unknown.",
                s->name);
 
     /* Every reason resolved now rather than on first use, so a sink exposes
@@ -177,11 +177,11 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     /* And every kind of failure, for the same reason. */
     metric_family *errors = metrics_definev(
         "logagent_sink_errors_total", METRIC_COUNTER,
-        "Send attempts that failed, by kind. No answer: resolve, connect, tls, timeout, "
-        "connection, by how far the attempt came. An answer: auth (401, 403, 407), throttled "
-        "(429), server (5xx), rejected (any other, and records refused within a success), or "
-        "their gRPC codes. Neither: answer, one that could not be used, and local, a request "
-        "that could not be built or started or a write to a local file that failed.",
+        "Failed send attempts, by kind. No response, by how far the attempt got: resolve, connect, "
+        "tls, timeout, connection. A response: auth (401, 403, 407), throttled (429), server "
+        "(5xx), rejected (any other status, and records refused within a success), or the matching "
+        "gRPC codes. Neither: answer (a response that could not be used) and local (a request that "
+        "could not be built or started, or a failed write to a local file).",
         (const char *[]){ "sink", "kind" }, 2);
     for (unsigned i = 0; i < SINK_ERR_KINDS; i++) {
         const char *values[2] = { s->name, kind_of((sink_error_kind)i) };
@@ -189,24 +189,23 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     }
     s->m.requests =
         series("logagent_sink_requests_total", METRIC_COUNTER,
-               "Requests a sink sent that have ended, with an answer of any kind or without one.",
+               "Requests a sink sent that have ended, with a response of any kind or without one.",
                s->name);
     s->m.request_ms =
         series("logagent_sink_request_ms_total", METRIC_COUNTER,
-               "Milliseconds from where each request left the agent, encoded, to where its "
-               "answer was read or it ended without one, summed: divided by "
-               "logagent_sink_requests_total over the same interval, how long the destination "
-               "takes to answer, a connect and a TLS handshake included when the request "
-               "needed them.",
+               "Milliseconds from when each request left the agent, encoded, until its response "
+               "was read or it ended without one, summed. Divided by logagent_sink_requests_total "
+               "over the same interval, it is the destination's response time, including a connect "
+               "and a TLS handshake when the request needed them.",
                s->name);
     /* Every bound from the start, at zero: see the drop reasons above. */
     static const char *const SLOW_OVER[] = { "100ms", "1s", "10s" };
     static_assert(_Countof(SLOW_OVER) == _Countof(SINK_SLOW_MS), "a bound without a spelling");
     metric_family *slow = metrics_definev(
         "logagent_sink_slow_requests_total", METRIC_COUNTER,
-        "Requests a sink sent that took longer than `over` -- `100ms`, `1s`, `10s` -- from "
-        "their start to their end; one past a longer bound is counted under each shorter one "
-        "too. Against logagent_sink_requests_total, the share of requests that were slow.",
+        "Requests a sink sent that took longer than `over` (`100ms`, `1s`, `10s`) from start to "
+        "end. A request over a longer bound also counts under each shorter one. Compared with "
+        "logagent_sink_requests_total, the share of slow requests.",
         (const char *[]){ "sink", "over" }, 2);
     for (size_t i = 0; i < _Countof(SINK_SLOW_MS); i++) {
         const char *values[2] = { s->name, SLOW_OVER[i] };
@@ -224,14 +223,13 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     /* Every cause from the start, at zero, as the kinds above are. */
     metric_family *wait = metrics_definev(
         "logagent_sink_wait_ms_total", METRIC_COUNTER,
-        "Milliseconds a sink held records it had not delivered, by what it was waiting for. "
-        "batch: for a batch to fill or batch_timeout to pass, nothing of it sent yet. request: "
-        "for the destination's answer to a request sent for the first time. token: for "
-        "credentials the sink fetches itself. The kinds of logagent_sink_errors_total: for a "
-        "batch that failed that way to be taken -- the wait before it is sent again and the "
-        "request that sends it, until the destination takes it or it fails another way. Over "
-        "an interval, where a sink's time went: a second of it under one cause is a second "
-        "its oldest records were late for that reason.",
+        "Milliseconds a sink held undelivered records, by what it waited for. batch: a batch to "
+        "fill or batch_timeout to pass, with nothing sent yet. request: the response to a first "
+        "attempt. token: credentials the sink fetches itself. A kind of "
+        "logagent_sink_errors_total: a batch that failed that way, from the failure until the "
+        "destination accepts it or it fails another way, the wait before each retry and the retry "
+        "itself included. A second under a cause is a second the sink's oldest records were late "
+        "for that reason.",
         (const char *[]){ "sink", "cause" }, 2);
     for (unsigned i = SINK_WAIT_BATCH; i < SINK_WAITS; i++) {
         const char *values[2] = { s->name, cause_of(i) };
@@ -239,10 +237,10 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     }
     s->m.full_ms =
         series("logagent_sink_full_ms_total", METRIC_COUNTER,
-               "Milliseconds a sink's queue was full and took no more records: reading of every "
-               "file routed to the sink stood still for as long. Over an interval, the share of "
-               "it this sink held the reading back: near all of it is a destination that takes "
-               "records slower than the node writes them.",
+               "Milliseconds a sink's queue was full and accepted no more records. Reading of "
+               "every file routed to the sink stood still for that time. Over an interval, the "
+               "share shows how much this sink held reading back; nearly all of it means the "
+               "destination takes records slower than the node writes them.",
                s->name);
     s->m.queue_bytes = series("logagent_sink_queue_bytes", METRIC_GAUGE,
                               "Bytes of records waiting in a sink queue.", s->name);

@@ -1997,7 +1997,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
                        "LogConfig resources in the cluster.", nullptr), nullptr);
     s->m_rejected = metrics_series(
         metrics_define("logagent_cp_logconfigs_rejected", METRIC_GAUGE,
-                       "LogConfig resources not in force, with the reason in their status.",
+                       "LogConfig resources not applied, with the reason in their status.",
                        nullptr), nullptr);
     s->m_generation = metrics_series(
         metrics_define("logagent_cp_logconfig_generation", METRIC_GAUGE,

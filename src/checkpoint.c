@@ -504,13 +504,13 @@ checkpoint *checkpoint_open(const char *path)
     }
     metric_family *failures = metrics_define(
         "logagent_checkpoint_write_failures_total", METRIC_COUNTER,
-        "Times the positions file, or a document kept beside it -- the pushed overrides and "
-        "app config, the pod metadata -- could not be written, or at startup read, by cause. "
-        "no_space: the volume or its quota is full. read_only: it is mounted read-only. "
-        "permission: the directory or a file in it may not be written by this user. missing: "
-        "the directory is gone. io: the disk answered with an error. memory, descriptors: the "
-        "process had none left. unread: the file could not be read in full at this start, "
-        "and is not written over. other: the log names the file and the error.",
+        "Times the positions file, or a document kept beside it (pushed overrides, app config, pod "
+        "metadata), could not be written, or read at startup, by cause. no_space: the volume or "
+        "its quota is full. read_only: the volume is mounted read-only. permission: this user may "
+        "not write the directory or a file in it. missing: the directory is gone. io: the disk "
+        "returned an error. memory, descriptors: the process ran out of them. unread: the file "
+        "could not be read in full at startup, so it is not overwritten. other: the log names the "
+        "file and the error.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         cp->m_write_failures[i] = metrics_series(failures, file_error_name((file_error)i));
@@ -536,24 +536,24 @@ checkpoint *checkpoint_open(const char *path)
     cp->m_stale = metrics_series(
         metrics_define("logagent_checkpoint_stale_seconds", METRIC_GAUGE,
                        "Seconds since a write of the positions first left something unwritten, "
-                       "with no complete one since: for how long what is on disk has been "
-                       "behind, which a restart now would read again. Zero while the last "
-                       "write was complete.",
+                       "with no complete write since: how long the file on disk has been behind, "
+                       "which a restart now would read again. Zero while the last write was "
+                       "complete.",
                        nullptr),
         nullptr);
     cp->m_gone_files = metrics_series(
         metrics_define("logagent_files_gone_undelivered_total", METRIC_COUNTER,
-                       "Log files a start found gone -- deleted while no agent ran, or under "
-                       "one that was killed before it had delivered them, and in no rotated or "
-                       "compressed copy -- that held more than had been delivered of them when "
-                       "the positions were last written.",
+                       "Log files the agent found gone at startup that held more than had been "
+                       "delivered when the positions were last written, and are in no rotated or "
+                       "compressed copy. They were deleted while no agent ran, or under an agent "
+                       "that was killed before it delivered them.",
                        nullptr),
         nullptr);
     cp->m_gone_bytes = metrics_series(
         metrics_define("logagent_bytes_gone_undelivered_total", METRIC_COUNTER,
-                       "Bytes those files held past their position when it was last written: "
-                       "lost, but for what was delivered between that write and the stop. "
-                       "What they were written after it is not known, and not in here.",
+                       "Bytes those files held past their position when it was last written. They "
+                       "are lost, except what was delivered between that write and the stop. Bytes "
+                       "written after that write are unknown and not counted.",
                        nullptr),
         nullptr);
     char dir[PATH_MAX];

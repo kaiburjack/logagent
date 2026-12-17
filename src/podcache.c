@@ -2181,15 +2181,15 @@ podcache *podcache_new(const podcache_config *cfg)
         nullptr);
     pc->m_refused_now = metrics_series(
         metrics_define("logagent_k8s_pods_refused", METRIC_GAUGE,
-                       "Pods there are now that the cache has no room for: their lines go "
-                       "without their labels for as long as they are counted here. Each pod "
-                       "once, from when it is refused until it is deleted or held after all.",
+                       "Pods that exist now and that the cache has no room for. Their lines go "
+                       "without their labels while they are counted here. Each pod counts once, "
+                       "from its refusal until it is deleted or the cache takes it after all.",
                        nullptr),
         nullptr);
     metric_family *let_go = metrics_define(
         "logagent_k8s_pods_let_go_total", METRIC_COUNTER,
-        "Pods the cache let go of to make room: an ended one for one that has not ended, or a "
-        "deleted one whose files were still read.",
+        "Pods the cache dropped to make room: an ended pod for one that has not ended, or a "
+        "deleted pod whose files were still being read.",
         "reason");
     pc->m_let_go_ended   = metrics_series(let_go, "ended");
     pc->m_let_go_deleted = metrics_series(let_go, "deleted");

@@ -3881,12 +3881,12 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     };
     metric_family *abandoned = metrics_define(
         "logagent_deleted_bytes_abandoned_total", METRIC_COUNTER,
-        "Bytes of deleted log files let go unread, by cause. budget: the deleted files held "
-        "open for a sink that takes nothing came to more than input.max_deleted_bytes. "
-        "read_failed: reads of the file failed, and it was deleted with what was past them. "
-        "undecided: it was deleted while it waited for what decides whether it is read, its "
-        "pod's metadata or the control plane's rules. shutdown: the agent stopped with a "
-        "deleted file not sent in full, and no rotated copy has the rest.",
+        "Bytes of deleted log files released unread, by cause. budget: deleted files held open for "
+        "a sink that accepts nothing exceeded input.max_deleted_bytes. read_failed: reads of the "
+        "file failed, and it was deleted with the rest unread. undecided: it was deleted while "
+        "waiting for what decides whether it is read (its pod's metadata or the control plane's "
+        "rules). shutdown: the agent stopped before sending a deleted file in full, and no rotated "
+        "copy has the rest.",
         "cause");
     for (unsigned i = 0; i < ABANDONED_CAUSES; i++)
         w->m.deleted_abandoned[i] = metrics_series(abandoned, ABANDONED[i]);
@@ -3925,10 +3925,10 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                        nullptr);
     w->m.inotify_overflows = metrics_series(
         metrics_define("logagent_inotify_overflows_total", METRIC_COUNTER,
-                       "Times the kernel's queue of inotify events was full and it dropped "
-                       "what did not fit. Every file is then looked at again, so nothing is "
-                       "missed, only read later; a count that keeps rising is a queue "
-                       "(fs.inotify.max_queued_events) too short for what the node writes.",
+                       "Times the kernel's inotify event queue was full and dropped events. The "
+                       "agent then checks every file again, so nothing is missed, only read later. "
+                       "A count that keeps rising means the queue (fs.inotify.max_queued_events) "
+                       "is too short for what the node writes.",
                        nullptr),
         nullptr);
     w->m.inotify_watches = metrics_series(
@@ -3940,27 +3940,26 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         nullptr);
     metric_family *open_errors = metrics_define(
         "logagent_file_open_errors_total", METRIC_COUNTER,
-        "Log files that could not be opened, by cause. permission: the file's mode or owner, "
-        "or a security profile, keeps the agent out. descriptors: the process or the node has "
-        "no file descriptor left. memory: the kernel had none for it. io: the disk or its "
-        "file system answered with an error. missing: a directory on the way is gone. "
-        "no_space, read_only and other are the rest of what a file operation can fail with; "
-        "the log names the file and the error. A compressed copy counts each attempt to "
-        "decompress it beside the positions that failed, at most one a minute.",
+        "Log files that could not be opened, by cause. permission: the file's mode or owner, or a "
+        "security profile, blocks the agent. descriptors: the process or the node has no file "
+        "descriptors left. memory: the kernel is out of memory. io: the disk or file system "
+        "returned an error. missing: a directory on the path is gone. no_space, read_only and "
+        "other cover the remaining file errors; the log names the file and the error. For a "
+        "compressed copy, each failed attempt to decompress it beside the positions file counts, "
+        "at most once a minute.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         w->m.open_errors[i] = metrics_series(open_errors, file_error_name((file_error)i));
     metric_family *dir_errors = metrics_define(
         "logagent_dir_read_errors_total", METRIC_COUNTER,
-        "Directories of pod logs that could not be listed, by cause, once for each scan that "
-        "found one so. No file under it is found while that lasts, and with input.pods_dir "
-        "itself that is every log on the node. permission: the directory's mode or owner, or "
-        "a security profile, keeps the agent out. missing: input.pods_dir is not there -- the "
-        "path is wrong, or the host's directory is not mounted. descriptors: the process or "
-        "the node has no file descriptor left. memory: the kernel had none for it. io: the "
-        "disk or its file system answered with an error. no_space, read_only and other are "
-        "the rest of what a file operation can fail with; the log names the directory and "
-        "the error.",
+        "Pod log directories that could not be listed, by cause, counted once per scan that fails. "
+        "Nothing under the directory is found until it can be listed again; for input.pods_dir "
+        "itself, that is every log on the node. permission: the directory's mode or owner, or a "
+        "security profile, blocks the agent. missing: input.pods_dir does not exist (a wrong path, "
+        "or the host directory is not mounted). descriptors: the process or the node has no file "
+        "descriptors left. memory: the kernel is out of memory. io: the disk or file system "
+        "returned an error. no_space, read_only and other cover the remaining file errors; the log "
+        "names the directory and the error.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         w->m.dir_errors[i] = metrics_series(dir_errors, file_error_name((file_error)i));
@@ -3972,10 +3971,10 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     };
     metric_family *watch_errors = metrics_define(
         "logagent_watch_errors_total", METRIC_COUNTER,
-        "inotify watches that could not be established, by cause. limit: the user's "
-        "fs.inotify.max_user_watches is used up, by every process of that user on the node "
-        "together. memory: the kernel had none for it. permission: the directory or file may "
-        "not be read. other: the log names the path and the error.",
+        "inotify watches that could not be set, by cause. limit: the user's "
+        "fs.inotify.max_user_watches is used up, by all processes of that user on the node "
+        "together. memory: the kernel is out of memory. permission: the directory or file may not "
+        "be read. other: the log names the path and the error.",
         "cause");
     for (unsigned i = 0; i < WATCH_ERR_CAUSES; i++)
         w->m.watch_errors[i] = metrics_series(watch_errors, WATCH_ERR[i]);
@@ -3994,27 +3993,26 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         nullptr);
     metric_family *unopened = metrics_define(
         "logagent_files_unreadable", METRIC_GAUGE,
-        "Log files that are there and are not being read, by cause: those the last scan could "
-        "not open, or as compressed copies decompress, under the causes of "
-        "logagent_file_open_errors_total, and under read those "
-        "that are open and whose last read failed.",
+        "Log files that exist but are not being read, by cause: those the last scan could not "
+        "open, and compressed copies that could not be decompressed, under the causes of "
+        "logagent_file_open_errors_total; and under read, open files whose last read failed.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         w->m.unopened[i] = metrics_series(unopened, file_error_name((file_error)i));
     w->m.unread = metrics_series(unopened, "read");
     metric_family *unlisted = metrics_define(
         "logagent_dirs_unreadable", METRIC_GAUGE,
-        "Directories of pod logs the last scan could not list, by cause: no file under one "
-        "is found while that lasts, and with input.pods_dir itself that is every log on the "
-        "node. The causes are those of logagent_dir_read_errors_total.",
+        "Pod log directories the last scan could not list, by cause. Nothing under such a "
+        "directory is found meanwhile; for input.pods_dir itself, that is every log on the node. "
+        "The causes are those of logagent_dir_read_errors_total.",
         "cause");
     for (unsigned i = 0; i < FILE_ERR_CAUSES; i++)
         w->m.unlisted[i] = metrics_series(unlisted, file_error_name((file_error)i));
     metric_family *unwatched = metrics_define(
         "logagent_watches_unset", METRIC_GAUGE,
-        "Directories and files the last scan could set no inotify watch on, by cause: they "
-        "are read once every input.scan_interval and not as they are written. The causes "
-        "are those of logagent_watch_errors_total.",
+        "Directories and files the last scan could not set an inotify watch on, by cause. They are "
+        "read once every input.scan_interval instead of as they are written. The causes are those "
+        "of logagent_watch_errors_total.",
         "cause");
     for (unsigned i = 0; i < WATCH_ERR_CAUSES; i++)
         w->m.unwatched[i] = metrics_series(unwatched, WATCH_ERR[i]);
@@ -4038,9 +4036,9 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     static const char *const REREAD_WHY[REREAD_WHYS] = { "another_file", "no_positions" };
     metric_family *reread_files = metrics_define(
         "logagent_files_reread_total", METRIC_COUNTER,
-        "Files read from their first byte on a node that had positions, by why theirs was not "
-        "used: another_file, it was taken from another file than the one found, or nothing "
-        "says it was not; no_positions, the positions file could not be read at this start.",
+        "Files read from their first byte on a node that had positions, by why their position was "
+        "not used. another_file: the position was taken from another file than the one found, or "
+        "nothing shows it was not. no_positions: the positions file could not be read at startup.",
         "why");
     metric_family *reread_bytes = metrics_define(
         "logagent_reread_bytes_total", METRIC_COUNTER,
@@ -4054,9 +4052,9 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     static const char *const ROTATED_FROM[ROTATED_FROMS] = { "plain", "compressed" };
     metric_family *rotated_files = metrics_define(
         "logagent_rotated_files_read_total", METRIC_COUNTER,
-        "Rotated log files found with bytes not delivered and no reader -- rotated while the "
-        "agent was down, or while it could not have them open -- and read: plain, under the "
-        "rotated name; compressed, from the kubelet's compressed copy.",
+        "Rotated log files found with undelivered bytes and no reader, then read. They rotated "
+        "while the agent was down, or while it could not keep them open. plain: read under the "
+        "rotated name. compressed: read from the kubelet's compressed copy.",
         "from");
     metric_family *rotated_bytes = metrics_define(
         "logagent_rotated_bytes_read_total", METRIC_COUNTER,

@@ -532,8 +532,8 @@ sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *
     ls->batch_timeout_ms = sc->batch_timeout_ms;
     ls->m_in_flight      = metrics_series(
         metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE,
-                       "The most batches a sink with batches_in_flight above one had sent and "
-                       "not had answered at once, in the last second.",
+                       "The most batches sent and not yet answered at once in the last second, for "
+                       "a sink with batches_in_flight above one.",
                        "sink"),
         sc->name);
 

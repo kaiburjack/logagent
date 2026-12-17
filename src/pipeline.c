@@ -628,27 +628,27 @@ pipeline *pipeline_new(void)
 
     p->edit_rules = metrics_series(
         metrics_define("logagent_edit_rules", METRIC_GAUGE,
-                       "Edit rules in force, from the configuration file and the LogConfig "
-                       "document.",
+                       "Active edit rules, from the configuration file and the LogConfig document.",
                        nullptr),
         nullptr);
     p->edit_programs = metrics_series(
         metrics_define("logagent_edit_programs_built_total", METRIC_COUNTER,
-                       "Times the edit rules were made into the program a file's records are "
-                       "run through: once for every file together while no rule asks about a "
-                       "pod, otherwise once for each file, and again when the rules change or "
-                       "what is known of its pod does. Rising with nothing changing is "
-                       "programs made over and over, which is what the rules then cost.",
+                       "Times the edit rules were compiled into the program a file's records run "
+                       "through. While no rule asks about a pod, one program serves every file; "
+                       "otherwise each file gets its own. It is rebuilt when the rules change or "
+                       "what is known of the file's pod changes. A count that rises while nothing "
+                       "changes means programs are rebuilt over and over, and that is then the "
+                       "cost of the rules.",
                        nullptr),
         nullptr);
     p->route_programs = metrics_series(
         metrics_define("logagent_route_programs_built_total", METRIC_COUNTER,
-                       "Times the routing table was made into the program a file's records "
-                       "are routed by: once for every file together while no rule names a "
-                       "pod, otherwise once for each file, and again when the table changes -- "
-                       "a reload, pushed overrides, a LogConfig -- or what is known of the "
-                       "file's pod does. Rising with nothing changing is programs made over "
-                       "and over, which is what routing then costs.",
+                       "Times the routing table was compiled into the program that routes a file's "
+                       "records. While no rule names a pod, one program serves every file; "
+                       "otherwise each file gets its own. It is rebuilt when the table changes (a "
+                       "reload, pushed overrides, a LogConfig) or when what is known of the file's "
+                       "pod changes. A count that rises while nothing changes means programs are "
+                       "rebuilt over and over, and that is then the cost of routing.",
                        nullptr),
         nullptr);
 
