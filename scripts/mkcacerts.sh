@@ -1,25 +1,26 @@
 #!/bin/sh
-# Regenerates src/cacerts.pem -- the trust anchors for Google's API endpoints,
-# which src/cacerts.c embeds into the binary.
+# Regenerates src/cacerts.pem, the trust anchors for Google's API endpoints.
+# src/cacerts.c embeds this file into the binary.
 #
 #   scripts/devpod.sh run scripts/mkcacerts.sh
 #
 # The agent ships as a single static binary in a FROM scratch image, so there
 # is no /etc/ssl to read at runtime and no ca-certificates package to update.
-# The anchors therefore have to be in the binary, and this script puts them
-# there from the distribution's own Mozilla bundle rather than downloading
-# anything: a build step that fetches its own trust anchors over the network
-# has an interesting bootstrapping problem.
+# So the anchors must be in the binary. This script copies them from the
+# distribution's Mozilla bundle instead of downloading them, because a build
+# step that fetches its own trust anchors over the network would need trust
+# anchors to do so securely.
 #
 # The set is Google Trust Services' roots plus the GlobalSign roots that
-# cross-sign them, which is what pki.goog/roots.pem contains. Operators who
-# need a different set -- a corporate proxy re-signing everything, say -- point
-# the sink's ca_file at theirs instead; see docs/config.md.
+# cross-sign them, the same set as pki.goog/roots.pem. Operators who need a
+# different set, for example behind a corporate proxy that re-signs all
+# traffic, set the sink's ca_file to their own file instead. See
+# docs/config.md.
 #
-# The file is PEM with a commented preamble naming what it holds. mbedTLS
-# reads past anything before the first certificate, so the preamble costs
-# nothing at runtime, and tests/unit/test_cacerts.c checks that what is in
-# the binary parses whole and has not expired.
+# The file is PEM with a comment header that lists the certificates. mbedTLS
+# skips everything before the first certificate, so the header costs nothing
+# at runtime. tests/unit/test_cacerts.c checks that the embedded file parses
+# completely and that no certificate has expired.
 set -e
 
 SRC=${SRC:-/usr/share/ca-certificates/mozilla}

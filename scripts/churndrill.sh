@@ -1,24 +1,30 @@
 #!/bin/sh
-# Pod churn, end to end: pods appear, log a little, and are deleted, over and
-# over -- the pattern a CI namespace or a cronjob-heavy node produces. What
-# this measures is whether anything the agent keeps grows with the *history*
-# of pods rather than with the number that exist right now.
+# Tests pod churn end to end. Pods appear, log a little and are deleted, over
+# and over. A CI namespace or a node with many cronjobs does this. The drill
+# checks that no state in the agent grows with the number of pods that have
+# ever existed, rather than with the number that exist now.
 #
 #   scripts/devpod.sh run "sh scripts/churndrill.sh"
 #   scripts/devpod.sh run "WM=true sh scripts/churndrill.sh"  # workload metrics on
 #
-# Reading the table: `blocks` (logagent_alloc_blocks_live), `heap` (bytes in
-# use) and `rss` must be flat across generations once the first one has paid
-# the fixed costs; `files` must return to zero between generations, or sources
-# are not being reaped; `positions` must stay one generation's size, or the
-# checkpoint is keeping the dead; `series` is the exposition line count.
+# How to read the table:
+#   - `blocks` (logagent_alloc_blocks_live), `heap` (bytes in use) and `rss`
+#     must stay flat across generations after the first one, which pays the
+#     fixed costs.
+#   - `files` must drop to zero between generations. Otherwise sources are
+#     not being reaped.
+#   - `positions` must stay at one generation's size. Otherwise the
+#     checkpoint keeps positions of deleted files.
+#   - `series` is the number of lines in the metrics output.
 #
-# With WM=false everything is flat. With WM=true, `blocks`, `heap` and
-# `series` climb by one workload's worth of series per generation -- that is
-# the documented cost of enrich.workload_metrics on a churny node (series are
-# never retired; the table caps at 4096 and says so), not a leak: label
-# values are interned, so the climb is series structs in a static table, and
-# it stops at the cap.
+# With WM=false every column stays flat. With WM=true, `blocks`, `heap` and
+# `series` grow by one workload's series per generation. This is the expected
+# cost of enrich.workload_metrics on a node with many short-lived pods, not a
+# leak. The agent retires a deleted workload's series after five housekeeping
+# sweeps, which run once a minute, so they are not retired during this drill.
+# The series table holds at most 4096 series and logs an error once when it
+# is full. Label values are interned, so most of the growth is series structs
+# in a static table.
 set -e
 ulimit -n 4096 2>/dev/null || true
 R=/tmp/churndrill
@@ -87,7 +93,7 @@ while [ $g -lt $G ]; do
     done
 
     rm -rf $R/pods/churn_gen${g}-*
-    sleep 0.4 # retire, linger, reap: just past the 300ms linger
+    sleep 0.4 # just past rotated_linger (300ms), so the files are reaped
 
     if [ $g -eq 1 ] || [ $((g % 2)) -eq 0 ]; then
         sample $g

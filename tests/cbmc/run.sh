@@ -1,19 +1,21 @@
 #!/bin/sh
-# Inside the CBMC image (scripts/cbmc.sh starts it): each proof given, with
-# the checks every proof is held to and the options its first lines name.
+# Runs CBMC on each proof given as an argument. scripts/cbmc.sh starts this
+# script inside the CBMC image. Every proof gets the checks below, plus the
+# options named in its first lines:
 #
-#   // cbmc: --unwind 12      options of its own, the loop bound first of all;
-#                             --unwindset main.0:41,mem_find.0:4 gives one to
-#                             each loop where one bound for all costs too much
-#                             (cbmc --show-loops names them)
-#   // expect: failure        a proof that has to be refuted (must-fail/)
+#   // cbmc: --unwind 12      the proof's own options, above all the loop
+#                             bound. --unwindset main.0:41,mem_find.0:4 sets
+#                             a bound per loop, for when one bound for all
+#                             loops costs too much. cbmc --show-loops lists
+#                             the loop names.
+#   // expect: failure        a proof that must fail (must-fail/)
 #
-# The checks: every array index and pointer in its object, no arithmetic on
-# a pointer that leaves its object, no signed overflow, no division by zero,
-# no shift by more than the width, and no loop that runs further than the
-# bound it was unwound to -- without that last one a bound too small would
-# read as a proof. Only what the proof's main reaches is analysed; a proof
-# includes a whole source file and uses one function of it.
+# The checks: every array index and pointer stays inside its object, pointer
+# arithmetic does not leave its object, no signed overflow, no division by
+# zero, no undefined shift, and no loop runs past its unwind bound. Without
+# the last check, a bound that is too small would look like a proof. CBMC
+# analyzes only the code that the proof's main reaches, because a proof
+# includes a whole source file but uses only one function of it.
 status=0
 for proof in "$@"; do
     name=${proof#./}

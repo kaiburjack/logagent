@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Asks a running Prometheus every query of the dashboards, as Grafana would.
+"""Runs every query of the dashboards against a running Prometheus, as
+Grafana would.
 
     kubectl --context kind-logagent -n monitoring port-forward svc/prometheus 9090:9090 &
     python3 tools/perf/live/dashboard-live.py [--prometheus http://127.0.0.1:9090] [dashboard.json ...]
 
-scripts/metrics-doc.py holds the queries against the source: the names, the
-labels, a counter read as a rate. This holds them against a fleet: a query
-Prometheus refuses is an error, and one that answers nothing is listed, to be
-read against what the fleet is doing -- a panel of failures is empty on a
-fleet that has none, and a panel that is empty for another reason looks the
-same in Grafana.
+scripts/metrics-doc.py checks the queries against the source: the metric
+names, the labels, and that counters are read as rates. This script checks
+them against a running fleet. A query that Prometheus rejects is an error. A
+query that returns no series is listed, so that it can be compared with what
+the fleet is doing. A panel of failures is empty on a fleet that has none,
+and in Grafana it looks the same as a panel that is empty for another reason.
 
-For each query: the number of series it answers now, and one of them. The
-variables are every node, app, container and level; the rate interval is four
-scrapes of --scrape seconds (5, the development cluster's).
+For each query, prints the number of series it returns now and one of them.
+The variables are set to every node, app, container and level. The rate
+interval is four scrapes of --scrape seconds (default 5, as in the
+development cluster).
 """
 import glob
 import json

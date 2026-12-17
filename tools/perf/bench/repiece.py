@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A captured OTLP request split as the OTLP sink splits a group: each
-ResourceLogs' records into ResourceLogs of their own, each repeating the
-Resource and the Scope, cut once its records pass `piece` bytes -- so the cost
-of the split can be measured on the same records.
+"""Splits a captured OTLP request the way the OTLP sink splits a group, so
+that the cost of the split can be measured on the same records. The records of
+each ResourceLogs are moved into new ResourceLogs that each repeat the
+Resource and the Scope. A new one starts once the records reach `piece` bytes.
    python3 tools/perf/bench/repiece.py <request.pb> <piece bytes> > out.pb"""
 import sys
 

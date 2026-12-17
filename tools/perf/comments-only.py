@@ -20,6 +20,7 @@ It also refuses new lines over 100 columns and trailing whitespace, and prints
 how many comment lines each file had before and after.
 """
 import argparse
+import os
 import ast
 import io
 import re
@@ -125,13 +126,23 @@ def strip_hash(line):
     return line.rstrip(), False
 
 
-def text_code(src):
-    """The lines that are not comments, for a file that comments with `#`."""
+def is_make(path):
+    return os.path.basename(path) in ('Makefile', 'GNUmakefile') or path.endswith('.mk')
+
+
+def text_code(src, make=False):
+    """The lines that are not comments, for a file that comments with `#`.
+
+    In a Makefile, a recipe line `@# ...` is a comment too. make passes it to
+    the shell, which ignores it, and make prints nothing for it.
+    """
     out = []
     src = HELM_COMMENT.sub('', src)
     for no, line in enumerate(src.split('\n')):
         if no == 0 and line.startswith('#!'):
             out.append(line.rstrip())
+            continue
+        if make and line.startswith('\t@#') and '$' not in line:
             continue
         code, _ = strip_hash(line)
         if code.strip():
@@ -139,10 +150,13 @@ def text_code(src):
     return out
 
 
-def text_comment_lines(src):
+def text_comment_lines(src, make=False):
     count = len(re.findall(r'/\*', ''.join(HELM_COMMENT.findall(src))))
     for no, line in enumerate(src.split('\n')):
         if no == 0 and line.startswith('#!'):
+            continue
+        if make and line.startswith('\t@#') and '$' not in line:
+            count += 1
             continue
         if strip_hash(line)[1]:
             count += 1
@@ -197,7 +211,7 @@ def code_of(src, path):
         return tokens(src, path)
     if k == 'py':
         return py_code(src, path)
-    return text_code(src)
+    return text_code(src, is_make(path))
 
 
 def comments_of(src, path):
@@ -206,7 +220,7 @@ def comments_of(src, path):
         return comment_lines(src)
     if k == 'py':
         return py_comment_lines(src)
-    return text_comment_lines(src)
+    return text_comment_lines(src, is_make(path))
 
 
 def at(rev, path):
@@ -252,10 +266,10 @@ def main():
                       f'{" ".join(to[max(0, k - 8):k + 8])!r} -> '
                       f'{" ".join(tn[max(0, k - 8):k + 8])!r}')
             elif kind == 'py':
-                a, b = to[0], tn[0]
-                d = next((d for d in range(min(len(a), len(b))) if a[d] != b[d]), min(len(a), len(b)))
+                x, y = to[0], tn[0]
+                d = next((d for d in range(min(len(x), len(y))) if x[d] != y[d]), min(len(x), len(y)))
                 print(f'{f}: code differs outside comments and docstrings: '
-                      f'{a[max(0, d - 60):d + 60]!r} -> {b[max(0, d - 60):d + 60]!r}')
+                      f'{x[max(0, d - 60):d + 60]!r} -> {y[max(0, d - 60):d + 60]!r}')
             else:
                 print(f'{f}: code line {k + 1} (not counting comments) differs: '
                       f'{to[k] if k < len(to) else "<end>"!r} -> {tn[k] if k < len(tn) else "<end>"!r}')

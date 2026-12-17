@@ -1,13 +1,12 @@
-# Constant traffic against logdemo, so the cluster is never idle.
+# Sends constant traffic to logdemo, so the cluster is never idle.
 #
-# A development cluster with nothing flowing through it tells you nothing: the
-# agent's dashboard, the Loki streams and every rate on both are only
-# meaningful against a workload that is actually running, and reaching for
-# `kubectl create job` whenever you want to look at a graph is how you end up
-# looking at an empty one.
+# An idle development cluster shows nothing useful. The agent's dashboard, the
+# Loki streams and all their rates only mean something while a workload runs.
+# If you start a `kubectl create job` each time you want to look at a graph,
+# you usually end up looking at an empty one.
 #
 # oha is built from source rather than pulled, and loaded onto the node the
-# same way logdemo is:
+# same way as logdemo:
 #
 #   podman build -t localhost/oha:dev deploy/dev/loadgen
 #   podman save --format docker-archive localhost/oha:dev |
@@ -15,18 +14,17 @@
 #   kubectl apply -f deploy/dev/loadgen/loadgen.yaml
 #
 # (`kind load docker-image` would normally do the middle step, but it cannot
-# see podman 6.x images -- see scripts/devpod.sh for the same incompatibility.)
+# see podman 6.x images. scripts/devpod.sh works around the same problem.)
 ---
-# The URL mix, as a file oha reads: roughly the shape of a real service's access
-# log -- mostly successes, with a 404 and a 500 so the routing rules in
-# agent.yaml have all three response classes to sort.
+# The URL list for oha. It roughly matches a real service's access log: mostly
+# successes, plus a 404 and a 500, so that the routing rules in agent.yaml see
+# all three response classes.
 #
-# Most of it goes through the gateway rather than straight at logdemo, because
-# a request that crosses two services writes four access log lines instead of
-# one and is the only way the *outbound* half of a sidecar's log gets written at
-# all. /chain makes two upstream calls for one inbound request, for when the
-# point is volume. Two entries still hit logdemo directly, so the single-hop
-# shape does not disappear from the data.
+# Most URLs go through the gateway rather than directly to logdemo. A request
+# that crosses two services writes four access log lines instead of one. It is
+# also the only way to make a sidecar write its *outbound* access log. /chain
+# makes two upstream calls for each inbound request, for more volume. Two URLs
+# still go directly to logdemo, so single-hop requests stay in the data.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -60,10 +58,9 @@ spec:
       labels:
         app: loadgen
       annotations:
-        # No sidecar on the load generator. It has nothing to gain from one --
-        # the access log under test is the *inbound* one, written by the
-        # sidecar in front of logdemo -- and one more Envoy is one more thing
-        # writing logs that are not the point.
+        # No sidecar on the load generator. The access log under test is the
+        # *inbound* one, written by the sidecar in front of logdemo. Another
+        # Envoy here would only add logs that are not under test.
         sidecar.istio.io/inject: "false"
     spec:
       terminationGracePeriodSeconds: 5
@@ -71,7 +68,7 @@ spec:
         - name: oha
           image: localhost/oha:dev
           imagePullPolicy: Never
-          # Alpine carries no tzdata; musl reads the POSIX form directly.
+          # Alpine has no tzdata. musl reads the POSIX TZ format directly.
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           startupProbe:
@@ -79,18 +76,18 @@ spec:
             periodSeconds: 1
             failureThreshold: 60
           args:
-            # -q is the whole point of using a real load generator here: it
-            # paces to a rate rather than going as fast as it can, so the
-            # number on the dashboard is one somebody chose.
+            # -q is the reason to use a real load generator here. oha sends at
+            # a fixed rate instead of as fast as it can, so the rate on the
+            # dashboard is a chosen number.
             - -q
             - "4000"
-            # Connections, reused. Fifty gives 4000/s eighty requests per
-            # connection per second; a request here takes a millisecond or two,
-            # so that is still four connections' worth of slack each.
+            # Number of connections, which are reused. With 50 connections,
+            # 4000/s is 80 requests per connection per second. A request here
+            # takes 1 to 2 ms, so each connection is idle most of the time.
             - -c
             - "50"
-            # oha runs for a duration and stops; this one is longer than any
-            # dev cluster lives, and the Deployment restarts it if it does not.
+            # oha stops after a set duration. 1000 hours is longer than any
+            # dev cluster runs. If oha does stop, the Deployment restarts it.
             - -z
             - "1000h"
             - --no-tui
@@ -100,9 +97,10 @@ spec:
             - {name: urls, mountPath: /etc/loadgen, readOnly: true}
           resources:
             requests: {cpu: "100m", memory: "32Mi"}
-            # CPU is capped so a load generator cannot take the node from the
-            # things it exists to put load on; memory is not, for the reason
-            # every other container here gives.
+            # CPU is limited so that the load generator cannot starve the
+            # workloads it sends load to. Memory is not limited, for the same
+            # reason as in the other containers here. A memory limit only gets
+            # the container OOM-killed.
             limits: {cpu: "1"}
       volumes:
         - name: urls

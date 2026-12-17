@@ -1,19 +1,20 @@
-# The sink goes away, and nothing may be lost while it is gone.
+# Cuts Loki off from the network. No log line may be lost during the outage.
 #
 #   kubectl apply -f deploy/dev/chaos/loki-unreachable.yaml
 #   ... watch logagent_sink_dropped_total stay at zero ...
 #   kubectl delete -f deploy/dev/chaos/loki-unreachable.yaml
 #
-# The integration suite already asserts this against a stub that returns 500s.
-# What it cannot stage is the shape a real outage has: a peer that accepts the
-# connection and then says nothing, across six agents at once, for longer than
-# any test would wait. The sink is supposed to park its batch and retry with
-# backoff -- "sink loki: attempt N for M record(s) failed" -- and deliver every
-# one of them afterwards.
+# The integration suite already tests this against a stub that returns 500s.
+# A test cannot reproduce a real outage: a server that stops responding without
+# closing the connection, for six agents at once, for longer than a test would
+# wait. The sink should keep its batch, retry with backoff, and log
+# "sink loki: attempt N for M record(s) failed". After the outage it must
+# deliver every record.
 #
-# The number that matters is logagent_sink_dropped_total. It is zero now and it
-# has to be zero after. sink_sent_total should stall and then catch up; a
-# recovered line naming the attempt count is what says it did.
+# The key metric is logagent_sink_dropped_total. It is zero before the outage
+# and must still be zero after it. sink_sent_total should stall and then catch
+# up. The log line "sink loki: recovered after N attempt(s)" confirms that it
+# caught up.
 apiVersion: chaos-mesh.org/v1alpha1
 kind: NetworkChaos
 metadata:

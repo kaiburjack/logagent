@@ -1,7 +1,8 @@
 {{- if .Values.controlPlane.enabled }}
-# A virtual IP, not headless: an agent resolves the name once a minute and
-# connects to the first address, so headless would pin each agent to
-# whichever replica DNS returned first. The ClusterIP spreads connections.
+# A ClusterIP Service, not a headless one. An agent resolves the name once a
+# minute and connects to the first address. With a headless Service, each
+# agent would stay on whichever replica DNS returned first. The ClusterIP
+# spreads the connections across the replicas.
 apiVersion: v1
 kind: Service
 metadata:

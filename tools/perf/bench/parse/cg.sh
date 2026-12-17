@@ -1,7 +1,9 @@
 #!/bin/sh
+# Prints the callgrind self cost per function for one line shape. Runs in the
+# builder.
 # usage: sh tools/perf/bench/parse/cg.sh <tag> <dir with json.c/parse.c and their headers> <line>
-#   -> callgrind per-function self cost for one line shape (run in the builder; src for the tree,
-#      tools/perf/bench/oldsrc.sh <rev> makes a directory of an older revision's sources)
+# The directory is src for the tree. tools/perf/bench/oldsrc.sh <rev> creates
+# a directory with an older revision's sources.
 ulimit -n 4096
 tag=$1; jdir=$2; line=${3:-0}
 clang -std=c2y -D_GNU_SOURCE -O3 -g -I$jdir -Isrc -o /tmp/jb.$tag tools/perf/bench/parse/bench.c $jdir/json.c $jdir/parse.c src/record.c src/util.c tools/perf/bench/parse/stubs.c -w || exit 1

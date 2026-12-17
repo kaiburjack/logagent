@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the differential fuzzer for a revision and runs it with four workers:
 #   sh tools/perf/bench/parse-diff/run.sh [rev] [arm64|x86_64] [seconds]
-# A mismatch aborts with MISMATCH and leaves crash-* in the work directory.
+# On a mismatch the fuzzer prints MISMATCH, aborts, and leaves crash-* files in
+# the work directory.
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 REV=${1:-HEAD}; ARCH=${2:-arm64}; SECS=${3:-240}

@@ -1,33 +1,33 @@
 #!/bin/sh
-# Drive the local Linux build-and-test environment.
+# Controls the local Linux build and test environment.
 #
-# logagent is Linux-only -- epoll, inotify, signalfd, /proc -- so it cannot be
-# compiled on the macOS workstation at all. Everything therefore happens inside
-# a kind cluster on the local podman machine:
+# logagent is Linux-only (epoll, inotify, signalfd, /proc), so it does not
+# compile on the macOS workstation. All builds and tests run inside a kind
+# cluster on the local podman machine:
 #
 #   scripts/devpod.sh up             create the cluster, dev Loki and builder
 #   scripts/devpod.sh run make test  compile and run the unit tests
-#   scripts/devpod.sh check          the full pass: unit, integration, smoke,
+#   scripts/devpod.sh check          run everything: unit, integration, smoke,
 #                                    loki-check, es-check, otel-check,
 #                                    tls-check, fuzz-regress
 #   scripts/devpod.sh sh             interactive shell in the builder
-#
-# Everything `run` and `check` do is mirrored into the builder's container log,
-# so `kubectl logs -f -n logagent-build builder` -- or k9s -- is a live view of
-# what the pod is being asked to do.
 #   scripts/devpod.sh down           delete the cluster
 #
-# The checkout is bind-mounted the whole way down -- workstation, podman VM,
-# kind node, builder pod -- so there is no copy step: edit here, compile there,
-# and build/ appears in the working tree as if it had been built locally.
+# `run` and `check` copy their commands and output into the builder's
+# container log. So `kubectl logs -f -n logagent-build builder`, or k9s,
+# shows live what the pod is running.
+#
+# The checkout is bind-mounted through every layer: workstation, podman VM,
+# kind node and builder pod. So there is no copy step. Edit here and compile
+# there, and build/ appears in the working tree as if it was built locally.
 #
 # Every kubectl call below names the kind context explicitly. This machine has
-# several GKE clusters in its kubeconfig and a stray `kubectl apply` against one
-# of them would be somebody's afternoon.
+# several GKE clusters in its kubeconfig, and a stray `kubectl apply` to one of
+# them could cost hours to repair.
 #
-# Release binaries come out of the same builder: `devpod.sh run make static`
+# Release binaries come from the same builder. `devpod.sh run make static`
 # cross-compiles both architectures with its clang, and Containerfile builds
-# the shipping image from the same toolchain.
+# the release image with the same toolchain.
 set -e
 
 CLUSTER=${LOGAGENT_KIND_CLUSTER:-logagent}
@@ -36,27 +36,28 @@ NS=${LOGAGENT_BUILD_NS:-logagent-build}
 POD=${LOGAGENT_BUILD_POD:-builder}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
-# kind speaks to docker unless told otherwise, and this machine has podman.
+# kind uses docker by default, and this machine has podman.
 KIND_EXPERIMENTAL_PROVIDER=${KIND_EXPERIMENTAL_PROVIDER:-podman}
 export KIND_EXPERIMENTAL_PROVIDER
 
 k() { kubectl --context "$CTX" "$@"; }
 
-# podman caps a container at 2048 tasks, and this cluster idles around 1900:
-# one rollout burst -- two varnishd generations at ~200 threads each, a JVM
-# booting -- and clone() fails node-wide, which surfaces as runc "Resource
-# temporarily unavailable", varnishd children dying in pthread_create, and an
-# integration run that cannot fork the agent it is meant to be testing. Docker
-# sets no such default, so only podman needs any of this.
+# podman limits a container to 2048 tasks, and this cluster uses about 1900
+# when idle. One burst during a rollout, such as two varnishd generations at
+# ~200 threads each plus a JVM starting, makes clone() fail on the whole node.
+# This shows up as runc "Resource temporarily unavailable", varnishd children
+# dying in pthread_create, and an integration run that cannot fork the agent
+# it tests. Docker sets no such default, so only podman needs this.
 #
-# Two settings, answering two different questions.
+# There are two settings: the default for new nodes (pid_limit_default) and
+# the limit of existing nodes (pid_limit).
 PID_LIMIT=16384
 
-# What a node created from here on is born with. The API service inside the VM
-# resolves containers.conf -- not the client on this side -- so it is restarted
-# when the file is written, or the setting would not be seen until the VM next
-# boots. Only `up` needs this: it is the only thing here that creates a node,
-# and it is a round trip to the VM.
+# Sets the pid limit that new nodes get. The API service inside the VM reads
+# containers.conf, not the client on this side. So this function restarts the
+# service after it writes the file. Otherwise the setting would only take
+# effect at the next VM boot. Only `up` calls this, because only `up` creates
+# nodes, and the call costs a round trip to the VM.
 pid_limit_default() {
     [ "$(engine)" = podman ] || return 0
     podman machine ssh "grep -qs '^pids_limit = $PID_LIMIT\$' \
@@ -68,24 +69,24 @@ pid_limit_default() {
         >/dev/null 2>&1 || echo "devpod: could not set the machine's default pid limit" >&2
 }
 
-# What the node in front of us has. A node keeps the limit it was created with,
-# wherever its cgroup has been poked since, because podman writes the stored
-# figure again every time the container starts -- so the stored figure is what
-# has to change, and `podman update` is what changes it, applying to the
-# running cgroup at the same time.
+# Sets the pid limit of existing nodes. A node keeps the limit it was
+# created with, even if its cgroup was changed later, because podman writes
+# the stored value again every time the container starts. So the stored value
+# must change. `podman update` changes it, and also applies it to the running
+# cgroup.
 #
-# It also validates the healthcheck fields on every update and refuses a
-# container whose timeout is zero, which is every container that has no
-# healthcheck, this node included. Naming the healthcheck the node actually
-# has -- none -- is what gets past that.
+# `podman update` also validates the healthcheck fields, and it rejects a
+# container whose healthcheck timeout is zero. A container without a
+# healthcheck has a zero timeout, and the kind nodes have no healthcheck.
+# Passing the node's actual healthcheck, which is none, avoids the error.
 #
-# Called by everything that talks to the cluster. It is one inspect, 80ms, when
-# the limit is already right; the alternative is finding out it is wrong from a
-# test suite that fails three scenarios in and does not say why.
+# Every command that uses the cluster calls this. When the limit is already
+# right, it costs one inspect, about 80ms. Without it, a wrong limit shows up
+# as a test suite that fails a few scenarios in, with no clear reason.
 pid_limit() {
     [ "$(engine)" = podman ] || return 0
-    # Every node, not only the control plane: the builder is pinned to a
-    # worker, and it is the builder's clone() calls that fail first.
+    # Check every node, not only the control plane. The builder is pinned to
+    # a worker, and the builder's clone() calls fail first.
     for node in $(podman ps -a --filter "label=io.x-k8s.kind.cluster=$CLUSTER" \
                       --format '{{.Names}}' 2>/dev/null); do
         if [ "$(podman inspect "$node" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null)" \
@@ -96,22 +97,22 @@ pid_limit() {
     done
 }
 
-# Runs a command in the builder, mirroring it and everything it prints into the
-# container's own log.
+# Runs a command in the builder, and copies the command and all its output
+# into the container's own log.
 #
-# `kubectl exec` starts a process whose output goes down the exec stream and
-# nowhere else, so a pod whose entire purpose is running our commands has a log
-# that stops talking after startup -- which is exactly when somebody looks at
-# it. Writing to /proc/1/fd/1 puts it where `kubectl logs builder` and k9s can
-# see it, and tee keeps it on our terminal too.
+# `kubectl exec` sends a process's output only to the exec stream. So without
+# this, the builder's log would show nothing after startup, although running
+# commands is the pod's only job. Writing to /proc/1/fd/1 makes the output
+# visible to `kubectl logs builder` and k9s, and tee also prints it on the
+# local terminal.
 #
-# The exit status has to survive the pipe, and POSIX sh has no pipefail: the
-# status is stashed in a file and read back afterwards. The command runs inside
-# its own ( ) because the pipe already makes a subshell of the braces -- a
-# command ending in `exit`, which is how `check` reports, would otherwise take
-# that subshell down with it and leave the status file holding whatever the
-# previous run put there. Hence also the rm: a missing file is a failure, not
-# an invitation to report the last command's success again.
+# The exit status must survive the pipe, and POSIX sh has no pipefail. So the
+# status is saved to a file and read back afterwards. The command runs in its
+# own ( ) because the pipe already runs the braces in a subshell. A command
+# that ends with `exit`, as `check` does, would otherwise end that subshell
+# too. The status file would then still hold the previous run's status. For
+# the same reason the file is removed first, so a missing file counts as a
+# failure and never repeats the last command's success.
 builder_exec() {
     k -n "$NS" exec "$POD" -- sh -c '
         log=/proc/1/fd/1
@@ -125,10 +126,10 @@ builder_exec() {
     ' -- "$1"
 }
 
-# `kind get clusters` is unusable with podman 6.x: kind asks for the cluster
-# label with a Go template that podman's newer `ps` output no longer satisfies
-# (.Labels became a slice), and the command exits 125. Ask the engine for the
-# node container ourselves instead.
+# `kind get clusters` does not work with podman 6.x. kind reads the cluster
+# label with a Go template that does not match podman's newer `ps` output
+# (.Labels is now a slice), and the command exits 125. So these functions ask
+# the engine for the node containers directly.
 engine() { [ "$KIND_EXPERIMENTAL_PROVIDER" = podman ] && echo podman || echo docker; }
 cluster_exists() {
     [ -n "$($(engine) ps -a --filter "label=io.x-k8s.kind.cluster=$CLUSTER" \
@@ -140,10 +141,10 @@ up)
     if cluster_exists; then
         echo "devpod: cluster $CLUSTER already exists"
     else
-        # The node config carries an absolute hostPath, which is this checkout
-        # and nobody else's, so it is substituted rather than committed.
-        # The machine default has to be in place before the nodes are
-        # created: a node is born with the limit of its moment.
+        # The node config contains an absolute hostPath to this checkout, which
+        # differs on every machine. So the path is substituted here, not
+        # committed. The machine default must be set before the nodes are
+        # created, because a node keeps the limit it was created with.
         pid_limit_default
         tmp=$(mktemp)
         sed "s|__REPO__|$REPO|" "$REPO/deploy/dev/kind.yaml" > "$tmp"
@@ -151,21 +152,21 @@ up)
         rm -f "$tmp"
     fi
     if [ "$(engine)" = podman ]; then
-        # The podman VM's clock pauses while the host sleeps, and chrony's
-        # default step policy then leaves it hours behind -- Prometheus
-        # stamps samples in the past (the dashboard reads "no data") and the
-        # eventual correction fires every liveness deadline at once. Always
-        # stepping keeps a wake-up boring.
+        # The podman VM's clock stops while the host sleeps. With chrony's
+        # default step policy, the clock then stays hours behind. Prometheus
+        # stamps samples in the past, so the dashboard shows "no data", and
+        # the later correction triggers every liveness deadline at once.
+        # Always stepping the clock avoids both problems after a wake-up.
         podman machine ssh \
             'grep -q "^makestep 1 -1" /etc/chrony.conf 2>/dev/null || { echo "makestep 1 -1" | sudo tee -a /etc/chrony.conf >/dev/null && sudo systemctl restart chronyd; }' \
             >/dev/null 2>&1 || echo "devpod: could not adjust the VM clock policy" >&2
     fi
     pid_limit_default
     pid_limit
-    # A Pod's spec is immutable apart from its image, so a builder created
-    # before a change to this manifest cannot be updated into the new one --
-    # apply fails and says so. Replace it instead: it holds nothing but a
-    # bind mount of the checkout.
+    # A Pod's spec cannot change except for its image. So a builder created
+    # before a change to this manifest cannot be updated, and apply fails
+    # with an error. In that case the pod is replaced. This is safe because
+    # it holds only a bind mount of the checkout.
     if ! out=$(k apply -f "$REPO/deploy/dev/builder.yaml" 2>&1); then
         case "$out" in
             *"pod updates may not change"*)
@@ -190,13 +191,14 @@ run)
     builder_exec "$*"
     ;;
 check)
-    # What has to be green before a milestone counts as done.
+    # Runs the checks that must pass before a milestone is done.
     #
-    # Built once, then run all at once. The eight are independent -- separate
-    # temporary trees, separate port ranges, separate namespaces and indices --
-    # and most of them are mostly waiting, so running them in sequence is most
-    # of a minute of an idle machine. Output is printed per check when
-    # everything is done, because eight interleaved streams are unreadable.
+    # Builds once, then runs all eight checks in parallel. They are
+    # independent: each has its own temporary tree, port range, namespace and
+    # index. Most of them spend most of their time waiting, so running them
+    # one after another would leave the machine idle for most of a minute.
+    # The output of each check is printed after all are done, because eight
+    # interleaved streams are unreadable.
     pid_limit
     builder_exec '
         make -j"$(sh scripts/cpus.sh)" build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
@@ -210,9 +212,9 @@ check)
         sh scripts/es-check.sh        > /tmp/c-es.log    2>&1 & p7=$!
         sh scripts/otel-check.sh      > /tmp/c-otel.log  2>&1 & p8=$!
 
-        # The fuzz regressions: every input that ever found something, replayed
-        # once. Seconds, not minutes -- `make fuzz` is the search, this is only
-        # the memory of what the search already turned up.
+        # The fuzz regressions replay once every input that ever found a bug.
+        # This takes seconds, not minutes. `make fuzz` searches for new
+        # inputs, and this only replays the ones already found.
         make fuzz-regress             > /tmp/c-fuzz.log  2>&1 & p6=$!
 
         rc=0

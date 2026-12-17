@@ -1,10 +1,10 @@
-# A stock Next.js application, for testing logagent against what the
-# framework actually prints -- its own status lines, its error logging, and
-# the app's console output -- rather than ones a test wrote to look real.
+# A stock Next.js application, for testing logagent with what the framework
+# really prints: its own status lines, its error logging, and the app's
+# console output. Lines written by a test to look real are not the same.
 #
 #   podman build -t localhost/nextnoise:dev deploy/dev/nextapp
 #
-# Nothing about logging is configured anywhere in it.
+# Logging is not configured anywhere in the app.
 FROM docker.io/library/node:26-alpine
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app

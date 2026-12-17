@@ -1,13 +1,16 @@
 #!/bin/sh
-# Everything a change is held to before it is pushed, in the builder:
+# Runs every check a change must pass before it is pushed. Run it in the
+# builder:
 #   scripts/devpod.sh run 'sh tools/perf/verify.sh'
-# Every job of .github/workflows/ci.yml that runs in a container has its pass
-# here, so that a push is green before it is made; the chart job's lint is
-# scripts/chart-lint.sh on a machine with helm, when the chart changed, and
-# the Lint workflow is tools/perf/lint.sh on the workstation.
-# One line per pass; each pass's whole output is in /tmp/v-<pass>.log, and
-# the exit status is non-zero when any pass failed. The passes run one after
-# another: the integration runs share port ranges.
+# Every job of .github/workflows/ci.yml that runs in a container has a pass
+# here, so that a push is green before it is made. Two other checks run
+# elsewhere. The chart job's lint is scripts/chart-lint.sh, run on a machine
+# with helm when the chart changed. The Lint workflow is tools/perf/lint.sh,
+# run on the workstation.
+# The script prints one line per pass. The full output of each pass is in
+# /tmp/v-<pass>.log. The exit status is non-zero if any pass failed. The
+# passes run one after another, because the integration runs share port
+# ranges.
 cd "$(dirname "$0")/../.." || exit 1
 ulimit -n 4096 2>/dev/null || true
 
@@ -24,10 +27,10 @@ pass() {
 
 jobs=$(sh scripts/cpus.sh)
 pass build    make -j"$jobs" build/logagent build/unit_tests build/itest static-arm64
-# The release image is built for each architecture on a machine of the other.
+# The release image builds each architecture on a machine of the other one.
 pass cross    make -j"$jobs" static-amd64
-# What the three binaries are protected by, after the check has been shown a
-# binary that lacks each thing.
+# Checks the hardening of the three binaries. The self-test runs first, to
+# show that the check catches a binary that lacks each property.
 pass hardening sh -c 'sh tools/perf/hardening-selftest.sh && sh scripts/hardening-check.sh build/amd64/logagent build/arm64/logagent build/logagent'
 pass fuzz-build make -j"$jobs" fuzz-build
 pass unit     make test

@@ -1,7 +1,8 @@
 #!/bin/sh
-# The production-shaped parse and masking settings (SHAPE=gke) to Loki,
-# Elasticsearch and OTLP, both corpora: totals, and with PROFILE=1 self cost per
-# function by address (needs an unstripped binary). In the builder.
+# Runs the production parse and masking settings (SHAPE=gke) under
+# callgrind, with both corpora, to Loki, Elasticsearch and OTLP. Prints the
+# totals. With PROFILE=1 it also writes the self cost per function by
+# address, which needs an unstripped binary. Run it in the builder.
 # usage: [PROFILE=1] sh tools/perf/callgrind/cgsinks.sh <bin> <tag> [sinks] [formats]
 # Output: /tmp/cg.<tag>-<format>-<sink>.{out,txt}, /tmp/prof.<tag>-<format>-<sink>.txt
 B=$1; tag=$2

@@ -1,12 +1,14 @@
 name: PR title
 
 # Squash merges use the PR title as the commit message, and release-please
-# reads those commits: the title must be a Conventional Commit,
+# reads those commits. So the title must be a Conventional Commit:
 #   <type>[(scope)][!]: <description>   e.g. "feat(sink): gzip for the OTLP sink".
-# A description is at most 100 characters, but in Dependabot's titles, which
-# it words itself: a grouped update reads "Bump <dependency> from <a> to <b>
-# in the <group> group across <n> directory", past 100 with a long name.
-# Runs on pull_request (not pull_request_target): it only reads the event.
+# The description has at most 100 characters. Dependabot's titles are exempt,
+# because Dependabot words them itself. A grouped update reads "Bump
+# <dependency> from <a> to <b> in the <group> group across <n> directory",
+# which is longer than 100 characters for a long name.
+# Runs on pull_request, not pull_request_target, because it only reads the
+# event.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
@@ -19,7 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # In the merge queue the check passes: the title was checked on the PR.
+  # In the merge queue the check passes, because the title was already checked
+  # on the PR.
   pr-title:
     name: pr-title
     runs-on: ubuntu-26.04

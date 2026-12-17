@@ -1,29 +1,30 @@
 #!/bin/sh
-# What a built binary is protected by, read off the file, as checksec does:
+# Lists the protections of a built binary, read from the file, as checksec
+# does:
 #
 #   scripts/hardening-check.sh build/amd64/logagent build/arm64/logagent
 #   scripts/hardening-check.sh build/logagent
 #
-# Two kinds of line for each binary. "ok" and "FAIL" are what every binary
-# this tree ships has to be, and a FAIL fails the script:
+# Each binary gets two kinds of line. "ok" and "FAIL" lines are requirements
+# for every binary this tree ships, and a FAIL makes the script fail:
 #
 #   - position independent, so that the kernel loads it at a random address;
-#   - a stack that is not executable, and no segment both writable and
-#     executable;
-#   - no relocation against its code (TEXTREL), no library search path baked
-#     in (RPATH, RUNPATH);
-#   - what the loader has to write once is read-only afterwards (RELRO); a
-#     dynamically linked binary also binds every symbol at start, so that the
-#     table of them is part of that (BIND_NOW);
-#   - a static binary needs no interpreter and no shared object, and carries
-#     no symbol table or debug information.
+#   - a stack that is not executable, and no segment that is both writable
+#     and executable;
+#   - no relocation against its code (TEXTREL), and no built-in library
+#     search path (RPATH, RUNPATH);
+#   - data the loader writes once is read-only afterwards (RELRO). A
+#     dynamically linked binary also binds every symbol at startup, so that
+#     its whole GOT is read-only too (BIND_NOW);
+#   - a static binary needs no interpreter and no shared object, and has no
+#     symbol table or debug information.
 #
-# "on", "few" and "off" say which further protections the compiler was asked
-# for. They do not fail: they are flags a build chooses, each at a cost, and
-# the lines are there so that the choice is visible.
+# "on", "few" and "off" lines show which other protections the build enabled
+# in the compiler. They never fail the script, because each is an optional
+# flag with a cost. The lines make the choice visible.
 #
-# readelf is binutils' or LLVM's; the lines read from instructions need
-# llvm-objdump, which disassembles either architecture on either.
+# readelf can be from binutils or LLVM. The lines read from instructions need
+# llvm-objdump, which disassembles both architectures on either host.
 set -u
 readelf=$(command -v readelf || command -v llvm-readelf) || {
     echo "hardening-check.sh: no readelf" >&2
@@ -83,10 +84,11 @@ for bin in "$@"; do
         must "no symbol table, no debug information" hasnt ' \.(symtab|debug_[a-z_]+) ' "$tmp/sections"
     fi
 
-    # The rest is read from instructions and notes: a static binary has no
-    # symbol to go by. What is counted is functions, against the returns in
-    # the binary: a handful among thousands is a library's start code that
-    # was compiled otherwise, and is said as "few".
+    # The remaining checks read instructions and notes, because a static
+    # binary has no symbols. counted compares the number of protected places
+    # with the number of returns in the binary. Fewer than one in fifty is
+    # reported as "few", which usually means only some library startup code
+    # was compiled with the protection.
     if [ -n "$objdump" ]; then
         "$objdump" -d --no-show-raw-insn "$bin" > "$tmp/code" 2>/dev/null
     else
@@ -109,7 +111,7 @@ for bin in "$@"; do
     }
     case "$machine" in
     *X86-64*)
-        # The canary is read from the thread's block: %fs:0x28.
+        # The canary is read from the thread control block at %fs:0x28.
         counted "stack protector" '%fs:0x28|fs:\[0x28\]'
         if has 'IBT' "$tmp/notes" && has 'SHSTK' "$tmp/notes"; then cet=on; else cet=off; fi
         state "control-flow enforcement marked (IBT, shadow stack)" "$cet"
@@ -122,8 +124,8 @@ for bin in "$@"; do
             if has '__stack_chk_fail' "$tmp/symbols"; then sp=on; else sp=off; fi
             state "stack protector" "$sp"
         else
-            # The canary is a global here, and nothing in a stripped static
-            # binary names it.
+            # On AArch64 the canary is a global variable, and a stripped
+            # static binary has no symbol for it.
             state "stack protector (as the x86-64 binary of the same build)" unknown
         fi
         ;;

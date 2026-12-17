@@ -1,13 +1,13 @@
-# A single Prometheus for the development cluster, to prove that logagent's
-# /metrics endpoint is scrapeable by the thing that will actually scrape it.
+# A single Prometheus for the development cluster. It shows that logagent's
+# /metrics endpoint can be scraped by a real Prometheus.
 #
 #   kubectl apply -f deploy/dev/prometheus.yaml
 #   kubectl -n monitoring port-forward svc/prometheus 9090:9090
 #   open http://localhost:9090/targets
 #
-# Discovery is by pod annotation -- prometheus.io/scrape, /port, /path -- which
-# is the convention logagent's own DaemonSet carries, so nothing here knows
-# anything specific about the agent.
+# Targets are discovered by pod annotation (prometheus.io/scrape, /port, /path).
+# logagent's own DaemonSet uses this convention, so nothing here is specific to
+# the agent.
 ---
 apiVersion: v1
 kind: Namespace
@@ -51,38 +51,37 @@ metadata:
   namespace: monitoring
 data:
   logagent.rules.yml: |
-    # What a counter cannot tell you.
+    # Alerts for the agent and the control plane.
     #
-    # These all watch the same shape of failure: a cache the agents enrich
-    # from that has quietly stopped being true. logagent_k8s_errors_total says
-    # a request failed, which is normal and self-healing; only elapsed time
-    # says the answer has been wrong for half an hour, which is not.
+    # The first group checks that the caches the agents enrich records from are
+    # still current. logagent_k8s_errors_total counts failed requests, but a
+    # failed request is normal and the client retries it. Only the time since the
+    # last update shows that a cache has been wrong for a long time.
     #
-    # It happened. A control plane lost the apiserver, retried correctly for
-    # thirty minutes -- twenty-six attempts, each a fresh connection timing out
-    # -- and logged one line about it, because the log is deliberately loud the
-    # first time and quiet after. Its pod cache stayed frozen at the snapshot
-    # from before, six agents went on enriching from it, and every pod created
-    # in that window reached the sinks with no labels at all.
+    # For example, a control plane that cannot reach the apiserver keeps retrying
+    # with new connections. It logs only the first failure, because the log is
+    # loud the first time and quiet after that. Its pod cache stays frozen, the
+    # agents keep enriching from it, and pods created in the meantime reach the
+    # sinks with no labels.
     groups:
       - name: logagent-enrichment
         rules:
-          # Five minutes. The watch asks for bookmarks and the apiserver sends
-          # about one a minute whether or not pods change, and each one moves
-          # this back to zero -- so a healthy watch sits near zero even on a
-          # cluster where nothing is happening, and five minutes is five missed
-          # bookmarks rather than a quiet afternoon. It is also inside the ten
-          # minute resync that would repair the cache by itself, so a firing
-          # rule means the repair is not happening either.
+          # Fires after five minutes without an update. The watch requests
+          # bookmarks, and the apiserver sends about one a minute even when no pod
+          # changes. Each bookmark resets logagent_k8s_stale_seconds to zero. So a
+          # healthy watch stays near zero even on a quiet cluster, and five
+          # minutes means five missed bookmarks. Five minutes is also shorter than
+          # the default ten-minute resync that would repair the cache, so a firing
+          # alert means the resync is not working either.
           #
-          # `for` covers the restart: a process that has just started has a
-          # staleness of zero, so there is nothing to suppress there, but a
-          # scrape landing mid-relist should not page anyone.
+          # `for: 1m` keeps a scrape that lands during a relist from firing the
+          # alert. A restart needs no delay, because a new process starts at zero.
           #
-          # The cause is what most of the requests that failed in the last ten
-          # minutes failed as; with none failing, the watch is open and silent.
-          # It is named in the text, not by a label: an alert is a pod's, and
-          # one whose cause changes while the watch stays stale goes on firing.
+          # The cause is the most common failure reason of the last ten minutes.
+          # If no request failed, the cause is "silent": the watch is open and
+          # receives nothing. The cause is in the text and not in a label, because
+          # the alert belongs to the pod. If the cause changes while the watch
+          # stays stale, the same alert keeps firing.
           - alert: LogagentEnrichmentStale
             expr: >-
               logagent_k8s_stale_seconds > 300
@@ -141,9 +140,10 @@ data:
                 the apiserver said.
                 {{- end }}
 
-          # The LogConfig watch, where there are LogConfigs to watch: a cluster
-          # without the CRD is looked at every five minutes or so and is no
-          # trouble.
+          # The same check for the control plane's LogConfig watch. It applies
+          # only while the LogConfig CRD is installed
+          # (logagent_cp_logconfig_available). Without the CRD, the control plane
+          # checks for it again about every five minutes, which is not a problem.
           - alert: LogagentLogConfigStale
             expr: >-
               logagent_cp_logconfig_stale_seconds > 300 and on (pod) logagent_cp_logconfig_available == 1
@@ -202,10 +202,11 @@ data:
                 the apiserver said.
                 {{- end }}
 
-          # The other hop. An agent that has lost its control plane keeps the
-          # slice it was last given, which goes stale the same way and for the
-          # same reasons. The cause is what most of its attempts to subscribe
-          # in the last ten minutes failed as.
+          # The same check for the link from an agent to the control plane. An
+          # agent that loses its control plane keeps the pod metadata and rules it
+          # last received. They go stale in the same way and for the same reasons.
+          # The cause is the most common reason its subscribe attempts failed in
+          # the last ten minutes.
           - alert: LogagentControlPlaneStale
             expr: >-
               logagent_cp_client_stale_seconds > 300
@@ -262,23 +263,25 @@ data:
                 the control plane said.
                 {{- end }}
 
-          # The control plane's side of the same silence, when it is a refusal.
-          # One refusal is an agent that asked before this replica had listed
-          # the cluster; ten minutes of them is not. An agent that is refused
-          # asks again after at most its reconnect_max and a quarter, which is
-          # twelve and a half minutes at that setting's longest: refusals five
-          # minutes apart at most are the first line, and refusals in each of
-          # the last two quarters of an hour the second, which a few minutes of
-          # them as agents start are not.
+          # The control plane's side of the same problem: it refuses agents that
+          # try to subscribe. One refusal is normal, for example for an agent that
+          # connects before this replica has listed the cluster. Ten minutes of
+          # refusals are not. A refused agent retries after at most 1.25 times its
+          # reconnect_max, which is 12.5 minutes at the largest reconnect_max. The
+          # first condition catches refusals at most five minutes apart. The
+          # second catches slower retries: refusals in each of the last two
+          # 15-minute windows. Refusals during the few minutes in which agents
+          # start neither last the ten minutes of `for` nor match the second
+          # condition.
           #
-          # unknown_pod is no part of it. Every agent meets it as it starts --
-          # it asks before its pod's address has reached the cache, and is
-          # subscribed seconds later -- so a roll across a large cluster, or
-          # nodes added for most of an hour, is a refusal a minute for as long
-          # as it lasts. An agent refused for longer is stale, and
-          # LogagentControlPlaneStale fires on its own pod with cause conflict
-          # for as long as it is; a cache that is behind or full has
-          # LogagentEnrichmentStale and LogagentPodCacheFull here.
+          # The cause unknown_pod is excluded. Every agent gets it at startup,
+          # because it connects before its pod's address is in the cache, and it
+          # subscribes a few seconds later. So a rollout across a large cluster,
+          # or nodes added over most of an hour, cause about one such refusal a
+          # minute for as long as they last. An agent refused for longer is stale,
+          # and LogagentControlPlaneStale fires for its pod with cause conflict. A
+          # control plane cache that is behind or full fires
+          # LogagentEnrichmentStale or LogagentPodCacheFull.
           - alert: LogagentControlPlaneRefusing
             expr: >-
               sum by (pod, cause) (increase(logagent_cp_connects_denied_total{cause!="unknown_pod"}[5m])) > 0
@@ -317,11 +320,12 @@ data:
                 Its log says which agent and why.
                 {{- end }}
 
-          # The namespaces, where enrich.kubernetes.namespaces has them watched.
-          # A watch that has stopped is the staleness above over again. A first
-          # list that never came has no staleness to show -- there is nothing
-          # held to be stale -- and is most often a role without list and watch
-          # on namespaces: every namespace's labels stay unknown.
+          # The namespace watch, when enrich.kubernetes.namespaces is on. The
+          # stale gauge catches a watch that stopped, as above. A first list that
+          # never succeeded has no stale value, because nothing was ever read. The
+          # second condition catches that case: errors and no successful list. The
+          # usual cause is a role without list and watch on namespaces. Then the
+          # labels of every namespace stay unknown.
           - alert: LogagentNamespacesNotRead
             expr: >-
               (
@@ -386,11 +390,12 @@ data:
                 the apiserver said.
                 {{- end }}
 
-          # A cache with no room for a pod: its lines are delivered, without its
-          # labels, and a rule that asks about one does not match them -- for as
-          # long as the pod is there and not held. A refusal is counted when the
-          # pod is offered; the cache says how many pods it is refusing now, and
-          # this is that number.
+          # The pod cache has no room for some pods. Their lines are delivered
+          # without their labels, and rules that test a label do not match them.
+          # This lasts as long as such a pod exists and is not in the cache. The
+          # refusal counter goes up once, when the cache first refuses a pod.
+          # logagent_k8s_pods_refused is the number of pods refused right now, and
+          # this alert uses that gauge.
           - alert: LogagentPodCacheFull
             expr: logagent_k8s_pods_refused > 0
             labels: {severity: warning}
@@ -402,18 +407,17 @@ data:
                 are missing and rules that ask about a label do not match their lines,
                 for as long as those pods are there. Raise max_pods; on a control plane
                 the default is already 32768.
-      # Whether what the containers write gets where it is going. The rules
-      # above are about the agent's picture of the cluster; these are about
-      # the records: lost, late, piling up unread, or no longer safe across a
-      # restart.
+      # Delivery: whether container logs reach their destinations. The rules
+      # above are about the agent's view of the cluster. These are about the
+      # records: lost, late, piling up unread, or not safe across a restart.
       - name: logagent-delivery
         rules:
-          # A refusal is final: the destination said the records will never be
-          # taken -- a 4xx about the batch, an entry over its size limit, a
-          # label Loki will not accept -- and they are counted and let go.
-          # "shutdown" is left out: those records were never acknowledged, so
-          # the next start reads them again. The reason the sink counts them
-          # under is the cause.
+          # Records a sink discarded for good. Usually the destination refused
+          # them, for example with a 4xx for the batch, an entry over its size
+          # limit, or a label Loki does not accept. The description covers the
+          # other reasons. The reason "shutdown" is excluded, because those
+          # records were never acknowledged and the next start reads them again.
+          # The sink's reason label becomes the alert's cause label.
           - alert: LogagentRecordsDropped
             expr: >-
               label_replace(
@@ -453,11 +457,12 @@ data:
                 The agent's log says what was refused and quotes the answer.
                 {{- end }}
 
-          # The other way a record is lost: the agent could not allocate one. A
-          # series of this counter is of a file and a level, and is made as its
-          # first record is counted: it begins at that count, which increase()
-          # does not see. What a series new in the ten minutes began at is added,
-          # under a label of its own so that `or` keeps both.
+          # Records lost because the agent could not allocate them. This counter
+          # has one series per file and level, created when its first record is
+          # counted. So a new series starts at that count, and increase() does not
+          # see it. The second term adds the first value of every series created
+          # in the last ten minutes. It has an extra label ("born") so that `or`
+          # keeps both terms.
           - alert: LogagentRecordsLostToMemory
             expr: >-
               sum by (pod) (
@@ -477,19 +482,19 @@ data:
                 logagent_resident_memory_bytes, and logagent_sink_queue_bytes for what
                 the sinks hold of it.
 
-          # Where a sink's time goes. Every millisecond a sink holds records it
-          # counts under what it is waiting for: a batch to fill, the
-          # destination's answer or, from a failed attempt until the batch is
-          # taken, the kind of the failure. The share of an interval under a
-          # failure's kind is the share of it that failure held the sink's
-          # records up. More than half of ten minutes under failures of any
-          # kind, for five: one failed attempt among thousands is no part of
-          # that, and a sink waiting out a Retry-After of a quarter of an hour is
-          # all of it. The alert is the pod's and the sink's; the text names the
-          # kind that held more than half of the time, or `several` where none
-          # did. An outage whose kind changes -- refused connections, then 503s
-          # while the destination starts -- or that fails two ways by turns goes
-          # on firing as one alert.
+          # logagent_sink_wait_ms_total counts every millisecond a sink holds
+          # records, by what the sink waits for: a batch to fill ("batch"), the
+          # destination's response ("request"), or, from a failed attempt until
+          # the batch is accepted, the kind of failure. The rate of a failure
+          # cause is the share of time that failure delayed the sink's records.
+          # The alert fires when failures of any kind take more than half of the
+          # last ten minutes, for five minutes. One failed attempt among thousands
+          # stays far below that. A sink that waits out a 15-minute Retry-After is
+          # at 100%. The alert has one series per pod and sink. The text names the
+          # cause that took more than half of the time, or "several" if none did.
+          # An outage whose cause changes stays one alert, for example refused
+          # connections and then 503s while the destination starts, or two causes
+          # that alternate.
           - alert: LogagentSinkFailing
             expr: >-
               sum by (pod, sink) (rate(logagent_sink_wait_ms_total{cause!~"batch|request"}[10m])) / 1000 > 0.5
@@ -563,11 +568,11 @@ data:
                 (LogagentLogsLate) and what the kubelet rotates away meanwhile is held
                 open up to input.max_deleted_bytes.
 
-          # A destination that answers, and not as fast as the node writes. The
-          # queue is full while reading has to wait for it, so the share of an
-          # interval it was full is the share the sink held the node back; with
-          # most of the sink's time under `request` it is the answers that take
-          # the time, and nothing is failing.
+          # The destination responds, but slower than the node writes logs.
+          # Reading waits while the sink's queue is full, so the share of time the
+          # queue was full is the share of time the sink delayed reading. When
+          # most of the sink's time is also under "request", the responses are
+          # slow and nothing is failing.
           - alert: LogagentSinkSlow
             expr: >-
               sum by (pod, sink) (rate(logagent_sink_full_ms_total[15m])) / 1000 > 0.5
@@ -589,12 +594,11 @@ data:
                 rate(logagent_sink_requests_total) is how long it takes to answer, and
                 logagent_sink_batches_in_flight how many requests are out at once.
 
-          # How long the oldest record a sink holds has waited since it was read.
-          # Five minutes is well past any batch timeout and any ordinary retry.
-          # What it is about is the lateness, whatever the cause, and a cause
-          # that changes does not start it over: the description asks where the
-          # sink's time went and says so, rather than the alert being one per
-          # cause.
+          # The age of the oldest record a sink holds, counted from when it was
+          # read. Five minutes is well past any batch timeout and any normal
+          # retry. The alert is about the delay, whatever the cause. It has no
+          # cause label, so a change of cause does not restart it. The description
+          # queries where the sink's time went instead.
           - alert: LogagentLogsLate
             expr: logagent_sink_delay_seconds > 300
             for: 5m
@@ -616,15 +620,16 @@ data:
                 rate(logagent_sink_wait_ms_total) by cause says where the sink's time goes.
                 {{- end }}
 
-          # Lines written and not read. A backlog that keeps growing ends with the
-          # kubelet rotating the oldest of it away unread -- five files of 10 MB a
-          # container by default -- and one that has stopped growing is lines that
-          # arrive late until it is read: the agent is behind for as long as the
-          # backlog is there, and that is what is said, with whether it grows. The
-          # description says what holds the reading back: a sink whose queue was
-          # full most of the last fifteen minutes; else the container's CPU limit,
-          # where it stopped the process in a quarter of its periods; else the
-          # one core a process has.
+          # Bytes written to log files and not yet read. If the backlog keeps
+          # growing, the kubelet rotates the oldest part away unread. By default
+          # the kubelet keeps five files of 10 MB per container. A backlog that
+          # stopped growing still means lines arrive late until they are read. So
+          # the alert fires for as long as the backlog exists, and the summary
+          # says whether it grows. The description names what slows reading,
+          # checked in this order: a sink whose queue was full for most of the
+          # last fifteen minutes, the container's CPU limit if it throttled the
+          # process in a quarter of its periods, or a full CPU core, which is the
+          # most one process can use.
           - alert: LogagentBacklog
             expr: logagent_unread_bytes > 64 * 1024 * 1024
             for: 15m
@@ -667,8 +672,8 @@ data:
                 most of it.
                 {{- end }}
 
-          # Logs given up on: bytes of files the kubelet deleted that were let go
-          # unread, by why.
+          # Bytes of log files the kubelet deleted that the agent gave up on and
+          # closed before reading them, by cause.
           - alert: LogagentBacklogAbandoned
             expr: sum by (pod, cause) (increase(logagent_deleted_bytes_abandoned_total[10m])) > 0
             labels: {severity: warning}
@@ -699,16 +704,17 @@ data:
                 The agent's log names each file.
                 {{- end }}
 
-          # Positions that cannot be written: delivery goes on, but a restart
-          # starts every file from the last position that was written. The
-          # documents kept beside them count here too, and one of those that
-          # cannot be read as the agent starts is counted before anything has
-          # scraped it: the series begins at that count, which increase() does
-          # not see. What a series new in the fifteen minutes began at is added,
-          # under a label of its own so that `or` keeps both. Fifteen minutes,
-          # because a write that failed is tried again every
-          # checkpoint.interval, which is ten at its longest: while it fails,
-          # every fifteen hold one.
+          # The positions file cannot be written. Delivery continues, but a
+          # restart reads every file from the last position written. The files
+          # kept next to it (pod metadata and pushed documents) count here too. If
+          # one of them cannot be read at startup, the failure is counted before
+          # the first scrape. Then the series starts at that count, and increase()
+          # does not see it. The second term adds the first value of every series
+          # created in the last fifteen minutes, with an extra label ("born") so
+          # that `or` keeps both terms. The window is fifteen minutes because a
+          # failed write is retried every checkpoint.interval, which is at most
+          # ten minutes. So while writes fail, every fifteen-minute window holds a
+          # failure.
           - alert: LogagentPositionsNotWritten
             expr: >-
               sum by (pod, cause) (
@@ -757,14 +763,16 @@ data:
                 The agent's log names the file and the error.
                 {{- end }}
 
-          # What a start found, which is counted once, by the start. A rate sees
-          # nothing of it on a pod that is new -- its first sample already holds
-          # the count -- so these two read the count itself, for the hour after
-          # the start. The hour is the process's own count of how long it has
-          # run, which no clock that was wrong at the start is part of.
+          # The next two alerts report what the agent found at startup. The agent
+          # counts it once, at startup. A rate sees nothing on a new pod, because
+          # its first sample already holds the count. So these alerts read the
+          # count itself, for the first hour after the start. The hour comes from
+          # logagent_uptime_seconds, the process's own run time, so a clock that
+          # was wrong at startup does not affect it.
           #
-          # Files the run before had not finished delivering, gone: the least
-          # that was lost while no agent ran on the node, or with one killed.
+          # Files the previous run had not finished delivering, deleted before
+          # this start. This is the least that was lost while no agent ran on the
+          # node, or after an agent was killed.
           - alert: LogagentLogsGoneUndelivered
             expr: logagent_bytes_gone_undelivered_total > 0 and logagent_uptime_seconds < 3600
             labels: {severity: warning}
@@ -780,8 +788,8 @@ data:
                 (LogagentRestarting, the DaemonSet's rollout) and whether a sink was
                 failing before it stopped.
 
-          # A start that could not read its positions reads every file on the
-          # node from its first byte.
+          # The agent could not read its positions file at startup, so it reads
+          # every file on the node from the first byte.
           - alert: LogagentPositionsNotRead
             expr: logagent_reread_bytes_total{why="no_positions"} > 0 and ignoring (why) logagent_uptime_seconds < 3600
             labels: {severity: warning}
@@ -795,16 +803,19 @@ data:
                 with rejections (LogagentRecordsDropped). The agent's log says at startup
                 why the file could not be read; one from a later version is kept beside
                 it for the roll forward.
-      # What is on the node and not being read. Nothing above says so: a file
-      # the agent does not have open is not late, and not behind.
+      # Input: log files on the node that are not being read. The rules above do
+      # not catch this, because a file the agent does not have open is neither
+      # late nor behind.
       - name: logagent-input
         rules:
-          # More log files than the agent may have open. The ones past the limit
-          # wait for others to close, and the kubelet does not wait for them.
-          # The description says whether it is the node's files or files held
-          # open for a sink. What the last scan left unopened is read here, and
-          # below what it could not watch, open or list: so for as long as it
-          # is, however far apart input.scan_interval puts the scans.
+          # The node has more log files than the agent may open. Files past the
+          # limit wait until others close, and the kubelet does not wait for them.
+          # The description says whether the open files are the node's current
+          # files or rotated files held open for a sink. This alert and the next
+          # two read gauges set by the last scan: files left unopened here, and
+          # below, files and directories it could not watch, open or list. So
+          # each alert lasts as long as its problem, however far apart
+          # input.scan_interval puts the scans.
           - alert: LogagentFileLimitReached
             expr: logagent_files_over_limit > 0
             for: 10m
@@ -826,12 +837,13 @@ data:
                 itself.
                 {{- end }}
 
-          # Log files that are there and cannot be opened, and directories of
-          # them that cannot be listed, by why; or files whose reads fail, the
-          # cause read. As the last scan found them. The two are added up a
-          # cause: one directory that may not be listed and the files of another
-          # that may not be opened are one permission. Five minutes, for the
-          # file that could not be opened at one scan and was at the next.
+          # Log files that exist and cannot be opened, and directories of them
+          # that cannot be listed, by cause, as the last scan found them. Files
+          # whose reads fail have the cause "read". Files and directories are
+          # summed per cause, so a directory that cannot be listed and files
+          # elsewhere that cannot be opened count as one permission problem. The
+          # `for: 5m` skips a file that failed to open at one scan and opened at
+          # the next.
           - alert: LogagentLogFilesUnreadable
             expr: >-
               sum by (pod, cause) (
@@ -875,8 +887,8 @@ data:
                 The agent's log names the file and the error.
                 {{- end }}
 
-          # Files are still found and read without a watch, by the scan, so this
-          # is lateness and CPU rather than loss.
+          # inotify watches that could not be set. The scan still finds and reads
+          # files without a watch, so the cost is delay and CPU, not lost logs.
           - alert: LogagentWatchesFailing
             expr: sum by (pod, cause) (logagent_watches_unset) > 0
             for: 10m
@@ -902,10 +914,10 @@ data:
                 The agent's log names the path and the error.
                 {{- end }}
 
-          # Files held unread until something can decide about them. Seconds at
-          # a start; a quarter of an hour is a decision that is not coming. The
-          # description asks which of the two sources of that decision is
-          # behind.
+          # Files kept unread until the agent can decide whether to read them. At
+          # startup this takes seconds. After fifteen minutes, the decision is not
+          # coming. The description queries which input is missing: the control
+          # plane, the apiserver or a namespace's labels.
           - alert: LogagentFilesWaiting
             expr: logagent_files_deferred > 0
             for: 15m
@@ -936,16 +948,16 @@ data:
                 apiserver no longer has.
                 {{- end }}
 
-      # The process itself, agent or control plane.
+      # Process health, for both the agent and the control plane.
       - name: logagent-process
         rules:
-          # Three starts of one container in half an hour. A rollout makes new
-          # pods and does not count. Why a container ended is the kubelet's to
-          # know: the description asks kube-state-metrics, where there is one.
-          # A start is seen when it is scraped: a process that ends before it
-          # has answered one -- a configuration it cannot start from -- is no
-          # series here, and is the scraper's to report, as a node whose agent
-          # is not running is.
+          # Three starts of one container in half an hour. A rollout creates new
+          # pods, so it does not count. Only the kubelet knows why a container
+          # ended, so the description queries kube-state-metrics, if it is
+          # installed. A start is visible only once it is scraped. A process that
+          # exits before its first scrape, for example on a configuration it
+          # cannot start with, has no series here. The scraper must report it, as
+          # it does for a node where no agent runs.
           - alert: LogagentRestarting
             expr: changes(logagent_start_time_seconds[30m]) >= 3
             labels: {severity: warning}
@@ -974,16 +986,15 @@ data:
                 agent stopping itself.
                 {{- end }}
 
-          # Time the process was not running when it expected to be, in gaps of
-          # more than a second: zero on a healthy node. The description says
-          # whether the container's CPU limit stopped it as well.
+          # Time the process should have been running and was not, counted in
+          # gaps of more than a second. It is zero on a healthy node. The
+          # description says whether the container's CPU limit also throttled it.
           #
-          # A process that is stopped answers no scrape, and counts the stop
-          # when it runs again. One stopped for as long as the ten minutes has
-          # no sample in them from before the stop, and an increase over them
-          # is nothing: the count is also held against the last one that is at
-          # least ten minutes old, however long before that it was taken, up to
-          # an hour.
+          # A stopped process does not respond to scrapes, and it counts the stop
+          # when it runs again. If it was stopped for the whole ten minutes, the
+          # window has no sample from before the stop, and increase() returns
+          # nothing. So the second term compares the count with the last sample
+          # that is at least ten minutes old, looking back up to an hour.
           - alert: LogagentStalled
             expr: >-
               increase(logagent_loop_stalled_ms_total[10m]) / 1000 > 10
@@ -1007,12 +1018,13 @@ data:
                 a write. Look at the node before the agent.
                 {{- end }}
 
-          # A registry with no room: what a series that could not be made would
-          # have counted is not counted, so the numbers of new workloads are
-          # missing from every dashboard and alert -- for as long as there is no
-          # room. What a workload was refused is missing until it is made or the
-          # workload has left the node, the workload asking again whenever the
-          # registry gives room back; any other refusal until room is given back.
+          # The metrics registry is full. A series that could not be created
+          # counts nothing, so new workloads are missing from every dashboard and
+          # alert while the registry is full. logagent_metrics_series_refused is
+          # the number of series refused right now. A refused series of a workload
+          # stays counted until it is created or the workload leaves the node. It
+          # is requested again once the registry has space. Any other refused
+          # series stays counted until the registry frees space.
           - alert: LogagentMetricsIncomplete
             expr: logagent_metrics_series_refused > 0
             labels: {severity: warning}
@@ -1027,11 +1039,11 @@ data:
                 enrich.workload_metrics off, or see logagent_metrics_series for how many
                 are held.
 
-      # Configuration that is written down and not what is running.
+      # Configuration: the configuration file differs from what is running.
       - name: logagent-configuration
         rules:
-          # A reload that was refused and not put right. The cause is why it was
-          # refused, where the process says.
+          # A reload was refused and no later reload succeeded. The cause label
+          # is the reason for the refusal, if the process reports one.
           - alert: LogagentConfigNotApplied
             expr: >-
               (logagent_config_reload_refused == 1 and on (pod) logagent_config_last_reload_successful == 0)
@@ -1068,9 +1080,10 @@ data:
                 logagent -t -c on the file says the same without touching the pod.
                 {{- end }}
 
-          # LogConfig resources the control plane could not compile: left out,
-          # with the reason written to their status, while the rest stay in
-          # force. The most across replicas, which all read the same resources.
+          # LogConfig resources the control plane could not compile. It leaves
+          # them out, writes the reason to their status, and keeps the rest
+          # active. The alert takes the maximum across replicas, because all
+          # replicas read the same resources.
           - alert: LogagentLogConfigRejected
             expr: max by (namespace) (logagent_cp_logconfigs_rejected) > 0
             for: 10m
@@ -1082,12 +1095,12 @@ data:
                 are about are collected as if they were not there. kubectl get logconfigs
                 -A shows which, and each one's status says why.
 
-          # A pushed document an agent could not put in force: it keeps the rules
-          # it has, for as long as that document is the one it is sent. The
-          # refusal is counted once, when the document arrives; the agent says in
-          # a gauge of the document that it runs other rules than it was given,
-          # until it is given some it can run, and this is that gauge. Counted
-          # per agent, and said once for the fleet and the document.
+          # A pushed document that an agent could not apply. The agent keeps its
+          # current rules for as long as the control plane sends that document.
+          # The refusal is counted once, when the document arrives. The gauge
+          # logagent_pushed_document_refused stays above zero until the agent
+          # receives a document it can apply, and this alert reads that gauge. It
+          # counts the agents and fires once per document, not once per agent.
           - alert: LogagentPushedRulesRefused
             expr: count by (namespace, document) (logagent_pushed_document_refused > 0) > 0
             labels: {severity: warning}
@@ -1122,14 +1135,13 @@ data:
                 agents' configuration or the resource names it wrongly; each agent's log
                 says which resource and which sink.
 
-      # What the process is confined to. Not delivery: an agent without a layer
-      # of its sandbox reads and sends as it does with it, which is why nothing
-      # above would ever say that one is missing.
+      # Sandbox. A missing sandbox layer does not change how the agent reads and
+      # sends logs, so no rule above would notice it.
       - name: logagent-sandbox
         rules:
-          # A layer that was asked for and is not there. `off` is left out: that
-          # is the configuration's choice, made by whoever this would tell, and
-          # it is how a node that cannot offer a layer is said to be known.
+          # A sandbox layer that is enabled and not available. The state `off` is
+          # excluded, because the operator chose it in the configuration. Turning
+          # a layer off is also how to acknowledge a node that cannot provide it.
           - alert: LogagentSandboxUnavailable
             expr: logagent_sandbox_info{state="unavailable"} == 1
             for: 5m
@@ -1148,36 +1160,37 @@ data:
 
   prometheus.yml: |
     global:
-      # 5s. This is a development cluster with one node and a handful of
-      # targets, where the point of the metrics is watching a change land --
-      # and at 15s a burst that lasts twenty seconds is three points.
+      # 5s. This is a small development cluster, and the metrics are there to
+      # watch a change take effect. At 15s, a burst that lasts twenty seconds is
+      # only three points.
       #
-      # It costs three times the samples. The 4GB cap below, not the 15d, is
-      # what will end up terminating retention at this rate.
+      # It costs three times the samples. At this rate the 4GB size limit below,
+      # not the 15d, is what ends retention.
       scrape_interval: 5s
       evaluation_interval: 5s
 
-    # Alerting rules live beside this file in the same ConfigMap, so they
-    # arrive at /etc/prometheus with it and need no second volume.
+    # The alerting rules are in the same ConfigMap as this file, so they are
+    # mounted at /etc/prometheus with it and need no second volume.
     #
-    # There is no Alertmanager in this cluster: a firing rule shows up at
-    # /alerts and notifies nobody. That is deliberate rather than unfinished --
-    # the rule is the artefact worth having, and it is what would be shipped to
-    # a cluster that does have somewhere to send it.
+    # There is no Alertmanager in this cluster. A firing rule shows up at
+    # /alerts and notifies nobody. This is deliberate. The rules are what
+    # matters, and they are what would be deployed to a cluster that has
+    # somewhere to send alerts.
     rule_files:
       - logagent.rules.yml
 
     scrape_configs:
-      # Prometheus itself. Its storage is a real volume now and its sample rate
-      # tripled, so how fast the database is growing is a question somebody
-      # will want answered before the disk answers it for them.
+      # Prometheus itself. Its storage is a persistent volume and it scrapes
+      # every 5s, so its own metrics show how fast the database grows before the
+      # disk fills up.
       - job_name: prometheus
         static_configs:
           - targets: [localhost:9090]
 
       # Per-container CPU and memory, from each kubelet's cAdvisor. Scraped
-      # through the apiserver proxy rather than the kubelet directly, so that
-      # one RBAC rule covers it and no kubelet certificate has to be trusted.
+      # through the apiserver proxy rather than from the kubelet directly, so
+      # that one RBAC rule covers it and no kubelet certificate needs to be
+      # trusted.
       - job_name: kubernetes-cadvisor
         scheme: https
         tls_config:
@@ -1219,7 +1232,7 @@ data:
         kubernetes_sd_configs:
           - role: pod
         relabel_configs:
-          # Only pods that ask to be scraped.
+          # Keep only pods annotated with prometheus.io/scrape: "true".
           - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
             action: keep
             regex: "true"
@@ -1284,9 +1297,8 @@ spec:
           args:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
-            # Two hours was all an emptyDir could usefully hold. With a
-            # volume behind it the useful question is how far back you want to
-            # look, bounded by size so it cannot fill the node.
+            # Keep 15 days, limited to 4GB so that the data cannot fill the
+            # node's disk.
             - --storage.tsdb.retention.time=15d
             - --storage.tsdb.retention.size=4GB
             - --web.enable-lifecycle
@@ -1300,12 +1312,11 @@ spec:
             httpGet: {path: /-/ready, port: http}
           resources:
             requests: {cpu: "100m", memory: "256Mi"}
-            # No memory limit on purpose. A limit is a kill switch, not a
-            # budget: the kernel OOM-kills the container the moment it is
-            # crossed, with no warning and no chance to shed load. This
-            # machine has headroom, the request is what the scheduler
-            # needs, and a process that grows unexpectedly is better
-            # observed than executed.
+            # No memory limit, on purpose. A limit does not budget memory. The
+            # kernel OOM-kills the container as soon as it crosses the limit,
+            # with no warning and no chance to shed load. This machine has
+            # headroom, the scheduler only needs the request, and a process that
+            # grows unexpectedly is better observed than killed.
             limits: {cpu: "2"}
           volumeMounts:
             - {name: config, mountPath: /etc/prometheus}
@@ -1316,14 +1327,14 @@ spec:
         - name: data
           persistentVolumeClaim: {claimName: prometheus-data}
 ---
-# Survives the pod, and survives the node restarting under it. An emptyDir does
-# neither: it belongs to the pod, so anything that replaces the pod -- a node
-# reboot, an image pull, an edit to this file -- starts again from nothing, and
-# every dashboard goes blank back to that moment.
+# The volume survives the pod and a restart of the node. An emptyDir would not,
+# because it belongs to the pod. Anything that replaces the pod, such as a node
+# reboot, an image pull or an edit to this file, would start with an empty
+# volume, and every dashboard would lose its data up to that moment.
 #
-# local-path puts this under /opt/local-path-provisioner on the node, which in
-# kind is the node container's own filesystem. That outlives a restart of the
-# cluster but not `devpod.sh down`, which deletes the node and is meant to.
+# local-path puts the volume under /var/local-path-provisioner on the node,
+# which in kind is the node container's own filesystem. It survives a cluster
+# restart but not `devpod.sh down`, which deletes the node on purpose.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

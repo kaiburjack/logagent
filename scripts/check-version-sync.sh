@@ -1,29 +1,32 @@
 #!/usr/bin/env bash
-# Fails when a version that is pinned in more than one place disagrees:
+# Fails when a version that is pinned in more than one place differs between
+# those places:
 #
 #   scripts/check-version-sync.sh
 #
 #   - the released version: .release-please-manifest.json = the chart's
 #     version, appVersion and the image tag of its artifacthub.io/images
-#     (charts/logagent/Chart.yaml), which release-please moves together
-#     (release-please-config.json)
+#     (charts/logagent/Chart.yaml). release-please updates all of them
+#     together (release-please-config.json).
 #   - the alert rules: charts/logagent/files/prometheus-rules.yaml (the
 #     chart's PrometheusRule) = the logagent.rules.yml of
 #     deploy/dev/prometheus.yaml and deploy/gke/prometheus.yaml
 #   - the local toolchain image's tag: deploy/dev/builder.yaml = the
 #     TOOLCHAIN defaults of Containerfile and Containerfile.glibc = the build
 #     and import commands in deploy/dev/toolchain/Containerfile's header
-#   - the `go` line of tools/kube-linter/go.mod: not newer than
-#     tools/go.mod's, which is the Go that CI installs for both
+#   - the `go` line of tools/kube-linter/go.mod: not newer than the one in
+#     tools/go.mod, which sets the Go version that CI installs for both
 #
-# Every other pin has a single source (tools/go.mod, tools/images.Dockerfile,
-# the toolchain's commits in its Containerfile, the action SHAs, which zizmor
-# checks). Runs with macOS's bash 3.2 too.
+# Every other pin is set in one place only: tools/go.mod,
+# tools/images.Dockerfile, the toolchain's commits in its Containerfile, and
+# the action SHAs, which zizmor checks. The script also runs with macOS's
+# bash 3.2.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fail=0
-# same LABEL VALUE...: all values identical and non-empty
+# same LABEL VALUE...: prints ok if all values are identical and non-empty.
+# Otherwise prints an error and sets fail.
 same() {
   local label=$1 first=$2 v
   shift 2
@@ -36,11 +39,11 @@ same() {
   done
   printf 'ok    %s: %s\n' "$label" "$first"
 }
-# first match of an extended regex's group 1 (sed -E), or ""
+# Prints group 1 of the first match of an extended regex (sed -E), or "".
 pick() { sed -nE "s|$1|\\1|p" "$2" | head -n 1; }
-# every match of an extended regex's group 1, one a line
+# Prints group 1 of every match of an extended regex, one per line.
 pick_all() { sed -nE "s|$1|\\1|p" "$2"; }
-# version_le A B: A <= B (dotted numeric versions)
+# version_le A B: true if A <= B (dotted numeric versions).
 version_le() { [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
 
 same "released version (manifest, Chart.yaml version, appVersion, artifacthub.io/images)" \
@@ -49,7 +52,7 @@ same "released version (manifest, Chart.yaml version, appVersion, artifacthub.io
   "$(pick '^appVersion: *"?([^ "#]+)"?.*' charts/logagent/Chart.yaml)" \
   "$(pick '^ *image: ghcr\.io/[^/]+/logagent:([^ #]+) # x-release-please-version$' charts/logagent/Chart.yaml)"
 
-# The logagent.rules.yml block of a Prometheus ConfigMap, de-indented.
+# Prints the logagent.rules.yml block of a Prometheus ConfigMap, de-indented.
 rules_of() {
   awk '/^  logagent\.rules\.yml: \|$/ { on = 1; next }
        on && (/^    / || /^$/) { print substr($0, 5); next }

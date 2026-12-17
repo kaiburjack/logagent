@@ -1,6 +1,6 @@
-# The Next.js half of the polyglot demo: named by no LogConfig anywhere, the
-# cluster default's auto is expected to make what it can of the framework's
-# own logger and the app's console output.
+# The Next.js part of the polyglot demo. No LogConfig names this app, so the
+# cluster default "auto" mode parses the framework's own logger and the app's
+# console output as well as it can.
 #
 #   podman build -t localhost/nextnoise:dev deploy/dev/nextapp
 #   podman save --format docker-archive localhost/nextnoise:dev | \

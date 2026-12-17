@@ -1,11 +1,10 @@
-# Three pods that exist only to be matched against.
+# Three pods for testing pod matching.
 #
-# Everything in the matching machinery is decided from a pod's identity, its
-# labels and its annotations, and most of it cannot be exercised against a
-# workload that was deployed for some other reason: there is no pod in this
-# cluster carrying a label a filter is written for, or an annotation asking to
-# ship nowhere. These carry them, log steadily so a rate is visible, and are
-# otherwise the smallest thing that produces output.
+# The agent matches pods by their identity, labels and annotations. Most of
+# this cannot be tested with workloads that were deployed for other reasons,
+# because no other pod in this cluster has a label for a filter, or an
+# annotation that sends its logs nowhere. These pods have them. They log at a
+# steady rate so that the rate shows in the metrics, and they do nothing else.
 #
 #   kubectl apply -f deploy/dev/probes.yaml
 #   kubectl delete -f deploy/dev/probes.yaml
@@ -15,8 +14,8 @@ kind: Namespace
 metadata:
   name: probes
 ---
-# The control. Nothing about it asks for special treatment, so whatever happens
-# to it is what happens to an ordinary workload.
+# The control. It has no special labels or annotations, so it is handled like
+# an ordinary workload.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -41,9 +40,8 @@ spec:
             periodSeconds: 1
             failureThreshold: 60
           command: ["sh", "-c"]
-          # A severity in each line, so severity-based rules have something to
-          # decide about, and a counter so a gap in delivery is visible rather
-          # than merely suspected.
+          # Each line has a severity, for testing severity-based rules, and a
+          # counter, so that a gap in delivery can be seen.
           args:
             - |
               i=0
@@ -55,7 +53,8 @@ spec:
               done
           resources: {requests: {cpu: 5m, memory: 8Mi}}
 ---
-# Carries the label an input filter is written against.
+# Has the label logagent.dev/skip, for testing an input filter that matches
+# on it.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -88,8 +87,8 @@ spec:
               while true; do i=$((i+1)); echo "{\"level\":\"info\",\"msg\":\"skip $i\"}"; sleep 1; done
           resources: {requests: {cpu: 5m, memory: 8Mi}}
 ---
-# Asks, in its own manifest, for its logs to go nowhere. The routing table
-# never sees them and the file is never opened.
+# Its own annotation logagent.dev/sinks: "none" sends its logs nowhere. The
+# routing table never sees them, and the agent never opens the file.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

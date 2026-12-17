@@ -1,20 +1,22 @@
 #!/bin/sh
-# Two binaries, alternated, in the production shape: what each costs in
-# processor time and page faults with lines arriving live, and the most
-# memory each holds -- with lines arriving, and when 110 containers' backlogs
-# are read at once.
+# Compares two binaries, run in turn, in the production shape. Measures the
+# processor time and page faults of each while lines arrive live. Also
+# measures the peak memory of each, both while lines arrive and when the
+# backlogs of 110 containers are read at once.
 #
 #   scripts/devpod.sh run 'A=build/ab/head B=build/ab/new sh tools/perf/drills/abprod.sh'
 #
-# The live run is scripts/ratedrill.sh as a GKE node runs: 110 containers,
-# three of them writing 3,000 lines a second between them, every second one
-# of the rest a line now and then, Cloud Logging answering after 50 ms. The
-# backlog run is gkemem.sh. The live run reads the counters every ten seconds,
-# as a node is scraped, so that the drill's own reading is not most of what
-# is measured. A round runs A then B, the next B then A, so that
-# a host growing busier or quieter in between moves both alike; the VM counts
-# time stolen by the host as the agent's, so only pairs taken together are
-# comparable. ROUNDS (3), SECS (20) for the live run; ONLY=rate or ONLY=mem.
+# The live run is scripts/ratedrill.sh set up like a GKE node: 110
+# containers, three of them writing 3,000 lines per second in total, every
+# second one of the rest writing a line now and then, and Cloud Logging
+# responding after 50 ms. The backlog run is gkemem.sh. The live run reads
+# the counters every ten seconds, as a node is scraped, so that the drill's
+# own reads are not most of what is measured. Odd rounds run A then B, and
+# even rounds run B then A, so that a host that gets busier or quieter in
+# between affects both alike. The VM counts time stolen by the host as the
+# agent's time, so only the two results of one round are comparable. ROUNDS
+# (3) and SECS (20, for the live run) are settings. ONLY=rate or ONLY=mem
+# runs only one of the two.
 set -u
 A=${A:?A=binary}; B=${B:?B=binary}
 ROUNDS=${ROUNDS:-3}; SECS=${SECS:-20}; ONLY=${ONLY:-}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# Self cost per instruction address from a callgrind --dump-instr=yes file,
-# mapped to symbols with `nm -n` output. usage: instr.py cg.out nm.txt [topN]
+# Prints the self cost per function from a callgrind --dump-instr=yes file.
+# Each instruction address is mapped to a symbol with `nm -n` output.
+# usage: instr.py cg.out nm.txt [topN]
 import sys, bisect, collections
 cg, nmf = sys.argv[1], sys.argv[2]
 top = int(sys.argv[3]) if len(sys.argv) > 3 else 60

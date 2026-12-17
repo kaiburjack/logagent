@@ -1,15 +1,15 @@
-# The build directory is the host's, and object files from another libc or
-# another architecture would be silently linked into the image.
+# The build directory belongs to the host. Object files from another libc or
+# another architecture would be linked into the image without a warning.
 build/
-# The per-mode trees beside it -- sanitizer builds, the TLS-less one -- are
-# nothing the image is made from.
+# The per-mode build trees next to it (sanitizer builds, the build without
+# TLS) are not used to build the image.
 build-*/
-# libFuzzer's working corpus: a hundred thousand small files that would ride
-# along in every build context, and change the context whenever a fuzzing
-# run adds one, so the build layer could never be reused.
+# libFuzzer's working corpus: a hundred thousand small files. They would be
+# sent with every build context and change it whenever a fuzzing run adds
+# one, so the build layer could never be reused.
 tests/fuzz/corpus/
-# What the drills and benches write (tools/perf/README.md): hundreds of
-# megabytes of logs and recordings, none of it the image's.
+# Output of the drills and benches (tools/perf/README.md): hundreds of
+# megabytes of logs and recordings that the image does not need.
 tools/perf/data/
 .git/
 compile_commands.json

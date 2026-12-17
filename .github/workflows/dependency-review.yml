@@ -24,6 +24,6 @@ jobs:
           fail-on-severity: moderate
           comment-summary-in-pr: on-failure
           show-patched-versions: true
-          # In the merge queue there is no PR: compare the queue's base and head.
+          # In the merge queue there is no PR, so compare the queue's base and head.
           base-ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           head-ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}

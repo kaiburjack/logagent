@@ -1,6 +1,7 @@
 #!/bin/sh
-# The differential fuzzer: parse_line as it was at a revision against the tree's,
-# natively on the macOS workstation with libFuzzer, ASan and UBSan.
+# Builds the differential fuzzer. It compares parse_line at a given revision
+# with the tree's version, natively on the macOS workstation with libFuzzer,
+# ASan and UBSan.
 #   sh tools/perf/bench/parse-diff/build.sh [rev] [arm64|x86_64]   -> prints the binary
 #   sh tools/perf/bench/parse-diff/run.sh [rev] [arch] [seconds]     builds and runs it
 set -e

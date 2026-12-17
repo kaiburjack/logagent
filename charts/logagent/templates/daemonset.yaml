@@ -50,8 +50,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "logagent.serviceAccountName" . }}
-      # A token only for agents that ask the apiserver for pod metadata
-      # themselves; with the control plane they hold no grant to use one with.
+      # Mount a token only if the agents read pod metadata from the apiserver
+      # themselves. With the control plane, the agents have no RBAC grant to
+      # use a token with.
       automountServiceAccountToken: {{ ternary true false (eq $readsPods "true") }}
       enableServiceLinks: false
       {{- with .Values.priorityClassName }}
@@ -84,7 +85,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            # The agent's own pod, whose log it never reads back.
+            # The agent's own pod. The agent uses it to skip its own log.
             - name: POD_NAME
               valueFrom:
                 fieldRef:

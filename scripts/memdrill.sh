@@ -1,46 +1,52 @@
 #!/bin/sh
-# Resident memory of an agent under sustained load, in the shape the cluster
-# actually runs: the Loki sink, its 8 MB batch, forty containers, workload
-# metrics on.
+# Measures the agent's resident memory under sustained load, with the setup
+# the cluster runs: the Loki sink with an 8 MB batch, forty containers, and
+# workload metrics on.
 #
 #   scripts/devpod.sh run "sh scripts/memdrill.sh"
 #   scripts/devpod.sh run "POSTWAIT=75 sh scripts/memdrill.sh"   # after a trim
 #
-# Two numbers matter and they answer different questions. The default reading,
-# three seconds after the load stops, is the *peak* -- what a memory request
-# has to cover and what an OOM kill would be measured against. POSTWAIT=75 is
-# the resting value, after the sinks have returned their batch buffers (five
-# seconds with nothing to send), the files have given back their rings and the
-# tailer its read buffer (two checkpoint intervals with nothing in flight) and
-# the minute-ly malloc_trim has run.
+# The drill gives two different numbers:
+#   - By default it reads memory three seconds after the load stops. This is
+#     the peak. A memory request must cover it, and an OOM kill is judged
+#     against it.
+#   - POSTWAIT=75 gives the resting value. By then the sinks have freed their
+#     batch buffers (after five seconds with nothing to send). The files have
+#     freed their rings and the tailer its read buffer (after two checkpoint
+#     intervals with nothing in flight). The once-a-minute malloc_trim has
+#     also run.
 #
-# records_live_bytes is zero at both readings: what is resident afterwards is
-# not records.
+# records_live_bytes is zero at both readings, so the memory still resident
+# is not held by records.
 #
-# MALLOC_MMAP_THRESHOLD_ is honoured (main.c leaves glibc's tunable alone when
-# it is set), which is how the pinned threshold is measured against its
-# absence.
+# The agent respects MALLOC_MMAP_THRESHOLD_: main.c does not change glibc's
+# setting when this variable is set. Use it to compare the agent's pinned
+# threshold with glibc's default.
 #
-# The resting number itemizes completely, and most of it is this drill's own
-# configuration: of 4.9 MB, ~2.4 MB is text and libraries, ~2.2 MB is the
-# 200,000-record queue's ring -- one allocation, touched all the way round
-# once the queue has turned over, and far past the 2,048 a deployment has by
-# default -- and ~0.3 MB is heap: forty files' structs, and what the sinks
-# and the configuration keep. The batch buffers, the rings and the read buffer
-# are not in it. The peak is 5.4 MB.
+# The resting number can be fully broken down, and most of it comes from this
+# drill's own configuration. Of 4.9 MB:
+#   - ~2.4 MB is text and libraries.
+#   - ~2.2 MB is the ring of the 200,000-record queue. It is one allocation,
+#     and every page of it is touched once the queue has wrapped around. By
+#     default a queue holds one batch, 1,001 records with the default
+#     batch_entries, which is far smaller.
+#   - ~0.3 MB is heap: the structs of forty files, and the sinks' and the
+#     configuration's data.
+# The batch buffers, the rings and the read buffer are not included. The
+# peak is 5.4 MB.
 #
-# The static musl build is the one the image ships, and BIN= runs it:
+# The image ships the static musl build. Set BIN= to run it:
 #
 #   scripts/devpod.sh run "BIN=./build/arm64/logagent sh scripts/memdrill.sh"
 #
-# It reads lower than the glibc build here, 2.8 MB resting against 4.9 and
-# 2.9 at the peak against 5.4, most of the difference being a mapped libc and
-# its loader that a FROM scratch image does not have. With the default queue
-# and batch sizes, a hundred and ten containers and the Cloud Logging sink it
-# rests at 1.4 MB, of which 0.8 is the binary itself.
+# It uses less memory than the glibc build here: 2.8 MB at rest instead of
+# 4.9, and 2.9 MB at the peak instead of 5.4. Most of the difference is the
+# mapped libc and its loader, which a FROM scratch image does not have. With
+# the default queue and batch sizes, 110 containers and the Cloud Logging
+# sink, it rests at 1.4 MB, of which 0.8 MB is the binary itself.
 set -e
 ulimit -n 4096 2>/dev/null || true
-BIN=${BIN:-./build/logagent}   # build/arm64/logagent is what the image ships
+BIN=${BIN:-./build/logagent}   # the image ships build/arm64/logagent
 R=/tmp/loaddrill
 N=${N:-40}
 rm -rf $R; mkdir -p $R/pods
@@ -76,7 +82,7 @@ YAML
 $PROF $BIN -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
     >/dev/null 2>$R/err &
 PID=$!
-# Sustained load: every container writing steadily for 25 seconds.
+# Sustained load: every container writes steadily for 25 seconds.
 end=$(( $(date +%s) + 25 ))
 while [ "$(date +%s)" -lt $end ]; do
   i=0

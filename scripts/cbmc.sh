@@ -1,29 +1,27 @@
 #!/bin/sh
-# The bounded proofs of tests/cbmc/, with CBMC at the version
+# Runs the bounded proofs in tests/cbmc/, with the CBMC version that
 # tools/images.Dockerfile pins:
 #
 #   scripts/cbmc.sh                    every proof
-#   scripts/cbmc.sh cri_parse.c        the ones named
+#   scripts/cbmc.sh cri_parse.c        only the named proofs
 #   CONTAINER_ENGINE=podman scripts/cbmc.sh
 #
 # A proof is a small program that calls one function of src/ with every
-# input up to a size -- the bytes are not chosen, they are all of them at
-# once -- and CBMC either shows that no such input reads or writes outside
-# an object, overflows, or breaks what the proof asserts, or prints the
-# input that does. That is a statement a test and a fuzzer cannot make; it
-# holds up to the size the proof names and no further, and tests/cbmc/README.md
-# lists what is proved and what is not.
+# possible input up to a given size. CBMC checks all inputs at once, not
+# chosen samples. It either shows that no such input reads or writes outside
+# an object, overflows, or violates the proof's assertions, or it prints an
+# input that does. Tests and fuzzers cannot prove this. The proof holds only
+# up to the size it names. tests/cbmc/README.md lists what is proved and what
+# is not.
 #
-# CBMC's parser is a few constructs short of the C these sources are
-# written in, so it reads a copy rewritten by tests/cbmc/dialect.py.
-# tests/cbmc/must-fail/ holds claims that are false; a run in which one of
-# them is not refuted fails.
+# CBMC's parser does not support a few constructs that these sources use, so
+# CBMC reads a copy rewritten by tests/cbmc/dialect.py. tests/cbmc/must-fail/
+# holds false claims. The run fails if CBMC does not refute one of them.
 #
-# The image is built for amd64 only; elsewhere the container engine runs it
-# emulated, several times slower. A proof that has no answer after
-# CBMC_TIMEOUT seconds (1800) has failed, and the container may hold
-# CBMC_MEMORY (8g) and no more: a proof that outgrows either is one to make
-# smaller, not one to wait for.
+# The image is built for amd64 only. On other hosts the container engine
+# emulates it, several times slower. A proof that has no result after
+# CBMC_TIMEOUT seconds (1800) fails, and the container is limited to
+# CBMC_MEMORY (8g). A proof that exceeds either limit must be made smaller.
 set -e
 cd "$(dirname "$0")/.."
 engine=${CONTAINER_ENGINE:-docker}

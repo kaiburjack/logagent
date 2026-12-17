@@ -1,14 +1,15 @@
-# Never built. Container images and tool versions that CI uses outside a
-# Containerfile, kept here so Dependabot (docker ecosystem) updates them. CI
-# reads a line by its stage name through .github/actions/pins; the Go-based
-# tools live in tools/go.mod instead (scripts/tool runs them).
+# This file is never built. It lists the container images and tool versions
+# that CI uses outside a Containerfile, so that Dependabot (docker ecosystem)
+# updates them. CI finds a line by its stage name through
+# .github/actions/pins. The Go-based tools are in tools/go.mod instead
+# (scripts/tool runs them).
 #
-# Every image is pinned by digest, and Dependabot moves tag and digest
-# together. CI runs the image or copies a binary out of it (shellcheck), except
-# for Trivy and zizmor: of those it reads the tag, the version their action
-# downloads. The scripts that run a scanner (scripts/semgrep.sh, grype.sh,
-# pint.sh, cbmc.sh) read their line here themselves, so that a workstation
-# runs what CI runs.
+# Every image is pinned by digest, and Dependabot updates tag and digest
+# together. CI runs each image or copies a binary out of it (shellcheck),
+# except for Trivy and zizmor. For those two, CI reads only the tag, which is
+# the version that their action downloads. The scripts that run a scanner
+# (scripts/semgrep.sh, grype.sh, pint.sh, cbmc.sh) read their line here
+# themselves, so that a workstation runs the same version as CI.
 FROM docker.io/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
 FROM docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 AS binfmt
 FROM ghcr.io/hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d AS hadolint

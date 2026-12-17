@@ -1,9 +1,11 @@
 #!/bin/sh
-# Everything CI's C jobs run, in the builder, after the toolchain image moved:
+# Runs everything CI's C jobs run, in the builder, after the toolchain image
+# changed:
 #   scripts/devpod.sh run 'sh tools/perf/verify-toolchain.sh'
-# A clean build first (new compiler, so nothing old is reused), then each
-# step with its time and result, and a summary line. Stops at nothing: every
-# step runs, so one failure does not hide another.
+# Starts with a clean build, because the compiler is new and nothing old may
+# be reused. Then runs each step and prints its time and result, and ends
+# with a summary line. It does not stop at a failure. Every step runs, so one
+# failure does not hide another.
 cd "$(dirname "$0")/../.." || exit 1
 arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 jobs=$(sh scripts/cpus.sh)

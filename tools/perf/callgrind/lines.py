@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-# Self cost by source line from a callgrind file with positions "instr line".
+# Prints the self cost by source line from a callgrind file whose positions
+# are "instr line".
 # usage: lines.py cg.out [file-substring] [topN] [function-substring]
 import sys, collections, re
 cg = sys.argv[1]; want = sys.argv[2] if len(sys.argv) > 2 else ''; top = int(sys.argv[3]) if len(sys.argv) > 3 else 40
 fwant = sys.argv[4] if len(sys.argv) > 4 else ''
 fnames = {}; cur_fn = ''
-names = {}  # id -> name for fl/fi/fe compressed
+names = {}  # id -> name, for compressed fl/fi/fe names
 cur_file = ''; addr = 0; line = 0; skip = False
 cost = collections.Counter(); total = 0
 def parse_pos(tok, prev):

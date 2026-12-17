@@ -1,72 +1,75 @@
 #!/bin/sh
-# What a line costs the development fleet, on a real container's lines.
+# Measures the cost of a log line with the development fleet's settings, using
+# a real container's lines.
 #
 #   scripts/devpod.sh run "sh scripts/fleetdrill.sh build/corpus/gateway.log"
 #   scripts/devpod.sh run "RATE=3500 sh scripts/fleetdrill.sh build/corpus/gateway.log"
 #   scripts/devpod.sh run "PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/f.out' \
 #       BIN=./build/arm64/logagent sh scripts/fleetdrill.sh build/corpus/gateway.log"
 #
-# allocdrill.sh and trickledrill.sh write lines of their own and send them to
-# one sink. This one reads a log as a container wrote it -- CRI lines taken
-# from a node -- with the settings of deploy/dev/agent.yaml: format and
-# multi-line detection, thirteen keys and five shapes to mask, a field as a
-# Loki stream label, and every line to Loki, Elasticsearch and OTLP at once,
-# each answered by gcp-stub.py. It is the drill for a cost that only real
-# lines have: an application's own timestamp in its own zone, a URL in every
-# message, four lifted fields that are the same in every line.
+# allocdrill.sh and trickledrill.sh generate their own lines and send them to
+# one sink. This drill reads a log as a container wrote it, as CRI lines
+# copied from a node. It uses the settings of deploy/dev/agent.yaml: format
+# and multi-line detection, thirteen keys and five shapes to mask, a field as
+# a Loki stream label, and every line sent to Loki, Elasticsearch and OTLP at
+# once. gcp-stub.py serves all three. This drill measures costs that only real
+# lines have: an application timestamp in its own time zone, a URL in every
+# message, and four lifted fields that are the same in every line.
 #
-# A log is taken from a node of the kind cluster with
+# Copy a log from a node of the kind cluster with
 #
 #   podman exec logagent-worker4 sh -c \
 #       'tail -c 14000000 /var/log/pods/demo_gateway-*/gateway/*.log' | tail -n +2 \
 #       > build/corpus/gateway.log
 #
-# and is not in the repository: it is somebody's log.
+# The log is not in the repository, because it is real application output.
 #
-# Two ways of running it.
+# The drill has two modes.
 #
-# Without RATE it is a backlog: the log, COPIES times over, in each of N
-# containers, read from the beginning. Two runs read the same bytes, which
-# makes this the one to put under callgrind. SINKS, REDACT=0 and
-# COMPRESSION=none take parts of the path away, and the differences say what
-# each costs. On the gateway of deploy/dev/demo -- Spring Boot, 206 bytes a
-# line -- static arm64 binary, instructions a line:
+# Without RATE, it reads a backlog: the log, repeated COPIES times, in each of
+# N containers, read from the beginning. Two runs read the same bytes, so use
+# this mode under callgrind. SINKS, REDACT=0 and COMPRESSION=none remove parts
+# of the path, and the differences show what each part costs. Instructions
+# per line on the gateway of deploy/dev/demo (Spring Boot, 206 bytes a line),
+# static arm64 binary:
 #
 #   reading and parsing    3,340      Loki             1,950
 #   masking                2,260      Elasticsearch    4,920
 #                                     OTLP             3,480     15,940 in all
 #
-# With RATE it is a node at work: one container written at RATE lines a
-# second, a write() a line, read as the lines come. What it prints then is
-# the processor time the agent was given, as the scheduler counted it, and
-# how often it was woken -- because that, and not the instructions, is what
-# such a node pays for. The same lines cost 1.1 microseconds each read as a
-# backlog and twice that read as they are written: a wakeup is twenty-five
-# microseconds before the first line is looked at, and lines read a few at a
-# time run on caches that something else has filled in between. At 3,500
-# lines a second, in thousandths of a core, by input.read_interval:
+# With RATE, it models a running node. The script writes one container's log
+# at RATE lines a second, one write() per line, and the agent reads the lines
+# as they arrive. It then prints the agent's CPU time, as counted by the
+# scheduler, and how often the agent woke up. On such a node, these numbers
+# matter more than the instruction count. The same lines cost 1.1
+# microseconds each when read as a backlog, and twice that when read as they
+# are written. A wakeup costs twenty-five microseconds before the first line
+# is processed. Lines read a few at a time also run with caches that other
+# processes have filled in the meantime. CPU use at 3,500 lines a second, in
+# thousandths of a core, for each input.read_interval:
 #
 #   20ms   7.6        50ms   6.5        100ms   5.3        200ms   5.5
 #
-# which is why the default is 100ms. READ_INTERVAL sets another.
+# This is why the default is 100ms. READ_INTERVAL sets another value.
 set -e
 ulimit -n 4096 2>/dev/null || true
 CORPUS=${1:?usage: sh scripts/fleetdrill.sh <a file of CRI lines>}
 BIN=${BIN:-./build/logagent}
 N=${N:-4}                   # containers, for a backlog
-COPIES=${COPIES:-3}         # the log this many times in each
-RATE=${RATE:-}              # lines a second: read as written, not as a backlog
-SECS=${SECS:-30}            # for how long, with RATE
+COPIES=${COPIES:-3}         # copies of the log in each container
+RATE=${RATE:-}              # lines a second, read as written instead of as a backlog
+SECS=${SECS:-30}            # duration in seconds, with RATE
 SINKS=${SINKS:-"loki es otlp"}
-REDACT=${REDACT:-1}         # 0 -- no masking
+REDACT=${REDACT:-1}         # 0: no masking
 TEXT=${TEXT:-auto}          # parse.text.default
 COMPRESSION=${COMPRESSION:-gzip} # for es and otlp
-READ_INTERVAL=${READ_INTERVAL:-} # input.read_interval; unset is the agent's default
+READ_INTERVAL=${READ_INTERVAL:-} # input.read_interval, unset uses the agent's default
 STUB_PORT=${STUB_PORT:-19721}
 R=/tmp/fleetdrill
 
-# By the configuration's path and the stub's port: the binary under test may
-# have any name, and under valgrind it is valgrind's.
+# Kill leftovers by config path and stub port, not by program name, because
+# the binary under test may have any name, and under valgrind the process is
+# valgrind.
 pkill -f "$R/config.yaml" 2>/dev/null || true
 pkill -f "gcp-stub.py $STUB_PORT" 2>/dev/null || true
 pkill -f "$R/writer.py" 2>/dev/null || true
@@ -184,8 +187,9 @@ if [ -n "$RATE" ]; then
   sleep 2
   python3 $R/writer.py "$CORPUS" $LOG $RATE $((SECS + 6)) &
   WRITER=$!
-  sleep 3 # past the start
-  # ticks in user and kernel, wakeups, read calls, lines, nanoseconds on a processor
+  sleep 3 # skip the startup
+  # snap prints: user and kernel ticks, wakeups, read calls, lines read, and
+  # CPU nanoseconds.
   snap() {
     metrics
     echo "$(awk '{print $14, $15}' /proc/$PID/stat) $(awk '/^voluntary_ctxt/{print $2}' /proc/$PID/status)" \
@@ -203,9 +207,9 @@ if [ -n "$RATE" ]; then
   kill $WRITER 2>/dev/null || true
   wait $WRITER 2>/dev/null || true
 else
-  # Until every line is read and the sinks have gone quiet: records are fewer
-  # than lines where lines were joined, so there is no count of them to wait
-  # for.
+  # Waits until every line is read and the sinks have stopped sending. The
+  # script cannot wait for a record count, because multi-line joining makes
+  # fewer records than lines.
   waited=0; last=-1
   while [ $waited -lt 900 ]; do
     metrics

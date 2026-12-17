@@ -1,6 +1,7 @@
-# The Node half of the polyglot demo, two real voices from one image:
-# app.js (express + morgan dev + pino-pretty + winston simple + stacks) and
-# nest.js (a stock NestJS application context and its ConsoleLogger).
+# The Node.js part of the polyglot demo. One image runs two programs with real
+# log formats: app.js (express, morgan dev, pino-pretty, winston simple and
+# stack traces) and nest.js (a stock NestJS application context and its
+# ConsoleLogger).
 #
 #   podman build -t localhost/nodenoise:dev deploy/dev/nodeapp
 #   podman save --format docker-archive localhost/nodenoise:dev | \

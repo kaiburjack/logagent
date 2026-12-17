@@ -1,8 +1,10 @@
 #!/bin/sh
-# Every dev-fleet agent (not the control plane), over SECS seconds: processor
-# time from schedstat, wakeups, minor page faults, reads, writes and memory.
+# Measures every dev-fleet agent (not the control plane) over SECS seconds:
+# processor time from schedstat, wakeups, minor page faults, reads, writes and
+# memory.
 #   sh tools/perf/live/fleetcpu.sh [secs]
-# Runs on the workstation; reads each kind node container's /proc through podman.
+# Runs on the workstation. Reads each kind node container's /proc through
+# podman.
 SECS=${1:-60}
 NODES="logagent-control-plane logagent-worker logagent-worker2 logagent-worker3 logagent-worker4 logagent-worker5"
 W=$(mktemp -d)

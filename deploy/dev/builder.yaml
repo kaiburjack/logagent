@@ -2,8 +2,8 @@
 #
 # logagent is Linux-only (epoll, inotify, signalfd), so it is compiled and
 # tested inside the cluster even when the workstation is a Mac. The pod mounts
-# the same /work the kind node got from the workstation, so there is nothing to
-# copy: edit on the host, compile here.
+# the same /work that the kind node mounts from the workstation, so nothing
+# needs to be copied. Edit on the host and compile here.
 #
 #   scripts/devpod.sh up | run <cmd> | sh | down
 apiVersion: v1
@@ -16,31 +16,31 @@ kind: Pod
 metadata:
   name: builder
   namespace: logagent-build
-  # The recommended label set, and deliberately not a bare "app": this pod is
-  # the one thing in the cluster the agent could not name, which made it the
-  # honest test of whether the fallbacks work. app resolves through
-  # app.kubernetes.io/name, and component gives it a second dimension nothing
-  # else here has.
+  # The pod uses the recommended label set and deliberately has no plain
+  # "app" label, so that it tests the agent's fallbacks for the app name. The
+  # agent takes app from app.kubernetes.io/name. The component label adds a
+  # second dimension that no other pod here has.
   #
-  # "logagent-builder" rather than "logagent" because the DaemonSet already
-  # answers to that, and two unrelated workloads under one name merge their
-  # metric series and their log streams.
+  # The name is "logagent-builder" rather than "logagent" because the
+  # DaemonSet already uses "logagent". Two unrelated workloads with one name
+  # would merge their metric series and their log streams.
   labels:
     app.kubernetes.io/name: logagent-builder
     app.kubernetes.io/component: builder
     app.kubernetes.io/part-of: logagent
     app.kubernetes.io/managed-by: devpod
 spec:
-  # The image is built from source by deploy/dev/toolchain/Containerfile --
-  # GCC's master, LLVM's main and cppcheck's main, at the commits it names --
-  # and is on no registry. It is imported into one kind node and the pod is
-  # pinned to that node: a few gigabytes of compilers on every node buys
-  # nothing. Never pulled, so that a node without the image fails plainly
-  # rather than asking a registry for a name that does not exist there.
+  # deploy/dev/toolchain/Containerfile builds the image from source: GCC
+  # master, LLVM main and cppcheck main, at the commits it names. The image is
+  # on no registry. It is imported into one kind node and the pod is pinned to
+  # that node, because a few gigabytes of compilers on every node would gain
+  # nothing. The pull policy is Never, so that on a node without the image the
+  # pod fails clearly instead of asking a registry for an image it does not
+  # have.
   nodeSelector:
     kubernetes.io/hostname: logagent-worker5
-  # Tests bind listening sockets and write into /tmp; nothing here needs the
-  # host, apart from the source tree.
+  # Tests bind listening sockets and write to /tmp. Nothing here needs the
+  # host except the source tree.
   containers:
     - name: builder
       image: localhost/logagent-toolchain:2026-12-14
@@ -48,8 +48,8 @@ spec:
       command: ["sh", "-c"]
       args:
         - |
-          # Every tool is in the image and nothing is installed here. What the
-          # log says is which versions this pod is, for a person wondering.
+          # Every tool is in the image, and nothing is installed here. The
+          # lines below log the tool versions of this pod.
           echo "builder: $(gcc --version | head -1)"
           echo "builder: $(clang --version | head -1)"
           echo "builder: $(cppcheck --version), $(shellcheck --version | grep version:)"
@@ -59,10 +59,10 @@ spec:
       workingDir: /work
       volumeMounts:
         - {name: work, mountPath: /work}
-      # Ready once the shell above has run: devpod.sh waits for it before
-      # running anything, and every analyze and fuzz target skips itself when
-      # its tool is missing, so a pod whose tools never arrived must not read
-      # as a pod whose checks pass.
+      # The pod is ready once the shell above has run. devpod.sh waits for
+      # this before it runs anything. Every analyze and fuzz target skips
+      # itself when its tool is missing, so a pod without its tools must not
+      # look like a pod whose checks pass.
       startupProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 1
@@ -73,9 +73,9 @@ spec:
         failureThreshold: 30
       resources:
         requests: {cpu: "1", memory: "1Gi"}
-        # No memory limit: a parallel build plus four analyzers is exactly
-        # the workload that spikes, and being OOM-killed part-way through
-        # reads as a mystifying compiler failure.
+        # No memory limit. A parallel build plus four analyzers uses memory
+        # in spikes, and an OOM kill part-way through looks like a confusing
+        # compiler failure.
         limits: {cpu: "6"}
   volumes:
     - name: work

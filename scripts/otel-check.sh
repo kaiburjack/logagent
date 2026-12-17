@@ -1,26 +1,27 @@
 #!/bin/sh
-# End-to-end check of the OTLP sink against a real OpenTelemetry Collector.
+# Tests the OTLP sink end to end against a real OpenTelemetry Collector.
 #
-# Builds a synthetic pod-log tree, runs the real binary against it once per
-# transport, and asserts that what comes out the far end is what went in.
+# Builds a synthetic pod log tree and runs the real binary on it once per
+# transport. Then it checks that the data that arrives at the other end is the
+# data that was sent.
 #
-# A stub server would prove the agent sends *something*. Only a real collector
-# proves the message nesting, the protobuf field numbers, the gzip stream and
-# the semantic-convention attribute names are right, because those are exactly
-# the things a stub would get wrong in the same way the agent does.
+# A stub server only shows that the agent sends something. A real collector is
+# needed to show that the message nesting, the protobuf field numbers, the
+# gzip stream and the semantic-convention attribute names are right. A stub
+# would likely get these wrong in the same way as the agent.
 #
-# It reads back through Loki rather than out of the collector, because a
-# collector will accept a request and then say nothing about what was in it.
-# deploy/dev/otelcol.yaml exports to Loki's native OTLP endpoint, which puts
-# two independent implementations between the agent and the assertions below:
-# the collector parses our protobuf, and Loki parses the collector's. A field
-# number we got wrong has to survive both to go unnoticed.
+# The script reads the data back from Loki, not from the collector, because a
+# collector accepts a request but does not expose its content.
+# deploy/dev/otelcol.yaml exports to Loki's native OTLP endpoint. So two
+# independent implementations sit between the agent and the checks below: the
+# collector parses the agent's protobuf, and Loki parses the collector's. A
+# wrong field number would have to pass both to go unnoticed.
 #
 #   scripts/devpod.sh run scripts/otel-check.sh
 #
-# OTLP_HTTP, OTLP_GRPC and LOKI override the endpoints; the defaults are the
-# dev instances. Note the short service names: they resolve through the pod's
-# search domains, so they work whatever the cluster's DNS domain is.
+# OTLP_HTTP, OTLP_GRPC and LOKI override the endpoints. The defaults are the
+# dev instances. The defaults use short service names, which resolve through
+# the pod's search domains. So they work with any cluster DNS domain.
 set -e
 
 OTLP_HTTP=${OTLP_HTTP:-http://otelcol.otel-dev:4318}
@@ -68,16 +69,16 @@ ts() { date -u +%Y-%m-%dT%H:%M:%S.%N | sed 's/\(\.[0-9]\{9\}\).*/\1Z/'; }
 # --- one run, over one transport -------------------------------------------
 #
 # Five records from two containers: three lines from the api container, and
-# from the worker a four-line Java stack trace that has to arrive as one
-# record plus the line after it. Two containers because a batch spanning two
-# files has to become two ResourceLogs rather than one, and that grouping is
-# the part of this sink with no counterpart in the others.
+# from the worker a four-line Java stack trace that must arrive as one record,
+# plus the line after it. Two containers are used because a batch with lines
+# from two files must become two ResourceLogs, not one. No other sink groups
+# records this way.
 run_one() {
     ns="$1"; url="$2"; extra="$3"; addr="$4"
 
-    # A pod tree per run. One shared tree meant the second agent discovered
-    # the first run's files too and shipped them again, which showed up as a
-    # record count that grew with every transport tested.
+    # Each run gets its own pod tree. With a shared tree, each agent would
+    # also find the earlier runs' files and send them again, so the record
+    # count would grow with every transport tested.
     pods="$ROOT/$ns/pods"
     mkdir -p "$pods/${ns}_api-0_${UID_A}/api"
     mkdir -p "$pods/${ns}_worker-0_${UID_A}/worker"
@@ -123,8 +124,9 @@ YAML
         2> "$ROOT/agent-$ns.log" &
     pid=$!
 
-    # Acknowledged by the collector, not merely queued. The label set is
-    # matched rather than spelled out: these series carry a role label too.
+    # Wait until the collector has acknowledged the records, not just until
+    # they are queued. The pattern matches any label set that contains
+    # sink="otlp", because these series also carry a role label.
     sent=0
     i=0
     while [ "$i" -lt 150 ]; do
@@ -140,7 +142,7 @@ YAML
         sed -n 's/^logagent_sink_errors_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p')
     dropped=$(printf '%s' "$metrics" |
         sed -n 's/^logagent_sink_dropped_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p' |
-    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check wants the sum
+    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check uses the sum
     exports=$(printf '%s' "$metrics" |
         sed -n 's/^logagent_otlp_exports_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p')
     bytes=$(printf '%s' "$metrics" |
@@ -170,8 +172,9 @@ YAML
 
 # --- read back through Loki ------------------------------------------------
 #
-# The collector forwards, and Loki indexes a moment after accepting, so this
-# asks until the answer is there rather than guessing how long that takes.
+# The collector forwards the data, and Loki indexes it shortly after it
+# accepts it. So this function queries until the data appears, instead of
+# guessing how long that takes.
 read_back() {
     ns="$1"
     want="$2"
@@ -218,21 +221,24 @@ check "[http] records read back from Loki" "$entries" "5"
 has "[http] the plain line arrived"      "$parsed" "plain line one"
 has "[http] the stderr line arrived"     "$parsed" "written to stderr"
 
-# The resource attributes, under the names Loki gives OTLP's own.
+# The resource attributes, under the names Loki uses for OTLP attributes.
 has "[http] k8s.pod.name"                "$parsed" '"k8s_pod_name": "api-0"'
 has "[http] k8s.container.name"          "$parsed" '"k8s_container_name": "api"'
 has "[http] k8s.pod.uid"                 "$parsed" "$UID_A"
 has "[http] k8s.node.name"               "$parsed" "check-node"
-# service.name falls back to the container when no app label resolved: a
-# record without one lands under "unknown_service" wherever it goes.
+# service.name falls back to the container name when no app label is found.
+# Without a service.name, a backend files the record under
+# "unknown_service".
 has "[http] service.name"                "$parsed" '"service_name": "api"'
 
-# Record attributes, which the conventions say must NOT be resource ones.
+# Record attributes. The conventions say these must NOT be resource
+# attributes.
 has "[http] log.iostream"                "$parsed" '"log_iostream": "stderr"'
 has "[http] log.file.path"               "$parsed" '"log_file_path": "/'
 
-# The JSON line: message lifted, fields carried, severity mapped, and the
-# trace id promoted out of the attributes into LogRecord's own field.
+# The JSON line: the message is extracted, the other fields are kept, the
+# severity is mapped, and the trace id is moved from the attributes into the
+# LogRecord's own field.
 has "[http] json message was lifted"     "$parsed" '"line": "disk full"'
 has "[http] json field travelled"        "$parsed" '"disk": "/dev/sda"'
 has "[http] severity mapped to ERROR"    "$parsed" '"severity_text": "ERROR"'
@@ -242,7 +248,7 @@ has "[http] span id was promoted"        "$parsed" '"span_id": "00f067aa0ba902b7
 has "[http] stack trace joined"          "$parsed" "at com.example.Main.main"
 has "[http] and after it"                "$parsed" "after the trace"
 
-# The two containers are two Resources, which is what Loki sees as two series.
+# The two containers are two Resources, which Loki shows as two series.
 series=$(printf '%s' "$parsed" | grep -o '"k8s_pod_name": "[a-z0-9-]*"' | sort -u | wc -l)
 check "[http] two pods, two resources" "$series" "2"
 
@@ -264,8 +270,8 @@ has "[grpc] stack trace joined"          "$parsed" "at com.example.Main.main"
 
 # --- lz4 ---------------------------------------------------------------------
 #
-# The other Content-Encoding, which the collector has to decode before Loki
-# sees anything: the frame is ours, the decoder is Go's.
+# The other Content-Encoding. The collector must decode it before Loki sees
+# anything. The agent writes the lz4 frame, and Go's library decodes it.
 
 NS_LZ4="otelcheck-lz4-$$"
 echo "otel-check: $NS_LZ4 -> $OTLP_HTTP (lz4)"
@@ -283,9 +289,9 @@ has "[lz4] stack trace joined"           "$parsed" "at com.example.Main.main"
 
 # --- uncompressed, for the comparison --------------------------------------
 #
-# The point of the deflate encoder in one number. It is asserted rather than
-# printed because a compression that silently stopped happening would cost
-# more than twenty times the egress and change nothing else that is visible.
+# Shows the benefit of the deflate encoder in one number. The script checks
+# the ratio instead of only printing it. If compression stopped working, the
+# egress would grow more than twenty times, and nothing else would show it.
 
 NS_PLAIN="otelcheck-plain-$$"
 echo "otel-check: $NS_PLAIN -> $OTLP_HTTP (uncompressed)"

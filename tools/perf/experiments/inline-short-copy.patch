@@ -1,11 +1,12 @@
-# Inline copies of up to sixteen bytes in buf_append, instead of a call to memcpy.
+# Copies up to sixteen bytes inline in buf_append, instead of calling memcpy.
 #
-# Waiting on a measurement on a real x86-64 node: musl's x86-64 memcpy is a call
-# and a rep movs for a copy of a few bytes, and the encoders append a few bytes at
-# a time -- the win, if there is one, is in cycles there. In arm64 instruction
-# counts (callgrind, static musl, allocdrill, 400,000 JSON lines, 2026-11-29) it
-# was -1.0% on Cloud Logging over TLS, +0.46% on Elasticsearch, +0.17% Loki,
-# -0.09% OTLP: musl's arm64 memcpy is good assembly already.
+# Not applied, pending a measurement on a real x86-64 node. musl's x86-64
+# memcpy is a call plus a rep movs even for a copy of a few bytes, and the
+# encoders append a few bytes at a time. Any gain would show up in cycles on
+# x86-64. In arm64 instruction counts (callgrind, static musl, allocdrill,
+# 400,000 JSON lines, 2026-11-29) the change was -1.0% on Cloud Logging over
+# TLS, +0.46% on Elasticsearch, +0.17% on Loki and -0.09% on OTLP, because
+# musl's arm64 memcpy is already good assembly.
 #
 #   git apply tools/perf/experiments/inline-short-copy.patch
 --- a/src/util.h
@@ -65,4 +66,4 @@
 +        memcpy(b->p + at, data, n);
      return 0;
  }
- 
+

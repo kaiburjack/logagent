@@ -1,25 +1,29 @@
 #!/usr/bin/perl
-# A container's log for the chaos drill: numbered JSON lines on stdout (and
-# stderr at ERATE), each instance of the container a run of its own, and a
-# ledger on the node -- /ledger/<run>, a hostPath -- that says how far every
-# run got. The ledger is what the check compares Elasticsearch with: it
-# outlives the pod, the container's log files and the agent.
+# Log generator for the chaos drill. It writes numbered JSON lines to stdout
+# (and to stderr at ERATE). Each instance of the container is a separate run.
+# It also keeps a ledger on the node (/ledger/<run>, a hostPath) that records
+# how far each run got. The check compares Elasticsearch with the ledger,
+# because the ledger outlives the pod, the container's log files and the
+# agent.
 #
-#   RATE=100 ERATE=5      stdout and stderr lines a second
-#   LIFE_LO/LIFE_HI=s     end after a life in [LO, HI] seconds: exit 3 after
-#                         the last line, a SIGKILL of the generator, or a last
-#                         line with no newline and exit 4 -- the three ways a
-#                         container dies mid-flight
-#   TOTAL=n               end after n stdout lines, exit 0 (a Job's pod)
-#   LONG_EVERY=500        every so many lines is 40000 bytes, which the
-#                         runtime writes as three partial (P) records
+#   RATE=100 ERATE=5      stdout and stderr lines per second
+#   LIFE_LO/LIFE_HI=s     end after a lifetime in [LO, HI] seconds, in one of
+#                         the three ways a container dies mid-flight: exit 3
+#                         after the last line, a SIGKILL of the generator, or
+#                         a last line without a newline and exit 4
+#   TOTAL=n               end after n stdout lines with exit 0 (for a Job's
+#                         pod)
+#   LONG_EVERY=500        one line in LONG_EVERY is 40000 bytes long. The
+#                         runtime writes it as three partial (P) records.
 #
-# The ledger line is "<run> <state> <last seq> <unix time>", rewritten every
-# second and at the end: state "run" while it lives (a lower bound, for a run
-# killed from outside), "end" after a stop, "crash", "kill" or "partial"
-# after a planned death. A file named STOP in the ledger directory ends the
-# writing but not the container, whose log files the check then reads. Without Time::HiRes (perl-base has none) the pace is a
-# tenth of the rate every tenth of a second, re-counted each second.
+# The ledger line is "<run> <state> <last seq> <unix time>". It is rewritten
+# every second and at the end. The state is "run" while the generator runs
+# (the seq is then a lower bound, for a run killed from outside), "end" after
+# a stop, and "crash", "kill" or "partial" after a planned death. A file named
+# STOP in the ledger directory stops the writing but not the container, so
+# that the check can read its log files. perl-base has no Time::HiRes, so the
+# generator writes a tenth of the rate every tenth of a second and starts the
+# count again each second.
 use strict;
 use warnings;
 use POSIX ();
@@ -34,9 +38,10 @@ my $dir   = $ENV{LEDGER} // '/ledger';
 my $pod   = $ENV{POD_NAME} // $ENV{HOSTNAME} // 'pod';
 my $ctr   = $ENV{CONTAINER} // 'gen';
 
-# As PID 1 a process ignores the signals it has no handler for, SIGKILL from
-# inside the namespace included: the generator is a child, and this parent
-# passes SIGTERM on and leaves the way the child ended.
+# As PID 1, a process ignores every signal it has no handler for, including
+# SIGKILL sent from inside the namespace. So the generator runs as a child.
+# The parent forwards SIGTERM to the child and exits the same way the child
+# ended.
 if ($$ == 1) {
     my $child = fork();
     die "fork: $!" unless defined $child;

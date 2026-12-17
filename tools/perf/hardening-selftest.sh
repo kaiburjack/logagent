@@ -1,7 +1,8 @@
 #!/bin/sh
-# scripts/hardening-check.sh, shown a binary of each kind it has a line for:
-# one linked the way it asks, and one for each thing it refuses or reports,
-# linked that way on purpose. Run in the builder:
+# Tests scripts/hardening-check.sh with a binary for each line of its
+# report. One binary is linked the way the check requires. Each other binary
+# is linked on purpose so that it lacks one thing the check rejects or
+# reports. Run in the builder:
 #
 #   scripts/devpod.sh run 'cd /work && sh tools/perf/hardening-selftest.sh'
 set -u
@@ -35,6 +36,8 @@ int main(int argc, char **argv)
 C
 
 # expect NAME 'LINE PATTERN' EXIT COMPILER...
+# Builds p.c with COMPILER... as NAME, and checks that hardening-check.sh
+# exits with EXIT and prints a line that matches LINE PATTERN.
 expect() {
     name=$1 want=$2 status=$3
     shift 3
@@ -77,7 +80,7 @@ expect aarch64-plain '^  off +return addresses signed' 0 "$@"
 expect aarch64-pac '^  (on|few) +return addresses signed' 0 "$@" -mbranch-protection=pac-ret
 expect aarch64-bti '^  on +branch targets marked' 0 "$@" -mbranch-protection=standard -Wl,-z,force-bti
 
-# The machine's own compiler and libc: a binary a loader loads.
+# Dynamically linked binaries, built with the machine's own compiler and libc.
 set -- "$clang" -O2 -fuse-ld=lld -pie -fPIE
 expect dynamic '^  ok +every symbol bound at start' 0 "$@" -Wl,-z,relro,-z,now
 expect dynamic-lazy '^  FAIL +every symbol bound at start' 1 "$@" -Wl,-z,relro,-z,lazy

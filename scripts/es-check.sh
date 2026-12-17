@@ -1,31 +1,31 @@
 #!/bin/sh
-# End-to-end check of the Elasticsearch sink against a real Elasticsearch.
+# Tests the Elasticsearch sink end to end against a real Elasticsearch.
 #
-# Builds a synthetic pod-log tree, runs the real binary against it with an
-# elasticsearch sink, then searches the server and asserts that what comes
-# back is what went in -- the documents, the ECS field names, and the types
-# Elastic's own index template gave them.
+# Builds a synthetic pod log tree and runs the real binary on it with an
+# elasticsearch sink. Then it searches the server and checks that it returns
+# what was sent: the documents, the ECS field names, and the field types that
+# Elastic's own index template assigned.
 #
-# A stub server would prove the agent sends *something*. Only a real
-# Elasticsearch proves the bulk framing, the index-template match and the ECS
-# spellings are right, because those are exactly the things a stub would get
-# wrong in the same way the agent does. Three of them were not obvious and are
-# checked by name below:
+# A stub server only shows that the agent sends something. A real
+# Elasticsearch is needed to show that the bulk framing, the index template
+# match and the ECS field names are right. A stub would likely get these wrong
+# in the same way as the agent. Three of these points are not obvious, and
+# the checks below test them by name:
 #
-#   - the agent's timestamps carry nine fractional digits, and @timestamp is
-#     mapped as a `date`, which stores milliseconds;
-#   - `filter_path` has to leave one item per document in the response, in
-#     order, or the sink cannot settle records individually;
+#   - The agent's timestamps have nine fractional digits, and @timestamp is
+#     mapped as a `date`, which stores milliseconds.
+#   - `filter_path` must leave one item per document in the response, in
+#     order. Otherwise the sink cannot acknowledge each record separately.
 #   - `logs-<dataset>-<namespace>` matches Elastic's built-in `logs-*-*`
-#     template, which makes a *data stream* -- and a data stream takes only
-#     the `create` action the sink sends.
+#     template, which creates a data stream. A data stream accepts only the
+#     `create` action, which is the action the sink sends.
 #
 #   scripts/devpod.sh run scripts/es-check.sh
 #
-# ES overrides the endpoint; the default is the dev instance in
-# deploy/dev/elasticsearch.yaml. Note the short service name: it resolves
-# through the pod's search domains, so it works whatever the cluster's DNS
-# domain is.
+# ES overrides the endpoint. The default is the dev instance in
+# deploy/dev/elasticsearch.yaml. The default uses the short service name,
+# which resolves through the pod's search domains. So it works with any
+# cluster DNS domain.
 set -e
 
 ES=${ES:-http://elasticsearch.es-dev:9200}
@@ -46,8 +46,8 @@ check() {
         fails=$((fails + 1))
     fi
 }
-# Fixed-string has() cannot express "nine digits", and that is exactly what
-# the timestamp assertion below is about.
+# Like has(), but with an extended regex. The timestamp check below needs to
+# match "nine digits", which a fixed string cannot express.
 has_re() {
     if printf '%s' "$2" | grep -qE -- "$3"; then
         echo "  ok   $1"
@@ -76,8 +76,8 @@ hasnt() {
 
 cleanup() {
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
-    # The data stream is named after this run's pid, so it is this run's to
-    # remove; leaving them behind fills a 5Gi volume over a few dozen checks.
+    # The data stream name contains this run's pid, so this run removes it.
+    # Left behind, these streams fill a 5Gi volume after a few dozen runs.
     curl -s -XDELETE "$ES/_data_stream/$INDEX" >/dev/null 2>&1
     rm -rf "$ROOT"
 }
@@ -106,8 +106,8 @@ sinks:
   - name: es
     type: elasticsearch
     url: $ES
-    # gzip against the real thing: a server with http.compression off refuses
-    # this, and a stub would accept anything.
+    # Test gzip against a real server. A server with http.compression off
+    # rejects it, while a stub would accept anything.
     compression: gzip
     index: "logs-k8s-%{namespace}"
     batch_timeout: 200ms
@@ -118,9 +118,9 @@ telemetry:
   listen: $ADDR
 YAML
 
-# A plain line; a JSON line whose fields are lifted; an access log, which has
-# to arrive in ECS's http.* rather than as prose; and a stack trace that has to
-# arrive as one document rather than four.
+# A plain line, a JSON line whose fields are extracted, an access log that
+# must arrive as ECS http.* fields and not as plain text, and a stack trace
+# that must arrive as one document, not four.
 {
     printf '%s stdout F plain line one\n' "$(ts)"
     printf '%s stdout F {"level":"error","msg":"disk full","disk":"/dev/sda","pct":97,"tenant":"acme"}\n' "$(ts)"
@@ -143,7 +143,7 @@ NODE_NAME=check-node "$BIN" -c "$ROOT/config.yaml" -p "$ROOT/positions" -l debug
     2> "$ROOT/agent.log" &
 pid=$!
 
-# Wait for every document to be acknowledged item by item, not merely queued.
+# Wait until every document is acknowledged item by item, not just queued.
 sent=0
 i=0
 while [ "$i" -lt 200 ]; do
@@ -166,7 +166,7 @@ errors=$(curl -s "http://$ADDR/metrics" |
     sed -n 's/^logagent_sink_errors_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p')
 dropped=$(curl -s "http://$ADDR/metrics" |
     sed -n 's/^logagent_sink_dropped_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p' |
-    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check wants the sum
+    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check uses the sum
 rejected=$(curl -s "http://$ADDR/metrics" |
     sed -n 's/^logagent_es_items_rejected_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p')
 check "no bulk errors" "$errors" "0"
@@ -181,16 +181,17 @@ pid=
 
 # --- read it back ----------------------------------------------------------
 
-# The index name matched Elastic's built-in template, so what exists now is a
-# data stream. That is what makes the `create` action the sink sends the only
-# one that would have worked.
+# The index name matched Elastic's built-in template, so a data stream was
+# created. A data stream accepts only the `create` action, which is the one
+# the sink sends.
 stream=$(curl -s "$ES/_data_stream/$INDEX?filter_path=data_streams.template" 2>/dev/null)
 has "the built-in logs template claimed it" "$stream" '"template":"logs"'
 
-# A document is searchable a refresh after it is indexed -- a second, by
-# default -- and the six do not all become visible at the same instant. So
-# this waits for the count it expects rather than for the first hit to appear,
-# which is a race that shows up as five documents about one run in ten.
+# A document becomes searchable after the next refresh, which is one second
+# by default. The six documents do not all become visible at the same time.
+# So this loop waits for the expected count, not for the first hit. Waiting
+# for the first hit is a race, and about one run in ten would see only five
+# documents.
 i=0
 while [ "$i" -lt 100 ]; do
     total=$(curl -s "$ES/$INDEX/_count" 2>/dev/null |
@@ -223,8 +224,8 @@ has "ecs names it twice, as ecs does" "$parsed" '"container.name": "api"'
 has "ecs names the node"            "$parsed" '"host.name": "check-node"'
 has "the stream is recorded"        "$parsed" '"stream": "stderr"'
 
-# The JSON line: the message is lifted out, the rest goes under labels as
-# strings, and the severity becomes ECS's lower-case log.level.
+# The JSON line: the message is extracted, the other fields go under labels
+# as strings, and the severity becomes ECS's lower-case log.level.
 has "json message was lifted"       "$parsed" '"message": "disk full"'
 has "json field became a label"     "$parsed" '"labels.disk": "/dev/sda"'
 has "a lifted number is a string"   "$parsed" '"labels.pct": "97"'
@@ -244,17 +245,17 @@ hasnt "and is not said twice"       "$parsed" '"labels.method"'
 
 # The stack trace: one document, four lines.
 has "stack trace joined"            "$parsed" 'at com.example.Main.main'
-# The count, not a flag: four physical lines became one document, and that
-# number is the part somebody asks about.
+# The document records the number of joined lines, not just a flag. Four
+# lines became one document, and users want to know that number.
 has "the join count is recorded"    "$parsed" '"log.joined_lines": "4"'
 
-# --- and the types, which are the half a stub could never check -------------
+# --- the field types, which a stub cannot check ----------------------------
 
-# Nobody wrote this mapping: the index name matched Elastic's built-in
-# `logs-*-*` template, and its ecs@mappings component typed every one of these.
-# That is the whole argument for naming indices logs-<dataset>-<namespace>
-# instead of shipping a template of our own, so it is worth checking that it
-# is still true rather than assuming it.
+# This mapping is not written by hand. The index name matched Elastic's
+# built-in `logs-*-*` template, and its ecs@mappings component set all of
+# these types. This is the main reason to name indices
+# logs-<dataset>-<namespace> instead of shipping our own template. So the
+# script checks that it still works instead of assuming it.
 curl -s "$ES/$INDEX/_mapping" > "$ROOT/mapping.json" 2>/dev/null
 MAP_FILE="$ROOT/mapping.json" python3 - <<'PY' > "$ROOT/types"
 import json, os
@@ -276,22 +277,22 @@ has "client.ip really is an ip"     "$types" "TYPE client.ip ip"
 has "a lifted field is a keyword"   "$types" "TYPE labels.pct keyword"
 has "the status is a long"          "$types" "TYPE http.response.status_code long"
 has "the latency is a long"         "$types" "TYPE event.duration long"
-# Two types a hand-written template would not have reached for, and the reason
-# the built-in is better than one: match_only_text indexes a log line for
-# search without the positions it will never need, and wildcard is built for
-# the leading-star queries people run against a URL.
+# Two types that a hand-written template would likely not use. They are why
+# the built-in template is better. match_only_text indexes a log line for
+# search without storing term positions, which log search does not need.
+# wildcard is designed for the leading-star queries people run on a URL.
 has "message is match_only_text"    "$types" "TYPE message match_only_text"
 has "the url is a wildcard"         "$types" "TYPE url.original wildcard"
 
-# The agent writes nine fractional digits and the field is a date, which
-# stores milliseconds. If Elasticsearch had refused that, nothing above would
-# have been indexed at all -- so this asserts the value survived, not merely
-# that the document did.
+# The agent writes nine fractional digits, and the field is a date, which
+# stores milliseconds. If Elasticsearch rejected that, no document above
+# would have been indexed. This check goes further and makes sure the stored
+# value still has all nine digits.
 has_re "nanosecond timestamps are kept" "$parsed" \
        '"@timestamp": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z"'
 
-# A range query over the status: the reason for typing it at all. Text would
-# have answered this wrongly rather than not at all.
+# A range query on the status code. This is why the field must be numeric.
+# As text, the query would return a wrong result instead of failing.
 n5xx=$(curl -s -XPOST "$ES/$INDEX/_search?filter_path=hits.total.value" \
     -H 'Content-Type: application/json' \
     -d '{"query":{"range":{"http.response.status_code":{"gte":500}}}}' 2>/dev/null |

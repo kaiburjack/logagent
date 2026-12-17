@@ -20,18 +20,21 @@ defaults:
   run:
     shell: bash --noprofile --norc -euo pipefail {0}
 
-# What a pull request has no time for: each fuzz target for minutes instead
-# of CI's ten seconds, from a corpus that grows night after night; the
-# integration suite under the sanitizers several times over, for what only
-# shows up now and then; Trivy over the tree; and Grype over the libraries
-# compiled into the binary. The C jobs run in the toolchain image, as in CI
-# (ci.yml); scheduled and manual runs run on main and save their caches.
+# Runs the checks that take too long for a pull request:
+#   - each fuzz target for minutes instead of CI's ten seconds, from a corpus
+#     that grows every night.
+#   - the integration suite under the sanitizers three times, to catch
+#     failures that only show up now and then.
+#   - Trivy over the tree.
+#   - Grype over the libraries compiled into the binary.
+# The C jobs run in the toolchain image, as in CI (ci.yml). Scheduled and
+# manual runs run on main and save their caches.
 #
-# The fuzz corpus is one cache entry, fuzz-corpus-<run>, which CI's fuzz job
-# reads too: each target's job starts from the newest one, fuzzes, and cuts
-# its part down to what adds coverage (make fuzz-merge); the corpus job puts
-# the parts back together and saves the next entry. A target whose job failed
-# keeps its part of the last one.
+# The fuzz corpus is one cache entry, fuzz-corpus-<run>. CI's fuzz job also
+# reads it. Each target's job starts from the newest entry, fuzzes, and then
+# reduces its part to the inputs that add coverage (make fuzz-merge). The
+# corpus job combines the parts and saves the next entry. If a target's job
+# failed, that target keeps its part of the previous entry.
 
 jobs:
   toolchain:
@@ -39,7 +42,7 @@ jobs:
     uses: ./.github/workflows/toolchain.yml
     permissions:
       contents: read
-      packages: write # declared by toolchain.yml's build job; without `publish` it never pushes
+      packages: write # for toolchain.yml's build job. It never pushes without `publish`.
 
   fuzz-targets:
     name: List fuzz targets
@@ -53,8 +56,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # tests/fuzz/fuzz_<target>.c, as the Makefile's FUZZ_SRC (fuzz_sink.c
-      # is shared code, not a target).
+      # Lists tests/fuzz/fuzz_<target>.c, like the Makefile's FUZZ_SRC.
+      # fuzz_sink.c is shared code, not a target.
       - name: Every tests/fuzz/fuzz_*.c
         id: list
         run: |
@@ -89,7 +92,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The last night's corpus (see the header); saved by the corpus job.
+      # Restores the previous night's corpus (see the header). The corpus job
+      # saves the new one.
       - uses: ./.github/actions/cache
         with:
           path: tests/fuzz/corpus
@@ -108,8 +112,9 @@ jobs:
           path: tests/fuzz/corpus/${{ matrix.target }}
           if-no-files-found: ignore
           retention-days: 1
-      # A find is a corpus entry that reproduces it: commit it to
-      # tests/fuzz/regressions/<target>/ with the fix (Makefile, "fuzz").
+      # Each finding is saved as an input that reproduces it. Commit that
+      # input to tests/fuzz/regressions/<target>/ together with the fix (see
+      # "fuzz" in the Makefile).
       - name: Upload what a crash left
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -123,8 +128,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # The corpus for the next night and for CI: the last one, with each part a
-  # target's job minimized in place of the old one.
+  # Saves the corpus for the next night and for CI. It is the previous corpus,
+  # with each target's part replaced by the part that its job minimized.
   corpus:
     name: Save the fuzz corpus
     needs: [fuzz-targets, fuzz]
@@ -212,8 +217,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/pins
         id: pins
-      # The vulnerability database, one entry a day, shared with CI's image
-      # scan (ci.yml); this job usually runs first and saves the day's.
+      # The vulnerability database is one cache entry per day, shared with
+      # CI's image scan (ci.yml). This job usually runs first and saves the
+      # entry for the day.
       - name: Trivy DB cache key (one per day)
         id: trivy-day
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
@@ -223,21 +229,22 @@ jobs:
           key: trivy-db-${{ runner.arch }}-${{ steps.trivy-day.outputs.day }}
           restore-prefix: trivy-db-${{ runner.arch }}-
           save: "true"
-      # trivy.yaml scopes the scan to what ships and fails on HIGH and
-      # CRITICAL (vulnerabilities with a fix available).
+      # trivy.yaml limits the scan to the files that ship. The scan fails on
+      # HIGH and CRITICAL vulnerabilities that have a fix available.
       - name: Filesystem
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          cache: false # the cache above
+          cache: false # uses the cache above
           version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
           severity: HIGH,CRITICAL
 
-  # What is known against the libraries compiled into the binary, by version
-  # (scripts/grype.sh vendored). Nightly because the answer changes when the
-  # database does, not when the tree does; CI asks when the tree does.
+  # Checks the libraries compiled into the binary for known vulnerabilities,
+  # by version (scripts/grype.sh vendored). This runs nightly because the
+  # result changes when the database changes, not only when the tree changes.
+  # CI runs the same check when the tree changes.
   grype:
     name: Grype (vendored libraries)
     runs-on: ubuntu-26.04

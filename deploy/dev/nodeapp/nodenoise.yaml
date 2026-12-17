@@ -1,5 +1,5 @@
-# The Node.js polyglot demo: named by no LogConfig anywhere, the cluster
-# default's auto is expected to make what it can of each container's voices.
+# The Node.js polyglot demo. No LogConfig names it, so the cluster default's
+# auto format detection has to parse each container's logs as well as it can.
 #
 #   podman build -t localhost/nodenoise:dev deploy/dev/nodeapp
 #   podman save --format docker-archive localhost/nodenoise:dev | \

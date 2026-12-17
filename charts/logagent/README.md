@@ -166,94 +166,94 @@ Kubernetes: `>=1.30.0-0`
 |-----|------|---------|-------------|
 | affinity | object | `{}` | Affinity |
 | commonLabels | object | `{}` | Labels added to every object and pod (never to a selector) |
-| config | object | one stdout sink, every container routed to it | The agent's configuration file, `config.yaml` (docs/config.md in the repository), rendered into a ConfigMap in the YAML subset the agent reads. Every key has a working default, so this only has to name what differs: the sinks and the routes, as a rule. The agent refuses unknown keys at startup, with the line. The chart sets `checkpoint.path` (on the `hostPaths.positions` volume), `telemetry.listen` (from `telemetry.port`) and, with `controlPlane.enabled`, `enrich.kubernetes.source` and `enrich.kubernetes.control_plane.endpoint`/`token_file`, and refuses them here; `control_plane` belongs under `controlPlane.config`. `input.pods_dir` must be below `hostPaths.logs`. Credentials do not belong here: mount a Secret with `extraVolumes`/`extraVolumeMounts` and name the file (`password_file`, `api_key_file`, `header_file`). |
+| config | object | one stdout sink, every container routed to it | The agent's configuration file, `config.yaml` (see docs/config.md in the repository). The chart renders it into a ConfigMap in the YAML subset the agent reads. Every key has a working default, so set only what differs, usually the sinks and the routes. The agent rejects unknown keys at startup and reports the line. The chart sets these keys itself and rejects them here: `checkpoint.path` (on the `hostPaths.positions` volume), `telemetry.listen` (from `telemetry.port`), and `enrich.kubernetes.source` and `enrich.kubernetes.control_plane` (set with `controlPlane.enabled`). It also rejects `control_plane`, which belongs under `controlPlane.config`. `input.pods_dir` must be below `hostPaths.logs` or an `extraVolumeMounts` path. Do not put credentials here. Mount a Secret with `extraVolumes` and `extraVolumeMounts`, and give the file's path (`password_file`, `api_key_file`, `header_file`). |
 | controlPlane.affinity | object | `{}` | Affinity (default: replicas prefer different nodes) |
-| controlPlane.config | object | the agent's defaults, `info` logging | The control plane's `config.yaml`. Only `enrich.kubernetes` and `control_plane` are read in this role. The chart sets `control_plane.listen`, `token_file`, `agent_config` (this release's agent ConfigMap) and `overrides.configmap`/`key`, and `telemetry.listen`, and refuses them here. Size the memory request from `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped reading can cost. |
-| controlPlane.enabled | bool | `false` | Run the control plane: one cluster-wide pod watch, streamed to each agent as its node's slice, so the agents need no RBAC and mount no token; also LogConfigs and the overrides. See the chart README. |
+| controlPlane.config | object | the agent's defaults, `info` logging | The control plane's `config.yaml`. The control plane is configured mainly by `enrich.kubernetes` and `control_plane`. Agent sections such as `sinks` and `routes` have no effect in this role. The chart sets these keys itself and rejects them here: `control_plane.listen`, `control_plane.token_file`, `control_plane.agent_config.configmap`/`key` (this release's agent ConfigMap), `control_plane.overrides.configmap`/`key` and `telemetry.listen`. Size the memory request from `max_subscribers` × `subscriber_buffer`, which is the most memory the control plane uses when agents stop reading. |
+| controlPlane.enabled | bool | `false` | Run the control plane. It watches all pods in the cluster and sends each agent the pods of its node, so the agents need no RBAC and mount no token. It also sends the rules from LogConfigs and the overrides. See the chart README. |
 | controlPlane.extraArgs | list | `[]` | Extra command-line arguments |
 | controlPlane.extraEnv | list | `[]` | Extra environment variables |
 | controlPlane.extraVolumeMounts | list | `[]` | Extra volume mounts |
 | controlPlane.extraVolumes | list | `[]` | Extra volumes |
-| controlPlane.livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"periodSeconds":10}` | Liveness probe. /healthz fails only past `control_plane.restart_when_stale` (off by default); six failures in a row before a restart. |
-| controlPlane.networkPolicy.enabled | bool | `false` | An ingress NetworkPolicy for the control plane: the fan-out from this release's agents only, telemetry from `metricsFrom`. Needs a CNI that enforces policies statefully (Calico, Cilium, GKE Dataplane V2): where replies to the pod's own connections are judged by these ingress rules, as on kind in a Podman machine VM, the control plane loses the apiserver. |
-| controlPlane.networkPolicy.metricsFrom | list | `[]` | Peers allowed to scrape telemetry (NetworkPolicy `from` entries); empty: any. The chart's test pod is always allowed. |
+| controlPlane.livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"periodSeconds":10}` | Liveness probe. /healthz fails only when the control plane has not reached the apiserver for `control_plane.restart_when_stale` (off by default). Six failures in a row cause a restart. |
+| controlPlane.networkPolicy.enabled | bool | `false` | Create an ingress NetworkPolicy for the control plane. It allows the fan-out port only from this release's agents, and telemetry only from `metricsFrom`. It needs a CNI that enforces policies statefully (Calico, Cilium, GKE Dataplane V2). If the CNI applies these ingress rules to the replies on the pod's own connections, as on kind in a Podman machine VM, the control plane loses its connection to the apiserver. |
+| controlPlane.networkPolicy.metricsFrom | list | `[]` | Peers allowed to scrape telemetry, as NetworkPolicy `from` entries. Empty allows any peer. The chart's test pod is always allowed. |
 | controlPlane.nodeSelector | object | `{}` | Node selector |
 | controlPlane.podAnnotations | object | `{}` | Annotations of the control plane pods |
-| controlPlane.podDisruptionBudget.enabled | bool | `true` | Keep a replica through voluntary disruptions (only with more than one replica) |
+| controlPlane.podDisruptionBudget.enabled | bool | `true` | Keep a replica up during voluntary disruptions (only with more than one replica) |
 | controlPlane.podDisruptionBudget.minAvailable | int | `1` | Replicas that must stay up |
 | controlPlane.podLabels | object | `{}` | Labels of the control plane pods |
-| controlPlane.podSecurityContext | object | `{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}` | The control plane pods' security context: nothing here needs the host or root; fsGroup lets the non-root uid read its projected token |
-| controlPlane.ports.fanout | int | `9551` | Where agents subscribe |
+| controlPlane.podSecurityContext | object | `{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}` | The control plane pods' security context. The control plane needs neither the host nor root. fsGroup lets the non-root user read its projected token. |
+| controlPlane.ports.fanout | int | `9551` | Port the agents subscribe on |
 | controlPlane.ports.telemetry | int | `9550` | Telemetry: `/metrics`, `/healthz`, `/readyz` |
 | controlPlane.priorityClassName | string | `""` | Priority class of the control plane pods |
 | controlPlane.readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":5}` | Readiness probe |
-| controlPlane.replicas | int | `2` | Replicas. Two keep the fleet subscribed through a rolling restart; they do not coordinate and need no leader. |
-| controlPlane.resources | object | `{"limits":{"cpu":"2"},"requests":{"cpu":"100m","memory":"64Mi"}}` | Resources. As the agent's, no memory limit. |
+| controlPlane.replicas | int | `2` | Replicas. Two keep the agents subscribed during a rolling restart. The replicas do not coordinate and need no leader. |
+| controlPlane.resources | object | `{"limits":{"cpu":"2"},"requests":{"cpu":"100m","memory":"64Mi"}}` | Resources. Like the agent, the control plane has no memory limit. |
 | controlPlane.revisionHistoryLimit | int | `10` | Old ReplicaSets kept for `kubectl rollout undo` |
 | controlPlane.securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"privileged":false,"readOnlyRootFilesystem":true}` | The control plane container's security context |
 | controlPlane.service.annotations | object | `{}` | Annotations of the control plane's Service |
-| controlPlane.serviceAccount.annotations | object | `{}` | Its annotations |
+| controlPlane.serviceAccount.annotations | object | `{}` | The ServiceAccount's annotations |
 | controlPlane.serviceAccount.create | bool | `true` | Create the control plane's ServiceAccount |
-| controlPlane.serviceAccount.name | string | `""` | Its name (default: `<fullname>-control-plane`) |
-| controlPlane.startupProbe | object | `{"failureThreshold":60,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe. /readyz waits for the first list of the cluster and the overrides: a replica that answered before would tell every agent its node has no pods. |
+| controlPlane.serviceAccount.name | string | `""` | The ServiceAccount's name (default: `<fullname>-control-plane`) |
+| controlPlane.startupProbe | object | `{"failureThreshold":60,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe. /readyz fails until the control plane has the first list of the cluster and the overrides. A replica that served agents earlier would send every agent an empty pod list for its node. |
 | controlPlane.terminationGracePeriodSeconds | int | `30` | Grace period on shutdown |
-| controlPlane.token.existingSecret | string | `""` | An existing Secret holding the bearer token agents present. Default: the chart generates one into `<fullname>-control-plane-token` and keeps it across upgrades (`lookup`; tools that render with `helm template` get a new one on every render and should set this). Rotating it in place needs no restart: both sides read it again for each subscription. |
+| controlPlane.token.existingSecret | string | `""` | An existing Secret with the bearer token that agents send. By default, the chart generates a token into `<fullname>-control-plane-token` and keeps it across upgrades with `lookup`. Tools that render with `helm template` get a new token on every render and should set this. Rotating the token in place needs no restart, because both sides read it again for each subscription. |
 | controlPlane.token.key | string | `"token"` | The key of the token in `existingSecret` |
 | controlPlane.tolerations | list | `[]` | Tolerations |
 | controlPlane.topologySpreadConstraints | list | `[]` | Topology spread constraints |
-| criticalPodsQuota.create | bool | `true` | Outside `kube-system`, Kubernetes admits pods of `system-node-critical` and `system-cluster-critical` only into a namespace with a ResourceQuota that names the class. Create one for the classes this release uses. |
-| criticalPodsQuota.pods | int | `10000` | The quota's pod count: one agent per node (plus the control plane's replicas), so the ceiling on the cluster's size, not a budget |
+| criticalPodsQuota.create | bool | `true` | Create a ResourceQuota for the critical priority classes this release uses. Outside `kube-system`, Kubernetes admits pods of `system-node-critical` and `system-cluster-critical` only into a namespace with a ResourceQuota that names the class. |
+| criticalPodsQuota.pods | int | `10000` | The quota's pod limit. The release runs one agent per node, plus the control plane's replicas, so this is an upper bound on the number of nodes, not a budget. |
 | daemonSetAnnotations | object | `{}` | Annotations of the DaemonSet |
 | extraArgs | list | `[]` | Extra command-line arguments (docs/config.md, "Command-line overrides") |
 | extraEnv | list | `[]` | Extra environment variables of the agent container |
-| extraObjects | list | `[]` | Further objects to install with the release (maps or YAML strings, rendered with `tpl`): a Secret with a sink's credentials, an ExternalSecret, a NetworkPolicy of your own |
+| extraObjects | list | `[]` | Extra objects to install with the release, as maps or YAML strings rendered with `tpl`. For example a Secret with a sink's credentials, an ExternalSecret, or your own NetworkPolicy. |
 | extraVolumeMounts | list | `[]` | Extra volume mounts of the agent container |
-| extraVolumes | list | `[]` | Extra volumes of the agent pods (e.g. a Secret with a sink's credentials) |
+| extraVolumes | list | `[]` | Extra volumes of the agent pods (for example a Secret with a sink's credentials) |
 | fullnameOverride | string | `""` | Override the full resource name prefix |
-| grafanaDashboard.annotations | object | `{}` | Annotations, e.g. `grafana_folder` for the sidecar's folder |
+| grafanaDashboard.annotations | object | `{}` | Annotations, for example `grafana_folder` for the sidecar's folder |
 | grafanaDashboard.datasourceUid | string | `"prometheus"` | The uid of the Prometheus datasource the panels query (kube-prometheus-stack provisions `prometheus`) |
-| grafanaDashboard.enabled | bool | `false` | ConfigMaps with the agent's two Grafana dashboards (files/dashboards/: the detailed `logagent` and the one screen for operations, `logagent operations`), for Grafana's dashboard sidecar |
-| grafanaDashboard.labels | object | `{"grafana_dashboard":"1"}` | Labels the sidecar looks for |
-| hostPaths.logs | string | `"/var/log"` | Node directory holding the container logs, mounted read-only at the same path (`config.input.pods_dir` must be below it) |
-| hostPaths.positions | string | `""` | Node directory for the agent's read positions, which survive restarts and upgrades (default: `/var/lib/logagent/<namespace>-<fullname>`, so two releases on one node never share a position file) |
-| image.digest | string | `""` | Image digest (`sha256:...`, the one `cosign verify` reported). When set, the image is pulled as `repository@digest`, or `repository:tag@digest` with a `tag`: a chart upgrade alone then changes no pod. |
+| grafanaDashboard.enabled | bool | `false` | Create ConfigMaps with the agent's two Grafana dashboards from files/dashboards/, for Grafana's dashboard sidecar: the detailed `logagent` dashboard and the single-screen `logagent operations` dashboard |
+| grafanaDashboard.labels | object | `{"grafana_dashboard":"1"}` | Labels the sidecar selects ConfigMaps by |
+| hostPaths.logs | string | `"/var/log"` | Node directory with the container logs. It is mounted read-only at the same path. `config.input.pods_dir` must be below it. |
+| hostPaths.positions | string | `""` | Node directory for the agent's read positions, which survive restarts and upgrades. The default is `/var/lib/logagent/<namespace>-<fullname>`, so two releases on one node never share a position file. |
+| image.digest | string | `""` | Image digest (`sha256:...`, as reported by `cosign verify`). When set, the image is pulled as `repository@digest`, or as `repository:tag@digest` if `tag` is set. Then a chart upgrade alone does not change any pod. |
 | image.pullPolicy | string | `"IfNotPresent"` | Image pull policy |
 | image.repository | string | `"ghcr.io/kaiburjack/logagent"` | Image repository (the static musl build, `FROM scratch`) |
 | image.tag | string | `""` | Image tag (default: the chart's appVersion, unless `digest` is set) |
-| imagePullSecrets | list | `[]` | Image pull secrets, as `{name: ...}` entries (a bare name works too) |
-| livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"timeoutSeconds":5}` | Liveness probe. A minute of failures before a restart, each given five seconds: an agent catching up after a node boot can get a percent of a core (it requests 25m) while every other pod on the node starts, and a loop turn then takes seconds of wall time. Restarted for it, it would start its catch-up over and wait in CrashLoopBackOff, behind rotation the while. |
-| metrics.podAnnotations | bool | `true` | `prometheus.io/scrape`, `port` and `path` annotations on the pods, for a Prometheus that discovers pods by annotation |
+| imagePullSecrets | list | `[]` | Image pull secrets, as `{name: ...}` entries or as bare names |
+| livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"timeoutSeconds":5}` | Liveness probe. It allows a minute of failures before a restart, with a five-second timeout for each check. After a node boot, every pod on the node starts at the same time, and an agent that is catching up may get only a percent of a core (it requests 25m). One loop iteration can then take seconds. A restart would start the catch-up over and put the agent in CrashLoopBackOff, while the kubelet keeps rotating files away. |
+| metrics.podAnnotations | bool | `true` | Add `prometheus.io/scrape`, `port` and `path` annotations to the pods, for a Prometheus that discovers pods by annotation |
 | nameOverride | string | `""` | Override the chart name used in resource names |
-| namespaceOverride | string | `""` | Install into this namespace instead of the release's (for an umbrella chart) |
+| namespaceOverride | string | `""` | Install into this namespace instead of the release namespace (useful in an umbrella chart) |
 | nodeSelector | object | `{}` | Node selector |
 | podAnnotations | object | `{}` | Annotations of the agent pods |
 | podLabels | object | `{}` | Labels of the agent pods |
-| podSecurityContext | object | `{"runAsGroup":0,"runAsUser":0,"seccompProfile":{"type":"RuntimeDefault"}}` | The agent pods' security context. Root, because the kubelet writes `/var/log/pods` as root with mode 0640; everything else is off (see `securityContext`), and the agent sandboxes itself after startup (Landlock and seccomp; docs/config.md, "Sandbox"). |
-| priorityClassName | string | `"system-node-critical"` | The agents' priority class. A log agent should be the last pod a node under pressure evicts: the one that records why. |
-| prometheusRule.enabled | bool | `false` | Create a Prometheus Operator PrometheusRule with the agent's alerts (files/prometheus-rules.yaml): stale pod metadata, records dropped or late, a failing sink, a growing backlog, positions not written |
-| prometheusRule.labels | object | `{}` | Extra labels, e.g. the one your Prometheus selects rules by |
-| rbac.create | bool | `true` | Create the ClusterRole (pods: get, list, watch) and binding the agents need to ask the apiserver for pod metadata. Not created, and no token mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`. `config.enrich.kubernetes.namespaces: true` adds namespaces (list, watch) to it, or to the control plane's role with `controlPlane.enabled`. |
+| podSecurityContext | object | `{"runAsGroup":0,"runAsUser":0,"seccompProfile":{"type":"RuntimeDefault"}}` | The agent pods' security context. The agent runs as root, because the kubelet writes `/var/log/pods` as root with mode 0640. All other privileges are off (see `securityContext`), and the agent sandboxes itself after startup with Landlock and seccomp (docs/config.md, "Sandbox"). |
+| priorityClassName | string | `"system-node-critical"` | The agents' priority class. A node under pressure should evict the log agent last, because the agent records why the other pods were evicted. |
+| prometheusRule.enabled | bool | `false` | Create a Prometheus Operator PrometheusRule with the agent's alerts (files/prometheus-rules.yaml), for example for stale pod metadata, records dropped or late, a failing sink, a growing backlog, or positions not written |
+| prometheusRule.labels | object | `{}` | Extra labels, for example the label your Prometheus uses to select rules |
+| rbac.create | bool | `true` | Create the ClusterRole (pods: get, list, watch) and the binding that the agents need to read pod metadata from the apiserver. With `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`, the chart creates neither and mounts no token. `config.enrich.kubernetes.namespaces: true` adds namespaces (list, watch) to this role, or to the control plane's role with `controlPlane.enabled`. |
 | readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"},"timeoutSeconds":5}` | Readiness probe |
-| resources | object | `{"limits":{"cpu":"1"},"requests":{"cpu":"25m","memory":"48Mi"}}` | The agent's resources. No memory limit on purpose: the agent holds itself to fixed ceilings, and a limit would end the node's log collection mid-batch instead of showing a regression on the memory graphs. |
+| resources | object | `{"limits":{"cpu":"1"},"requests":{"cpu":"25m","memory":"48Mi"}}` | The agent's resources. There is no memory limit on purpose. The agent keeps its memory under fixed internal limits. A memory limit would stop the node's log collection in the middle of a batch. Without one, a memory regression shows on the memory graphs instead. |
 | revisionHistoryLimit | int | `10` | Old DaemonSet revisions kept for `kubectl rollout undo` |
-| rollOnConfigChange | bool | `true` | Roll the agents when `config` changes (`checksum/config`). The agent also reloads its file in place when the ConfigMap changes, sinks included, but refuses a reload that changes a setting it cannot apply without a restart (docs/config.md, "Reload"), so with this off such a change waits for the next restart. |
+| rollOnConfigChange | bool | `true` | Restart the agents when `config` changes (`checksum/config`). The agent also reloads its file in place when the ConfigMap changes, sinks included. But it refuses a reload that changes a setting that needs a restart (docs/config.md, "Reload"). With this off, such a change takes effect only at the next restart. |
 | securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"privileged":false,"readOnlyRootFilesystem":true}` | The agent container's security context |
-| service.annotations | object | `{}` | Its annotations |
-| service.enabled | bool | `true` | A headless Service over the agents' telemetry port, for `helm test` and the ServiceMonitor |
-| serviceAccount.annotations | object | `{}` | Its annotations |
+| service.annotations | object | `{}` | The Service's annotations |
+| service.enabled | bool | `true` | Create a headless Service for the agents' telemetry port, used by `helm test` and the ServiceMonitor |
+| serviceAccount.annotations | object | `{}` | The ServiceAccount's annotations |
 | serviceAccount.create | bool | `true` | Create the agents' ServiceAccount |
-| serviceAccount.name | string | `""` | Its name (default: the full name) |
-| serviceMonitor.enabled | bool | `false` | Create Prometheus Operator ServiceMonitors (the agents', and the control plane's with `controlPlane.enabled`). Needs `service.enabled`. |
+| serviceAccount.name | string | `""` | The ServiceAccount's name (default: the full name) |
+| serviceMonitor.enabled | bool | `false` | Create Prometheus Operator ServiceMonitors for the agents, and for the control plane with `controlPlane.enabled`. Requires `service.enabled`. |
 | serviceMonitor.interval | string | `"30s"` | Scrape interval |
-| serviceMonitor.labels | object | `{}` | Extra labels, e.g. the one your Prometheus selects ServiceMonitors by |
+| serviceMonitor.labels | object | `{}` | Extra labels, for example the label your Prometheus uses to select ServiceMonitors |
 | serviceMonitor.metricRelabelings | list | `[]` | Relabelings of the samples |
 | serviceMonitor.relabelings | list | `[]` | Relabelings of the targets |
 | serviceMonitor.scrapeTimeout | string | `"10s"` | Scrape timeout |
-| startupProbe | object | `{"failureThreshold":120,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe: every second until the first success, so Ready follows startup within a second instead of a probe period later. Two minutes: an agent is ready once it has waited for the first pod list (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its node, and one killed before that waits as long again on the next start. The chart refuses a probe shorter than the grace and thirty seconds. |
+| startupProbe | object | `{"failureThreshold":120,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe. It runs every second until the first success, so the pod becomes Ready within a second of startup, not a probe period later. It allows two minutes. An agent is ready after it has waited for the first pod list (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its node. An agent killed before that waits as long again on the next start. The chart rejects a probe shorter than the grace plus thirty seconds. |
 | telemetry.port | int | `9550` | Port of the telemetry listener: `/metrics`, `/healthz`, `/readyz` |
-| terminationGracePeriodSeconds | int | `30` | Grace period on shutdown. The agent drains its sinks for `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a grace period that is not at least ten seconds longer, which the last checkpoint and the exit need after the drain. |
-| test.image.pullPolicy | string | `"IfNotPresent"` | Its pull policy |
-| test.image.repository | string | `"docker.io/library/busybox"` | Image of the `helm test` pod (busybox's wget) |
-| test.image.tag | string | `"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"` | Its tag, with the digest (Dependabot updates both) |
-| tolerations | list | `[{"operator":"Exists"}]` | Tolerations: every node, tainted or not, has logs to collect |
-| updateStrategy | object | `{"rollingUpdate":{"maxUnavailable":1},"type":"RollingUpdate"}` | DaemonSet update strategy. `maxSurge` is refused: the new agent on a node waits for the old one to let go of the position file |
+| terminationGracePeriodSeconds | int | `30` | Grace period on shutdown. The agent first drains its sinks for up to `config.shutdown.drain_timeout` (default 5s). The chart rejects a grace period that is not at least ten seconds longer, because the last checkpoint and the exit need that time after the drain. |
+| test.image.pullPolicy | string | `"IfNotPresent"` | Pull policy of the test image |
+| test.image.repository | string | `"docker.io/library/busybox"` | Image of the `helm test` pod, which uses busybox's wget |
+| test.image.tag | string | `"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"` | Tag of the test image, with the digest (Dependabot updates both) |
+| tolerations | list | `[{"operator":"Exists"}]` | Tolerations. The agent tolerates every taint, because every node has logs to collect. |
+| updateStrategy | object | `{"rollingUpdate":{"maxUnavailable":1},"type":"RollingUpdate"}` | DaemonSet update strategy. The chart rejects `maxSurge`, because the new agent on a node waits until the old one releases the position file, and a surge removes the old agent only after the new one is ready. |

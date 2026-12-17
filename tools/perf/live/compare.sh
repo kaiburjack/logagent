@@ -1,12 +1,13 @@
 #!/bin/sh
-# logagent against another node agent doing the same work -- Fluent Bit in
-# deploy/dev/fluentbit-agent.yaml, or with OTHER=otel the OpenTelemetry
-# Collector in deploy/dev/otel-agent.yaml -- on every node over the same SECS
-# seconds: processor time from schedstat, wakeups, and resident and peak
-# memory, and the lines each read in the window.
+# Compares logagent with another node agent that does the same work, on every
+# node over the same SECS seconds. The other agent is Fluent Bit
+# (deploy/dev/fluentbit-agent.yaml), or with OTHER=otel the OpenTelemetry
+# Collector (deploy/dev/otel-agent.yaml). Reports processor time from
+# schedstat, wakeups, resident and peak memory, and the lines each agent read
+# in the window.
 #   sh tools/perf/live/compare.sh [secs]
 #   OTHER=otel sh tools/perf/live/compare.sh [secs]
-# Runs on the workstation; reads each kind node container's /proc through
+# Runs on the workstation. Reads each kind node container's /proc through
 # podman, and each agent's own counters through a port-forward.
 SECS=${1:-60}
 OTHER=${OTHER:-fluentbit}
@@ -21,15 +22,16 @@ NODES="logagent-control-plane logagent-worker logagent-worker2 logagent-worker3 
 W=$(mktemp -d)
 K="kubectl --context kind-logagent"
 
-# Summed over every thread: logagent has one, the others several, and a
-# process's own schedstat is its first thread's alone.
+# Sums over all threads. logagent has one thread and the others have several,
+# and /proc/<pid>/schedstat counts only the first thread.
 sample() { # node pid -> "sched vol rssKB hwmKB"
   [ -n "$2" ] || { echo "0 0 0 0"; return; }
   podman exec $1 sh -c "s=\$(cat /proc/$2/task/*/schedstat | awk '{s += \$1} END {printf \"%d\", s}'); v=\$(cat /proc/$2/task/*/status | awk '/^voluntary_ctxt_switches/{s += \$2} END {printf \"%d\", s}'); r=\$(awk '/^VmRSS/{print \$2}' /proc/$2/status); h=\$(awk '/^VmHWM/{print \$2}' /proc/$2/status); echo \$s \$v \$r \$h"
 }
 
-# Lines read, summed over every agent of a kind: logagent's own counter, and
-# the other's input count -- one port-forward per pod, in turn.
+# Sums the lines read by all agents of one kind: logagent's own counter, or
+# the other agent's input count. Uses one port-forward per pod, one pod at a
+# time.
 lines() { # kind -> total
   total=0
   if [ "$1" = logagent ]; then
@@ -44,8 +46,8 @@ lines() { # kind -> total
     pf=$!
     i=0
     until curl -s -o /dev/null localhost:19990$path || [ $i -gt 50 ]; do i=$((i + 1)); done
-    # The value is the field after the labels: Fluent Bit writes a timestamp
-    # after it, which the last field would be.
+    # The value is the field after the labels. Fluent Bit writes a timestamp
+    # after the value, so the last field would be the timestamp.
     n=$(curl -s localhost:19990$path | awk -v p="$pat" '$0 ~ p {sub(/^[^ ]*[}] /, ""); s += $1} END {printf "%d", s}')
     kill $pf 2>/dev/null; wait $pf 2>/dev/null
     total=$((total + ${n:-0}))

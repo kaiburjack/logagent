@@ -1,7 +1,7 @@
 #!/bin/sh
-# A short sustained-load run against the real Loki: does the sink keep up, does
-# memory stay flat, and does anything get dropped. Not the 24-hour soak from
-# the plan -- that is M6 -- just enough to catch a sink that leaks or stalls.
+# Runs a short sustained load against the real Loki. Checks that the sink
+# keeps up, that memory stays flat, and that nothing is dropped. It is not a
+# 24-hour soak test. It only catches a sink that leaks or stalls.
 set -e
 
 LOKI=${LOKI:-http://loki.loki-dev:3100}
@@ -28,9 +28,9 @@ telemetry:
   listen: $ADDR
 YAML
 
-# Timestamps have to be near now: Loki rejects anything more than a few
-# minutes into the future, and a fixed timestamp in the script would make this
-# pass today and fail tomorrow.
+# Timestamps must be close to the current time. Loki rejects entries that are
+# too old or more than a few minutes in the future, so a fixed timestamp would
+# make this script fail on a later day.
 now=$(date -u +%Y-%m-%dT%H:%M:%S)
 
 per=$((LINES / 4))
@@ -51,8 +51,10 @@ NODE_NAME=soak-node build/logagent -c "$ROOT/config.yaml" -p "$ROOT/positions" -
     2> "$ROOT/agent.log" &
 pid=$!
 
-# A series by family name and one required label pair, whatever other labels
-# it carries and in whatever order: every series wears the role label now.
+# get FAMILY{PAIR} prints the sum of all series of FAMILY that have the label
+# PAIR, regardless of their other labels and the label order. It prints
+# nothing if no series matches. An exact series name would not match,
+# because every series also has a role label.
 get() {
     fam=${1%%\{*}
     pair=$(printf '%s' "$1" | sed -n 's/^[^{]*{\(.*\)}$/\1/p')

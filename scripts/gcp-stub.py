@@ -1,45 +1,45 @@
 #!/usr/bin/env python3
-"""A local stand-in for what the agent's sinks talk to.
+"""A local stub for the endpoints the agent's sinks send to.
 
-Serves the GCE metadata facts and a token on the same port as an
-entries:write that always accepts, so a drill can push the Cloud Logging sink
-as hard as it likes without touching a billed API. It answers, counts and
-discards: the point is to measure what the agent spends encoding, not what
-Google does with the result.
+Serves the GCE metadata values and a token on the same port as an
+entries:write that always accepts. So a drill can load the Cloud Logging sink
+as much as it wants without calling a billed API. The stub responds, counts
+and discards the request, because the drill measures the agent's encoding
+cost, not what Google does with the data.
 
-The same for the other three: a Loki push is answered 204, an Elasticsearch
-_bulk with "errors": false, an OTLP export with an empty 200 -- each what its
-sink takes for "all of it arrived".
+The stub also serves the other three sinks. A Loki push gets 204, an
+Elasticsearch _bulk gets "errors": false, and an OTLP export gets an empty
+200. For each sink, that response means every record was accepted.
 
     python3 scripts/gcp-stub.py 19701 &
     python3 scripts/gcp-stub.py 19701 cert.pem key.pem &
     DELAY_MS=50 python3 scripts/gcp-stub.py 19701 &
 
-DELAY_MS is how long entries:write takes to answer, which is what decides how
-fast a sink with one request in flight can go: the real endpoint is a network
-and a service away, and this one is neither.
+DELAY_MS delays the response to every write. The delay limits how fast a sink
+with one request in flight can send. The real endpoint is across a network
+and behind a service, but this stub is local and responds at once.
 
     OUTAGE=5:20 python3 scripts/gcp-stub.py 19701 &
 
-OUTAGE is an outage: from five seconds after the first write, and for twenty,
-every write is answered 503. The requests are served on threads, so a sink
-that keeps several in flight has them answered side by side.
+OUTAGE simulates an outage. In this example, every write gets 503, starting
+five seconds after the first write and lasting twenty seconds. Each request
+runs on its own thread, so a sink with several requests in flight gets
+responses in parallel.
 
-With a certificate and its key, entries:write is also served over TLS on the
-port above -- 19702 here -- which is how the sink reaches the real one: the
-metadata server stays in the clear, as it is on a node.
+With a certificate and its key, the stub also serves over TLS on the next
+port (19702 here). The sink sends entries:write there, over TLS as in
+production. The metadata server stays on plain HTTP, as it is on a node.
 
     KEEP=/tmp/bodies python3 scripts/gcp-stub.py 19701 &
 
-KEEP is a directory the first eight request bodies are written to, as they
-arrived, for looking at what a sink sends -- or for measuring something on
-exactly that. KEEP_FROM=N keeps the eight from the Nth on instead, which are
-the batches of a sink that has settled into its stride rather than the first
-few of a start.
+KEEP is a directory. The stub writes the first eight request bodies there,
+unchanged, so that you can inspect what a sink sends or run measurements on
+exactly those bodies. KEEP_FROM=N keeps the eight bodies starting at the Nth
+instead. Those are batches from a sink in steady state, not the first
+batches after startup.
 
-The token is a fake string. Nothing here validates anything, because nothing
-here is a security boundary -- it listens on loopback and exists for the
-length of a benchmark.
+The token is a fake string. The stub validates nothing, because it is not a
+security boundary. It listens on loopback and runs only for one benchmark.
 """
 import os
 import sys
@@ -65,10 +65,11 @@ TOKEN = b'{"access_token":"drill-token","expires_in":3600,"token_type":"Bearer"}
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive, like the real endpoints
-    # A response here is two writes, the headers and then the body. Left to
-    # Nagle the second waits for the first to be acknowledged, and the agent,
-    # with nothing to send, acknowledges after forty milliseconds: every
-    # request would take that long, and a drill would be timing this stub.
+    # A response is two writes, the headers and then the body. With Nagle's
+    # algorithm, the second write waits until the first is acknowledged. The
+    # agent has nothing to send back, so it acknowledges only after forty
+    # milliseconds. Every request would then take that long, and the drill
+    # would measure this stub instead of the agent.
     disable_nagle_algorithm = True
 
     def _send(self, code, body, ctype="text/plain"):
@@ -90,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         keep = KEEP and KEEP_FROM <= self.server.entries < KEEP_FROM + 8
         body = []
-        while n > 0:  # read, and drop unless it is one to keep
+        while n > 0:  # read the body, and discard it unless KEEP wants it
             chunk = self.rfile.read(min(n, 65536))
             n -= len(chunk)
             if keep:

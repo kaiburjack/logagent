@@ -1,28 +1,33 @@
 name: CodeQL
 
-# The workflows, with CodeQL's actions queries (beside zizmor in lint.yml).
+# Scans the workflows with CodeQL's actions queries, in addition to zizmor in
+# lint.yml.
 #
-# Not the C sources: CodeQL cannot read them. Its C/C++ extractor (2.27.6,
-# the bundle of the codeql-action pinned below) maps no -std=c2y, so it
-# parses the tree as C17 and fails on bool, constexpr and [[nodiscard]];
-# given -std=c23 it parses C23 but rejects constexpr objects, which src/util.h
-# and most other headers declare. The smallest case, which clang -std=c23
-# compiles, fails extraction with `expected a ";"` at line 1:
+# CodeQL does not scan the C sources, because it cannot parse them. Its C/C++
+# extractor (2.27.6, bundled with the codeql-action pinned below) does not
+# support -std=c2y. So it parses the tree as C17 and fails on bool, constexpr
+# and [[nodiscard]]. With -std=c23 it parses C23, but it rejects constexpr
+# objects, which src/util.h and most other headers declare. The smallest
+# failing case compiles with clang -std=c23, but extraction fails with
+# `expected a ";"` at line 1:
 #
 #   static constexpr unsigned X = 4u;
 #   int f(void);
 #   int f(void) { return (int)X; }
 #
-# Every translation unit of src/ fails that way, and an analysis would cover
-# the vendored libraries and nothing else, while reporting success. The C
-# code's static analysis is `make analyze` (ci.yml): GCC's analyzer, clang's,
-# cppcheck and clang-tidy, each failing the build on a finding.
+# Every translation unit of src/ fails this way. An analysis would then cover
+# only the vendored libraries, and still report success. Static analysis of
+# the C code is `make analyze` (ci.yml). It runs GCC's analyzer, clang's
+# analyzer, cppcheck and clang-tidy, and each one fails the build on a
+# finding.
 #
-# To see whether a newer CodeQL can, extract that case, then a traced build:
+# To test whether a newer CodeQL works, extract that case first, then a
+# traced build:
 #   codeql database create db --language=c-cpp --build-mode=manual \
 #       --command='make -j' --source-root=.
 #   codeql database export-diagnostics db --format=sarif-latest -o d.sarif
-# ("extractor-failures" in the cpp/extractor/summary notification).
+# Failures show up as "extractor-failures" in the cpp/extractor/summary
+# notification.
 
 on:
   pull_request:

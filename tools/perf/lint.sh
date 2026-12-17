@@ -1,18 +1,21 @@
 #!/bin/sh
-# The Lint workflow (.github/workflows/lint.yml) on the workstation, at the
-# versions it pins: actionlint and gitleaks from tools/go.mod (scripts/tool),
-# the shellcheck, hadolint, pint and Semgrep images of tools/images.Dockerfile
-# under podman, yamllint from tools/python/requirements.txt in a venv of its
-# own, the version-sync check, and the metrics reference against the source
-# and the dashboards (scripts/metrics-doc.py). zizmor is left to CI. And
-# Grype over the libraries compiled into the binary, which CI asks in its
-# image job and nightly.
+# Runs the Lint workflow (.github/workflows/lint.yml) on the workstation, at
+# the versions it pins:
+#   - actionlint and gitleaks from tools/go.mod (scripts/tool);
+#   - the shellcheck, hadolint, pint and Semgrep images of
+#     tools/images.Dockerfile, under podman;
+#   - yamllint from tools/python/requirements.txt, in its own venv;
+#   - the version-sync check;
+#   - the check of the metrics reference against the source and the
+#     dashboards (scripts/metrics-doc.py).
+# zizmor runs in CI only. The script also runs Grype over the libraries
+# compiled into the binary, which CI runs in its image job and nightly.
 #
 #   sh tools/perf/lint.sh
 #
-# tools/perf/verify.sh runs in the builder and has no container runtime or
-# Go, so this is its companion for the jobs that need them. One line per
-# check; the whole output of each is in build/lint/<check>.log.
+# tools/perf/verify.sh runs in the builder, which has no container runtime
+# and no Go. This script covers the jobs that need them. It prints one line
+# per check. The full output of each check is in build/lint/<check>.log.
 cd "$(dirname "$0")/../.." || exit 1
 out=build/lint
 mkdir -p "$out"
@@ -64,9 +67,9 @@ check metrics-doc python3 scripts/metrics-doc.py --check
 check gitleaks scripts/tool gitleaks git --no-banner --redact .
 check pint env CONTAINER_ENGINE=podman scripts/pint.sh
 check semgrep env CONTAINER_ENGINE=podman scripts/semgrep.sh
-# Not of the Lint workflow but of CI, and here because it needs a container
-# engine, which the builder has none of: the bounded proofs. The image is
-# amd64 only, so on this machine it runs emulated and takes minutes.
+# The bounded proofs are a CI job, not part of the Lint workflow. They run
+# here because they need a container engine, and the builder has none. The
+# image is amd64 only, so on this machine it runs emulated and takes minutes.
 check cbmc env CONTAINER_ENGINE=podman scripts/cbmc.sh
 check grype env CONTAINER_ENGINE=podman scripts/grype.sh vendored
 

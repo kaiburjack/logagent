@@ -1,57 +1,58 @@
-# Default values for the logagent chart. The chart README (generated from the
-# "# --" comments below with helm-docs) explains the two ways pod metadata
-# reaches the agents, the configuration and what the chart checks in it.
+# Default values for the logagent chart. helm-docs generates the chart README
+# from the "# --" comments below. The README explains the two ways the agents
+# get pod metadata, the configuration, and the checks the chart runs on it.
 
 image:
   # -- Image repository (the static musl build, `FROM scratch`)
   repository: ghcr.io/kaiburjack/logagent
   # -- Image tag (default: the chart's appVersion, unless `digest` is set)
   tag: ""
-  # -- Image digest (`sha256:...`, the one `cosign verify` reported). When set,
-  # the image is pulled as `repository@digest`, or `repository:tag@digest`
-  # with a `tag`: a chart upgrade alone then changes no pod.
+  # -- Image digest (`sha256:...`, as reported by `cosign verify`). When set,
+  # the image is pulled as `repository@digest`, or as `repository:tag@digest`
+  # if `tag` is set. Then a chart upgrade alone does not change any pod.
   digest: ""
   # -- Image pull policy
   pullPolicy: IfNotPresent
 
-# -- Image pull secrets, as `{name: ...}` entries (a bare name works too)
+# -- Image pull secrets, as `{name: ...}` entries or as bare names
 imagePullSecrets: []
 # -- Override the chart name used in resource names
 nameOverride: ""
 # -- Override the full resource name prefix
 fullnameOverride: ""
-# -- Install into this namespace instead of the release's (for an umbrella
-# chart)
+# -- Install into this namespace instead of the release namespace (useful in
+# an umbrella chart)
 namespaceOverride: ""
 # -- Labels added to every object and pod (never to a selector)
 commonLabels: {}
 
-# -- The agent's configuration file, `config.yaml` (docs/config.md in the
-# repository), rendered into a ConfigMap in the YAML subset the agent reads.
-# Every key has a working default, so this only has to name what differs:
-# the sinks and the routes, as a rule. The agent refuses unknown keys at
-# startup, with the line. The chart sets `checkpoint.path` (on the
-# `hostPaths.positions` volume), `telemetry.listen` (from `telemetry.port`)
-# and, with `controlPlane.enabled`, `enrich.kubernetes.source` and
-# `enrich.kubernetes.control_plane.endpoint`/`token_file`, and refuses them
-# here; `control_plane` belongs under `controlPlane.config`.
-# `input.pods_dir` must be below `hostPaths.logs`. Credentials do not belong
-# here: mount a Secret with `extraVolumes`/`extraVolumeMounts` and name the
-# file (`password_file`, `api_key_file`, `header_file`).
+# -- The agent's configuration file, `config.yaml` (see docs/config.md in the
+# repository). The chart renders it into a ConfigMap in the YAML subset the
+# agent reads. Every key has a working default, so set only what differs,
+# usually the sinks and the routes. The agent rejects unknown keys at startup
+# and reports the line. The chart sets these keys itself and rejects them
+# here: `checkpoint.path` (on the `hostPaths.positions` volume),
+# `telemetry.listen` (from `telemetry.port`), and `enrich.kubernetes.source`
+# and `enrich.kubernetes.control_plane` (set with `controlPlane.enabled`). It
+# also rejects `control_plane`, which belongs under `controlPlane.config`.
+# `input.pods_dir` must be below `hostPaths.logs` or an `extraVolumeMounts`
+# path. Do not put credentials here. Mount a Secret with `extraVolumes` and
+# `extraVolumeMounts`, and give the file's path (`password_file`,
+# `api_key_file`, `header_file`).
 # @default -- one stdout sink, every container routed to it
 config:
   input:
     pods_dir: /var/log/pods
-    # A first install starts at the end of what is already on the node;
-    # `beginning` would replay every node's whole rotation window into the
-    # sinks.
+    # On a first install, the agent starts at the end of the files already on
+    # the node. `beginning` would send every node's whole rotation window to
+    # the sinks.
     start_position: end
   enrich:
     kubernetes:
       enabled: true
-  # Records as JSON lines on the agent's own standard output (`kubectl logs`),
-  # which the agent does not read back: it skips its own pod. Replace it with
-  # a real destination.
+  # Writes records as JSON lines to the agent's own standard output
+  # (`kubectl logs`). The agent skips its own pod, so it does not read these
+  # lines back. Replace this sink with a real destination.
   sinks:
     - name: stdout
       type: stdout
@@ -62,11 +63,11 @@ config:
   telemetry:
     log_level: info
 
-# -- Roll the agents when `config` changes (`checksum/config`). The agent also
-# reloads its file in place when the ConfigMap changes, sinks included, but
-# refuses a reload that changes a setting it cannot apply without a restart
-# (docs/config.md, "Reload"), so with this off such a change waits for the
-# next restart.
+# -- Restart the agents when `config` changes (`checksum/config`). The agent
+# also reloads its file in place when the ConfigMap changes, sinks included.
+# But it refuses a reload that changes a setting that needs a restart
+# (docs/config.md, "Reload"). With this off, such a change takes effect only
+# at the next restart.
 rollOnConfigChange: true
 
 telemetry:
@@ -74,45 +75,49 @@ telemetry:
   port: 9550
 
 hostPaths:
-  # -- Node directory holding the container logs, mounted read-only at the
-  # same path (`config.input.pods_dir` must be below it)
+  # -- Node directory with the container logs. It is mounted read-only at the
+  # same path. `config.input.pods_dir` must be below it.
   logs: /var/log
   # -- Node directory for the agent's read positions, which survive restarts
-  # and upgrades (default: `/var/lib/logagent/<namespace>-<fullname>`, so two
-  # releases on one node never share a position file)
+  # and upgrades. The default is `/var/lib/logagent/<namespace>-<fullname>`,
+  # so two releases on one node never share a position file.
   positions: ""
 
 serviceAccount:
   # -- Create the agents' ServiceAccount
   create: true
-  # -- Its name (default: the full name)
+  # -- The ServiceAccount's name (default: the full name)
   name: ""
-  # -- Its annotations
+  # -- The ServiceAccount's annotations
   annotations: {}
 
 rbac:
-  # -- Create the ClusterRole (pods: get, list, watch) and binding the agents
-  # need to ask the apiserver for pod metadata. Not created, and no token
-  # mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled:
-  # false`. `config.enrich.kubernetes.namespaces: true` adds namespaces (list,
-  # watch) to it, or to the control plane's role with `controlPlane.enabled`.
+  # -- Create the ClusterRole (pods: get, list, watch) and the binding that
+  # the agents need to read pod metadata from the apiserver. With
+  # `controlPlane.enabled` or `config.enrich.kubernetes.enabled: false`, the
+  # chart creates neither and mounts no token.
+  # `config.enrich.kubernetes.namespaces: true` adds namespaces (list, watch)
+  # to this role, or to the control plane's role with `controlPlane.enabled`.
   create: true
 
-# -- The agents' priority class. A log agent should be the last pod a node
-# under pressure evicts: the one that records why.
+# -- The agents' priority class. A node under pressure should evict the log
+# agent last, because the agent records why the other pods were evicted.
 priorityClassName: system-node-critical
 
 criticalPodsQuota:
-  # -- Outside `kube-system`, Kubernetes admits pods of `system-node-critical`
-  # and `system-cluster-critical` only into a namespace with a ResourceQuota
-  # that names the class. Create one for the classes this release uses.
+  # -- Create a ResourceQuota for the critical priority classes this release
+  # uses. Outside `kube-system`, Kubernetes admits pods of
+  # `system-node-critical` and `system-cluster-critical` only into a namespace
+  # with a ResourceQuota that names the class.
   create: true
-  # -- The quota's pod count: one agent per node (plus the control plane's
-  # replicas), so the ceiling on the cluster's size, not a budget
+  # -- The quota's pod limit. The release runs one agent per node, plus the
+  # control plane's replicas, so this is an upper bound on the number of
+  # nodes, not a budget.
   pods: 10000
 
-# -- DaemonSet update strategy. `maxSurge` is refused: the new agent on a
-# node waits for the old one to let go of the position file
+# -- DaemonSet update strategy. The chart rejects `maxSurge`, because the new
+# agent on a node waits until the old one releases the position file, and a
+# surge removes the old agent only after the new one is ready.
 updateStrategy:
   type: RollingUpdate
   rollingUpdate:
@@ -120,10 +125,10 @@ updateStrategy:
 # -- Old DaemonSet revisions kept for `kubectl rollout undo`
 revisionHistoryLimit: 10
 
-# -- Grace period on shutdown. The agent drains its sinks for
-# `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a
-# grace period that is not at least ten seconds longer, which the last
-# checkpoint and the exit need after the drain.
+# -- Grace period on shutdown. The agent first drains its sinks for up to
+# `config.shutdown.drain_timeout` (default 5s). The chart rejects a grace
+# period that is not at least ten seconds longer, because the last checkpoint
+# and the exit need that time after the drain.
 terminationGracePeriodSeconds: 30
 
 # -- Annotations of the DaemonSet
@@ -133,10 +138,10 @@ podAnnotations: {}
 # -- Labels of the agent pods
 podLabels: {}
 
-# -- The agent pods' security context. Root, because the kubelet writes
-# `/var/log/pods` as root with mode 0640; everything else is off (see
-# `securityContext`), and the agent sandboxes itself after startup
-# (Landlock and seccomp; docs/config.md, "Sandbox").
+# -- The agent pods' security context. The agent runs as root, because the
+# kubelet writes `/var/log/pods` as root with mode 0640. All other privileges
+# are off (see `securityContext`), and the agent sandboxes itself after
+# startup with Landlock and seccomp (docs/config.md, "Sandbox").
 podSecurityContext:
   runAsUser: 0
   runAsGroup: 0
@@ -150,12 +155,12 @@ securityContext:
   capabilities:
     drop: [ALL]
 
-# -- Startup probe: every second until the first success, so Ready follows
-# startup within a second instead of a probe period later. Two minutes: an
-# agent is ready once it has waited for the first pod list
-# (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its node,
-# and one killed before that waits as long again on the next start. The chart
-# refuses a probe shorter than the grace and thirty seconds.
+# -- Startup probe. It runs every second until the first success, so the pod
+# becomes Ready within a second of startup, not a probe period later. It
+# allows two minutes. An agent is ready after it has waited for the first pod
+# list (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its
+# node. An agent killed before that waits as long again on the next start.
+# The chart rejects a probe shorter than the grace plus thirty seconds.
 startupProbe:
   httpGet:
     path: /readyz
@@ -168,11 +173,12 @@ readinessProbe:
     path: /readyz
     port: telemetry
   timeoutSeconds: 5
-# -- Liveness probe. A minute of failures before a restart, each given five
-# seconds: an agent catching up after a node boot can get a percent of a core
-# (it requests 25m) while every other pod on the node starts, and a loop turn
-# then takes seconds of wall time. Restarted for it, it would start its
-# catch-up over and wait in CrashLoopBackOff, behind rotation the while.
+# -- Liveness probe. It allows a minute of failures before a restart, with a
+# five-second timeout for each check. After a node boot, every pod on the
+# node starts at the same time, and an agent that is catching up may get only
+# a percent of a core (it requests 25m). One loop iteration can then take
+# seconds. A restart would start the catch-up over and put the agent in
+# CrashLoopBackOff, while the kubelet keeps rotating files away.
 livenessProbe:
   httpGet:
     path: /healthz
@@ -180,7 +186,8 @@ livenessProbe:
   timeoutSeconds: 5
   failureThreshold: 6
 
-# -- Tolerations: every node, tainted or not, has logs to collect
+# -- Tolerations. The agent tolerates every taint, because every node has
+# logs to collect.
 tolerations:
   - operator: Exists
 # -- Node selector
@@ -188,9 +195,10 @@ nodeSelector: {}
 # -- Affinity
 affinity: {}
 
-# -- The agent's resources. No memory limit on purpose: the agent holds
-# itself to fixed ceilings, and a limit would end the node's log collection
-# mid-batch instead of showing a regression on the memory graphs.
+# -- The agent's resources. There is no memory limit on purpose. The agent
+# keeps its memory under fixed internal limits. A memory limit would stop the
+# node's log collection in the middle of a batch. Without one, a memory
+# regression shows on the memory graphs instead.
 resources:
   requests:
     cpu: 25m
@@ -202,32 +210,34 @@ resources:
 extraArgs: []
 # -- Extra environment variables of the agent container
 extraEnv: []
-# -- Extra volumes of the agent pods (e.g. a Secret with a sink's credentials)
+# -- Extra volumes of the agent pods (for example a Secret with a sink's
+# credentials)
 extraVolumes: []
 # -- Extra volume mounts of the agent container
 extraVolumeMounts: []
 
 service:
-  # -- A headless Service over the agents' telemetry port, for `helm test`
-  # and the ServiceMonitor
+  # -- Create a headless Service for the agents' telemetry port, used by
+  # `helm test` and the ServiceMonitor
   enabled: true
-  # -- Its annotations
+  # -- The Service's annotations
   annotations: {}
 
 metrics:
-  # -- `prometheus.io/scrape`, `port` and `path` annotations on the pods, for
-  # a Prometheus that discovers pods by annotation
+  # -- Add `prometheus.io/scrape`, `port` and `path` annotations to the pods,
+  # for a Prometheus that discovers pods by annotation
   podAnnotations: true
 
 serviceMonitor:
-  # -- Create Prometheus Operator ServiceMonitors (the agents', and the
-  # control plane's with `controlPlane.enabled`). Needs `service.enabled`.
+  # -- Create Prometheus Operator ServiceMonitors for the agents, and for the
+  # control plane with `controlPlane.enabled`. Requires `service.enabled`.
   enabled: false
   # -- Scrape interval
   interval: 30s
   # -- Scrape timeout
   scrapeTimeout: 10s
-  # -- Extra labels, e.g. the one your Prometheus selects ServiceMonitors by
+  # -- Extra labels, for example the label your Prometheus uses to select
+  # ServiceMonitors
   labels: {}
   # -- Relabelings of the targets
   relabelings: []
@@ -236,73 +246,79 @@ serviceMonitor:
 
 prometheusRule:
   # -- Create a Prometheus Operator PrometheusRule with the agent's alerts
-  # (files/prometheus-rules.yaml): stale pod metadata, records dropped or
-  # late, a failing sink, a growing backlog, positions not written
+  # (files/prometheus-rules.yaml), for example for stale pod metadata, records
+  # dropped or late, a failing sink, a growing backlog, or positions not
+  # written
   enabled: false
-  # -- Extra labels, e.g. the one your Prometheus selects rules by
+  # -- Extra labels, for example the label your Prometheus uses to select
+  # rules
   labels: {}
 
 grafanaDashboard:
-  # -- ConfigMaps with the agent's two Grafana dashboards (files/dashboards/:
-  # the detailed `logagent` and the one screen for operations, `logagent
-  # operations`), for Grafana's dashboard sidecar
+  # -- Create ConfigMaps with the agent's two Grafana dashboards from
+  # files/dashboards/, for Grafana's dashboard sidecar: the detailed
+  # `logagent` dashboard and the single-screen `logagent operations` dashboard
   enabled: false
-  # -- Labels the sidecar looks for
+  # -- Labels the sidecar selects ConfigMaps by
   labels:
     grafana_dashboard: "1"
-  # -- Annotations, e.g. `grafana_folder` for the sidecar's folder
+  # -- Annotations, for example `grafana_folder` for the sidecar's folder
   annotations: {}
   # -- The uid of the Prometheus datasource the panels query
   # (kube-prometheus-stack provisions `prometheus`)
   datasourceUid: prometheus
 
 controlPlane:
-  # -- Run the control plane: one cluster-wide pod watch, streamed to each
-  # agent as its node's slice, so the agents need no RBAC and mount no
-  # token; also LogConfigs and the overrides. See the chart README.
+  # -- Run the control plane. It watches all pods in the cluster and sends
+  # each agent the pods of its node, so the agents need no RBAC and mount no
+  # token. It also sends the rules from LogConfigs and the overrides. See the
+  # chart README.
   enabled: false
-  # -- Replicas. Two keep the fleet subscribed through a rolling restart;
-  # they do not coordinate and need no leader.
+  # -- Replicas. Two keep the agents subscribed during a rolling restart. The
+  # replicas do not coordinate and need no leader.
   replicas: 2
   # -- Old ReplicaSets kept for `kubectl rollout undo`
   revisionHistoryLimit: 10
-  # -- The control plane's `config.yaml`. Only `enrich.kubernetes` and
-  # `control_plane` are read in this role. The chart sets
-  # `control_plane.listen`, `token_file`, `agent_config` (this
-  # release's agent ConfigMap) and `overrides.configmap`/`key`, and
-  # `telemetry.listen`, and refuses them here. Size the memory request from
-  # `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped
-  # reading can cost.
+  # -- The control plane's `config.yaml`. The control plane is configured
+  # mainly by `enrich.kubernetes` and `control_plane`. Agent sections such as
+  # `sinks` and `routes` have no effect in this role. The chart sets these
+  # keys itself and rejects them here: `control_plane.listen`,
+  # `control_plane.token_file`, `control_plane.agent_config.configmap`/`key`
+  # (this release's agent ConfigMap), `control_plane.overrides.configmap`/`key`
+  # and `telemetry.listen`. Size the memory request from `max_subscribers` ×
+  # `subscriber_buffer`, which is the most memory the control plane uses when
+  # agents stop reading.
   # @default -- the agent's defaults, `info` logging
   config:
     telemetry:
       log_level: info
   ports:
-    # -- Where agents subscribe
+    # -- Port the agents subscribe on
     fanout: 9551
     # -- Telemetry: `/metrics`, `/healthz`, `/readyz`
     telemetry: 9550
   token:
-    # -- An existing Secret holding the bearer token agents present. Default:
-    # the chart generates one into `<fullname>-control-plane-token` and keeps
-    # it across upgrades (`lookup`; tools that render with `helm template`
-    # get a new one on every render and should set this). Rotating it in
-    # place needs no restart: both sides read it again for each subscription.
+    # -- An existing Secret with the bearer token that agents send. By
+    # default, the chart generates a token into
+    # `<fullname>-control-plane-token` and keeps it across upgrades with
+    # `lookup`. Tools that render with `helm template` get a new token on
+    # every render and should set this. Rotating the token in place needs no
+    # restart, because both sides read it again for each subscription.
     existingSecret: ""
     # -- The key of the token in `existingSecret`
     key: token
   serviceAccount:
     # -- Create the control plane's ServiceAccount
     create: true
-    # -- Its name (default: `<fullname>-control-plane`)
+    # -- The ServiceAccount's name (default: `<fullname>-control-plane`)
     name: ""
-    # -- Its annotations
+    # -- The ServiceAccount's annotations
     annotations: {}
   service:
     # -- Annotations of the control plane's Service
     annotations: {}
   podDisruptionBudget:
-    # -- Keep a replica through voluntary disruptions (only with more than
+    # -- Keep a replica up during voluntary disruptions (only with more than
     # one replica)
     enabled: true
     # -- Replicas that must stay up
@@ -311,8 +327,9 @@ controlPlane:
   podAnnotations: {}
   # -- Labels of the control plane pods
   podLabels: {}
-  # -- The control plane pods' security context: nothing here needs the host
-  # or root; fsGroup lets the non-root uid read its projected token
+  # -- The control plane pods' security context. The control plane needs
+  # neither the host nor root. fsGroup lets the non-root user read its
+  # projected token.
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 65532
@@ -327,9 +344,9 @@ controlPlane:
     readOnlyRootFilesystem: true
     capabilities:
       drop: [ALL]
-  # -- Startup probe. /readyz waits for the first list of the cluster and
-  # the overrides: a replica that answered before would tell every agent its
-  # node has no pods.
+  # -- Startup probe. /readyz fails until the control plane has the first
+  # list of the cluster and the overrides. A replica that served agents
+  # earlier would send every agent an empty pod list for its node.
   startupProbe:
     httpGet:
       path: /readyz
@@ -342,9 +359,9 @@ controlPlane:
       path: /readyz
       port: telemetry
     periodSeconds: 5
-  # -- Liveness probe. /healthz fails only past
-  # `control_plane.restart_when_stale` (off by default); six failures in a
-  # row before a restart.
+  # -- Liveness probe. /healthz fails only when the control plane has not
+  # reached the apiserver for `control_plane.restart_when_stale` (off by
+  # default). Six failures in a row cause a restart.
   livenessProbe:
     httpGet:
       path: /healthz
@@ -361,7 +378,7 @@ controlPlane:
   affinity: {}
   # -- Topology spread constraints
   topologySpreadConstraints: []
-  # -- Resources. As the agent's, no memory limit.
+  # -- Resources. Like the agent, the control plane has no memory limit.
   resources:
     requests:
       cpu: 100m
@@ -379,27 +396,27 @@ controlPlane:
   # -- Extra volume mounts
   extraVolumeMounts: []
   networkPolicy:
-    # -- An ingress NetworkPolicy for the control plane: the fan-out from
-    # this release's agents only, telemetry from `metricsFrom`. Needs a CNI
-    # that enforces policies statefully (Calico, Cilium, GKE Dataplane V2):
-    # where replies to the pod's own connections are judged by these ingress
-    # rules, as on kind in a Podman machine VM, the control plane loses the
-    # apiserver.
+    # -- Create an ingress NetworkPolicy for the control plane. It allows the
+    # fan-out port only from this release's agents, and telemetry only from
+    # `metricsFrom`. It needs a CNI that enforces policies statefully (Calico,
+    # Cilium, GKE Dataplane V2). If the CNI applies these ingress rules to the
+    # replies on the pod's own connections, as on kind in a Podman machine VM,
+    # the control plane loses its connection to the apiserver.
     enabled: false
-    # -- Peers allowed to scrape telemetry (NetworkPolicy `from` entries);
-    # empty: any. The chart's test pod is always allowed.
+    # -- Peers allowed to scrape telemetry, as NetworkPolicy `from` entries.
+    # Empty allows any peer. The chart's test pod is always allowed.
     metricsFrom: []
 
-# -- Further objects to install with the release (maps or YAML strings,
-# rendered with `tpl`): a Secret with a sink's credentials, an
-# ExternalSecret, a NetworkPolicy of your own
+# -- Extra objects to install with the release, as maps or YAML strings
+# rendered with `tpl`. For example a Secret with a sink's credentials, an
+# ExternalSecret, or your own NetworkPolicy.
 extraObjects: []
 
 test:
   image:
-    # -- Image of the `helm test` pod (busybox's wget)
+    # -- Image of the `helm test` pod, which uses busybox's wget
     repository: docker.io/library/busybox
-    # -- Its tag, with the digest (Dependabot updates both)
+    # -- Tag of the test image, with the digest (Dependabot updates both)
     tag: 1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
-    # -- Its pull policy
+    # -- Pull policy of the test image
     pullPolicy: IfNotPresent

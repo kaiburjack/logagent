@@ -1,24 +1,24 @@
-# What Semgrep (scripts/semgrep.sh) does not read, and why. It reads the files
-# git tracks; this list takes more away. With this file present Semgrep's own
-# default list is not used, so the build trees are named here as well.
+# Paths that Semgrep (scripts/semgrep.sh) skips, and why. Semgrep reads the
+# files git tracks, and this list removes more. When this file exists,
+# Semgrep does not use its own default list, so the build trees are listed
+# here too.
 
-# Other projects' code, vendored as released. What is known against those
-# versions is asked of Grype (scripts/grype.sh vendored).
+# Code from other projects, vendored as released. Grype checks those
+# versions for known vulnerabilities (scripts/grype.sh vendored).
 third_party/
 
-# Inputs kept as test data.
+# Test inputs.
 tests/fuzz/corpus/
 
-# Helm templates are not YAML until they are rendered, and Semgrep reads none
-# of them. The chart is checked as rendered: kube-linter and kubeconform
-# (scripts/chart-lint.sh) and Trivy (nightly).
+# Helm templates are not YAML until they are rendered, so Semgrep cannot read
+# them. The rendered chart is checked by kube-linter and kubeconform
+# (scripts/chart-lint.sh) and by Trivy (nightly).
 charts/logagent/templates/
 
 # The development and test rigs: the demo applications, the third-party
-# backends and the manifests that run them in the local and the test cluster;
-# and the benchmark, drill and profiling harnesses, which are run by hand.
-# What users deploy is the chart and what CI runs is scripts/; trivy.yaml
-# draws the same line.
+# backends, and the manifests that run them in the local and test clusters.
+# Also the benchmark, drill and profiling harnesses, which are run by hand.
+# Users deploy the chart and CI runs scripts/. trivy.yaml skips these too.
 deploy/
 tools/perf/
 

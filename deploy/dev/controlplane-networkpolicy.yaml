@@ -1,43 +1,43 @@
-# The control plane's ingress policy: there is no TLS on the fan-out, so this
+# Ingress policy for the control plane. The fan-out has no TLS, so this policy
 # is its access control.
 #
 # THIS FILE IS NOT APPLIED IN THE KIND CLUSTER, and deploy/dev/controlplane.yaml
-# no longer carries it. It is the posture for a cluster whose CNI enforces
-# NetworkPolicy correctly -- Calico, Cilium, GKE Dataplane V2 -- and it is kept
-# here so that the decision to run the fan-out without TLS has something written
-# down behind it.
+# does not include it. It is the setup for a cluster whose CNI enforces
+# NetworkPolicy correctly, such as Calico, Cilium or GKE Dataplane V2. It is
+# kept here to document why the fan-out can run without TLS.
 #
-# Why it is not applied here. kindnet enforces NetworkPolicy by putting every
-# packet with a pod IP on either end into an nftables NFQUEUE and letting a
-# userspace daemon decide:
+# Why it is not applied here: kindnet enforces NetworkPolicy by sending every
+# packet with a pod IP at either end to an nftables NFQUEUE, where a userspace
+# daemon accepts or drops it:
 #
 #   ip saddr @podips-v4 queue flags bypass to 101
 #   ip daddr @podips-v4 queue flags bypass to 101
 #
-# The reply to a connection the pod itself opened arrives on an ephemeral port
-# and is judged against the ingress rules below, which name 9551 and 9550. It
-# matches neither, so it is dropped -- and an ingress-only policy takes out
-# every outbound connection the pod makes. In conntrack the flow reaches
-# SYN_RECV and stops there: the SYN left, the server answered, the answer never
-# reached the socket.
+# A reply to a connection that the pod opened arrives on an ephemeral port.
+# kindnet checks it against the ingress rules below, which allow only ports
+# 9551 and 9550. The reply matches neither, so kindnet drops it. As a result an
+# ingress-only policy breaks every outbound connection the pod makes. In
+# conntrack the flow stops at SYN_RECV. The SYN went out and the server
+# replied, but the reply never reached the socket.
 #
 #   pod selected by this policy      apiserver, Loki, everything: connect times out
 #   the same pod, label removed      connects in under 50 ms
-#   this policy + `egress: [{}]`     still times out -- egress was never the drop
+#   this policy + `egress: [{}]`     still times out, so egress is not the cause
 #   the same policy with `ingress: - {}`   works, because replies then match
 #
 # Measured on kindest/kindnetd:v20260820-69b56db7 with two busybox pods on one
-# node differing only by the label this policy selects. A correct implementation
-# is connection-oriented and does not judge replies at all, so on a CNI that
-# enforces this properly the policy costs the control plane nothing.
+# node that differ only in the label this policy selects. A correct
+# implementation tracks connections and does not check replies against the
+# policy. On a CNI that enforces NetworkPolicy correctly, this policy costs the
+# control plane nothing.
 #
-# What that outage looks like from the agent side, in case it is ever seen
-# again: logagent_k8s_stale_seconds climbing on the control plane pods only,
+# How this outage shows on the agent side, in case it happens again:
+# logagent_k8s_stale_seconds rises on the control plane pods only, they log
 # `kubernetes: listing pods: connect to 10.96.0.1:443 timed out after 10000ms`,
-# and then agents refused with "no pod holds that address" as the cache the
-# refusal is checked against goes stale behind it.
+# and then they reject agents with "no pod holds that address" because their
+# pod cache goes stale.
 #
-# To apply it anyway on a cluster that enforces it properly:
+# To apply it on a cluster that enforces it correctly:
 #
 #   kubectl apply -f deploy/dev/controlplane-networkpolicy.yaml
 #
@@ -51,14 +51,14 @@ spec:
     matchLabels: {app: logagent-control-plane}
   policyTypes: [Ingress]
   ingress:
-    # The fan-out: agents only.
+    # The fan-out port, open only to agent pods.
     - from:
         - namespaceSelector: {}
           podSelector:
             matchLabels: {app: logagent}
       ports:
         - {protocol: TCP, port: 9551}
-    # Metrics: anything that scrapes. Narrow this to the Prometheus pod on a
-    # cluster where that is known.
+    # The metrics port, open to any client. On a cluster where the Prometheus
+    # pod is known, allow only that pod.
     - ports:
         - {protocol: TCP, port: 9550}

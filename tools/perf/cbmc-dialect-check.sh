@@ -1,19 +1,20 @@
 #!/bin/sh
-# tests/cbmc/dialect.py rewrites the sources for CBMC's parser, and a proof
-# is then a proof of the rewritten text. This is the check that the rewritten
-# text means what the original does: a copy of the tree with src/ rewritten
-# in place, built by the project's own compiler -- which reads the older
-# spellings as well as the newer -- and the whole unit suite run on it. In
-# the builder:
+# tests/cbmc/dialect.py rewrites the sources so that CBMC's parser can read
+# them, so a proof is a proof of the rewritten text. This script checks that
+# the rewritten text means the same as the original. It copies the tree,
+# rewrites src/ in the copy, builds it with the project's own compiler (which
+# accepts both the older and the newer spellings), and runs the whole unit
+# suite on it. Run it in the builder:
 #
 #   scripts/devpod.sh run 'cd /work && sh tools/perf/cbmc-dialect-check.sh'
 #
-# Without TLS: the modules the proofs are about do not use it, and the
-# vendored TLS library is most of a build. The warnings are off, since the
-# rewritten text is not written to satisfy them (two constants of two
-# unnamed enumerations compared, an octal number spelled the old way); what
-# the suites compute is the point. DIALECT names another rewriter, which is
-# how this check is shown one that changes a meaning.
+# The build is without TLS, because the modules the proofs cover do not use
+# it, and the vendored TLS library is most of a build. Warnings are off,
+# because the rewritten text is not written to pass them. Examples are two
+# constants of two unnamed enums compared, and an octal number in the old
+# spelling. What matters is what the suites compute. DIALECT names another
+# rewriter. That is how this check is tested with a rewriter that changes a
+# meaning.
 set -e
 cd "$(dirname "$0")/../.."
 copy=${TMPDIR:-/tmp}/cbmc-dialect-check

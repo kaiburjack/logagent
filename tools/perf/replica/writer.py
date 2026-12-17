@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# Writes the busy container at RATE lines/s from a corpus (one write per line,
-# as containerd does), and every quiet container a line every QUIET seconds.
+# Writes lines from a corpus to the busy container's log at RATE lines/s (one
+# write per line, as containerd does). Writes one line to each quiet
+# container's log every QUIET seconds.
 # usage: writer.py corpus busy.log rate secs quiet_secs quiet.log...
 import os, sys, time
 corpus, busy, rate, secs, quiet = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])

@@ -4,10 +4,12 @@
 #   kubectl apply -f deploy/dev/metrics-server.yaml
 #   kubectl top pods -A
 #
-# This is the upstream release manifest with one line added: kind's kubelets
-# serve metrics over TLS with certificates the cluster CA did not issue, so
-# --kubelet-insecure-tls is required or every scrape fails verification. That
-# is acceptable for a local development cluster and nowhere else.
+# This is the upstream release manifest with a few changes: a TZ variable, a
+# startup probe, a shorter metric resolution and kubelet request timeout (see
+# the comment at the args), and --kubelet-insecure-tls. kind's kubelets serve
+# metrics over TLS with certificates that the cluster CA did not issue, so
+# without --kubelet-insecure-tls every scrape fails verification. That is
+# acceptable for a local development cluster and nowhere else.
 #
 # Upstream: https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 apiVersion: v1
@@ -150,14 +152,14 @@ spec:
         - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
         - --kubelet-insecure-tls
         - --kubelet-use-node-status-port
-        # 10s, not the 5s everything else uses, and this is a floor rather
-        # than a preference. Two things pin it there. metrics-server reads the
-        # kubelet, whose cAdvisor housekeeping updates every 10s, so asking
-        # more often re-reads numbers that have not changed; and it refuses to
-        # start unless the resolution is strictly greater than the kubelet
-        # request timeout, which defaults to 10s -- hence the explicit 5s
-        # below. Going faster would mean a kubelet flag, which in kind means
-        # recreating the node, and the node is where the volumes live.
+        # 10s, not the 5s that everything else uses. 10s is the lowest useful
+        # value, for two reasons. metrics-server reads the kubelet, whose
+        # cAdvisor housekeeping updates every 10s, so reading more often
+        # returns unchanged numbers. And metrics-server does not start unless
+        # the resolution is strictly greater than the kubelet request timeout,
+        # which defaults to 10s. That is why the timeout is set to 5s below. A
+        # shorter interval would need a kubelet flag, which in kind means
+        # recreating the node, and the node holds the volumes.
         - --metric-resolution=10s
         - --kubelet-request-timeout=5s
         image: registry.k8s.io/metrics-server/metrics-server:v0.9.1

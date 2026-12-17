@@ -1,7 +1,8 @@
 #!/bin/sh
-# Instructions the compressors take on the captured bodies, under callgrind,
-# one line per way of calling them: gzip, lz4 and snappy in one call, and as
-# the sinks' streams where the tree has them (in the builder).
+# Counts the instructions that the compressors take on the captured bodies,
+# under callgrind. Prints one line per way of calling them: gzip, lz4 and
+# snappy in one call, and as the sinks' streams where the tree has them. Runs
+# in the builder.
 #   sh tools/perf/bench/cgmodes.sh [src dir]
 ulimit -n 4096
 SRC=${1:-src}

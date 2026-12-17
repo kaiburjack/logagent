@@ -1,63 +1,64 @@
-# cppcheck findings that are answers rather than problems.
+# cppcheck findings that are not problems.
 #
-# Every entry needs a reason. A suppression file nobody remembers the shape of
-# is how a real finding ends up hidden behind twenty that never were -- so when
-# a line here stops being true, delete it rather than growing another.
+# Every entry needs a reason. Without reasons, nobody knows why an entry is
+# here, and a real finding can hide behind twenty false ones. When an entry
+# stops being true, delete it instead of adding another.
 
 # ------------------------------------------------------------------- src/ --
 
-# The refs array in parse_line is written at refs[ref_count] before ref_count
-# admits the entry, and read only up to ref_count -- a pairing the
-# inconclusive pass could follow until the first-byte gates added branches
-# between the writes and the read loop. The bound is real; the finding is not.
+# parse_line writes refs[ref_count] before it increments ref_count, and reads
+# the array only up to ref_count. The inconclusive pass cannot follow this
+# across the branches between the writes and the read loop. The bound holds,
+# and the finding is false.
 uninitvar:src/parse.c
 
-# cppcheck analyses one configuration at a time and picks the TLS=1 one, in
-# which conn_tls_available() is a `return true`. In a TLS=0 build the same
-# condition is what stops an https sink from silently downgrading, which is the
-# entire reason it is there.
+# cppcheck checks one configuration at a time and uses TLS=1, where
+# conn_tls_available() just returns true. In a TLS=0 build the same condition
+# stops an https sink from silently falling back to plain HTTP. That is the
+# reason the condition exists.
 knownConditionTrueFalse:src/conn.c
 
-# LOGAGENT_VERSION reaches the compiler from the Makefile. cppcheck sees a bare
-# identifier being pasted into a string and cannot tell it is defined.
+# LOGAGENT_VERSION comes from the Makefile. cppcheck sees an identifier that
+# is pasted into a string and cannot tell that it is defined.
 unknownMacro:src/http.c
 
-# `sign * (oh * 3600 + om * 60)` widens int to int64. Both operands come from
-# two-digit fields already range-checked to <= 23 and <= 59, so the largest
-# value the expression can take is 86340 -- five orders of magnitude inside
-# what an int holds.
+# `sign * (oh * 3600 + om * 60)` widens an int to int64. Both operands come
+# from two-digit fields that are already checked to be <= 23 and <= 59, so
+# the largest possible value is 86340. That is far inside the range of an
+# int.
 truncLongCastAssignment:src/util.c
 
-# finish() snapshots hc->done and hc->ud before reset_request() clears them,
-# precisely so the callback may start the next request. Narrowing the scope as
-# suggested moves those reads after the reset, which is the bug the ordering
-# exists to prevent.
+# finish() copies hc->done and hc->ud before reset_request() clears them, so
+# that the callback can start the next request. Narrowing the scope as
+# cppcheck suggests would move those reads after the reset. That is the bug
+# this order prevents.
 variableScope:src/http.c
 
-# load64() is inside `#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__`, and
-# cppcheck analyses one configuration -- it picks the other one, where the
-# eight-bytes-at-a-time matcher is compiled out and nothing calls it. On every
-# machine this actually builds for, it is called once per match.
+# load64() is called only from code inside
+# `#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__`. cppcheck checks one
+# configuration and picks the other one, where the matcher that compares
+# eight bytes at a time is compiled out and nothing calls load64(). On every
+# machine the agent is built for, the matcher calls it.
 unusedFunction:src/snappy.c
 
-# tm() is called ten times in tailer.c and cppcheck sees none of them. Worth
-# keeping the check for the rest of the tree: it is what found nine exported
-# functions that had no callers left anywhere.
+# tm() is called ten times in tailer.c, and cppcheck sees none of these
+# calls. The check stays on for the rest of the tree, where it finds exported
+# functions that nothing calls.
 unusedFunction:src/tailer.c
 
 # A protobuf tag is (field << 3) | wire_type, and PB_WIRE_VARINT is zero
-# because the protobuf spec says varint is wire type 0. Writing the term is
-# what makes the line say which wire type it means, so the redundancy is the
-# point. cppcheck says nothing about the same expression built from a macro --
-# it declines to reason about macro-derived values -- and these constants are
-# constexpr, whose value it can see.
+# because the protobuf spec defines varint as wire type 0. The term shows
+# which wire type the line means, so the redundant `| 0` is intended.
+# cppcheck does not report the same expression built from a macro, because
+# it does not reason about macro values. These constants are constexpr, and
+# cppcheck can see their value.
 badBitmaskCheck:src/sink_loki.c
 
-# Labels as values, which run() in edit.c goes from one step of a program to
-# the next by: a table of `&&label`, and `goto *table[op]`. cppcheck reads the
-# `&&` as the boolean operator and the goto as an expression statement, and
-# then finds every label unused. All three in a dozen lines that gcc and clang
-# take without a word, -Wall -Wextra:
+# Labels as values: run() in edit.c moves from one program step to the next
+# with a table of `&&label` and `goto *table[op]`. cppcheck reads `&&` as the
+# boolean operator and the goto as an expression statement, and then reports
+# every label as unused. The code below triggers all three findings, and gcc
+# and clang compile it with -Wall -Wextra without a warning:
 #     enum { ADD, END };
 #     int run(const unsigned char *ops)
 #     {
@@ -74,8 +75,8 @@ assignBoolToPointer:src/edit.c
 constStatement:src/edit.c
 unusedLabel:src/edit.c
 
-# Where const belongs on a local, mostly. Real, and not worth a diff that
-# touches every function in the tree to settle.
+# Where to put const on a local variable or a parameter, mostly. The
+# findings are real, but fixing them would touch every function in the tree.
 constParameterCallback
 constParameterPointer
 constVariablePointer
@@ -83,24 +84,25 @@ constVariable
 
 # ----------------------------------------------------------------- tests/ --
 
-# The unit tests assert with CHECK, which records a failure and carries on, so
-# cppcheck is right that the line after `CHECK(p != NULL)` can dereference a
-# null pointer -- the case crashes instead of reporting. Nothing is lost
-# silently, because the harness counts a child that died as a failure; making
-# every assertion return early is a change to the whole suite, not a setting.
+# The unit tests assert with CHECK, which records a failure and continues.
+# So cppcheck is right that the line after `CHECK(p != NULL)` can dereference
+# a null pointer, and the case then crashes instead of reporting. No failure
+# is lost, because the harness counts a crashed child as a failure. Making
+# every assertion return early would change the whole suite.
 nullPointerRedundantCheck:tests/*
 nullPointerArithmeticRedundantCheck:tests/*
 
-# A fixture written through one name and read through another: the tests build
-# a match_rule array, hand filter_check a filter_set pointing into it, then
-# rewrite an element between assertions. cppcheck does not follow the alias
-# into another translation unit and reports the writes as never read.
+# A fixture written through one name and read through another. The tests
+# build a match_rule array, pass filter_check a filter_set that points into
+# it, and then change an element between assertions. cppcheck does not follow
+# the alias into another translation unit and reports the writes as never
+# read.
 unreadVariable:tests/*
 redundantAssignment:tests/*
 
 # ------------------------------------------------------------ tests/fuzz/ --
 
-# LLVMFuzzerTestOneInput is called by libFuzzer, which cppcheck cannot see. The
-# check stays on for the rest of tests/ -- it is what found rin() with no
-# callers in test_route.c.
+# libFuzzer calls LLVMFuzzerTestOneInput, and cppcheck cannot see that call.
+# The check stays on for the rest of tests/, where it finds test helpers that
+# nothing calls.
 unusedFunction:tests/fuzz/*

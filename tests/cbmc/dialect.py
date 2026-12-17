@@ -1,42 +1,41 @@
 #!/usr/bin/env python3
-"""The sources, written for a parser that stops at C17 plus a few of C23.
+"""Rewrites the sources for a parser that knows C17 and only part of C23.
 
     tests/cbmc/dialect.py OUT FILE...
 
-CBMC reads most of what these sources use of C23 -- bool, nullptr, auto,
+CBMC reads most of the C23 that these sources use (bool, nullptr, auto,
 attributes, static_assert, an enum with a type, digit separators, empty
-braces -- and not the rest. Each FILE is copied to OUT under its own name
-with that rest rewritten, line for line, so that a line number in a proof's
-report is the line in src/:
+braces), but not all of it. Each FILE is copied to OUT under its own name,
+with the rest rewritten line for line, so that a line number in a proof's
+report is the same line in src/:
 
   static constexpr T N = E;   for an integer T:  enum : T { N = (E) };
-                              A constant with its type, as before: an
-                              enumeration constant of an enum with a type has
-                              that type, where a const object is no constant
-                              to this parser and cannot size an array. A
-                              static assertion that N is a T follows on the
-                              same line, so that whichever compiler reads
-                              the copy refuses it if it types N otherwise.
+                              The constant keeps its type, because the
+                              constants of an enum with a fixed type have
+                              that type. CBMC does not treat a const object
+                              as a constant, so it cannot size an array. A
+                              static assertion that N has type T follows on
+                              the same line, so a compiler that reads the
+                              copy rejects it if N gets another type.
   constexpr of any other      const
   type, or an array
   0o17                        017
-  label:                      label:;   a declaration may follow a label in
-                              C23 and only a statement before it
+  label:                      label:;   C23 allows a declaration right after
+                              a label, older standards only a statement
   typeof_unqual(x)            typeof(x)
-  [[gnu::packed]]             __attribute__((packed)), and so for each
-                              attribute of the gnu namespace: read in the
-                              double brackets they are dropped, and a packed
+  [[gnu::packed]]             __attribute__((packed)), and the same for
+                              every attribute in the gnu namespace. CBMC
+                              drops them in double brackets, and a packed
                               struct or a vector type would then be proved
-                              of with another layout than it has
+                              with a different layout than it has
 
-_Countof is given on the command line instead, as the division it stands
-for (scripts/cbmc.sh). What is not rewritten is refused by the parser, which
-is the intent: a proof is of the code as written or it is not run at all.
+_Countof is defined on the command line instead, as the division it stands
+for (tests/cbmc/run.sh). The parser rejects anything that is not rewritten.
+That is intended: a proof checks the code as written, or it does not run.
 
-That the rewritten sources mean what the originals do is not taken on
-trust either: tools/perf/cbmc-dialect-check.sh builds them with the
-project's compiler, which checks those assertions, and runs the unit suite
-on the result.
+tools/perf/cbmc-dialect-check.sh checks that the rewritten sources mean the
+same as the originals. It builds them with the project's compiler, which
+checks the static assertions, and runs the unit suite on the result.
 """
 import os
 import re
@@ -54,8 +53,9 @@ LABEL = re.compile(r'^(\s*(?:case\b[^?;{}]*|default|[A-Za-z_]\w*)\s*:)(\s*)$')
 
 
 def initializer_end(text, at):
-    """The index of the ';' that ends the declaration whose initializer
-    starts at `at`: the first one outside a literal and outside brackets."""
+    """Returns the index of the ';' that ends the declaration whose
+    initializer starts at `at`: the first ';' outside literals and brackets.
+    Returns -1 if there is none."""
     depth = 0
     i = at
     while i < len(text):
@@ -84,8 +84,8 @@ def constexprs(text):
         d = DECLARATOR.match(text, m.end())
         end = initializer_end(text, d.end()) if d else -1
         if not d or end < 0:
-            # Not a declaration this knows: left as it is, for the parser
-            # to refuse.
+            # Not a declaration this script handles. Leave it unchanged, so
+            # that the parser rejects it.
             out.append(text[at:m.end()])
             at = m.end()
             continue

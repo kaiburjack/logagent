@@ -1,27 +1,27 @@
-# A stand-in for the GCE metadata server, so the Cloud Logging sink can be
-# exercised from a cluster that is not GKE.
+# A stand-in for the GCE metadata server, so that the Cloud Logging sink can
+# be tested in a cluster that is not GKE.
 #
-# The sink takes two things from http://metadata.google.internal: the facts
-# that identify the node, and an OAuth access token. Neither exists in kind.
-# The sink's `metadata_endpoint` setting is there so it can be pointed
-# somewhere else -- the integration suite points it at a stub in-process, and
-# this is the same idea with a Service in front of it.
+# The sink gets two things from http://metadata.google.internal: the facts that
+# identify the node, and an OAuth access token. kind has neither. The sink's
+# `metadata_endpoint` setting points it at another server. The integration
+# suite points it at an in-process stub. This is the same idea, with a Service
+# in front.
 #
-# The facts are made up but shaped correctly: the zone is served in the full
-# "projects/N/zones/Z" form the real server uses, because the agent parses the
-# short form out of it. What is NOT made up is the token: it is a real one,
-# minted by scripts/gcp-token.sh from whoever gcloud is logged in as, and kept
-# in a Secret this pod mounts. Refreshing the Secret is enough -- nginx reads
-# the file per request, so no restart is involved.
+# The node facts are made up but have the right format. The zone is served in
+# the full "projects/N/zones/Z" form of the real server, because the agent
+# parses the short form out of it. The token is NOT made up. It is a real
+# token, created by scripts/gcp-token.sh for the account gcloud is logged in
+# as, and stored in a Secret that this pod mounts. Updating the Secret is
+# enough, because nginx reads the file on every request and needs no restart.
 #
-# Google's token lasts about an hour, and `install` keeps it replaced: a
-# launchd agent on the workstation, every 25 minutes, because gcloud's
-# credentials live there and not in here.
+# Google's token lasts about an hour. `install` sets up a launchd agent on the
+# workstation that replaces it every 25 minutes. It runs on the workstation
+# because the gcloud credentials are there and not in the cluster.
 #
-# The token in that Secret is a live Google credential. This manifest belongs
-# in a development cluster and nowhere else.
+# The token in that Secret is a live Google credential. Use this manifest only
+# in a development cluster.
 #
-#   sh scripts/gcp-token.sh install               # mint, and keep minting
+#   sh scripts/gcp-token.sh install               # create, then keep renewing
 #   kubectl apply -f deploy/dev/gcp-metadata.yaml
 apiVersion: v1
 kind: ConfigMap
@@ -35,8 +35,8 @@ data:
       default_type text/plain;
       access_log off;
 
-      # The three facts the agent insists on. project-id is asked for first,
-      # so a stub that is not reachable says so before anything else.
+      # The three facts the agent requires. The agent requests project-id
+      # first, so an unreachable stub shows up before anything else fails.
       location = /computeMetadata/v1/project/project-id {
         return 200 'the-project-test-372213';
       }
@@ -47,9 +47,9 @@ data:
         return 200 'projects/0/zones/europe-west3-a';
       }
 
-      # GKE-only attributes. A plain instance 404s here and the agent treats
-      # that as normal, but answering keeps the k8s_container resource
-      # labelled with something recognisable.
+      # Attributes that only GKE has. A plain GCE instance returns 404 here,
+      # and the agent accepts that. Returning values gives the k8s_container
+      # resource labels that are easy to recognise.
       location = /computeMetadata/v1/instance/attributes/cluster-name {
         return 200 'kind-logagent';
       }
@@ -57,8 +57,8 @@ data:
         return 200 'europe-west3';
       }
 
-      # The real credential, from the mounted Secret. Served from the file on
-      # every request so a refreshed Secret takes effect on its own.
+      # The real token, from the mounted Secret. nginx reads the file on every
+      # request, so a refreshed Secret takes effect without a restart.
       location = /computeMetadata/v1/instance/service-accounts/default/token {
         default_type application/json;
         alias /var/run/gcp/token.json;
@@ -95,12 +95,12 @@ spec:
       containers:
         - name: nginx
           image: docker.io/library/nginx:alpine
-          # IfNotPresent and not Never: both use the local copy when it is
-          # there, and only one of them can recover when it is not. Never is
-          # right for a localhost/ image that exists nowhere else and where a
-          # missing import should fail loudly; this one is on Docker Hub, so
-          # refusing to fetch it only turns a reschedule onto a node that has
-          # not seen it into a pod that never starts.
+          # IfNotPresent, not Never. Both use the local copy when it exists,
+          # but only IfNotPresent can pull the image when it is missing. Never
+          # is right for a localhost/ image that exists nowhere else, where a
+          # missing import should fail loudly. This image is on Docker Hub.
+          # With Never, a pod rescheduled to a node without the image would
+          # never start.
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}

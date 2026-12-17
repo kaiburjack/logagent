@@ -4,10 +4,11 @@ templates:
 release:
   name: rel
   namespace: ns
-# Ready comes after the wait for the first pod list and the first scan of the
-# node, and a start the startup probe gives up on is killed and started again,
-# which waits as long: a crash loop that reads nothing while the kubelet
-# rotates the files away.
+# Checks that the startup probe outlasts the agent's first start. The agent is
+# Ready only after it waits for the first pod list and scans its node. If the
+# startup probe gives up first, the kubelet kills and restarts the agent, and
+# the new start waits as long again. The result is a crash loop that reads
+# nothing while the kubelet rotates the files away.
 tests:
   - it: lets the first start take the longest startup grace and a scan
     set:

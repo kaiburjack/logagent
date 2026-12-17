@@ -1,14 +1,14 @@
 #!/bin/sh
-# The working tree against an earlier run of this script, on every production
-# shape: builds the tree as an unstripped static musl binary, runs the eight
-# SHAPE=gke allocdrill shapes -- json and spring lines to Cloud Logging over
-# TLS, Loki, Elasticsearch and OTLP -- and the dev-node replica under
-# callgrind with --dump-instr=yes, and prints each total against the base
-# run's. The first run of a round is its own base. In the builder:
+# Compares the working tree with an earlier run of this script, on every
+# production shape. Builds the tree as an unstripped static musl binary. Runs
+# the eight SHAPE=gke allocdrill shapes (json and spring lines to Cloud
+# Logging over TLS, Loki, Elasticsearch and OTLP) and the dev-node replica
+# under callgrind with --dump-instr=yes. Prints each total next to the base
+# run's total. The first run of a round is its own base. In the builder:
 #   sh tools/perf/callgrind/cgab.sh base         # before the change
 #   sh tools/perf/callgrind/cgab.sh v1 [base]    # after it
-# The binary is kept as tools/perf/data/hot/<tag>.muslg, the profiles as
-# /tmp/cg.<tag>-<format>-<sink>.out and /tmp/dd.<tag>.out; cgabdiff.sh
+# The binary is kept as tools/perf/data/hot/<tag>.muslg, and the profiles
+# as /tmp/cg.<tag>-<format>-<sink>.out and /tmp/dd.<tag>.out. cgabdiff.sh
 # compares two runs function by function.
 set -u
 cd "$(dirname "$0")/../../.." || exit 1
@@ -46,7 +46,8 @@ for f in json spring; do
     done
 done
 row replica "/tmp/dd.$base.out" "/tmp/dd.$tag.out"
-# A shape that stopped short of its lines is not a measurement of them.
+# Print the lines read, because a shape that did not read all its lines is
+# not a valid measurement.
 for t in "$base" "$tag"; do
     echo "$t: $(grep -hE 'lines read' "/tmp/cg.$t-json-loki.txt" 2>/dev/null | head -1)"
 done

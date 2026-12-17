@@ -1,7 +1,8 @@
 #!/bin/sh
-# Whether the real lz4 decodes what src/lz4.c writes, byte for byte, in one
-# call and as a stream: every captured body in tools/perf/data/bodies and
-# generated inputs at the format's edges (workstation; needs the lz4 command).
+# Checks that the real lz4 decodes what src/lz4.c writes, byte for byte, both
+# from one call and from the stream. The inputs are every captured body in
+# tools/perf/data/bodies and generated inputs at the edges of the format. Runs
+# on the workstation and needs the lz4 command.
 #   sh tools/perf/bench/lz4/interop.sh [src dir]
 set -e
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)

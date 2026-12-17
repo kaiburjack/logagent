@@ -1,23 +1,24 @@
 #!/bin/sh
-# The libraries compiled into the release binary, as a CycloneDX document on
-# standard output:
+# Prints the libraries compiled into the release binary, as a CycloneDX
+# document on standard output:
 #
 #   scripts/vendored-sbom.sh > vendored.cdx.json
 #
-# The binary is one static file in an image with no package database, so no
-# scanner can tell what it is made of by looking at it. This says it: Mbed
-# TLS and its TF-PSA-Crypto and nghttp2, at the versions their headers in
-# third_party/ carry, and musl at the version of third_party/musl/VERSION,
-# which the release build holds to the sysroot it links (`musl-is-%` in the
-# Makefile). Each with its CPE, which is what a vulnerability database knows
-# a C library by. scripts/grype.sh vendored asks one.
+# The binary is one static file in an image with no package database, so a
+# scanner cannot find out which libraries it contains. This document lists
+# them: Mbed TLS, its TF-PSA-Crypto, and nghttp2, at the versions in their
+# headers in third_party/, and musl at the version in
+# third_party/musl/VERSION. The release build checks that the sysroot it
+# links matches that version (`musl-is-%` in the Makefile). Each entry has
+# its CPE, because vulnerability databases identify C libraries by CPE.
+# scripts/grype.sh vendored checks the list against such a database.
 #
-# Not listed: libgcc's arithmetic helpers from the same sysroot, which have
-# no version of their own to be known by.
+# Not listed: libgcc's arithmetic helpers from the same sysroot, because they
+# have no version of their own.
 set -e
 cd "$(dirname "$0")/.."
 
-# version FILE NAME: the string a header defines NAME as.
+# version FILE NAME prints the string that header FILE defines NAME as.
 version() {
     v=$(sed -nE "s/^#define +$2 +\"([^\"]+)\".*/\\1/p" "$1")
     [ -n "$v" ] || {

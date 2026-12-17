@@ -1,28 +1,27 @@
 # An OpenTelemetry Collector for development and integration testing.
 #
-# This is NOT a production collector deployment -- it exists so the agent's
-# OTLP sink can be tested against a real receiver rather than a stub. A stub
-# would prove the agent sends *something*; only a real collector proves the
-# nesting, the field numbers and the semantic-convention names are right,
-# because those are exactly the things a stub would get wrong in the same way
-# the agent does.
+# This is NOT a production collector deployment. It lets the agent's OTLP
+# sink be tested against a real receiver instead of a stub. A stub only proves
+# that the agent sends *something*. A real collector proves that the nesting,
+# the field numbers and the semantic-convention names are right. A stub would
+# get exactly those things wrong in the same way as the agent.
 #
 #   kubectl apply -f deploy/dev/otelcol.yaml
 #
 # Endpoints: http://otelcol.otel-dev:4318   (OTLP/HTTP, POST /v1/logs)
 #            otelcol.otel-dev:4317          (OTLP/gRPC, LogsService/Export)
 #
-# Note the short form. Scripts address this service as "otelcol.otel-dev" and
-# let the pod's search domains finish the name, for the reason
-# deploy/dev/loki.yaml gives: the DNS domain is not the same everywhere.
+# Scripts use the short name "otelcol.otel-dev" and let the pod's search
+# domains complete it, for the reason deploy/dev/loki.yaml gives: the cluster
+# DNS domain is not the same everywhere.
 #
-# WHY IT FORWARDS TO LOKI. The collector will happily accept a request and say
-# nothing about what was in it, which proves only that the bytes parsed. Loki
-# is already in this cluster, speaks OTLP natively at /otlp/v1/logs, and is
-# queryable -- so exporting there gives scripts/otel-check.sh something to read
-# back. That puts *two* independent OTLP implementations between the agent and
-# the assertion: the collector parses our protobuf, and Loki parses the
-# collector's. A field number we got wrong has to survive both to go unnoticed.
+# WHY IT FORWARDS TO LOKI. The collector accepts a request without showing
+# what was in it, which proves only that the bytes parsed. Loki is already in
+# this cluster, accepts OTLP natively at /otlp/v1/logs, and can be queried. So
+# exporting there gives scripts/otel-check.sh something to read back. It also
+# puts *two* independent OTLP implementations between the agent and the check.
+# The collector parses our protobuf, and Loki parses the collector's. A wrong
+# field number would have to get past both to go unnoticed.
 ---
 apiVersion: v1
 kind: Namespace
@@ -41,10 +40,10 @@ data:
         protocols:
           grpc:
             endpoint: 0.0.0.0:4317
-            # Left at the default 4 MiB on purpose. It is the limit the agent
-            # cannot see and has to stay under, so the one cluster where that
-            # is exercised should use the number everybody else's collector
-            # will have. src/sink_otlp.c holds requests to 3 MiB against it.
+            # Left at the default 4 MiB on purpose. The agent cannot see this
+            # limit and must stay under it, so the one cluster that tests this
+            # should use the value most other collectors will have.
+            # src/sink_otlp.c keeps requests under 3 MiB for this reason.
           http:
             endpoint: 0.0.0.0:4318
 
@@ -53,30 +52,31 @@ data:
         timeout: 1s
 
     exporters:
-      # Loki 3 accepts OTLP directly. Resource attributes it does not promote
-      # to labels become structured metadata, which is why otel-check.sh can
-      # query on service_name and still read k8s.pod.name back.
+      # Loki 3 accepts OTLP directly. Resource attributes that Loki does not
+      # promote to labels become structured metadata. That is why
+      # otel-check.sh can query on service_name and still read k8s.pod.name
+      # back.
       otlp_http/loki:
         logs_endpoint: http://loki.loki-dev:3100/otlp/v1/logs
         tls:
           insecure: true
-      # There is deliberately no `debug` exporter here, and it is worth saying
-      # why: it logs a line per batch, this cluster's agent collects every
-      # namespace including this one, and those lines come back as records --
-      # which produce more lines. It does not amplify, but it does not settle
-      # either: with no other traffic at all the pair would tick over at about
-      # a record a second, for ever. The agent refuses to collect its own
-      # container log for the same reason (`input.collect_self`).
+      # There is no `debug` exporter here, on purpose. It logs a line per
+      # batch, and this cluster's agent collects every namespace, including
+      # this one. Those lines come back as records, which produce more lines.
+      # The loop does not grow, but it never stops either. With no other
+      # traffic, the pair would produce about one record a second, for ever.
+      # For the same reason, the agent does not collect its own container log
+      # by default (`input.collect_self`).
       #
-      # What it was there for is covered without the loop: otel-check.sh reads
-      # what arrived back out of Loki, and the counters below say how much the
-      # receiver took and how much went on.
+      # The checks a debug exporter would give are covered without the loop.
+      # otel-check.sh reads what arrived back from Loki, and the metrics below
+      # show how much the receiver accepted and how much it passed on.
 
     service:
       telemetry:
         metrics:
-          # otelcol_receiver_accepted_log_records is what the agent's own
-          # logagent_sink_sent_total is compared against.
+          # otelcol_receiver_accepted_log_records is compared with the agent's
+          # own logagent_sink_sent_total.
           readers:
             - pull:
                 exporter:

@@ -1,7 +1,7 @@
 {{- if .Values.service.enabled }}
-# `helm test`: an agent answers /readyz with "ok" and serves its metrics
-# through the headless Service (DNS returns the agents; wget asks the first),
-# and so does the control plane when there is one.
+# `helm test`: checks that an agent responds "ok" on /readyz and serves its
+# metrics through the headless Service. DNS returns all agents, and wget uses
+# the first. If the control plane is enabled, the test checks it the same way.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -13,7 +13,7 @@ metadata:
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-    # A run-to-completion check (restartPolicy Never) has nothing to probe.
+    # A pod that runs to completion (restartPolicy Never) needs no probes.
     ignore-check.kube-linter.io/no-liveness-probe: "helm test pod: runs its requests and exits"
     ignore-check.kube-linter.io/no-readiness-probe: "helm test pod: never receives traffic"
 spec:
@@ -40,10 +40,10 @@ spec:
       command: [/bin/sh, -ec]
       args:
         - |
-          # A Service has an address for its pods once their endpoints are
-          # published and DNS has them, which can trail the readiness that
-          # `helm install --wait` saw: each request is made again until it
-          # is answered, thirty times two seconds apart.
+          # A Service name resolves to its pods only after their endpoints
+          # are published and DNS has them. That can happen later than the
+          # readiness that `helm install --wait` waited for. So each request
+          # is retried up to thirty times, two seconds apart.
           get() {
             tries=0
             while ! body=$(wget -q -T 10 -O - "$1"); do

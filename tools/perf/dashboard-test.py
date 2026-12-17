@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Writes promtool's test of the operations dashboard's numbers, on stdout.
+"""Writes a promtool test of the operations dashboard's numbers to stdout.
 
     python3 tools/perf/dashboard-test.py [dashboard.json] > tools/perf/data/dashboard-test.yaml
 
-tools/perf/rules-test.sh runs this and then promtool. The queries are read out
-of charts/logagent/files/dashboards/logagent-operations.json, so what is tested
-is what the dashboard asks; the thresholds are read there too, and a number is
-"not green" from its second threshold on.
+tools/perf/rules-test.sh runs this script and then promtool. The queries are
+read from charts/logagent/files/dashboards/logagent-operations.json, so the
+test checks the queries the dashboard runs. The thresholds are read from there
+too. A number is "not green" from its second threshold on.
 
-A case is three processes -- agents a and b, control plane c -- that are well,
-with one thing made wrong for a. It names the alerts that must be firing an
-hour and a half in, and the numbers that must have left green by then; every
-other alert must be silent, every other number green, and the table of firing
-alerts must list those alerts and no other. The series are what an agent
-exposes: one it makes as it counts its first is not there before, and begins
-at that count. Each alert has a case of its own,
-which is how "every alert's condition is behind one of the numbers" is held
-to.
+Each case starts from three healthy processes: agents a and b, and control
+plane c. Then one thing is made wrong, on a or on c. The case lists the alerts
+that must be firing 90 minutes in, and the numbers that must have left green
+by then. Every other alert must be silent and every other number green. The
+table of firing alerts must list exactly the firing alerts. The series match
+what an agent exports. A series that the agent creates when it counts its
+first event does not exist before that, and starts at that count. Each alert
+has its own case, so the test checks that every alert's condition shows in one
+of the numbers.
 """
 import json
 import sys
@@ -30,22 +30,24 @@ MIB = 1024 * 1024
 
 
 def s(name, pod, more=''):
-    """One series of a process, with the labels a scrape gives all of them."""
+    """Returns a series of a process, with the labels a scrape adds to every series."""
     return '%s{pod="%s", %s%s}' % (name, pod, PODS[pod], ', ' + more if more else '')
 
 
 FLAT0, RISING = '0+0x120', '0+60x120'
-# A counter of milliseconds that counts every one of them.
+# A milliseconds counter that grows by 60000 each minute, so it counts all of
+# the time.
 ALL_OF_IT = '0+60000x120'
-# A series the agent makes as it counts its first: of a file and a level, as
-# those of logagent_records_dropped_total are. It is not there, and then it
-# is there with a count; half an hour in and counting on, or five minutes
-# before the numbers are read and never again.
+# A series the agent creates when it counts the first event, as it does for
+# each file and level of logagent_records_dropped_total. The series is absent
+# and then appears with a count. BORN_RISING appears 30 minutes in and keeps
+# rising. BORN_ONCE appears five minutes before the numbers are read and never
+# changes.
 BORN_RISING, BORN_ONCE = '_x30 4+2x90', '_x85 7+0x35'
-# A process that started again an hour in; and the value it had from then.
+# The start time of a process that restarted an hour in.
 AGAIN = '0+0x59 3600+0x60'
-# How long a process has run: from the first sample, and one that started
-# again an hour in.
+# The uptime of a process that started at the first sample (UP), and of one
+# that restarted an hour in (UP_AGAIN).
 UP, UP_AGAIN = '0+60x120', '0+60x58 0+60x61'
 
 
@@ -70,16 +72,17 @@ def well():
     for p in ('a', 'b'):
         w[s('logagent_sink_sent_total', p, 'sink="loki"')] = '0+600x120'
         w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="rejected"')] = FLAT0
-        # Read again by the next start, and what the configuration asked for:
-        # neither is a loss.
+        # Records dropped at shutdown are read again by the next start, and
+        # records dropped by a routing rule were dropped as configured.
+        # Neither is a loss.
         w[s('logagent_sink_dropped_total', p, 'sink="loki", reason="shutdown"')] = RISING
         w[s('logagent_records_dropped_total', p, 'reason="routing_rule", level="debug"')] = RISING
         w[s('logagent_deleted_bytes_abandoned_total', p, 'cause="budget"')] = FLAT0
         w[s('logagent_bytes_gone_undelivered_total', p)] = FLAT0
         w[s('logagent_sink_delay_seconds', p, 'sink="loki"')] = '2+0x120'
         w[s('logagent_unread_bytes', p)] = '4096+0x120'
-        # A sink that keeps up: a batch filling most of the time, a request
-        # out for the rest, a queue that is never full.
+        # A sink that keeps up. It fills a batch most of the time, has a
+        # request in flight the rest of the time, and its queue is never full.
         w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="batch"')] = '0+45000x120'
         w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="request"')] = '0+15000x120'
         w[s('logagent_sink_wait_ms_total', p, 'sink="loki", cause="server"')] = FLAT0
@@ -94,7 +97,8 @@ def well():
         w[s('logagent_files_deferred', p)] = FLAT0
         w[s('logagent_checkpoint_write_failures_total', p, 'cause="no_space"')] = FLAT0
         w[s('logagent_reread_bytes_total', p, 'why="no_positions"')] = FLAT0
-        # A file that was replaced under its name: sent again, and no trouble.
+        # A file that was replaced under the same name. Its lines are sent
+        # again, which is not a problem.
         w[s('logagent_reread_bytes_total', p, 'why="another_file"')] = '500+0x120'
         w[s('logagent_logconfig_resources_left_out', p)] = FLAT0
         w[s('logagent_overlay_errors_total', p)] = FLAT0
@@ -108,13 +112,13 @@ def well():
     w[s('logagent_cp_connects_denied_total', 'c', 'cause="token"')] = FLAT0
     w[s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"')] = FLAT0
     w[s('logagent_cp_logconfigs_rejected', 'c')] = FLAT0
-    # A control plane holds every pod of the cluster: its memory is not an
-    # agent's, and the number is the agents'.
+    # A control plane caches every pod of the cluster, so it uses more memory
+    # than an agent. The memory number shows agents only.
     w[s('logagent_resident_memory_bytes', 'c')] = '50000000+0x120'
     return w
 
 
-# (name, what is wrong, the alerts firing, the numbers not green)
+# (name, series changed from well(), alerts firing, numbers not green)
 CASES = [
     ('all is well', {}, [], []),
     ('a sink discards records',
@@ -123,8 +127,8 @@ CASES = [
     ('no memory for records',
      {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory", level="info"'): BORN_RISING},
      ['RecordsLostToMemory'], ['Lost']),
-    # Seven records in one moment and no more: all there is of it is a series
-    # that begins at seven, which no increase() sees.
+    # Seven records lost at once, and no more. The only trace is a series
+    # that starts at seven, which increase() does not see.
     ('no memory for a burst of records',
      {s('logagent_records_dropped_total', 'a', 'reason="out_of_memory", level="error"'): BORN_ONCE},
      ['RecordsLostToMemory'], ['Lost']),
@@ -136,8 +140,9 @@ CASES = [
       s('logagent_uptime_seconds', 'a'): UP_AGAIN,
       s('logagent_bytes_gone_undelivered_total', 'a'): then(4096)},
      ['LogsGoneUndelivered'], ['Lost unread']),
-    # What a start found stays on its counters for as long as it runs: it is
-    # news for the hour after, and on the dashboard while the start is in view.
+    # What the agent found at startup stays in its counters while it runs.
+    # The alert fires only in the first hour. The dashboard shows it while
+    # the start is in the time range.
     ('files a start found gone, long ago',
      {s('logagent_bytes_gone_undelivered_total', 'a'): '4096+0x120'},
      [], []),
@@ -165,7 +170,8 @@ CASES = [
       s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="request"'): FLAT0,
       s('logagent_sink_full_ms_total', 'a', 'sink="loki"'): ALL_OF_IT},
      ['SinkFailing'], ['Sinks held up']),
-    # A failed attempt now and then is made again: a hundredth of the time.
+    # A request fails now and then and is retried. Retries take 1% of the
+    # time.
     ('a destination that fails a request now and then',
      {s('logagent_sink_wait_ms_total', 'a', 'sink="loki", cause="server"'): '0+600x120'},
      [], []),
@@ -177,8 +183,8 @@ CASES = [
     ('a process that keeps starting',
      {s('logagent_start_time_seconds', 'a'): '0+0x59 3600+0x4 3900+0x4 4200+0x4 4500+0x4 4800+0x40'},
      ['Restarting'], ['Processes/unwell']),
-    # Stopped for a quarter of an hour, and back five minutes before the
-    # numbers are read: no sample of the ten minutes is from before the stop.
+    # Stopped for 15 minutes, and back five minutes before the numbers are
+    # read. No sample in the ten-minute window is from before the stop.
     ('a process back from a stop longer than the window',
      {s('logagent_loop_stalled_ms_total', 'a'): '0+0x70 stale _x14 900000+0x34'},
      ['Stalled'], ['Processes/unwell']),
@@ -199,8 +205,9 @@ CASES = [
     ('the LogConfig watch gone quiet',
      {s('logagent_cp_logconfig_stale_seconds', 'c'): '400+0x120'},
      ['LogConfigStale'], ['Metadata trouble']),
-    # A cluster without the CRD is looked at about every five minutes, and
-    # each look is the apiserver's word: nothing is wrong with it.
+    # In a cluster without the CRD, the control plane checks about every five
+    # minutes. Each check gets a valid response from the apiserver, so nothing
+    # is wrong.
     ('no LogConfig CRD in the cluster',
      {s('logagent_cp_logconfig_available', 'c'): FLAT0,
       s('logagent_cp_logconfig_stale_seconds', 'c'): '0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 0+60x6 '
@@ -225,25 +232,26 @@ CASES = [
     ('a control plane that refuses agents',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="token"'): RISING},
      ['ControlPlaneRefusing'], ['Metadata trouble']),
-    # An agent that asks before the control plane has seen its pod is refused
-    # once and asks again: every agent that starts does, and a roll of them
-    # all is no trouble.
+    # An agent that connects before the control plane has seen its pod is
+    # refused once and connects again. Every agent that starts does this, and
+    # a rollout of all agents is not a problem.
     ('agents refused once as they start',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"'): '0+0x87 2+0x32'},
      [], []),
-    # Agents that ask again every twelve minutes, a reconnect_max of ten and
-    # what is added to keep them apart, and are refused every time.
+    # Agents that retry every twelve minutes (a reconnect_max of ten plus
+    # jitter) and are refused every time.
     ('a control plane that refuses agents that seldom ask',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="token"'):
       '0+0x5 4+0x11 8+0x11 12+0x11 16+0x11 20+0x11 24+0x11 28+0x11 32+0x30'},
      ['ControlPlaneRefusing'], ['Metadata trouble']),
-    # And agents that were refused for two minutes a quarter of an hour ago:
-    # once in each of the two quarters of an hour, which meet there.
+    # Agents that were refused for two minutes, 15 minutes ago. The refusals
+    # fall where the rule's two 15-minute windows meet, so each window sees
+    # one.
     ('agents refused as they started a quarter of an hour ago',
      {s('logagent_cp_connects_denied_total', 'c', 'cause="unknown_pod"'): '0+0x74 2+0x1 5+0x43'},
      [], []),
-    # What a scan could not do, as it found it an hour ago: the attempts
-    # were counted then and not since.
+    # Problems a scan found an hour ago. The failed attempts were counted
+    # then and not since.
     ('a pods directory that cannot be listed',
      {s('logagent_dir_read_errors_total', 'a', 'cause="permission"'): '0+0x29 1+0x90',
       s('logagent_dirs_unreadable', 'a', 'cause="permission"'): '0+0x29 1+0x90'},
@@ -264,9 +272,9 @@ CASES = [
      {s('logagent_file_limit_hits_total', 'a'): '0+0x29 4+0x90',
       s('logagent_files_over_limit', 'a'): '0+0x29 4+0x90'},
      ['FileLimitReached'], ['File trouble']),
-    # A file that could not be opened at one scan and was at the next, and
-    # files past the limit for a few minutes: neither alert is firing, and
-    # the number is green.
+    # A file that could not be opened at one scan but could at the next, and
+    # files over the limit for a few minutes. Neither alert fires, and the
+    # number stays green.
     ('a file that could not be opened for three minutes',
      {s('logagent_file_open_errors_total', 'a', 'cause="descriptors"'): '0+0x86 9+0x33',
       s('logagent_files_unreadable', 'a', 'cause="descriptors"'): '0+0x86 1+0x33'},
@@ -277,8 +285,8 @@ CASES = [
       s('logagent_watch_errors_total', 'a', 'cause="memory"'): '0+0x83 30+0x36',
       s('logagent_watches_unset', 'a', 'cause="memory"'): '0+0x83 5+0x36'},
      [], []),
-    # Files wait for a moment whenever a pod starts: the alert is still
-    # pending, and the table of firing alerts has no row for it.
+    # Files are deferred for a moment whenever a pod starts. The alert is
+    # still pending, and the table of firing alerts has no row for it.
     ('files held unread for five minutes',
      {s('logagent_files_deferred', 'a'): '0+0x84 3+0x35'},
      [], []),
@@ -288,8 +296,8 @@ CASES = [
     ('a positions file that cannot be written',
      {s('logagent_checkpoint_write_failures_total', 'a', 'cause="no_space"'): RISING},
      ['PositionsNotWritten'], ['File trouble']),
-    # Counted as the agent started, before anything scraped it: the series
-    # is there with its count, five minutes before the numbers are read.
+    # Counted when the agent started, before the first scrape. The series
+    # appears with its count five minutes before the numbers are read.
     ('a remembered document that could not be read at the start',
      {s('logagent_checkpoint_write_failures_total', 'c', 'cause="permission"'): '_x85 1+0x35'},
      ['PositionsNotWritten'], ['File trouble']),
@@ -305,8 +313,8 @@ CASES = [
     ('a LogConfig held to be invalid',
      {s('logagent_cp_logconfigs_rejected', 'c'): '2+0x120'},
      ['LogConfigRejected'], ['Config not applied']),
-    # Refused once, an hour and a half before the numbers are read, and not
-    # put right since.
+    # Refused once, 90 minutes before the numbers are read, and not fixed
+    # since.
     ('a pushed override refused',
      {s('logagent_overlay_errors_total', 'a'): '1+0x120',
       s('logagent_pushed_document_refused', 'a', 'document="overrides"'): '1+0x120'},
@@ -322,16 +330,17 @@ CASES = [
      {s('logagent_resident_memory_bytes', 'a'): '30000000+0x120'},
      [], ['Memory, top agent']),
 ]
-# The table of firing alerts: a row an alert, a pod and a sink, whose value
-# is when it began, in milliseconds. The sink's alert names its cause in its
-# text, not in a label of the row.
+# The table of firing alerts has one row per alert, pod and sink. The value
+# is the time the alert started, in milliseconds. LogagentSinkFailing names
+# its cause in its text, not in a label of the row.
 TABLE_CASE = 'a destination that is down'
 TABLE_ROWS = ['{alertname="LogagentSinkFailing", pod="a", sink="loki"}']
-# Half of ten minutes is under the cause five minutes in.
+# The alert starts five minutes in, when the cause covers half of the
+# ten-minute window.
 TABLE_SINCE = 300000
-# The line that says when records were lost, in the case that loses them in
-# one moment, eighty-five minutes in: off the floor a minute later, for the
-# two minutes a rate is taken over, and on it again after.
+# The graph line for lost records, in the case that loses records once, at
+# minute 85. The line is above zero a minute later, for the two minutes the
+# rate covers, and back at zero after that.
 LINE_CASE = 'no memory for a burst of records'
 LINE = ('Delivered, by sink, and lost', 'lost')
 LINE_AT = (('86m', 1), ('90m', 0))
@@ -346,7 +355,10 @@ def grafana(expr):
 
 
 def numbers(dashboard):
-    """Every number that has a colour to leave green for: (name, query, from where)."""
+    """Returns every stat number that has a non-green threshold.
+
+    Each entry is (name, query, value at which the number stops being green).
+    """
     out = []
     for panel in dashboard['panels']:
         if panel['type'] != 'stat':
@@ -407,7 +419,7 @@ def main():
             out.append('      # %s\n      - expr: |\n%s' % (n, block('(\n%s\n) >= bool %r' % (expr, at), 10)))
             out.append("        eval_time: %s\n        exp_samples:\n          - labels: '{}'\n"
                        "            value: %d\n" % (AT, 1 if n in amber else 0))
-        # The table lists the alerts that are firing, and no other.
+        # The table lists exactly the alerts that are firing.
         out.append('      - expr: |\n%s        eval_time: %s\n'
                    % (block('group by (alertname) (\n%s\n)' % table, 10), AT))
         if alerts:

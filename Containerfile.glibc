@@ -1,56 +1,57 @@
-# The same agent against glibc, on a distroless base.
+# The same agent built against glibc, on a distroless base.
 #
 #   podman build --platform linux/amd64 -t <ref> -f Containerfile.glibc .
 #
-# TOOLCHAIN and VERSION as in Containerfile.
+# TOOLCHAIN and VERSION work as in Containerfile.
 #
-# Containerfile is the smaller image and this is the one that can be measured.
-# Both build the same source; they differ in which libc the binary is linked
-# against, and that turns out to decide two things the agent says about itself.
+# Containerfile builds the smaller image, and this image can be measured.
+# Both build the same source. They differ in the libc the binary is linked
+# against, and that decides two things the agent reports about itself.
 #
-# WHAT GLIBC BUYS.
+# WHAT GLIBC GIVES.
 #
 # 1. logagent_heap_bytes and the other heap gauges. They come from mallinfo2,
-#    which is glibc's; memstat.c compiles them out otherwise and the agent
-#    reports zero for how much heap it is holding.
+#    which only glibc has. Without it, memstat.c compiles them out and the
+#    agent reports zero heap.
 #
 # 2. logagent_alloc_blocks_live. The allocation counters come from --wrap,
-#    which rewrites the references the linker resolves. Linked dynamically,
-#    libc's own malloc and free calls stay inside libc and neither is seen, so
-#    a pair it makes is invisible and allocate-minus-free stays true. Linked
-#    statically -- which is what a FROM scratch image requires -- libc's
-#    objects are linked like ours, and on musl only one half of
-#    opendir/closedir resolves through the wrappers: the gauge then gained one
-#    phantom block per file-tree scan, about seven a second, a hundred and
-#    forty thousand over an afternoon, against resident memory that never
-#    moved. memstat_live_reliable() now detects that and withholds the gauge,
-#    so the static image is honest -- but honest about having nothing to say.
+#    which rewrites the references that the linker resolves. In a dynamic
+#    link, libc's own malloc and free calls stay inside libc and are not
+#    counted. So a pair that libc makes is invisible, and allocations minus
+#    frees stays correct. In a static link, which a FROM scratch image
+#    requires, libc's objects are linked like ours. On musl only one of
+#    opendir and closedir then goes through the wrappers. The gauge would
+#    grow by one phantom block per file tree scan, about seven a second or
+#    140,000 over an afternoon, while resident memory stays the same.
+#    memstat_live_reliable() detects this, and the agent then does not
+#    export the gauge. So the static image reports nothing wrong, but it has
+#    no value to report.
 #
-# 3. Parity with the development cluster, which is glibc. A measurement that
-#    holds there holds here, including the allocator's own behaviour.
+# 3. Parity with the development cluster, which uses glibc. A measurement
+#    that holds there also holds here, including the allocator's behavior.
 #
-# WHAT IT COSTS. A libc in the image, and the base that carries it: about
-# twenty megabytes against one and a quarter. Something to keep in step with
-# its own distribution's updates, where FROM scratch has nothing to scan but
-# the binary. That is a real trade and Containerfile's header states the other
-# side of it plainly.
+# WHAT IT COSTS. A libc in the image, and the base image that contains it:
+# about twenty megabytes instead of one and a quarter. The base must be kept
+# up to date with its distribution's updates, while a FROM scratch image has
+# nothing to scan except the binary. This is a real trade-off, and the
+# header of Containerfile describes the other side.
 #
-# WHY NOT STATIC GLIBC, which would keep FROM scratch and mallinfo2 both: the
-# agent resolves names, and glibc's getaddrinfo wants NSS modules it dlopens at
-# runtime. A static link either fails to find them or warns and behaves
-# differently from the build it was tested as. musl is the libc that statically
-# links cleanly, which is why the scratch image uses it.
+# WHY NOT STATIC GLIBC, which would keep both FROM scratch and mallinfo2: the
+# agent resolves names, and glibc's getaddrinfo needs NSS modules that it
+# loads with dlopen at runtime. A static link either cannot find them, or it
+# warns and behaves differently from the build that was tested. musl links
+# statically without these problems, so the scratch image uses musl.
 #
-# The build stage is the image the development builder runs -- the toolchain
-# built by deploy/dev/toolchain/Containerfile, on trixie -- so the binary here
-# and the binary `scripts/devpod.sh run make` produces come off the same
-# compiler and the same glibc as the runtime base below.
+# The build stage uses the image that the development builder runs: the
+# toolchain built by deploy/dev/toolchain/Containerfile, on trixie. So the
+# binary here and the one that `scripts/devpod.sh run make` produces come
+# from the same compiler and the same glibc as the runtime base below.
 ARG TOOLCHAIN=localhost/logagent-toolchain:2026-12-14
 FROM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
 ARG VERSION
-# Only glibc may be needed at runtime: the base below has no libgcc_s, which
+# Only glibc may be needed at runtime. The base below has no libgcc_s, which
 # clang would otherwise link for its builtins.
 RUN make -j"$(nproc)" LDFLAGS=-static-libgcc ${VERSION:+VERSION=$VERSION} && \
     ./build/logagent -V && \
@@ -59,21 +60,22 @@ RUN make -j"$(nproc)" LDFLAGS=-static-libgcc ${VERSION:+VERSION=$VERSION} && \
     ! grep -vE 'libc\.so|ld-linux' /tmp/needed && \
     sh scripts/hardening-check.sh ./build/logagent
 
-# base rather than static: static-debian carries no libc, and this binary needs
-# one. It brings glibc, its loader and the NSS modules getaddrinfo dlopens.
-# Nothing else is needed -- the TLS trust anchors are compiled into the binary
-# (src/cacerts.pem, embedded by src/cacerts.c), so there is no ca-certificates
-# to keep current either.
+# base, not static, because static-debian has no libc and this binary needs
+# one. base provides glibc, its loader and the NSS modules that getaddrinfo
+# loads. Nothing else is needed. The TLS trust anchors are compiled into the
+# binary (src/cacerts.pem, embedded by src/cacerts.c), so there is no
+# ca-certificates package to keep current either.
 FROM gcr.io/distroless/base-debian13:latest@sha256:923cd61432dc06a56a66d41059814c462411d341c2e5aec92f3f281667a6dd69
 COPY --from=build /src/build/logagent /logagent
-# The licences of the agent and of the libraries linked into it (glibc's are
-# the base image's own, under /usr/share/doc).
+# The licenses of the agent and of the libraries linked into it. glibc's
+# licenses are in the base image, under /usr/share/doc.
 COPY LICENSE /licenses/logagent/LICENSE
 COPY third_party/mbedtls/LICENSE /licenses/mbedtls/LICENSE
 COPY third_party/nghttp2/COPYING /licenses/nghttp2/COPYING
-# Unprivileged unless told otherwise, which is all the control plane and a
-# configuration check (-t) need. The agents read the kubelet's /var/log/pods
-# (root, mode 0640), so their pods ask for uid 0 (runAsUser: 0, as the Helm
-# chart and deploy/ do), with every capability dropped.
+# Runs unprivileged by default, which is enough for the control plane and
+# for a configuration check (-t). The agents read the kubelet's
+# /var/log/pods (owned by root, mode 0640), so their pods request uid 0
+# (runAsUser: 0, as the Helm chart and deploy/ do), with every capability
+# dropped.
 USER 65532:65532
 ENTRYPOINT ["/logagent"]

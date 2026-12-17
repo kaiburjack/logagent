@@ -21,12 +21,15 @@
 {{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{/* The control plane's objects: <fullname>-control-plane */}}
+{{/* Name of the control plane's objects: <fullname>-control-plane */}}
 {{- define "logagent.cpName" -}}
 {{- printf "%s-control-plane" (include "logagent.fullname" . | trunc 49 | trimSuffix "-") }}
 {{- end }}
 
-{{/* Cluster-scoped objects carry the namespace: one release name may be used in two */}}
+{{/*
+Name of a cluster-scoped object. It includes the namespace, because releases
+in two namespaces can have the same name.
+*/}}
 {{- define "logagent.clusterName" -}}
 {{- printf "%s-%s" (include "logagent.namespace" .root) .name | trunc 63 | trimSuffix "-" }}
 {{- end }}
@@ -44,7 +47,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- end }}
 
-{{/* Labels of a pod template: the stable ones, commonLabels and the image's version */}}
+{{/* Pod template labels: the stable labels, commonLabels and the image version */}}
 {{- define "logagent.podLabels" -}}
 {{ include "logagent.stableLabels" . }}
 {{- with .Values.commonLabels }}
@@ -54,8 +57,9 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 
 {{/*
-Labels that do not change with the chart, for pod templates: a changed label
-in a pod template restarts the pods. The pods add logagent.podVersionLabel.
+Labels that do not change with the chart version, for pod templates. A
+changed label in a pod template restarts the pods. Pod templates add
+logagent.podVersionLabel to these.
 */}}
 {{- define "logagent.stableLabels" -}}
 app.kubernetes.io/name: {{ include "logagent.name" . }}
@@ -84,7 +88,7 @@ app.kubernetes.io/component: control-plane
 {{- end }}
 {{- end }}
 
-{{/* imagePullSecrets, from `{name: ...}` entries or bare names */}}
+{{/* Renders imagePullSecrets from `{name: ...}` entries or bare names */}}
 {{- define "logagent.imagePullSecrets" -}}
 {{- if .Values.imagePullSecrets -}}
 imagePullSecrets:
@@ -103,11 +107,12 @@ imagePullSecrets:
 {{- end }}
 
 {{/*
-The tag an image is pulled by: image.tag; else, without a digest, `default`
-(the chart's appVersion); else none, so that a pinned digest stays the
-whole reference and a new chart version does not rewrite it. The tag may
-carry the digest itself ("1.38.0@sha256:...", the form Dependabot's docker
-ecosystem updates in values.yaml).
+Returns the image tag. This is image.tag if it is set. Otherwise, without a
+digest, it is `default` (the chart's appVersion). With a digest and no tag,
+it is empty, so that the pinned digest is the whole reference and a new chart
+version does not change it. The tag may include the digest
+("1.38.0@sha256:...", the form that Dependabot's docker ecosystem updates in
+values.yaml).
 */}}
 {{- define "logagent.imageTag" -}}
 {{- $tag := toString (.image.tag | default "") }}
@@ -115,7 +120,7 @@ ecosystem updates in values.yaml).
 {{- $tag }}
 {{- end }}
 
-{{/* repository[:tag][@digest] */}}
+{{/* Returns the image reference: repository[:tag][@digest] */}}
 {{- define "logagent.imageRef" -}}
 {{- $tag := include "logagent.imageTag" . }}
 {{- $ref := .image.repository }}
@@ -128,12 +133,12 @@ ecosystem updates in values.yaml).
 {{- end }}
 
 {{/*
-The pods' app.kubernetes.io/version: the tag of the image they run, without
-a digest, so it changes exactly when the image does, and only if it is a
-valid label value. Never the chart's own version or appVersion: anything in
-a pod template that follows the chart rather than what the pod runs would
-roll every pod on a chart upgrade that changed nothing (scripts/chart-lint.sh
-checks that it does not).
+The pods' app.kubernetes.io/version label: the tag of the image they run,
+without the digest. It changes exactly when the image changes. It is set only
+if the tag is a valid label value. It follows the image, not the chart,
+because a pod template value that follows the chart would restart every pod
+on a chart upgrade that changed nothing else. scripts/chart-lint.sh checks
+that a chart upgrade alone does not change the pod templates.
 */}}
 {{- define "logagent.podVersionLabel" -}}
 {{- $tag := include "logagent.imageTag" (dict "image" .Values.image "default" .Chart.AppVersion) | splitList "@" | first }}
@@ -142,7 +147,10 @@ app.kubernetes.io/version: {{ $tag | quote }}
 {{- end }}
 {{- end }}
 
-{{/* The agent's duration ("250ms", "5s", "10m", "2h") in milliseconds; "" for anything else */}}
+{{/*
+Converts an agent duration ("250ms", "5s", "10m", "2h") to milliseconds.
+Returns "" for any other format.
+*/}}
 {{- define "logagent.ms" -}}
 {{- $d := toString . }}
 {{- if regexMatch "^[0-9]+(ms|s|m|h)$" $d }}
@@ -152,9 +160,13 @@ app.kubernetes.io/version: {{ $tag | quote }}
 {{- end }}
 {{- end }}
 
-{{/* Refuses an agent startup probe that its first start can outlast: Ready comes after the wait
-for the first pod list (enrich.kubernetes.startup_grace) and the first scan of the node, given
-thirty seconds here, and a start the probe gives up on is killed and waits as long again. */}}
+{{/*
+Fails if the agent's startup probe can give up before the agent's first start
+is done. The agent becomes Ready after it waits for the first pod list
+(enrich.kubernetes.startup_grace) and scans its node, which this check allows
+thirty seconds. If the probe gives up, the kubelet kills the agent, and the
+next start waits as long again.
+*/}}
 {{- define "logagent.checkStartupProbe" -}}
 {{- $c := .root.Values.config | default dict }}
 {{- if ne (toString (dig "enrich" "kubernetes" "enabled" true $c)) "false" }}
@@ -167,25 +179,29 @@ thirty seconds here, and a start the probe gives up on is killed and waits as lo
 {{- end }}
 {{- end }}
 
-{{/* "true" when the agents ask the apiserver for pod metadata themselves */}}
+{{/* Returns "true" if the agents read pod metadata from the apiserver directly */}}
 {{- define "logagent.agentsReadPods" -}}
 {{- $on := dig "enrich" "kubernetes" "enabled" true (.Values.config | default dict) }}
 {{- if and (ne (toString $on) "false") (not .Values.controlPlane.enabled) }}true{{ end }}
 {{- end }}
 
-{{/* "true" when a rule, an expression or a field of the configuration reads a
-namespace's labels: config.enrich.kubernetes.namespaces, or the control
-plane's own. Whoever asks the apiserver for pods then asks it for namespaces
-as well */}}
+{{/*
+Returns "true" when the configuration reads namespace labels. That is when
+config.enrich.kubernetes.namespaces is true, or when the control plane is
+enabled and its own setting is true. Then the component that watches pods
+also watches namespaces.
+*/}}
 {{- define "logagent.namespacesWatched" -}}
 {{- $agents := dig "enrich" "kubernetes" "namespaces" false (.Values.config | default dict) }}
 {{- $cp := dig "enrich" "kubernetes" "namespaces" false (.Values.controlPlane.config | default dict) }}
 {{- if or (eq (toString $agents) "true") (and .Values.controlPlane.enabled (eq (toString $cp) "true")) }}true{{ end }}
 {{- end }}
 
-{{/* The DaemonSet's update strategy, without a surge: the new agent on a
-node waits for the old one to let go of the position file, and a surge
-deletes the old one only once the new one is ready */}}
+{{/*
+The DaemonSet's update strategy. Fails if it sets maxSurge, because the new
+agent on a node waits until the old one releases the position file, and a
+surge deletes the old agent only after the new one is ready.
+*/}}
 {{- define "logagent.updateStrategy" -}}
 {{- $s := .Values.updateStrategy | default dict }}
 {{- $surge := toString (dig "rollingUpdate" "maxSurge" 0 $s) }}
@@ -195,7 +211,7 @@ deletes the old one only once the new one is ready */}}
 {{- toYaml $s }}
 {{- end }}
 
-{{/* Node directory of the position file */}}
+{{/* Node directory of the position file. It must be an absolute, clean path. */}}
 {{- define "logagent.positionsHostPath" -}}
 {{- $p := .Values.hostPaths.positions | default (printf "/var/lib/logagent/%s-%s" (include "logagent.namespace" .) (include "logagent.fullname" .)) }}
 {{- if or (not (hasPrefix "/" $p)) (ne (clean $p) $p) }}
@@ -204,11 +220,11 @@ deletes the old one only once the new one is ready */}}
 {{- $p }}
 {{- end }}
 
-{{/* Where the position file lives in the container, and the control plane token */}}
+{{/* Container directories of the position file and of the control plane token */}}
 {{- define "logagent.positionsDir" -}}/var/lib/logagent{{- end }}
 {{- define "logagent.tokenDir" -}}/etc/logagent-cp{{- end }}
 
-{{/* The Secret holding the control plane token, and its key */}}
+{{/* Name of the Secret with the control plane token, and the token's key */}}
 {{- define "logagent.cpTokenSecretName" -}}
 {{- .Values.controlPlane.token.existingSecret | default (printf "%s-token" (include "logagent.cpName" .)) }}
 {{- end }}
@@ -217,11 +233,12 @@ deletes the old one only once the new one is ready */}}
 {{- end }}
 
 {{/*
-The control plane token when the chart generates it: the live Secret's
-(lookup, on upgrades), else a new random one. `helm template` cannot look up
-and gets a new one on every render: use controlPlane.token.existingSecret
-there. Kept for the rest of the render, so the Secret and the pods' checksums
-see the same token.
+Returns the control plane token that the chart generates. On upgrades it
+reads the token from the live Secret with lookup. Otherwise it creates a new
+random token. `helm template` cannot use lookup and gets a new token on every
+render, so set controlPlane.token.existingSecret there. The token is cached
+for the rest of the render, so that the Secret and the pods' checksums use the
+same token.
 */}}
 {{- define "logagent.cpToken" -}}
 {{- if not (hasKey .Values "__logagentCpToken") }}
@@ -237,7 +254,10 @@ see the same token.
 {{- get .Values "__logagentCpToken" }}
 {{- end }}
 
-{{/* What a token rotation changes, for the pods' checksum annotations ("" with an existingSecret) */}}
+{{/*
+A checksum of the generated token, for the pods' checksum annotations, so that
+a new token restarts the pods. Empty with an existingSecret.
+*/}}
 {{- define "logagent.cpTokenChecksum" -}}
 {{- if and .Values.controlPlane.enabled (not .Values.controlPlane.token.existingSecret) }}
 {{- printf "logagent-chart-checksum:%s" (include "logagent.cpToken" .) | sha256sum }}
@@ -256,12 +276,15 @@ see the same token.
 {{- end }}
 
 {{/*
-The agent's YAML subset (docs/config.md, "The YAML subset"): maps and
-sequences by indentation, a sequence indented under its key (toYaml puts it
-at the key's indent, which the agent refuses), an empty map or sequence as
-`{}` or `[]`, strings plain where the agent reads them as typed and double
-quoted otherwise, with only the escapes it decodes. A null drops the key, as
-it does in Helm's own value merging.
+Renders a value in the agent's YAML subset (docs/config.md, "The YAML
+subset"):
+- maps and sequences by indentation
+- a sequence indented under its key (toYaml puts it at the key's indent,
+  which the agent rejects)
+- an empty map or sequence as `{}` or `[]`
+- a string plain where the agent reads it back unchanged, and double quoted
+  otherwise, with only the escapes the agent decodes
+A null value drops the key, as in Helm's own value merging.
 */}}
 {{- define "logagent.yaml" -}}
 {{- include "logagent.yaml.map" (dict "v" . "i" 0) | trimPrefix "\n" }}
@@ -332,15 +355,16 @@ it does in Helm's own value merging.
 {{- end }}
 {{- end }}
 
-{{/* Ensures .m[.k] is a map and returns nothing; read it back with get */}}
+{{/* Makes .m[.k] a map if needed. It returns nothing, so read it with get. */}}
 {{- define "logagent.ensureMap" -}}
 {{- if not (kindIs "map" (get .m .k)) }}{{ $_ := set .m .k dict }}{{ end }}
 {{- end }}
 
 {{/*
-The agents' config.yaml: .Values.config plus the chart-managed keys. Every
-check that refuses a configuration lives here, so any rendered manifest
-triggers it. The agent checks the rest at startup (`logagent -t` in CI).
+The agents' config.yaml: .Values.config plus the keys the chart sets. The
+chart's checks of .Values.config are here, so they run in every manifest that
+includes this template. The agent checks the rest at startup (`logagent -t`
+in CI).
 */}}
 {{- define "logagent.agentConfig" -}}
 {{- $c := deepCopy (.Values.config | default dict) }}
@@ -357,7 +381,7 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- if or (hasKey $k8s "source") (hasKey $k8s "control_plane") }}
 {{- fail "config.enrich.kubernetes.source and .control_plane are set by the chart: use controlPlane.enabled" }}
 {{- end }}
-{{- /* the log tree must be on the hostPaths.logs mount, or on one of extraVolumeMounts */}}
+{{- /* input.pods_dir must be below hostPaths.logs or an extraVolumeMounts path */}}
 {{- $pods := toString (dig "input" "pods_dir" "/var/log/pods" $c) }}
 {{- $mounts := list (clean .Values.hostPaths.logs) }}
 {{- range (.Values.extraVolumeMounts | default list) }}{{ $mounts = append $mounts (clean (toString .mountPath)) }}{{ end }}
@@ -368,13 +392,14 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- if not $found }}
 {{- fail (printf "config.input.pods_dir (%s) is not below hostPaths.logs (%s) or an extraVolumeMounts path: the agent could not see it" $pods .Values.hostPaths.logs) }}
 {{- end }}
-{{- /* shutdown: the drain must fit in the grace period, with room for the
-     turn under way when the signal came, the last checkpoint and the exit */}}
+{{- /* The drain must fit in the grace period, with 10s left for the loop
+     iteration that runs when the signal arrives, the last checkpoint and the
+     exit */}}
 {{- $drain := include "logagent.ms" (dig "shutdown" "drain_timeout" "5s" $c) }}
 {{- if and $drain (gt (add (int64 $drain) 10000) (mul (int64 .Values.terminationGracePeriodSeconds) 1000)) }}
 {{- fail (printf "terminationGracePeriodSeconds (%v) must exceed config.shutdown.drain_timeout (%s) by at least 10s" .Values.terminationGracePeriodSeconds (dig "shutdown" "drain_timeout" "" $c)) }}
 {{- end }}
-{{- /* chart-managed keys */}}
+{{- /* Keys the chart sets */}}
 {{- include "logagent.ensureMap" (dict "m" $c "k" "checkpoint") }}
 {{- $_ := set $c.checkpoint "path" (printf "%s/positions" (include "logagent.positionsDir" .)) }}
 {{- include "logagent.ensureMap" (dict "m" $c "k" "telemetry") }}
@@ -429,8 +454,8 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- include "logagent.ensureMap" (dict "m" $c "k" "enrich") }}
 {{- include "logagent.ensureMap" (dict "m" $c.enrich "k" "kubernetes") }}
 {{- $_ := set $c.enrich.kubernetes "enabled" true }}
-{{- /* the agents have a namespace's labels from here: what they are set to
-     read, this watches */}}
+{{- /* The agents get namespace labels from the control plane. If the agents
+     read namespace labels, the control plane must watch namespaces. */}}
 {{- if eq (toString (dig "enrich" "kubernetes" "namespaces" false (.Values.config | default dict))) "true" }}
 {{- if eq (toString (get $k8s "namespaces")) "false" }}
 {{- fail "config.enrich.kubernetes.namespaces: true with controlPlane.config.enrich.kubernetes.namespaces: false: the agents have a namespace's labels from the control plane; remove the second" }}

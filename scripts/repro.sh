@@ -1,10 +1,10 @@
 #!/bin/sh
-# Throwaway reproduction harness for one manual run of the agent.
+# Runs the agent once by hand, for reproducing a problem.
 #
 #   scripts/repro.sh            build/logagent against a synthetic tree
 #
-# Kept out of the test suite on purpose: this is for looking at an agent's own
-# log when a scenario fails, not for asserting anything.
+# This script is not part of the test suite on purpose. It is for reading the
+# agent's own log when a scenario fails, and it checks nothing.
 set -e
 
 BIN=${BIN:-build/logagent}

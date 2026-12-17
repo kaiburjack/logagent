@@ -1,14 +1,14 @@
 {{- if .Values.grafanaDashboard.enabled }}
-# The agent's dashboards, files/dashboards/, for Grafana's dashboard sidecar:
-# the detailed one, logagent.json, and the one screen for operations,
-# logagent-operations.json. Their panels are pointed at
-# grafanaDashboard.datasourceUid, their times are in the viewer's timezone.
+# The agent's dashboards from files/dashboards/, for Grafana's dashboard
+# sidecar: the detailed logagent.json and the single-screen
+# logagent-operations.json. This template points their panels at
+# grafanaDashboard.datasourceUid and shows times in the viewer's timezone.
 #
-# A ConfigMap each, and each written without its file's indentation.
-# `kubectl apply`, and whatever applies as it does, keeps the object it applied
-# in an annotation, and an object's annotations may hold 262144 bytes:
-# indented, the detailed dashboard alone is more. scripts/chart-lint.sh holds
-# each rendered ConfigMap to that.
+# Each dashboard gets its own ConfigMap, written without the file's
+# indentation. `kubectl apply`, and tools that apply the same way, store the
+# applied object in an annotation, and an object's annotations may hold at
+# most 262144 bytes. With indentation, the detailed dashboard alone is larger.
+# scripts/chart-lint.sh checks each rendered ConfigMap against that limit.
 {{- range $suffix, $file := dict "" "logagent.json" "-operations" "logagent-operations.json" }}
 ---
 apiVersion: v1

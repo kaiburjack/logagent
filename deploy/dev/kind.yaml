@@ -3,21 +3,21 @@
 #   scripts/devpod.sh up
 #
 # The working tree is bind-mounted into every node at /work, and the builder
-# pod mounts that same path, so an edit on the workstation is visible to the
-# next compile with no copying step. __REPO__ is substituted by devpod.sh with
-# the absolute path of the checkout; kind resolves it inside the podman VM,
+# pod mounts the same path. So an edit on the workstation is visible to the
+# next compile without a copy step. devpod.sh replaces __REPO__ with the
+# absolute path of the checkout. kind resolves that path inside the podman VM,
 # which shares the host filesystem.
 #
-# Every node gets the mount and not just the one the builder lands on: the
-# agent is a DaemonSet and runs the same /work/build/logagent everywhere, so a
-# node without it is a node whose agent cannot start.
+# Every node gets the mount, not only the node the builder runs on. The agent
+# is a DaemonSet and runs the same /work/build/logagent on every node, so the
+# agent cannot start on a node without the mount.
 #
-# Five workers rather than one node, because the things worth testing here only
-# exist on a fleet: a DaemonSet with an agent per node, a control plane whose
-# two replicas can actually be on different machines, its fan-out addressing
-# more than one subscriber, and pods spread across nodes so that "this node's
-# slice" means something. kind fixes a cluster's nodes when it creates it --
-# there is no adding one later -- so this file is the only place it is decided.
+# The cluster has five workers instead of one node, because some things can
+# only be tested on several nodes: a DaemonSet with one agent per node, a
+# control plane with two replicas on different machines, its fan-out to more
+# than one subscriber, and pods spread across nodes so that each agent reads
+# only its own node's pods. kind sets a cluster's nodes when it creates the
+# cluster and cannot add one later. So the node count is set only here.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: logagent

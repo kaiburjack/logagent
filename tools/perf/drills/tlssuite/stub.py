@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# HTTPS stub for one TLS version and suite: answers an Elasticsearch _bulk, counts documents.
+# HTTPS stub for one TLS version and cipher suite. It responds to an
+# Elasticsearch _bulk request and counts the documents.
 # usage: stub.py port cert key version(1.2|1.3) suite countfile
 import os, ssl, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

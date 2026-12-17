@@ -1,33 +1,34 @@
-# The LogConfig custom resource: how an application team configures logging
-# for its own pods without touching the central ConfigMap.
+# The LogConfig custom resource. An application team uses it to configure
+# logging for its own pods without editing the central ConfigMap.
 #
 #   kubectl apply -f charts/logagent/crds/logconfigs.yaml
 #
-# The chart installs it from here (Helm installs a chart's crds/ once, and
-# never upgrades or deletes them: apply a changed one yourself).
+# The chart installs it from this file. Helm installs a chart's crds/ once and
+# never upgrades or deletes them, so apply a changed CRD yourself.
 #
-# Where a LogConfig lives decides how far it reaches:
+# The namespace of a LogConfig and its selector decide its scope:
 #
 #   in the control plane's own namespace   a cluster-wide default
 #   in any other namespace                 that namespace's default
 #   with spec.selector                     one application, overriding both
 #
-# There are no priorities to choose: placement and the selector are the whole
-# story, and the control plane compiles them into one ordered rule table. The
-# operators' override document still outranks everything a LogConfig says, and
-# the pod annotation (logagent.dev/sinks) still outranks the table entirely.
+# There are no priorities to set. Only the namespace and the selector decide
+# the order, and the control plane compiles all LogConfigs into one ordered
+# rule table. The operators' override document takes precedence over every
+# LogConfig. The pod annotation logagent.dev/sinks takes precedence over the
+# whole table.
 #
-# What a LogConfig may say is exactly the per-application surface: where
-# records go (naming sinks the platform defined -- a team cannot invent an
-# endpoint), what is done to the records' fields and severity, whether a
-# container's files are read at all, how lines are joined into records, and
-# which text parser applies. Sink definitions, credentials,
-# buffers and limits stay in the platform's ConfigMap on purpose.
+# A LogConfig can set only per-application settings: where records go (by
+# naming sinks the platform defined, so a team cannot add an endpoint), edits
+# to the records' fields and severity, whether a container's files are read,
+# how lines are joined into records, and which text parser applies. Sink
+# definitions, credentials, buffers and limits stay in the platform's
+# ConfigMap on purpose.
 #
-# The schema here is the first line of defence, not the authority: the control
-# plane revalidates every resource -- objects can predate the schema, and CEL
-# rules need a recent apiserver -- and writes the verdict into .status, so
-# `kubectl get logconfigs` shows whether a resource is in force and, if not,
+# The schema below is only a first check. The control plane validates every
+# resource again, because objects can be older than the schema and CEL rules
+# need a recent apiserver. It writes the result to .status, so
+# `kubectl get logconfigs` shows whether a resource is active and, if not,
 # why.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -68,14 +69,15 @@ spec:
             spec:
               type: object
               properties:
-                # Which pods this applies to. Absent means "every pod in this
-                # namespace" (or in the cluster, from the control plane's
-                # namespace). Present means one application, and makes this
-                # resource outrank the namespace's default: the pods carrying
-                # every label in matchLabels, the pods of one workload named by
-                # owner, or with both, the pods that are both. A Deployment's
-                # or an Argo Rollout's pods are its own here, not their
-                # ReplicaSet's.
+                # The pods this resource applies to. Without a selector, it
+                # applies to every pod in its namespace, or in the cluster if
+                # it is in the control plane's namespace. With a selector, it
+                # applies to one application and overrides the namespace's
+                # default. matchLabels selects the pods that carry every
+                # listed label. owner selects the pods of one workload. With
+                # both, a pod must match both. The owner of a Deployment's or
+                # an Argo Rollout's pods is the Deployment or Rollout, not
+                # the ReplicaSet.
                 selector:
                   type: object
                   x-kubernetes-validations:
@@ -103,8 +105,9 @@ spec:
                           maxLength: 253
                           pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
 
-                # Where records go: an ordered list, first match wins within
-                # this resource. Each entry either names sinks or drops.
+                # Where records go. An ordered list, and the first match in
+                # this resource wins. Each entry either names sinks or drops
+                # the records.
                 routes:
                   type: array
                   maxItems: 32
@@ -131,14 +134,15 @@ spec:
                             type: string
                             minLength: 1
                             maxLength: 256
-                          # "key", "key=glob" or "key!=glob" over a field
-                          # lifted from the line, as the agents' routes take it.
+                          # "key", "key=glob" or "key!=glob", tested against
+                          # a field parsed from the line, as in the agents'
+                          # routes.
                           field:
                             type: string
                             minLength: 1
                             maxLength: 256
-                          # An expression, as the agents' routes take it under
-                          # where:, narrowed by the selector.
+                          # An expression, as under where: in the agents'
+                          # routes. The resource's selector still applies.
                           where:
                             type: string
                             minLength: 1
@@ -147,13 +151,12 @@ spec:
                         type: array
                         maxItems: 8
                         items:
-                          # A sink name is whatever the agents' ConfigMap
-                          # called it, which config.c holds to letters,
-                          # digits, '.', '_' and '-'. The same here, and no
-                          # narrower: a narrower pattern refuses a route to a
-                          # sink the cluster demonstrably has, before the
-                          # compiler ever sees it. "none" is the compiler's to
-                          # refuse.
+                          # A sink name as defined in the agents' ConfigMap.
+                          # config.c allows letters, digits, '.', '_' and
+                          # '-', and this pattern allows the same. A narrower
+                          # pattern would reject a route to a sink that
+                          # exists, before the compiler sees it. The
+                          # compiler rejects "none".
                           type: string
                           minLength: 1
                           maxLength: 31
@@ -162,13 +165,13 @@ spec:
                         type: string
                         enum: [drop]
 
-                # What is done to the selected pods' records before they are
-                # routed: fields removed, renamed or set, and the severity.
-                # Every rule that matches applies, in order, each to the
-                # record as the rules before left it -- the ConfigMap's edit
-                # rules first, then the cluster tier's, the namespace's and
-                # the application's, so the most specific resource has the
-                # last word on its own records.
+                # Changes to the selected pods' records before routing:
+                # fields removed, renamed or set, and the severity. Every
+                # matching rule applies, in order, to the record as the
+                # earlier rules left it. The ConfigMap's edit rules run
+                # first, then the cluster tier's, the namespace's and the
+                # application's. So the most specific resource makes the
+                # last change to its own records.
                 edit:
                   type: array
                   maxItems: 32
@@ -205,7 +208,7 @@ spec:
                             type: string
                             minLength: 1
                             maxLength: 1024
-                      # Names of fields, or globs over names.
+                      # Field names, or globs that match field names.
                       remove:
                         type: array
                         maxItems: 32
@@ -213,10 +216,11 @@ spec:
                           type: string
                           minLength: 1
                           maxLength: 128
-                      # old: new. The apiserver keeps a map's names
-                      # sorted, not as written: a new name may be neither
-                      # an old one (a chain or a swap takes a rule for each
-                      # step) nor another's new one.
+                      # A map of old name to new name. The apiserver stores
+                      # map keys sorted, not in the written order. So a new
+                      # name must not be one of the old names, and two old
+                      # names must not get the same new name. A chain or a
+                      # swap needs one rule per step.
                       rename:
                         type: object
                         maxProperties: 32
@@ -229,26 +233,27 @@ spec:
                           type: string
                           minLength: 1
                           maxLength: 128
-                      # name: value, the text written
+                      # A map of field name to the text to set.
                       set:
                         type: object
                         maxProperties: 32
                         additionalProperties:
                           type: string
                           maxLength: 256
-                      # The record's severity, whatever it had.
+                      # Sets the record's severity, replacing any it has.
                       severity:
                         type: string
                         enum: [trace, debug, info, notice, warn, error, fatal]
-                      # The record's severity where it has none.
+                      # Sets the record's severity only if it has none.
                       defaultSeverity:
                         type: string
                         enum: [trace, debug, info, notice, warn, error, fatal]
 
                 # Whether files are read at all. `default: false` reads
-                # nothing from the matched pods; `exclude` names containers
-                # (globs) that are never read. A more specific LogConfig can
-                # turn collection back on for what a broader one excluded.
+                # nothing from the selected pods. `exclude` lists container
+                # globs that are never read. A more specific LogConfig can
+                # turn collection back on for containers a broader one
+                # excluded.
                 collect:
                   type: object
                   properties:
@@ -262,9 +267,10 @@ spec:
                         minLength: 1
                         maxLength: 256
 
-                # How lines join into records. Ordered; the first entry whose
-                # container glob matches decides. An absent container matches
-                # every container of the selected pods.
+                # How lines are joined into records. An ordered list, and the
+                # first entry whose container glob matches is used. An entry
+                # without container matches every container of the selected
+                # pods.
                 multiline:
                   type: array
                   maxItems: 16
@@ -293,8 +299,9 @@ spec:
                         minLength: 1
                         maxLength: 256
 
-                # Which text parser reads lines that are not JSON. Ordered,
-                # first matching container glob decides.
+                # The text parser for lines that are not JSON. An ordered
+                # list, and the first entry whose container glob matches is
+                # used.
                 parser:
                   type: array
                   maxItems: 16
@@ -311,9 +318,9 @@ spec:
                         enum: [none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog,
                                haproxy, node, go, postgres, auto]
 
-            # Written by the control plane, never by hand. The flat tier /
-            # accepted / reason mirror what the Accepted condition says,
-            # because printer columns cannot filter into a conditions list.
+            # Written by the control plane, never by hand. The fields tier,
+            # accepted and reason copy the Accepted condition, because
+            # printer columns cannot select an entry from a conditions list.
             status:
               type: object
               properties:

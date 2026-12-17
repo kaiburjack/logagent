@@ -4,26 +4,26 @@
 #   kubectl apply -f deploy/dev/logconfig-examples.yaml
 #   kubectl get lc -A                                # tier, accepted, reason
 #
-# Together they exercise the whole precedence story against the demo
-# workloads: the cluster default catches everything, the demo namespace
-# quiets its sidecars, and the logdemo application takes its own multiline
-# handling on top of both.
+# Together they test the whole precedence order on the demo workloads. The
+# cluster default matches everything, the demo namespace ships less from its
+# sidecars, and the logdemo application has its own app-tier resources that
+# outrank both.
 ---
-# Cluster default: everything ships to loki. Lives in the control plane's own
-# namespace, which is what makes it cluster-wide -- and is why creating
-# resources there is an operator's privilege, not a team's.
+# Cluster default: everything goes to loki, es and otlp. It is in the control
+# plane's own namespace, which makes it cluster-wide. That is also why only
+# operators, not teams, may create resources in that namespace.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
   name: default
   namespace: logagent-dev
 spec:
-  # Nobody below names a format. auto probes lines against the parsers and
-  # remembers each stream's winner, re-detecting the moment a line stops
-  # fitting; joining arms itself when a file shows its evidence -- a
-  # timestamp-led line, a Node stack's voice, a klog header, a Go dump's
-  # panic: head. One line here is what lets every team's resource say
-  # nothing at all.
+  # No resource below names a format. The auto parser tries the parsers on
+  # each stream's lines and remembers the one that matched. It detects again
+  # as soon as a line stops matching. auto multiline joining turns on when a
+  # file shows a sign of it: a line that starts with a timestamp, a Node
+  # stack trace, a klog header, or a Go dump's "panic:" line. These two
+  # settings let every team's resource leave parsing out entirely.
   multiline:
     - mode: auto
   parser:
@@ -31,9 +31,9 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# Namespace default for demo: istio-proxy sidecars are noisy, so only their
-# warnings and worse ship; the rest of their records are dropped. Every other
-# container in the namespace falls through to the cluster default above.
+# Namespace default for demo. The istio-proxy sidecars are noisy, so only
+# their records at warn or above are shipped, and the rest are dropped. Every
+# other container in the namespace falls through to the cluster default above.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -46,9 +46,10 @@ spec:
     - match: {container: istio-proxy}
       action: drop
 ---
-# Application-specific: the logdemo app is a Spring Boot service, so its
-# stack traces join into one record. The selector is what makes this the
-# app tier, outranking both defaults for the pods it matches.
+# Application tier: the logdemo app, a Spring Boot service. The selector
+# makes this an app-tier resource, which outranks both defaults for the pods
+# it matches. It sets only routes. The cluster default's auto multiline mode
+# joins its stack traces into one record.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -61,7 +62,8 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# The Boot 2.7 half of the version matrix: same parser, its own resource.
+# The Spring Boot 2.7 part of the version matrix: same parser, its own
+# resource.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -74,7 +76,7 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# And the Boot 3.5 half.
+# The Spring Boot 3.5 part.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -87,10 +89,10 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# By workload: the gateway Deployment's pods, chosen by the Deployment that
-# made them rather than by a label, so the resource holds for every pod a
-# rollout makes whatever its template's labels say. Its warnings ship
-# everywhere, the rest of what it says only to loki.
+# By workload: the gateway Deployment's pods, selected by the Deployment that
+# created them, not by a label. So the resource applies to every pod a
+# rollout creates, regardless of its template's labels. Records at warn or
+# above go to all three sinks, and all other records only to loki.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:

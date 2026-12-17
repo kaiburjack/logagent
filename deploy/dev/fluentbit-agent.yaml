@@ -1,42 +1,47 @@
-# Fluent Bit as a node agent, beside logagent, doing what logagent does on
-# this cluster, so that the two can be compared on the same nodes and the same
-# traffic: CPU and memory per node, with tools/perf/live/compare.sh.
+# Fluent Bit as a node agent next to logagent, doing the same work as logagent
+# on this cluster. tools/perf/live/compare.sh uses it to compare the CPU and
+# memory of the two agents per node, on the same nodes and the same traffic.
 #
 #   kubectl apply -f deploy/dev/fluentbit-agent.yaml
 #   sh tools/perf/live/compare.sh 60
 #
-# What logagent does here is deploy/dev/agent.yaml and the cluster's
-# LogConfigs (auto parsing and joining everywhere; in demo, an istio-proxy
-# record below warn is dropped), and on this cluster's traffic -- the gateway's
-# Spring Boot lines are 99% of it, the rest kindnet's klog, nginx, logfmt from
-# Loki and Grafana, and JSON -- that comes to:
+# logagent's work here is set by deploy/dev/agent.yaml and the cluster's
+# LogConfigs: auto parsing and joining everywhere, and in demo, istio-proxy
+# records below warn are dropped. The gateway's Spring Boot lines are 99% of
+# this cluster's traffic. The rest is kindnet's klog, nginx, logfmt from Loki
+# and Grafana, and JSON. On that traffic, the work is:
 #
-#   input      every container's log, CRI read and partial lines joined,
-#              positions kept on the node; its own logs left out
-#   enrich     pod labels (the kubernetes filter, from the apiserver; logagent
-#              has them streamed by its control plane)
-#   join       a Java stack trace onto the line before it, flushed after 1s
+#   input      every container's log, CRI format parsed and partial lines
+#              joined, positions stored on the node. Its own logs are
+#              excluded.
+#   enrich     pod labels from the apiserver (the kubernetes filter).
+#              logagent gets them streamed from its control plane instead.
+#   join       a Java stack trace joined to the line before it, flushed
+#              after 1s.
 #   parse      Spring Boot's layout with its own timestamp, JSON, nginx's
-#              access and error logs, klog, logfmt; severity from the level,
-#              from klog's letter, or from an access log's status code
-#   route      demo's istio-proxy only at warn and above
-#   redact     the thirteen keys and the five shapes of logagent's redact:
-#              list, in the line and in lifted fields -- by Lua, Fluent Bit
-#              having no redaction of its own
-#   sinks      Loki with app, container and response_code as labels and the
-#              pod, namespace, node and severity as structured metadata;
-#              Elasticsearch gzipped, an index per namespace; OTLP to the
-#              collector in otel-dev
+#              access and error logs, klog, logfmt. The severity comes from
+#              the level, from klog's letter, or from an access log's status
+#              code.
+#   route      demo's istio-proxy only at warn and above.
+#   redact     the thirteen keys and the five shapes from logagent's redact:
+#              list, in the line and in lifted fields. This is done in Lua,
+#              because Fluent Bit has no redaction of its own.
+#   sinks      Loki with app, container and response_code as labels, and
+#              pod, namespace, node and severity as structured metadata.
+#              Elasticsearch gzipped, one index per namespace. OTLP to the
+#              collector in otel-dev.
 #
-# Batching and buffers are Fluent Bit's own best rather than logagent's
-# numbers: a flush every second, the default chunks, a bulk response read
-# whatever its size. What differs, and is meant to: this starts at the end of
-# each file, since what is compared is the steady state; Loki is written
-# through its JSON push API, which is the one this plugin speaks, with
-# agent=fluentbit-dev as a label; documents are Fluent Bit's layout, not ECS,
-# in data streams of their own; OTLP is zstd, Fluent Bit having no lz4. None of
-# logagent's checks reads anything this writes. Cloud Logging, which only
-# the probes namespace goes to, is left out.
+# Batching and buffers use Fluent Bit's own best settings, not logagent's
+# numbers: a flush every second, the default chunks, and bulk responses read
+# at any size. Intended differences:
+#   - Fluent Bit starts at the end of each file, because the comparison is
+#     about the steady state.
+#   - It writes to Loki through Loki's JSON push API, which is the API this
+#     plugin uses, with agent=fluentbit-dev as a label.
+#   - Documents use Fluent Bit's layout, not ECS, in their own data streams.
+#   - OTLP is compressed with zstd, because Fluent Bit has no lz4.
+# None of logagent's checks reads anything this agent writes. Cloud Logging is
+# left out. Only the probes namespace is sent there.
 ---
 apiVersion: v1
 kind: Namespace
@@ -49,7 +54,8 @@ metadata:
   name: fluentbit-agent
   namespace: fluentbit-agent
 ---
-# What the kubernetes filter reads: pods for the labels, namespaces for theirs.
+# Permissions for the kubernetes filter: pods for pod labels, and namespaces
+# for namespace labels.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -109,9 +115,10 @@ data:
         multiline.key_content  log
         multiline.parser       stacktrace
 
-    # demo's istio-proxy goes on at warn and above only: an Envoy access line
-    # whose status is under 400, and Istio's own info and debug lines, stop
-    # here. No such container runs on this cluster; the rule is logagent's.
+    # Only warn and above from demo's istio-proxy passes. This filter drops
+    # Envoy access lines with a status under 400, and Istio's own info and
+    # debug lines. No such container runs on this cluster. The filter copies
+    # logagent's rule.
     [FILTER]
         Name         grep
         Match_Regex  ^kube\.var\.log\.containers\..*_demo_istio-proxy-.*$
@@ -128,7 +135,7 @@ data:
         Annotations      Off
         Buffer_Size      0
 
-    # The first that fits, the most common first.
+    # The first parser that matches is used. The most common format is first.
     [FILTER]
         Name          parser
         Match         kube.*
@@ -157,11 +164,12 @@ data:
         Remove_Keys          kubernetes, es_index
         Line_Format          json
 
-    # A data stream per namespace, logs-fluentbit-<namespace>-<year>: the
-    # logstash naming is the only one that takes a name from the record, and
-    # it always ends in a date. logs-*-* is Elasticsearch's own template, as it
-    # is for logagent's, which types the fields and ignores dynamic ones past
-    # the mapping's limit rather than refusing the document.
+    # One data stream per namespace, named logs-fluentbit-<namespace>-<year>.
+    # The logstash naming is the only option that takes the name from the
+    # record, and it always ends in a date. Elasticsearch's own logs-*-*
+    # template applies, as it does to logagent's streams. That template sets
+    # the field types, and ignores dynamic fields past the mapping's limit
+    # instead of rejecting the document.
     [OUTPUT]
         Name                 es
         Match                kube.*
@@ -211,16 +219,17 @@ data:
         Format  regex
         Regex   ^(?<klevel>[IWEF])(?<when>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?<thread>\d+) (?<caller>[^\]]+)\] (?<msg>.*)$
 
-    # Pairs only: a line of prose with an = in it is not read as pairs, the
-    # way logagent's logfmt reads a line only if it is pairs through.
+    # Parses only lines made entirely of key=value pairs. A line of prose that
+    # contains an = is not parsed, as in logagent's logfmt parser.
     [PARSER]
         Name                 logfmt
         Format               logfmt
         Logfmt_No_Bare_Keys  On
 
-    # A Java stack trace goes on the line before it: what continues a record
-    # is a line that is indented or empty, a Caused by:, a "... N more" or
-    # "N common frames omitted", or an exception's own qualified name.
+    # Joins a Java stack trace to the line before it. A line continues the
+    # record if it is indented or empty, or starts with "Caused by:", with
+    # "... N more" or "... N common frames omitted", or with an exception's
+    # qualified class name.
     [MULTILINE_PARSER]
         Name           stacktrace
         Type           regex
@@ -228,10 +237,10 @@ data:
         Rule           "start_state"  "/^(?!\s|$|Caused by:|\.\.\. \d+ (more|common frames omitted)|[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)+(Exception|Error|Throwable)\b)/"  "cont"
         Rule           "cont"         "/^(\s|$|Caused by:|\.\.\. \d+ (more|common frames omitted)|[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)+(Exception|Error|Throwable)\b)/"  "cont"
 
-  # Severity where a parser left none to name, the index a record goes to,
-  # and logagent's redact: list. Lua patterns are not regular expressions, so
-  # the shapes are spelled out a character class at a time; a pattern is tried
-  # only on a string that holds its literal part.
+  # Sets the severity when no parser set one, sets the index for each record,
+  # and applies logagent's redact: list. Lua patterns are not regular
+  # expressions, so each shape is written out one character class at a time.
+  # A pattern is tried only on a string that contains its literal part.
   agent.lua: |
     local KEYS = { "password", "passwd", "secret", "token", "api_key", "apikey",
                    "access_key", "secret_key", "private_key", "authorization",
@@ -318,14 +327,15 @@ spec:
       serviceAccountName: fluentbit-agent
       tolerations:
         - {operator: Exists}
-      # Root, as logagent is: the runtime writes /var/log/pods as root, 0640.
+      # Runs as root, like logagent, because the runtime writes /var/log/pods
+      # as root with mode 0640.
       securityContext:
         runAsUser: 0
         runAsGroup: 0
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: fluentbit-agent
-          # The newest release when this was written (2026-11-30).
+          # The newest release as of 2026-11-30.
           image: cr.fluentbit.io/fluent/fluent-bit:5.2.1
           imagePullPolicy: IfNotPresent
           args: ["-c", "/fluent-bit/etc/fluent-bit.conf"]
@@ -335,14 +345,16 @@ spec:
             capabilities: {drop: [ALL]}
           ports:
             - {name: http, containerPort: 2020}
-          # Ready while its outputs are healthy; alive while it runs. The health
-          # endpoint counts output errors, and a destination refusing records
-          # is no reason to restart the node's log collection.
+          # Readiness uses the health endpoint, which counts output errors.
+          # Liveness only checks that the process runs, because a destination
+          # that rejects records is no reason to restart the node's log
+          # collection.
           readinessProbe:
             httpGet: {path: /api/v1/health, port: http}
           livenessProbe:
             httpGet: {path: /api/v1/uptime, port: http}
-          # logagent's requests and limits, so neither is given more room.
+          # The same requests and limits as logagent, so neither agent gets
+          # more resources.
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
             limits: {cpu: "1"}

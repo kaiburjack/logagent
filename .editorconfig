@@ -19,7 +19,7 @@ indent_style = tab
 # Two trailing spaces are a Markdown line break.
 trim_trailing_whitespace = false
 
-# Upstream's code and byte-exact test inputs: as they are.
+# Vendored code and byte-exact test inputs stay as they are.
 [{third_party/**,tests/fuzz/regressions/**}]
 charset = unset
 end_of_line = unset

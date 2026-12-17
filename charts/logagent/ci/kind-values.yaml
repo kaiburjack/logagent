@@ -1,7 +1,8 @@
-# scripts/chart-smoke.sh (CI's kind install) and scripts/chart-lint.sh: the
-# agents ask the apiserver for pod metadata. Only the smoke test's own
-# namespace is read (the script sets the one it creates), from the
-# beginning, into the default stdout sink.
+# Values for scripts/chart-smoke.sh (CI's kind install) and
+# scripts/chart-lint.sh. The agents read pod metadata from the apiserver. They
+# read only the smoke test's namespace, which the script sets to the namespace
+# it creates. They read each file from the beginning, into the default stdout
+# sink.
 config:
   input:
     start_position: beginning

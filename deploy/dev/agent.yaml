@@ -1,28 +1,29 @@
-# logagent itself, as a DaemonSet, reading the node's real container logs.
+# logagent as a DaemonSet, reading the node's real container logs.
 #
 #   scripts/devpod.sh run make          # build the binary first
 #   kubectl apply -f deploy/dev/agent.yaml
 #
-# This is the development deployment, not the shipping one (that is M6, with a
-# scratch image). It runs the binary straight out of the bind-mounted working
-# tree, so a rebuild plus a pod delete is the whole edit-test cycle -- no image
-# to build, push or load. The image is there for one file: build/logagent is
-# linked against glibc. A distroless base holds that, the time zones and the
-# CA bundle, and nothing to run besides -- no shell, no package manager. It is
-# the Debian 13 one because the builder is made from that release, and the
-# build asks for a newer glibc than Debian 12 has. The `debug` tag of the same
-# image adds a busybox shell, for the day one is wanted in the pod.
+# This is the development deployment. The shipping deployment is the Helm
+# chart in charts/logagent, with a scratch image. This one runs the binary
+# straight from the bind-mounted working tree, so a rebuild and a pod delete
+# are the whole edit-test cycle. No image is built, pushed or loaded. The
+# image is needed for one reason: build/logagent is linked against glibc. A
+# distroless base provides glibc, the time zones and the CA bundle, and
+# nothing else, no shell and no package manager. It is the Debian 13 image
+# because the builder is built from that release, and the binary needs a newer
+# glibc than Debian 12 has. The `debug` tag of the same image adds a busybox
+# shell, if you need one in the pod.
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
   name: logagent-dev
 ---
-# The agent's identity holds no grants and its pod mounts no apiserver
-# token: pod metadata arrives over the control-plane subscription, so only
-# the two control-plane pods may list pods, not every node. Switching
-# `enrich.kubernetes.source` back to `apiserver` means giving this account
-# a pods get/list/watch ClusterRole and binding again, and removing
+# The agent's service account has no grants, and its pod mounts no apiserver
+# token. Pod metadata arrives over the control-plane subscription, so only the
+# two control-plane pods can list pods, not every node. To switch
+# `enrich.kubernetes.source` back to `apiserver`, give this account a
+# ClusterRole with get/list/watch on pods and a binding, and remove
 # `automountServiceAccountToken: false` from the DaemonSet.
 apiVersion: v1
 kind: ServiceAccount
@@ -39,15 +40,16 @@ data:
   config.yaml: |
     input:
       pods_dir: /var/log/pods
-      # Everything already on disk, so a fresh agent sees the workload's whole
-      # history rather than only what it writes from now on.
+      # Read everything already on disk, so a new agent ships the workload's
+      # whole history, not only the lines written from now on.
       start_position: beginning
-      # inflight_per_file is left out: it then follows the sink below, a batch
-      # of ten thousand, so the one sidecar this cluster puts its whole load
-      # through can fill a batch by itself.
-      # How a container instance ended, as a record after its last line:
-      # what a crash loop or a memory kill in this cluster looks like in the
-      # sinks.
+      # inflight_per_file is not set, so it follows the Loki sink below, with
+      # its batch of ten thousand. Then the one sidecar that carries this
+      # cluster's whole load can fill a batch by itself.
+      #
+      # Adds a record after a container instance's last line that says how
+      # the instance ended. This shows crash loops and out-of-memory kills in
+      # the sinks.
       termination_records: true
 
     checkpoint:
@@ -55,28 +57,28 @@ data:
       interval: 5s
 
     enrich:
-      # Left at the defaults, which are a list per dimension rather than one
-      # label: this cluster alone spells the application name three ways --
-      # "app" on most things, "k8s-app" on the add-ons, "component" on the
-      # static control plane -- and every pod using the second or third spelling
-      # went unnamed when a single label was asked for.
+      # The workload labels keep their defaults, which are a list of labels
+      # per dimension, not one label. This cluster alone spells the
+      # application name three ways: "app" on most pods, "k8s-app" on the
+      # add-ons, and "component" on the static control plane. With a single
+      # label, every pod with the second or third spelling would have no name.
       workload_metrics: true
       kubernetes:
         enabled: true
         resync: 10m
-        # Where pod metadata comes from. `apiserver` is the default and means
-        # this agent opens its own LIST and WATCH -- one watcher per node,
-        # which is what every kubelet already does and is fine until the node
-        # count makes it not.
+        # Where pod metadata comes from. With `apiserver`, the default, this
+        # agent runs its own LIST and WATCH. That is one watcher per node, as
+        # every kubelet already has, and it is fine until there are too many
+        # nodes.
         #
-        # `control_plane` means one deployment watches for the whole cluster
-        # and streams this node its slice. On this one-node cluster it saves
-        # nothing; it is here because it is the only shape that lets the agents
-        # give up pod RBAC entirely, and the only one that can grow to watching
-        # resources an agent cannot see for itself.
+        # With `control_plane`, one deployment watches for the whole cluster
+        # and streams each node its part. On this six-node cluster that saves
+        # little. It is used because it is the only setup in which the agents
+        # need no pod RBAC at all, and the only one that can later watch
+        # resources an agent cannot see itself.
         #
-        # Switching back is deleting these four lines. The agent does not need
-        # the control plane to start.
+        # To switch back, delete these four lines. The agent does not need the
+        # control plane to start.
         source: control_plane
         control_plane:
           endpoint: logagent-control-plane.logagent-dev:9551
@@ -86,31 +88,31 @@ data:
       json:
         enabled: true
       text:
-        # Most of what runs in this cluster -- Grafana, Loki, Prometheus, the
-        # CNI -- writes logfmt, where the timestamp, the level and the message
-        # are named pairs and everything else is context.
+        # Most programs in this cluster write logfmt: Grafana, Loki,
+        # Prometheus and the CNI. In logfmt the timestamp, the level and the
+        # message are named pairs, and all other pairs are context.
         default: logfmt
         # Istio's sidecar writes three formats on one stream: Envoy's access
         # log, Istio's own tab-separated lines, and Go's default logger. The
-        # "istio" parser tells them apart per line, and gives an access log the
-        # severity its status code implies -- which is the only way a 500 shows
-        # up as an error rather than as an unknown.
+        # "istio" parser detects the format of each line. It also gives an
+        # access log line the severity that its status code implies. Without
+        # that, a 500 would show up with an unknown severity, not as an error.
         rules:
           - { match: { container: istio-proxy }, mode: istio }
       multiline:
-        # Each stream shows its own evidence -- a Spring line leads with its
-        # timestamp, a V8 stack opens with an Error, a Go dump with panic: --
-        # and auto locks each to the joining it asked for. A stack trace is
-        # one event that happens to span forty lines, and it arrives in Loki
-        # that way whichever runtime printed it.
+        # auto detects how to join each stream from its lines: a Spring line
+        # starts with a timestamp, a V8 stack starts with an Error, and a Go
+        # dump starts with "panic:". It then locks the stream to that mode. A
+        # stack trace is one event over forty lines, and it arrives in Loki as
+        # one record, whichever runtime printed it.
         default: auto
         flush_timeout: 1s
 
-    # What must not reach Loki, whatever an application decided to log: keys
-    # cover the spellings a secret travels under, shapes cover credentials
-    # that carry their own evidence. The secretgen workload in the demo
-    # namespace exists to prove this list earns its keep -- its needle string
-    # must never appear in Loki.
+    # Data that must never reach Loki or another sink, no matter what an
+    # application logs. `keys` lists the field names that secrets usually have.
+    # `shapes` lists credentials that can be recognised by their format. The
+    # secretgen workload in the demo namespace tests this list: its needle
+    # string must never appear in Loki.
     redact:
       keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
       shapes: [bearer, jwt, aws_key, gcp_key, pem]
@@ -120,118 +122,121 @@ data:
         type: loki
         url: http://loki.loki-dev:3100/loki/api/v1/push
         # A Loki sink has one batch in flight at a time, so the sustained rate
-        # is batch_entries divided by the round trip and nothing else. Measured
-        # against a server answering after a fixed delay: the 1000 default gives
-        # 32k/s at 30ms and 5k/s at 200ms, and ten thousand gives 77k/s and 48k/s.
+        # is batch_entries divided by the round-trip time. Measured against a
+        # server that responds after a fixed delay: the default of 1000 gives
+        # 32k/s at 30ms and 5k/s at 200ms, and 10000 gives 77k/s and 48k/s.
         # See "Throughput" in docs/config.md for the table.
         batch_entries: 10000
-        # Ten thousand lifted JSON lines is around 2.5 MB. The 1MB default would
-        # cap the batch long before the entry count did, which would quietly
-        # make batch_entries a number that does not apply.
+        # Ten thousand JSON lines with lifted fields are about 2.5 MB. The 1MB
+        # default would close the batch long before the entry count, so
+        # batch_entries would never apply.
         batch_bytes: 8MB
-        # Where a push closes. The sink admits an entry at an estimate that
-        # allows for the longest names Kubernetes permits: about 1.5 KB for a
-        # line of this cluster's, against the 270 bytes it encodes to. The
-        # 3MB default therefore closes a push at two thousand such entries,
-        # and batch_entries never applies. Sixteen megabytes lets the ten
-        # thousand through, which encode to under 3 MB; this Loki takes 32.
+        # The size at which a push is closed. The sink counts each entry at an
+        # estimate that allows for the longest names Kubernetes permits: about
+        # 1.5 KB for a line in this cluster, which encodes to 270 bytes. The
+        # 3MB default would close a push at about two thousand such entries,
+        # so batch_entries would never apply. 16 MB lets ten thousand entries
+        # through, and they encode to under 3 MB. This Loki accepts up to
+        # 32 MB.
         max_push_bytes: 16MB
-        # Half a second, so a node that goes quiet still ships promptly.
+        # Half a second, so that a node that goes quiet still ships promptly.
         batch_timeout: 500ms
-        # Indexed. The default is the two facts worth indexing; the status code
-        # is added because "show me the 5xx" is the query this cluster gets
-        # asked, and a status code has twenty distinct values rather than one
-        # per pod. Everything else the agent knows still travels as structured
-        # metadata.
+        # Indexed labels. The default, app and container, are the two values
+        # worth indexing. The status code is added because "show me the 5xx"
+        # is the common query in this cluster, and a status code has about
+        # twenty distinct values, not one per pod. Everything else the agent
+        # knows is still sent as structured metadata.
         labels: [app, container]
         label_fields: [response_code]
 
-      # Elasticsearch, against the single node in deploy/dev/elasticsearch.yaml.
+      # Elasticsearch, using the single node in deploy/dev/elasticsearch.yaml.
       #
-      # The index name is `logs-<dataset>-<namespace>` on purpose: that shape
-      # matches Elastic's built-in `logs-*-*` template, which composes
-      # ecs@mappings and therefore types every field this sink sends without a
-      # template of our own. It also means what gets created is a data stream,
-      # which takes only the `create` action -- the one the sink sends.
+      # The index name has the form `logs-<dataset>-<namespace>` on purpose.
+      # It matches Elastic's built-in `logs-*-*` template, which includes
+      # ecs@mappings, so every field this sink sends gets a type without a
+      # template of our own. It also means the index is created as a data
+      # stream. A data stream accepts only the `create` action, which is the
+      # action the sink sends.
       #
-      # One index per namespace, and no finer. Each is at least one shard, and
-      # a shard is a Lucene index with its own files and its own heap; %{pod}
-      # here would mean a new index on every rollout, forever.
+      # One index per namespace, and no finer. Each index has at least one
+      # shard, and each shard is a Lucene index with its own files and heap.
+      # With %{pod} here, every rollout would create a new index, for ever.
       - name: es
         type: elasticsearch
         url: http://elasticsearch.es-dev:9200
-        # An ECS document repeats its field names on every one of them, which
-        # is the same redundancy an OTLP request has and compresses as hard:
-        # measured here, 1299 bytes a record becomes a fraction of that.
-        # Off by default on this sink -- a server with http.compression
-        # disabled refuses a gzipped body -- so this is where it is proven on.
+        # A bulk request repeats the ECS field names in every document, like an
+        # OTLP request does, and compresses just as well. Measured here, a
+        # 1299-byte record compresses to a fraction of that. gzip is off by
+        # default for this sink, because a server with http.compression
+        # disabled refuses a gzipped body. It is on here to test it.
         compression: gzip
         index: "logs-k8s-%{namespace}"
-        # Smaller batches than Loki's, and deliberately. A bulk response names
-        # every document it refused, so the response grows with the batch --
-        # and the sink holds the refused ones and sends them again alone, which
-        # is cheaper to reason about at a thousand than at ten.
+        # Smaller batches than Loki's, on purpose. A bulk response lists every
+        # document it refused, so the response grows with the batch. The sink
+        # keeps the refused documents and sends them again on their own, which
+        # is easier to reason about at a thousand than at ten thousand.
         batch_entries: 1000
         batch_bytes: 4MB
         batch_timeout: 500ms
-        # Promoted to a field of its own, so an index template can type it and
-        # "show me the 5xx" is a range query. Note that an access log gets
-        # http.response.status_code as a number regardless; this is for the
-        # lines that carry a status without being one.
+        # Copied to a field of its own, so that an index template can give it
+        # a type and "show me the 5xx" becomes a range query. An access log
+        # line gets http.response.status_code as a number anyway. This is for
+        # lines that carry a status code but are not access logs.
         label_fields: [response_code]
 
-      # Cloud Logging, against a real project. Everything the sink needs to
-      # identify itself would come from the GCE metadata server on GKE; here
-      # deploy/dev/gcp-metadata.yaml stands in for one, which is what
-      # metadata_endpoint is for. project, cluster and location are stated
-      # rather than discovered because this cluster is not GKE and there is
-      # nothing truthful to discover.
+      # Cloud Logging, sending to a real project. On GKE the sink gets its
+      # identity from the GCE metadata server. Here
+      # deploy/dev/gcp-metadata.yaml stands in for that server, which is what
+      # metadata_endpoint is for. project, cluster and location are set
+      # explicitly, because this cluster is not GKE and has no correct values
+      # to discover.
       - name: gcp
         type: cloud_logging
-        # The two transports send the same entries; what differs is the cost.
-        # Measured over 20,000 identical records by the "transport
-        # comparison" case in the integration suite, the middle of five runs:
+        # Both transports send the same entries, at a different cost. Measured
+        # over 20,000 identical records by the "transport comparison" case in
+        # the integration suite, median of five runs:
         #
         #     rest   0.31 us/entry   368 bytes/entry
         #     grpc   2.11 us/entry   235 bytes/entry
         #
-        # gRPC is protobuf over HTTP/2 and it is what Google's own clients
-        # speak, so its 36% saving on the wire is real -- and so is the seven
-        # times the CPU it spends getting there, most of it in HTTP/2 framing
-        # and in flow control metering a 235 KB batch through a 64 KB window.
-        # On a node the agent shares with the workloads it collects, CPU is
-        # the scarcer of the two. Spelled out rather than left to the
-        # default, because it is a decision here and not an oversight.
+        # gRPC is protobuf over HTTP/2, which Google's own clients use. It
+        # saves 36% on the wire, but it uses seven times the CPU, mostly for
+        # HTTP/2 framing and for flow control that passes a 235 KB batch
+        # through a 64 KB window. On a node the agent shares with the
+        # workloads it collects, CPU is the scarcer resource. The value is
+        # set explicitly, not left at the default, because it is a deliberate
+        # choice.
         transport: rest
         project: the-project-test-372213
         cluster: kind-logagent
         location: europe-west3
         metadata_endpoint: gcp-metadata.logagent-dev:80
-        # Cloud Logging indexes labels and leaves jsonPayload to a custom
-        # index on the bucket, so the one field worth filtering on is
-        # promoted -- the same field the Loki sink beside it indexes, for
-        # the same reason. Note that a key the JSON parser consumed is not a
-        # field any more: "level" became the severity and cannot be promoted,
-        # which is why the choice here is the status code.
+        # Cloud Logging indexes labels. jsonPayload fields need a custom index
+        # on the bucket. So the one field worth filtering on is promoted to a
+        # label. It is the same field the Loki sink indexes, for the same
+        # reason. A key that the JSON parser consumed is no longer a field.
+        # "level" became the severity and cannot be promoted, which is why the
+        # status code is used here.
         label_fields: [response_code]
-        # Small and prompt: this sink exists to be watched, not to be fast,
-        # and a batch that waits is a batch nobody can see the effect of.
+        # Small, frequent batches. This sink is here to be watched, not to be
+        # fast, and nobody can see the effect of a batch while it waits.
         batch_entries: 200
         batch_timeout: 2s
 
-      # OpenTelemetry, to the collector in deploy/dev/otelcol.yaml, which
-      # forwards to the same Loki. Here so that scripts/otel-check.sh has a
-      # collector to talk to and so the fleet exercises the sink continuously
-      # rather than only when a check runs.
+      # OpenTelemetry, sending to the collector in deploy/dev/otelcol.yaml,
+      # which forwards to the same Loki. This gives scripts/otel-check.sh a
+      # collector to talk to, and the fleet uses the sink all the time, not
+      # only when a check runs.
       #
-      # lz4, which the collector takes: an OTLP request repeats every attribute
-      # key on every record, and compressing it is most of what this sink
-      # costs. On this cluster's captured requests lz4 is two to three times
-      # quicker than gzip for a fifth to a third more bytes (docs/config.md).
-      # gzip, the default, is what a receiver that names no other gets.
+      # lz4, which the collector accepts. An OTLP request repeats every
+      # attribute key in every record, and compression is most of this sink's
+      # cost. On this cluster's captured requests, lz4 is two to three times
+      # faster than gzip and produces a fifth to a third more bytes
+      # (docs/config.md). gzip is the default, for receivers that accept no
+      # other codec.
       #
-      # The other two are still covered -- scripts/otel-check.sh runs gzip,
-      # lz4 and none through this collector and asserts on what comes out.
+      # The other two codecs are still tested. scripts/otel-check.sh sends
+      # gzip, lz4 and none through this collector and checks the output.
       - name: otlp
         type: otlp
         url: http://otelcol.otel-dev:4318
@@ -239,44 +244,47 @@ data:
         batch_entries: 1000
         batch_bytes: 4MB
         batch_timeout: 500ms
-        # A fact the cluster cannot tell the agent.
+        # A value the agent cannot learn from the cluster.
         resource_attributes:
           deployment.environment: dev
 
-    # Only the probes namespace goes to Cloud Logging, and it goes to all
-    # four. Two lines a second with a level on each is enough to prove
-    # severity mapping, jsonPayload and insertId, where routing the whole
-    # cluster there would be six thousand a second into a billed API for no
-    # more information.
+    # This table sends only the probes namespace to Cloud Logging, to all
+    # four sinks. Two lines a second, each with a level, are enough to test
+    # severity mapping, jsonPayload and insertId. Routing the whole cluster
+    # there would send six thousand lines a second to a billed API and show
+    # nothing more.
     #
-    # Elasticsearch takes everything, because unlike the billed API it is a
-    # container on this machine, and because the thing worth exercising there
-    # is what a full node's throughput does to a single node's write queue --
-    # which is exactly the 429 the sink settles document by document.
+    # Elasticsearch gets everything. Unlike the billed API, it is a container
+    # on this machine. The useful test there is what a full node's throughput
+    # does to a single Elasticsearch node's write queue: the 429 responses
+    # that the sink handles document by document.
+    #
+    # LogConfig rules come before this table, and the cluster default
+    # LogConfig in deploy/dev/logconfig-examples.yaml matches every record.
+    # So in the dev cluster this table applies only while the agent has no
+    # LogConfig rules. deploy/dev/logconfig-gcp.yaml routes probes to Cloud
+    # Logging there.
     routes:
       - { match: { namespace: probes }, sinks: [loki, gcp, es, otlp] }
       - { match: {}, sinks: [loki, es, otlp] }
 
     telemetry:
       listen: 0.0.0.0:9550
-      # Left on, and it does not work here -- which is worth writing down
-      # rather than rediscovering. The counter comes from the CPU through
-      # perf_event_open, and containerd's default seccomp profile blocks that
-      # syscall: the agent logs "no counter (Operation not permitted)" once at
-      # startup and logagent_instructions_total is simply not defined. On a
-      # virtual machine that exposes no PMU the answer is ENOENT instead, which
-      # is what the builder pod gets.
+      # On, although it does not work here. The counter comes from the CPU
+      # through perf_event_open, and containerd's default seccomp profile
+      # blocks that syscall. The agent logs "no counter (Operation not
+      # permitted)" once at startup, and logagent_instructions_total is not
+      # reported. On a virtual machine without a PMU the error is ENOENT
+      # instead, which is what the builder pod gets.
       #
-      # It costs one syscall and one log line to leave on, and it is the best
-      # efficiency number the agent has anywhere it does work. Set it false on
-      # a node whose policy would rather the syscall were not attempted.
+      # Leaving it on costs one syscall and one log line. Where it works, it
+      # is the agent's best measure of efficiency. Set it to false on a node
+      # whose policy does not allow even trying the syscall.
       instructions: true
-      # info, not debug. debug names every read and every push, which is fine
-      # at a handful of lines a second and is a second workload at fifty
-      # thousand -- the agent would spend real CPU
-      # describing its own work, and then read that description back out of its
-      # own container log. Turn it up deliberately, for as long as you are
-      # watching.
+      # info, not debug. debug logs every read and every push. That is fine
+      # at a few lines a second, but at fifty thousand it becomes a second
+      # workload, and the agent spends real CPU describing its own work. Turn
+      # it up on purpose, and only while you are watching.
       log_level: info
 ---
 apiVersion: apps/v1
@@ -297,19 +305,20 @@ spec:
         prometheus.io/port: "9550"
         prometheus.io/path: /metrics
     spec:
-      # The kind control-plane node is tainted; a log agent belongs on every
-      # node including that one.
       serviceAccountName: logagent
-      # As the chart has it: the kubelet then neither evicts the agent nor
-      # lets the kernel pick it first when the node runs out of memory, and
-      # what a drill finds here is what production would.
+      # As in the chart. The kubelet does not evict the agent, and the kernel
+      # does not pick it first when the node runs out of memory. So a drill
+      # here finds what production would.
       priorityClassName: system-node-critical
       automountServiceAccountToken: false
+      # Tolerates every taint, so the agent also runs on the tainted kind
+      # control-plane node. A log agent belongs on every node.
       tolerations:
         - {operator: Exists}
-      # Every node but one the chaos drill (tools/perf/drills/chaos) is
-      # keeping the agent off: it labels the node, and the DaemonSet controller
-      # deletes the pod there until the label goes.
+      # Runs on every node except one the chaos drill
+      # (tools/perf/drills/chaos) keeps the agent off. The drill labels that
+      # node, and the DaemonSet controller deletes the pod there until the
+      # label is removed.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -317,12 +326,12 @@ spec:
               - matchExpressions:
                   - key: chaos.logagent.dev/agent-away
                     operator: DoesNotExist
-      # Root, because the runtime writes /var/log/pods as root with 0640 and
-      # the reader must be the owner -- that is the whole requirement, so
-      # everything else is off: every capability dropped, no escalation
-      # (which also masks no-new-privs into the process), a read-only root
-      # filesystem (checkpoints land on the /var/lib/logagent volume), and
-      # the runtime's default syscall filter.
+      # Root, because the runtime writes /var/log/pods as root with mode 0640,
+      # and the reader must be the owner. That is the only requirement, so
+      # everything else is off: all capabilities dropped, no privilege
+      # escalation (which also sets no_new_privs on the process), a read-only
+      # root filesystem (checkpoints go to the /var/lib/logagent volume), and
+      # the runtime's default seccomp filter.
       securityContext:
         runAsUser: 0
         runAsGroup: 0
@@ -330,8 +339,8 @@ spec:
       containers:
         - name: logagent
           image: gcr.io/distroless/base-nossl-debian13:latest
-          # Not the Always a `latest` tag defaults to: a development cluster
-          # on a laptop starts its pods without the registry being reachable.
+          # Not Always, the default for a `latest` tag, because a development
+          # cluster on a laptop must start its pods without the registry.
           imagePullPolicy: IfNotPresent
           command: ["/work/build/logagent", "-c", "/etc/logagent/config.yaml"]
           securityContext:
@@ -350,9 +359,9 @@ spec:
               value: Europe/Berlin
           ports:
             - {name: telemetry, containerPort: 9550}
-          # Probed every second until the first success, at which point the
-          # kubelet moves straight on to readiness -- Ready arrives in about
-          # a second instead of one default 10s probe period later.
+          # Probed every second until the first success. Then the kubelet
+          # switches to the readiness probe at once. So the pod is Ready after
+          # about a second, not after a default 10s probe period.
           startupProbe:
             httpGet: {path: /readyz, port: telemetry}
             periodSeconds: 1
@@ -360,7 +369,7 @@ spec:
           readinessProbe:
             httpGet: {path: /readyz, port: telemetry}
             timeoutSeconds: 5
-          # A minute of failures before a restart, as the chart has it: an
+          # A minute of failures before a restart, as in the chart, because an
           # agent catching up after a node boot gets little CPU while every
           # other pod starts.
           livenessProbe:
@@ -369,11 +378,11 @@ spec:
             failureThreshold: 6
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
-            # No memory limit. The agent is budgeted at 32 MB and the
-            # dashboard alerts on it, which catches a regression by
-            # showing it rather than by killing the node's log collection
-            # mid-batch -- the one thing you would still want working
-            # while diagnosing why memory grew.
+            # No memory limit. The agent's memory budget is 32 MB, and the
+            # dashboard shows when usage passes it. That shows a regression
+            # without killing the node's log collection in the middle of a
+            # batch. You still want log collection running while you find
+            # out why memory grew.
             limits: {cpu: "1"}
           volumeMounts:
             - {name: work, mountPath: /work}

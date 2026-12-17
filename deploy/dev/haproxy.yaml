@@ -1,5 +1,6 @@
-# HAProxy in front of the demo nginx, logging the documented container way:
-# raw httplog to stdout, the padded [NOTICE]-style diagnostics to stderr.
+# HAProxy in front of the demo nginx. It logs as HAProxy documents for
+# containers: raw httplog lines to stdout, and its padded [NOTICE]-style
+# diagnostics to stderr.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -41,7 +42,8 @@ spec:
       containers:
         - name: haproxy
           image: docker.io/library/haproxy:3.5-alpine
-          # Alpine carries no tzdata; musl reads the POSIX form directly.
+          # Alpine has no tzdata, so TZ is set in POSIX form. musl reads that
+          # form directly.
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:

@@ -1,29 +1,31 @@
 #!/bin/sh
-# Instructions a record for routing, per scenario of bench.c: the file's
-# program, the table as it is written, and what making the file's program
-# costs.
-# Run in the builder, after `make` (it links the tree's own objects):
-#   sh tools/perf/bench/route/cg.sh [tag]            the table
-#   sh tools/perf/bench/route/cg.sh <tag> <scenario> [mode]   where one scenario's go, by function,
-#                                                         a record or (mode build) a program made
-# Counted by callgrind as the difference between two counts of records, so what
-# a run costs to start is not in it, and with the making of the records taken
-# off.
+# Counts the instructions per record that routing takes, for each scenario in
+# bench.c. Reports three numbers: with the file's compiled routing program,
+# with the table as written, and the cost of building the file's program.
+# Run in the builder, after `make`, because it links the tree's own objects:
+#   sh tools/perf/bench/route/cg.sh [tag]
+#       prints the results table
+#   sh tools/perf/bench/route/cg.sh <tag> <scenario> [mode]
+#       prints one scenario's instructions by function, per record, or per
+#       program built with mode build
+# callgrind counts two runs with different numbers of records, and the result
+# is the difference per extra record. This leaves out the startup cost. The
+# cost of creating the records (mode none) is subtracted too.
 set -e
 cd "$(dirname "$0")/../../../.."
-ulimit -n 4096 # valgrind will not start under the container's limit
+ulimit -n 4096 # valgrind does not start with the container's default limit
 tag=${1:-tree}
 W=tools/perf/data/work
 mkdir -p $W
 B=$W/route-bench.$tag
 
-# The agent's own link line, with this in place of main.
+# Use the agent's own link line, with bench.c's object in place of main.o.
 link=$(make -n -B build/logagent 2>/dev/null | tail -1)
 obj=$W/route-bench.$tag.o
 cflags=$(make -n -B build/cond.o 2>/dev/null | grep -- '-c -o build/cond.o' | sed -e 's/ -c -o .*//' -e 's/^[^ ]* //')
 # shellcheck disable=SC2086
 clang $cflags -w -c -o $obj tools/perf/bench/route/bench.c
-# The link line is a command as make would run it.
+# The link line is a shell command, as make would run it.
 sh -c "$(echo "$link" | sed -e "s#build/main.o#$obj#" -e "s#-o build/logagent#-o $B#")"
 
 count() {
@@ -38,7 +40,8 @@ per() {
 
 if [ -n "$2" ]; then
     mode=${3:-prog}
-    # A program is made a few dozen times, and records are routed by the thousand.
+    # Use 50 builds but 20000 records, because a program is built a few dozen
+    # times while records are routed by the thousand.
     n=20000
     [ "$mode" = build ] && n=50
     valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=$W/route-bench.$tag.out \

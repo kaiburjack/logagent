@@ -1,41 +1,39 @@
-# Istio on the GKE cluster: access logs as JSON, on stdout, where the kubelet
-# writes them and logagent reads them.
+# Istio on the GKE cluster: access logs as JSON, on stdout, so that they end
+# up in the container log that logagent reads.
 #
 #   istioctl install -y -f deploy/gke/istio.yaml
 #   kubectl label namespace <ns> istio-injection=enabled
 #
-# ACCESSLOGENCODING IS THE LINE THAT MATTERS. It defaults to TEXT, and with
-# TEXT the format below is emitted *literally* -- every newline in it included.
-# A pretty-printed JSON template then arrives as eighty-nine separate log
-# lines per request, one per key, with a closing brace on its own line:
+# ACCESSLOGENCODING IS THE IMPORTANT LINE. It defaults to TEXT, and with TEXT
+# Envoy prints the format below *literally*, including every newline. A
+# pretty-printed JSON template then arrives as one log line per key, with the
+# closing brace on its own line:
 #
 #   "access_control_max_age": "-",
 #   "zdf_app_id": "-",
 #   }
 #
-# Which is what this cluster was doing. Every one of those lines is a record
-# logagent reads, parses and ships, so a single request became sixty-odd billed
-# Cloud Logging entries instead of one -- measured at 1927 lines a second from
-# ten requests a second. With JSON the format is parsed rather than printed and
-# one compact object comes out per request.
+# logagent reads, parses and ships each of those lines as a record, so one
+# request becomes dozens of billed Cloud Logging entries instead of one. This
+# cluster measured 1927 lines a second from ten requests a second with TEXT.
+# With JSON, Envoy parses the format instead of printing it, and writes one
+# compact object per request.
 #
-# The format is carried here rather than left in the cluster's ConfigMap so
-# that `istioctl install` cannot quietly replace it with the default. It has
-# eighty-nine fields, which is why deploy/gke/agent.yaml raises
-# parse.json.max_fields to 128: the default of 32 would lift the first
-# thirty-two and silently leave the rest, and the sinks' field mask was 64 bits
-# wide until the ceiling moved.
+# The format is kept in this file, not in the cluster's ConfigMap, so that
+# `istioctl install` cannot replace it with the default. It has eighty-nine
+# fields, so deploy/gke/agent.yaml raises parse.json.max_fields to 128. With
+# the default of 32, only the first thirty-two fields would be lifted.
 #
-# istiod's resources differ from deploy/dev/istio.yaml for the reason that file
-# does not have to think about: the default request is 500m CPU and 2Gi, and on
-# a node this size that does not schedule at all.
+# Unlike deploy/dev/istio.yaml, this file lowers istiod's resource requests.
+# The default request is 500m CPU and 2Gi, which does not fit on a node of
+# this size at all.
 apiVersion: install.istio.io/v1alpha1
 kind: IstioOperator
 spec:
   profile: minimal
   meshConfig:
     accessLogFile: /dev/stdout
-    # Without this the block below is a text template, not a JSON one.
+    # Without this line, the block below is a text template, not a JSON one.
     accessLogEncoding: JSON
     accessLogFormat: |
       {

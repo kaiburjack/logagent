@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Names the call chains of a perf recording of a static binary, where perf in
-the profiling container cannot: the binary lives in the builder's filesystem,
-not the profiler's.
+"""Resolves the function names in the call chains of a perf recording of a
+static binary. perf in the profiling container cannot do this, because the
+binary is in the builder's filesystem, not the profiler's.
 
     perf script -i x.perf -F ip > chains.txt              (profiling container)
     python3 tools/perf/live/chains.py chains.txt BIN LOAD [DEPTH]   (builder)
 
-LOAD is the address the binary's first byte was mapped at: from
-`perf script --show-mmap-events`, the text mapping's address minus its file
-offset, plus that segment's p_offset - p_vaddr (readelf -lW). DEPTH (4) is how
-many frames of each chain name it. Prints each sample's leaf function, then
-whole chains to DEPTH, by how many samples took them -- for a page-fault
-recording, which code touched memory nobody had touched yet.
+LOAD is the address where the binary's first byte was mapped. Compute it
+from `perf script --show-mmap-events`: the text mapping's address minus its
+file offset, plus that segment's p_offset - p_vaddr (readelf -lW). DEPTH
+(default 4) is the number of frames shown per chain. Prints the leaf function
+of each sample, then the chains up to DEPTH frames, sorted by the number of
+samples in each. For a page-fault recording, this shows which code touched
+memory for the first time.
 """
 import collections
 import json

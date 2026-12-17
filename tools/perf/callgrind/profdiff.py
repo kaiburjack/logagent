@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Self cost per function of two ddprof/instr.py profiles, and the functions
-whose cost moved most.
+"""Compares the self cost per function of two ddprof/instr.py profiles, and
+lists the functions whose cost changed most.
    python3 tools/perf/callgrind/profdiff.py <prof a> <prof b> [n]"""
 import re, sys
 

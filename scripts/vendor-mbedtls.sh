@@ -1,22 +1,23 @@
 #!/bin/sh
-# Replaces third_party/mbedtls with what the build needs out of an Mbed TLS
-# release.
+# Replaces third_party/mbedtls with the parts of an Mbed TLS release that the
+# build needs.
 #
 #   tar -xf mbedtls-4.3.0.tar.bz2 -C /tmp
 #   scripts/vendor-mbedtls.sh /tmp/mbedtls-4.3.0
 #
-# Upgrading the library is this and nothing else: the two configuration
-# headers beside the tree are written as diffs against upstream's defaults,
-# and the Makefile takes every .c file in the directories below.
+# Running this script is the whole upgrade. The two configuration headers
+# next to the tree are written as diffs against upstream's defaults, and the
+# Makefile compiles every .c file in the directories below.
 #
-# From the release tarball, not a git checkout: the tarball carries the files
-# upstream generates at release time -- the driver wrappers, the error table,
-# the configuration checks -- and a checkout wants python to produce them.
+# Use the release tarball, not a git checkout. The tarball contains the files
+# that upstream generates at release time: the driver wrappers, the error
+# table and the configuration checks. A checkout needs python to generate
+# them.
 #
-# What is taken, and it is not the whole tarball:
+# The script copies these parts of the tarball, not all of it:
 #
 #   include/ library/           the TLS and X.509 library
-#   tf-psa-crypto/              the cryptography library it sits on:
+#   tf-psa-crypto/              the cryptography library it is built on:
 #     include/                    its public headers
 #     core/ dispatch/             the PSA core and its driver dispatch
 #     drivers/builtin/            the built-in implementations
@@ -24,9 +25,9 @@
 #     drivers/pqcp/include/       two headers the public headers include
 #                                 whether or not that driver is built
 #
-# The optional drivers themselves -- everest, p256-m, pqcp -- are off in the
-# default configuration and stay behind, with the tests, the programs and
-# both build systems.
+# The optional drivers (everest, p256-m, pqcp) are off in the default
+# configuration and are not copied. Neither are the tests, the programs or
+# the two build systems.
 set -e
 
 [ $# -eq 1 ] && [ -f "$1/tf-psa-crypto/core/psa_crypto.c" ] || {

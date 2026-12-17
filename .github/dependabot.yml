@@ -1,30 +1,31 @@
 # Dependabot version updates. Commit messages are Conventional Commits, so
-# release-please picks them up: what ships in the image as fix(deps) (a
-# patch release), tooling as chore(deps) (no release). Every ecosystem waits
-# a cooldown before proposing a new version, so a compromised release has
-# time to be caught and yanked upstream. Each entry has two groups: one for
-# its version updates and one for its security updates, which come when an
-# advisory names a pinned version, skip the cooldown, and would otherwise
-# arrive as one PR per dependency. Both take minor and patch updates only: a
-# major gets a PR of its own (and a review, see dependabot-auto-merge.yml),
-# instead of riding along with routine bumps.
+# release-please picks them up. Updates to what ships in the image use
+# fix(deps), which makes a patch release. Updates to tooling use chore(deps),
+# which makes no release. Every ecosystem waits for a cooldown before it
+# proposes a new version. This gives time for a compromised release to be
+# found and withdrawn upstream. Each entry has two groups, one for version
+# updates and one for security updates. Security updates come when an
+# advisory names a pinned version, and they skip the cooldown. Without the
+# group, they would arrive as one PR per dependency. Both groups take only
+# minor and patch updates. A major update gets its own PR and a review (see
+# dependabot-auto-merge.yml), instead of being grouped with routine updates.
 #
-# Not covered, and updated by hand:
-#   - the toolchain image (deploy/dev/toolchain/Containerfile): its compilers
-#     follow their branch heads, pinned by commit, and any change to it, a
-#     base image digest included, rebuilds LLVM and GCC from source (hours);
-#     it moves when the compilers do
-#   - the vendored libraries in third_party/ (Mbed TLS, nghttp2, musl's
-#     licence text), which no ecosystem tracks
-#   - the kubeconform schema commits in scripts/chart-lint.sh (bumped with a
-#     new Kubernetes minor)
-#   - the tools preinstalled on the runner image (kind, kubectl, jq), which
-#     GitHub updates
+# Dependabot does not cover the following. They are updated by hand:
+#   - the toolchain image (deploy/dev/toolchain/Containerfile). Its compilers
+#     follow their branch heads, pinned by commit. Any change to the file,
+#     including a base image digest, rebuilds LLVM and GCC from source, which
+#     takes hours. So the file changes only when the compilers are updated.
+#   - the vendored libraries in third_party/ (Mbed TLS, nghttp2, and musl's
+#     license text). No ecosystem tracks them.
+#   - the kubeconform schema commits in scripts/chart-lint.sh. They are
+#     updated with each new Kubernetes minor version.
+#   - the tools preinstalled on the runner image (kind, kubectl, jq). GitHub
+#     updates them.
 version: 2
 
 updates:
-  # CI tools, run with scripts/tool (tools/kube-linter has its own module):
-  # never shipped, hence chore(deps).
+  # CI tools, run with scripts/tool. tools/kube-linter has its own module.
+  # These tools never ship, so they use chore(deps).
   - package-ecosystem: gomod
     directory: /tools
     schedule:
@@ -47,8 +48,8 @@ updates:
         update-types: [minor, patch]
 
   # kube-linter v0.8.3 imports autoscaling/v2beta1 and v2beta2, which
-  # k8s.io/api v0.36 removed: the Kubernetes libraries take patch updates
-  # only, until a kube-linter release moves on.
+  # k8s.io/api v0.36 removed. So the Kubernetes libraries take only patch
+  # updates, until a newer kube-linter release drops those imports.
   - package-ecosystem: gomod
     directory: /tools/kube-linter
     schedule:
@@ -96,9 +97,9 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
-  # The base of the glibc image (distroless), which ships in it, hence
-  # fix(deps). The static image is FROM scratch; both build stages run in the
-  # toolchain image, named by a build argument.
+  # The base of the glibc image (distroless). It ships in the image, so it
+  # uses fix(deps). The static image is FROM scratch. The build stages of both
+  # images run in the toolchain image, which a build argument names.
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -119,12 +120,14 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
-  # tools/images.Dockerfile: the images CI runs (BuildKit, binfmt, hadolint,
-  # shellcheck, Semgrep, Grype, pint, CBMC) and the versions of the tools
-  # that actions download (Trivy, zizmor); and
-  # the chart's `helm test` image (test.image in charts/logagent/values.yaml:
-  # Dependabot's docker parser reads values*.yaml image maps and rewrites
-  # `tag: X@sha256:...`, tag and digest together).
+  # This entry covers:
+  #   - tools/images.Dockerfile, with the images CI runs (BuildKit, binfmt,
+  #     hadolint, shellcheck, Semgrep, Grype, pint, CBMC) and the versions of
+  #     the tools that actions download (Trivy, zizmor).
+  #   - the chart's `helm test` image (test.image in
+  #     charts/logagent/values.yaml). Dependabot's docker parser reads image
+  #     maps in values*.yaml and rewrites `tag: X@sha256:...`, tag and digest
+  #     together.
   - package-ecosystem: docker
     directories: [/tools, /charts/logagent]
     schedule:
@@ -145,8 +148,9 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
-  # yamllint for the Lint workflow (tools/python: requirements.in, compiled
-  # with every hash into requirements.txt): never shipped, hence chore(deps).
+  # yamllint for the Lint workflow. tools/python/requirements.in is compiled
+  # into requirements.txt with every hash. yamllint never ships, so it uses
+  # chore(deps).
   - package-ecosystem: pip
     directory: /tools/python
     schedule:

@@ -1,9 +1,10 @@
-# The Varnish version matrix: every major from the 6.0 LTS onward, each a
-# varnishd whose own console output lands on stdout, beside a varnishncsa
-# reading the shared memory log and printing NCSA lines -- two containers,
-# two formats, and no LogConfig naming either: the cluster default's auto is
-# expected to recognise both. The backend is the demo nginx; the sidecar
-# keeps 200s and 404s flowing through the cache.
+# The Varnish version matrix: every major version from the 6.0 LTS on. Each
+# pod runs varnishd, which writes its console output to stdout, and next to it
+# varnishncsa, which reads the shared memory log and prints NCSA lines. That
+# gives two containers with two formats. No LogConfig names either, so the
+# cluster default's auto detection must recognize both. The backend is the
+# demo nginx. The traffic sidecar keeps 200s and 404s flowing through the
+# cache.
 #
 #   for v in 6.0 7 8 9; do
 #     podman pull docker.io/library/varnish:$v
@@ -39,9 +40,9 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images disagree about which user varnishd runs as across four
-      # majors; a world-writable workdir sidesteps the archaeology in a
-      # development cluster.
+      # The images of the four major versions run varnishd as different users.
+      # A world-writable workdir avoids sorting that out in a development
+      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -51,18 +52,18 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:6.0
-          # IfNotPresent and not Never: both use the local copy when it is
-          # there, and only one of them can recover when it is not. Never is
-          # right for a localhost/ image that exists nowhere else and where a
-          # missing import should fail loudly; this one is on Docker Hub, so
-          # refusing to fetch it only turns a reschedule onto a node that has
-          # not seen it into a pod that never starts.
+          # IfNotPresent, not Never. Both use the local copy when it exists,
+          # but only IfNotPresent can pull the image when it is missing. Never
+          # is right for a localhost/ image that exists nowhere else, where a
+          # missing import should fail loudly. This image is on Docker Hub.
+          # With Never, a pod rescheduled to a node without the image would
+          # never start.
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one: varnishd's default two pools
-          # of a hundred threads apiece, times four majors, is most of a pid
-          # ceiling on its own (see the node limit raised in devpod.sh).
+          # A demo cache, not a production one. varnishd's default of two
+          # pools with 100 threads each, times four major versions, uses most
+          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -81,8 +82,8 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to exist; keep trying,
-              # and keep running if varnishd restarts under us.
+              # The shared memory log takes a moment to appear. Keep retrying,
+              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -125,9 +126,9 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images disagree about which user varnishd runs as across four
-      # majors; a world-writable workdir sidesteps the archaeology in a
-      # development cluster.
+      # The images of the four major versions run varnishd as different users.
+      # A world-writable workdir avoids sorting that out in a development
+      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -140,9 +141,9 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one: varnishd's default two pools
-          # of a hundred threads apiece, times four majors, is most of a pid
-          # ceiling on its own (see the node limit raised in devpod.sh).
+          # A demo cache, not a production one. varnishd's default of two
+          # pools with 100 threads each, times four major versions, uses most
+          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -161,8 +162,8 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to exist; keep trying,
-              # and keep running if varnishd restarts under us.
+              # The shared memory log takes a moment to appear. Keep retrying,
+              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -205,9 +206,9 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images disagree about which user varnishd runs as across four
-      # majors; a world-writable workdir sidesteps the archaeology in a
-      # development cluster.
+      # The images of the four major versions run varnishd as different users.
+      # A world-writable workdir avoids sorting that out in a development
+      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -220,9 +221,9 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one: varnishd's default two pools
-          # of a hundred threads apiece, times four majors, is most of a pid
-          # ceiling on its own (see the node limit raised in devpod.sh).
+          # A demo cache, not a production one. varnishd's default of two
+          # pools with 100 threads each, times four major versions, uses most
+          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -241,8 +242,8 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to exist; keep trying,
-              # and keep running if varnishd restarts under us.
+              # The shared memory log takes a moment to appear. Keep retrying,
+              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -285,9 +286,9 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images disagree about which user varnishd runs as across four
-      # majors; a world-writable workdir sidesteps the archaeology in a
-      # development cluster.
+      # The images of the four major versions run varnishd as different users.
+      # A world-writable workdir avoids sorting that out in a development
+      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -300,9 +301,9 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one: varnishd's default two pools
-          # of a hundred threads apiece, times four majors, is most of a pid
-          # ceiling on its own (see the node limit raised in devpod.sh).
+          # A demo cache, not a production one. varnishd's default of two
+          # pools with 100 threads each, times four major versions, uses most
+          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -321,8 +322,8 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to exist; keep trying,
-              # and keep running if varnishd restarts under us.
+              # The shared memory log takes a moment to appear. Keep retrying,
+              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}

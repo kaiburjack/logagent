@@ -1,33 +1,34 @@
 #!/bin/sh
-# Which lines of src/ the tests run (builder).
+# Measures which lines of src/ the tests run. Runs in the builder.
 #
 #   scripts/devpod.sh run 'sh tools/perf/coverage.sh [itest filter]'
 #
-# clang's source-based coverage over the unit suite, the fuzz targets' replay
-# of their corpora (what `make fuzz-regress` replays) and the integration
-# suite: the unit tests and fuzz targets built instrumented, and the
-# integration harness, built as usual, driving an instrumented agent.
-# Continuous mode (%c): every agent and control plane a scenario starts maps
-# its counters onto a file as it starts -- before the sandbox, which then has
-# nothing to allow -- so they are counted as they run, and a process stopped
-# with SIGKILL, as most control planes in the suite are, is counted all the
-# same. The files are a pool every process of a binary shares (%Nm) rather
-# than one per process.
+# Uses clang's source-based coverage over three runs: the unit suite, the
+# fuzz targets replaying their corpora (the same replay as
+# `make fuzz-regress`), and the integration suite. The unit tests and fuzz
+# targets are built with instrumentation. The integration harness is built
+# as usual and drives an instrumented agent.
+# Continuous mode (%c) is on. Every agent and control plane that a scenario
+# starts maps its counters onto a file at startup. This happens before the
+# sandbox is applied, so the sandbox needs no rule for it. The counters are
+# updated while the process runs, so a process killed with SIGKILL is still
+# counted. Most control planes in the suite are stopped that way. All
+# processes of one binary share a pool of files (%Nm) instead of one file
+# per process.
 #
-# Out, in tools/perf/data/coverage/:
-#   summary.txt    lines, functions and branches run, per file of src/
-#                  and in all
-#   uncovered.txt  per file, the functions no test entered and the lines no
-#                  test ran inside the ones it did
-#   lcov/          one export per binary -- the agent, the unit tests, each
-#                  fuzz target -- which tools/perf/drills/mutate.py reads
-#                  for the lines no test runs
-#   html/          the annotated sources, as the agent and the unit tests
-#                  run them
-#   unit.log, fuzz.log, itest.log   what each run said
+# Output, in tools/perf/data/coverage/:
+#   summary.txt    lines, functions and branches run, per file of src/ and
+#                  in total
+#   uncovered.txt  per file, the functions no test entered, and the lines no
+#                  test ran inside the functions that were entered
+#   lcov/          one export per binary (the agent, the unit tests, each
+#                  fuzz target). tools/perf/drills/mutate.py reads them to
+#                  find the lines no test runs.
+#   html/          the annotated sources, from the agent and unit test runs
+#   unit.log, fuzz.log, itest.log   the output of each run
 #
-# A line that is run is not a line that is checked: what a test asserts is
-# the other half, and tools/perf/drills/mutate-*.sh are for that.
+# A line that runs is not a line that is checked. Test assertions are the
+# other half, and tools/perf/drills/mutate-*.sh measures those.
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -44,8 +45,9 @@ COV="-fprofile-instr-generate -fcoverage-mapping -fprofile-continuous"
 LOG=tools/perf/data/coverage-build.log
 mkdir -p tools/perf/data
 FLAGS="CC=$CLANG CFLAGS=-O1 -g $COV LDFLAGS=$COV FUZZ=fuzzer"
-# make sees a changed source, not a changed flag: objects built with others
-# would be linked in as they are.
+# make rebuilds after a source changes, but not after a flag changes.
+# Objects built with other flags would be linked as they are, so the build
+# directory is removed when the flags change.
 [ "$(cat "$B/.flags" 2>/dev/null)" = "$FLAGS" ] || rm -rf "$B"
 mkdir -p "$B"
 make -j"$JOBS" BUILD="$B" CC="$CLANG" CFLAGS="-O1 -g $COV" \
@@ -79,9 +81,10 @@ LLVM_PROFILE_FILE="$P/agent-%c%8m.profraw" build/itest "$B/logagent" $FILTER > "
 
 "$LLVM/llvm-profdata" merge -sparse "$P"/*.profraw -o "$B/coverage.profdata"
 IGNORE='(third_party|tests)/'
-# One export per binary, merged line by line (coverage-uncovered.py): the fuzz
-# targets build the same sources with other defines, and one llvm-cov given
-# them all calls those functions mismatched and counts them as never run.
+# Export each binary on its own, and merge the exports line by line in
+# coverage-uncovered.py. The fuzz targets build the same sources with other
+# defines. One llvm-cov run over all binaries reports those functions as
+# mismatched and counts them as never run.
 mkdir -p "$OUT/lcov"
 for f in "$B/logagent" "$B/unit_tests" "$B"/fuzz/fuzz_*; do
     [ -f "$f" ] && [ -x "$f" ] || continue
@@ -90,7 +93,8 @@ for f in "$B/logagent" "$B/unit_tests" "$B"/fuzz/fuzz_*; do
 done
 python3 -I tools/perf/coverage-uncovered.py --summary "$OUT"/lcov/*.info > "$OUT/summary.txt"
 python3 -I tools/perf/coverage-uncovered.py "$OUT"/lcov/*.info > "$OUT/uncovered.txt"
-# The annotated sources from the agent and the unit tests, which agree.
+# Annotated sources from the agent and the unit tests. Their builds use the
+# same defines, so one llvm-cov run can show both.
 "$LLVM/llvm-cov" show "$B/logagent" -object "$B/unit_tests" \
     -instr-profile="$B/coverage.profdata" -ignore-filename-regex="$IGNORE" \
     -format=html -output-dir="$OUT/html" > /dev/null 2>&1

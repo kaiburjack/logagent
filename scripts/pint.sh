@@ -1,19 +1,19 @@
 #!/bin/sh
-# pint over the chart's alert rules, at the version tools/images.Dockerfile
-# pins, with .pint.hcl:
+# Runs pint on the chart's alert rules, with .pint.hcl. The pint version is
+# the one pinned in tools/images.Dockerfile.
 #
 #   scripts/pint.sh
 #   CONTAINER_ENGINE=podman scripts/pint.sh
 #   scripts/pint.sh --live http://host.containers.internal:9090
 #
-# Without --live it runs the checks that need no server, which is what CI
-# runs. With it, pint also asks the Prometheus at that address -- one that
-# scrapes a fleet, reached from inside the container -- whether each series a
-# rule reads exists and whether it is a counter or a gauge. What it then says
-# of a series depends on what that fleet has met, so it is a look for a
-# person, not a gate.
+# Without --live, pint runs only the checks that need no server. CI runs this
+# mode. With --live, pint also queries the Prometheus at that address. That
+# Prometheus must scrape a fleet and be reachable from inside the container.
+# pint then checks that each series a rule reads exists, and whether it is a
+# counter or a gauge. The result depends on what that fleet has seen so far,
+# so this mode is for a person to review, not a pass/fail check.
 #
-# What the rules do with made-up series is tools/perf/rules-test.sh's to say.
+# tools/perf/rules-test.sh tests how the rules behave on made-up series.
 set -e
 cd "$(dirname "$0")/.."
 engine=${CONTAINER_ENGINE:-docker}

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""How many times each function was called, from a callgrind out file, for
-the names matching a pattern -- the allocator's, say, to see what is made
-again on every export. Needs an unstripped binary: a stripped one's functions
-are addresses.
+"""Prints how many times each function was called, from a callgrind out file,
+for the function names that match a pattern. For example, match the
+allocator's functions to see what is allocated again on every export. Needs
+a profile of an unstripped binary, because a stripped binary's functions are
+only addresses.
    python3 tools/perf/callgrind/calls.py <callgrind.out> [regex]"""
 import re, sys
 

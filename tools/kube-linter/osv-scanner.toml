@@ -1,7 +1,8 @@
-# Read by osv-scanner for the go.mod beside it, and so by OpenSSF Scorecard's
-# Vulnerabilities check, which runs it. Each entry is a finding that does not
-# apply to how CI uses kube-linter, with the reason, until a date by which it
-# is looked at again.
+# osv-scanner reads this file for the go.mod next to it. OpenSSF Scorecard's
+# Vulnerabilities check runs osv-scanner, so the check uses this file too.
+# Each entry is a finding that does not apply to the way CI uses kube-linter.
+# It gives the reason, and a date by which the finding must be reviewed
+# again.
 
 [[IgnoredVulns]]
 id = "GO-2026-5932"
