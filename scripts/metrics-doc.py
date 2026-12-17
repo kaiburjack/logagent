@@ -70,7 +70,7 @@ SECTIONS = [
                   'sink_otlp.c']),
     ('Connections', ['conn.c']),
     ('Pod metadata', ['k8s.c', 'podcache.c', 'cpclient.c']),
-    ('Control plane', ['cpserver.c', 'cpstore.c', 'lcstore.c', 'cpui.c']),
+    ('Control plane', ['cpserver.c', 'cpstore.c', 'lcstore.c']),
     ('The process', ['main.c', 'server.c']),
 ]
 

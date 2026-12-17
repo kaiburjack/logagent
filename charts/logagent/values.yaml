@@ -259,8 +259,7 @@ grafanaDashboard:
 controlPlane:
   # -- Run the control plane: one cluster-wide pod watch, streamed to each
   # agent as its node's slice, so the agents need no RBAC and mount no
-  # token; also LogConfigs, the overrides and their web interface. See the
-  # chart README.
+  # token; also LogConfigs and the overrides. See the chart README.
   enabled: false
   # -- Replicas. Two keep the fleet subscribed through a rolling restart;
   # they do not coordinate and need no leader.
@@ -269,7 +268,7 @@ controlPlane:
   revisionHistoryLimit: 10
   # -- The control plane's `config.yaml`. Only `enrich.kubernetes` and
   # `control_plane` are read in this role. The chart sets
-  # `control_plane.listen`, `token_file`, `ui.listen`, `agent_config` (this
+  # `control_plane.listen`, `token_file`, `agent_config` (this
   # release's agent ConfigMap) and `overrides.configmap`/`key`, and
   # `telemetry.listen`, and refuses them here. Size the memory request from
   # `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped
@@ -283,16 +282,6 @@ controlPlane:
     fanout: 9551
     # -- Telemetry: `/metrics`, `/healthz`, `/readyz`
     telemetry: 9550
-    # -- The web interface (`controlPlane.ui.enabled`)
-    ui: 9552
-  ui:
-    # -- Serve the web interface for overrides. Nothing authenticates it:
-    # reaching the port is authority over what the whole cluster collects.
-    # Reach it with `kubectl port-forward`; `controlPlane.networkPolicy`
-    # keeps the pod network away from it. It answers requests for localhost
-    # and IP addresses only: a proxy that reaches it by a name of its own
-    # lists that name in `controlPlane.config.control_plane.ui.hosts`.
-    enabled: true
   token:
     # -- An existing Secret holding the bearer token agents present. Default:
     # the chart generates one into `<fullname>-control-plane-token` and keeps
@@ -391,11 +380,11 @@ controlPlane:
   extraVolumeMounts: []
   networkPolicy:
     # -- An ingress NetworkPolicy for the control plane: the fan-out from
-    # this release's agents only, telemetry from `metricsFrom`, the web
-    # interface from nothing on the pod network. Needs a CNI that enforces
-    # policies statefully (Calico, Cilium, GKE Dataplane V2): where replies
-    # to the pod's own connections are judged by these ingress rules, as on
-    # kind in a Podman machine VM, the control plane loses the apiserver.
+    # this release's agents only, telemetry from `metricsFrom`. Needs a CNI
+    # that enforces policies statefully (Calico, Cilium, GKE Dataplane V2):
+    # where replies to the pod's own connections are judged by these ingress
+    # rules, as on kind in a Podman machine VM, the control plane loses the
+    # apiserver.
     enabled: false
     # -- Peers allowed to scrape telemetry (NetworkPolicy `from` entries);
     # empty: any. The chart's test pod is always allowed.

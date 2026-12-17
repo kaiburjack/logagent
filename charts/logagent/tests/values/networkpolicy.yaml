@@ -1,9 +1,7 @@
 # The control plane behind its NetworkPolicy, scraped from the monitoring
-# namespace only; the web interface off.
+# namespace only.
 controlPlane:
   enabled: true
-  ui:
-    enabled: false
   priorityClassName: system-cluster-critical
   networkPolicy:
     enabled: true

@@ -19840,7 +19840,7 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
  * that does. The label has to arrive by the same route and mean the same
  * thing, or the whole point of the split is lost. */
 
-/* ------------------------------------------------- overrides and the page -- */
+/* ------------------------------------------------------------- overrides -- */
 
 /* Two pods on the node, so a rule that names one has something to not match. */
 #define CP_TWO_PODS                                                                                \
@@ -19852,18 +19852,14 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
     "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"noisy\"}},"                                    \
     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}"
 
-/* Brings up a stub apiserver and a control plane with an override store and a
- * web interface, then an agent subscribed to it. Returns the UI's port, or -1.
- */
+/* A stub apiserver and a control plane that reads the override ConfigMap, and
+ * the LogConfigs when some are given. */
 typedef struct {
     it_stub api;
     it_proc cp;
     int     api_port;
     int     tel;
     int     fan;
-    int     ui;
-    /* More of control_plane.ui, set before the start: lines indented four. */
-    const char *ui_extra;
     /* The apiserver's pods, if not CP_TWO_PODS. */
     const char *pods;
 } cp_env;
@@ -19883,22 +19879,16 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
     if (seed_logconfigs)
         it_stub_set_logconfigs(&ce->api, seed_logconfigs);
 
-    ce->ui = next_port();
     char extra[1024];
     snprintf(extra, sizeof(extra),
-             "  ui:\n"
-             "    listen: \"127.0.0.1:%d\"\n"
-             "%s"
              "  overrides:\n"
              "    configmap: logagent-overrides\n"
              "    key: overrides.yaml\n"
              "    poll: %s\n"
-             /* A fast relist when LogConfigs are in play, because the stub's
-              * watch stream ends immediately and a changed LIST is the only
-              * way a scenario changes the resources mid-run. */
+             /* The stub's watch ends at once, so a changed LIST is how a
+              * scenario changes the LogConfigs mid-run: relist often. */
              "%s",
-             ce->ui, ce->ui_extra ? ce->ui_extra : "", poll,
-             seed_logconfigs ? "  logconfigs:\n    resync: 1s\n" : "");
+             poll, seed_logconfigs ? "  logconfigs:\n    resync: 1s\n" : "");
 
     setenv("POD_NAMESPACE", "logagent-ns", 1);
     ce->fan = cp_start(e, &ce->cp, ce->api_port, &ce->tel, extra);
@@ -19906,18 +19896,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
         it_stub_stop(&ce->api);
         return false;
     }
-    if (!it_wait_port(ce->ui, 5000)) {
-        test_failf(__FILE__, __LINE__, "the web interface did not come up");
-        return false;
-    }
-    if (!it_port_is_pids(ce->ui, ce->cp.pid)) {
-        test_failf(__FILE__, __LINE__, "port %d answers, but not from this control plane", ce->ui);
-        return false;
-    }
-    /* The page's port listens from the start and the pod list is one read of
-     * three: neither says the override document is in. /readyz does -- the
-     * pod list and both documents -- and a scenario that asks the page what
-     * the rules are before then is told, truthfully, that there are none. */
+    /* Ready means the pod list and both documents are in. */
     if (!it_wait_ready(ce->tel, 8000)) {
         test_failf(__FILE__, __LINE__, "the control plane did not become ready");
         return false;
@@ -19935,6 +19914,58 @@ static void cp_env_stop(cp_env *ce)
     it_kill(&ce->cp);
     it_stub_stop(&ce->api);
     unsetenv("POD_NAMESPACE");
+}
+
+/* Subscribes as the agent at 127.0.0.1 would and reads up to the keepalive
+ * the control plane sends after the snapshot. Returns what was read, in a
+ * static buffer, or nullptr when no keepalive came. */
+static char *cp_snapshot(int fan)
+{
+    static const char req[] = "GET /v1/subscribe?node=test-node HTTP/1.1\r\n"
+                              "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
+    int fd                  = it_dial(fan);
+    if (fd < 0)
+        return nullptr;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200 * 1000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (write(fd, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
+        close(fd);
+        return nullptr;
+    }
+    static char got[256 * 1024];
+    size_t      n  = 0;
+    char       *ka = nullptr;
+    for (int tries = 0; tries < 15 && n < sizeof(got) - 1; tries++) {
+        ssize_t r = read(fd, got + n, sizeof(got) - 1 - n);
+        if (r == 0)
+            break;
+        if (r > 0)
+            n += (size_t)r;
+        got[n] = '\0';
+        ka     = strstr(got, "\"type\":\"KEEPALIVE\"");
+        if (ka && strchr(ka, '\n'))
+            break;
+    }
+    got[n] = '\0';
+    close(fd);
+    return ka ? got : nullptr;
+}
+
+/* Whether a new subscriber is sent the override document stamped `version`
+ * and holding `text`, within eight seconds. */
+static bool cp_sends_override(int fan, const char *version, const char *text)
+{
+    char stamp[64];
+    snprintf(stamp, sizeof(stamp), "\"kind\":\"Override\",\"resourceVersion\":\"%s\"", version);
+    for (int i = 0; i < 80; i++) {
+        const char *got = cp_snapshot(fan);
+        const char *doc = got ? strstr(got, stamp) : nullptr;
+        const char *end = doc ? strchr(doc, '\n') : nullptr;
+        if (end && memmem(doc, (size_t)(end - doc), text, strlen(text)))
+            return true;
+        it_sleep_ms(100);
+    }
+    return false;
 }
 
 /* A token file with something after its first line -- a second token, a
@@ -20516,9 +20547,8 @@ static void scenario_route_by_message(void)
     env_done(&e);
 }
 
-/* Saving through the page writes the ConfigMap and pushes it to the agents
- * already connected -- which is the whole feature in one scenario. */
-static void scenario_override_saved_through_the_page(void)
+/* An edit of the ConfigMap reaches the agents already connected. */
+static void scenario_override_edited_in_the_configmap(void)
 {
     env e;
     env_init(&e);
@@ -20541,22 +20571,12 @@ static void scenario_override_saved_through_the_page(void)
     write_lines(drop, 1, "before the change too");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The ConfigMap does not exist yet, so this is the create path as well. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: noisy-0}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    /* The ConfigMap does not exist yet: this creates it. */
+    it_stub_set_configmap(&ce.api, "overrides:\n"
+                                   "  - match: {pod: noisy-0}\n"
+                                   "    action: drop\n");
 
-    /* Stored. The page's view and the cluster's state are the same object. */
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-
-    /* And pushed, without the agent reconnecting. */
+    /* Pushed at the next poll, without the agent reconnecting. */
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(keep, 1, "after the change");
@@ -20598,14 +20618,6 @@ static unsigned long long heap_held(int port)
     return least_seen;
 }
 
-/* An override document as large as one may be, pushed and explained, then
- * replaced by a small one: neither the agent nor the control plane holds on
- * to the room it took, beyond the 64 KiB a stream's buffers keep. The
- * agent's subscription, the control plane's frame, its stream to each
- * subscriber, its copy of the document and the page's answer each kept the
- * capacity of the largest they had held, for the life of the process: a
- * quarter of a megabyte on an agent sized to run in a few, and on the
- * control plane a megabyte, and that again for every node subscribed. */
 /* The override document an agent runs is told by a number as its file is:
  * the same text again is the same number, another text another -- and the
  * control plane, which sends the documents and runs none, says its own
@@ -20634,24 +20646,17 @@ static void scenario_cp_the_document_in_force_is_a_number(void)
                       "    action: drop\n"
                       "  - match: {pod: noisy-1}\n"
                       "    action: drop\n";
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", one, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, one);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     unsigned long long first = metric_now(e.port, OVERRIDES);
     CHECK(first != 0);
 
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", two, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, two);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
     unsigned long long second = metric_now(e.port, OVERRIDES);
     CHECK(second != 0 && second != first);
 
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", one, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, one);
     CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 8000));
     CHECK_U64(metric_now(e.port, OVERRIDES), first);
 
@@ -20661,13 +20666,9 @@ static void scenario_cp_the_document_in_force_is_a_number(void)
                         "  - match: {pod: noisy-7}\n"
                         "    action: drop\n";
     CHECK_U64(strlen(other), strlen(one));
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", two, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, two);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", other, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, other);
     CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 8000));
     unsigned long long third = metric_now(e.port, OVERRIDES);
     CHECK(third != 0 && third != first && third != second);
@@ -20683,6 +20684,9 @@ static void scenario_cp_the_document_in_force_is_a_number(void)
     env_done(&e);
 }
 
+/* A large override document, pushed and then replaced by a small one:
+ * neither the agent nor the control plane holds on to the room it took,
+ * beyond the 64 KiB a stream's buffers keep. */
 static void scenario_cp_a_large_document_is_not_held_on_to(void)
 {
     env e;
@@ -20701,10 +20705,7 @@ static void scenario_cp_a_large_document_is_not_held_on_to(void)
     const char *small = "overrides:\n"
                         "  - match: {pod: noisy-0}\n"
                         "    action: drop\n";
-    int   status      = 0;
-    char *resp        = it_http_send(ce.ui, "PUT", "/api/overrides", small, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, small);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     unsigned long long agent_before = heap_held(e.port);
     unsigned long long cp_before    = heap_held(ce.tel);
@@ -20732,26 +20733,10 @@ static void scenario_cp_a_large_document_is_not_held_on_to(void)
                                 "  - match: {pod: \"%s-%03d\"}\n"
                                 "    action: drop\n",
                                 glob, i);
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", big, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, big);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", RULES, 10000));
 
-    /* What the rules in force do: an answer naming every one of them, of
-     * more than a hundred kilobytes, and not kept once it has been sent. */
-    unsigned long long cp_unasked = heap_held(ce.tel);
-    resp = it_http_send(ce.ui, "POST", "/api/explain", "", &status);
-    CHECK_U64(status, 200);
-    CHECK(resp && strlen(resp) > 100 * 1024);
-    free(resp);
-    unsigned long long cp_answered = heap_held(ce.tel);
-    if (cp_answered > cp_unasked + 64 * 1024)
-        test_failf(__FILE__, __LINE__, "the control plane holds %llu bytes more once it answered",
-                   cp_answered - cp_unasked);
-
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", small, &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, small);
     CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 10000));
 
     unsigned long long agent_after = heap_held(e.port);
@@ -20845,117 +20830,10 @@ static void scenario_k8s_a_large_pod_is_not_held_on_to(void)
     env_done(&e);
 }
 
-/* A save changes the one key and leaves the rest of the ConfigMap alone.
- * The object is the operator's: a chart puts its ownership labels on it,
- * another key can live beside this one, and a save that replaced the object
- * with one rebuilt from a name and a key would delete all of it. So an
- * existing object is patched -- with its version, so that a second editor
- * is still refused. */
-static void scenario_override_save_patches_the_configmap(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: api-0}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
-
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "api-0") != nullptr);
-    CHECK(!it_stub_configmap_replaced(&ce.api));
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The store reads the ConfigMap on its own schedule, and a save that arrives
- * while one of those reads is in flight is the operator's save all the same:
- * it waits for the read and goes out after it. The window is a millisecond
- * against a healthy apiserver and most of the poll against a slow one --
- * which is the day somebody wants an override in a hurry, and "try again" is
- * the wrong thing to tell them. */
-static void scenario_override_save_waits_for_the_stores_read(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: api-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    /* From here every poll's read takes most of a second to be answered. The
-     * count moving says one has just arrived at the apiserver, so the store
-     * is waiting for it now and for a good while yet. */
-    it_stub_configmap_read_pause(&ce.api, 700);
-    unsigned before  = it_stub_configmap_reads(&ce.api);
-    bool     reading = false;
-    for (int i = 0; i < 500 && !reading; i++) {
-        reading = it_stub_configmap_reads(&ce.api) > before;
-        if (!reading)
-            it_sleep_ms(10);
-    }
-    CHECK(reading);
-
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: noisy-0}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
-
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-
-    /* And it was a patch against the version that read brought back, not a
-     * blind one: the page shows what was saved. */
-    it_stub_configmap_read_pause(&ce.api, 0);
-    char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != nullptr);
-    if (body) {
-        CHECK(strstr(body, "noisy-0") != nullptr);
-        free(body);
-    }
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-static bool  overrides_version(int ui, char *out, size_t cap);
-static char *save_if_match(int ui, const char *if_match, const char *doc, int *status);
-
-/* etcd restored from a snapshot without --bump-revision, under a control
- * plane that kept running: the override ConfigMap comes back as it was, at
- * a version lower than the one the store holds. Every read is the
- * apiserver's own word, never one overtaken by a write -- the store does not
- * read and write at once -- and the store holding on to the higher version
- * kept serving the rules etcd no longer had, and patched against a version
- * that no longer existed: every save a 409, for as long as the process
- * lived. It takes on what the apiserver says, and saves land again. */
+/* etcd restored from a snapshot without --bump-revision, under a running
+ * control plane: the override ConfigMap comes back at a lower version than
+ * the one the store holds. The store takes on what the apiserver says, and
+ * a new subscriber is sent the restored text at the restored version. */
 static void scenario_override_store_follows_a_restored_etcd(void)
 {
     env e;
@@ -20968,254 +20846,19 @@ static void scenario_override_store_follows_a_restored_etcd(void)
     }
     it_stub_set_configmap(&ce.api, "overrides:\n  - match: {pod: ahead-0}\n    action: drop\n");
     it_stub_set_configmap_version(&ce.api, 500);
-    char rv[32] = { 0 };
-    bool seen   = false;
-    for (int i = 0; i < 80 && !seen; i++) {
-        seen = overrides_version(ce.ui, rv, sizeof(rv)) && strcmp(rv, "500") == 0;
-        if (!seen)
-            it_sleep_ms(100);
-    }
-    CHECK(seen);
+    CHECK(cp_sends_override(ce.fan, "500", "ahead-0"));
 
     /* The restore: older text, at an older version. */
     it_stub_set_configmap(&ce.api, "overrides:\n  - match: {pod: restored-0}\n    action: drop\n");
     it_stub_set_configmap_version(&ce.api, 400);
-    seen = false;
-    for (int i = 0; i < 80 && !seen; i++) {
-        seen = overrides_version(ce.ui, rv, sizeof(rv)) && strcmp(rv, "400") == 0;
-        if (!seen)
-            it_sleep_ms(100);
-    }
-    CHECK(seen);
-    char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != nullptr && strstr(body, "restored-0") != nullptr &&
-          strstr(body, "ahead-0") == nullptr);
-    free(body);
-
-    /* And a save made from the page, against the version it shows, lands. */
-    int   status = 0;
-    char *resp   = save_if_match(ce.ui, "\"400\"",
-                                 "overrides:\n  - match: {pod: after-0}\n    action: drop\n",
-                                 &status);
-    CHECK_U64((uint64_t)status, 200);
-    free(resp);
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "after-0") != nullptr);
+    CHECK(cp_sends_override(ce.fan, "400", "restored-0"));
 
     cp_env_stop(&ce);
     env_done(&e);
 }
 
-/* The override document's version as the page is given it. */
-static bool overrides_version(int ui, char *out, size_t cap)
-{
-    char *body = it_http_get(ui, "/api/state");
-    bool  ok   = false;
-    if (body) {
-        const char *o = strstr(body, "\"overrides\":{");
-        const char *v = o ? strstr(o, "\"resourceVersion\":\"") : nullptr;
-        if (v) {
-            v += strlen("\"resourceVersion\":\"");
-            const char *end = strchr(v, '"');
-            if (end && (size_t)(end - v) < cap) {
-                memcpy(out, v, (size_t)(end - v));
-                out[end - v] = '\0';
-                ok           = true;
-            }
-        }
-        free(body);
-    }
-    return ok;
-}
-
-/* A save the way the page makes one: with the version its editor was filled
- * from, in If-Match. `if_match` is the header's whole value. Caller frees. */
-static char *save_if_match(int ui, const char *if_match, const char *doc, int *status)
-{
-    char req[2048];
-    int  n = snprintf(req, sizeof(req),
-                      "PUT /api/overrides HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-                      "Content-Type: application/yaml\r\nIf-Match: %s\r\nContent-Length: %zu\r\n\r\n%s",
-                      if_match, strlen(doc), doc);
-    return it_http_raw(ui, req, (size_t)n, status);
-}
-
-/* Two people with the page open. The second one's edit was begun on a
- * document the first has since replaced, and by the time it is saved the
- * store's poll has taken the replacement on -- so the store, asked to write,
- * holds the current version and the apiserver has nothing to object to. Only
- * the version the page names says the edit was made without the other one in
- * view, and a save that names a version no longer held is refused. */
-static void scenario_override_save_names_the_version_it_edited(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: api-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    /* What an open page holds. */
-    char first[32] = { 0 };
-    CHECK(overrides_version(ce.ui, first, sizeof(first)));
-    CHECK(first[0] != '\0');
-
-    /* Somebody else changes the object, and the poll takes it on. */
-    it_stub_set_configmap(&ce.api, "overrides:\n"
-                                   "  - match: {pod: noisy-0}\n"
-                                   "    action: drop\n");
-    char now[32]  = { 0 };
-    bool moved    = false;
-    for (int i = 0; i < 80 && !moved; i++) {
-        moved = overrides_version(ce.ui, now, sizeof(now)) && strcmp(now, first) != 0;
-        if (!moved)
-            it_sleep_ms(100);
-    }
-    CHECK(moved);
-
-    /* The open page saves what it had been editing all along. */
-    char quoted[40];
-    snprintf(quoted, sizeof(quoted), "\"%s\"", first);
-    int   status = 0;
-    char *resp   = save_if_match(ce.ui, quoted,
-                                 "overrides:\n"
-                                 "  - match: {namespace: prod}\n"
-                                 "    action: drop\n",
-                                 &status);
-    CHECK_U64(status, 409);
-    CHECK(resp && strstr(resp, "somebody else changed the overrides first") != nullptr);
-    free(resp);
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-    CHECK(strstr(held, "namespace: prod") == nullptr);
-
-    /* Reloaded, the same edit is an edit of the current document, and the
-     * answer says which version it produced -- the one the next save names. */
-    snprintf(quoted, sizeof(quoted), "\"%s\"", now);
-    resp = save_if_match(ce.ui, quoted,
-                         "overrides:\n"
-                         "  - match: {namespace: prod}\n"
-                         "    action: drop\n",
-                         &status);
-    CHECK_U64(status, 200);
-    char after[32] = { 0 };
-    CHECK(overrides_version(ce.ui, after, sizeof(after)));
-    CHECK(strcmp(after, now) != 0);
-    char expect[64];
-    snprintf(expect, sizeof(expect), "\"resourceVersion\":\"%s\"", after);
-    CHECK(resp && strstr(resp, expect) != nullptr);
-    free(resp);
-    memset(held, 0, sizeof(held));
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "namespace: prod") != nullptr);
-
-    /* A version outside quotes is not something the page sends, and is not
-     * guessed at: a save that was meant to be conditional must not go through
-     * as an unconditional one. */
-    resp = save_if_match(ce.ui, after, "overrides: []\n", &status);
-    CHECK_U64(status, 400);
-    free(resp);
-    /* And a version no object could carry is simply not the one held. */
-    resp = save_if_match(ce.ui, "\"0123456789012345678901234567890123456789\"", "overrides: []\n",
-                         &status);
-    CHECK_U64(status, 409);
-    free(resp);
-    memset(held, 0, sizeof(held));
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "namespace: prod") != nullptr);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* A ConfigMap deleted by hand while the page holds an empty document. The
- * store learns of the deletion from its poll -- a 404 -- and has to forget
- * the version it held with the text, or every later save is a patch of an
- * object that is not there, refused with a 404, for ever. */
-static void scenario_override_save_survives_a_deleted_configmap(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    /* Clear everything: the store now holds a version and no text. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", "", &status);
-    CHECK_U64(status, 200);
-    free(resp);
-
-    /* Somebody tidies up. The next poll answers 404. */
-    it_stub_set_configmap(&ce.api, nullptr);
-    usleep(2500 * 1000);
-
-    /* And the next save creates the object again rather than updating one
-     * that is not there. */
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
-                        "overrides:\n"
-                        "  - match: {pod: noisy-0}\n"
-                        "    action: drop\n",
-                        &status);
-    CHECK_U64(status, 200);
-    free(resp);
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The header block has a cap of its own on a listener that takes bodies. A
- * peer that never sends the blank line is refused at that cap, not held for
- * the body budget's worth of header bytes until the idle deadline. */
-static void scenario_ui_refuses_an_endless_header_block(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    static char req[16 * 1024];
-    size_t n = (size_t)snprintf(req, sizeof(req), "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ");
-    memset(req + n, 'x', 9000);
-    n += 9000;
-    memcpy(req + n, "\r\n", 2); /* and no blank line: the headers never end */
-    n += 2;
-
-    int   status = 0;
-    char *resp   = it_http_raw(ce.ui, req, n, &status);
-    CHECK_U64(status, 431);
-    free(resp);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The listener's framing of a request that mixes line endings. The request
- * line ends at its own newline, not at the first carriage return anywhere;
- * and a bare-LF head ends at its own blank line, not at a CRLFCRLF inside the
- * body -- which would have the server wait for bytes that never come. */
+/* A request line that ends in a bare LF, followed by CRLF headers: the line
+ * ends at its own newline, not at the first carriage return anywhere. */
 static void scenario_listener_frames_mixed_line_endings(void)
 {
     env e;
@@ -21227,159 +20870,10 @@ static void scenario_listener_frames_mixed_line_endings(void)
         return;
     }
 
-    /* A bare-LF request line followed by CRLF headers. */
     const char *mixed  = "GET /healthz\nHost: 127.0.0.1\r\n\r\n";
     int         status = 0;
-    char       *resp   = it_http_raw(ce.tel, mixed, strlen(mixed), &status);
+    free(it_http_raw(ce.tel, mixed, strlen(mixed), &status));
     CHECK_U64(status, 200);
-    free(resp);
-
-    /* A bare-LF head whose body contains CRLFCRLF: a verdict, not a wait. */
-    const char *lf = "PUT /api/overrides HTTP/1.1\nHost: 127.0.0.1\nContent-Length: 20\n\n"
-                     "abcdefgh\r\n\r\nxxxxxxxx";
-    status = 0;
-    resp   = it_http_raw(ce.ui, lf, strlen(lf), &status);
-    CHECK(status == 400 || status == 200);
-    free(resp);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* A document that would shadow every configured route is refused before it is
- * stored, so the ConfigMap only ever holds something the fleet can run. */
-static void scenario_override_refuses_a_catchall(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "shadow") != nullptr);
-    free(resp);
-
-    /* Refused means unchanged, not partly applied. */
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-
-    /* Nonsense is refused the same way, and says where. */
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides", "overrides: [oops\n", &status);
-    CHECK_U64(status, 400);
-    free(resp);
-
-    /* Checking is the same verdict without the write. */
-    resp = it_http_send(ce.ui, "POST", "/api/validate",
-                        "overrides:\n"
-                        "  - match: {namespace: prod}\n"
-                        "    action: drop\n",
-                        &status);
-    CHECK_U64(status, 200);
-    free(resp);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* Somebody else saved first. The second writer is told, rather than winning
- * silently -- two operators with the page open is the ordinary case. */
-static void scenario_override_conflict_is_reported(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    /* A long poll, so the control plane keeps holding the version it read at
-     * startup while the object moves underneath it. */
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "290s")) {
-        env_done(&e);
-        return;
-    }
-
-    /* The other writer. */
-    it_stub_set_configmap(&ce.api,
-                          "overrides:\n"
-                          "  - match: {pod: other-0}\n"
-                          "    action: drop\n");
-
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: mine-0}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 409);
-    CHECK(resp && strstr(resp, "somebody else") != nullptr);
-    free(resp);
-
-    /* The other writer's document is still the one that stands. */
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "other-0") != nullptr);
-    CHECK(strstr(held, "mine-0") == nullptr);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* A write the apiserver stored and then described in a way we cannot read. The
- * object did change, so the old document is no longer what the ConfigMap
- * holds -- but it is still what this replica serves and what it has pushed to
- * every agent. Reporting that as saved would leave the operator believing the
- * fleet had been told, with nothing anywhere saying otherwise. */
-static void scenario_override_write_with_an_unreadable_echo_is_not_a_save(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    /* A long poll, so nothing re-reads behind our back and settles it. */
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "290s")) {
-        env_done(&e);
-        return;
-    }
-
-    it_stub_configmap_echo_unreadable(&ce.api, true);
-
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: mine-0}\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK(status != 200);
-    CHECK(resp && strstr(resp, "not a JSON object") != nullptr);
-    free(resp);
-
-    /* The object itself did land: the write reached the apiserver, and what
-     * this replica serves is settled by reading it again -- which is why the
-     * answer above is "could not confirm" and not "refused". */
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "mine-0") != nullptr);
 
     cp_env_stop(&ce);
     env_done(&e);
@@ -21492,21 +20986,8 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
-    /* The page refuses a sink no agent has -- it knows what they reported. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {pod: api-0}\n"
-                                "    sinks: [nowhere]\n",
-                                &status);
-    CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "not configured") != nullptr);
-    free(resp);
-
-    /* So the document that reaches a node and cannot be run there arrives the
-     * other way: somebody edits the ConfigMap directly. Nothing validates that
-     * against the fleet, which is exactly why the agent has to have an answer
-     * for it. */
+    /* A rule naming a sink this agent does not have. Nothing checks the
+     * ConfigMap against the fleet, so the agent has to handle it. */
     it_stub_set_configmap(&ce.api,
                           "overrides:\n"
                           "  - match: {pod: api-0}\n"
@@ -21601,10 +21082,7 @@ static void scenario_override_can_be_cleared(void)
     CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 1,
                          8000));
 
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", "", &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, "");
 
     /* Back to zero rules, pushed to the agent that is already connected. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
@@ -21631,74 +21109,6 @@ static void scenario_override_can_be_cleared(void)
     free(drop);
     env_done(&e);
 }
-
-/* A Content-Length that cannot be trusted must not be read as "there is no
- * body". An empty override document is a legitimate one that means "clear
- * every rule", so treating a malformed request as an empty one is how a header
- * nobody parsed correctly turns into the fleet's logging changing. */
-static void scenario_override_refuses_a_bad_length(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    static const char DOUBLED[] =
-        "PUT /api/overrides HTTP/1.1\r\n"
-        "Host: 127.0.0.1\r\n"
-        "Content-Length: 0\r\n"
-        "Content-Length: 34\r\n"
-        "\r\n"
-        "overrides:\n  - match: {}\n    x: 1\n";
-
-    int   status = 0;
-    char *resp   = it_http_raw(ce.ui, DOUBLED, sizeof(DOUBLED) - 1, &status);
-    CHECK_U64(status, 400);
-    free(resp);
-
-    /* A non-numeric one is the same answer. */
-    static const char JUNK[] =
-        "PUT /api/overrides HTTP/1.1\r\nHost: h\r\nContent-Length: 12x\r\n\r\n";
-    resp = it_http_raw(ce.ui, JUNK, sizeof(JUNK) - 1, &status);
-    CHECK_U64(status, 400);
-    free(resp);
-
-    /* No length at all on a body-carrying method: 411, not "saved nothing".
-     * A body read as absent would be an empty document, and an empty document
-     * clears every rule. */
-    static const char NOLEN[] = "PUT /api/overrides HTTP/1.1\r\nHost: h\r\n\r\n";
-    resp = it_http_raw(ce.ui, NOLEN, sizeof(NOLEN) - 1, &status);
-    CHECK_U64(status, 411);
-    free(resp);
-
-    /* A chunked body would be read the same way; refused instead. */
-    static const char CHUNKED[] =
-        "PUT /api/overrides HTTP/1.1\r\n"
-        "Host: h\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "\r\n"
-        "0\r\n\r\n";
-    resp = it_http_raw(ce.ui, CHUNKED, sizeof(CHUNKED) - 1, &status);
-    CHECK_U64(status, 400);
-    free(resp);
-
-    /* Refused means the rule that was there is still there. */
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != nullptr);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
 
 /* The same override rule at two priorities, against a configured table with
  * something in front of it. Nothing else about the run changes, so the only
@@ -21747,15 +21157,10 @@ static void scenario_override_priority_places_the_rule(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
     /* Between the two configured rules. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match: {namespace: prod}\n"
-                                "    priority: 150\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, "overrides:\n"
+                                   "  - match: {namespace: prod}\n"
+                                   "    priority: 150\n"
+                                   "    action: drop\n");
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(keep, 2, "claimed by the first configured rule");
@@ -21772,15 +21177,11 @@ static void scenario_override_priority_places_the_rule(void)
     /* The same rule in front of everything takes both. The second rule
      * matches nothing and is there so the rules gauge moving from one to two
      * says the new document is in force before anything gets written. */
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
-                        "overrides:\n"
-                        "  - match: {namespace: prod}\n"
-                        "    action: drop\n"
-                        "  - match: {namespace: nowhere}\n"
-                        "    action: drop\n",
-                        &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, "overrides:\n"
+                                   "  - match: {namespace: prod}\n"
+                                   "    action: drop\n"
+                                   "  - match: {namespace: nowhere}\n"
+                                   "    action: drop\n");
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
 
     write_lines(keep, 2, "now taken by the override too");
@@ -21821,16 +21222,11 @@ static void scenario_override_expression(void)
 
     /* Drop anything that is either a server error or explicitly marked noisy.
      * Neither half can be written as a match block on its own. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                "overrides:\n"
-                                "  - match:\n"
-                                "      namespace: prod\n"
-                                "      where: \"response_code >= 500 || noise = yes\"\n"
-                                "    action: drop\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
+    it_stub_set_configmap(&ce.api, "overrides:\n"
+                                   "  - match:\n"
+                                   "      namespace: prod\n"
+                                   "      where: \"response_code >= 500 || noise = yes\"\n"
+                                   "    action: drop\n");
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"a\",\"response_code\":503}");
@@ -21847,16 +21243,6 @@ static void scenario_override_expression(void)
         it_free_lines(&l);
     }
 
-    /* A malformed expression is refused where it is written, not on the node. */
-    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
-                        "overrides:\n"
-                        "  - match: {namespace: prod, where: \"severity >= notasev\"}\n"
-                        "    action: drop\n",
-                        &status);
-    CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "not a severity") != nullptr);
-    free(resp);
-
     env_stop(&e);
     unsetenv("NODE_NAME");
     cp_env_stop(&ce);
@@ -21864,10 +21250,6 @@ static void scenario_override_expression(void)
     env_done(&e);
 }
 
-/* The page itself: served whole, and reporting what this replica knows. */
-/* The state document is the operator's whole view: the override text, each
- * rule described back in words, the cluster totals and the LogConfig list.
- * Every one of those sections has to be present and carry what was saved. */
 /* The control plane's LIST has to paginate, and the reason is not tidiness.
  *
  * resourceVersion=0 is served from the apiserver's watch cache, and that path
@@ -21932,11 +21314,7 @@ static void scenario_cp_restarts_when_stale(void)
      * the telemetry port and no further. */
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
 
-    int   status = 0;
-    char *health = it_http_send(tel, "GET", "/healthz", nullptr, &status);
-    CHECK(health != nullptr);
-    CHECK_U64((uint64_t)status, 200);
-    free(health);
+    CHECK_U64((uint64_t)it_http_status(tel, "/healthz"), 200);
 
     /* The apiserver goes away. cp_start sets resync: 1s, so the relists start
      * failing immediately and nothing moves the mark. */
@@ -21948,8 +21326,7 @@ static void scenario_cp_restarts_when_stale(void)
      * asked to be replaced, not choosing to stop. */
     bool refused = false;
     for (int waited = 0; waited < 15000 && !refused; waited += 250) {
-        free(it_http_send(tel, "GET", "/healthz", nullptr, &status));
-        refused = status == 503;
+        refused = it_http_status(tel, "/healthz") == 503;
         if (!refused)
             it_sleep_ms(250);
     }
@@ -21967,8 +21344,7 @@ static void scenario_cp_restarts_when_stale(void)
     it_stub_respond(&api, 200);
     bool recovered = false;
     for (int waited = 0; waited < 20000 && !recovered; waited += 250) {
-        free(it_http_send(tel, "GET", "/healthz", nullptr, &status));
-        recovered = status == 200;
+        recovered = it_http_status(tel, "/healthz") == 200;
         if (!recovered)
             it_sleep_ms(250);
     }
@@ -22022,11 +21398,7 @@ static void scenario_k8s_staleness_is_visible(void)
      * answer than a stale one -- it has not listed, so it fails /readyz, and
      * a fleet that was enriching from an old cache is left with no control
      * plane to subscribe to at all. */
-    int   status = 0;
-    char *health = it_http_send(tel, "GET", "/healthz", nullptr, &status);
-    CHECK(health != nullptr);
-    CHECK_U64((uint64_t)status, 200);
-    free(health);
+    CHECK_U64((uint64_t)it_http_status(tel, "/healthz"), 200);
 
     /* Recovery puts it back to nothing, so an alert on it clears by itself. */
     it_stub_respond(&api, 200);
@@ -22144,502 +21516,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
     it_stub_stop(&api);
     env_done(&e);
 }
-
-/* A sink name is what a subscriber's query says it is, and anything holding
- * the token from a pod's address can subscribe. The page offers each name as
- * a box to tick and writes the ticked ones into the override document, so a
- * name that closes the flow list and goes on to a line of its own -- here a
- * catch-all drop, commented shut -- is a rule of the subscriber's choosing in
- * the document of an operator who ticked it. Such a name is not offered, the
- * plain one beside it is, and the form quotes what it writes. */
-static void scenario_cp_ui_offers_no_planted_sink_name(void)
-{
-    env e;
-    env_init(&e);
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
-        env_done(&e);
-        return;
-    }
-    static const char req[] =
-        "GET /v1/subscribe?node=test-node&sinks=s3%5D%0A%20%20-%20match%3A%20%7Bnamespace%3A%20"
-        "%22%2A%22%7D%0A%20%20%20%20action%3A%20drop%20%23,plain-1 HTTP/1.1\r\n"
-        "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
-    int fd = it_dial(ce.fan);
-    CHECK(fd >= 0);
-    if (fd >= 0) {
-        CHECK(write(fd, req, sizeof(req) - 1) == (ssize_t)(sizeof(req) - 1));
-        CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 1, 8000));
-        char *body = it_http_get(ce.ui, "/api/state");
-        CHECK(body != nullptr);
-        if (body) {
-            CHECK(strstr(body, "\"plain-1\"") != nullptr);
-            CHECK(strstr(body, "s3]") == nullptr);
-            CHECK(strstr(body, "action: drop") == nullptr);
-            free(body);
-        }
-        close(fd);
-    }
-    char *page = it_http_get(ce.ui, "/");
-    CHECK(page != nullptr);
-    if (page) {
-        CHECK(strstr(page, "picked.map(yamlScalar)") != nullptr);
-        free(page);
-    }
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* Sink names past the eighth a check can hold: a subscriber reporting
- * eight of its choosing, then an agent reporting the one the stored
- * overrides name. The names the document names are what it is checked
- * against, so the stored rule is a rule and not an error, a document naming
- * that sink passes the check, and every name is offered. */
-static void scenario_cp_ui_reported_names_crowd_out_no_sink(void)
-{
-    env e;
-    env_init(&e);
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {namespace: prod}\n"
-                      "    sinks: [loki]\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-    static const char junk[] = "GET /v1/subscribe?node=test-node&sinks=match,sinks,pod,drop,"
-                               "routes,action,namespace,prod HTTP/1.1\r\n"
-                               "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
-    static const char real[] = "GET /v1/subscribe?node=test-node&sinks=loki HTTP/1.1\r\n"
-                               "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
-    int a = it_dial(ce.fan);
-    CHECK(a >= 0 && write(a, junk, sizeof(junk) - 1) == (ssize_t)(sizeof(junk) - 1));
-    CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 1, 8000));
-    int b = it_dial(ce.fan);
-    CHECK(b >= 0 && write(b, real, sizeof(real) - 1) == (ssize_t)(sizeof(real) - 1));
-    CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 2, 8000));
-
-    char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != nullptr);
-    if (body) {
-        CHECK(strstr(body, "\"ruleCount\":1,") != nullptr);
-        const char *ov = strstr(body, "\"overrides\":{");
-        const char *er = ov ? strstr(ov, ",\"error\":") : nullptr;
-        CHECK(er && strncmp(er, ",\"error\":null", 13) == 0);
-        CHECK(strstr(body, "\"loki\"") != nullptr);
-        CHECK(strstr(body, "\"namespace\",\"prod\"") != nullptr);
-        free(body);
-    }
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "POST", "/api/validate",
-                                "overrides:\n"
-                                "  - match: {namespace: web}\n"
-                                "    sinks: [loki]\n",
-                                &status);
-    CHECK_U64(status, 200);
-    free(resp);
-    resp = it_http_send(ce.ui, "POST", "/api/validate",
-                        "overrides:\n"
-                        "  - match: {namespace: web}\n"
-                        "    sinks: [elsewhere]\n",
-                        &status);
-    CHECK_U64(status, 400);
-    if (resp)
-        CHECK(strstr(resp, "not configured") != nullptr);
-    free(resp);
-    if (a >= 0)
-        close(a);
-    if (b >= 0)
-        close(b);
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The Fleet tab's node count is every node the cached pods are on, not a
- * list of names cut at two hundred. And every list the pickers offer cut
- * short says so, the pod prefixes among them. */
-static void scenario_cp_ui_counts_every_node(void)
-{
-    env e;
-    env_init(&e);
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
-        env_done(&e);
-        return;
-    }
-    enum { PODS = 230 };
-    buf list = BUF_INIT;
-    CHECK(buf_puts(&list, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},"
-                          "\"items\":[") == 0);
-    for (int i = 0; i < PODS; i++)
-        CHECK(buf_printf(&list,
-                         "%s{\"metadata\":{\"uid\":\"00000000-0000-0000-0000-%012d\","
-                         "\"namespace\":\"prod\",\"name\":\"w%d-0\",\"resourceVersion\":\"90\"},"
-                         "\"spec\":{\"nodeName\":\"node-%d\"},\"status\":{}}",
-                         i ? "," : "", i, i, i) == 0);
-    CHECK(buf_puts(&list, "]}") == 0 && buf_putc(&list, '\0') == 0);
-    it_stub_set_pods(&ce.api, list.p);
-    buf_free(&list);
-    CHECK(it_wait_metric(ce.tel, "logagent_cp_pods", PODS, 15000));
-
-    char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != nullptr);
-    if (body) {
-        char want[64];
-        snprintf(want, sizeof(want), "\"nodes\":%d,", PODS);
-        if (!strstr(body, want))
-            test_failf(__FILE__, __LINE__, "the state does not say %s", want);
-        CHECK(strstr(body, "\"listsTruncated\":true") != nullptr);
-        free(body);
-    }
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-static void scenario_cp_ui_state_describes_the_rules(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: noisy-0, stream: stderr}\n"
-                      "    action: drop\n"
-                      "  - match: {message: \"*heartbeat*\"}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != nullptr);
-    if (body) {
-        CHECK(strstr(body, " 200 ") != nullptr);
-        CHECK(strstr(body, "\"overrides\":{\"text\":") != nullptr);
-        CHECK(strstr(body, "\"rules\":[") != nullptr);
-        CHECK(strstr(body, "noisy-0") != nullptr);
-        CHECK(strstr(body, "*heartbeat*") != nullptr);
-        CHECK(strstr(body, "\"cluster\":{\"pods\":") != nullptr);
-        free(body);
-    }
-
-    /* The page itself, so a browser gets something rather than a 404. */
-    char *page = it_http_get(ce.ui, "/");
-    CHECK(page != nullptr);
-    if (page) {
-        CHECK(strstr(page, " 200 ") != nullptr);
-        CHECK(strstr(page, "<") != nullptr);
-        /* Its escaper is used in attribute position -- the datalist options and
-         * the sink checkboxes are `value='...'` -- and a sink name is whatever
-         * a subscriber's query string said it was. textContent -> innerHTML is
-         * the text-node serialisation and leaves quotes alone, so the escaper
-         * has to take them itself or such a name closes the attribute and
-         * everything after it is markup. */
-        CHECK(strstr(page, "&#39;") != nullptr);
-        CHECK(strstr(page, "&quot;") != nullptr);
-        free(page);
-    }
-
-    char *missing = it_http_get(ce.ui, "/api/nope");
-    CHECK(missing != nullptr);
-    if (missing) {
-        CHECK(strstr(missing, " 404 ") != nullptr);
-        free(missing);
-    }
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The state as the page serves it to a request naming `host` -- with the UI's
- * port after it when `port` -- and the status it was given. */
-static int ui_state_for_host(const cp_env *ce, const char *host, bool port)
-{
-    char req[512];
-    int  n = port ? snprintf(req, sizeof(req),
-                             "GET /api/state HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
-                             host, ce->ui)
-                  : snprintf(req, sizeof(req),
-                             "GET /api/state HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                             host);
-    int   status = 0;
-    char *resp   = it_http_raw(ce->ui, req, (size_t)n, &status);
-    CHECK(resp != nullptr);
-    /* What the state holds is the override document: only an answer has it. */
-    if (resp)
-        CHECK((strstr(resp, "noisy-0") != nullptr) == (status == 200));
-    free(resp);
-    return status;
-}
-
-/* The page answers to the names a browser on the operator's machine reaches
- * it by: localhost and an address, in any case, with a port or without. A
- * request for any other host is a page elsewhere reaching the port through
- * the operator's browser, by a name of its own resolved to 127.0.0.1 -- DNS
- * rebinding. It is refused, and can neither read the state nor save a
- * document; a Service's name is refused as well, a name in .local being
- * anybody's on the operator's network to answer for. */
-static void scenario_cp_ui_answers_only_to_its_own_hosts(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    CHECK_U64(ui_state_for_host(&ce, "localhost", true), 200);
-    CHECK_U64(ui_state_for_host(&ce, "127.0.0.1", true), 200);
-    CHECK_U64(ui_state_for_host(&ce, "[::1]", true), 200);
-    CHECK_U64(ui_state_for_host(&ce, "LocalHost.", false), 200);
-    CHECK_U64(ui_state_for_host(&ce, "rebound.example", true), 403);
-    CHECK_U64(ui_state_for_host(&ce, "127.0.0.1.rebound.example", true), 403);
-    CHECK_U64(ui_state_for_host(&ce, "logagent-control-plane.logagent-ns.svc.cluster.local", true),
-              403);
-
-    static const char doc[] = "overrides:\n  - match: {pod: everything-0}\n    action: drop\n";
-    char              req[512];
-    int               n = snprintf(req, sizeof(req),
-                                   "PUT /api/overrides HTTP/1.1\r\nHost: rebound.example:%d\r\n"
-                                   "Connection: close\r\nContent-Type: application/yaml\r\n"
-                                   "Content-Length: %zu\r\n\r\n%s",
-                                   ce.ui, sizeof(doc) - 1, doc);
-    int   status = 0;
-    char *resp   = it_http_raw(ce.ui, req, (size_t)n, &status);
-    CHECK_U64(status, 403);
-    free(resp);
-    char held[4096] = { 0 };
-    it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "everything-0") == nullptr);
-    CHECK(it_wait_metric(ce.tel, "logagent_cp_ui_foreign_hosts_total", 4, 2000));
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* Any page open in a browser while somebody has the port forwarded can send
- * a POST to localhost without asking first, if its type is one a form could
- * send. Explaining walks every pod in the cluster on the control plane's
- * one thread, and a page elsewhere looping it kept the fan-out and the
- * readiness probe waiting. The POSTs take YAML only, which a browser asks
- * about first. And the page cannot be framed by one elsewhere. */
-static void scenario_cp_ui_refuses_what_a_page_elsewhere_sends(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    static const char *const types[] = { "Content-Type: text/plain\r\n",
-                                         "Content-Type: application/x-www-form-urlencoded\r\n",
-                                         "Content-Type: application/yamlx\r\n", "" };
-    static const char *const paths[] = { "/api/explain", "/api/validate" };
-    for (size_t p = 0; p < 2; p++) {
-        for (size_t t = 0; t < 4; t++) {
-            char req[512];
-            int  n      = snprintf(req, sizeof(req),
-                                   "POST %s HTTP/1.1\r\nHost: localhost:%d\r\nConnection: close\r\n"
-                                   "%sContent-Length: 2\r\n\r\n{}",
-                                   paths[p], ce.ui, types[t]);
-            int   status = 0;
-            char *resp   = it_http_raw(ce.ui, req, (size_t)n, &status);
-            if (status != 415)
-                test_failf(__FILE__, __LINE__, "%s with \"%.40s\" answered %d", paths[p], types[t],
-                           status);
-            free(resp);
-        }
-    }
-
-    /* The page's own way of asking is answered. */
-    int   status = 0;
-    char *resp   = it_http_send(ce.ui, "POST", "/api/explain", "", &status);
-    CHECK_U64(status, 200);
-    free(resp);
-    static const char yaml[] = "POST /api/validate HTTP/1.1\r\nHost: localhost\r\n"
-                               "Connection: close\r\nContent-Type: application/yaml; charset=utf-8\r\n"
-                               "Content-Length: 0\r\n\r\n";
-    resp = it_http_raw(ce.ui, yaml, sizeof(yaml) - 1, &status);
-    CHECK_U64(status, 200);
-    free(resp);
-
-    static const char page[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    resp = it_http_raw(ce.ui, page, sizeof(page) - 1, &status);
-    CHECK_U64(status, 200);
-    CHECK(resp != nullptr && strstr(resp, "\r\nX-Frame-Options: DENY\r\n") != nullptr &&
-          strstr(resp, "\r\nContent-Security-Policy: frame-ancestors 'none'\r\n") != nullptr &&
-          strstr(resp, "\r\nX-Content-Type-Options: nosniff\r\n") != nullptr);
-    /* And the page asks for its explanations in YAML. */
-    CHECK(resp != nullptr && strstr(resp, "fetch('api/explain'") != nullptr &&
-          strstr(resp, "headers:{'Content-Type':'application/yaml'}") != nullptr);
-    free(resp);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* A proxy in front of the page reaches it by a name of its own, which
- * control_plane.ui.hosts lists: that name is answered, in any case, and the
- * rest of the world's still are not. */
-static void scenario_cp_ui_answers_to_the_hosts_listed(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce   = { 0 };
-    ce.ui_extra = "    hosts: [logs.example.com]\n";
-    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-    CHECK_U64(ui_state_for_host(&ce, "Logs.Example.Com", true), 200);
-    CHECK_U64(ui_state_for_host(&ce, "logs.example.com", false), 200);
-    CHECK_U64(ui_state_for_host(&ce, "localhost", true), 200);
-    CHECK_U64(ui_state_for_host(&ce, "rebound.example", true), 403);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* /api/validate answers without storing anything; /api/overrides corrects
- * the verbs. The refusal wording is part of the interface. */
-static void scenario_cp_ui_validate_verdicts(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    int   status = 0;
-    char *good   = it_http_send(ce.ui, "POST", "/api/validate",
-                                "overrides:\n  - match: {pod: api-0}\n    action: drop\n",
-                                &status);
-    CHECK(good != nullptr);
-    CHECK_U64((uint64_t)status, 200);
-    if (good) {
-        CHECK(strstr(good, "rule(s)") != nullptr);
-        free(good);
-    }
-
-    char *bad = it_http_send(ce.ui, "POST", "/api/validate",
-                             "overrides:\n  - match: {pod: api-0}\n    action: explode\n",
-                             &status);
-    CHECK(bad != nullptr);
-    CHECK_U64((uint64_t)status, 400);
-    if (bad) {
-        CHECK(strstr(bad, "error") != nullptr);
-        free(bad);
-    }
-
-    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/overrides", nullptr, &status);
-    CHECK(wrong_verb != nullptr);
-    CHECK_U64((uint64_t)status, 405);
-    free(wrong_verb);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-/* The explain trail walks a pod's records through the merged table and says
- * which rule decides them and why. */
-static void scenario_cp_ui_explains_a_pod(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce,
-                      "overrides:\n"
-                      "  - match: {pod: api-0}\n"
-                      "    action: drop\n",
-                      "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    /* The full trail needs the DaemonSet's ConfigMap, which the stub
-     * apiserver cannot serve beside the overrides one yet; what must hold
-     * regardless is the honest answer -- the pods it knows, and that the
-     * table is not known rather than a confident walk of a table it never
-     * saw. */
-    int   status = 0;
-    char *body =
-        it_http_send(ce.ui, "POST", "/api/explain?ns=prod&pod=api-0&container=app", "", &status);
-    CHECK(body != nullptr);
-    CHECK_U64((uint64_t)status, 200);
-    if (body) {
-        CHECK(strstr(body, "\"tableKnown\":false") != nullptr);
-        CHECK(strstr(body, "\"pods\":") != nullptr);
-        free(body);
-    }
-
-    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/explain", nullptr, &status);
-    CHECK(wrong_verb != nullptr);
-    CHECK_U64((uint64_t)status, 405);
-    free(wrong_verb);
-
-    cp_env_stop(&ce);
-    env_done(&e);
-}
-
-static void scenario_page_reports_the_fleet(void)
-{
-    env e;
-    env_init(&e);
-
-    cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
-        env_done(&e);
-        return;
-    }
-
-    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    cp_agent_config(&e, ce.fan);
-    setenv("NODE_NAME", "test-node", 1);
-    env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
-
-    char *page = it_http_get(ce.ui, "/");
-    CHECK(page && strstr(page, "logagent control plane") != nullptr);
-    /* Self-contained: a control plane may have no route off the cluster. */
-    CHECK(page && strstr(page, "http://") == nullptr);
-    CHECK(page && strstr(page, "https://") == nullptr);
-    free(page);
-
-    char *state = it_http_get(ce.ui, "/api/state");
-    CHECK(state != nullptr);
-    if (state) {
-        /* The node it learned from the connection, and the sink names the
-         * agent reported -- neither of which this process is configured with. */
-        CHECK(strstr(state, "test-node") != nullptr);
-        CHECK(strstr(state, "\"out\"") != nullptr);
-        CHECK(strstr(state, "\"prod\"") != nullptr);
-        CHECK(strstr(state, "\"app\"") != nullptr); /* a label key, for the picker */
-        free(state);
-    }
-
-    env_stop(&e);
-    unsetenv("NODE_NAME");
-    cp_env_stop(&ce);
-    free(log);
-    env_done(&e);
-}
-
 
 /* A container every rule discards is not read at all -- no descriptor, no
  * parse, no copy. The saving is the whole cost of a chatty sidecar nobody
@@ -24665,8 +23541,8 @@ static void lc_agent_config(env *e, int fan, const char *other)
 /* The control plane gives back what it takes, and so does the agent it
  * keeps sending documents. Every cycle an agent comes, is sent its
  * snapshot, and goes -- killed as a node that vanishes is, or stopped as
- * one that drains; the overrides are saved through the page, a rule and
- * then none; and a LogConfig is created and deleted again. Each document
+ * one that drains; the override ConfigMap is set to a rule and then to
+ * none; and a LogConfig is created and deleted again. Each document
  * is in force on the agent that stays before the next is made. Once the
  * visitor has gone, the control plane holds what it held before -- its
  * subscribers, connections, timers, allocations, heap and series -- and so
@@ -24715,20 +23591,15 @@ static void scenario_control_plane_churn(void)
             test_failf(__FILE__, __LINE__, "cycle %u: the visitor did not come and go", c);
 
         for (int say = 0; say < 2 && ok; say++) {
-            int   status = 0;
-            char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
-                                        say == 0 ? "overrides:\n"
-                                                     "  - match: {pod: noisy-0}\n"
-                                                     "    action: drop\n"
-                                                   : "",
-                                        &status);
-            free(resp);
-            ok = status == 200 &&
-                 (say == 0 ? it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000)
-                           : it_wait_metric_below(e.port, "logagent_overlay_rules", 1, 8000));
+            it_stub_set_configmap(&ce.api, say == 0 ? "overrides:\n"
+                                                      "  - match: {pod: noisy-0}\n"
+                                                      "    action: drop\n"
+                                                    : "");
+            ok = say == 0 ? it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000)
+                          : it_wait_metric_below(e.port, "logagent_overlay_rules", 1, 8000);
             if (!ok)
-                test_failf(__FILE__, __LINE__, "cycle %u: overrides %s: %d", c,
-                           say == 0 ? "saved" : "cleared", status);
+                test_failf(__FILE__, __LINE__, "cycle %u: the overrides were not %s", c,
+                           say == 0 ? "taken up" : "cleared");
         }
 
         for (int say = 0; say < 2 && ok; say++) {
@@ -25315,40 +24186,14 @@ static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
     env_done(&e);
 }
 
-/* Subscribes as the agent at 127.0.0.1 would and reads up to the keepalive
- * the control plane sends with the snapshot. Returns the LogConfig
- * document's resourceVersion (0 when none came) and sets *confirmed when the
- * keepalive does not say the LogConfig resources cannot be read. */
+/* A new subscriber's LogConfig document: its resourceVersion (0 when none
+ * came), and in *confirmed whether the keepalive leaves out that the
+ * LogConfig resources cannot be read. */
 static unsigned long cp_probe_subscription(int fan, bool *confirmed)
 {
-    static const char req[] = "GET /v1/subscribe?node=test-node&sinks=out HTTP/1.1\r\n"
-                              "Host: cp\r\nAuthorization: Bearer test-token\r\n\r\n";
-    *confirmed              = false;
-    int fd                  = it_dial(fan);
-    if (fd < 0)
-        return 0;
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 200 * 1000 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    if (write(fd, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
-        close(fd);
-        return 0;
-    }
-    static char got[256 * 1024];
-    size_t      n  = 0;
-    char       *ka = nullptr;
-    for (int tries = 0; tries < 15 && n < sizeof(got) - 1; tries++) {
-        ssize_t r = read(fd, got + n, sizeof(got) - 1 - n);
-        if (r == 0)
-            break;
-        if (r > 0)
-            n += (size_t)r;
-        got[n] = '\0';
-        ka     = strstr(got, "\"type\":\"KEEPALIVE\"");
-        if (ka && strchr(ka, '\n'))
-            break;
-    }
-    got[n] = '\0';
-    close(fd);
+    *confirmed = false;
+    char *got  = cp_snapshot(fan);
+    char *ka   = got ? strstr(got, "\"type\":\"KEEPALIVE\"") : nullptr;
     if (!ka)
         return 0;
     char *nl   = strchr(ka, '\n');
@@ -25949,9 +24794,8 @@ static void moved_sinks_config(env *e, int fan, const char *other, const char *f
 /* A reload that moves the sinks binds the override in force again, by the
  * sinks' names: one that sends a pod's lines to "alt" still sends them there
  * once a sink is put in front of it, not to the sink that now has its place.
- * The agent subscribes again, to say what its sinks are now. And a reload
- * that would take "alt" away is refused while an override names it: the
- * override is the operators', and it does not quietly stop applying. */
+ * And a reload that would take "alt" away is refused while an override names
+ * it: the override is the operators', and it does not quietly stop applying. */
 static void scenario_reload_keeps_an_override_on_its_sink(void)
 {
     env e;
@@ -25977,12 +24821,10 @@ static void scenario_reload_keeps_an_override_on_its_sink(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     write_lines(noisy, 2, "before the reload");
     CHECK(expect_lines(&e, 2, 8000));
-    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
 
     moved_sinks_config(&e, ce.fan, other, front, true);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
-    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 8000));
     write_lines(noisy, 2, "after a sink was put in front");
     CHECK(expect_lines(&e, 4, 8000));
 
@@ -26344,7 +25186,7 @@ static void scenario_logconfig_selects_a_workload(void)
 
 /* At the same priority the operators' override outranks the resource: the
  * emergency lever stays an emergency lever, whatever a team deploys. */
-static void scenario_ui_override_beats_logconfig(void)
+static void scenario_override_beats_logconfig(void)
 {
     env e;
     env_init(&e);
@@ -38438,27 +37280,15 @@ int main(int argc, char **argv)
     test_run("override written down after a failed write",
              scenario_override_written_down_after_a_failed_write);
     test_run("route by message", scenario_route_by_message);
-    test_run("override saved through the page", scenario_override_saved_through_the_page);
+    test_run("override edited in the configmap", scenario_override_edited_in_the_configmap);
     test_run("cp: a large document is not held on to",
              scenario_cp_a_large_document_is_not_held_on_to);
     test_run("cp: the document in force is a number",
              scenario_cp_the_document_in_force_is_a_number);
     test_run("k8s: a large pod is not held on to", scenario_k8s_a_large_pod_is_not_held_on_to);
-    test_run("override save patches the configmap", scenario_override_save_patches_the_configmap);
-    test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
-    test_run("override save waits for the store's read",
-             scenario_override_save_waits_for_the_stores_read);
     test_run("override store follows a restored etcd",
              scenario_override_store_follows_a_restored_etcd);
-    test_run("override save names the version it edited",
-             scenario_override_save_names_the_version_it_edited);
-    test_run("override save survives a deleted configmap",
-             scenario_override_save_survives_a_deleted_configmap);
-    test_run("ui refuses an endless header block", scenario_ui_refuses_an_endless_header_block);
     test_run("listener frames mixed line endings", scenario_listener_frames_mixed_line_endings);
-    test_run("override conflict is reported", scenario_override_conflict_is_reported);
-    test_run("override write with an unreadable echo is not a save",
-             scenario_override_write_with_an_unreadable_echo_is_not_a_save);
     test_run("agent remembers overrides across a restart",
              scenario_agent_remembers_overrides_across_a_restart);
     test_run("agent recalls overrides remembered without a version",
@@ -38467,26 +37297,13 @@ int main(int argc, char **argv)
     test_run("agent says a LogConfig document is refused until one applies",
              scenario_agent_says_a_logconfig_document_is_refused_until_one_applies);
     test_run("override can be cleared", scenario_override_can_be_cleared);
-    test_run("override refuses a bad content-length", scenario_override_refuses_a_bad_length);
     test_run("override priority places the rule", scenario_override_priority_places_the_rule);
     test_run("override expression", scenario_override_expression);
-    test_run("page reports the fleet", scenario_page_reports_the_fleet);
     test_run("k8s staleness is visible", scenario_k8s_staleness_is_visible);
     test_run("cp restarts when stale", scenario_cp_restarts_when_stale);
     test_run("cp list paginates", scenario_cp_list_paginates);
     test_run("cp a failed page does not inflate the next list",
              scenario_cp_a_failed_page_does_not_inflate_the_next_list);
-    test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
-    test_run("ui offers no planted sink name", scenario_cp_ui_offers_no_planted_sink_name);
-    test_run("ui: reported names crowd out no sink",
-             scenario_cp_ui_reported_names_crowd_out_no_sink);
-    test_run("ui counts every node", scenario_cp_ui_counts_every_node);
-    test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
-    test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
-    test_run("ui refuses what a page elsewhere sends",
-             scenario_cp_ui_refuses_what_a_page_elsewhere_sends);
-    test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
-    test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("logconfig crd absent", scenario_logconfig_crd_absent);
     test_run("cp: a refused logconfig list keeps what is held",
@@ -38534,7 +37351,7 @@ int main(int argc, char **argv)
              scenario_cp_a_file_the_configured_rules_drop_waits);
     test_run("cp a replica behind does not confirm the rules",
              scenario_cp_a_replica_behind_does_not_confirm_the_rules);
-    test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
+    test_run("override beats a logconfig rule", scenario_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);
     test_run("logconfig naming an unknown sink is left out alone",

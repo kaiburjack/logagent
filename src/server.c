@@ -62,11 +62,6 @@ struct http_conn {
     uint64_t     stall_since_ms;   /* when `out` last stopped draining, or 0 */
     bool         in_use;
     bool         streaming;
-    /* The handler took the connection over and will answer later, from a
-     * callback. Neither framed-and-closed nor streaming: there is nothing to
-     * send yet, and the flush that follows every request must not read that as
-     * "drained, so close". Cleared by http_respond_late. */
-    bool         deferred;
     char         peer[INET6_ADDRSTRLEN];
 
     void (*on_close)(void *ud);
@@ -188,7 +183,6 @@ static void conn_close(http_conn *c)
     c->sent      = 0;
     c->in_use    = false;
     c->streaming = false;
-    c->deferred  = false;
 
     if (on_close)
         on_close(ud);
@@ -208,17 +202,9 @@ void http_conn_on_close(http_conn *c, void (*fn)(void *ud), void *ud)
 static int respond_buf(buf *out, int status, const char *reason, const char *content_type,
                        const char *body, size_t body_len, bool head_only)
 {
-    /* Nothing this server returns is ever worth reusing: metrics, readiness and
-     * the web interface's state are all "as of now", and the page itself is
-     * built into the binary, so a browser holding a copy shows the previous
-     * version's interface against this version's control plane after an
-     * upgrade -- with no reason to suspect it. The streaming path already says
-     * this; saying it once here covers the rest.
-     *
-     * And nothing is to be shown inside another site's page, or read as a
-     * type other than the one it says: the web interface's buttons, framed
-     * invisibly under a page elsewhere while somebody has the port
-     * forwarded, are clicks that save. */
+    /* Nothing this server returns is worth caching: metrics and readiness are
+     * "as of now". Nothing is to be framed by another site or read as another
+     * type either. */
     if (buf_printf(out,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
@@ -305,17 +291,6 @@ static constexpr size_t SERVER_STREAM_KEEP = 64u * 1024u;
 
 static void conn_flush(http_conn *c);
 
-void http_conn_defer(http_conn *c)
-{
-    if (c->in_use && !c->streaming) {
-        c->deferred = true;
-        /* A deferred connection exchanges nothing while it waits, so the
-         * idle deadline would reap it first; the request deadline is the one
-         * the contract promises it. */
-        c->deadline_ms = c->hard_deadline_ms;
-    }
-}
-
 bool http_request_header(const http_request *r, const char *name, const char **out,
                          size_t *out_len)
 {
@@ -352,22 +327,6 @@ bool http_request_header(const http_request *r, const char *name, const char **o
     return false;
 }
 
-int http_respond_late(http_conn *c, int status, const char *reason, const char *content_type,
-                      const char *body, size_t body_len)
-{
-    if (!c->in_use || c->streaming)
-        return -1;
-    if (respond_buf(&c->out, status, reason, content_type, body, body_len, false) != 0)
-        return -1;
-    /* From here it is an ordinary framed response again, so the flush below
-     * closes on drain -- which is the framing this response just declared. */
-    c->deferred = false;
-    /* Not streaming, so the flush closes on drain -- which is the framing this
-     * response declared. */
-    conn_flush(c);
-    return 0;
-}
-
 bool http_stream_write(http_conn *c, const void *p, size_t n)
 {
     if (!c->in_use || !c->streaming)
@@ -385,103 +344,7 @@ bool http_stream_write(http_conn *c, const void *p, size_t n)
 
 /* ------------------------------------------------------------- requests -- */
 
-typedef enum {
-    CL_ABSENT, /* no body, which is what a GET looks like */
-    CL_OK,
-    CL_BAD, /* malformed, or given twice with any values at all */
-} content_length_result;
-
-/* Whether the header block carries a header of this name (lowercase, colon
- * included). The value is not read: the one caller refuses such requests
- * whatever it says. */
-static bool has_header(const char *p, size_t len, const char *name)
-{
-    size_t      nlen = strlen(name);
-    const char *line = memchr(p, '\n', len);
-    if (!line)
-        return false;
-    line++;
-    while ((size_t)(line - p) < len) {
-        const char *eol = memchr(line, '\n', len - (size_t)(line - p));
-        size_t      l   = eol ? (size_t)(eol - line) : len - (size_t)(line - p);
-        while (l && line[l - 1] == '\r')
-            l--;
-        if (l == 0)
-            break; /* the blank line: end of the headers */
-        if (l > nlen && strncasecmp(line, name, nlen) == 0)
-            return true;
-        if (!eol)
-            break;
-        line = eol + 1;
-    }
-    return false;
-}
-
-/* Whether the request line's method is one whose handlers read a body. */
-static bool method_takes_body(const char *p, size_t len)
-{
-    return (len >= 4 && memcmp(p, "PUT ", 4) == 0) || (len >= 5 && memcmp(p, "POST ", 5) == 0);
-}
-
-/* Reads Content-Length out of a header block.
- *
- * Malformed and repeated are refused rather than guessed at, and refusing has
- * to be distinguishable from absent: read as "no body" instead, a save of a
- * document would arrive as a save of nothing -- and nothing is a valid
- * override document that means "clear every rule". Answering 400 is the only
- * reading that cannot quietly do something drastic. */
-static content_length_result content_length(const char *p, size_t len, size_t *out)
-{
-    static const char NAME[] = "content-length:";
-    size_t            found  = 0;
-    bool              have   = false;
-
-    const char *line = memchr(p, '\n', len);
-    if (!line)
-        return CL_ABSENT;
-    line++;
-
-    while ((size_t)(line - p) < len) {
-        const char *eol = memchr(line, '\n', len - (size_t)(line - p));
-        size_t      l   = eol ? (size_t)(eol - line) : len - (size_t)(line - p);
-        while (l && (line[l - 1] == '\r'))
-            l--;
-        if (l == 0)
-            break; /* the blank line: end of the headers */
-
-        if (l > sizeof(NAME) - 1 && strncasecmp(line, NAME, sizeof(NAME) - 1) == 0) {
-            const char *v  = line + sizeof(NAME) - 1;
-            size_t      vl = l - (sizeof(NAME) - 1);
-            while (vl && (*v == ' ' || *v == '\t')) {
-                v++;
-                vl--;
-            }
-            if (vl == 0 || vl > 19 || have)
-                return CL_BAD;
-            size_t n = 0;
-            for (size_t i = 0; i < vl; i++) {
-                if (v[i] < '0' || v[i] > '9')
-                    return CL_BAD;
-                n = n * 10 + (size_t)(v[i] - '0');
-            }
-            found = n;
-            have  = true;
-        }
-
-        if (!eol)
-            break;
-        line = eol + 1;
-    }
-
-    if (!have)
-        return CL_ABSENT;
-    *out = found;
-    return CL_OK;
-}
-
-/* Builds the response for a complete request already sitting in c->in.
- * `body_at` is where the headers ended; anything past it is the body. */
-static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *streaming)
+static void handle_request(http_conn *c, bool *streaming)
 {
     const http_server_config *cfg = &c->srv->cfg;
     const char               *req = c->in.p;
@@ -504,15 +367,6 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     size_t method_len = (size_t)(sp1 - req);
     bool   is_get     = method_len == 3 && memcmp(req, "GET", 3) == 0;
     bool   is_head    = method_len == 4 && memcmp(req, "HEAD", 4) == 0;
-    bool   is_write   = cfg->max_body_bytes &&
-                      ((method_len == 3 && memcmp(req, "PUT", 3) == 0) ||
-                       (method_len == 4 && memcmp(req, "POST", 4) == 0) ||
-                       (method_len == 6 && memcmp(req, "DELETE", 6) == 0));
-
-    char method[8];
-    size_t mlen = method_len < sizeof(method) ? method_len : sizeof(method) - 1;
-    memcpy(method, req, mlen);
-    method[mlen] = '\0';
 
     const char *path_start = sp1 + 1;
     const char *sp2        = memchr(path_start, ' ', (size_t)(line_end - path_start));
@@ -536,17 +390,7 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     memcpy(path, path_start, path_len);
     path[path_len] = '\0';
 
-    if (!is_get && !is_head && !is_write) {
-        (void)respond_buf(&c->out, 405, "Method Not Allowed", "text/plain", "method not allowed\n",
-                          19, false);
-        return;
-    }
-
-    /* The built-ins below answer GET and HEAD and nothing else. A PUT to
-     * /metrics reaching the route table would be a 404, which reads as "no
-     * such page" when the truth is "not that way". */
-    if (is_write && (strcmp(path, "/metrics") == 0 || strcmp(path, "/healthz") == 0 ||
-                     strcmp(path, "/readyz") == 0)) {
+    if (!is_get && !is_head) {
         (void)respond_buf(&c->out, 405, "Method Not Allowed", "text/plain", "method not allowed\n",
                           19, false);
         return;
@@ -610,9 +454,6 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
             .headers     = hdrs,
             .headers_len = hdrs_len,
             .head_only   = is_head,
-            .method      = method,
-            .body        = body_len ? c->in.p + body_at : "",
-            .body_len    = body_len,
             .peer        = c->peer,
         };
         if (cfg->routes[i].fn(cfg->routes[i].ud, &r, c) == HTTP_ROUTE_STREAM)
@@ -653,9 +494,6 @@ static void conn_flush(http_conn *c)
     }
 
     c->stall_since_ms = 0;
-
-    if (c->deferred)
-        return; /* the answer has not been decided yet */
 
     if (!c->streaming) {
         conn_close(c); /* Connection: close */
@@ -700,99 +538,38 @@ static void conn_event(void *ud, uint32_t events)
         return;
     }
 
-    /* A subscriber says nothing after its request, and neither does a client
-     * waiting for a deferred answer. Anything either does say is ignored
-     * rather than parsed as a second request -- there is no keep-alive here
-     * and never was, and both have had their request buffer released. */
-    if (c->streaming || c->deferred)
+    /* A subscriber says nothing after its request. Anything it does say is
+     * ignored rather than parsed as a second request: there is no keep-alive
+     * here, and its request buffer has been released. */
+    if (c->streaming)
         return;
 
     if (buf_append(&c->in, tmp, (size_t)n) != 0) {
         conn_close(c);
         return;
     }
-    /* Where the headers end, and therefore where a body would start. The
-     * bare-LF form is tolerated because things like `printf | nc` produce it
-     * and a diagnostic that only works from a real client is half a
-     * diagnostic. */
-    size_t      body_at = 0;
-    const char *crlf    = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
-    const char *lf      = memmem(c->in.p, c->in.len, "\n\n", 2);
-    /* Whichever comes first: a bare-LF head whose body happens to contain
-     * CRLFCRLF ends at its own blank line, not inside the body. */
-    const char *end = crlf && (!lf || crlf < lf) ? crlf : lf;
-    if (end) {
-        body_at = (size_t)(end - c->in.p) + (end == crlf ? 4 : 2);
-    } else if (c->in.len <= HTTP_MAX_REQUEST) {
+    /* Where the headers end. The bare-LF form is tolerated because things
+     * like `printf | nc` produce it. */
+    const char *crlf = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
+    const char *lf   = memmem(c->in.p, c->in.len, "\n\n", 2);
+    const char *end  = crlf && (!lf || crlf < lf) ? crlf : lf;
+    if (!end && c->in.len <= HTTP_MAX_REQUEST)
         return; /* headers are not complete yet */
-    }
-
-    /* The headers have a cap of their own, whether or not the blank line
-     * has arrived. Measured against the whole request budget instead, a
-     * listener that takes bodies would let a peer that never sends the blank
-     * line hold the body's worth of header bytes per connection. */
-    if (!end || body_at > HTTP_MAX_REQUEST ||
-        c->in.len > HTTP_MAX_REQUEST + c->srv->cfg.max_body_bytes) {
+    if (!end || c->in.len > HTTP_MAX_REQUEST) {
         (void)respond_buf(&c->out, 431, "Request Header Fields Too Large", "text/plain",
                           "request too large\n", 18, false);
         conn_flush(c);
         return;
     }
 
-    /* A complete request head is what counts as progress, and only that
-     * pushes the idle deadline out -- a body arriving in pieces keeps
-     * refreshing it here, because the head is still in the buffer on every
-     * later read. Bytes alone are not progress: a peer that dribbles one at a
-     * time and never sends the blank line would otherwise hold a connection
-     * slot for the whole request budget without ever asking for anything, and
-     * the slot table is shared with every real client. */
+    /* Only a complete request head counts as progress and pushes the idle
+     * deadline out: a peer that dribbles bytes and never sends the blank line
+     * would otherwise hold a slot of the shared table for the whole request
+     * budget. */
     c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
 
-    /* A declared body has to be here in full before the handler runs: a
-     * handler that saw half a document would parse half a document. */
-    size_t body_len = 0;
-    if (c->srv->cfg.max_body_bytes) {
-        /* Nothing here decodes chunked transfer, and reading such a request
-         * as body-less would quietly act on an empty document. */
-        if (has_header(c->in.p, body_at, "transfer-encoding:")) {
-            (void)respond_buf(&c->out, 400, "Bad Request", "text/plain",
-                              "chunked bodies are not supported; send a Content-Length\n", 56,
-                              false);
-            conn_flush(c);
-            return;
-        }
-        size_t                want = 0;
-        content_length_result cl   = content_length(c->in.p, body_at, &want);
-        if (cl == CL_ABSENT && method_takes_body(c->in.p, body_at)) {
-            /* An empty body is a *valid* document -- it means "clear every
-             * rule" -- so a body-carrying method that declared no length is
-             * refused rather than read as having saved nothing. */
-            (void)respond_buf(&c->out, 411, "Length Required", "text/plain",
-                              "a body-carrying method needs a Content-Length\n", 46, false);
-            conn_flush(c);
-            return;
-        }
-        if (cl == CL_BAD) {
-            (void)respond_buf(&c->out, 400, "Bad Request", "text/plain",
-                              "bad Content-Length\n", 19, false);
-            conn_flush(c);
-            return;
-        }
-        if (cl == CL_OK) {
-            if (want > c->srv->cfg.max_body_bytes) {
-                (void)respond_buf(&c->out, 413, "Content Too Large", "text/plain",
-                                  "request body too large\n", 23, false);
-                conn_flush(c);
-                return;
-            }
-            if (c->in.len - body_at < want)
-                return; /* more to come */
-            body_len = want;
-        }
-    }
-
     bool streaming = false;
-    handle_request(c, body_at, body_len, &streaming);
+    handle_request(c, &streaming);
     if (streaming) {
         /* The request buffer is dead weight for the life of a subscription,
          * and the handler borrowed from it only for the length of the call. */
@@ -967,7 +744,7 @@ static http_conn *oldest_silent(http_server *srv)
     http_conn *oldest = nullptr;
     for (uint32_t i = 0; i < srv->conn_cap; i++) {
         http_conn *c = &srv->conns[i];
-        if (!c->in_use || c->streaming || c->deferred || c->out.len)
+        if (!c->in_use || c->streaming || c->out.len)
             continue;
         if ((!oldest || c->hard_deadline_ms < oldest->hard_deadline_ms) && !has_unread(c->fd))
             oldest = c;
@@ -983,7 +760,7 @@ static http_conn *longest_unread(http_server *srv)
     http_conn *oldest = nullptr;
     for (uint32_t i = 0; i < srv->conn_cap; i++) {
         http_conn *c = &srv->conns[i];
-        if (!c->in_use || c->streaming || c->deferred || !c->out.len || !c->stall_since_ms)
+        if (!c->in_use || c->streaming || !c->out.len || !c->stall_since_ms)
             continue;
         if (!oldest || c->deadline_ms < oldest->deadline_ms)
             oldest = c;

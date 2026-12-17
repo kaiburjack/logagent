@@ -58,14 +58,10 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
-# Overrides live in a ConfigMap, which is what makes them survive a rolling
-# restart, be the same for both replicas without either talking to the other,
-# and be readable by somebody holding kubectl and nothing else.
-#
-# Namespaced, and as narrow as the API allows: `create` cannot be restricted by
-# name -- resourceNames does not apply to it, because the name is in the body --
-# so it is granted for the namespace, and everything that touches an existing
-# object is pinned to the one this reads.
+# Overrides live in a ConfigMap, which survives a rolling restart, is the same
+# for both replicas, and is edited with kubectl. The control plane only reads
+# it, and the DaemonSet's ConfigMap, whose sink names LogConfig resources are
+# checked against.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -74,18 +70,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    verbs: [create]
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [logagent-overrides]
-    verbs: [get, patch]
-  # And read-only on the DaemonSet's own ConfigMap, so the web interface can
-  # show the rules an override is being placed among. The agents read this
-  # themselves; this grant exists so an operator does not have to hold the
-  # configured order in their head while choosing a priority.
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [logagent]
+    resourceNames: [logagent-overrides, logagent]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -279,33 +264,8 @@ data:
       # pod is what ends it; and neither is a probe's job.
       restart_when_stale: 0
 
-      # The web interface: seeing what the fleet is doing, and changing where a
-      # workload's logs go without editing a ConfigMap on every node.
-      #
-      # Nothing authenticates it. Reaching this port is authority to change
-      # what the whole cluster collects, and what stands in front of it on a
-      # real cluster is deploy/dev/controlplane-networkpolicy.yaml. In this kind
-      # cluster that policy is deliberately not applied -- kindnet's enforcement
-      # of it takes out the control plane's own egress, and that file says how
-      # it was measured -- so here the only thing between the pod network and
-      # the fleet's logging is kubectl port-forward:
-      #
-      #   kubectl -n logagent-dev port-forward svc/logagent-control-plane 9552
-      #
-      # Removing this block turns the listener off entirely, which is the
-      # setting for a cluster where changes should only ever arrive by a
-      # reviewed ConfigMap.
-      ui:
-        listen: 0.0.0.0:9552
-
-      # Where a change made in that interface is written. Both replicas read
-      # this object and neither talks to the other, so it is also how they
-      # agree -- and `kubectl get cm logagent-overrides -o yaml` is a record of
-      # what the fleet is doing that exists whether or not this is running.
-      # The DaemonSet's configuration, read only to display it. Every rule in
-      # it occupies a priority -- the first is 100, the second 200 -- and an
-      # override takes the number it asks for, so this is what makes a number
-      # like 150 mean "between the first two" to whoever is typing it.
+      # The DaemonSet's configuration: LogConfig resources that name a sink
+      # it lacks are refused.
       agent_config:
         configmap: logagent
         key: config.yaml
@@ -314,10 +274,8 @@ data:
       overrides:
         configmap: logagent-overrides
         key: overrides.yaml
-        # Read on a timer rather than watched. One object that changes when a
-        # human clicks a button does not earn a streaming watch, and this is
-        # also the window in which the replica that did *not* take the edit is
-        # still serving the previous rules.
+        # Read on a timer rather than watched: one object that rarely changes.
+        # Edit it with kubectl; both replicas pick it up within a poll.
         poll: 5s
 
     telemetry:
@@ -342,7 +300,6 @@ spec:
   ports:
     - {name: fanout, port: 9551, targetPort: fanout}
     - {name: telemetry, port: 9550, targetPort: telemetry}
-    - {name: web, port: 9552, targetPort: web}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -419,7 +376,6 @@ spec:
           ports:
             - {name: fanout, containerPort: 9551}
             - {name: telemetry, containerPort: 9550}
-            - {name: web, containerPort: 9552}
           # readyz means "my first list of the cluster has completed, and I
           # have read the overrides" in this mode. A replica that answered
           # before either would be telling every agent that its node has no
@@ -455,8 +411,8 @@ spec:
             #                                    with all three blobs full
             #   subscriber buffers      4.0 MB   max_subscribers 8 x 512KB
             #   the rest                2.5 MB   binary, TLS, listeners, the
-            #                                    web interface, the LogConfig
-            #                                    and override documents
+            #                                    LogConfig and override
+            #                                    documents
             #   pod cache buckets       0.2 MB   4096 x 4 tables of pointers
             #   ----------------------------------------------------------
             #                          25.0 MB   against 33.5 MB of request

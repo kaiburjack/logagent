@@ -4,8 +4,7 @@
  * record, and is what routes every line. match_rule_applies() asks it about a
  * whole file before a byte of it has been read, and answers NEVER, MAYBE or
  * ALWAYS -- and NEVER is what the watcher acts on when it decides a file is
- * not worth opening at all. An operator reading the web interface is shown
- * the same answer as an explanation of what will happen.
+ * not worth opening at all.
  *
  * So the two must agree, and the direction that matters is the cheap one to
  * get wrong: if applies() says NEVER for a file whose records matches() would
@@ -232,8 +231,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      * is a file the watcher does not open. */
     if (ap == APPLIES_NEVER)
         FUZZ_ASSERT(!matched, "a rule that can never match this file's records matched one");
-    /* And the one that costs an explanation: the web interface tells an
-     * operator this rule wins for every line of the file. */
+    /* And ALWAYS: the pipeline takes this rule as the winner for every line
+     * of the file. */
     if (ap == APPLIES_ALWAYS)
         FUZZ_ASSERT(matched, "a rule that matches every record of this file did not match one");
 

@@ -58,8 +58,6 @@ tests:
                 configmap: rel-logagent-overrides
                 key: overrides.yaml
               token_file: /etc/logagent-cp/token
-              ui:
-                listen: 0.0.0.0:9552
             enrich:
               kubernetes:
                 enabled: true
@@ -102,7 +100,7 @@ tests:
             app.kubernetes.io/name: logagent
             app.kubernetes.io/instance: rel
             app.kubernetes.io/component: control-plane
-      - equal: {path: 'spec.ports[2].name', value: web}
+      - lengthEqual: {path: spec.ports, count: 2}
   - it: keeps one replica through a drain, but not a broken one
     template: controlplane-pdb.yaml
     asserts:
@@ -135,9 +133,7 @@ tests:
       - equal:
           path: rules
           value:
-            - {apiGroups: [""], resources: [configmaps], verbs: [create]}
-            - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent-overrides], verbs: [get, patch]}
-            - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent], verbs: [get]}
+            - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent-overrides, rel-logagent], verbs: [get]}
         documentIndex: 5
   - it: reads pods only, until a namespace's labels are asked about
     template: controlplane-rbac.yaml
@@ -196,15 +192,7 @@ tests:
         template: controlplane-deployment.yaml
       - notExists: {path: 'spec.template.metadata.annotations["checksum/token"]'}
         template: controlplane-deployment.yaml
-  - it: drops the web interface's port and listener with ui.enabled false
-    set:
-      controlPlane.ui.enabled: false
-    asserts:
-      - notMatchRegex: {path: 'data["config.yaml"]', pattern: "ui:"}
-        template: controlplane-configmap.yaml
-      - lengthEqual: {path: spec.ports, count: 2}
-        template: controlplane-service.yaml
-  - it: admits the agents' fan-out, telemetry from metricsFrom and the test, no web interface
+  - it: admits the agents' fan-out, and telemetry from metricsFrom and the test
     template: controlplane-networkpolicy.yaml
     set:
       controlPlane.networkPolicy.enabled: true

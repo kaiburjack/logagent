@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 195 families. [config.md](config.md) says how to read them,
+scrape shows for it: 189 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -179,19 +179,13 @@ counter restarts at zero with the process.
 | `logagent_cp_logconfig_watches_total` | counter |  | LogConfig WATCH requests started. |
 | `logagent_cp_logconfigs` | gauge |  | LogConfig resources in the cluster. |
 | `logagent_cp_logconfigs_rejected` | gauge |  | LogConfig resources not applied, with the reason in their status. |
-| `logagent_cp_override_conflicts_total` | counter |  | Override writes refused because somebody else wrote first. |
-| `logagent_cp_override_errors_total` | counter |  | Failed override reads and writes. |
+| `logagent_cp_override_errors_total` | counter |  | Failed override reads. |
 | `logagent_cp_override_generation` | gauge |  | Increments each time the override document changes. |
 | `logagent_cp_override_reads_total` | counter |  | Override ConfigMap reads that succeeded. |
-| `logagent_cp_override_writes_total` | counter |  | Override ConfigMap writes that succeeded. |
 | `logagent_cp_pods` | gauge |  | Pods in the cluster, in the cache. |
 | `logagent_cp_sent_bytes_total` | counter |  | Bytes written to subscribers. |
 | `logagent_cp_subscriber_drops_total` | counter |  | Subscribers dropped after being accepted. |
 | `logagent_cp_subscribers` | gauge |  | Agents currently subscribed. |
-| `logagent_cp_ui_foreign_hosts_total` | counter |  | Requests to the web interface for a host it does not answer to: a page elsewhere reaching it through a browser, or a name missing from control_plane.ui.hosts. |
-| `logagent_cp_ui_rejects_total` | counter |  | Override documents the web interface refused. |
-| `logagent_cp_ui_saves_total` | counter |  | Override documents saved through the web interface. |
-| `logagent_cp_ui_views_total` | counter |  | Web interface page loads. |
 
 ## The process
 

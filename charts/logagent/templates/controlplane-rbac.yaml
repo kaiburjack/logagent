@@ -87,10 +87,8 @@ subjects:
     name: {{ $sa }}
     namespace: {{ include "logagent.namespace" . }}
 ---
-# The overrides ConfigMap, which the control plane creates on the first save
-# (`create` cannot be limited by name: the name is in the body) and reads and
-# patches by name; and the agents' ConfigMap, read to show the configured
-# rules beside the overrides.
+# Read-only, by name: the overrides ConfigMap, and the agents' ConfigMap, whose
+# sink names LogConfig resources are checked against.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -102,14 +100,9 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    verbs: [create]
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [{{ include "logagent.fullname" . }}-overrides]
-    verbs: [get, patch]
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [{{ include "logagent.fullname" . }}]
+    resourceNames:
+      - {{ include "logagent.fullname" . }}-overrides
+      - {{ include "logagent.fullname" . }}
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

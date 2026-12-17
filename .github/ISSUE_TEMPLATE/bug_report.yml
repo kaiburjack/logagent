@@ -15,7 +15,7 @@ body:
       options:
         - Agent (tailing, parsing, enrichment)
         - Sink (Loki, Elasticsearch, Cloud Logging, OTLP, stdout)
-        - Control plane (LogConfigs, overrides, web interface)
+        - Control plane (LogConfigs, overrides)
         - Container image
         - Helm chart
         - Documentation

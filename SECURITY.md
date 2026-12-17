@@ -54,9 +54,8 @@ Out of scope:
 - issues that need a compromised node, kubelet or apiserver, or a malicious cluster
   administrator;
 - what is documented as a property of the design, with a NetworkPolicy as the control: the
-  fan-out between agents and control plane is plain HTTP, the agents do not authenticate the
-  control plane, and its web interface does not authenticate (docs/config.md, "The
-  subscription the agents connect to" and "Overrides, and the web interface"; the chart README);
+  fan-out between agents and control plane is plain HTTP, and the agents do not authenticate the
+  control plane (docs/config.md, "The subscription the agents connect to"; the chart README);
 - the development and test rigs under `deploy/` and `tools/perf/`, which are not released;
 - denial of service by sheer log volume beyond the documented ceilings, and findings from
   automated scanners without a demonstrated impact;

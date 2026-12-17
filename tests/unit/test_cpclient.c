@@ -130,7 +130,6 @@ static cpclient *client(evloop *l, const replica *r, took *t)
     cpclient_config cfg = {
         .endpoint           = r->endpoint,
         .node               = "node-a",
-        .sinks              = "out",
         .max_labels_per_pod = 8,
         .max_pods           = 64,
         .reconnect_min_ms   = 250,
@@ -299,7 +298,6 @@ static void test_an_unstamped_logconfig_set_does_not_empty_a_stamped_one(void)
     cpclient_config cfg = {
         .endpoint           = r.endpoint,
         .node               = "node-a",
-        .sinks              = "out",
         .max_labels_per_pod = 8,
         .max_pods           = 64,
         .reconnect_min_ms   = 250,

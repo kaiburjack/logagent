@@ -30,11 +30,9 @@ typedef struct {
     char   *err;
     size_t  errcap;
     bool    failed;
-    /* Set only when checking an override document somewhere that does not
-     * know what sinks the agents have -- the control plane validating what a
-     * web form produced. A named sink is then taken on trust rather than
-     * resolved, and the resulting bitmasks mean nothing, which is safe
-     * precisely because that caller never routes with them. */
+    /* Set while binding a LogConfig document: an unknown sink name is skipped
+     * here, and leave_out() checks the names once the whole document is
+     * bound. */
     bool    sinks_unknown;
     /* Something in the file asks about a label of a namespace: said back
      * when nothing watches the namespaces. */
@@ -1293,17 +1291,6 @@ static bool bind_control_plane(binder *b, yaml_node *root)
         !bind_string(b, n, "token_file", "control_plane.token_file", &cp->token_file))
         return false;
 
-    yaml_node *ui = yaml_map_get(n, "ui");
-    if (ui) {
-        if (!want_kind(b, ui, YAML_MAP, "control_plane.ui"))
-            return false;
-        if (!bind_string_allow_empty(b, ui, "listen", "control_plane.ui.listen",
-                                     &cp->ui.listen) ||
-            !bind_string_list(b, ui, "hosts", "control_plane.ui.hosts", cp->ui.hosts,
-                              &cp->ui.host_count, CONFIG_UI_HOSTS_MAX))
-            return false;
-    }
-
     yaml_node *ov = yaml_map_get(n, "overrides");
     if (ov) {
         if (!want_kind(b, ov, YAML_MAP, "control_plane.overrides"))
@@ -2384,9 +2371,8 @@ static bool bind_sinks(binder *b, yaml_node *root)
  *
  * Shared by the configuration file's table and by an overlay pushed from the
  * control plane, so both speak exactly the same match language and fail with
- * exactly the same diagnostics. Anyone who has read docs/config.md can already
- * read what the web interface writes, and a rule can be moved between the two
- * by cutting and pasting it.
+ * exactly the same diagnostics, and a rule can be moved between the two by
+ * cutting and pasting it.
  *
  * `src` decides the two ways the callers differ. A rule with an empty match
  * block matches every record: at the bottom of the configured table that is
@@ -3377,34 +3363,9 @@ static bool all_space(const char *s, size_t n)
     return true;
 }
 
-config *config_for_sink_names(const char *const *names, uint32_t count)
-{
-    config *c = calloc(1, sizeof(*c));
-    if (!c)
-        return nullptr;
-    arena_init(&c->arena, 4u * 1024u);
-    c->generation = next_generation();
-    for (uint32_t i = 0; i < count && i < CONFIG_MAX_SINKS; i++) {
-        c->sinks[i].name = arena_strdup(&c->arena, names[i]);
-        if (!c->sinks[i].name) {
-            config_free(c);
-            return nullptr;
-        }
-        c->sink_count++;
-    }
-    return c;
-}
-
 config_overlay *config_overlay_parse(const config *base, const char *text, size_t len, char *err,
                                      size_t errcap)
 {
-    /* A nullptr base means "check the shape, not the sink names". The control
-     * plane validating what somebody typed is in exactly that position: it
-     * knows the rules language but not what sinks the agents were configured
-     * with, and the alternative -- refusing every named sink -- would make the
-     * page unable to save anything at all. */
-    const bool sinks_unknown = (base == nullptr);
-
     if (len > CONFIG_OVERLAY_MAX_BYTES) {
         if (errcap)
             snprintf(err, errcap, "the override document is %zu bytes; the limit is %u", len,
@@ -3438,7 +3399,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
      * frees the old -- and a name still pointing into that freed arena would
      * keep reading correctly right up until the allocator handed those bytes
      * to somebody else. */
-    for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
+    for (uint32_t i = 0; i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
         o->shim->sinks[i].name = arena_strdup(&o->shim->arena, base->sinks[i].name);
         if (!o->shim->sinks[i].name) {
             config_overlay_free(o);
@@ -3487,7 +3448,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
     }
 
     binder     b  = { .c = o->shim, .err = err, .errcap = errcap,
-                      .sinks_unknown = sinks_unknown };
+                      .sinks_unknown = false };
     yaml_node *n  = yaml_map_get(root, "overrides");
     bool       ok = true;
     if (n) {
@@ -4296,16 +4257,6 @@ static bool differs(const char *a, const char *b)
     return strcmp(a, b) != 0;
 }
 
-static bool lists_differ(const char *const *a, uint32_t an, const char *const *b, uint32_t bn)
-{
-    if (an != bn)
-        return true;
-    for (uint32_t i = 0; i < an; i++)
-        if (differs(a[i], b[i]))
-            return true;
-    return false;
-}
-
 static bool label_fields_differ(const sink_config *a, const sink_config *b)
 {
     if (a->label_field_count != b->label_field_count)
@@ -4423,11 +4374,6 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.subscriber_buffer" },
         { differs(cur->control_plane.token_file, next->control_plane.token_file),
           "control_plane.token_file" },
-        { differs(cur->control_plane.ui.listen, next->control_plane.ui.listen),
-          "control_plane.ui.listen" },
-        { lists_differ(cur->control_plane.ui.hosts, cur->control_plane.ui.host_count,
-                       next->control_plane.ui.hosts, next->control_plane.ui.host_count),
-          "control_plane.ui.hosts" },
         { differs(cur->control_plane.overrides.configmap, next->control_plane.overrides.configmap),
           "control_plane.overrides.configmap" },
         { differs(cur->control_plane.overrides.key, next->control_plane.overrides.key),

@@ -104,16 +104,6 @@ typedef struct pod_entry {
     char    *annotations;
     uint32_t ann_count;
 
-    /* The pod's container names, in the same pair layout with an empty value
-     * -- so blob_same, podcache_blob_next and the free path are the ones that
-     * already existed rather than three more of the same shape.
-     *
-     * Only populated with `track_node`, which is the control plane. It is
-     * there so the web interface can offer the containers that exist rather
-     * than a text box, and an agent already knows its own from the log paths. */
-    char    *containers;
-    uint32_t container_count;
-
     /* The containers whose instance has terminated, by name, in the same
      * layout: from the pod's status, on an agent and a control plane alike,
      * which tells its agents. See pod_meta.finished. */
@@ -394,15 +384,5 @@ bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const 
  * No more are taken than the deleted pods' ceiling. Returns how many were
  * taken. */
 uint32_t podcache_recall(podcache *pc, const char *text, size_t len);
-
-/* Visits every pod, in no particular order, deleted ones not among them.
- * Return false to stop early.
- *
- * For the control plane's web interface, which builds the lists an operator
- * picks from -- the namespaces that exist, the label keys in use -- rather
- * than making them type a namespace and find out afterwards that nothing
- * matched. The callback must not mutate the cache. */
-typedef bool (*podcache_visit_fn)(void *ud, const pod_entry *e);
-void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud);
 
 #endif /* LOGAGENT_PODCACHE_H */

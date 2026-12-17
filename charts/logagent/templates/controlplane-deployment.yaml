@@ -96,11 +96,6 @@ spec:
             - name: telemetry
               containerPort: {{ $cp.ports.telemetry }}
               protocol: TCP
-            {{- if $cp.ui.enabled }}
-            - name: web
-              containerPort: {{ $cp.ports.ui }}
-              protocol: TCP
-            {{- end }}
           {{- with $cp.startupProbe }}
           startupProbe:
             {{- toYaml . | nindent 12 }}

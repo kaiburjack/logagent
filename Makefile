@@ -288,7 +288,7 @@ endif
 # allocation and free; metrics.c is small and stays with it.
 #
 # Not under ASan, whose -O1 is chosen for its reports.
-SIZE_MODULES := config yaml main sandbox cpui cpstore cpserver cpclient lcstore \
+SIZE_MODULES := config yaml main sandbox cpstore cpserver cpclient lcstore \
                 k8s podcache gcemeta server cpustat
 ifneq ($(ASAN),1)
 $(patsubst %,$(BUILD)/%.o,$(SIZE_MODULES)): override CFLAGS += -Oz

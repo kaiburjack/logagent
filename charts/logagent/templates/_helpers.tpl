@@ -411,7 +411,7 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- range list "listen" "token_file" }}
 {{- if hasKey $cp . }}{{ fail (printf "controlPlane.config.control_plane.%s is set by the chart: remove it" .) }}{{ end }}
 {{- end }}
-{{- range $block, $keys := dict "agent_config" (list "configmap" "key") "overrides" (list "configmap" "key") "ui" (list "listen") }}
+{{- range $block, $keys := dict "agent_config" (list "configmap" "key") "overrides" (list "configmap" "key") }}
 {{- range $keys }}
 {{- if hasKey (get $cp $block | default dict) . }}
 {{- fail (printf "controlPlane.config.control_plane.%s.%s is set by the chart: remove it" $block .) }}
@@ -420,12 +420,6 @@ triggers it. The agent checks the rest at startup (`logagent -t` in CI).
 {{- end }}
 {{- $_ := set $cp "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.fanout)) }}
 {{- $_ := set $cp "token_file" (printf "%s/token" (include "logagent.tokenDir" .)) }}
-{{- if .Values.controlPlane.ui.enabled }}
-{{- include "logagent.ensureMap" (dict "m" $cp "k" "ui") }}
-{{- $_ := set $cp.ui "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.ui)) }}
-{{- else if hasKey $cp "ui" }}
-{{- fail "controlPlane.config.control_plane.ui with controlPlane.ui.enabled: false: remove one" }}
-{{- end }}
 {{- include "logagent.ensureMap" (dict "m" $cp "k" "agent_config") }}
 {{- $_ := set $cp.agent_config "configmap" (include "logagent.fullname" .) }}
 {{- $_ := set $cp.agent_config "key" "config.yaml" }}

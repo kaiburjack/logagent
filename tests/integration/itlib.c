@@ -774,64 +774,14 @@ int it_dribble_until_closed(int fd, int gap_ms, int budget_ms)
     return -1;
 }
 
-char *it_http_send(int port, const char *method, const char *path, const char *body,
-                   int *out_status)
+int it_http_status(int port, const char *path)
 {
-    if (out_status)
-        *out_status = 0;
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return nullptr;
-
-    struct sockaddr_in addr = { 0 };
-    addr.sin_family         = AF_INET;
-    addr.sin_port           = htons((uint16_t)port);
-    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return nullptr;
-    }
-
-    size_t blen = body ? strlen(body) : 0;
-    char   head[512];
-    int    n = snprintf(head, sizeof(head),
-                        "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/yaml\r\n"
-                        "Content-Length: %zu\r\n\r\n",
-                        method, path, blen);
-    if (write(fd, head, (size_t)n) != n || (blen && write(fd, body, blen) != (ssize_t)blen)) {
-        close(fd);
-        return nullptr;
-    }
-
-    size_t cap = 65536, len = 0;
-    char  *buf = malloc(cap);
-    if (!buf) {
-        close(fd);
-        return nullptr;
-    }
-    for (;;) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            char *bigger = realloc(buf, cap);
-            if (!bigger) {
-                free(buf);
-                close(fd);
-                return nullptr;
-            }
-            buf = bigger;
-        }
-        ssize_t r = read(fd, buf + len, 4096);
-        if (r <= 0)
-            break;
-        len += (size_t)r;
-    }
-    buf[len] = '\0';
-    close(fd);
-
-    if (out_status && len > 12 && strncmp(buf, "HTTP/1.", 7) == 0)
-        *out_status = atoi(buf + 9);
-    return buf;
+    char req[512];
+    int  n = snprintf(req, sizeof(req),
+                      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+    int  status = 0;
+    free(it_http_raw(port, req, (size_t)n, &status));
+    return status;
 }
 
 /* Whether one queried label pair -- `key="value"`, `plen` bytes, not
@@ -2383,19 +2333,9 @@ static void stub_serve(it_stub *s, int lfd)
                 static char payload[2 * 1024 * 1024 + 1024];
                 static char stored[2 * 1024 * 1024];
                 size_t      have = stub_read_file(s, "configmap", stored, sizeof(stored));
-                /* `body` is a static buffer reused across requests, so what is
-                 * past this request's own bytes belongs to an earlier one. */
-                body[req.body_have < sizeof(body) ? req.body_have : sizeof(body) - 1] = '\0';
                 unsigned long rv = stub_read_u64(s, "cmrv");
 
                 if (strcmp(req.method, "GET") == 0) {
-                    /* Counted on arrival and answered after the pause, so a
-                     * test that sees the count move knows the other side has
-                     * a read in flight for as long as the pause lasts. */
-                    stub_write_u64(s, "cmreads", stub_read_count(s, "cmreads") + 1);
-                    unsigned long pause_ms = stub_read_count(s, "cmpause");
-                    if (pause_ms)
-                        usleep((useconds_t)(pause_ms * 1000));
                     if (!have) {
                         n = snprintf(resp, sizeof(resp),
                                      "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
@@ -2416,82 +2356,10 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
-                /* A PUT names an object that has to exist; only a POST makes
-                 * one. Answering the PUT with a creation would hide the case
-                 * where a client keeps a version for an object somebody
-                 * deleted underneath it. */
-                bool replaces = strcmp(req.method, "PUT") == 0;
-                bool patches  = strcmp(req.method, "PATCH") == 0;
-                if (!have && (replaces || patches)) {
-                    n = snprintf(resp, sizeof(resp),
-                                 "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
-                                 "Content-Length: 9\r\n\r\nnot found");
-                    if (write(fd, resp, (size_t)n) != n)
-                        break;
-                    continue;
-                }
-
-                /* A patch has to say which kind it is: the apiserver takes
-                 * three, and a plain JSON body is none of them. */
-                if (patches && !strstr(req.headers, "application/merge-patch+json")) {
-                    n = snprintf(resp, sizeof(resp),
-                                 "HTTP/1.1 415 Unsupported Media Type\r\nConnection: close\r\n"
-                                 "Content-Type: text/plain\r\nContent-Length: 11\r\n\r\nunsupported");
-                    if (write(fd, resp, (size_t)n) != n)
-                        break;
-                    continue;
-                }
-                /* A write. The version the client sent has to be the one we
-                 * hold, or this is the second of two edits and the first one
-                 * is about to be lost -- which is exactly the case an operator
-                 * has to be told about rather than have decided for them. */
-                if (have) {
-                    /* What the object held besides the one key survives a
-                     * patch and does not survive a replacement. The stub
-                     * keeps only the data block, so it keeps that fact
-                     * instead. */
-                    stub_write_u64(s, "cmreplaced", replaces ? 1 : 0);
-
-                    char want[64];
-                    snprintf(want, sizeof(want), "\"resourceVersion\":\"%lu\"", rv);
-                    if (!strstr(body, want)) {
-                        n = snprintf(resp, sizeof(resp),
-                                     "HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Type: text/plain\r\n"
-                                     "Content-Length: 8\r\n\r\nconflict");
-                        if (write(fd, resp, (size_t)n) != n)
-                            break;
-                        continue;
-                    }
-                }
-
-                /* Everything from "data": onward, minus the object's closing
-                 * brace: the stub keeps the data block and owns the version,
-                 * which is what a real apiserver does. */
-                const char *data = strstr(body, "\"data\":");
-                if (data) {
-                    size_t dlen = strlen(data);
-                    while (dlen && data[dlen - 1] != '}')
-                        dlen--;
-                    if (dlen)
-                        dlen--; /* drop the object's own closing brace */
-                    if (dlen >= sizeof(stored))
-                        dlen = sizeof(stored) - 1;
-                    memcpy(stored, data, dlen);
-                    stored[dlen] = '\0';
-                    stub_write_file(s, "configmap", stored);
-                    stub_write_u64(s, "cmrv", ++rv);
-                }
-
-                int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
-                if (stub_read_count(s, "cmecho"))
-                    plen = snprintf(payload, sizeof(payload), "not an object at all");
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
-                             "Content-Length: %d\r\n\r\n",
-                             plen);
+                             "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n"
+                             "Content-Type: text/plain\r\nContent-Length: 18\r\n\r\nmethod not allowed");
                 if (write(fd, resp, (size_t)n) != n)
-                    break;
-                if (write(fd, payload, (size_t)plen) != plen)
                     break;
                 continue;
             }
@@ -3023,8 +2891,6 @@ static const struct {
     { "podsrv0", APISERVER },
     { "watch", APISERVER },
     { "configmap", APISERVER },
-    { "cmecho", APISERVER },
-    { "cmpause", APISERVER },
     { "watchstatus", APISERVER },
     { "liststatus", APISERVER },
     { "contstatus", APISERVER },
@@ -3481,10 +3347,7 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
     return n;
 }
 
-/* Seeds or clears the ConfigMap. Stored in the same shape a write leaves
- * behind -- the `data` block -- so that seeding and saving converge on one
- * representation and a test cannot pass against a shape the code never
- * produces. */
+/* Sets or deletes the ConfigMap, stored as the object's `data` block. */
 void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
 {
     stub_reads(s, "configmap");
@@ -3534,28 +3397,6 @@ void it_stub_set_configmap_version(it_stub *s, unsigned long rv)
     stub_write_u64(s, "cmrv", rv);
 }
 
-size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
-{
-    return stub_read_file(s, "configmap", out, cap);
-}
-
-void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes)
-{
-    stub_reads(s, "cmecho");
-    stub_write_u64(s, "cmecho", yes ? 1 : 0);
-}
-
-void it_stub_configmap_read_pause(const it_stub *s, int ms)
-{
-    stub_reads(s, "cmpause");
-    stub_write_u64(s, "cmpause", (unsigned long)ms);
-}
-
-unsigned it_stub_configmap_reads(const it_stub *s)
-{
-    return (unsigned)stub_read_count(s, "cmreads");
-}
-
 void it_stub_set_reply(const it_stub *s, const char *json)
 {
     stub_reads(s, "reply");
@@ -3584,11 +3425,6 @@ void it_stub_set_watch(const it_stub *s, const char *ndjson)
 {
     stub_reads(s, "watch");
     stub_write_file(s, "watch", ndjson);
-}
-
-bool it_stub_configmap_replaced(const it_stub *s)
-{
-    return stub_read_count(s, "cmreplaced") != 0;
 }
 
 void it_stub_refuse_watch(const it_stub *s, int status)

@@ -104,12 +104,12 @@ uint32_t lcstore_generation(const lcstore *s);
 void     lcstore_set_observer(lcstore *s, void (*fn)(void *ud), void *ud);
 
 /* The compiled routing table, parsed by the agents' own parser, each rule
- * carrying the namespace/name of the resource it came from. For the web
- * interface's explain -- borrowed, invalidated by the next compile. */
+ * carrying the namespace/name of the resource it came from. Borrowed,
+ * invalidated by the next compile. The unit tests inspect it. */
 const route_table *lcstore_routes(const lcstore *s);
 
-/* One row per resource, for the web interface. Strings are borrowed and
- * valid only during the walk. */
+/* One row per resource, for inspection. Strings are borrowed and valid only
+ * during the walk. */
 typedef struct {
     const char *ns;
     const char *name;

@@ -108,14 +108,9 @@ static void test_settings_the_runtime_cannot_honour(void)
            "tenant: \"a\\r\\nb\"}\nroutes:\n  - {match: {}, sinks: [l]}\n",
            "tenant");
 
-    /* An empty page address is the page turned off, as documented. */
-    config *c = load("control_plane:\n  ui: {listen: \"\"}\n");
-    CHECK(c != nullptr);
-    config_free(c);
-
     /* What is kept of deleted files: a gigabyte unless said, none at all
      * when said so. */
-    c = load("input: { max_deleted_bytes: 64KB }\n");
+    config *c = load("input: { max_deleted_bytes: 64KB }\n");
     CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->input.max_deleted_bytes, 64u * 1024u);

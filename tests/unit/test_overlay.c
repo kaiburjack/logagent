@@ -117,9 +117,9 @@ static void test_rules_are_bound_like_routes(void)
         CHECK(t->rules[1].match.min_severity == LOG_SEV_ERROR);
     }
 
-    /* The text is kept verbatim: it is what the web interface shows back and
-     * what the agent writes to disk, and re-serialising it from the parsed
-     * rules would quietly rewrite what somebody typed. */
+    /* The text is kept verbatim: it is what the agent writes to disk, and
+     * re-serialising it from the parsed rules would quietly rewrite what
+     * somebody typed. */
     CHECK(strstr(config_overlay_text(o), "istio-proxy") != nullptr);
     CHECK_U64(config_overlay_text_len(o), strlen(config_overlay_text(o)));
     CHECK(config_overlay_generation(o) != 0);

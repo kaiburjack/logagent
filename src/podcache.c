@@ -364,7 +364,6 @@ static void entry_free(pod_entry *e)
     free(e->pod_ip);
     free(e->labels);
     free(e->annotations);
-    free(e->containers);
     free(e->done);
     free(e->ends);
     nsl_unref(e->ns_labels);
@@ -910,16 +909,6 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
     return b.p;
 }
 
-/* The container names on a pod. Init containers are included because the
- * kubelet writes a log directory for them too. */
-static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *out_count,
-                           bool *oom)
-{
-    static const char *const LISTS[] = { "containers", "initContainers" };
-    return flatten_list_names(json_object_get(pod, "spec"), LISTS, _Countof(LISTS), false,
-                              max_count, out_count, oom);
-}
-
 /* The containers whose instance has terminated: an init container that has
  * run, or any container between an exit and its next start, waiting for it
  * included. Its file is written to no more -- a next instance writes one of
@@ -1392,15 +1381,13 @@ bool podcache_put(podcache *pc, const json_value *pod)
             ip = (jstr){ nullptr, 0 };
     }
 
-    uint32_t label_count = 0, ann_count = 0, ctr_count = 0, done_count = 0, cut = 0;
+    uint32_t label_count = 0, ann_count = 0, done_count = 0, cut = 0;
     bool     oom    = false;
     char    *new_ns = nullptr, *new_name = nullptr, *new_node = nullptr, *new_ip = nullptr;
     char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, pc->keep_first,
                               &label_count, &cut, &oom);
     char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels,
                               pc->keep_first, &ann_count, &cut, &oom);
-    char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count, &oom)
-                                     : nullptr;
     char    *done   = flatten_terminated(pod, pc->max_labels, &done_count, &oom);
     uint32_t end_count = 0;
     char    *ends   = flatten_ends(pod, e, 2 * pc->max_labels, &end_count, &oom);
@@ -1448,7 +1435,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
         jstr_same(node, e->node) && jstr_same(ip, e->pod_ip) &&
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
-        blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
         blob_same(done, done_count, e->done, e->done_count) &&
         blob_same(ends, end_count, e->ends, e->end_count) && str_same(owner, e->owner) &&
         (nsl_keep || nsl_same(nsl, e->ns_labels)) && strcmp(mirror, e->mirror_of) == 0) {
@@ -1468,7 +1454,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
          * on every reconnect. */
         free(labels);
         free(anns);
-        free(ctrs);
         free(done);
         free(ends);
         free(owner);
@@ -1544,7 +1529,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(e->pod_ip);
         free(e->labels);
         free(e->annotations);
-        free(e->containers);
         free(e->done);
         free(e->ends);
         free(e->owner);
@@ -1558,8 +1542,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->label_count     = label_count;
     e->annotations     = anns;
     e->ann_count       = ann_count;
-    e->containers      = ctrs;
-    e->container_count = ctr_count;
     e->done            = done;
     e->done_count      = done_count;
     e->ends            = ends;
@@ -1599,7 +1581,6 @@ no_memory:
     free(new_ip);
     free(labels);
     free(anns);
-    free(ctrs);
     free(done);
     free(ends);
     free(owner);
@@ -2114,16 +2095,6 @@ bool podcache_recalled_only(const podcache *pc, const pod_identity *id)
         return false;
     const pod_entry *e = pod_lookup(pc, id);
     return e && e->recalled;
-}
-
-void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud)
-{
-    for (uint32_t i = 0; i <= pc->mask; i++) {
-        for (const pod_entry *e = pc->buckets[i]; e; e = e->next) {
-            if (!e->deleted && !fn(ud, e))
-                return;
-        }
-    }
 }
 
 uint32_t podcache_count(const podcache *pc)

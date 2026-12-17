@@ -21,12 +21,10 @@ static constexpr int CPSTORE_DEFAULT_PORT = 443;
 /* A ConfigMap cannot exceed 1 MiB, and the one entry we care about is bounded
  * far below that by CONFIG_OVERLAY_MAX_BYTES. The slack is for the rest of the
  * object -- other keys, annotations, managed fields -- which we do not read
- * but do have to receive, and which a save leaves exactly as it found them:
- * see cpstore_put. */
+ * but do have to receive. */
 static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
-/* Long enough for a slow apiserver, short enough that a wedged write does not
- * leave the page saying "saving" for ever. */
+/* Long enough for a slow apiserver. */
 static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
 /* A resourceVersion, terminated. The apiserver's are a few digits; this is
@@ -36,7 +34,6 @@ static constexpr unsigned CPSTORE_VERSION_BYTES = 32;
 typedef enum {
     CPS_IDLE,
     CPS_READING,
-    CPS_WRITING,
 } cpstore_state;
 
 struct cpstore {
@@ -59,9 +56,7 @@ struct cpstore {
     char ns[256];
     char name[256];
     char key[256];
-    char object[520]; /* "ns/name", for anything that has to name it */
-    char item_path[1024];       /* .../configmaps/<name> */
-    char collection_path[1024]; /* .../configmaps        */
+    char item_path[1024]; /* .../configmaps/<name> */
 
     /* What we hold, and where it came from. */
     buf      text;
@@ -79,21 +74,6 @@ struct cpstore {
     uint64_t      poll_ms;
     uint64_t      next_poll_ms;
 
-    /* The write in flight. The body is borrowed by http.c until done(), which
-     * is why it is a buffer here and not a local. */
-    buf             put_body;
-    bool            put_creates; /* POST rather than PUT: it does not exist yet */
-    cpstore_done_fn put_done;
-    void           *put_ud;
-
-    /* A save that arrived while a read was in flight, waiting for it: see
-     * cpstore_put. A copy, because the caller's text is the body of a request
-     * whose connection need not outlive the read. */
-    buf  held_text;
-    char held_base[CPSTORE_VERSION_BYTES];
-    bool held_based; /* the save named the version it was edited against */
-    bool held;
-
     void (*observer)(void *ud);
     void *observer_ud;
 
@@ -101,8 +81,6 @@ struct cpstore {
     arena scratch;
 
     metric *m_reads;
-    metric *m_writes;
-    metric *m_conflicts;
     metric *m_errors;
     metric *m_generation;
 };
@@ -117,8 +95,7 @@ static bool read_token(cpstore *s)
     }
     /* Re-read on every request, as k8s.c does: a projected service-account
      * token is rotated in place, and one cached at startup stops working an
-     * hour later -- at which point the page would report that saving does not
-     * work, with everything else about the process perfectly healthy. */
+     * hour later. */
     return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
@@ -142,8 +119,7 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char
 
 LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
-/* Recorded for the page and counted, and said in the log once for each
- * spell of them: a control plane whose override store cannot read its
+/* Counted, and logged once for each spell of them: a control plane whose override store cannot read its
  * ConfigMap is a control plane that never becomes ready, and that has to be
  * findable without a debugger. */
 static void note_error(cpstore *s, const char *fmt, ...)
@@ -170,14 +146,8 @@ static void note_read(cpstore *s)
     s->err[0] = '\0';
 }
 
-/* Takes on what the apiserver says the object is. The only way anything here
- * changes: a GET's answer and a write's echo go through the same door, so
- * "what we serve" cannot drift from "what the ConfigMap holds".
- *
- * False means the answer could not be taken on and `err` says why. A write
- * whose echo lands here has to know that: a 200 whose body is unreadable
- * leaves the old document being served, and calling that a saved change tells
- * the operator the opposite of what happened. */
+/* Takes on what the apiserver says the object is: the only way anything here
+ * changes. False means the response could not be used and `err` says why. */
 static bool adopt(cpstore *s, const char *body, size_t len)
 {
     arena_reset(&s->scratch);
@@ -194,14 +164,10 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return false;
     }
 
-    /* Whatever the version, it is taken. The store never reads and writes at
-     * once, and a GET naming no version is a consistent read: an answer is
-     * never older than the write before it, nor than the read before that.
-     * One that is lower than the version held is etcd restored from a
-     * snapshot, and the apiserver's word is what there is -- holding on to
-     * the higher version kept serving rules etcd no longer had, and every
-     * save patched against a version that no longer existed and was refused
-     * for as long as the process lived. The agents, holding documents
+    /* Whatever the version, it is taken. A GET naming no version is a
+     * consistent read, never older than the read before it. A version lower
+     * than the one held means etcd was restored from a snapshot, and the
+     * apiserver's word is what there is. The agents, holding documents
      * stamped with the higher version, follow after their patience
      * (docguard.h). */
     jstr        text = { nullptr, 0 };
@@ -255,16 +221,9 @@ static void take_read(cpstore *s, const http_response *r)
         return;
     }
     if (r->status == 404) {
-        /* Absent is a legitimate state and means the same as empty: nothing is
-         * overridden. Saying so -- rather than staying un-ready for ever --
-         * is what lets a cluster run the control plane without creating the
-         * ConfigMap until somebody first uses the page. */
-        /* The version goes whatever the text held. An empty document saved
-         * earlier leaves rv set with no text to show for it, and if a
-         * ConfigMap somebody then deletes by hand kept that version in hand,
-         * every later save would patch an object that is not there, be
-         * refused with a 404, and nothing on this path would ever clear it.
-         * Only the announcement is conditional. */
+        /* Absent means the same as empty: nothing is overridden, and the
+         * store is ready. The version goes whatever the text held; only the
+         * announcement is conditional. */
         s->read_failing = false;
         char was[sizeof(s->rv)];
         str_copy(was, sizeof(was), cpstore_document_version(s));
@@ -305,15 +264,11 @@ static void take_read(cpstore *s, const http_response *r)
     s->read_failing = !adopt(s, r->body, r->body_len);
 }
 
-static void send_held(cpstore *s);
-
 static void read_done(void *ud, const http_response *r)
 {
     cpstore *s = ud;
     s->state   = CPS_IDLE;
     take_read(s, r);
-    if (s->held)
-        send_held(s);
 }
 
 static void start_read(cpstore *s, uint64_t now_ms)
@@ -335,237 +290,6 @@ static void start_read(cpstore *s, uint64_t now_ms)
         s->read_failing = true;
         note_error(s, "could not start the read");
     }
-}
-
-/* ---------------------------------------------------------------- write -- */
-
-static const char CPSTORE_CONFLICT[] =
-    "somebody else changed the overrides first; reload and reapply";
-
-static void finish_write(cpstore *s, bool ok, const char *err)
-{
-    cpstore_done_fn done = s->put_done;
-    void           *ud   = s->put_ud;
-    s->put_done          = nullptr;
-    s->put_ud            = nullptr;
-    s->state             = CPS_IDLE;
-    /* Freed rather than kept: a write is rare and the document is large next
-     * to everything else this holds. */
-    buf_free(&s->put_body);
-    if (done)
-        done(ud, ok, err);
-}
-
-static void write_done(void *ud, const http_response *r)
-{
-    cpstore *s = ud;
-
-    if (!r->ok) {
-        note_error(s, "the write did not reach the apiserver: %s", r->error ? r->error : "no reply");
-        finish_write(s, false, s->err);
-        return;
-    }
-
-    if (r->status == 409) {
-        /* Somebody else wrote it between our read and our write. Re-read at
-         * once so the page can show what it actually says now, and tell the
-         * operator rather than silently winning or silently losing. */
-        metric_inc(s->m_conflicts);
-        s->next_poll_ms = 0;
-        note_error(s, "somebody else changed the overrides first");
-        finish_write(s, false, CPSTORE_CONFLICT);
-        return;
-    }
-    if (r->status != 200 && r->status != 201) {
-        note_error(s, "the apiserver refused the write: HTTP %d", r->status);
-        finish_write(s, false, s->err);
-        return;
-    }
-
-    metric_inc(s->m_writes);
-    /* The apiserver echoes the stored object, so the write and the poll adopt
-     * through exactly the same path -- and the replica that made the change
-     * sees it immediately rather than on its next poll. Whether it could be
-     * taken on is the answer the caller gets: the object was stored either
-     * way, but if we could not read the echo we are still serving the old
-     * document and the operator needs to know that before they walk away. */
-    if (!adopt(s, r->body, r->body_len)) {
-        /* Re-read at once: the object was written, and a plain GET may well
-         * parse where the echo did not. */
-        s->next_poll_ms = 0;
-        finish_write(s, false, s->err);
-        return;
-    }
-    finish_write(s, true, nullptr);
-}
-
-/* Builds the write against the version held and sends it. The store is idle
- * and has read the object at least once. */
-static bool start_write(cpstore *s, const char *text, size_t len, cpstore_done_fn done, void *ud,
-                        char *err, size_t errcap)
-{
-    if (!read_token(s)) {
-        if (errcap)
-            snprintf(err, errcap, "cannot read the service-account token");
-        return false;
-    }
-
-    /* An object that does not exist is created whole: one key, whose content
-     * is what was sent. One that exists is changed in that key and nowhere
-     * else -- a merge patch, not a replacement. The ConfigMap is the
-     * operator's object and need not be this key alone: a chart's ownership
-     * labels and annotations are on it, another key may live beside this
-     * one, and replacing the object with one rebuilt from a name and a key
-     * deletes all of that on the first save from the page.
-     *
-     * The resourceVersion in the patch is what makes it a compare-and-set:
-     * the apiserver refuses a patch that names a version other than the
-     * stored one with the same 409 a replacement would get. */
-    buf_reset(&s->put_body);
-    s->put_creates = (s->rv[0] == '\0');
-
-    int rc = 0;
-    if (s->put_creates) {
-        rc |= buf_puts(&s->put_body,
-                       "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"");
-        rc |= buf_append_json_escaped(&s->put_body, s->name, strlen(s->name));
-        rc |= buf_puts(&s->put_body, "\",\"namespace\":\"");
-        rc |= buf_append_json_escaped(&s->put_body, s->ns, strlen(s->ns));
-        rc |= buf_puts(&s->put_body, "\"");
-    } else {
-        rc |= buf_puts(&s->put_body, "{\"metadata\":{\"resourceVersion\":\"");
-        rc |= buf_append_json_escaped(&s->put_body, s->rv, strlen(s->rv));
-        rc |= buf_puts(&s->put_body, "\"");
-    }
-    rc |= buf_puts(&s->put_body, "},\"data\":{\"");
-    rc |= buf_append_json_escaped(&s->put_body, s->key, strlen(s->key));
-    rc |= buf_puts(&s->put_body, "\":\"");
-    rc |= buf_append_json_escaped(&s->put_body, text, len);
-    rc |= buf_puts(&s->put_body, "\"}}");
-    if (rc != 0) {
-        buf_free(&s->put_body);
-        if (errcap)
-            snprintf(err, errcap, "out of memory building the write");
-        return false;
-    }
-
-    http_header hdrs[3];
-    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs),
-                                  s->put_creates ? "application/json"
-                                                 : "application/merge-patch+json");
-
-    s->put_done = done;
-    s->put_ud   = ud;
-    s->state    = CPS_WRITING;
-    if (!http_request(s->http, s->put_creates ? "POST" : "PATCH",
-                      s->put_creates ? s->collection_path : s->item_path, hdrs, nh, s->put_body.p,
-                      s->put_body.len, write_done, s)) {
-        s->put_done = nullptr;
-        s->put_ud   = nullptr;
-        s->state    = CPS_IDLE;
-        buf_free(&s->put_body);
-        if (errcap)
-            snprintf(err, errcap, "could not start the write");
-        return false;
-    }
-    return true;
-}
-
-/* Whether a save edited against `base` is a save of what the store holds.
- * No base is no claim, and is taken at its word. The apiserver asks the same
- * question of the patch, about the interval between this store's last read
- * and its write; this one is about the interval before that, between the
- * operator's page being filled and the save arriving here -- which is minutes
- * where the other is milliseconds, and in which the store's own poll may have
- * taken on somebody else's edit. */
-static bool based_on_held(const cpstore *s, const char *base)
-{
-    return !base || strcmp(base, s->rv) == 0;
-}
-
-/* The save that waited for a read, now that the read is done. It goes out
- * against the version that read left held, which is the newest there is. */
-static void send_held(cpstore *s)
-{
-    cpstore_done_fn done = s->put_done;
-    void           *ud   = s->put_ud;
-    s->held              = false;
-    s->put_done          = nullptr;
-    s->put_ud            = nullptr;
-
-    char err[sizeof(s->err) + 64] = { 0 };
-    bool sent                     = false;
-    if (!s->ready) {
-        /* It waited for the first read, and that read did not come back with
-         * the object: there is still nothing to save against. */
-        snprintf(err, sizeof(err), "the current overrides could not be read: %s",
-                 s->err[0] ? s->err : "no answer");
-    } else if (!based_on_held(s, s->held_based ? s->held_base : nullptr)) {
-        metric_inc(s->m_conflicts);
-        snprintf(err, sizeof(err), "%s", CPSTORE_CONFLICT);
-    } else {
-        sent = start_write(s, s->held_text.p ? s->held_text.p : "", s->held_text.len, done, ud,
-                           err, sizeof(err));
-    }
-    /* start_write has copied the text into the request it built. */
-    buf_free(&s->held_text);
-    if (!sent && done)
-        done(ud, false, err);
-}
-
-bool cpstore_put(cpstore *s, const char *text, size_t len, const char *base, cpstore_done_fn done,
-                 void *ud, char *err, size_t errcap)
-{
-    if (s->state == CPS_WRITING || s->held) {
-        if (errcap)
-            snprintf(err, errcap, "a change is already being saved");
-        return false;
-    }
-    /* A version longer than any this store can hold is not the one it holds,
-     * and will not be after any read either. Answered through done(), like
-     * the apiserver's own 409: to the caller the two are one event, and it
-     * has one place that handles it. */
-    if (base && strlen(base) >= sizeof(s->rv)) {
-        metric_inc(s->m_conflicts);
-        if (done)
-            done(ud, false, CPSTORE_CONFLICT);
-        return true;
-    }
-    if (s->state == CPS_READING) {
-        /* The store reads on its own schedule, and a save that happens to
-         * arrive during one of those reads is not one the operator should
-         * have to make twice -- least of all when the apiserver is slow,
-         * which is what makes the window wide and is also the day an
-         * override is wanted in a hurry. It waits for the read, which has a
-         * deadline of its own, and is sent when that is done. */
-        buf_reset(&s->held_text);
-        if (buf_append(&s->held_text, text, len) != 0) {
-            if (errcap)
-                snprintf(err, errcap, "out of memory holding the write");
-            return false;
-        }
-        /* The version it names is compared when it is sent, against what the
-         * read brings back. */
-        s->held_based = base != nullptr;
-        if (base)
-            str_copy(s->held_base, sizeof(s->held_base), base);
-        s->held     = true;
-        s->put_done = done;
-        s->put_ud   = ud;
-        return true;
-    }
-    if (!s->ready) {
-        if (errcap)
-            snprintf(err, errcap, "the current overrides have not been read yet");
-        return false;
-    }
-    if (!based_on_held(s, base)) {
-        metric_inc(s->m_conflicts);
-        if (done)
-            done(ud, false, CPSTORE_CONFLICT);
-        return true;
-    }
-    return start_write(s, text, len, done, ud, err, errcap);
 }
 
 /* ----------------------------------------------------------------- tick -- */
@@ -607,29 +331,9 @@ bool cpstore_answered(const cpstore *s)
     return s->ready || s->read_failing;
 }
 
-const char *cpstore_error(const cpstore *s)
-{
-    return s->err[0] ? s->err : nullptr;
-}
-
 uint32_t cpstore_generation(const cpstore *s)
 {
     return s->generation;
-}
-
-const char *cpstore_object(const cpstore *s)
-{
-    return s->object;
-}
-
-const char *cpstore_key(const cpstore *s)
-{
-    return s->key;
-}
-
-const char *cpstore_version(const cpstore *s)
-{
-    return s->rv;
 }
 
 const char *cpstore_document_version(const cpstore *s)
@@ -645,13 +349,10 @@ void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud)
 
 /* ------------------------------------------------------------- lifetime -- */
 
-/* What each document is called and counted as. The agents' configuration is
- * never written, so it has no counters for writes. */
+/* What each document is called and counted as. */
 typedef struct {
     const char *what;
     const char *reads, *reads_help;
-    const char *writes, *writes_help;
-    const char *conflicts, *conflicts_help;
     const char *errors, *errors_help;
     const char *generation, *generation_help;
 } document_names;
@@ -660,17 +361,12 @@ static const document_names DOCUMENTS[] = {
     [CPSTORE_OVERRIDES] = {
         "overrides",
         "logagent_cp_override_reads_total", "Override ConfigMap reads that succeeded.",
-        "logagent_cp_override_writes_total", "Override ConfigMap writes that succeeded.",
-        "logagent_cp_override_conflicts_total",
-        "Override writes refused because somebody else wrote first.",
-        "logagent_cp_override_errors_total", "Failed override reads and writes.",
+        "logagent_cp_override_errors_total", "Failed override reads.",
         "logagent_cp_override_generation", "Increments each time the override document changes.",
     },
     [CPSTORE_AGENT_CONFIG] = {
         "agent configuration",
         "logagent_cp_agent_config_reads_total", "Agent ConfigMap reads that succeeded.",
-        nullptr, nullptr,
-        nullptr, nullptr,
         "logagent_cp_agent_config_errors_total", "Failed agent ConfigMap reads.",
         "logagent_cp_agent_config_generation",
         "Increments each time the agents' configuration document changes.",
@@ -710,17 +406,13 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
     s->plaintext = cfg->plaintext;
     s->poll_ms   = cfg->poll_ms ? cfg->poll_ms : 5000;
     s->text      = (buf)BUF_INIT;
-    s->put_body  = (buf)BUF_INIT;
     arena_init(&s->scratch, 64 * 1024);
 
     str_copy(s->ns, sizeof(s->ns), cfg->namespace_);
     str_copy(s->name, sizeof(s->name), cfg->name);
     str_copy(s->key, sizeof(s->key), cfg->key);
-    snprintf(s->collection_path, sizeof(s->collection_path), "/api/v1/namespaces/%s/configmaps",
-             s->ns);
     snprintf(s->item_path, sizeof(s->item_path), "/api/v1/namespaces/%s/configmaps/%s", s->ns,
              s->name);
-    snprintf(s->object, sizeof(s->object), "%s/%s", s->ns, s->name);
 
     const char *host = CPSTORE_DEFAULT_HOST;
     uint16_t    port = CPSTORE_DEFAULT_PORT;
@@ -778,8 +470,6 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
 
     const document_names *d = &DOCUMENTS[cfg->document];
     s->m_reads      = counted(d->reads, METRIC_COUNTER, d->reads_help);
-    s->m_writes     = counted(d->writes, METRIC_COUNTER, d->writes_help);
-    s->m_conflicts  = counted(d->conflicts, METRIC_COUNTER, d->conflicts_help);
     s->m_errors     = counted(d->errors, METRIC_COUNTER, d->errors_help);
     s->m_generation = counted(d->generation, METRIC_GAUGE, d->generation_help);
 
@@ -806,7 +496,5 @@ void cpstore_free(cpstore *s)
     free(s->token_file);
     arena_free(&s->scratch);
     buf_free(&s->text);
-    buf_free(&s->put_body);
-    buf_free(&s->held_text);
     free(s);
 }

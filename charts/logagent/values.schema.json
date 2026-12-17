@@ -358,20 +358,6 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
-            },
-            "ui": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 65535
-            }
-          }
-        },
-        "ui": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean"
             }
           }
         },

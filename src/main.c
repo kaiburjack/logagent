@@ -28,7 +28,6 @@
 #include "checkpoint.h"
 #include "cpclient.h"
 #include "cpserver.h"
-#include "cpui.h"
 #include "config.h"
 #include "conn.h"
 #include "cpustat.h"
@@ -154,7 +153,6 @@ struct agent {
     lcstore     *lc;       /* control-plane mode only: the LogConfig resources */
     k8s         *lc_watch; /* control-plane mode only: the watch feeding them */
     metric      *m_lc_available;
-    cpui        *ui;    /* control-plane mode only: the web interface */
     bool         control_plane;
     pod_meta     meta;
 
@@ -520,10 +518,9 @@ static void watcher_config_from(agent *a, const config *cfg, watcher_config *out
 }
 
 static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t errcap);
-static bool commit_sinks(agent *a, const config *old, sink_plan *p);
+static void commit_sinks(agent *a, const config *old, sink_plan *p);
 static void install_documents(agent *a, sink_plan *p);
 static void plan_free(sink_plan *p);
-static void sink_names(const config *c, char *out, size_t cap);
 
 static void want_descriptors(const config *c, bool control_plane);
 
@@ -685,7 +682,7 @@ static void reload_config(agent *a)
         want_descriptors(next, false); /* before the scan below opens more */
     a->cfg               = next;
     a->config_from_file  = true;
-    bool     sinks_moved = commit_sinks(a, old, &plan);
+    commit_sinks(a, old, &plan);
     pipeline_configure(a->pipe, next, a->sinks, a->sink_count);
     log_set_level(next->telemetry.level);
     install_documents(a, &plan);
@@ -703,12 +700,6 @@ static void reload_config(agent *a)
         loop_timer_cancel(a->loop, a->checkpoint_timer);
         a->checkpoint_timer = loop_timer_add(a->loop, next->checkpoint.interval_ms,
                                              next->checkpoint.interval_ms, on_checkpoint_timer, a);
-    }
-    /* The control plane offers what it hears the agents have. */
-    if (sinks_moved && a->cpc) {
-        char names[256];
-        sink_names(next, names, sizeof(names));
-        cpclient_set_sinks(a->cpc, names);
     }
     /* A pod with more labels or annotations than fit keeps the ones the
      * configuration reads by name before any other, and those are now
@@ -1033,17 +1024,6 @@ static bool build_sinks(agent *a)
     return true;
 }
 
-/* The sinks' names, comma-separated, as the control plane is told them. */
-static void sink_names(const config *c, char *out, size_t cap)
-{
-    if (cap)
-        out[0] = '\0';
-    for (uint32_t i = 0; i < c->sink_count; i++) {
-        size_t at = strlen(out);
-        snprintf(out + at, cap - at, "%s%s", at ? "," : "", c->sinks[i].name);
-    }
-}
-
 static sink *active_sink_named(const agent *a, const char *name)
 {
     for (unsigned i = 0; i < a->sink_count; i++)
@@ -1291,21 +1271,18 @@ static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, con
 }
 
 /* Puts the plan in force: the sinks it keeps go to their places in the new
- * list, the ones it made take theirs, and the ones it does not keep retire.
- * Whether the list changed at all. */
-static bool commit_sinks(agent *a, const config *old, sink_plan *p)
+ * list, the ones it made take theirs, and the ones it does not keep retire. */
+static void commit_sinks(agent *a, const config *old, sink_plan *p)
 {
     const config *next = a->cfg;
     sink         *sinks[CONFIG_MAX_SINKS] = { nullptr };
     sink_lane    *lanes[CONFIG_MAX_SINKS] = { nullptr };
-    bool          moved                   = next->sink_count != old->sink_count;
 
     for (uint32_t j = 0; j < next->sink_count; j++) {
         if (p->from[j] >= 0) {
             uint32_t i = (uint32_t)p->from[j];
             sinks[j]   = a->sinks[i];
             lanes[j]   = a->lane_of[i];
-            moved      = moved || i != j;
             if (lanes[j]) {
                 config_free(lanes[j]->cfg);
                 lanes[j]->cfg   = config_hold(a->cfg);
@@ -1317,7 +1294,6 @@ static bool commit_sinks(agent *a, const config *old, sink_plan *p)
         lanes[j]   = p->lane[j];
         p->made[j] = nullptr;
         p->lane[j] = nullptr;
-        moved      = true;
         if (!p->what[j])
             log_info("sink %s: added", sinks[j]->name);
         warn_inflight(next, &next->sinks[j]);
@@ -1327,7 +1303,6 @@ static bool commit_sinks(agent *a, const config *old, sink_plan *p)
     for (uint32_t i = 0; i < old->sink_count; i++) {
         if (p->kept[i])
             continue;
-        moved            = true;
         sink       *succ = nullptr;
         const char *what = nullptr;
         for (uint32_t j = 0; j < next->sink_count && !succ; j++)
@@ -1341,7 +1316,6 @@ static bool commit_sinks(agent *a, const config *old, sink_plan *p)
     memcpy(a->sinks, sinks, sizeof(sinks));
     memcpy(a->lane_of, lanes, sizeof(lanes));
     a->sink_count = next->sink_count;
-    return moved;
 }
 
 /* Ends the retirement of the sink at `i`: torn down, with what it still
@@ -2452,14 +2426,10 @@ static int run_control_plane(agent *a)
         log_info("control plane: no override ConfigMap configured; the fleet routes by each "
                  "agent's own configuration alone");
     } else if (!ns || !*ns) {
-        /* Not fatal. The fan-out is the job; overrides are a capability on top
-         * of it, and a control plane that refused to start without the
-         * Downward API would take pod metadata away from every node to protect
-         * a feature nobody had asked for yet. Loud, though: from the outside
-         * this looks exactly like a web interface that saves nothing. */
-        log_warn("control plane: $POD_NAMESPACE is not set, so there is nowhere to keep "
-                 "overrides; the web interface will show the fleet but refuse to change it, and "
-                 "agents keep the overrides they have. Set it from the Downward API.");
+        /* Not fatal: the fan-out is the job, and refusing to start would take
+         * pod metadata away from every node. */
+        log_warn("control plane: $POD_NAMESPACE is not set, so the override ConfigMap cannot "
+                 "be read; agents keep the overrides they have. Set it from the Downward API.");
     } else {
         cpstore_config ocfg = {
             .document   = CPSTORE_OVERRIDES,
@@ -2606,27 +2576,6 @@ static int run_control_plane(agent *a)
     a->server = http_server_start_cfg(a->loop, &tcfg);
     if (!a->server)
         return 1;
-
-    /* Last, so that everything it reports on exists. An empty listen address
-     * is how a deployment says it does not want one, and that is not a
-     * failure: a cluster where logging changes only ever come from a reviewed
-     * ConfigMap is a legitimate way to run this. */
-    if (a->cfg->control_plane.ui.listen && *a->cfg->control_plane.ui.listen) {
-        cpui_config ucfg = {
-            .listen     = a->cfg->control_plane.ui.listen,
-            .hosts      = a->cfg->control_plane.ui.hosts,
-            .host_count = a->cfg->control_plane.ui.host_count,
-            .watch    = a->k8s,
-            .fanout   = a->cps,
-            .store     = a->store,
-            .agent_cfg = a->agent_cfg,
-            .logconfigs = a->lc,
-            .pod_name = getenv("POD_NAME"),
-            .start_ms = a->start_mono_ms,
-        };
-        if (!(a->ui = cpui_new(a->loop, &ucfg)))
-            return 1;
-    }
 
     if (!loop_timer_add(a->loop, 60000, 60000, on_cp_housekeeping, a))
         return 1;
@@ -3948,19 +3897,11 @@ int main(int argc, char **argv)
                 !read_secret(a.cfg->enrich.control_plane.token_file, token, sizeof(token)))
                 goto out;
 
-            /* What this agent can be told to route to. The control plane has
-             * no other way to learn it -- it does not read the DaemonSet's
-             * ConfigMap -- and without it the web interface can only offer a
-             * text box whose typos are refused silently on every node. */
-            char sinks[256];
-            sink_names(a.cfg, sinks, sizeof(sinks));
-
             cpclient_config ccfg = {
                 .endpoint           = a.cfg->enrich.control_plane.endpoint,
                 .node               = getenv("NODE_NAME"),
                 .token              = token[0] ? token : nullptr,
                 .token_file         = a.cfg->enrich.control_plane.token_file,
-                .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
             .keep_first    = a.cfg->enrich.keep_first,
                 .max_pods           = config_max_pods(a.cfg, false),
@@ -4094,7 +4035,6 @@ int main(int argc, char **argv)
 
 out:
     /* Before the things it borrows. */
-    cpui_free(a.ui);
     cpserver_free(a.cps);
     k8s_free(a.lc_watch);
     k8s_free(a.ns_watch);

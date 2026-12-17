@@ -4,8 +4,8 @@
  * probes are answered from it. What these hold it to: a connection that has
  * asked for nothing gives way to a newcomer, the oldest first; so does one
  * whose peer has stopped reading its answer, the longest stuck first; and a
- * connection that is being served -- a stream somebody is subscribed to, a
- * request a handler has taken to answer later -- never does.
+ * connection that is being served -- a stream somebody is subscribed to --
+ * never does.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -28,7 +29,6 @@
 #include "util.h"
 
 static http_conn *g_stream;
-static http_conn *g_later;
 static bool       g_stream_closed;
 
 static void stream_closed(void *ud)
@@ -47,15 +47,6 @@ static http_route_result on_stream(void *ud, const http_request *req, http_conn 
     g_stream = c;
     http_conn_on_close(c, stream_closed, nullptr);
     return HTTP_ROUTE_STREAM;
-}
-
-static http_route_result on_later(void *ud, const http_request *req, http_conn *c)
-{
-    (void)ud;
-    (void)req;
-    http_conn_defer(c);
-    g_later = c;
-    return HTTP_ROUTE_DONE;
 }
 
 /* An answer larger than the socket buffers between the two ends can be:
@@ -265,10 +256,10 @@ static unsigned long long closed_for(const char *reason)
 
 static void test_a_full_listener(void)
 {
-    enum { SLOTS = 8, SILENT = SLOTS - 2 };
+    enum { SLOTS = 8, SILENT = SLOTS - 1 };
     metrics_reset();
-    g_stream = g_later = nullptr;
-    g_stream_closed    = false;
+    g_stream        = nullptr;
+    g_stream_closed = false;
 
     evloop *l = loop_new();
     CHECK(l != nullptr);
@@ -277,8 +268,7 @@ static void test_a_full_listener(void)
     int  port = 21000 + (int)(getpid() % 2000);
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
-    const http_route routes[] = { { "/stream", on_stream, nullptr },
-                                  { "/later", on_later, nullptr } };
+    const http_route routes[] = { { "/stream", on_stream, nullptr } };
     http_server_config cfg = { .listen      = listen,
                                .max_conns   = SLOTS,
                                .routes      = routes,
@@ -292,14 +282,12 @@ static void test_a_full_listener(void)
         return;
     }
 
-    /* The two that are being served, first: the oldest connections there
-     * are from here on. */
+    /* The one being served, first: the oldest connection there is from here
+     * on. */
     int subscriber = dial(port, "GET /stream HTTP/1.1\r\n\r\n");
     turn(l, 4);
-    int waiting = dial(port, "GET /later HTTP/1.1\r\n\r\n");
-    turn(l, 4);
-    CHECK(subscriber >= 0 && waiting >= 0);
-    CHECK(g_stream != nullptr && g_later != nullptr);
+    CHECK(subscriber >= 0);
+    CHECK(g_stream != nullptr);
 
     /* Then as many as fill the table, saying nothing. */
     int silent[SILENT + 6];
@@ -322,7 +310,7 @@ static void test_a_full_listener(void)
     CHECK_U64(closed_for("silent"), 1);
 
     /* Six more who say nothing, one after another: each turns out the silent
-     * one before it, and never the two that are being served. */
+     * one before it, and never the one being served. */
     for (int i = SILENT; i < SILENT + 6; i++) {
         silent[i] = dial(port, nullptr);
         CHECK(silent[i] >= 0);
@@ -330,10 +318,8 @@ static void test_a_full_listener(void)
     }
     CHECK(!g_stream_closed);
     CHECK(g_stream != nullptr && http_stream_write(g_stream, "still here\n", 11));
-    CHECK(http_respond_late(g_later, 200, "OK", "text/plain", "at last\n", 8) == 0);
     turn(l, 6);
     CHECK(heard(subscriber, said, sizeof(said)) > 0 && strstr(said, "still here") != nullptr);
-    CHECK(heard(waiting, said, sizeof(said)) > 0 && strstr(said, "at last") != nullptr);
     /* The first of the six took the probe's slot; the other five each made
      * a silent one go. Nothing else was cut short or turned away. */
     CHECK_U64(closed_for("silent"), 6);
@@ -347,7 +333,6 @@ static void test_a_full_listener(void)
             close(silent[i]);
     close(probe);
     close(subscriber);
-    close(waiting);
     turn(l, 4);
     http_server_stop(srv);
     loop_free(l);
@@ -364,7 +349,7 @@ static void test_a_probe_queued_before_a_burst(void)
 {
     enum { SLOTS = 8, BURST = 2 * SLOTS };
     metrics_reset();
-    g_stream = g_later = nullptr;
+    g_stream = nullptr;
     g_stream_closed    = false;
 
     evloop *l = loop_new();
@@ -420,7 +405,7 @@ static void test_peers_that_stop_reading(void)
 {
     enum { SLOTS = 6, STUCK = SLOTS - 1 };
     metrics_reset();
-    g_stream = g_later = nullptr;
+    g_stream = nullptr;
     g_stream_closed    = false;
 
     evloop *l = loop_new();
@@ -501,8 +486,8 @@ static void test_what_is_ended_unanswered(void)
 {
     enum { SLOTS = 3 };
     metrics_reset();
-    g_stream = g_later = nullptr;
-    g_stream_closed    = false;
+    g_stream        = nullptr;
+    g_stream_closed = false;
 
     evloop *l = loop_new();
     CHECK(l != nullptr);
@@ -511,8 +496,7 @@ static void test_what_is_ended_unanswered(void)
     int  port = 25000 + (int)(getpid() % 2000);
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
-    const http_route routes[] = { { "/stream", on_stream, nullptr },
-                                  { "/later", on_later, nullptr } };
+    const http_route routes[] = { { "/stream", on_stream, nullptr } };
     http_server_config cfg = { .listen      = listen,
                                .max_conns   = SLOTS,
                                .routes      = routes,
@@ -526,16 +510,15 @@ static void test_what_is_ended_unanswered(void)
         return;
     }
 
-    /* Every slot served: a stream read by nobody, an answer a handler has
-     * taken to give later, and a request whose answer is a stream too. */
+    /* Every slot served: a stream read by nobody, and two more streams. */
     int subscriber = dial_with(port, "GET /stream HTTP/1.1\r\n\r\n", 1024);
     turn(l, 4);
     http_conn *stream = g_stream;
-    int        waiting = dial(port, "GET /later HTTP/1.1\r\n\r\n");
+    int        third  = dial(port, "GET /stream HTTP/1.1\r\n\r\n");
     turn(l, 4);
     int other = dial(port, "GET /stream HTTP/1.1\r\n\r\n");
     turn(l, 4);
-    CHECK(subscriber >= 0 && waiting >= 0 && other >= 0 && stream != nullptr);
+    CHECK(subscriber >= 0 && third >= 0 && other >= 0 && stream != nullptr);
 
     /* A newcomer finds none, and is closed unanswered. */
     int late = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
@@ -543,15 +526,23 @@ static void test_what_is_ended_unanswered(void)
     CHECK(late >= 0 && ended(late));
     CHECK_U64(closed_for("turned_away"), 1);
 
+    /* The third stream's peer goes, and a request that never finishes its
+     * head takes the slot. */
+    close(third);
+    turn(l, 4);
+    int waiting = dial(port, "GET /met");
+    turn(l, 4);
+    CHECK(waiting >= 0 && !hung_up(waiting));
+
     /* The first stream is written to until its peer's window is full. */
     static char chunk[64 * 1024];
     memset(chunk, 'y', sizeof(chunk));
     for (int i = 0; i < 64 && stream && http_stream_write(stream, chunk, sizeof(chunk)); i++)
         turn(l, 1);
 
-    /* Past the request deadline, the deferred answer has not been given;
-     * past the stall deadline, the stream has not drained. The other
-     * stream, drained, stays. */
+    /* Past the request deadline, the request has not been finished; past
+     * the stall deadline, the stream has not drained. The other stream,
+     * drained, stays. */
     mono_advance(61000);
     turn(l, 8);
     CHECK(hung_up(waiting));
@@ -571,6 +562,71 @@ static void test_what_is_ended_unanswered(void)
     metrics_reset();
 }
 
+/* What a request head may be: ended by a blank line, bare or not, within
+ * 8 KB, and asking with GET or HEAD. Anything else is answered and closed. */
+static void test_request_heads(void)
+{
+    metrics_reset();
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    int  port = 25000 + (int)(getpid() % 2000);
+    char listen[32];
+    snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
+    http_server_config cfg = { .listen = listen, .max_conns = 8, .what = "a test", .name = "test" };
+    http_server       *srv = http_server_start_cfg(l, &cfg);
+    CHECK(srv != nullptr);
+    if (!srv) {
+        loop_free(l);
+        return;
+    }
+
+    /* One head just within the cap, one past it that never ends. */
+    static char fits[8192], endless[9100];
+    const char *open = "GET /healthz HTTP/1.1\r\nX-Pad: ";
+    size_t      o    = strlen(open);
+    memcpy(fits, open, o);
+    memset(fits + o, 'a', 8000);
+    memcpy(fits + o + 8000, "\r\n\r\n", 5);
+    memcpy(endless, open, o);
+    memset(endless + o, 'a', 9000);
+    endless[o + 9000] = '\0';
+
+    const struct {
+        const char *say;
+        const char *want;
+    } cases[] = {
+        { "GET /healthz HTTP/1.1\r\n\r\n", "HTTP/1.1 200 " },
+        { "GET /healthz HTTP/1.1\nHost: x\n\n", "HTTP/1.1 200 " },
+        { "HEAD /healthz HTTP/1.1\r\n\r\n", "HTTP/1.1 200 " },
+        { "GET /nowhere HTTP/1.1\r\n\r\n", "HTTP/1.1 404 " },
+        { "POST /healthz HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi", "HTTP/1.1 405 " },
+        { "GET\r\n\r\n", "HTTP/1.1 400 " },
+        { fits, "HTTP/1.1 200 " },
+        { endless, "HTTP/1.1 431 " },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        int fd = dial(port, cases[i].say);
+        CHECK(fd >= 0);
+        if (fd < 0)
+            continue;
+        turn(l, 8);
+        char got[4096];
+        (void)heard(fd, got, sizeof(got));
+        bool as_wanted = strncmp(got, cases[i].want, strlen(cases[i].want)) == 0;
+        CHECK(as_wanted);
+        if (!as_wanted)
+            fprintf(stderr, "    case %zu: want %s, got %.40s\n", i, cases[i].want, got);
+        CHECK(ended(fd));
+        close(fd);
+    }
+
+    http_server_stop(srv);
+    loop_free(l);
+    metrics_reset();
+}
+
 void suite_server(void)
 {
     test_run("server/a-full-listener", test_a_full_listener);
@@ -578,4 +634,5 @@ void suite_server(void)
     test_run("server/peers-that-stop-reading", test_peers_that_stop_reading);
     test_run("server/what-is-ended-unanswered", test_what_is_ended_unanswered);
     test_run("server/a-vanished-peer-is-found-out", test_a_vanished_peer_is_found_out);
+    test_run("server/request-heads", test_request_heads);
 }

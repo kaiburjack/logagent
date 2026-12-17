@@ -103,15 +103,10 @@ the agents' Kubernetes ServiceAccount through Workload Identity
 - **The control plane** (`controlPlane.enabled`): a Deployment of two replicas watches the
   whole cluster once and streams each agent its node's slice. The agents then hold no RBAC
   and mount no token. The control plane also compiles `LogConfig` resources (the CRD in
-  `crds/`) and serves the overrides and their web interface:
-
-  ```sh
-  kubectl -n logagent port-forward svc/logagent-control-plane 9552
-  ```
-
-  Nothing authenticates that page; reaching its port is authority over what the cluster
-  collects. `controlPlane.networkPolicy.enabled` keeps the pod network away from it and the
-  fan-out to this release's agents, on a CNI that enforces policies statefully. The agents
+  `crds/`) and serves the overrides, which operators keep in the `<fullname>-overrides`
+  ConfigMap under the key `overrides.yaml` (absent: no overrides).
+  `controlPlane.networkPolicy.enabled` limits the fan-out to this release's agents, on a CNI
+  that enforces policies statefully. The agents
   authenticate to the control plane with a token the chart generates once (or
   `controlPlane.token.existingSecret`); the control plane's memory request should cover
   `max_subscribers` × `subscriber_buffer` (docs/config.md, "The subscription the agents

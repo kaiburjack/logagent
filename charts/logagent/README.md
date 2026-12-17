@@ -103,15 +103,10 @@ the agents' Kubernetes ServiceAccount through Workload Identity
 - **The control plane** (`controlPlane.enabled`): a Deployment of two replicas watches the
   whole cluster once and streams each agent its node's slice. The agents then hold no RBAC
   and mount no token. The control plane also compiles `LogConfig` resources (the CRD in
-  `crds/`) and serves the overrides and their web interface:
-
-  ```sh
-  kubectl -n logagent port-forward svc/logagent-control-plane 9552
-  ```
-
-  Nothing authenticates that page; reaching its port is authority over what the cluster
-  collects. `controlPlane.networkPolicy.enabled` keeps the pod network away from it and the
-  fan-out to this release's agents, on a CNI that enforces policies statefully. The agents
+  `crds/`) and serves the overrides, which operators keep in the `<fullname>-overrides`
+  ConfigMap under the key `overrides.yaml` (absent: no overrides).
+  `controlPlane.networkPolicy.enabled` limits the fan-out to this release's agents, on a CNI
+  that enforces policies statefully. The agents
   authenticate to the control plane with a token the chart generates once (or
   `controlPlane.token.existingSecret`); the control plane's memory request should cover
   `max_subscribers` × `subscriber_buffer` (docs/config.md, "The subscription the agents
@@ -173,14 +168,14 @@ Kubernetes: `>=1.30.0-0`
 | commonLabels | object | `{}` | Labels added to every object and pod (never to a selector) |
 | config | object | one stdout sink, every container routed to it | The agent's configuration file, `config.yaml` (docs/config.md in the repository), rendered into a ConfigMap in the YAML subset the agent reads. Every key has a working default, so this only has to name what differs: the sinks and the routes, as a rule. The agent refuses unknown keys at startup, with the line. The chart sets `checkpoint.path` (on the `hostPaths.positions` volume), `telemetry.listen` (from `telemetry.port`) and, with `controlPlane.enabled`, `enrich.kubernetes.source` and `enrich.kubernetes.control_plane.endpoint`/`token_file`, and refuses them here; `control_plane` belongs under `controlPlane.config`. `input.pods_dir` must be below `hostPaths.logs`. Credentials do not belong here: mount a Secret with `extraVolumes`/`extraVolumeMounts` and name the file (`password_file`, `api_key_file`, `header_file`). |
 | controlPlane.affinity | object | `{}` | Affinity (default: replicas prefer different nodes) |
-| controlPlane.config | object | the agent's defaults, `info` logging | The control plane's `config.yaml`. Only `enrich.kubernetes` and `control_plane` are read in this role. The chart sets `control_plane.listen`, `token_file`, `ui.listen`, `agent_config` (this release's agent ConfigMap) and `overrides.configmap`/`key`, and `telemetry.listen`, and refuses them here. Size the memory request from `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped reading can cost. |
-| controlPlane.enabled | bool | `false` | Run the control plane: one cluster-wide pod watch, streamed to each agent as its node's slice, so the agents need no RBAC and mount no token; also LogConfigs, the overrides and their web interface. See the chart README. |
+| controlPlane.config | object | the agent's defaults, `info` logging | The control plane's `config.yaml`. Only `enrich.kubernetes` and `control_plane` are read in this role. The chart sets `control_plane.listen`, `token_file`, `agent_config` (this release's agent ConfigMap) and `overrides.configmap`/`key`, and `telemetry.listen`, and refuses them here. Size the memory request from `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped reading can cost. |
+| controlPlane.enabled | bool | `false` | Run the control plane: one cluster-wide pod watch, streamed to each agent as its node's slice, so the agents need no RBAC and mount no token; also LogConfigs and the overrides. See the chart README. |
 | controlPlane.extraArgs | list | `[]` | Extra command-line arguments |
 | controlPlane.extraEnv | list | `[]` | Extra environment variables |
 | controlPlane.extraVolumeMounts | list | `[]` | Extra volume mounts |
 | controlPlane.extraVolumes | list | `[]` | Extra volumes |
 | controlPlane.livenessProbe | object | `{"failureThreshold":6,"httpGet":{"path":"/healthz","port":"telemetry"},"periodSeconds":10}` | Liveness probe. /healthz fails only past `control_plane.restart_when_stale` (off by default); six failures in a row before a restart. |
-| controlPlane.networkPolicy.enabled | bool | `false` | An ingress NetworkPolicy for the control plane: the fan-out from this release's agents only, telemetry from `metricsFrom`, the web interface from nothing on the pod network. Needs a CNI that enforces policies statefully (Calico, Cilium, GKE Dataplane V2): where replies to the pod's own connections are judged by these ingress rules, as on kind in a Podman machine VM, the control plane loses the apiserver. |
+| controlPlane.networkPolicy.enabled | bool | `false` | An ingress NetworkPolicy for the control plane: the fan-out from this release's agents only, telemetry from `metricsFrom`. Needs a CNI that enforces policies statefully (Calico, Cilium, GKE Dataplane V2): where replies to the pod's own connections are judged by these ingress rules, as on kind in a Podman machine VM, the control plane loses the apiserver. |
 | controlPlane.networkPolicy.metricsFrom | list | `[]` | Peers allowed to scrape telemetry (NetworkPolicy `from` entries); empty: any. The chart's test pod is always allowed. |
 | controlPlane.nodeSelector | object | `{}` | Node selector |
 | controlPlane.podAnnotations | object | `{}` | Annotations of the control plane pods |
@@ -190,7 +185,6 @@ Kubernetes: `>=1.30.0-0`
 | controlPlane.podSecurityContext | object | `{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}` | The control plane pods' security context: nothing here needs the host or root; fsGroup lets the non-root uid read its projected token |
 | controlPlane.ports.fanout | int | `9551` | Where agents subscribe |
 | controlPlane.ports.telemetry | int | `9550` | Telemetry: `/metrics`, `/healthz`, `/readyz` |
-| controlPlane.ports.ui | int | `9552` | The web interface (`controlPlane.ui.enabled`) |
 | controlPlane.priorityClassName | string | `""` | Priority class of the control plane pods |
 | controlPlane.readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":5}` | Readiness probe |
 | controlPlane.replicas | int | `2` | Replicas. Two keep the fleet subscribed through a rolling restart; they do not coordinate and need no leader. |
@@ -207,7 +201,6 @@ Kubernetes: `>=1.30.0-0`
 | controlPlane.token.key | string | `"token"` | The key of the token in `existingSecret` |
 | controlPlane.tolerations | list | `[]` | Tolerations |
 | controlPlane.topologySpreadConstraints | list | `[]` | Topology spread constraints |
-| controlPlane.ui.enabled | bool | `true` | Serve the web interface for overrides. Nothing authenticates it: reaching the port is authority over what the whole cluster collects. Reach it with `kubectl port-forward`; `controlPlane.networkPolicy` keeps the pod network away from it. It answers requests for localhost and IP addresses only: a proxy that reaches it by a name of its own lists that name in `controlPlane.config.control_plane.ui.hosts`. |
 | criticalPodsQuota.create | bool | `true` | Outside `kube-system`, Kubernetes admits pods of `system-node-critical` and `system-cluster-critical` only into a namespace with a ResourceQuota that names the class. Create one for the classes this release uses. |
 | criticalPodsQuota.pods | int | `10000` | The quota's pod count: one agent per node (plus the control plane's replicas), so the ceiling on the cluster's size, not a budget |
 | daemonSetAnnotations | object | `{}` | Annotations of the DaemonSet |

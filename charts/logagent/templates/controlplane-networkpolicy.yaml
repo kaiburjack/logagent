@@ -1,9 +1,7 @@
 {{- if and .Values.controlPlane.enabled .Values.controlPlane.networkPolicy.enabled }}
 # The control plane's ingress: the fan-out from this release's agents only
-# (the token crosses the pod network in the clear), telemetry from
-# metricsFrom and the chart's test pod, and the web interface from nothing:
-# no rule names its port. `kubectl port-forward` reaches it through the
-# kubelet, which is not ingress.
+# (the token crosses the pod network in the clear), and telemetry from
+# metricsFrom and the chart's test pod.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

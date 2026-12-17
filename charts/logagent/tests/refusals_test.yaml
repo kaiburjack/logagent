@@ -91,14 +91,6 @@ tests:
       controlPlane.config.control_plane.agent_config.configmap: other
     asserts:
       - failedTemplate: {errorPattern: "control_plane.agent_config.configmap is set by the chart"}
-  - it: refuses ui settings with the web interface off
-    template: controlplane-configmap.yaml
-    set:
-      controlPlane.enabled: true
-      controlPlane.ui.enabled: false
-      controlPlane.config.control_plane.ui: {}
-    asserts:
-      - failedTemplate: {errorPattern: "remove one"}
   - it: refuses a ServiceMonitor without its Service
     template: servicemonitor.yaml
     set:

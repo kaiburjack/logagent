@@ -17,8 +17,8 @@
  * understand it without a flag day across every node.
  *
  * Two kinds travel today. "Pod" is the node's slice of metadata, described
- * above. "Override" is the routing document an operator has edited in the web
- * interface: one frame carrying the whole thing, sent first on every
+ * above. "Override" is the routing document an operator keeps in a ConfigMap:
+ * one frame carrying the whole thing, sent first on every
  * subscription and again whenever it changes. It is deliberately not
  * incremental -- there is one document, it is small, and a whole-document
  * frame means an agent's rules cannot drift from the ConfigMap's by missing an
@@ -101,32 +101,5 @@ typedef struct {
 
 cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg);
 void      cpserver_free(cpserver *cp);
-
-/* ---------------------------------------------------------- for the page -- */
-
-/* One connected agent, as the web interface shows it. All the strings are
- * borrowed from the subscriber table and are invalid as soon as anything else
- * runs. */
-typedef struct {
-    const char *node;
-    const char *peer;
-    /* The sink names that agent reported, comma-separated, exactly as it sent
-     * them. Empty from an agent that reported none. This is the only thing the
-     * control plane knows about a DaemonSet ConfigMap it never reads, and it
-     * is what lets the page offer a choice of sinks instead of a text box. */
-    const char *sinks;
-    uint64_t    since_ms; /* monotonic, when it subscribed */
-} cpserver_subscriber;
-
-/* Copies up to `cap` of them out, newest slot order, and returns how many were
- * written. */
-uint32_t cpserver_subscribers(const cpserver *cp, cpserver_subscriber *out, uint32_t cap);
-
-/* How many are connected, whether or not they fit in a caller's array. */
-uint32_t cpserver_subscriber_count(const cpserver *cp);
-
-/* The per-subscriber stream buffer's capacity, for callers that must know
- * whether a frame can fit one at all. */
-size_t cpserver_max_stream_bytes(const cpserver *cp);
 
 #endif /* LOGAGENT_CPSERVER_H */

@@ -157,7 +157,6 @@ src/          loop, util, log, metrics, server      the runtime
               k8s, podcache                         pod labels, from a watch
               cpserver, cpclient, cpstore           the control plane's fan-out
               lcstore                               LogConfig resources, compiled
-              cpui                                  the web interface
               sink_stdout, sink_loki, sink_gcp,     the destinations
               sink_es, eswire, httplog,
               sink_otlp, otlpwire, deflate, lz4

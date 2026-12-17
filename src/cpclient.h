@@ -18,7 +18,7 @@
  * the watcher remembers the offset it would have started from.
  *
  * The same stream carries the override document -- routing rules an operator
- * edited in the control plane's web interface. It is not pod metadata and does
+ * keeps in the control plane's ConfigMap. It is not pod metadata and does
  * not go into the cache; it is handed straight to the caller, which is what
  * keeps this file about one job. See config_overlay_parse for what is done
  * with it.
@@ -66,16 +66,6 @@ typedef struct {
      * reaches a running agent at its next connection. A read that fails
      * keeps what was read before, said once. */
     const char *token_file;
-
-    /* The names of this agent's sinks, comma-separated, sent with the
-     * subscription. The control plane cannot know them -- they come from the
-     * DaemonSet's ConfigMap, which it does not read -- and its web interface
-     * needs them to offer a choice of where to route rather than a text box
-     * where a typo is refused silently on every node.
-     *
-     * The subscription request is the only thing an agent ever sends, so it is
-     * where anything an agent has to say has to go. */
-    const char *sinks;
 
     uint32_t max_labels_per_pod;
     const char *keep_first; /* as k8s_config's */
@@ -138,13 +128,6 @@ bool cpclient_ready(const cpclient *cc);
  * a decision and the document it came from leaves behind, and which nobody
  * has said still holds. */
 bool cpclient_documents_in_force(const cpclient *cc);
-
-/* The agent's sinks changed, by a reload: the control plane hears the new
- * names (cpclient_config.sinks) by a new subscription, made at once. The
- * cache and the documents in force stay as they are until its snapshot
- * reconciles them, as on any reconnect. Nothing happens when the names are
- * the ones it has. */
-void cpclient_set_sinks(cpclient *cc, const char *sinks);
 
 /* The names the cache keeps, changed (podcache_keep_first): a new
  * subscription, made at once, has the control plane send every pod again,

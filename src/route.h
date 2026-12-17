@@ -217,7 +217,7 @@ bool expr_names_pod(const expr *e);
 /* Whether it asks about a label of the pod's namespace. */
 bool expr_needs_namespaces(const expr *e);
 
-/* Exactly what was written, for a diagnostic or the web interface. */
+/* Exactly what was written, for a diagnostic. */
 const char *expr_text(const expr *e);
 
 /* True when the rule only looks at things that are fixed for a whole file --
@@ -276,13 +276,8 @@ typedef enum {
     APPLIES_ALWAYS, /* every record will */
 } match_applies;
 
-/* Answers it, and is the only place that answers it.
- *
- * Two callers need this and they must never diverge: the pipeline decides from
- * it whether a file is worth reading at all, and the web interface explains to
- * an operator which rule will win. An explanation that is reasoned out
- * separately from the routing is an explanation that is right until somebody
- * changes one of them.
+/* Answers it, and is the only place that answers it: the pipeline decides
+ * from it whether a file is worth reading at all.
  *
  * The expression is consulted only once the rule is known to be file-scoped.
  * Below that it carries record conditions, and evaluating it against the pod

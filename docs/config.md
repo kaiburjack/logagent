@@ -388,7 +388,7 @@ not match.
 
 Under a control plane, an agent knows what the control plane kept. Its `max_labels_per_pod`
 bounds every agent's. It keeps first the names the agents' configuration reads, from their
-ConfigMap (see [Seeing what is being overridden](#seeing-what-is-being-overridden)), read
+ConfigMap (see [The agents' configuration](#the-agents-configuration)), read
 before it lists pods. Where it cannot read that, it uses its own.
 
 **A deleted pod is remembered for as long as its files are read.** The apiserver may drop a pod
@@ -2904,17 +2904,14 @@ plane to subscribe to at all*. A stale answer beats no answer.
 Set it well above `enrich.kubernetes.resync`, or it replaces replicas a resync was about to
 repair.
 
-## Overrides, and the web interface
+## Overrides
 
 Routes and filters come from the ConfigMap, so redirecting one workload's logs takes a pull
 request, a merge and a rollout. That suits a policy, not three in the morning. So the control
-plane serves a page that pushes **overrides**: routing rules every agent evaluates *before* its
-own table.
+plane sends **overrides**: routing rules every agent evaluates *before* its own table. They live
+in a ConfigMap of their own, which operators edit with kubectl.
 
     control_plane:
-      ui:
-        listen: 0.0.0.0:9552      # empty, or absent, turns the page off entirely
-        hosts: []                 # names it answers to besides localhost and addresses
       overrides:
         configmap: logagent-overrides
         key: overrides.yaml
@@ -2943,23 +2940,19 @@ configured rules. An override sharing a configured rule's number comes just befo
         action: drop
 
 A record an override does not match falls *through* to the rules after it. So an override can only
-redirect what it names, which makes it safe for a web page. A priority means nothing without its
-list, so the page shows the merged order, not the overrides alone. Numbers follow position: a rule
-inserted at the top of the ConfigMap shifts every later number, and an override's place among its
-neighbours moves with them.
+redirect what it names. Numbers follow position: a rule inserted at the top of the ConfigMap
+shifts every later number, and an override's place among its neighbours moves with them.
 
-**No rule may match everything.** An empty match block, which an unfilled form produces, would
-shadow the whole configured table. To match every record, use a pattern (`namespace: "*"`): a
+**No rule may match everything.** An empty match block would shadow the whole configured table. To match every record, use a pattern (`namespace: "*"`): a
 deliberate act, visible as one in the stored document.
 
 **A document that does not apply changes nothing.** An agent keeps its current rules if it cannot
 parse a document, lacks a sink it names, or has no memory to apply it. It counts
 `logagent_overlay_errors_total` once and shows
 `logagent_pushed_document_refused{document="overrides"}` at 1 until it receives one it can apply.
-The page checks a save against the sinks the control plane knows of, if any: from the agents'
-ConfigMap and the connected agents' reports. But a node can run an older configuration, and nobody
-checks a hand-edited ConfigMap. Dropping the active rules instead would ship what somebody
-explicitly asked not to ship.
+Nothing checks the document before the agents receive it, and a node can run an older
+configuration. Dropping the active rules instead would ship what somebody explicitly asked not to
+ship.
 
 **An agent remembers.** It writes the document next to the checkpoint. A node that reboots while
 the control plane is down comes back with the rules it last received. The file is read only with
@@ -3018,7 +3011,7 @@ agent applies the newest of them and logs a warning. It does not do this:
 Whether a replica can read is measured by the override store's reads, which run every `poll`. For
 the LogConfig document, it is measured by the LogConfig watch, which can fail while those reads
 work and is reported separately. The control plane itself takes a restored etcd's state at once,
-for the override ConfigMap and every LogConfig. Saves from the page use the restored versions.
+for the override ConfigMap and every LogConfig.
 
 The limits are 1024 rules and 256 KB. A record is not tested against every override. Each file's
 routing program holds only the rules its pod can meet, found by what they ask for ([what routing
@@ -3026,42 +3019,28 @@ costs](#what-routing-costs)). But every agent builds that program for each file 
 again on every override change. Unlike a reviewed ConfigMap, "add one more override" has no
 natural stopping point.
 
-### Where a change is kept
+### Where overrides are kept
 
 In a ConfigMap. It survives a rolling restart. Both control-plane replicas read it, so they
 converge without talking to each other. `kubectl get cm logagent-overrides -o yaml` shows what the
-fleet is doing even when the control plane is down.
+fleet is doing even when the control plane is down. Change it with kubectl:
 
-A save is a merge patch of that one key, carrying the resourceVersion. Other keys, and a chart's
-labels and annotations, stay as they are. Two operators with the page open get a 409 and a
-message, not a silent overwrite. Each save sends the version its editor was filled from. A save
-naming a version the control plane no longer holds is refused, however old the other change, and
-whether it came from the other replica's page or `kubectl edit`. If the document changes during an
-edit, the line under the editor says so before Save does.
+    kubectl -n logagent create configmap logagent-overrides --from-file=overrides.yaml \
+        --dry-run=client -o yaml | kubectl apply -f -
 
-From a script, through a port-forward to the page:
+The ConfigMap is polled, not watched, since it changes rarely. Each replica reads it every `poll`,
+so for up to that long one replica may still send the previous rules. A ConfigMap that does not
+exist means no overrides.
 
-    curl -X PUT --data-binary @overrides.yaml -H 'If-Match: "48213"' \
-        http://127.0.0.1:9552/api/overrides
-
-The number is `resourceVersion` under `overrides` in `/api/state`, and a save's response carries
-the new one. Without the header a save is unconditional.
-
-The ConfigMap is polled, not watched, since it changes only when someone clicks. `poll` is also
-how long the replica that did *not* take the edit serves the previous rules. A save that arrives
-during a read waits for it, then goes through.
-
-The control plane needs `create` on configmaps in its own namespace, `get`/`patch` on that one
-name, and `$POD_NAMESPACE`. Without the variable it has nowhere to write. It logs this at startup,
-serves the page read-only instead of refusing to start, and sends agents no override document, so
+The control plane needs `get` on that one ConfigMap, and `$POD_NAMESPACE`. Without the variable
+it cannot read the ConfigMap: it logs this at startup and sends agents no override document, so
 they keep theirs. A control plane with no override ConfigMap configured sends the empty document
 instead, which lifts every override. LogConfig resources likewise go unwatched without
 `$POD_NAMESPACE`, leaving the agents' rules alone.
 
-### Seeing what is being overridden
+### The agents' configuration
 
-The control plane reads the DaemonSet's own ConfigMap, so the page can show the configured rules
-around an override, each with its priority:
+The control plane reads the DaemonSet's own ConfigMap:
 
     control_plane:
       agent_config:
@@ -3069,39 +3048,15 @@ around an override, each with its priority:
         key: config.yaml
         poll: 60s
 
-It is only read, never sent to agents; each agent reads it itself. With it, the page refuses a
-sink name found neither in this file nor in the connected agents' reports. It also tells the
-control plane which annotation the agents name their sinks by. A pod with more annotations than
-the control plane keeps keeps that one first, since agents know of a pod only what the control
-plane sends. Changing it makes the control plane list the pods again.
+It is only read, never sent to agents; each agent reads it itself. A LogConfig resource naming a
+sink this file lacks is rejected, with the reason in its status. It also tells the control plane
+which annotation the agents name their sinks by. A pod with more annotations than the control
+plane keeps keeps that one first, since agents know of a pod only what the control plane sends.
+Changing it makes the control plane list the pods again.
 
-Without the block, the page works but says it cannot show the configured order. It checks a sink
-name only against the connected agents' reports, and says so when no agent is connected either. Pods
-then keep first the annotation the control plane's own file names.
-
-### What the page does not do
-
-**It does not authenticate.** Whoever reaches the port can change what the whole cluster collects.
-Only the NetworkPolicy and, in practice, `kubectl port-forward` stand in the way. Where the CNI
-does not enforce NetworkPolicy, nothing does. Leave `ui.listen` unset where changes should only
-come through a reviewed ConfigMap.
-
-**It responds only to localhost and IP addresses, unless told otherwise.** Through a port-forward,
-any web page open on the operator's machine can reach it. With a name of its own that resolves to
-`127.0.0.1`, that page's requests become same-origin with this one (DNS rebinding), and the
-browser would read the state and save overrides for it. Such a request names that page's host. So
-a request whose `Host` is not `localhost` or an IP address gets `403`, counts in
-`logagent_cp_ui_foreign_hosts_total`, and is logged once. A proxy that reaches the page by a name
-of its own lists it in `ui.hosts`. A Service's `.svc.cluster.local` name is refused by default:
-anyone on the operator's network can answer for a name in `.local`.
-
-**Nor to a page elsewhere that sends requests without its own host name.** A browser sends a POST
-to another origin without asking first when its content type is one a form could send. An explain
-walks every pod in the cluster on the control plane's single thread. So `/api/explain` and
-`/api/validate` accept only `Content-Type: application/yaml`, the page's own type, and refuse
-anything else with `415`. Browsers ask about that type first, with an `OPTIONS` this server does
-not answer. No response may be shown inside another site's page, where hidden buttons would turn
-clicks into saves.
+Without the block, the control plane does not check LogConfig sink names; each agent still leaves
+out a resource naming a sink it lacks. Pods then keep first the annotation the control plane's own
+file names.
 
 Watch `logagent_overlay_rules` (what each agent runs), `logagent_overlay_matched_total` (whether
 those rules match anything, not just exist) and `logagent_pushed_document_refused` (nodes running
@@ -3127,7 +3082,7 @@ Routing does the opposite and never waits: an undecidable route rule does not ma
 record falls through to the next rule. The one wait is at startup, before the run's first pod list
 and control-plane documents, for a file only such a rule would deliver from. See "A restart routes
 by labels it can see" under [Pod metadata](#pod-metadata), and "A remembered rule discards
-nothing" under [Overrides](#overrides-and-the-web-interface).
+nothing" under [Overrides](#overrides).
 
 ## LogConfigs: per-application configuration by custom resource
 
@@ -3238,7 +3193,7 @@ platform-wide application rule should beat a team's own.
 `Accepted`, or the reason it is not (an invalid selector or edit rule, a sink no agent has, edit
 rules a record has no room for, a duplicate default, the compiled document at its ceiling). A
 broken resource is skipped; all others stay active. `logagent_cp_logconfigs_rejected` counts the
-rejected, and the web interface lists them with reasons. Writing verdicts needs `patch` on
+rejected. Writing verdicts needs `patch` on
 `logconfigs/status`. `logagent_cp_logconfig_status_writes_total` counts writes,
 `logagent_cp_logconfig_status_errors_total` failures. Failures are logged too, naming the permission
 if it is missing.
@@ -4442,7 +4397,7 @@ one is refused whole, naming the setting:
 So do all of `enrich.kubernetes.*` (`enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `namespaces`, `endpoint`, `ca_file`, `token_file`,
 `insecure`, `plaintext` and the whole `control_plane` block) and every `control_plane.*`
-setting, including `control_plane.ui.listen` and all of `control_plane.overrides`,
+setting, including all of `control_plane.overrides`,
 `control_plane.agent_config` and `control_plane.logconfigs`. The pod-metadata client is built
 once at startup, copies what it needs, and cannot be reconfigured. Without this list, a reload
 would accept such a change and silently ignore it.
@@ -4655,7 +4610,7 @@ the node's own logs. Use it to diagnose, not to run.
 
 `telemetry.listen` serves `/metrics`, `/healthz` and `/readyz`, including the kubelet's probes,
 sixteen connections at a time. A control plane adds `control_plane.listen`, where its agents
-subscribe, and `control_plane.ui.listen`. Each serves one request per connection. It closes a
+subscribe. Each serves one request per connection. It closes a
 connection after ten seconds without progress, or thirty in total. A subscription stays open
 while it drains, and closes when its output has not moved for a minute.
 

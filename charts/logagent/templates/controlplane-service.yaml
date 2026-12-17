@@ -27,10 +27,4 @@ spec:
       port: {{ .Values.controlPlane.ports.telemetry }}
       targetPort: telemetry
       protocol: TCP
-    {{- if .Values.controlPlane.ui.enabled }}
-    - name: web
-      port: {{ .Values.controlPlane.ports.ui }}
-      targetPort: web
-      protocol: TCP
-    {{- end }}
 {{- end }}

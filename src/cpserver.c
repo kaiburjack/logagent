@@ -18,9 +18,6 @@ typedef struct {
     cpserver  *cp;
     http_conn *conn;
     char       node[256];
-    char       peer[64];
-    char       sinks[256];
-    uint64_t   since_ms;
     /* The LogConfig version the agent said it holds, while it is newer than
      * the one this replica sent it; see lc_catch_up(). */
     uint64_t   lc_wants;
@@ -585,29 +582,6 @@ static bool token_ok(cpserver *cp, const http_request *r)
     return diff == 0;
 }
 
-/* Keeps of a reported list only what can name a sink. Anything that holds the
- * token and a pod's address reports what it likes, and the page offers it as
- * a sink and writes it into the override document when it is picked. */
-static void keep_sink_names(char *list)
-{
-    char       *w = list;
-    const char *p = list;
-    while (*p) {
-        const char *comma = strchr(p, ',');
-        size_t      len   = comma ? (size_t)(comma - p) : strlen(p);
-        if (config_sink_name_ok(p, len)) {
-            if (w != list)
-                *w++ = ',';
-            memmove(w, p, len);
-            w += len;
-        }
-        if (!comma)
-            break;
-        p = comma + 1;
-    }
-    *w = '\0';
-}
-
 static http_route_result subscribe(void *ud, const http_request *r, http_conn *c)
 {
     cpserver *cp = ud;
@@ -723,18 +697,8 @@ static http_route_result subscribe(void *ud, const http_request *r, http_conn *c
     s->cp       = cp;
     s->conn     = c;
     s->in_use   = true;
-    s->since_ms = now_mono_ms();
     str_copy(s->node, sizeof(s->node), node);
-    str_copy(s->peer, sizeof(s->peer), r->peer ? r->peer : "");
 
-    /* What sinks this agent has. Reported rather than known: they come from
-     * the DaemonSet's ConfigMap, which the control plane does not read. An
-     * agent that sends nothing usable simply contributes nothing to the
-     * choice the page offers, which is the same as an agent that is not
-     * connected. */
-    s->sinks[0] = '\0';
-    if (r->query && url_query_get(r->query, r->query_len, "sinks", s->sinks, sizeof(s->sinks)))
-        keep_sink_names(s->sinks);
     char held[24];
     s->lc_wants = 0;
     if (r->query && url_query_get(r->query, r->query_len, "logconfig", held, sizeof(held)) &&
@@ -852,35 +816,6 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     http_route_result res = subscribe(ud, r, c);
     scratch_settle(ud);
     return res;
-}
-
-/* ---------------------------------------------------------- for the page -- */
-
-uint32_t cpserver_subscribers(const cpserver *cp, cpserver_subscriber *out, uint32_t cap)
-{
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < cp->sub_cap && n < cap; i++) {
-        const subscriber *s = &cp->subs[i];
-        if (!s->in_use)
-            continue;
-        out[n++] = (cpserver_subscriber){
-            .node     = s->node,
-            .peer     = s->peer,
-            .sinks    = s->sinks,
-            .since_ms = s->since_ms,
-        };
-    }
-    return n;
-}
-
-uint32_t cpserver_subscriber_count(const cpserver *cp)
-{
-    return cp->sub_count;
-}
-
-size_t cpserver_max_stream_bytes(const cpserver *cp)
-{
-    return cp->max_stream_bytes;
 }
 
 /* -------------------------------------------------------------- lifetime -- */

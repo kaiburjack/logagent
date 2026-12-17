@@ -109,20 +109,19 @@ serve the same four queries. When either is unavailable, records still ship with
 path says, and nothing waits or is buffered for it. Only a *filter* on a label waits: "do not
 collect this pod" and "cannot tell yet" differ, and only one is safe to guess.
 
-**A change can be made without a rollout, and cannot be made quietly.** The control plane serves
-a page that pushes routing *overrides*: rules every agent evaluates before its own table.
-Stopping a flood or diverting one workload's logs is then a click, not a pull request and a
-rollout to every node. Three properties keep this safe:
+**A change can be made without a rollout, and cannot be made quietly.** The control plane sends
+routing *overrides*: rules every agent evaluates before its own table. Stopping a flood or
+diverting one workload's logs is then a ConfigMap edit, not a pull request and a rollout to every
+node. Three properties keep this safe:
 
 - An override is looked up first and falls *through* to the ConfigMap when nothing matches, so it
   can only redirect what it names.
 - No rule may match everything, because it would shadow the configured table entirely.
 - An agent that cannot apply a document keeps the rules it already runs.
 
-The overrides are stored in a ConfigMap. So they survive a rolling restart, both control-plane
-replicas agree without talking to each other, and anyone who cannot reach the page can read them
-with kubectl. The page does not authenticate: whoever reaches the port can change what the cluster
-collects. The NetworkPolicy in front of it is the only access control.
+The overrides are stored in a ConfigMap, edited with kubectl. So they survive a rolling restart,
+both control-plane replicas agree without talking to each other, and changing them takes the
+Kubernetes permissions to edit that ConfigMap.
 
 **Credentials are asked for, never assumed.** The Cloud Logging sink gets its access token from
 the GCE metadata server. Its own timer refreshes the token at 80% of its lifetime, so an idle node

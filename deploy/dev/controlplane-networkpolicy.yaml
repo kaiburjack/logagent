@@ -1,5 +1,5 @@
-# The control plane's ingress policy: the only access control in front of an
-# unauthenticated web interface, since there is no TLS on the fan-out either.
+# The control plane's ingress policy: there is no TLS on the fan-out, so this
+# is its access control.
 #
 # THIS FILE IS NOT APPLIED IN THE KIND CLUSTER, and deploy/dev/controlplane.yaml
 # no longer carries it. It is the posture for a cluster whose CNI enforces
@@ -62,12 +62,3 @@ spec:
     # cluster where that is known.
     - ports:
         - {protocol: TCP, port: 9550}
-    # The web interface: nothing in the cluster. Reaching it is authority to
-    # change what every node collects, and no workload here has any business
-    # doing that -- an operator gets to it with `kubectl port-forward`, which
-    # goes through the apiserver and the kubelet rather than over the pod
-    # network, and is therefore not ingress at all.
-    #
-    # So no rule names it. A rule with the port and no `from` would admit
-    # every peer; the way to allow nothing is to leave the port out of every
-    # rule, which is what this does.

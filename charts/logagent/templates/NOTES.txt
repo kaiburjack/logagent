@@ -7,12 +7,6 @@ logagent runs on every node as the DaemonSet {{ include "logagent.fullname" . }}
 {{- end }}
 
 Pod metadata comes from {{ ternary "the control plane, which alone may read pods" "the apiserver, which each agent asks for its own node's pods" .Values.controlPlane.enabled }}.
-{{- if and .Values.controlPlane.enabled .Values.controlPlane.ui.enabled }}
-
-The overrides web interface (unauthenticated: keep it off the pod network):
-
-  kubectl -n {{ include "logagent.namespace" . }} port-forward svc/{{ include "logagent.cpName" . }} {{ .Values.controlPlane.ports.ui }}
-{{- end }}
 {{- $sinks := dig "sinks" list (.Values.config | default dict) }}
 {{- if and (eq (len $sinks) 1) (eq (toString (dig "type" "" (first $sinks))) "stdout") }}
 

@@ -37,7 +37,6 @@ struct cpclient {
 
     char host[256];
     char node[256];
-    char sinks[256];
     char  auth[640];
     bool  have_auth;
     char *token_file;   /* see cpclient_config */
@@ -484,25 +483,20 @@ static void refresh_auth(cpclient *cc)
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms)
 {
-    /* Both escaped. A node name is a DNS subdomain and would survive as it
-     * is, but a sink name is whatever the ConfigMap called it -- nothing
-     * checks it against a character set -- and one containing a space would
-     * not corrupt the query string, it would corrupt the request line. */
-    char node_q[sizeof(cc->node) * 3], sinks_q[sizeof(cc->sinks) * 3];
+    /* Escaped: a node name is a DNS subdomain, but nothing here checks it. */
+    char node_q[sizeof(cc->node) * 3];
     if (!url_escape_query(node_q, sizeof(node_q), cc->node))
         str_copy(node_q, sizeof(node_q), "");
-    if (!url_escape_query(sinks_q, sizeof(sinks_q), cc->sinks))
-        str_copy(sinks_q, sizeof(sinks_q), "");
 
     /* And the LogConfig version it holds: a replica whose own has not got
      * that far yet sends the document again once it has (cpserver.c,
      * lc_catch_up). */
     char path[2048];
     if (cc->logconfig.held)
-        snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s&logconfig=%llu", node_q,
-                 sinks_q, (unsigned long long)cc->logconfig.held);
+        snprintf(path, sizeof(path), "/v1/subscribe?node=%s&logconfig=%llu", node_q,
+                 (unsigned long long)cc->logconfig.held);
     else
-        snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s", node_q, sinks_q);
+        snprintf(path, sizeof(path), "/v1/subscribe?node=%s", node_q);
 
     http_header hdrs[2];
     size_t      nh  = 0;
@@ -587,18 +581,6 @@ static void subscribe_again(cpclient *cc)
     cc->state            = CP_START;
 }
 
-void cpclient_set_sinks(cpclient *cc, const char *sinks)
-{
-    if (!sinks)
-        sinks = "";
-    if (strcmp(cc->sinks, sinks) == 0)
-        return;
-    str_copy(cc->sinks, sizeof(cc->sinks), sinks);
-    log_info("control plane: this agent's sinks are now \"%s\"; subscribing again to say so",
-             cc->sinks);
-    subscribe_again(cc);
-}
-
 int cpclient_keep_first(cpclient *cc, const char *key)
 {
     int changed = podcache_keep_first(cc->cache, key);
@@ -658,8 +640,6 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
      * for not installed, which it can for a moment while it is. */
     cc->logconfig.unstamped_waits = true;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
-    if (cfg->sinks)
-        str_copy(cc->sinks, sizeof(cc->sinks), cfg->sinks);
     arena_init(&cc->events, 16 * 1024);
 
     if (cfg->token && *cfg->token) {

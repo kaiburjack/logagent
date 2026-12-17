@@ -1,4 +1,4 @@
-# The control plane, with the web interface, LogConfigs and a fleet-sized
+# The control plane, with LogConfigs and a fleet-sized
 # subscription.
 controlPlane:
   enabled: true
