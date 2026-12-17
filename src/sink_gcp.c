@@ -2825,6 +2825,26 @@ static void grpc_done(void *ud, const grpc_response *r)
     schedule_retry(gs, now, r->retry_after_ms, grpc_response_reason(r, reason, sizeof(reason)));
 }
 
+/* A batch that only a token can send: logged once, and from here what the
+ * sink waits for (gcp_waits). */
+static void hold_for_token(gcp_sink *gs)
+{
+    if (gs->waiting_for_token)
+        return;
+    const char *why = gcemeta_error(gs->meta);
+    log_warn("sink %s: holding %u record(s) until there is an access token%s%s", gs->base.name,
+             gs->rec_count, why ? ": " : "", why ? why : "");
+    gs->waiting_for_token = true;
+}
+
+static void token_arrived(gcp_sink *gs)
+{
+    if (!gs->waiting_for_token)
+        return;
+    log_info("sink %s: an access token arrived; resuming", gs->base.name);
+    gs->waiting_for_token = false;
+}
+
 static bool gcp_tick(sink *s, uint64_t now_ms)
 {
     gcp_sink *gs   = (gcp_sink *)s;
@@ -2850,8 +2870,12 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         if (now_ms < gs->next_try_ms) {
             want_wake(&wake, gs->next_try_ms - now_ms);
         } else if (!token) {
+            /* The backoff is over and only a token can send the batch: it
+             * waits for the token now, not for the failure before. */
+            hold_for_token(gs);
             want_wake(&wake, GCP_TOKEN_WAIT_MS);
         } else {
+            token_arrived(gs);
             send_batch(gs, token);
             return false;
         }
@@ -2904,20 +2928,12 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
      * dropping it is what turns "the metadata server is down" into
      * backpressure instead of data loss. */
     if (!token || !project_of(gs)) {
-        if (!gs->waiting_for_token) {
-            const char *why = gcemeta_error(gs->meta);
-            log_warn("sink %s: holding %u record(s) until there is an access token%s%s", s->name,
-                     gs->rec_count, why ? ": " : "", why ? why : "");
-            gs->waiting_for_token = true;
-        }
+        hold_for_token(gs);
         want_wake(&wake, GCP_TOKEN_WAIT_MS);
         arm_timer(gs, wake);
         return false;
     }
-    if (gs->waiting_for_token) {
-        log_info("sink %s: an access token arrived; resuming", s->name);
-        gs->waiting_for_token = false;
-    }
+    token_arrived(gs);
 
     if (!encode_batch(gs)) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name, gs->rec_count);

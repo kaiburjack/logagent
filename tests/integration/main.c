@@ -32365,6 +32365,49 @@ WAITS_CASE(scenario_wait_otlp_auth, WAITS_OTLP, 401, "auth", "server")
 WAITS_CASE(scenario_wait_gcp_no_token, WAITS_GCP_NO_TOKEN, 200, "token", "auth")
 #undef WAITS_CASE
 
+/* A batch refused for its credentials, when no new token can be had: once
+ * its backoff is over, only a token can send it again. The time from then is
+ * the token's, which is what the metadata server is not giving, and no longer
+ * the refusal's; and the wait for it is logged as the other wait for a token
+ * is. */
+static void scenario_gcp_a_refused_batch_waits_for_a_new_token(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 401);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    project: p\n");
+    env_start_config(&e);
+
+    /* A token first; then the metadata server gives none. */
+    CHECK(it_stub_wait_requests(&g.meta, 1, 10000));
+    it_sleep_ms(300);
+    it_stub_respond(&g.meta, 500);
+    write_lines(log, 5, "refused for its credentials");
+    CHECK(it_stub_wait_requests(&g.api, 1, 10000));
+
+    bool counted = it_wait_metric(
+        e.port, "logagent_sink_wait_ms_total{sink=\"gcp\",cause=\"token\"}", 1500, 20000);
+    CHECK(counted);
+    unsigned long long auth_then = 0, auth_now = 0;
+    CHECK(it_metric(e.port, "logagent_sink_wait_ms_total{sink=\"gcp\",cause=\"auth\"}",
+                    &auth_then));
+    it_sleep_ms(1500);
+    CHECK(it_metric(e.port, "logagent_sink_wait_ms_total{sink=\"gcp\",cause=\"auth\"}",
+                    &auth_now));
+    CHECK_U64(auth_now, auth_then);
+    CHECK(agent_logged(&e, "until there is an access token", 2000));
+    CHECK_U64(it_stub_requests(&g.api), 1); /* nothing goes without a token */
+    if (!counted)
+        show_agent_log(&e);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* Documents Elasticsearch refuses for a privilege while it takes others are
  * held, and go again beside whatever follows: no attempt is failing, and no
  * backoff is waited out. What they wait for is a role, and the sink's time
@@ -38222,6 +38265,8 @@ int main(int argc, char **argv)
              scenario_wait_es_documents_held_for_a_privilege);
     test_run("wait: otlp refusing the credentials", scenario_wait_otlp_auth);
     test_run("wait: cloud logging without a token", scenario_wait_gcp_no_token);
+    test_run("wait: cloud logging refused, then without a token",
+             scenario_gcp_a_refused_batch_waits_for_a_new_token);
     test_run("wait: for an answer, counted once", scenario_wait_for_an_answer_is_counted_once);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
