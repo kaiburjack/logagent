@@ -181,13 +181,10 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
                                              size_t key_len, bool plain, const char *val,
                                              size_t val_len, uint64_t bit)
 {
-    if (out->key_bloom & bit)
-        for (uint32_t i = 0; i < out->field_count; i++)
-            if (out->fields[i].key_len == key_len &&
-                memcmp(out->fields[i].key, key, key_len) == 0) {
-                out->lift_incomplete = true;
-                return false;
-            }
+    if (parsed_line_has_key(out, key, key_len, bit)) {
+        out->lift_incomplete = true;
+        return false;
+    }
 
     if (val_len > cfg->max_field_bytes) {
         /* Cut on a code-point boundary and mark it, as the JSON path does. */

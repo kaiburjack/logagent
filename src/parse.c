@@ -11,7 +11,7 @@ void parse_config_defaults(json_parse_config *cfg)
 
     static const char *const SEV[]  = { "level", "severity", "lvl" };
     /* "t" is Grafana's and go-kit's logfmt time key. */
-static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
+    static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
     static const char *const MSG[]  = { "msg", "message", "log" };
 
     for (size_t i = 0; i < _Countof(SEV); i++)
@@ -407,15 +407,9 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             /* One field per name, the first; a sink with keyed fields would
              * reject the batch over a repeat. The bloom bit gates the scan,
              * as in text.c. */
-            if (out->key_bloom & bit) {
-                bool repeat = false;
-                for (uint32_t d = 0; d < out->field_count && !repeat; d++)
-                    repeat = out->fields[d].key_len == key_len &&
-                             memcmp(out->fields[d].key, key, key_len) == 0;
-                if (repeat) {
-                    out->lift_incomplete = true;
-                    continue;
-                }
+            if (parsed_line_has_key(out, key, key_len, bit)) {
+                out->lift_incomplete = true;
+                continue;
             }
             out->key_bloom |= bit;
 

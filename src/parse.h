@@ -188,6 +188,21 @@ static inline void parsed_line_reset(parsed_line *out)
     memset(out, 0, offsetof(parsed_line, fields));
 }
 
+/* Returns whether out already has a field named key. bit is the key's
+ * key_bloom_bit(). Most keys are new and their bit is not set, so they cost
+ * one test instead of a scan of the fields. */
+[[gnu::always_inline]] static inline bool parsed_line_has_key(const parsed_line *out,
+                                                              const char *key, size_t key_len,
+                                                              uint64_t bit)
+{
+    bool repeat = false;
+    if (out->key_bloom & bit)
+        for (uint32_t i = 0; i < out->field_count && !repeat; i++)
+            repeat = out->fields[i].key_len == key_len &&
+                     memcmp(out->fields[i].key, key, key_len) == 0;
+    return repeat;
+}
+
 void parse_config_defaults(json_parse_config *cfg);
 void parse_config_index(json_parse_config *cfg);
 
