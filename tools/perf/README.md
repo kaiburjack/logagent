@@ -12,7 +12,7 @@ list, request bodies, build products -- goes to `data/`, which git ignores.
 - `cgprof.sh <unstripped bin> <tag>` -- the same with `--dump-instr=yes` and
   self cost per function, by address (`instr.py`).
 - `cgset.sh <bin> <tag>`, `cgtable.sh [bin]` -- the production-shaped runs, and
-  the two tables in `scripts/allocdrill.sh`'s header.
+  the two tables under "allocdrill" below.
 - `cgsinks.sh <bin> <tag> [sinks] [formats]` -- SHAPE=gke to Loki,
   Elasticsearch and OTLP for both corpora; PROFILE=1 adds self cost per
   function.
@@ -111,8 +111,14 @@ compare them only with each other.
 - `killdrill.py` -- the agent killed, stopped and restarted at random while
   containers write, rotate and restart, with OUTAGE=1 the destination
   refusing for stretches too; every line written must arrive, and nothing
-  else. Settings in its header; `SECS=300 PODS=8 RATE=400 OUTAGE=1` is the
-  long run.
+  else. Settings, with defaults: BIN (build/logagent), SECS (120), PODS (4),
+  RATE (lines a second per container, 200), ROTATE (lines between rotations,
+  1500), RESTART (rotations between restarts, 3), KILL_MIN_MS (300),
+  KILL_MAX_MS (4000), DOWN_MAX_MS (1500), TERM_PCT (share of stops by
+  SIGTERM, 15), OUTAGE (0), MULTILINE (stack traces, 0), OVERLAP (share of
+  stops where the next agent starts at once, 0), DRAIN (120), SEED, PORT
+  (19996), TELEMETRY (127.0.0.1:19995), DIR. `SECS=300 PODS=8 RATE=400
+  OUTAGE=1` is the long run.
 
 ## live/ -- the dev fleet (workstation)
 
@@ -165,15 +171,83 @@ included. `data/coverage/`: `summary.txt` per file, `uncovered.txt`
 test ran, `lcov/` one export per binary, `html/`. Run is not checked:
 `drills/mutate*` are for what the tests assert.
 
-## comments-only.py -- an edit that changes only comments (workstation)
+## allocdrill
 
-`tools/perf/comments-only.py [--base REV] [FILE...]` -- compares each file
-with the file at `REV` (default `HEAD`; files: every changed `.c`/`.h` under
-`src/` and `tests/`) and exits 1 on any change outside comments: C by tokens,
-Python by syntax tree with docstrings blanked, other files by their lines
-without `#` and Helm comments. It also refuses new lines over 100 columns and
-trailing whitespace, and prints the comment lines before and after.
+`scripts/allocdrill.sh` writes a fixed corpus before the agent starts, and the
+agent runs until it has read all of it, so two runs process the same bytes.
+Runs repeat to about 1% on CPU and 0.5% on RSS; `memdrill.sh` writes for a
+fixed time and varies more than most effects.
+
+```sh
+scripts/devpod.sh run "sh scripts/allocdrill.sh"
+scripts/devpod.sh run "PROF='valgrind --tool=dhat --dhat-out-file=/tmp/dhat.json' sh scripts/allocdrill.sh"
+scripts/devpod.sh run "PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out' sh scripts/allocdrill.sh"
+```
+
+Judge a change by callgrind's whole-program instruction total, not by seconds:
+the dev cluster beside the drill moves CPU time by several percent. Set BIN
+for a variant build, and build it with `CFLAGS='-O3 -g'` when per-function
+numbers matter, since LTO merges functions.
+
+Measure the shipped binary too (`make static-arm64 &&
+BIN=./build/arm64/logagent sh scripts/allocdrill.sh`). It links musl, whose
+`memchr`, `memcmp` and `strlen` are plain C and whose `memmove` copies a byte
+at a time when source and destination are aligned differently. About a tenth
+of the instructions run in the C library, so a cost there may not show in the
+glibc build. That is why the hot paths use `mem_find` and `mem_eq`. The static
+binary is stripped; for function names build a second one with `make
+static-arm64 BUILD=build-muslg RELEASE_OPT='-O3 -g -flto=thin'
+CROSS_LDFLAGS='-static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none'` and
+add `--dump-instr=yes`.
+
+Settings: FORMAT (json, spring), SINK (loki, gcp, es, otlp), COMPRESSION=none
+for es and otlp, EXTRA (lines added to the sink's YAML), LINES, SHAPE=gke (the
+parse and redact settings of `deploy/gke/agent.yaml`: JSON lifting, automatic
+text format, multi-line detection, thirteen keys and five shapes to mask),
+TLS=1 (with SINK=gcp, over TLS as in production).
+
+Recorded results: the agent makes 1.0 allocations per line, 99.6% of them in
+`record_new` (one block of 133 bytes on average per line). The allocator is
+about 6% of the instructions, about 405 per allocate-and-free pair, so a
+record pool would save under 3% and does not change CPU seconds or RSS; there
+is none. On the JSON corpus, JSON parsing is about 21% of the instructions,
+snappy 7%, lifting fields 6%, `memcpy` 5%, the arena 3% and `memchr` 3%.
+
+Per 400,000 lines to Cloud Logging, static binary, millions of instructions:
+
+|               | bare | SHAPE=gke | SHAPE=gke TLS=1 |
+|---------------|-----:|----------:|----------------:|
+| FORMAT=json   | 2120 |      2564 |            4009 |
+| FORMAT=spring | 2024 |      3006 |            4742 |
+
+TLS is a third of the last column, nearly all of it AES-GCM, so only fewer
+bytes reduce it. Masking is a tenth of it for JSON and a sixth for Spring Boot
+lines. The last column repeats to about 1%, the first to 0.1%.
+
+Bare pipeline per sink, per 400,000 lines, static binary, millions of
+instructions (gzip is a third of the Elasticsearch figure and a seventh of the
+OTLP one):
+
+|               | loki |  gcp | otlp |   es |
+|---------------|-----:|-----:|-----:|-----:|
+| FORMAT=json   | 1827 | 2120 | 2145 | 2692 |
+| FORMAT=spring | 1689 | 2024 | 2243 | 2843 |
+
+The drill reads a backlog, hundreds of lines from one file at a time. On a
+running node a line often is the only one in its read pass and comes from
+another file than the line before; it then costs about a third more.
+`trickledrill.sh` measures that case.
 
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.
+
+`inline-short-copy.patch` copies up to sixteen bytes inline in `buf_append`
+instead of calling `memcpy`. It waits on a measurement on a real x86-64 node:
+musl's x86-64 `memcpy` is a call plus a `rep movs` even for a few bytes, and
+the encoders append a few bytes at a time. In arm64 instruction counts
+(callgrind, static musl, allocdrill, 400,000 JSON lines, 2026-11-29) it
+changed Cloud Logging over TLS by -1.0%, Elasticsearch by +0.46%, Loki by
++0.17% and OTLP by -0.09%, because musl's arm64 `memcpy` is already good
+assembly. Apply it with
+`git apply tools/perf/experiments/inline-short-copy.patch`.

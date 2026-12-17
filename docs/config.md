@@ -4237,7 +4237,7 @@ dashboard. Two clock reads take 29 ns, and a line around 270 ns. Reading the
 counter register directly takes a few nanoseconds, still one per cent, and
 needs inline assembly for two architectures. callgrind already has that
 detail: deterministic, per function, and free because it does not run in
-production. `scripts/allocdrill.sh` documents the recipe.
+production. The recipe is under "allocdrill" in `tools/perf/README.md`.
 
 ### When the loop did not come round
 

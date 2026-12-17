@@ -6,11 +6,39 @@ The tree is C2y. `deploy/dev/toolchain/Containerfile` builds every compiler that
 source, each at a pinned commit:
 
 - LLVM's main clang builds, tests and analyses it, and cross-compiles the release binaries.
-- GCC's master runs its analyzer over it.
+- GCC runs its analyzer over it, at the pin described below.
 - cppcheck's main reads it.
 
 That image is the development builder and the build stage of both `Containerfile`s. So there is
 no other minimum toolchain to keep in step: moving the pins moves the minimum.
+
+### The toolchain image
+
+Build it and load it into the kind node:
+
+```sh
+podman build -f deploy/dev/toolchain/Containerfile \
+    -t localhost/logagent-toolchain:2026-12-14 deploy/dev/toolchain
+podman save --format docker-archive localhost/logagent-toolchain:2026-12-14 \
+    | podman exec -i <kind node> ctr -n k8s.io images import -
+```
+
+The tag is the date of the pins. `deploy/dev/builder.yaml` and both `Containerfile`s name the same
+tag, and `scripts/check-version-sync.sh` checks that they and the commands above agree. CI builds
+the same file and publishes it as `ghcr.io/<owner>/logagent-toolchain:<tree>`, where `<tree>` is
+the git tree hash of `deploy/dev/toolchain`, so any change there makes a new image.
+
+Each tool is pinned to a commit, so two builds of the file are the same build. To move forward,
+put the branch heads in the Containerfile and change the date in the tag. The base images are
+pinned by digest: a moved tag would miss the cache of every stage built on it, LLVM included.
+
+GCC is the exception. It is there only for its analyzer, and it stays at the newest commit whose
+analyzer is silent on `deploy/dev/toolchain/analyzer-probe.c`. That file holds two idioms the
+tree is full of: an owned pointer stored in an array that hangs off a struct, and a copy of the
+caller's string. From r17-6214 (13 November 2026) on, master reports a leak in `probe_store` and
+an uninitialized read in `probe_copy`, and neither is one. The image's last step compiles the
+probe, so a pin with a wrong analyzer fails the image build. To try a candidate:
+`gcc -std=c2y -fanalyzer -Werror -c -o /dev/null analyzer-probe.c`.
 
 Mbed TLS is vendored in `third_party/` and built at C11, the standard upstream writes against. It
 is the TLS and X.509 library, plus the cryptography library under it in `tf-psa-crypto/`. The
@@ -134,13 +162,27 @@ scripts/metrics-doc.py --check    # what the Lint workflow and tools/perf/lint.s
 `--check` fails when:
 
 - `docs/metrics.md` differs from what the source says;
+- a counter's name does not end in `_total`, or another name does;
+- a name is registered with more than one type, help text or set of labels;
 - a metric is on no panel of the dashboards under `charts/logagent/files/dashboards`;
 - a dashboard, the alert rules or the documentation name a metric, label or label value that the
-  source does not have;
+  source does not have (a name followed by `*` must start one);
 - a counter is read without `rate()` or `increase()`, or a gauge with one;
-- the families no longer fit the registry.
+- a query groups, joins or names a legend by a label that its series do not have;
+- a query does not filter by the dashboard's Node variable (the control plane's own families,
+  which are not per node, excepted);
+- a sum of `logagent_sink_dropped_total` over its reasons includes `shutdown`, whose records are
+  read again at the next start;
+- two panels with the same title in two dashboards use different queries;
+- a counter that the agent counts before the first scrape is read through `rate()`;
+- a loss series that appears with its first count is summed without its starting value;
+- a total over the time range is drawn as a line, or not queried at the end of the range;
+- a panel filters some of its lines by Level, App or Container, but not all;
+- a word in *emphasis* in a panel description names no panel, row, variable or line;
+- a panel that draws several lines hides its legend;
+- the families no longer fit the registry (`METRICS_MAX_FAMILIES` in `src/metrics.c`).
 
-The script's header lists its other dashboard checks. `sh tools/perf/rules-test.sh` has promtool
+`sh tools/perf/rules-test.sh` has promtool
 parse every dashboard query. `tools/perf/live/dashboard-live.py` runs them against the development
 cluster's Prometheus.
 
