@@ -155,13 +155,9 @@ typedef struct {
     buf fixup_key;
     buf fixup_val;
 
-    /* The request as sent: compressed into `packed` while encoding, or whole
-     * in `body`. Kept for retries, which resend the same bytes. */
-    buf        body;
-    buf        packed;
-    size_t     raw_len;  /* the request's length uncompressed */
-    buf_recent exported; /* the wire's length in the last exports */
-    buf_recent raw_recent; /* raw_len in the last exports */
+    /* The request as sent: compressed into wire.packed while encoding, or
+     * whole in wire.body. Kept for retries, which resend the same bytes. */
+    sink_wire wire;
     /* gzip, lz4 (OTLP/HTTP only, enforced by config) or none. */
     sink_compression codec;
     size_t           piece; /* see OTLP_PIECE_LZ4 */
@@ -632,27 +628,27 @@ static bool piece_close(otlp_sink *os, buf *w, size_t start, size_t room)
     }
     otlp_group_head_write(w->p + start, os->scope.p, os->scope.len, os->resource.p,
                           os->resource.len, records);
-    os->raw_len += head + records;
-    return os->codec == SINK_COMPRESS_LZ4    ? lz4_stream_take(os->lz, &os->packed) == 0
-           : os->codec == SINK_COMPRESS_GZIP ? gzip_stream_take(os->gz, &os->packed) == 0
+    os->wire.raw_len += head + records;
+    return os->codec == SINK_COMPRESS_LZ4    ? lz4_stream_take(os->lz, &os->wire.packed) == 0
+           : os->codec == SINK_COMPRESS_GZIP ? gzip_stream_take(os->gz, &os->wire.packed) == 0
                                              : true;
 }
 
 /* Compressed once here, not in send_batch: retries resend the same bytes. */
 static bool encode_batch(otlp_sink *os)
 {
-    buf_reset(&os->body);
-    buf_reset(&os->packed);
-    os->raw_len = 0;
+    buf_reset(&os->wire.body);
+    buf_reset(&os->wire.packed);
+    os->wire.raw_len = 0;
     /* The estimate sizes how much of its match table a compressor clears. */
     size_t hint = (size_t)os->est_bytes;
-    buf   *w    = &os->body;
+    buf   *w    = &os->wire.body;
     if (os->codec == SINK_COMPRESS_LZ4) {
-        if (lz4_stream_begin(os->lz, &os->packed, hint) != 0)
+        if (lz4_stream_begin(os->lz, &os->wire.packed, hint) != 0)
             return false;
         w = lz4_stream_room(os->lz);
     } else if (os->codec == SINK_COMPRESS_GZIP) {
-        if (gzip_stream_begin(os->gz, &os->packed, hint) != 0)
+        if (gzip_stream_begin(os->gz, &os->wire.packed, hint) != 0)
             return false;
         w = gzip_stream_room(os->gz);
     }
@@ -693,13 +689,13 @@ static bool encode_batch(otlp_sink *os)
     }
 
     if (os->est_bytes) {
-        uint64_t fit = (uint64_t)os->raw_len * 1024 / os->est_bytes;
+        uint64_t fit = (uint64_t)os->wire.raw_len * 1024 / os->est_bytes;
         os->fit      = fit < 64 ? 64 : fit > 1024 ? 1024 : (uint32_t)fit;
     }
     if (os->codec == SINK_COMPRESS_NONE)
         return true;
-    return os->codec == SINK_COMPRESS_LZ4 ? lz4_stream_end(os->lz, &os->packed) == 0
-                                          : gzip_stream_end(os->gz, &os->packed) == 0;
+    return os->codec == SINK_COMPRESS_LZ4 ? lz4_stream_end(os->lz, &os->wire.packed) == 0
+                                          : gzip_stream_end(os->gz, &os->wire.packed) == 0;
 }
 
 /* ----------------------------------------------------------------- batch -- */
@@ -779,8 +775,8 @@ static void batch_release(otlp_sink *os)
     os->group_count  = 0;
     os->groups_full  = false;
     os->est_full     = false;
-    buf_reset(&os->body);
-    buf_reset(&os->packed);
+    buf_reset(&os->wire.body);
+    buf_reset(&os->wire.packed);
 }
 
 /* ------------------------------------------------------------------ send -- */
@@ -797,9 +793,9 @@ static const char *codec_said(sink_compression c)
 static void send_batch(otlp_sink *os)
 {
     netsink_sending(&os->ns);
-    bool        packed   = os->codec != SINK_COMPRESS_NONE;
-    const char *wire     = packed ? os->packed.p : os->body.p;
-    size_t      wire_len = packed ? os->packed.len : os->body.len;
+    const buf  *out      = sink_wire_out(&os->wire, os->codec);
+    const char *wire     = out->p;
+    size_t      wire_len = out->len;
     log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->ns.base.name,
               os->ns.rec_count, os->group_count, wire_len, codec_said(os->codec));
     if (os->use_grpc) {
@@ -811,7 +807,7 @@ static void send_batch(otlp_sink *os)
     size_t      nh = 0;
 
     hdrs[nh++] = (http_header){ "Content-Type", "application/x-protobuf" };
-    if (packed)
+    if (os->codec != SINK_COMPRESS_NONE)
         hdrs[nh++] = (http_header){ "Content-Encoding",
                                     os->codec == SINK_COMPRESS_LZ4 ? "lz4" : "gzip" };
     for (uint32_t i = 0; i < os->header_count; i++)
@@ -915,23 +911,12 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     cuts_settled(os);
     sink_ceiling_taken(&os->ceiling, os->ns.base.name, now_ms);
     metric_inc(os->m_exports);
-    metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
+    metric_add(os->m_bytes, sink_wire_out(&os->wire, os->codec)->len);
     netsink_recovered(&os->ns, os->ns.rec_count);
 
-    /* Measured before batch_release resets the buffer. Keep twice the room
-     * recent exports needed (buffers grow by doubling), plus the stream's
-     * slack when compressed, or the buffer is remade every export. */
-    bool   packed   = os->codec != SINK_COMPRESS_NONE;
-    size_t most     = buf_recent_most(&os->exported, packed ? os->packed.len : os->body.len);
-    size_t raw_most = buf_recent_most(&os->raw_recent, os->raw_len);
-    if (os->codec == SINK_COMPRESS_GZIP)
-        most += gzip_stream_slack(raw_most);
-    else if (os->codec == SINK_COMPRESS_LZ4)
-        most += lz4_stream_slack(raw_most);
-    size_t keep = 2 * most;
-
+    /* Before batch_release, which empties the buffers. */
+    sink_wire_trim(&os->wire, os->codec);
     batch_release(os);
-    buf_shrink(packed ? &os->packed : &os->body, keep);
 
     netsink_idle(&os->ns);
     os->ns.auth_complained = false;
@@ -973,8 +958,8 @@ static bool batch_halved(otlp_sink *os, const char *why)
     os->group_count  = 0;
     os->groups_full  = false;
     os->est_full     = false;
-    buf_reset(&os->body);
-    buf_reset(&os->packed);
+    buf_reset(&os->wire.body);
+    buf_reset(&os->wire.packed);
     netsink_idle(&os->ns);
     netsink_arm(&os->ns, 1);
     return true;
@@ -1183,12 +1168,9 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     }
 
     if (os->ns.rec_count == 0) {
-        if (netsink_rested(&os->ns, now_ms, os->body.cap || os->packed.cap)) {
-            netsink_returned(&os->ns, os->body.cap + os->packed.cap + gzip_rest(os->gz) +
-                                          lz4_rest(os->lz));
-            buf_free(&os->body);
-            buf_free(&os->packed);
-        }
+        if (netsink_rested(&os->ns, now_ms, os->wire.body.cap || os->wire.packed.cap))
+            netsink_returned(&os->ns,
+                             sink_wire_free(&os->wire) + gzip_rest(os->gz) + lz4_rest(os->lz));
         return false;
     }
     if (!netsink_due(&os->ns, now_ms,
@@ -1241,8 +1223,7 @@ static void otlp_free(otlp_sink *os)
     buf_free(&os->resource);
     buf_free(&os->fixup_key);
     buf_free(&os->fixup_val);
-    buf_free(&os->body);
-    buf_free(&os->packed);
+    sink_wire_free(&os->wire);
     free(os);
 }
 

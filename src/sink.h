@@ -282,6 +282,40 @@ bool sink_ceiling_climb(sink_ceiling *c, uint64_t target, uint64_t now_ms);
  * Returns whether it climbed. */
 bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms);
 
+/* The buffers a request goes out from. The request is written uncompressed
+ * into body, or compressed into packed. raw_len is its uncompressed length.
+ * sent and raw_recent hold the wire length and raw_len of the last requests.
+ * The transport borrows the buffer while the request is in flight. */
+typedef struct {
+    buf        body;
+    buf        packed;
+    size_t     raw_len;
+    buf_recent sent;
+    buf_recent raw_recent;
+} sink_wire;
+
+/* Returns the buffer a request goes out from: packed when `codec`
+ * compresses, body when it does not. */
+static inline buf *sink_wire_out(sink_wire *w, sink_compression codec)
+{
+    return codec != SINK_COMPRESS_NONE ? &w->packed : &w->body;
+}
+
+/* Empties both buffers after a request was delivered and returns memory from
+ * the buffer it went out from. That buffer keeps twice the most that the last
+ * four requests needed (buf_recent), because a buffer grows by doubling to the
+ * first power of two that holds what it is asked for. A compressed request
+ * also asks for the room its stream needs past the output (gzip_stream_slack,
+ * lz4_stream_slack). Without that slack the buffer is freed after every
+ * request and made again for the next. A large batch, such as a backlog after
+ * an outage, is forgotten a few requests later instead of pinning its memory.
+ * Call this only once the transport has given the buffer back, never on a
+ * retry path, because a retry sends the buffer again. */
+void sink_wire_trim(sink_wire *w, sink_compression codec);
+
+/* Frees both buffers and returns the capacity they held, in bytes. */
+size_t sink_wire_free(sink_wire *w);
+
 /* Transfers the caller's reference into the sink's queue. Returns false when
  * the queue is full, leaving the caller's reference untouched. */
 bool sink_submit(sink *s, record *r);

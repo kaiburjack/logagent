@@ -126,16 +126,13 @@ typedef struct {
     bool        held_for_privilege;
     bool        privilege_said;
 
-    /* The request: NDJSON in `body`, or with gzip compressed into `packed`
-     * straight from the compressor's window, never held whole uncompressed.
-     * http borrows it in flight; a retry re-encodes rather than resends. */
-    buf        body;
-    buf        packed;
-    size_t     raw_len;    /* the request's length uncompressed */
-    buf_recent sent;       /* the wire's length in the last requests */
-    buf_recent raw_recent; /* raw_len in the last requests */
-    bool       gzip;
-    gzip_ctx  *gz; /* the process's: see gzip_shared() */
+    /* The request: NDJSON in wire.body, or with gzip compressed into
+     * wire.packed straight from the compressor's window, never held whole
+     * uncompressed. http borrows it in flight; a retry re-encodes rather than
+     * resends. */
+    sink_wire wire;
+    bool      gzip;
+    gzip_ctx *gz; /* the process's: see gzip_shared() */
 
     /* A document over ES_MAX_DOC is re-encoded with `cut_len` bytes of its
      * message (fit_document()); `msg_enc` is the last message's encoded size.
@@ -699,13 +696,13 @@ static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
  * re-encodes rather than resending. */
 static bool encode_batch(es_sink *es)
 {
-    buf_reset(&es->body);
-    buf_reset(&es->packed);
-    es->raw_len = 0;
+    buf_reset(&es->wire.body);
+    buf_reset(&es->wire.packed);
+    es->wire.raw_len = 0;
     /* The expected size (records plus an action line each) sizes how much of
      * the compressor's match table is cleared and used. */
     if (es->gzip &&
-        gzip_stream_begin(es->gz, &es->packed,
+        gzip_stream_begin(es->gz, &es->wire.packed,
                           (size_t)es->ns.rec_bytes + (size_t)es->ns.rec_count * 128) != 0)
         return encode_gave_up(es, 0, 0);
 
@@ -714,15 +711,15 @@ static bool encode_batch(es_sink *es)
     for (uint32_t i = 0; i < es->ns.rec_count; i++) {
         /* Room is judged on the encoded body, as escaping can turn one byte
          * into six. What does not fit stays held and leads the next request. */
-        if (written &&
-            (es->raw_len >= es->ceiling.bytes || (es->enc_limit && written >= es->enc_limit))) {
+        if (written && (es->wire.raw_len >= es->ceiling.bytes ||
+                        (es->enc_limit && written >= es->enc_limit))) {
             carry_from = i;
             break;
         }
 
         /* With gzip, a document is encoded into the compressor's window and
          * handed over only once it is known to fit; that cannot be undone. */
-        buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->body;
+        buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->wire.body;
         size_t before = b->len;
         if (encode_entry(es, b, es->ns.recs[i]) != 0)
             return encode_gave_up(es, written, i);
@@ -746,9 +743,9 @@ static bool encode_batch(es_sink *es)
             record_release(es->ns.recs[i]);
             continue;
         }
-        if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
+        if (es->gzip && gzip_stream_take(es->gz, &es->wire.packed) != 0)
             return encode_gave_up(es, written, i);
-        es->raw_len += len;
+        es->wire.raw_len += len;
         es->fcut[written] = es->doc_cuts < UINT8_MAX ? (uint8_t)es->doc_cuts : UINT8_MAX;
         uint64_t bit = 1ULL << (written % 64);
         if (len < was)
@@ -758,7 +755,7 @@ static bool encode_batch(es_sink *es)
         es->faults[written] = es->faults[i];
         es->ns.recs[written++] = es->ns.recs[i];
     }
-    if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
+    if (es->gzip && gzip_stream_end(es->gz, &es->wire.packed) != 0)
         return encode_gave_up(es, written, carry_from);
 
     netsink_carry(&es->ns, written, carry_from, es->faults);
@@ -777,8 +774,8 @@ static void batch_release(es_sink *es)
     es->ns.rec_bytes       = 0;
     es->id.src             = nullptr;
     es->held_for_privilege = false;
-    buf_reset(&es->body);
-    buf_reset(&es->packed);
+    buf_reset(&es->wire.body);
+    buf_reset(&es->wire.packed);
 }
 
 /* Settles the encoded prefix and moves the carry up to lead the next request.
@@ -811,8 +808,8 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     es->enc_count = 0;
     es->enc_limit = 0;
     es->id.src    = nullptr;
-    buf_reset(&es->body);
-    buf_reset(&es->packed);
+    buf_reset(&es->wire.body);
+    buf_reset(&es->wire.packed);
 }
 
 /* ------------------------------------------------------------------ send -- */
@@ -830,8 +827,8 @@ static void send_batch(es_sink *es)
     if (es->have_auth)
         hdrs[nh++] = (http_header){ "Authorization", es->auth };
 
-    const char *wire     = es->gzip ? es->packed.p : es->body.p;
-    size_t      wire_len = es->gzip ? es->packed.len : es->body.len;
+    const char *wire     = es->gzip ? es->wire.packed.p : es->wire.body.p;
+    size_t      wire_len = es->gzip ? es->wire.packed.len : es->wire.body.len;
 
     netsink_sending(&es->ns);
     log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->ns.base.name, es->enc_count,
@@ -931,7 +928,7 @@ static void es_done(void *ud, const http_response *r)
             es->privilege_said = false;
 
         metric_inc(es->m_bulks);
-        metric_add(es->m_bytes, es->gzip ? es->packed.len : es->body.len);
+        metric_add(es->m_bytes, es->gzip ? es->wire.packed.len : es->wire.body.len);
         if (out.accepted)
             sink_count_sent(&es->ns.base, out.accepted);
         if (out.dropped) {
@@ -990,21 +987,12 @@ static void es_done(void *ud, const http_response *r)
                   (unsigned long long)(now - es->ns.sent_at));
         netsink_recovered(&es->ns, out.accepted);
 
-        /* Keep room for recent requests (buf_recent), measured before
-         * batch_settled() resets the buffer, plus gzip_stream_slack() when
-         * compressing, doubled since buffers grow by doubling; return the
-         * rest. Only here: http has released the body. */
-        size_t most     = buf_recent_most(&es->sent, es->gzip ? es->packed.len : es->body.len);
-        size_t raw_most = buf_recent_most(&es->raw_recent, es->raw_len);
-        if (es->gzip)
-            most += gzip_stream_slack(raw_most);
+        /* Before batch_settled, which empties the buffers. http has given
+         * the body back before calling this. */
+        sink_wire_trim(&es->wire, es->gzip ? SINK_COMPRESS_GZIP : SINK_COMPRESS_NONE);
 
         /* Releasing records acknowledges them, so the checkpoint moves. */
         batch_settled(es, nullptr);
-
-        buf_reset(&es->body);
-        buf_reset(&es->packed);
-        buf_shrink(es->gzip ? &es->packed : &es->body, 2 * most);
 
         netsink_idle(&es->ns);
         return;
@@ -1038,7 +1026,7 @@ static void es_done(void *ud, const http_response *r)
      * in requests of half as many, and sink_ceiling remembers the size. Only a
      * document refused alone is too large itself. */
     if (r->ok && r->status == 413 && es->enc_count > 1) {
-        size_t was = es->raw_len;
+        size_t was = es->wire.raw_len;
         sink_ceiling_refused(&es->ceiling, was, now);
         es->enc_limit = es->enc_count / 2;
         metric_inc(es->ns.base.m.split);
@@ -1105,11 +1093,8 @@ static bool es_tick(sink *s, uint64_t now_ms)
         take_more(es, now_ms);
 
         if (es->ns.rec_count == 0) {
-            if (netsink_rested(&es->ns, now_ms, es->body.cap || es->packed.cap)) {
-                netsink_returned(&es->ns, es->body.cap + es->packed.cap + gzip_rest(es->gz));
-                buf_free(&es->body);
-                buf_free(&es->packed);
-            }
+            if (netsink_rested(&es->ns, now_ms, es->wire.body.cap || es->wire.packed.cap))
+                netsink_returned(&es->ns, sink_wire_free(&es->wire) + gzip_rest(es->gz));
             return false;
         }
         if (!netsink_due(&es->ns, now_ms, false, UINT64_MAX))
@@ -1159,8 +1144,7 @@ static void es_free(es_sink *es)
     free(es->api_key_file);
     for (uint32_t i = 0; i < es->label_field_count; i++)
         free(es->label_fields[i]);
-    buf_free(&es->body);
-    buf_free(&es->packed);
+    sink_wire_free(&es->wire);
     buf_free(&es->id_memo);
     buf_free(&es->fixed);
     free(es);

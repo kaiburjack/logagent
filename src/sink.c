@@ -11,7 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "deflate.h"
 #include "log.h"
+#include "lz4.h"
 #include "util.h"
 
 static metric *series(const char *family_name, metric_kind kind, const char *help,
@@ -894,6 +896,28 @@ void netsink_recovered(const netsink *ns, uint32_t count)
     if (ns->attempt)
         log_info("sink %s: recovered after %u attempt(s), %u %s %s", ns->base.name, ns->attempt,
                  count, ns->kind->items, ns->kind->taken);
+}
+
+void sink_wire_trim(sink_wire *w, sink_compression codec)
+{
+    buf   *out  = sink_wire_out(w, codec);
+    size_t most = buf_recent_most(&w->sent, out->len);
+    size_t raw  = buf_recent_most(&w->raw_recent, w->raw_len);
+    if (codec == SINK_COMPRESS_GZIP)
+        most += gzip_stream_slack(raw);
+    else if (codec == SINK_COMPRESS_LZ4)
+        most += lz4_stream_slack(raw);
+    buf_reset(&w->body);
+    buf_reset(&w->packed);
+    buf_shrink(out, 2 * most);
+}
+
+size_t sink_wire_free(sink_wire *w)
+{
+    size_t held = w->body.cap + w->packed.cap;
+    buf_free(&w->body);
+    buf_free(&w->packed);
+    return held;
 }
 
 void netsink_carry(netsink *ns, uint32_t kept, uint32_t from, uint8_t *beside)
