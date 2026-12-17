@@ -1,12 +1,12 @@
 # Design
 
-One process, one thread, one `epoll` loop. inotify, timers, signals, the metrics listener and
-every sink socket hang off it.
+One process and one `epoll` loop, on one thread. inotify, timers, signals, the metrics listener
+and every sink socket run on it. A second thread only looks up host names (see below).
 
-Regular files are the exception: a file with unread bytes is *always* readable, so tailing
-cannot be driven by readiness without spinning. The tailer is instead a **work function** the
-loop calls once per iteration with a byte budget; it reads round-robin across files and says
-whether more is pending. One chatty container cannot starve the others, or the sockets.
+Regular files are the exception. A file with unread bytes is *always* readable, so readiness
+cannot drive tailing without spinning. Instead, the tailer is a **work function**: the loop calls
+it once per iteration with a byte budget. It reads round-robin across files and reports whether
+more is pending. One chatty container cannot starve the others or the sockets.
 
 ```
 watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> http ──> conn ──> TLS
@@ -34,114 +34,114 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   └─ filter   include/exclude, before a descriptor is ever opened
 ```
 
-A few things are worth understanding before changing anything:
+Understand these rules before you change anything:
 
-**Files are identified by (device, inode), never by path.** A path is reused by every rotation;
-an inode is not. When the kubelet renames `0.log` aside and creates a new one, the old inode
-keeps draining through the fd we already hold — even after it is unlinked — while the new inode
-becomes a separate source. Rotated names (`0.log.20260821-120000`, `*.gz`) are opened by name
-only for what a position says they still owe: a rotation that was not read to its end when the
-agent stopped, and the kubelet's compressed copy of one (`*.gz`), which it makes of the previous
-rotation at each rotation before deleting the plain file. A copy that was read keeps a mark
-among the positions while it is on the node, so a start can take a copy no entry names for what
-it is: one written while the agent was down, read from its first byte. A copy is decompressed
-into an unlinked file beside the positions and read from there.
+**Files are identified by (device, inode), never by path.** Rotation reuses paths, not inodes.
+When the kubelet renames `0.log` aside and creates a new one, the agent keeps reading the old
+inode through the descriptor it holds, even after unlink. The new inode is a separate source.
 
-**A container's files go out in the order they were written.** Over its life, a container
-writes one `N.log` per instance and that instance's rotations, and a destination that keys
-streams on the workload sees them all as one stream. A file is not read until the one its
-container wrote before it has been read to its end and every record of it acknowledged. That way,
-what an earlier instance still owed after an outage is not overtaken by the next instance's
-first lines, which in Loki would leave the backlog refused as too far behind.
+The agent opens rotated names (`0.log.20260821-120000`, `*.gz`) only for what a position says is
+still unread: a rotation not read to its end when the agent stopped, or the kubelet's `*.gz` copy
+of one. At each rotation, the kubelet compresses the previous rotation and deletes the plain file.
+A copy that was read keeps a mark among the positions while it is on the node. So at startup, a
+copy that no entry names was written while the agent was down, and is read from its first byte.
+A copy is decompressed into an unlinked file beside the positions and read from there.
+
+**A container's files go out in the order they were written.** A container writes one `N.log` per
+instance, plus that instance's rotations. A destination that keys streams on the workload sees
+them all as one stream. A file is read only after the container's previous file is read to its
+end and all its records are acknowledged. Otherwise, after an outage, the next instance's first
+lines would overtake the old backlog, and Loki would refuse the backlog as too far behind.
 
 **At-least-once is enforced by an in-flight ring per file.** Records leave a file in increasing
-offset order but are acknowledged out of order, because one record can go to two sinks that
-drain at different speeds. Each record takes a ring slot; the *safe offset* — the only thing
-ever written to the position file — is the end of the longest fully acknowledged prefix. A
-restart replays from the last byte every sink confirmed: it can duplicate, it cannot lose.
+offset order but are acknowledged out of order, because one record can go to two sinks with
+different speeds. Each record takes a ring slot. The *safe offset* is the end of the longest fully
+acknowledged prefix. It is the only thing written to the position file. A restart replays from the
+last byte every sink confirmed: it can duplicate, never lose.
 
-**Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full,
-the pipeline refuses the record; the tailer stops mid-file and leaves the read offset alone.
-The kubelet's own log files become the buffer, which is the one buffer on the node that is
-already sized, already rotated, and not our memory.
+**Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full, the
+pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
+log files become the buffer: already sized, already rotated, and not the agent's memory.
 
-**Lines held in a multiline group are safe.** They are consumed from the file before being
-emitted, which looks like a hole in the rule above — it is not. A group's bytes always sit
-*after* the end offset of every record that has been acknowledged, so the safe offset can never
-advance past them. A crash re-reads the group from its first line.
+**Lines held in a multiline group are safe.** They are read from the file before they are
+emitted. But a group's bytes always sit *after* the end offset of every acknowledged record, so
+the safe offset cannot pass them. After a crash, the agent re-reads the group from its first line.
 
 **The network never blocks, and never buffers without a bound.** A sink hands its batch to a
-non-blocking connection and is told "not now" until epoll says otherwise; a TLS handshake that
-needs to read in the middle of a write suspends itself rather than spinning. Failed batches are
-retried indefinitely with backoff, which is only safe *because* of the rule above: the queue
-fills, the pipeline refuses, the tailer stops, and the data waits on disk rather than in memory.
-The one call that blocks is `getaddrinfo`, and it is made on a thread of its own: a connection
-whose name is being looked up is connecting, against its connect timeout, while the loop goes on,
-and every connection to one name waits on the one lookup. A node that comes up before the
-cluster's DNS answers costs ten seconds a name, and on the loop that was ten seconds of nothing
-read, nothing sent and no probe answered. Answers are cached for a minute, failures for ten
-seconds -- a resolver that is down is the lookup that takes longest, and a sink reconnecting on
-its backoff must not pay it on every attempt. Where the thread cannot run the lookup is made on
-the loop, and `logagent_dns_block_ms_total` measures what that costs. An answer keeps every address it gives, and a connection goes
-through them: one refused at an address goes straight on to the next, one that times out sends
-the next attempt to the next, and the address last connected to is tried first. `localhost` is
-`::1` and then `127.0.0.1` wherever IPv6 is configured, and a server bound to `0.0.0.0` refuses
-the first.
+non-blocking connection and gets "not now" until epoll reports it ready. A TLS handshake that must
+read during a write suspends itself instead of spinning. Failed batches are retried indefinitely
+with backoff. That is safe only *because* of backpressure: the data waits on disk, not in
+memory.
 
-A connection is kept between requests, and the agent is the side that ends it: one that has
-carried nothing for a sink's `idle_timeout` -- 30 seconds unless set, and shorter when an
-HTTP/1.1 server's `Keep-Alive` header says it keeps connections for less -- is closed by the
-agent, an HTTP/2 session with a GOAWAY first. Servers and the load balancers in front of them
-close idle connections on their own schedules, and a close of theirs can cross a request on the
-wire; closing first, below the usual schedules, keeps that from happening. A request in flight
-is quiet only while the server works on it, and TCP keepalive probes the connection from 30
-seconds of quiet, 10 seconds apart, so that a NAT or a load balancer that forgets quiet
-connections does not forget it, and one whose other end is gone is dropped within a minute. A
-request that loses a kept connection before any of an answer anyway -- a server whose idle
-timeout is shorter than the agent's and unannounced -- goes again at once on a new one, counted
-as nothing; any other loss is the destination's, retried with backoff.
+The only blocking call, `getaddrinfo`, runs on a thread of its own. Meanwhile its connection is
+connecting, against its connect timeout, and the loop goes on. All connections to one name share
+one lookup. Before the cluster's DNS responds, a lookup takes ten seconds per name. On the loop,
+that would mean ten seconds with nothing read, nothing sent and no probe answered. Answers are
+cached for a minute and failures for ten seconds, so a down resolver does not delay every
+reconnect on a sink's backoff. Where the thread cannot run, lookups run on the loop, and
+`logagent_dns_block_ms_total` measures the cost.
 
-**Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
-WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster
-where one watcher per node is one too many, from a control plane that watches the whole cluster
-once and streams each node its own slice. It is the same binary in both roles, and the agent
-cannot tell the two apart: they fill the same cache and answer the same four questions. When
-either is unavailable the records still ship, carrying what the file's path said; nothing waits
-and nothing is buffered on its behalf. The one place that does wait is a *filter* that asks about a label,
-because "do not collect this pod" and "we cannot tell yet" are different answers and only one of
-them is safe to guess.
+A connection tries every address of an answer. Refused at one, it goes straight to the next.
+After a timeout, the next attempt goes to the next address. The address last connected to is tried
+first. Wherever IPv6 is configured, `localhost` is `::1` and then `127.0.0.1`, and a server bound
+to `0.0.0.0` refuses the first.
+
+The agent keeps connections between requests and closes them itself. It closes a connection idle
+for the sink's `idle_timeout`: 30 seconds unless set, and shorter if an HTTP/1.1 server's
+`Keep-Alive` header announces less. An HTTP/2 session gets a GOAWAY first. Servers and load
+balancers close idle connections on their own schedules, and such a close can cross a request on
+the wire. Closing first, below their schedules, prevents that.
+
+A request in flight is quiet only while the server works on it. TCP keepalive probes a connection
+after 30 seconds of quiet, 10 seconds apart. So a NAT or load balancer does not forget the
+connection, and one whose other end is gone is dropped within a minute.
+
+A kept connection can still close before any of the response arrives, when the server's idle
+timeout is shorter than the agent's and unannounced. The request then goes again at once on a new
+connection and is not counted as a failure. Any other loss is the destination's, retried with
+backoff.
+
+**Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a WATCH
+against the apiserver: one connection per node, not a poll per pod. Where one watcher per node is
+too many, a control plane watches the whole cluster once and streams each node its own slice.
+Both roles are the same binary, and the agent cannot tell them apart: they fill the same cache and
+serve the same four queries. When either is unavailable, records still ship with what the file's
+path says, and nothing waits or is buffered for it. Only a *filter* on a label waits: "do not
+collect this pod" and "cannot tell yet" differ, and only one is safe to guess.
 
 **A change can be made without a rollout, and cannot be made quietly.** The control plane serves
-a page that pushes routing *overrides* — rules every agent evaluates before its own table — so
-that stopping a flood or diverting one workload's logs is a click rather than a pull request and
-a rollout across every node. Three properties keep that from being a foot-gun: an override is
-looked up first and falls *through* to the ConfigMap when nothing matches, so it can only
-redirect what it names; no rule may match everything, because such a rule would shadow the
-configured table entirely; and a document an agent cannot apply leaves the rules it is already
-running alone rather than dropping them. It is stored in a ConfigMap, which is what makes it
-survive a rolling restart, keep both control-plane replicas agreeing without either talking to
-the other, and remain readable with kubectl by somebody who cannot reach the page at all. The
-page itself does not authenticate: reaching the port is authority to change what the cluster
-collects, and the NetworkPolicy in front of it is the whole of the access control.
+a page that pushes routing *overrides*: rules every agent evaluates before its own table.
+Stopping a flood or diverting one workload's logs is then a click, not a pull request and a
+rollout to every node. Three properties keep this safe:
+
+- An override is looked up first and falls *through* to the ConfigMap when nothing matches, so it
+  can only redirect what it names.
+- No rule may match everything, because it would shadow the configured table entirely.
+- An agent that cannot apply a document keeps the rules it already runs.
+
+The overrides are stored in a ConfigMap. So they survive a rolling restart, both control-plane
+replicas agree without talking to each other, and anyone who cannot reach the page can read them
+with kubectl. The page does not authenticate: whoever reaches the port can change what the cluster
+collects. The NetworkPolicy in front of it is the only access control.
 
 **Credentials are asked for, never assumed.** The Cloud Logging sink gets its access token from
-the GCE metadata server and refreshes it at 80% of its lifetime — driven by its own timer, so an
-idle node does not wake up an hour later with expired credentials. While there is no token it
-holds its records instead of dropping them: a cluster where Workload Identity is not set up yet
-backs up, and says so, rather than losing data quietly. Every entry carries an `insertId` built
-from the node, the file's inode and the record's byte offset, so a record replayed after a
-restart is deduplicated by the server rather than billed twice.
+the GCE metadata server. Its own timer refreshes the token at 80% of its lifetime, so an idle node
+does not wake up an hour later with expired credentials. Without a token, the sink holds its
+records instead of dropping them: a cluster without Workload Identity set up yet backs up and logs
+it, but loses nothing. Every entry carries an `insertId` built from the node, the file's inode and
+the record's byte offset. So the server deduplicates a record replayed after a restart instead of
+billing it twice.
 
-**"I don't know yet" is a real answer.** A filter that asks about a pod label cannot be
-evaluated before the apiserver watch has seen that pod. Rather than guess, the watcher defers
-the file and records the offset it *would* have started from, so waiting costs nothing: the
-file still begins in the right place whenever the answer arrives. Routing makes the opposite
-choice and never waits — see [config.md](config.md#metadata-that-is-not-known-yet).
+**"I don't know yet" is a real answer.** A filter on a pod label cannot be evaluated before the
+apiserver watch has seen the pod. The watcher does not guess: it defers the file and records the
+offset it *would* have started from. Waiting costs nothing, because the file still starts in the
+right place once the answer arrives. Routing does the opposite and never waits; see
+[config.md](config.md#metadata-that-is-not-known-yet).
 
-**Once it runs, it can do only what it needs.** The agent applies Landlock and a seccomp filter
-to itself after startup, when everything it opens up front is open and every listener is bound.
-After that it can read the pods directory, write only beside its position file, re-read its
-configuration, secrets and trust anchors, and nothing else. It cannot execute anything, start a
-process or thread, bind or listen, or use a handful of kernel interfaces it has no use for. When
-the agent starts opening something new at run time, the policy in `src/sandbox.c` has to grow
-with it — see [config.md](config.md#sandbox).
+**Once it runs, it can do only what it needs.** After startup, with everything it opens up front
+open and every listener bound, the agent applies Landlock and a seccomp filter to itself. From
+then on it can read the pods directory, write beside its position file, and re-read its
+configuration, secrets and trust anchors. Nothing else. It cannot execute anything, start a
+process or thread, bind or listen, or use a handful of kernel interfaces it does not need. When
+the agent starts opening something new at run time, the policy in `src/sandbox.c` must grow with
+it; see [config.md](config.md#sandbox).

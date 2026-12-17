@@ -2,18 +2,21 @@
 
 ## Building
 
-The tree is C2y, and every compiler that reads it is built from source at a pinned commit by
-`deploy/dev/toolchain/Containerfile`: LLVM's main clang builds and tests it, analyses it and
-cross-compiles the release binaries; GCC's master runs its analyzer over it; cppcheck's main
-reads it. That image is the development builder and the build stage of both `Containerfile`s,
-so there is no other floor to keep in step; moving the pins is how the floor moves.
+The tree is C2y. `deploy/dev/toolchain/Containerfile` builds every compiler that reads it from
+source, each at a pinned commit:
 
-Mbed TLS is vendored in `third_party/` and built at C11, the standard upstream writes against:
-the TLS and X.509 library, and under `tf-psa-crypto/` the cryptography library it sits on. The
+- LLVM's main clang builds, tests and analyses it, and cross-compiles the release binaries.
+- GCC's master runs its analyzer over it.
+- cppcheck's main reads it.
+
+That image is the development builder and the build stage of both `Containerfile`s. So there is
+no other minimum toolchain to keep in step: moving the pins moves the minimum.
+
+Mbed TLS is vendored in `third_party/` and built at C11, the standard upstream writes against. It
+is the TLS and X.509 library, plus the cryptography library under it in `tf-psa-crypto/`. The
 Makefile builds both from `third_party/logagent_mbedtls_config.h` and
-`third_party/logagent_crypto_config.h` — each written as a diff against upstream's own
-defaults, so upgrading means replacing the tree and nothing else, which
-`scripts/vendor-mbedtls.sh` does from a release tarball.
+`third_party/logagent_crypto_config.h`. Each header is a diff against upstream's own defaults, so
+an upgrade only replaces the tree. `scripts/vendor-mbedtls.sh` does that from a release tarball.
 
 ```sh
 make                 # build/logagent
@@ -25,24 +28,24 @@ make static          # stripped static musl binaries for amd64 and arm64, cross-
 make TLS=0           # no TLS: https:// urls are refused rather than downgraded
 ```
 
-A `TSAN=1` build starts where the kernel places the process in a part of the address space
-ThreadSanitizer has room for. Where it does not -- with `vm.mmap_rnd_bits` at 32, Ubuntu's
-setting on amd64, most of the time -- ThreadSanitizer starts the program again with address
-randomization off, and the default seccomp profile of a container refuses the `personality()`
-call that does it: the run ends with "unable to disable ASLR". GitHub's runners are such
-kernels under such a container, so CI does not run the two suites under it;
-`tools/perf/verify.sh` does, in the development builder.
+A `TSAN=1` build needs the kernel to place the process where ThreadSanitizer has room in the address
+space. When it does not, ThreadSanitizer restarts the program with address randomization off. With
+`vm.mmap_rnd_bits` at 32, Ubuntu's setting on amd64, that happens most of the time. A container's
+default seccomp profile refuses the `personality()` call for that, and the run ends with "unable to
+disable ASLR". GitHub's runners are such kernels in such a container, so CI does not run the unit
+and integration suites under ThreadSanitizer. `tools/perf/verify.sh` does, in the development
+builder.
 
 `make static` cross-compiles both architectures with the toolchain image's clang against each
-target's Alpine sysroot, so it runs where that image runs: `scripts/devpod.sh run make static`
-in the development builder, or `podman build` with `Containerfile`, which does the same and
-puts the result in an empty image.
+target's Alpine sysroot. So it runs where that image runs: `scripts/devpod.sh run make static` in
+the development builder, or `podman build` with `Containerfile`, which does the same and puts the
+result in an empty image.
 
 ## Developing without a Linux machine
 
-This is Linux-only code, which is inconvenient when the workstation is not. `scripts/devpod.sh`
-stands up a [kind](https://kind.sigs.k8s.io) cluster on podman with a builder pod and a
-disposable Loki in it, and compiles there:
+The code is Linux-only. On another workstation, `scripts/devpod.sh` creates a
+[kind](https://kind.sigs.k8s.io) cluster on podman with a builder pod and a disposable Loki, and
+compiles there:
 
 ```sh
 scripts/devpod.sh up             # cluster + builder + Loki, idempotent
@@ -51,11 +54,11 @@ scripts/devpod.sh check          # unit, integration, smoke, loki/es/otel/tls-ch
 scripts/devpod.sh down
 ```
 
-The checkout is bind-mounted the whole way down — workstation, VM, kind node, pod — so there is
-no copy step and `build/` lands in the working tree as if it had been built natively.
+The checkout is bind-mounted all the way down (workstation, VM, kind node, pod), so there is no
+copy step. `build/` lands in the working tree as if built natively.
 
-Two of those checks need a real server rather than a stub, because what they test is exactly
-what a stub would get wrong in the same way the agent does:
+Two of those checks need a real server, not a stub. A stub would get exactly what they test wrong
+in the same way the agent does:
 
 ```sh
 scripts/devpod.sh run scripts/loki-check.sh   # push, then query it back
@@ -64,10 +67,10 @@ scripts/devpod.sh run scripts/tls-check.sh    # verify, fail to verify, and skip
 
 ## Against a real application
 
-The checks above use logs this project wrote, which is a good way to keep believing your own
-assumptions. `deploy/dev/` also holds a stock Spring Boot application — generated by Spring
-Initializr, with no logging configuration at all — the agent as a DaemonSet reading the
-kubelet's own files, and a Prometheus that discovers it by annotation:
+The checks above use logs this project wrote, which tends to confirm its own assumptions.
+`deploy/dev/` also holds a stock Spring Boot application (generated by Spring Initializr, with no
+logging configuration), the agent as a DaemonSet reading the kubelet's own files, and a
+Prometheus that discovers it by annotation:
 
 ```sh
 podman build -t localhost/logdemo:dev deploy/dev/springapp
@@ -79,9 +82,9 @@ kubectl apply -f deploy/dev/prometheus.yaml
 scripts/devpod.sh run scripts/springboot-check.sh
 ```
 
-`springboot-check.sh` asserts on what comes back out of Loki: that the logs arrived with their
-labels, that reading began at byte zero, and that a Java stack trace arrives as the single event
-it is — attached to the line that reported it, `Caused by:` and all.
+`springboot-check.sh` checks what comes back out of Loki: the logs arrived with their labels,
+reading began at byte zero, and a Java stack trace arrives as one event. That event is attached to
+the line that reported it, `Caused by:` and all.
 
 ```sh
 kubectl -n monitoring port-forward svc/prometheus 9090:9090   # http://localhost:9090/targets
@@ -89,21 +92,20 @@ kubectl -n logagent-dev logs -f ds/logagent                   # the debug narrat
 ```
 
 `loki-check.sh` proves the protobuf field numbers, the snappy framing and the label syntax by
-reading the logs back out of Loki. `tls-check.sh` proves the handshake against the apiserver —
-including that a certificate which should *not* verify is refused, since a TLS client that
-cannot fail is not a TLS client.
+reading the logs back out of Loki. `tls-check.sh` proves the handshake against the apiserver. It
+also proves that a certificate which should *not* verify is refused: a TLS client that cannot fail
+is not a TLS client.
 
-`scripts/repro.sh` runs one agent against a synthetic tree and prints its log, for when a
-scenario fails and you want to see why.
+`scripts/repro.sh` runs one agent against a synthetic tree and prints its log. Use it to see why a
+scenario fails.
 
 ## Loading the agents
 
-The Spring Boot application logs when it is called, and `deploy/dev/loadgen` calls it; that is
-the realistic load, and an expensive one, since an application spends far more on a request than
-on the line it writes about it. To see what the agents do with many lines, and little else
-happening on their nodes, there is `deploy/dev/loggen`: one small program that writes the same
-lines at a rate it is given, and a Deployment that runs it out of the working tree, as the
-agents are run.
+`deploy/dev/loadgen` calls the Spring Boot application, which logs each call. That load is
+realistic but expensive: an application spends far more on a request than on its log line. To see
+what the agents do with many lines and little else on their nodes, use `deploy/dev/loggen`. It is
+a small program that writes the same lines at a given rate, plus a Deployment that runs it from
+the working tree, like the agents.
 
 ```sh
 scripts/devpod.sh run make                             # build/loggen, beside the agent
@@ -115,27 +117,32 @@ kubectl -n demo scale deploy/loggen --replicas=0       # quiet again
 ```
 
 `FORMAT` is `spring`, `json` or `logfmt`. Every line ends in its number, `seq`, counted from 1 by
-each pod, so what arrived can be held against what was written; and once a minute a pod writes
-how many lines it wrote and the processor time that took. `loggen.yaml` says how to put every
-replica on one node, and `loggen.c` what else can be set.
+each pod, so you can compare what arrived with what was written. Once a minute, each pod writes how
+many lines it wrote and the processor time that took. `loggen.yaml` shows how to put every replica
+on one node, and `loggen.c` lists the other settings.
 
 ## A new metric
 
-A metric is registered where it is counted, with `metrics_define` and the text a scrape shows
-for it. Three things then have to agree with the source, and one script holds them to it:
+Register a metric where it is counted, with `metrics_define` and the help text a scrape shows for
+it. Three things must then agree with the source, and one script checks them:
 
 ```sh
 scripts/metrics-doc.py            # writes docs/metrics.md from the registrations
 scripts/metrics-doc.py --check    # what the Lint workflow and tools/perf/lint.sh run
 ```
 
-`--check` fails when `docs/metrics.md` is not what the source says, when a metric is on no
-panel of the dashboards under `charts/logagent/files/dashboards`, when a dashboard, the alert
-rules or the documentation name a metric, a label or a label's value the source does not have,
-when a counter is read without `rate()` or `increase()` or a gauge with one, and when the
-families no longer fit the registry; the script's header lists the rest of what it holds a
-dashboard to. `sh tools/perf/rules-test.sh` has promtool read every dashboard query, and
-`tools/perf/live/dashboard-live.py` asks them of the development cluster's Prometheus.
+`--check` fails when:
+
+- `docs/metrics.md` differs from what the source says;
+- a metric is on no panel of the dashboards under `charts/logagent/files/dashboards`;
+- a dashboard, the alert rules or the documentation name a metric, label or label value that the
+  source does not have;
+- a counter is read without `rate()` or `increase()`, or a gauge with one;
+- the families no longer fit the registry.
+
+The script's header lists its other dashboard checks. `sh tools/perf/rules-test.sh` has promtool
+parse every dashboard query. `tools/perf/live/dashboard-live.py` runs them against the development
+cluster's Prometheus.
 
 ## Layout
 
@@ -161,8 +168,8 @@ tests/        unit/         one suite per module
               integration/  the real binary against real files, plus stub servers
               fuzz/         the parsers under a fuzzer, with a regression corpus
               cbmc/         bounded proofs of a few functions, for every input up to a size
-docs/         config.md, design.md, development.md, and metrics.md, which
-              scripts/metrics-doc.py writes from the source
+docs/         config.md, design.md, development.md, repository-setup.md, and
+              metrics.md, which scripts/metrics-doc.py writes from the source
 deploy/       dev/          the kind cluster, the builder and its toolchain image, the
                             agent and control plane, Loki, Elasticsearch, Prometheus,
                             Grafana, an OTel collector, and workloads to read the logs of
@@ -172,11 +179,12 @@ scripts/      devpod.sh, the end-to-end checks (*-check.sh), the drills (*drill.
 tools/perf/   benches, callgrind helpers, drills and profiling, see its README
 ```
 
-`make` and `make static` build our own sources warning-free under the Makefile's `WARNINGS`,
-`-Wall -Wextra -Wconversion` and more besides, and `make analyze` keeps them clean under GCC's
-analyzer, clang's analyzer, clang-tidy and cppcheck. The vendored mbedTLS is built with its own, gentler set: turning a
-third-party library's style choices into build errors just means patching it on every upgrade.
+`make` and `make static` build the project's own sources without warnings under the Makefile's
+`WARNINGS`: `-Wall -Wextra -Wconversion` and more. `make analyze` keeps them clean under GCC's
+analyzer, clang's analyzer, clang-tidy and cppcheck. The vendored mbedTLS builds with its own,
+gentler set. Turning a third-party library's style choices into build errors would mean patching
+it at every upgrade.
 
-The editor may report every system header as missing: this is Linux-only code (`epoll`,
-`inotify`, `signalfd`), so `.clangd` suppresses diagnostics when the editor host has no Linux
-headers. The compilers are the authority.
+The editor may report every system header as missing. The code is Linux-only (`epoll`, `inotify`,
+`signalfd`), so `.clangd` suppresses diagnostics when the editor host has no Linux headers. The
+compilers are the authority.
