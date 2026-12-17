@@ -2378,14 +2378,14 @@ static void stub_serve(it_stub *s, int lfd)
 
             if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/configmaps")) {
                 /* `stored` holds the escaped document, in which each byte
-                 * can take six. `payload` adds room for the object around
-                 * it. */
-                static char payload[2 * 1024 * 1024 + 1024];
+                 * can take six. */
                 static char stored[2 * 1024 * 1024];
                 size_t      have = stub_read_file(s, "configmap", stored, sizeof(stored));
                 unsigned long rv = stub_read_u64(s, "cmrv");
 
                 if (strcmp(req.method, "GET") == 0) {
+                    /* Room for the object around `stored`. */
+                    static char payload[2 * 1024 * 1024 + 1024];
                     if (!have) {
                         n = snprintf(resp, sizeof(resp),
                                      "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
