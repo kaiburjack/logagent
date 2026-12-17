@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "cp_query.h"
 #include "deflate.h"
 #include "metrics.h"
 #include "mono.h"

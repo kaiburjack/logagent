@@ -42,22 +42,9 @@ void        checkpoint_count_failure(checkpoint *cp, int err);
 int checkpoint_lock_open(const char *path);
 int checkpoint_lock_try(int fd);
 
-/* Offset recorded for this inode at this path; not a skip mark. The path
- * matters because a freed inode number goes to the next new file; the birth
- * time (path_birth_ns, 0 matches anything) covers one at the same path. */
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                       const char *path, uint64_t *out_offset);
-
 /* Whether the entry was recorded with this file's (non-zero) birth time.
  * Otherwise only number and name matched, and it may be a later file. */
 bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
-
-/* The position of an inode now at a rotated name: the kubelet renames 0.log
- * to 0.log.<timestamp>, so a recorded name that is the found one's prefix up
- * to a dot matches. Lets a restart continue a file that rotated while it was
- * down, or that it had not finished draining. */
-bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                               const char *path, uint64_t *out_offset);
 
 /* Checks this inode's guard against the file open at `fd`, `size` bytes long:
  * 1 the bytes match (it is the file the guard came from), 0 they do not, -1
@@ -147,11 +134,26 @@ typedef struct {
 void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
                      const checkpoint_owed *owed);
 
-/* Whether this file's entry is a stop with something left to deliver, and
- * what. Matched like a mark: on the path too, or with `rotated`, on the path
- * or the name before rotation. */
-bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
-                     bool rotated, checkpoint_owed *out);
+/* Returns what the table holds for this file: nothing, a position, a skip
+ * mark, or a stop with bytes not yet delivered. Fills *out with the entry's
+ * offsets. out->from is the position, or where the stop starts.
+ *
+ * An entry matches only if its path matches too, as well as the device,
+ * inode and birth time (path_birth_ns, where 0 matches any). The kernel gives
+ * a freed inode number to the next new file, often at the same path. If the
+ * entry belongs to another file, the file is read from its start, because a
+ * duplicate is better than a loss. With `rotated`, an entry under the name
+ * the file had before the kubelet renamed it also matches (0.log for
+ * 0.log.<stamp>). This is how a restart finds a file that rotated while the
+ * agent was down. */
+typedef enum {
+    CHECKPOINT_NONE,
+    CHECKPOINT_POSITION,
+    CHECKPOINT_MARK,
+    CHECKPOINT_OWES,
+} checkpoint_kind;
+checkpoint_kind checkpoint_find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                const char *path, bool rotated, checkpoint_owed *out);
 
 /* Moves the position of a file found shorter back to `offset` (its end, or 0
  * if the position may not be its own), dropping a guard past it. Written at
@@ -177,19 +179,6 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
  * Only for a file with no entry. */
 void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                      const char *path);
-
-/* Whether this file has a skip mark (not a stop with something left), so is
- * adopted at its end. Matched on the path too: a marked file is not open, so
- * its number can go to the next log. On a mismatch it is read from the
- * start: duplicates rather than a silent skip. */
-bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                        const char *path);
-
-/* The same under a rotated name: a mark under it or the name before the
- * rename. A marked file that rotated has nothing to deliver, and the mark
- * keeps it from looking like an unseen rotation. */
-bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                                const char *path);
 
 /* The entry's file is now at the rotated name `path`. Its compressed copy
  * will be "<path>.gz", which before any read is all that tells it from the

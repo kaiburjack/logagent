@@ -799,11 +799,11 @@ static void read_again_from_start(watcher *w, reread_why why, uint64_t bytes)
 /* The offset a newly found file starts from. *recorded is set when it is a
  * position an earlier run recorded. */
 static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth,
-                               const char *path, bool *recorded)
+                               const char *path, checkpoint_kind kind, uint64_t offset,
+                               bool *recorded)
 {
-    uint64_t offset;
     *recorded = false;
-    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
+    if (kind == CHECKPOINT_POSITION) {
         if (offset > (uint64_t)st->st_size) {
             /* Shorter than its position after a restart: most often a tail
              * lost in a crash (positions are fsynced, appends are not). All
@@ -844,7 +844,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
 
     /* A skip mark: the rules discarded this file when last seen, so it starts
      * at its end, not at byte zero with the backlog they refused. */
-    if (checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path)) {
+    if (kind == CHECKPOINT_MARK) {
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)st->st_size);
@@ -1227,7 +1227,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     /* A stop with bytes due is read again first, once the rules can be asked,
      * so its records get the pod's metadata; until then it waits. */
     checkpoint_owed owed;
-    if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, false, &owed)) {
+    checkpoint_kind kind =
+        checkpoint_find(w->cp, st->st_dev, st->st_ino, birth, path, false, &owed);
+    if (kind == CHECKPOINT_OWES) {
         if (verdict != FILTER_UNKNOWN) {
             /* The stop decides its start, not the deferred entry. */
             deferred_remove(w, st->st_dev, st->st_ino);
@@ -1321,16 +1323,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     } else if (pending) {
         offset   = pending->offset;
         recorded = pending->recorded;
-    } else if (verdict == FILTER_UNKNOWN &&
-               checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path)) {
+    } else if (verdict == FILTER_UNKNOWN && kind == CHECKPOINT_MARK) {
         /* A mark met while undecided: the file waits with it in place, so a
          * crash cannot leave a position where the rules discard. */
         offset = (uint64_t)st->st_size;
     } else {
-        offset = initial_offset(w, st, birth, path, &recorded);
+        offset = initial_offset(w, st, birth, path, kind, owed.from, &recorded);
     }
-    bool marked = !pending && verdict == FILTER_UNKNOWN &&
-                  checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path);
+    bool marked = !pending && verdict == FILTER_UNKNOWN && kind == CHECKPOINT_MARK;
 
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
@@ -1512,7 +1512,8 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
 
     /* A stop with bytes due: as for a live file. */
     checkpoint_owed owed;
-    if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed)) {
+    checkpoint_kind kind = checkpoint_find(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed);
+    if (kind == CHECKPOINT_OWES) {
         bool unroutable;
         if (rotated_verdict(w, path, &unroutable) != FILTER_UNKNOWN) {
             adopt_owing(w, path, st, birth, owed, true);
@@ -1527,11 +1528,11 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
     }
 
     /* A mark in place of a position: nothing in this file is due. */
-    if (checkpoint_skipped_rotated(w->cp, st->st_dev, st->st_ino, birth, path))
+    if (kind == CHECKPOINT_MARK)
         return false;
 
-    uint64_t offset;
-    bool     named = checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset);
+    uint64_t offset = owed.from;
+    bool     named  = kind == CHECKPOINT_POSITION;
     if (!named) {
         /* No entry. If the positions record drained rotations, it was never
          * read (the agent was down across two rotations): read it from the
@@ -1543,7 +1544,6 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
             checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
             return false;
         }
-        offset = 0;
     }
     bool no_positions = !named && !w->initial_scan_done && checkpoint_unknown(w->cp);
     if (offset >= (uint64_t)st->st_size)
@@ -1842,12 +1842,11 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     /* At a directory's first scan, enter a copy the positions do not name. */
     if (w->scan_first_look)
         checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
-    uint64_t        offset = 0;
     checkpoint_owed owed;
-    bool            stopped =
-        checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed);
-    if (!stopped &&
-        !checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset))
+    checkpoint_kind kind = checkpoint_find(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed);
+    bool            stopped = kind == CHECKPOINT_OWES;
+    uint64_t        offset  = owed.from;
+    if (!stopped && kind != CHECKPOINT_POSITION)
         return;
 
     bool          unroutable;
@@ -1855,7 +1854,6 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     if (stopped) {
         if (verdict == FILTER_UNKNOWN)
             return; /* the next scan asks again */
-        offset = owed.from;
     } else if (unroutable || verdict == FILTER_SUPPRESS) {
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;

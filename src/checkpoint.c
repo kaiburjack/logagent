@@ -222,25 +222,8 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
         cp->cap     = cap;
     }
     cp_entry *e = &cp->entries[cp->count];
-    e->dev      = dev;
-    e->ino      = ino;
-    e->birth    = birth;
-    e->offset   = offset;
-    e->skip     = skip;
-    e->until    = 0;
-    e->resume   = 0;
-    e->seen     = 0;
-    memset(e->voice, 0, sizeof(e->voice));
-    memset(e->voice_at, 0, sizeof(e->voice_at));
-    e->end_owed   = false;
-    e->guard_at   = 0;
-    e->guard_hash = 0;
-    e->guard_len  = 0;
-    e->guard_cuts = 0;
-    e->guard_by   = 0;
-    e->prior      = false;
-    e->prior_len  = 0;
-    e->path     = strdup(path);
+    *e = (cp_entry){ .dev = dev, .ino = ino, .birth = birth, .offset = offset, .skip = skip,
+                     .path = strdup(path) };
     if (!e->path)
         return nullptr;
     cp->count++;
@@ -548,18 +531,6 @@ void checkpoint_close(checkpoint *cp)
     free(cp);
 }
 
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                       const char *path, uint64_t *out_offset)
-{
-    const cp_entry *e = find(cp, dev, ino, birth);
-    if (!e || e->skip)
-        return false;
-    if (!e->path || !path || strcmp(e->path, path) != 0)
-        return false; /* the number is reused, at another name: not this file */
-    *out_offset = e->offset;
-    return true;
-}
-
 static bool is_copy_name(const char *name)
 {
     size_t n = strlen(name);
@@ -581,16 +552,15 @@ bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint
     return e && e->birth != 0 && e->birth == birth;
 }
 
-bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                               const char *path, uint64_t *out_offset)
+checkpoint_kind checkpoint_find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                const char *path, bool rotated, checkpoint_owed *out)
 {
     const cp_entry *e = find(cp, dev, ino, birth);
-    if (!e || e->skip || !e->path || !path)
-        return false;
-    if (strcmp(e->path, path) != 0 && !rotated_from(e->path, path))
-        return false;
-    *out_offset = e->offset;
-    return true;
+    *out              = (checkpoint_owed){ 0 };
+    if (!e || !path || (strcmp(e->path, path) != 0 && !(rotated && rotated_from(e->path, path))))
+        return CHECKPOINT_NONE;
+    *out = (checkpoint_owed){ .from = e->offset, .until = e->until, .resume = e->resume };
+    return !e->skip ? CHECKPOINT_POSITION : owes(e) ? CHECKPOINT_OWES : CHECKPOINT_MARK;
 }
 
 bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
@@ -837,22 +807,31 @@ void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
         cp->dirty = true;
 }
 
+/* Returns the entry for this file. If there is none, adds one at `offset`
+ * (a skip mark if `skip`), has the table written soon, and sets *made.
+ * Returns nullptr if `path` is null, or if there is no entry and none can
+ * be added. */
+static cp_entry *decided(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
+                         uint64_t offset, bool skip, bool *made)
+{
+    cp_entry *e = path ? find(cp, dev, ino, birth) : nullptr;
+    *made       = path && !e;
+    if (e)
+        learn_identity(cp, e, dev, birth);
+    else if (*made && (e = insert(cp, dev, ino, birth, offset, path, skip))) {
+        cp->dirty  = true;
+        cp->urgent = true;
+    }
+    return e;
+}
+
 void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path)
 {
-    if (!path)
+    bool      made;
+    cp_entry *e = decided(cp, dev, ino, birth, path, 0, true, &made);
+    if (!e || made)
         return;
-
-    cp_entry *e = find(cp, dev, ino, birth);
-    if (!e) {
-        if (insert(cp, dev, ino, birth, 0, path, true)) {
-            cp->dirty  = true;
-            cp->urgent = true;
-        }
-        return;
-    }
-    learn_identity(cp, e, dev, birth);
-
-    if (e->skip && !owes(e) && e->path && strcmp(e->path, path) == 0)
+    if (e->skip && !owes(e) && strcmp(e->path, path) == 0)
         return; /* already marked, and at this name: nothing to rewrite */
 
     /* A mark is matched on the name too, so it takes the latest. If the copy
@@ -871,21 +850,6 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     cp->dirty = true;
 }
 
-bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                        const char *path)
-{
-    const cp_entry *e = find(cp, dev, ino, birth);
-    return e && e->skip && !owes(e) && e->path && path && strcmp(e->path, path) == 0;
-}
-
-bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
-                                const char *path)
-{
-    const cp_entry *e = find(cp, dev, ino, birth);
-    return e && e->skip && !owes(e) && e->path && path &&
-           (strcmp(e->path, path) == 0 || rotated_from(e->path, path));
-}
-
 void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset)
 {
     cp_entry *e = find(cp, dev, ino, birth);
@@ -902,17 +866,10 @@ void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64
 void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                       const char *path)
 {
-    if (!path)
+    bool      made;
+    cp_entry *e = decided(cp, dev, ino, birth, path, offset, false, &made);
+    if (!e || made)
         return;
-    cp_entry *e = find(cp, dev, ino, birth);
-    if (!e) {
-        if (insert(cp, dev, ino, birth, offset, path, false)) {
-            cp->dirty  = true;
-            cp->urgent = true;
-        }
-        return;
-    }
-    learn_identity(cp, e, dev, birth);
     /* The name the position is looked up by, as for a mark. */
     point_at(cp, e, path);
     if (e->skip) {
@@ -943,23 +900,19 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
             checkpoint_skip(cp, dev, ino, birth, path);
         return;
     }
-    cp_entry *e = find(cp, dev, ino, birth);
-    if (!e) {
-        e = insert(cp, dev, ino, birth, owed->from, path, true);
-        if (!e)
-            return;
-        e->until   = owed->until;
-        e->resume  = owed->resume;
-        cp->dirty  = true;
-        cp->urgent = true;
-        return;
+    bool      made;
+    cp_entry *e = decided(cp, dev, ino, birth, path, owed->from, true, &made);
+    if (e && made) {
+        e->until  = owed->until;
+        e->resume = owed->resume;
     }
-    learn_identity(cp, e, dev, birth);
+    if (!e || made)
+        return;
     /* `until` and `resume` are the decision (urgent); `from` is an ordinary
      * position. */
     if (!owes(e) || e->until != owed->until || e->resume != owed->resume)
         cp->urgent = true;
-    else if (e->offset == owed->from && e->path && strcmp(e->path, path) == 0)
+    else if (e->offset == owed->from && strcmp(e->path, path) == 0)
         return;
     /* The name it is checked against, as for a mark. */
     point_at(cp, e, path);
@@ -969,18 +922,6 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     e->resume = owed->resume;
     e->seen   = 0;
     cp->dirty = true;
-}
-
-bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
-                     bool rotated, checkpoint_owed *out)
-{
-    const cp_entry *e = find(cp, dev, ino, birth);
-    if (!e || !owes(e) || !e->path || !path)
-        return false;
-    if (strcmp(e->path, path) != 0 && !(rotated && rotated_from(e->path, path)))
-        return false;
-    *out = (checkpoint_owed){ .from = e->offset, .until = e->until, .resume = e->resume };
-    return true;
 }
 
 bool checkpoint_urgent(const checkpoint *cp)
