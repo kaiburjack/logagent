@@ -18,7 +18,7 @@
  * thousand times a second. The sampler publishes them once a second.
  *
  * They are not atomic, because only the loop's thread is counted. The
- * resolver thread (resolver.c) calls memstat_thread_uncounted(). Its blocks
+ * resolver thread (conn.c) calls memstat_thread_uncounted(). Its blocks
  * are allocated in getaddrinfo and freed in freeaddrinfo. */
 static uint64_t g_mallocs;
 static uint64_t g_callocs;
