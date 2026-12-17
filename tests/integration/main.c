@@ -26979,9 +26979,9 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
  * believed, and the second need not be believed quickly. So the control plane
  * believes a 404 for a set it holds once the 404 has lasted a minute. After ten
  * seconds and more than three responses, the set is still held. Then the
- * control plane adopts the empty set, as if the CRD had never been there, and
- * checks again within seconds, not minutes. So resources that are put back are
- * held again at once. */
+ * control plane adopts the empty set, as if the CRD had never been there. It
+ * checks again after a second, then at doubling intervals up to five minutes.
+ * So resources that are put back soon are held again within seconds. */
 static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
 {
     env e;
@@ -27027,9 +27027,13 @@ static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
     CHECK(gone);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 0);
 
-    /* Put back: the set is held again within seconds. */
+    /* Put back: the next check holds the set again. After an absence the
+     * checks are 1, 2, 4, 8, 16 and 32 seconds apart, plus or minus a
+     * quarter. So the wait depends on how soon this test noticed the
+     * absence. On a busy machine that can be late, and the next check can
+     * then be up to 40 seconds away. */
     it_stub_set_logconfigs(&api, LC_LIST_ONE);
-    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 10000));
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 45000));
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
 
     it_kill(&cp);
