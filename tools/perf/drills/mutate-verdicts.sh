@@ -38,5 +38,4 @@ run src/sink_loki.c loki loki_done rejection_hint
 run src/sink_otlp.c otlp otlp_http_done otlp_grpc_done settle_batch settle_unread
 run src/sink_gcp.c 'cloud logging' gcp_done grpc_done
 run src/sink_es.c 'es ' es_done
-run src/grpc.c grpc on_h2_done status_from_http
-run src/h2.c grpc finish on_data_chunk settle_if_closed on_stream_close
+run src/grpc.c grpc answer status_from_http finish on_data_chunk settle_if_closed on_stream_close
