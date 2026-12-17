@@ -1055,17 +1055,16 @@ static sink *active_sink_named(const agent *a, const char *name)
 /* The gauges of each sink name: what the sink of that name holds, with what
  * the sinks a reload retired under it still hold -- one set of series, which
  * a replaced sink's batches, waiting out shutdown.drain_timeout on a
- * destination that will not take them, are part of. The sink in force is
- * added last: a lanes sink's in-flight gauge is its own. */
+ * destination that will not take them, are part of (sink_sample_name). */
 static void sample_sink_gauges(agent *a, uint64_t now)
 {
+    sink *kin[CONFIG_MAX_SINKS];
     for (unsigned i = 0; i < a->sink_count; i++) {
-        sink_gauges g = { 0 };
+        unsigned n = 0;
         for (unsigned j = 0; j < a->retiring_count; j++)
             if (strcmp(a->retiring[j].s->name, a->sinks[i]->name) == 0)
-                sink_gauges_add(a->retiring[j].s, now, &g);
-        sink_gauges_add(a->sinks[i], now, &g);
-        sink_gauges_set(a->sinks[i], &g);
+                kin[n++] = a->retiring[j].s;
+        sink_sample_name(a->sinks[i], kin, n, now);
     }
     for (unsigned i = 0; i < a->retiring_count; i++) {
         sink *s = a->retiring[i].s;
@@ -1076,11 +1075,11 @@ static void sample_sink_gauges(agent *a, uint64_t now)
             first = strcmp(a->retiring[j].s->name, s->name) != 0;
         if (!first)
             continue;
-        sink_gauges g = { 0 };
+        unsigned n = 0;
         for (unsigned j = i; j < a->retiring_count; j++)
             if (strcmp(a->retiring[j].s->name, s->name) == 0)
-                sink_gauges_add(a->retiring[j].s, now, &g);
-        sink_gauges_set(s, &g);
+                kin[n++] = a->retiring[j].s;
+        sink_sample_name(nullptr, kin, n, now);
     }
 }
 

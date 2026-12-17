@@ -1234,6 +1234,79 @@ static void test_the_wait_is_counted_under_its_cause(void)
     teardown();
 }
 
+/* A sink whose request failed on the server's side, whatever it holds. */
+static unsigned fails_on_the_server(const sink *s)
+{
+    (void)s;
+    return (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_SERVER;
+}
+static const sink_vtable failing = { .type = "inert", .waits = fails_on_the_server };
+
+/* A sink a reload replaced, still trying the batch it had in hand, and the
+ * sink in its place share the name's series. A second is a second of the
+ * name's, counted once, under the worse of what the two wait for: the time
+ * the name's records were late, which the alerts read as a share of the
+ * time that passed. */
+static void test_a_name_waits_once_while_its_old_sink_retires(void)
+{
+    setup();
+    sink old, in_force;
+    memset(&old, 0, sizeof old);
+    memset(&in_force, 0, sizeof in_force);
+    CHECK(sink_init(&old, "loki", &failing, 4, 1u << 20)); /* room for three */
+    CHECK(sink_init(&in_force, "loki", &inert, 8, 1u << 20));
+    for (uint64_t end = 10; end <= 30; end += 10) {
+        record *r = make_record(end);
+        CHECK(r != nullptr && sink_submit(&old, r));
+    }
+    record *r = make_record(40);
+    CHECK(r != nullptr && sink_submit(&in_force, r));
+    CHECK(!sink_accepts(&old));
+
+    sink *retired[] = { &old };
+    sink_sample_name(&in_force, retired, 1, 1000);
+    /* Both are ticked between the samples, as the agent ticks them. */
+    (void)sink_tick(&old, 1400);
+    (void)sink_tick(&in_force, 1500);
+    (void)sink_tick(&old, 1700);
+    sink_sample_name(&in_force, retired, 1, 2000);
+    CHECK(waited("server", 1000));
+    CHECK(waited("batch", 0));
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1000\n"));
+    CHECK(contains(render(), "logagent_sink_queue_records{sink=\"loki\"} 4\n"));
+
+    /* The old one gone, the one in force counts its own: the second since
+     * the last look is under what was found then. */
+    sink_destroy(&old);
+    sink_sample_name(&in_force, nullptr, 0, 3000);
+    sink_sample_name(&in_force, nullptr, 0, 4000);
+    CHECK(waited("server", 2000));
+    CHECK(waited("batch", 1000));
+    CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 2000\n"));
+    sink_destroy(&in_force);
+
+    /* Two retired under a name none is in force under: still once. */
+    sink a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    CHECK(sink_init(&a, "loki", &inert, 8, 1u << 20));
+    CHECK(sink_init(&b, "loki", &failing, 8, 1u << 20));
+    record *ra = make_record(50), *rb = make_record(60);
+    CHECK(ra != nullptr && sink_submit(&a, ra));
+    CHECK(rb != nullptr && sink_submit(&b, rb));
+    sink *both[] = { &a, &b };
+    sink_sample_name(nullptr, both, 2, 5000);
+    (void)sink_tick(&a, 5500);
+    (void)sink_tick(&b, 5600);
+    sink_sample_name(nullptr, both, 2, 6000);
+    CHECK(waited("server", 3000));
+    CHECK(waited("batch", 1000));
+    CHECK(contains(render(), "logagent_sink_queue_records{sink=\"loki\"} 2\n"));
+    sink_destroy(&a);
+    sink_destroy(&b);
+    teardown();
+}
+
 /* The time a sink's queue is full is counted: a queue found full was filled
  * since it was last looked at, and one that was full then stayed so until
  * something was taken from it. */
@@ -2573,6 +2646,8 @@ void suite_sink(void)
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/the-wait-is-counted-under-its-cause", test_the_wait_is_counted_under_its_cause);
     test_run("sink/a-full-queue-is-counted", test_a_full_queue_is_counted);
+    test_run("sink/a-name-waits-once-while-its-old-sink-retires",
+             test_a_name_waits_once_while_its_old_sink_retires);
     test_run("sink/a-requests-time-starts-when-it-leaves",
              test_a_requests_time_starts_when_it_leaves);
     test_run("sink/a-request-never-sent-has-not-ended", test_a_request_never_sent_has_not_ended);

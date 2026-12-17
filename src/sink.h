@@ -264,12 +264,19 @@ struct sink {
      * was full then, and when that was: the time from then to the next look
      * is counted under what was found. `failed` is the kind of its last
      * failed attempt. `lane` is set on one of several behind a sink that
-     * counts for all of them (sink_lanes.c): it counts nothing itself. */
+     * counts for all of them (sink_lanes.c): it counts nothing itself.
+     * `kin` is set on a sink whose time another sink of its name counts
+     * (sink_sample_name), and `kin_on` and `kin_full` on that one: what the
+     * others were found waiting for at the last sample, and whether one of
+     * their queues was full, which it counts as its own. */
     struct {
         unsigned        on;
         bool            full;
         bool            looked;
         bool            lane;
+        bool            kin;
+        unsigned        kin_on;
+        bool            kin_full;
         uint64_t        at_ms;
         sink_error_kind failed;
     } wait;
@@ -532,6 +539,14 @@ void sink_gauges_set(sink *s, const sink_gauges *g);
 
 /* Both, for a sink alone under its name. */
 void sink_sample_gauges(sink *s, uint64_t now_ms);
+
+/* Both, for every sink of one name: the one in force under it, if there is
+ * one, and those a reload retired under it, which are added first -- a
+ * lanes sink's in-flight gauge is its own. The series are set on the one in
+ * force, or on the first retired one when none is. That one also counts the
+ * name's time, once, under the worse of what it and the others wait for:
+ * the others count none, as a sink's lanes do not. */
+void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms);
 
 /* Concrete sinks. */
 sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t max_bytes);

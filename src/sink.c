@@ -312,7 +312,7 @@ unsigned sink_waits(const sink *s)
  * second, which is how far off this can be. */
 static void wait_count(sink *s, uint64_t now_ms)
 {
-    if (s->wait.lane)
+    if (s->wait.lane || s->wait.kin)
         return;
     if (!s->wait.looked) {
         s->wait.looked = true;
@@ -333,10 +333,12 @@ static void wait_count(sink *s, uint64_t now_ms)
 /* What is found now, for the next count. */
 static void wait_look(sink *s)
 {
-    if (s->wait.lane)
+    if (s->wait.lane || s->wait.kin)
         return;
-    s->wait.on   = sink_waits(s);
-    s->wait.full = rqueue_full(&s->q);
+    s->wait.on = sink_waits(s);
+    if (s->wait.kin_on > s->wait.on)
+        s->wait.on = s->wait.kin_on;
+    s->wait.full = rqueue_full(&s->q) || s->wait.kin_full;
 }
 
 bool sink_tick(sink *s, uint64_t now_ms)
@@ -483,6 +485,43 @@ void sink_sample_gauges(sink *s, uint64_t now_ms)
     sink_gauges g = { 0 };
     sink_gauges_add(s, now_ms, &g);
     sink_gauges_set(s, &g);
+}
+
+void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms)
+{
+    sink *counts = in_force ? in_force : (n ? retired[0] : nullptr);
+    if (!counts)
+        return;
+
+    /* The others' state, which the one that counts takes with its own until
+     * the next sample: a second, as far off as a look ever is. One the
+     * others' time was counted by until now counts from here, its own time
+     * having been the one in force's. */
+    unsigned on   = SINK_WAIT_NOTHING;
+    bool     full = false;
+    for (unsigned i = 0; i < n; i++) {
+        sink *r = retired[i];
+        if (r == counts)
+            continue;
+        r->wait.kin = true;
+        unsigned its = sink_waits(r);
+        if (its > on)
+            on = its;
+        full = full || rqueue_full(&r->q);
+    }
+    if (counts->wait.kin) {
+        counts->wait.kin    = false;
+        counts->wait.looked = false;
+    }
+    counts->wait.kin_on   = on;
+    counts->wait.kin_full = full;
+
+    sink_gauges g = { 0 };
+    for (unsigned i = 0; i < n; i++)
+        sink_gauges_add(retired[i], now_ms, &g);
+    if (in_force)
+        sink_gauges_add(in_force, now_ms, &g);
+    sink_gauges_set(counts, &g);
 }
 
 uint32_t sink_pass_queue(sink *from, sink *to)
