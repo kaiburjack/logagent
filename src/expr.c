@@ -110,7 +110,17 @@ struct expr {
     /* The source text, on the root node only, so diagnostics can quote what
      * was written. */
     const char *text;
+    /* Set on the root node only. It has bit 1 << acc set for each accessor
+     * that the expression tests. */
+    uint16_t accs;
 };
+
+/* The accessors that read a record rather than its pod, and those that need
+ * the pod's metadata from the API server. */
+static constexpr uint16_t ACCS_RECORD = 1u << ACC_STREAM | 1u << ACC_SEVERITY |
+                                        1u << ACC_FIELD | 1u << ACC_MSG;
+static constexpr uint16_t ACCS_META   = 1u << ACC_LABEL | 1u << ACC_ANNOTATION |
+                                        1u << ACC_NS_LABEL | 1u << ACC_OWNER;
 
 struct expr_leaf {
     cond_leaf  leaf;
@@ -118,7 +128,7 @@ struct expr_leaf {
     cond_order order;
 };
 
-static bool leaves_make(arena *a, struct expr *e);
+static bool leaves_make(arena *a, struct expr *e, uint16_t *accs);
 
 /* ------------------------------------------------------------------ lex -- */
 
@@ -562,7 +572,7 @@ expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errca
     }
 
     e->text = arena_strndup(a, text, len);
-    if (!e->text || !leaves_make(a, e)) {
+    if (!e->text || !leaves_make(a, e, &e->accs)) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
         return nullptr;
@@ -579,71 +589,24 @@ const char *expr_text(const expr *e)
 
 bool expr_needs_meta(const expr *e)
 {
-    if (!e)
-        return false;
-    switch (e->kind) {
-    case EX_OR:
-    case EX_AND:
-        return expr_needs_meta(e->u.bin.l) || expr_needs_meta(e->u.bin.r);
-    case EX_NOT:
-        return expr_needs_meta(e->u.un);
-    case EX_TEST:
-        return e->u.test.acc == ACC_LABEL || e->u.test.acc == ACC_ANNOTATION ||
-               e->u.test.acc == ACC_NS_LABEL || e->u.test.acc == ACC_OWNER;
-    }
-    return false;
+    return e && (e->accs & ACCS_META);
 }
 
 bool expr_names_pod(const expr *e)
 {
-    if (!e)
-        return false;
-    switch (e->kind) {
-    case EX_OR:
-    case EX_AND:
-        return expr_names_pod(e->u.bin.l) || expr_names_pod(e->u.bin.r);
-    case EX_NOT:
-        return expr_names_pod(e->u.un);
-    case EX_TEST:
-        return e->u.test.acc != ACC_STREAM && e->u.test.acc != ACC_SEVERITY &&
-               e->u.test.acc != ACC_FIELD && e->u.test.acc != ACC_MSG;
-    }
-    return false;
+    return e && (e->accs & ~ACCS_RECORD);
 }
 
 bool expr_needs_namespaces(const expr *e)
 {
-    if (!e)
-        return false;
-    switch (e->kind) {
-    case EX_OR:
-    case EX_AND:
-        return expr_needs_namespaces(e->u.bin.l) || expr_needs_namespaces(e->u.bin.r);
-    case EX_NOT:
-        return expr_needs_namespaces(e->u.un);
-    case EX_TEST:
-        return e->u.test.acc == ACC_NS_LABEL;
-    }
-    return false;
+    return e && (e->accs & 1u << ACC_NS_LABEL);
 }
 
+/* Stream, severity, a lifted field and the message vary per record. A filter
+ * decides on a whole file before any record exists. */
 bool expr_is_file_scoped(const expr *e)
 {
-    if (!e)
-        return true;
-    switch (e->kind) {
-    case EX_OR:
-    case EX_AND:
-        return expr_is_file_scoped(e->u.bin.l) && expr_is_file_scoped(e->u.bin.r);
-    case EX_NOT:
-        return expr_is_file_scoped(e->u.un);
-    case EX_TEST:
-        /* These vary per record; a filter decides on a whole file before any
-         * record exists. */
-        return e->u.test.acc != ACC_STREAM && e->u.test.acc != ACC_SEVERITY &&
-               e->u.test.acc != ACC_FIELD && e->u.test.acc != ACC_MSG;
-    }
-    return true;
+    return !e || !(e->accs & ACCS_RECORD);
 }
 
 /* ---------------------------------------------------------------- eval -- */
@@ -685,6 +648,21 @@ bool expr_value_number(const char *s, size_t len, double *out)
     return literal_number(tmp, out);
 }
 
+/* Returns the ordering test e (OP_LT .. OP_GE) in the form cond.h uses. */
+static cond_order order_of(const struct expr *e)
+{
+    return (cond_order){
+        .lit     = e->u.test.lit,
+        .lit_len = (uint32_t)strlen(e->u.test.lit),
+        .op      = e->u.test.op == OP_LT   ? COND_LT
+                   : e->u.test.op == OP_LE ? COND_LE
+                   : e->u.test.op == OP_GT ? COND_GT
+                                           : COND_GE,
+        .num_ok  = e->u.test.lit_num_ok,
+        .num     = e->u.test.lit_num,
+    };
+}
+
 /* Compares a present value. A lifted field is not NUL-terminated: use `len`. */
 static bool compare(const struct expr *e, const char *val, size_t len)
 {
@@ -699,25 +677,8 @@ static bool compare(const struct expr *e, const char *val, size_t len)
         break;
     }
 
-    int cmp;
-    double v;
-    if (e->u.test.lit_num_ok && expr_value_number(val, len, &v)) {
-        cmp = v < e->u.test.lit_num ? -1 : v > e->u.test.lit_num ? 1 : 0;
-    } else {
-        size_t llen = strlen(e->u.test.lit);
-        size_t n    = len < llen ? len : llen;
-        cmp         = n ? memcmp(val, e->u.test.lit, n) : 0;
-        if (cmp == 0 && len != llen)
-            cmp = len < llen ? -1 : 1;
-    }
-
-    switch (e->u.test.op) {
-    case OP_LT: return cmp < 0;
-    case OP_LE: return cmp <= 0;
-    case OP_GT: return cmp > 0;
-    case OP_GE: return cmp >= 0;
-    default:    return false;
-    }
+    const cond_order o = order_of(e);
+    return cond_order_holds(&o, val, len);
 }
 
 static bool compare_severity(const struct expr *e, log_severity have)
@@ -862,16 +823,7 @@ static bool leaf_make(arena *a, struct expr *e)
         l->absent   = absent_satisfies(e);
         break;
     default:
-        lf->order = (cond_order){
-            .lit     = e->u.test.lit,
-            .lit_len = (uint32_t)strlen(e->u.test.lit),
-            .op      = e->u.test.op == OP_LT   ? COND_LT
-                       : e->u.test.op == OP_LE ? COND_LE
-                       : e->u.test.op == OP_GT ? COND_GT
-                                               : COND_GE,
-            .num_ok  = e->u.test.lit_num_ok,
-            .num     = e->u.test.lit_num,
-        };
+        lf->order = order_of(e);
         l->is      = COND_IS_ORDER;
         l->u.order = &lf->order;
         break;
@@ -879,15 +831,18 @@ static bool leaf_make(arena *a, struct expr *e)
     return true;
 }
 
-static bool leaves_make(arena *a, struct expr *e)
+/* Makes the leaves of every test under e, and adds the bit of each test's
+ * accessor to *accs. */
+static bool leaves_make(arena *a, struct expr *e, uint16_t *accs)
 {
     switch (e->kind) {
     case EX_OR:
     case EX_AND:
-        return leaves_make(a, e->u.bin.l) && leaves_make(a, e->u.bin.r);
+        return leaves_make(a, e->u.bin.l, accs) && leaves_make(a, e->u.bin.r, accs);
     case EX_NOT:
-        return leaves_make(a, e->u.un);
+        return leaves_make(a, e->u.un, accs);
     case EX_TEST:
+        *accs |= (uint16_t)(1u << e->u.test.acc);
         return leaf_make(a, e);
     }
     return true;
