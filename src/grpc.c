@@ -389,7 +389,10 @@ static void answer(grpc_client *gc, grpc_response *r)
 {
     r->http_status = gc->status;
 
-    const char *status = header(gc, RH_STATUS);
+    const char *status   = header(gc, RH_STATUS);
+    const char *msg      = header(gc, RH_MESSAGE);
+    const char *pushback = header(gc, RH_PUSHBACK);
+    const char *details  = header(gc, RH_DETAILS);
     if (gc->status != 200) {
         /* Something in front of the service responded (a proxy, a load
          * balancer, an auth layer); the HTTP status says more. */
@@ -409,15 +412,11 @@ static void answer(grpc_client *gc, grpc_response *r)
         r->error   = gc->message;
         r->failure = NET_FAIL_ANSWER;
         return;
-    } else {
-        const char *msg = header(gc, RH_MESSAGE);
-        if (msg) {
-            percent_decode(gc->message, sizeof(gc->message), msg);
-            r->message = gc->message;
-        }
+    } else if (msg) {
+        percent_decode(gc->message, sizeof(gc->message), msg);
+        r->message = gc->message;
     }
 
-    const char *pushback = header(gc, RH_PUSHBACK);
     if (pushback) {
         uint64_t ms = 0;
         bool     ok = *pushback != '\0';
@@ -432,7 +431,6 @@ static void answer(grpc_client *gc, grpc_response *r)
             r->retry_after_ms = ms > GRPC_PUSHBACK_MAX_MS ? GRPC_PUSHBACK_MAX_MS : ms;
     }
 
-    const char *details = header(gc, RH_DETAILS);
     if (details && details[0]) {
         size_t  text = strlen(details);
         size_t  room = text / 4 * 3 + 3;
