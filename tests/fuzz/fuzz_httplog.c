@@ -112,7 +112,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* Same record, same answer: the decision is a property of the fields and
      * not of anything left over from the call before. */
     httplog_val again[HTTPLOG_COUNT] = { 0 };
-    FUZZ_ASSERT(field_mask_eq(httplog_slots(r, again), mask),
+    field_mask  mask2 = httplog_slots(r, again);
+    FUZZ_ASSERT(memcmp(&mask2, &mask, sizeof(mask)) == 0,
                 "two different answers about one record");
     FUZZ_ASSERT(memcmp(again, slot, sizeof(slot)) == 0, "two different slot sets");
 

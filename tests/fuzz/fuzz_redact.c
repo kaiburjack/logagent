@@ -72,6 +72,16 @@ static bool needle_survives(const redact_rule *r, buf *scratch_out, const char *
     return msg_len >= nl && memmem(msg, msg_len, needle, nl) != nullptr;
 }
 
+/* Returns the spans the agent masks in s. There are none when
+ * redact_may_mask() returns false, else they are those of the full scan. */
+static uint32_t scan_masked(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                            uint32_t cap)
+{
+    redact_plan plan;
+    redact_plan_init(&plan, r);
+    return redact_may_mask(&plan, s, len) ? redact_scan_all(r, s, len, spans, cap) : 0;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static buf out;
@@ -89,7 +99,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t      len  = size - 1;
 
     redact_span spans[REDACT_MAX_SPANS];
-    uint32_t    n = redact_scan(&r, subj, len, spans, REDACT_MAX_SPANS);
+    uint32_t    n = scan_masked(&r, subj, len, spans, REDACT_MAX_SPANS);
 
     /* The proof in front of the scan is a shortcut, not a second opinion:
      * the full walk is what decides, and the scan the agent makes must come

@@ -37,6 +37,16 @@ static redact_rule std_rule(void)
     return r;
 }
 
+/* Returns the spans the agent masks in s. There are none when
+ * redact_may_mask() returns false, else they are those of the full scan. */
+static uint32_t scan_masked(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                            uint32_t cap)
+{
+    redact_plan plan;
+    redact_plan_init(&plan, r);
+    return redact_may_mask(&plan, s, len) ? redact_scan_all(r, s, len, spans, cap) : 0;
+}
+
 static bool contains(const char *hay, size_t hay_len, const char *needle)
 {
     size_t n = strlen(needle);
@@ -190,7 +200,7 @@ static void test_near_misses_cost_a_walk(void)
         }
         struct timespec t0, t1;
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
-        uint32_t found = redact_scan(&r, line, n, spans, REDACT_MAX_SPANS);
+        uint32_t found = scan_masked(&r, line, n, spans, REDACT_MAX_SPANS);
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
         double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
         CHECK_U64(found, 0);
@@ -206,7 +216,7 @@ static void test_scan_with_no_room(void)
     redact_rule r    = std_rule();
     const char *line = "password=hunter2 token=abc";
     redact_span spans[1] = { { 0xdead, 0xbeef } };
-    CHECK_U64(redact_scan(&r, line, strlen(line), spans, 0), 0);
+    CHECK_U64(scan_masked(&r, line, strlen(line), spans, 0), 0);
     CHECK_U64(spans[0].start, 0xdead);
     CHECK_U64(spans[0].end, 0xbeef);
 }
@@ -821,7 +831,7 @@ static void test_spans_are_sorted_whatever_the_order(void)
     static const char line[] =
         "a.AKIAIOSFODNN7EXAMPLE-token : \"x1 password=y2\" k.AKIAIOSFODNN7EXAMPLE_secret=z3";
     redact_span sp[REDACT_MAX_SPANS];
-    uint32_t    n = redact_scan(&r, line, sizeof(line) - 1, sp, REDACT_MAX_SPANS);
+    uint32_t    n = scan_masked(&r, line, sizeof(line) - 1, sp, REDACT_MAX_SPANS);
     CHECK_U64(n, 4);
     for (uint32_t i = 0; i < n; i++) {
         CHECK(sp[i].start < sp[i].end && sp[i].end <= sizeof(line) - 1);
@@ -885,7 +895,7 @@ static void test_a_key_is_a_tokens_tail(void)
         memcpy(exact, shorts, sizeof(shorts) - 1);
         redact_span sp[REDACT_MAX_SPANS];
         for (size_t from = 0; from < sizeof(shorts) - 1; from += 4)
-            CHECK_U64(redact_scan(&r, exact + from, sizeof(shorts) - 1 - from, sp, REDACT_MAX_SPANS), 0);
+            CHECK_U64(scan_masked(&r, exact + from, sizeof(shorts) - 1 - from, sp, REDACT_MAX_SPANS), 0);
         /* And as the name of a field, which is asked the same question. */
         char *key = malloc(1);
         CHECK(key != nullptr);
@@ -1032,7 +1042,7 @@ static void test_the_proof_never_clears_what_is_masked(void)
                 n += put_piece(line + n, want - n, &r);
             lines++;
             uint32_t na = redact_scan_all(&r, line, n, a, REDACT_MAX_SPANS);
-            uint32_t nb = redact_scan(&r, line, n, b, REDACT_MAX_SPANS);
+            uint32_t nb = scan_masked(&r, line, n, b, REDACT_MAX_SPANS);
             bool     may = redact_may_mask(&plan, line, n);
             masked += na > 0;
             cleared += !may;
@@ -1256,7 +1266,7 @@ static void test_overflow_covers_a_credential_in_the_key(void)
         at += (size_t)snprintf(text + at, sizeof(text) - at, "password=x%d ", k);
     snprintf(text + at, sizeof(text) - at, "trace-AKIAIOSFODNN7EXAMPLE-password=hunter2");
     redact_span spans[REDACT_MAX_SPANS];
-    uint32_t    n = redact_scan(&r, text, strlen(text), spans, REDACT_MAX_SPANS);
+    uint32_t    n = scan_masked(&r, text, strlen(text), spans, REDACT_MAX_SPANS);
     CHECK(n > 0);
     size_t glued = (size_t)(strstr(text, "AKIA") - text);
     bool   hidden = false;

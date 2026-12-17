@@ -1766,14 +1766,6 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
     return scan_all(pl, s, len, spans, cap);
 }
 
-uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
-                     uint32_t cap)
-{
-    redact_plan plan;
-    redact_plan_init(&plan, r);
-    return scan_masked(&plan, s, len, spans, cap);
-}
-
 uint32_t redact_scan_all(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                          uint32_t cap)
 {

@@ -54,14 +54,6 @@ static inline bool field_mask_any(field_mask m)
     return any != 0;
 }
 
-static inline bool field_mask_eq(field_mask a, field_mask b)
-{
-    for (size_t i = 0; i < _Countof(a.w); i++)
-        if (a.w[i] != b.w[i])
-            return false;
-    return true;
-}
-
 static inline field_mask field_mask_or(field_mask a, field_mask b)
 {
     for (size_t i = 0; i < _Countof(a.w); i++)

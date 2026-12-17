@@ -2634,11 +2634,6 @@ bool text_mode_from_name(const char *name, text_mode *out)
     return false;
 }
 
-const char *text_mode_name(text_mode mode)
-{
-    return (size_t)mode < _Countof(MODES) ? MODES[mode].name : "none";
-}
-
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {

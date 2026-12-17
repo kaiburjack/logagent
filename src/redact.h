@@ -92,13 +92,6 @@ typedef struct {
     uint32_t start, end; /* [start, end) byte range to mask */
 } redact_span;
 
-/* One pass over `s`; writes the ranges to mask, sorted and disjoint, and
- * returns their count. When more than `cap` values match, the last span runs
- * to `len` and the scan stops (fail closed). Public for the unit and fuzz
- * tests. */
-uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
-                     uint32_t cap);
-
 /* Whether `s` may hold anything the plan's rule could mask: a key (folded as
  * keys are), "bearer ", "basic ", eyJ, AKIA, AIza, ya29., GOOG1 or
  * -----BEGIN. All are searched for at once, sixteen bytes at a time. False
@@ -112,8 +105,11 @@ bool redact_may_mask(const redact_plan *plan, const char *s, size_t len);
 bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s, size_t len,
                         bool *out);
 
-/* redact_scan() without the redact_may_mask() shortcut, for tests that
- * compare the two. */
+/* Writes the ranges of `s` to mask to `spans`, sorted and disjoint, and
+ * returns their count. It walks every byte, without the redact_may_mask()
+ * shortcut that redact_apply() takes first. When more than `cap` values
+ * match, the last span runs to `len` and the scan stops (fail closed).
+ * Public for the tests, the fuzz target and the redact bench. */
 uint32_t redact_scan_all(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                          uint32_t cap);
 

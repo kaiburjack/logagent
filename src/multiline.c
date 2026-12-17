@@ -411,10 +411,3 @@ bool multiline_mode_from_name(const char *name, multiline_mode *out)
     return false;
 }
 
-const char *multiline_mode_name(multiline_mode m)
-{
-    for (size_t i = 0; i < _Countof(MODES); i++)
-        if (MODES[i].mode == m)
-            return MODES[i].name;
-    return "none";
-}

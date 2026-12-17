@@ -60,8 +60,7 @@ typedef enum {
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
                                     const char *line, size_t len);
 
-bool        multiline_mode_from_name(const char *name, multiline_mode *out);
-const char *multiline_mode_name(multiline_mode m);
+bool multiline_mode_from_name(const char *name, multiline_mode *out);
 
 /* The defaults for every rule: no joining, flush after one second, 500
  * lines, 64 KiB. */

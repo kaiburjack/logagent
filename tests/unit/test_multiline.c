@@ -412,7 +412,6 @@ static void test_postgres_mode(void)
 
     multiline_mode m;
     CHECK(multiline_mode_from_name("postgres", &m) && m == ML_POSTGRES);
-    CHECK_STR(multiline_mode_name(ML_POSTGRES), "postgres");
 }
 
 static void test_timestamp_mode(void)
@@ -475,9 +474,8 @@ static void test_mode_names(void)
     CHECK(multiline_mode_from_name("timestamp", &m) && m == ML_TIMESTAMP);
     CHECK(!multiline_mode_from_name("Java", &m));
     CHECK(!multiline_mode_from_name("regex", &m));
-
-    CHECK_STR(multiline_mode_name(ML_PYTHON), "python");
-    CHECK_STR(multiline_mode_name(ML_PATTERN), "pattern");
+    CHECK(multiline_mode_from_name("python", &m) && m == ML_PYTHON);
+    CHECK(multiline_mode_from_name("pattern", &m) && m == ML_PATTERN);
 
     multiline_rule off = { .mode = ML_NONE };
     multiline_rule on  = { .mode = ML_INDENTED };

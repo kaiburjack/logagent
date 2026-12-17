@@ -566,8 +566,8 @@ static void test_every_voice_after_every_other(void)
         arena_reset(a);
         text_mode won = text_detect(a, &cfg, V[b].line, strlen(V[b].line), &pl, TEXT_NONE);
         if (won != V[b].mode || !pl.matched || pl.severity != V[b].sev)
-            fprintf(stderr, "  baseline %s: mode %s, matched %d, severity %d\n", V[b].name,
-                    text_mode_name(won), (int)pl.matched, (int)pl.severity);
+            fprintf(stderr, "  baseline %s: mode %d, matched %d, severity %d\n", V[b].name,
+                    (int)won, (int)pl.matched, (int)pl.severity);
         CHECK(won == V[b].mode);
         CHECK(pl.matched && pl.severity == V[b].sev);
     }
@@ -579,9 +579,8 @@ static void test_every_voice_after_every_other(void)
             text_mode won =
                 text_detect(a, &cfg, V[b].line, strlen(V[b].line), &pl, V[h].mode);
             if (won == TEXT_NONE || !pl.matched || pl.severity != V[b].sev)
-                fprintf(stderr, "  %s then %s: mode %s, matched %d, severity %d\n",
-                        V[h].name, V[b].name, text_mode_name(won), (int)pl.matched,
-                        (int)pl.severity);
+                fprintf(stderr, "  %s then %s: mode %d, matched %d, severity %d\n",
+                        V[h].name, V[b].name, (int)won, (int)pl.matched, (int)pl.severity);
             CHECK(won != TEXT_NONE);
             CHECK(pl.matched);
             CHECK(pl.severity == V[b].sev);
@@ -597,7 +596,7 @@ static void test_every_voice_after_every_other(void)
         arena_reset(a);
         text_mode won = text_detect(a, &cfg, bare, strlen(bare), &pl, V[h].mode);
         if (won != TEXT_NONE)
-            fprintf(stderr, "  %s then prose: claimed as %s\n", V[h].name, text_mode_name(won));
+            fprintf(stderr, "  %s then prose: claimed as mode %d\n", V[h].name, (int)won);
         CHECK(won == TEXT_NONE);
         CHECK(!pl.matched);
         CHECK(pl.severity == LOG_SEV_UNKNOWN);
@@ -636,9 +635,10 @@ static void test_every_voice_after_every_other(void)
                         pl.severity == base.severity && pl.msg_len == strlen(want) &&
                         memcmp(pl.msg, want, pl.msg_len) == 0;
             if (!same)
-                fprintf(stderr, "  %s then \"%s\": %s, severity %d; with none: %s, severity %d\n",
-                        V[h].name, line, text_mode_name(won), (int)pl.severity,
-                        text_mode_name(chain), (int)base.severity);
+                fprintf(stderr,
+                        "  %s then \"%s\": mode %d, severity %d; with none: mode %d, severity %d\n",
+                        V[h].name, line, (int)won, (int)pl.severity, (int)chain,
+                        (int)base.severity);
             CHECK(same);
         }
     }
@@ -781,7 +781,6 @@ static void test_mode_names(void)
     CHECK(text_mode_from_name("none", &m) && m == TEXT_NONE);
     CHECK(!text_mode_from_name("Istio", &m));
     CHECK(!text_mode_from_name("grok", &m));
-    CHECK_STR(text_mode_name(TEXT_ENVOY), "envoy");
 }
 
 /* A value past max_field_bytes is cut on a code-point boundary and marked.
@@ -1913,20 +1912,25 @@ static void test_traefik_unquoted_service_url(void)
     CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
 }
 
+/* Checks that every format's config name reads back as that format. */
 static void test_mode_names_round_trip(void)
 {
-    static const text_mode MODES[] = {
-        TEXT_LOGFMT, TEXT_ISTIO,   TEXT_ENVOY, TEXT_SPRING, TEXT_NGINX,
-        TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,  TEXT_NATS,   TEXT_REDIS,
-        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_GO,     TEXT_POSTGRES,
-        TEXT_AUTO,
+    static const struct {
+        const char *name;
+        text_mode   mode;
+    } MODES[] = {
+        { "logfmt", TEXT_LOGFMT },   { "istio", TEXT_ISTIO },     { "envoy", TEXT_ENVOY },
+        { "spring", TEXT_SPRING },   { "nginx", TEXT_NGINX },     { "nextjs", TEXT_NEXTJS },
+        { "varnish", TEXT_VARNISH }, { "klog", TEXT_KLOG },       { "nats", TEXT_NATS },
+        { "redis", TEXT_REDIS },     { "zerolog", TEXT_ZEROLOG }, { "haproxy", TEXT_HAPROXY },
+        { "node", TEXT_NODE },       { "go", TEXT_GO },           { "postgres", TEXT_POSTGRES },
+        { "auto", TEXT_AUTO },       { "none", TEXT_NONE },
     };
     for (size_t i = 0; i < _Countof(MODES); i++) {
         text_mode back;
-        CHECK(text_mode_from_name(text_mode_name(MODES[i]), &back));
-        CHECK(back == MODES[i]);
+        CHECK(text_mode_from_name(MODES[i].name, &back));
+        CHECK(back == MODES[i].mode);
     }
-    CHECK_STR(text_mode_name(TEXT_NONE), "none");
 }
 
 /* nats-server, which argo-events' eventbus pods run verbatim. */

@@ -39,8 +39,7 @@ typedef enum {
     TEXT_AUTO,
 } text_mode;
 
-bool        text_mode_from_name(const char *name, text_mode *out);
-const char *text_mode_name(text_mode mode);
+bool text_mode_from_name(const char *name, text_mode *out);
 
 /* Returns the month, 1 to 12, for the English three-letter name ("Jan") in
  * the 3 bytes at s. Returns 0 if they are not a month name. */
