@@ -1,18 +1,3 @@
-/* What gzipping an export costs.
- *
- * The OTLP sink compresses every request, and on the payload it actually sends
- * that is worth more than an order of magnitude on the wire -- so the question
- * is not whether to do it but what it costs to do. Two numbers matter and they
- * pull against each other: throughput, and how much memory the match finder
- * needs to reach a given ratio.
- *
- * The input is shaped like a real request rather than like a corpus: an
- * ExportLogsServiceRequest is the same attribute keys repeated on every
- * record, a few hundred bytes apart, which is a very particular kind of
- * redundancy and not the kind a text corpus has.
- *
- * Nothing is changed on the strength of an argument; the number decides.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +13,6 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-/* The keys an OTLP record carries, written out on every one of them. */
 static const char *const KEYS[] = {
     "k8s.namespace.name", "k8s.pod.name",   "k8s.container.name", "service.name",
     "log.iostream",       "log.file.path",  "http.request.method", "http.response.status_code",
@@ -53,8 +37,6 @@ static void build_otlp_like(buf *b, unsigned records)
     }
 }
 
-/* Plain log lines, for contrast: less structure, so less for a match finder to
- * find, which is the shape that shows the cost without the benefit. */
 static void build_plain(buf *b, unsigned records)
 {
     for (unsigned i = 0; i < records; i++) {
@@ -82,8 +64,6 @@ static void run(const char *what, const buf *in, unsigned iters)
 {
     buf out = BUF_INIT;
 
-    /* One pass first, so the report is about steady state rather than about
-     * the first touch of a cold table. */
     if (compress_whole(&out, in) != 0)
         exit(1);
     size_t packed = out.len;
@@ -104,8 +84,6 @@ static void run(const char *what, const buf *in, unsigned iters)
     buf_free(&out);
 }
 
-/* A request body as a sink sent it, kept by the stub: KEEP=<dir> in
- * scripts/gcp-stub.py, with the sink's compression set to none. */
 static void run_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -132,7 +110,6 @@ int main(int argc, char **argv)
     if (!g_ctx)
         return 1;
 
-    /* With arguments, those bodies and nothing else. */
     if (argc > 1) {
         for (int i = 1; i < argc; i++)
             run_file(argv[i]);
@@ -140,8 +117,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    build_otlp_like(&otlp, 3000);  /* about a megabyte, a large export */
-    build_otlp_like(&small, 200);  /* a small one, where fixed costs show */
+    build_otlp_like(&otlp, 3000);
+    build_otlp_like(&small, 200);
     build_plain(&plain, 12000);
 
     printf("gzip: input -> output, ratio, throughput\n");

@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# A stand-in apiserver for the drill. It serves the pod list of one node, and
-# a watch that stays open and sends no events.
-# usage: apistub.py <port> <pods.json>
 import json, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, pods = int(sys.argv[1]), json.load(open(sys.argv[2]))

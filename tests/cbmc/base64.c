@@ -1,11 +1,4 @@
 // cbmc: --unwind 14
-/* base64_decode, for every text of up to twelve bytes into every buffer of
- * up to nine: it reads nothing outside the text and writes nothing outside
- * the buffer, and it answers with a count the buffer holds or with -1.
- *
- * base64_encode, for every six bytes or fewer into every buffer of up to
- * twelve: it writes nothing outside the buffer, ends what it wrote with a
- * terminator inside it, and decoding what it wrote gives the bytes back. */
 #include <stdlib.h>
 
 #include "util.c"

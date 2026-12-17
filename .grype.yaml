@@ -1,13 +1,4 @@
-# Grype (scripts/grype.sh). Each entry is a known vulnerability in a part of
-# the release that the release cannot trigger, with the reason. Remove an
-# entry when the library is updated past the vulnerability.
 ignore:
-  # musl's qsort corrupts its stack when the array has more elements than a
-  # platform-dependent bound. On a 64-bit platform the bound is the 64th
-  # Leonardo number, and no address space can hold that many elements. On a
-  # 32-bit platform it is about seven million. The agent is built for amd64
-  # and arm64 only, and it sorts only lists of files, names and header
-  # fields. Grype's database lists no release that fixes it.
   - vulnerability: CVE-2026-40200
     package:
       name: musl

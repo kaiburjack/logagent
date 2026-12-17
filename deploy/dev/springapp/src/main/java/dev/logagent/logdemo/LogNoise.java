@@ -6,17 +6,8 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
-/**
- * Produces the log traffic logagent is tested against: ordinary single-line
- * events, and — every tenth one — an exception with a cause, which Logback's
- * default console appender prints as a stack trace spanning dozens of lines.
- *
- * Nothing here configures logging. The point of the exercise is what Spring
- * Boot emits out of the box.
- */
 @Component
 public class LogNoise implements ApplicationRunner {
-
     private static final Logger log = LoggerFactory.getLogger(LogNoise.class);
 
     @Override

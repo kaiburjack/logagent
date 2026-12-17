@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Writes seeds and a token dictionary for the differential parse fuzzer:
-#   seeds.py <seed dir> <dictionary file>
 import os, sys
 out, dic = sys.argv[1], sys.argv[2]
 seeds = [

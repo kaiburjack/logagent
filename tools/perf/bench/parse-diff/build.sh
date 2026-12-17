@@ -1,9 +1,4 @@
 #!/bin/sh
-# Builds the differential fuzzer. It compares parse_line at a given revision
-# with the tree's version, natively on the macOS workstation with libFuzzer,
-# ASan and UBSan.
-#   sh tools/perf/bench/parse-diff/build.sh [rev] [arm64|x86_64]   -> prints the binary
-#   sh tools/perf/bench/parse-diff/run.sh [rev] [arch] [seconds]     builds and runs it
 set -e
 D=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$D/../../../.." && pwd)
 REV=${1:-HEAD}; ARCH=${2:-arm64}

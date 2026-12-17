@@ -18,16 +18,10 @@ static constexpr int CPSTORE_DEFAULT_PORT = 443;
 #define CPSTORE_CA_FILE      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 #define CPSTORE_TOKEN        "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-/* A ConfigMap cannot be larger than 1 MiB. The extra room is for the rest of
- * the object (other keys, annotations, managed fields), which is received but
- * not used. */
 static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
-/* The request timeout. Long enough for a slow apiserver. */
 static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
-/* Room for a resourceVersion and its NUL. An object with a longer
- * resourceVersion is rejected as unusable. */
 static constexpr unsigned CPSTORE_VERSION_BYTES = 32;
 
 typedef enum {
@@ -46,30 +40,24 @@ struct cpstore {
     bool     insecure;
     bool     plaintext;
     char     token[8192];
-    /* note_error() logged a failure, and no read has succeeded since. */
     bool     erring;
-    /* The last read failed. It returned neither the object nor a 404. */
     bool     read_failing;
     char     auth[8192 + 16];
 
     char ns[256];
     char name[256];
     char key[256];
-    char item_path[1024]; /* .../configmaps/<name> */
+    char item_path[1024];
 
     buf      text;
-    /* The object's resourceVersion. "" if it was never read or does not
-     * exist. */
     char     rv[CPSTORE_VERSION_BYTES];
-    /* While the object does not exist: the last resourceVersion read plus
-     * one, which stamps the empty document. "" if no version was read. */
     char     gone_rv[CPSTORE_VERSION_BYTES];
     uint32_t generation;
     bool     ready;
     char     err[256];
 
     cpstore_document document;
-    const char      *what; /* the document's name in log messages */
+    const char      *what;
     cpstore_state    state;
     uint64_t      poll_ms;
     uint64_t      next_poll_ms;
@@ -77,7 +65,6 @@ struct cpstore {
     void (*observer)(void *ud);
     void *observer_ud;
 
-    /* Memory for parsing one apiserver response. Reset before each parse. */
     arena scratch;
 
     metric *m_reads;
@@ -85,23 +72,15 @@ struct cpstore {
     metric *m_generation;
 };
 
-/* ----------------------------------------------------------------- auth -- */
-
 static bool read_token(cpstore *s)
 {
     if (!s->token_file || !*s->token_file) {
         s->token[0] = '\0';
         return true;
     }
-    /* Read the token again for every request, as k8s.c does. A projected
-     * token is rotated in place, and a token cached at startup stops working
-     * an hour later. */
     return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
-/* Fills `hdrs` with at most `cap` headers: Accept, Authorization if there is
- * a token, and Content-Type if `body_type` is not nullptr. Returns the number
- * of headers. */
 static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char *body_type)
 {
     size_t n = 0;
@@ -116,14 +95,8 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char
     return n;
 }
 
-/* ---------------------------------------------------------------- state -- */
-
 LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
-/* Records a failed read. Every failure is counted. The first failure in a row
- * is logged as a warning and later ones at debug level. The warning matters
- * because an override store that cannot read keeps the control plane from
- * becoming ready. */
 static void note_error(cpstore *s, const char *fmt, ...)
 {
     va_list ap;
@@ -139,7 +112,6 @@ static void note_error(cpstore *s, const char *fmt, ...)
     s->erring = true;
 }
 
-/* Records a successful read of the ConfigMap, which ends a run of failures. */
 static void note_read(cpstore *s)
 {
     if (s->erring)
@@ -148,9 +120,6 @@ static void note_read(cpstore *s)
     s->err[0] = '\0';
 }
 
-/* Stores the document from the object the apiserver returned. This is the
- * only place where the stored copy changes. Returns false if the response is
- * unusable, and `s->err` holds the reason. */
 static bool adopt(cpstore *s, const char *body, size_t len)
 {
     arena_reset(&s->scratch);
@@ -167,10 +136,6 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return false;
     }
 
-    /* Accept any version. A GET without a resourceVersion is a consistent
-     * read, so a lower version means etcd was restored from a snapshot.
-     * Agents that hold the higher version accept the lower one after
-     * DOCGUARD_PATIENCE_MS (docguard.h). */
     jstr        text = { nullptr, 0 };
     const json_value *data = json_object_get(o, "data");
     if (data)
@@ -178,10 +143,6 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
     bool changed = text.len != s->text.len ||
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
-    /* The version can change while the text stays the same, for example when
-     * a label is added or another key is edited. That change is sent too.
-     * Otherwise an agent that has the text at the new version would treat
-     * this copy as older and delay it (docguard.h). */
     bool moved = strcmp(rv, cpstore_document_version(s)) != 0;
 
     str_copy(s->rv, sizeof(s->rv), rv);
@@ -195,8 +156,6 @@ static bool adopt(cpstore *s, const char *body, size_t len)
         return true;
     }
 
-    /* Free the buffer instead of emptying it, so that a large document does
-     * not keep its memory. */
     buf_free(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
         note_error(s, "out of memory holding the document");
@@ -211,8 +170,6 @@ static bool adopt(cpstore *s, const char *body, size_t len)
     return true;
 }
 
-/* ----------------------------------------------------------------- read -- */
-
 static void take_read(cpstore *s, const http_response *r)
 {
     s->read_failing = true;
@@ -221,19 +178,11 @@ static void take_read(cpstore *s, const http_response *r)
         return;
     }
     if (r->status == 404) {
-        /* A missing ConfigMap is the same as an empty document, and the store
-         * is ready. The version is always cleared. The change is announced
-         * only if there was text before or this is the first read. */
         s->read_failing = false;
         char was[sizeof(s->rv)];
         str_copy(was, sizeof(was), cpstore_document_version(s));
         bool announce = s->text.len || !s->ready;
         buf_free(&s->text);
-        /* The deletion happened after the last version read, so the empty
-         * document is stamped with that version plus one. An agent that has
-         * this empty document then delays the old rules that a lagging
-         * replica still sends (docguard.h). This also works across restarts,
-         * because the agent saves the version with the document. */
         char    *end  = nullptr;
         uint64_t last = s->rv[0] ? strtoull(s->rv, &end, 10) : 0;
         if (s->rv[0] && end && *end == '\0' && last < UINT64_MAX)
@@ -241,7 +190,7 @@ static void take_read(cpstore *s, const http_response *r)
         s->rv[0] = '\0';
         s->ready = true;
         if (!announce && strcmp(was, cpstore_document_version(s)) != 0 && s->observer)
-            s->observer(s->observer_ud); /* same empty text, new version */
+            s->observer(s->observer_ud);
         if (announce) {
             s->generation++;
             metric_set(s->m_generation, s->generation);
@@ -290,8 +239,6 @@ static void start_read(cpstore *s, uint64_t now_ms)
     }
 }
 
-/* ----------------------------------------------------------------- tick -- */
-
 uint64_t cpstore_tick(cpstore *s, uint64_t now_ms)
 {
     http_tick(s->http, now_ms);
@@ -303,8 +250,6 @@ uint64_t cpstore_tick(cpstore *s, uint64_t now_ms)
         return 100;
     return s->next_poll_ms > now_ms ? s->next_poll_ms - now_ms : 0;
 }
-
-/* ------------------------------------------------------------ accessors -- */
 
 const char *cpstore_text(const cpstore *s, size_t *len)
 {
@@ -344,9 +289,6 @@ void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud)
     s->observer_ud = ud;
 }
 
-/* ------------------------------------------------------------- lifetime -- */
-
-/* The log name and the metric names of each document. */
 typedef struct {
     const char *what;
     const char *reads, *reads_help;

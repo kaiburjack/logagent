@@ -1,13 +1,3 @@
-/* test_loop.c -- the event loop's timers.
- *
- * The loop walks its timer table twice on every pass, once to learn how long
- * it may sleep and once to fire what is due, and it walks only as far as the
- * highest slot ever claimed. These hold it to what that must not change: a
- * timer fires whichever slot it is in, the sleep is bounded by the nearest
- * one wherever that sits, a slot given back is taken again, and a timer
- * claimed from inside a callback -- above everything the walk had in front
- * of it when it began -- is still reached. And the tests' clock, which the
- * loop moves on rather than sleeping (mono.h). */
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -36,12 +26,8 @@ static void clear(void)
         g_fired[i] = 0;
 }
 
-/* Passes of the loop until `ms` have gone by, each waiting no longer than the
- * timers say. */
 static void run_for(evloop *l, uint64_t ms)
 {
-    /* One check for however many passes that takes, so that the suite's
-     * count of checks does not move with the clock. */
     uint64_t until  = now_mono_ms() + ms;
     int      failed = 0;
     while (now_mono_ms() < until)
@@ -57,8 +43,6 @@ static void test_a_timer_fires_in_any_slot(void)
         return;
     clear();
 
-    /* Thirty timers, and all but the last cancelled: the one left is in the
-     * thirtieth slot with nothing below it. */
     loop_timer *t[30];
     for (size_t i = 0; i < _Countof(t); i++) {
         t[i] = loop_timer_add(l, 10, 0, fired, (void *)(uintptr_t)i);
@@ -72,13 +56,12 @@ static void test_a_timer_fires_in_any_slot(void)
         CHECK_U64(g_fired[i], 0);
     CHECK_U64(g_fired[29], 1);
 
-    /* Slots given back are taken again, lowest first, and fire from there. */
     CHECK(loop_timer_add(l, 5, 0, fired, (void *)(uintptr_t)35) != nullptr);
     CHECK(loop_timer_add(l, 5, 0, fired, (void *)(uintptr_t)36) != nullptr);
     run_for(l, 30);
     CHECK_U64(g_fired[35], 1);
     CHECK_U64(g_fired[36], 1);
-    CHECK_U64(g_fired[29], 1); /* one-shot: not again */
+    CHECK_U64(g_fired[29], 1);
 
     loop_free(l);
 }
@@ -99,9 +82,6 @@ static void test_the_sleep_is_bounded_by_a_high_slot(void)
     for (size_t i = 0; i < _Countof(low); i++)
         loop_timer_cancel(l, low[i]);
 
-    /* One pass allowed to sleep for a second: it comes back when the timer
-     * in the thirteenth slot is due, not when the second is up -- the twenty
-     * milliseconds to it exactly, on a clock that moves by the waits alone. */
     uint64_t before = loop_now_ms(l);
     CHECK(loop_run_once(l, 1000) == 0);
     CHECK_U64(now_mono_ms() - before, 20);
@@ -113,7 +93,6 @@ static void test_the_sleep_is_bounded_by_a_high_slot(void)
 
 static evloop *g_loop;
 
-/* Claims a slot above every one in use, from inside a callback, due at once. */
 static void claims_another(void *ud)
 {
     fired(ud);
@@ -134,7 +113,6 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     CHECK_U64(g_fired[30], 1);
     CHECK_U64(g_fired[31], 1);
 
-    /* A repeating timer keeps its slot and its beat. */
     loop_timer *beat = loop_timer_add(l, 5, 5, fired, (void *)(uintptr_t)32);
     CHECK(beat != nullptr);
     run_for(l, 60);
@@ -144,7 +122,6 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     run_for(l, 20);
     CHECK_U64(g_fired[32], at);
 
-    /* And a manual one fires each time it is set, never on its own. */
     loop_timer *manual = loop_timer_new(l, fired, (void *)(uintptr_t)33);
     CHECK(manual != nullptr);
     run_for(l, 15);
@@ -159,11 +136,6 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     loop_free(l);
 }
 
-/* Every sink may be told to open sixteen lanes, each lane holds a timer for
- * itself and one for each of its clients, and a reload that replaces sinks
- * holds the old beside the new: a thousand at once are all given one, and
- * given back they are there to be had again. sink/the-largest-configuration-
- * fits-one-loop is the same with the sinks themselves. */
 static void test_room_for_every_lane(void)
 {
     evloop *l = loop_new();
@@ -186,7 +158,6 @@ static void test_room_for_every_lane(void)
     loop_free(l);
 }
 
-/* The kernel's clock, which the tests' stopped one is not. */
 static uint64_t kernel_ms(void)
 {
     struct timespec ts;
@@ -206,9 +177,6 @@ static void drain_pipe(void *ud, uint32_t events)
     (void)!read(g_pipe[0], &c, 1);
 }
 
-/* On the stopped clock a pass that finds nothing to do moves it on by the wait
- * it was allowed, and sleeps none of it; one with a timer due moves it as far
- * as the timer; and one with something to read moves it not at all. */
 static void test_a_stopped_clock_moves_by_the_wait(void)
 {
     evloop *l = loop_new();
@@ -253,9 +221,6 @@ static void on_tick(void *ud, uint32_t events)
         g_ticks++;
 }
 
-/* A wait with no limit is waited, stopped clock or not: it has no length to
- * move the clock on by, and only an event can end it -- here a kernel timer's,
- * which runs on the kernel's clock and not on this one. */
 static void test_an_unlimited_wait_is_waited(void)
 {
     evloop *l = loop_new();
@@ -286,8 +251,6 @@ static void test_an_unlimited_wait_is_waited(void)
     loop_free(l);
 }
 
-/* And started again, the clock runs on from where it stood -- never back --
- * and a wait is slept. */
 static void test_a_running_clock_sleeps_the_wait(void)
 {
     evloop *l = loop_new();
@@ -315,9 +278,6 @@ static void nothing(void *ud, uint32_t events)
     (void)events;
 }
 
-/* What is held is counted until it is given back, however it is given
- * back: a one-shot timer by firing, an owned one by being cancelled, a
- * descriptor by being taken out. */
 static void test_what_is_held_is_counted(void)
 {
     evloop *l = loop_new();
@@ -331,7 +291,7 @@ static void test_what_is_held_is_counted(void)
     loop_timer *owned  = loop_timer_new(l, nullptr, nullptr);
     CHECK(once != nullptr && every != nullptr && owned != nullptr);
     CHECK_U64(loop_timers_held(l), timers + 3);
-    run_for(l, 50); /* the one-shot fires and is given back */
+    run_for(l, 50);
     CHECK_U64(loop_timers_held(l), timers + 2);
     loop_timer_cancel(l, every);
     loop_timer_cancel(l, owned);
@@ -351,7 +311,6 @@ static void test_what_is_held_is_counted(void)
     loop_free(l);
 }
 
-/* Something the loop calls that takes `ud` milliseconds to come back. */
 static void takes(void *ud)
 {
     mono_advance((uint64_t)(uintptr_t)ud);
@@ -363,10 +322,6 @@ static bool work_takes(void *ud)
     return false;
 }
 
-/* A stretch between two waits is counted, once the next wait begins, under
- * every bound it ran past -- whatever in it took the time, a timer, the work
- * or the two together. A wait is no part of one, however long it was, and a
- * stretch of exactly a bound has not run past it. */
 static void test_a_long_stretch_between_waits_is_counted(void)
 {
     evloop *l = loop_new();
@@ -381,7 +336,7 @@ static void test_a_long_stretch_between_waits_is_counted(void)
 
     CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)150) != nullptr);
     CHECK(loop_run_once(l, 1000) == 0);
-    CHECK_U64(loop_slow_turns(l, 0), 0); /* still in it */
+    CHECK_U64(loop_slow_turns(l, 0), 0);
     CHECK(loop_run_once(l, 1000) == 0);
     CHECK_U64(loop_slow_turns(l, 0), 1);
     CHECK_U64(loop_slow_turns(l, 1), 0);
@@ -391,8 +346,6 @@ static void test_a_long_stretch_between_waits_is_counted(void)
     CHECK(loop_run_once(l, 1000) == 0);
     CHECK_U64(loop_slow_turns(l, 0), 1);
 
-    /* Neither half is past a second, nor a gap the loop would call time
-     * not running; the stretch is 1200 ms all the same. */
     CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)600) != nullptr);
     CHECK(loop_run_once(l, 1000) == 0);
     loop_set_work(l, work_takes, (void *)(uintptr_t)600);
@@ -402,7 +355,6 @@ static void test_a_long_stretch_between_waits_is_counted(void)
     CHECK_U64(loop_slow_turns(l, 1), 1);
     CHECK_U64(loop_stalled_ms(l), 0);
 
-    /* One call that does not come back for three seconds is both. */
     CHECK(loop_timer_add(l, 10, 0, takes, (void *)(uintptr_t)3000) != nullptr);
     CHECK(loop_run_once(l, 1000) == 0);
     CHECK(loop_run_once(l, 1000) == 0);
@@ -420,10 +372,6 @@ static void stopped_for_a_while(int sig)
     mono_advance(30000);
 }
 
-/* A process stopped while it waited and then continued has its wait ended
- * by the signal, with nothing to dispatch. That is time not running, which
- * the loop counts as such; it is not a stretch of the loop's own, and the
- * turn after it is as short as it was. */
 static void test_a_wait_a_signal_ended_is_a_wait(void)
 {
     evloop *l = loop_new();
@@ -438,7 +386,6 @@ static void test_a_wait_a_signal_ended_is_a_wait(void)
     struct itimerval in = { .it_value = { .tv_usec = 20000 } };
     CHECK(setitimer(ITIMER_REAL, &in, nullptr) == 0);
 
-    /* No timer and no limit: only the signal ends this. */
     uint64_t at = now_mono_ms();
     CHECK(loop_run_once(l, -1) == 0);
     CHECK_U64(now_mono_ms() - at, 30000);
@@ -449,7 +396,6 @@ static void test_a_wait_a_signal_ended_is_a_wait(void)
     CHECK_U64(loop_stalled_ms(l), 30000);
     CHECK_U64(loop_slow_turns(l, 0), 0);
     CHECK_U64(loop_slow_turns(l, 1), 0);
-    /* And a turn like the three around it. */
     CHECK_U64(loop_turns(l), 4);
     loop_free(l);
 }
@@ -460,8 +406,6 @@ static void count_event(void *ud, uint32_t events)
     ++*(unsigned *)ud;
 }
 
-/* Each wait that ends is a turn of the loop, whatever ended it: its limit,
- * a timer coming due, something to read. */
 static void test_turns_are_counted(void)
 {
     evloop *l = loop_new();

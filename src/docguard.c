@@ -1,4 +1,3 @@
-/* docguard.c -- see docguard.h. */
 #include "docguard.h"
 
 #include <stdlib.h>
@@ -27,7 +26,6 @@ void docguard_free(docguard *g)
 bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint64_t now_ms)
 {
     if (rv >= g->held || (rv == 0 && !g->unstamped_waits)) {
-        /* Apply this document and drop any delayed one. */
         forget_older(g);
         return true;
     }
@@ -36,8 +34,6 @@ bool docguard_offer(docguard *g, uint64_t rv, const char *text, size_t len, uint
         g->behind          = true;
         g->behind_since_ms = now_ms;
     }
-    /* Keep a copy of the newest older document. If the copy fails, the
-     * previous copy stays. */
     if (!g->older || rv >= g->older_rv) {
         char *copy = malloc(len + 1);
         if (copy) {

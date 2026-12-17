@@ -1,5 +1,4 @@
 #!/bin/sh
-# Each mutation: apply to src/pipeline.c, build build-mut unit tests, run, restore.
 cp src/pipeline.c /tmp/pipeline.c.orig
 cp src/podcache.c /tmp/podcache.c.orig
 trap 'cp /tmp/pipeline.c.orig src/pipeline.c; cp /tmp/podcache.c.orig src/podcache.c' EXIT

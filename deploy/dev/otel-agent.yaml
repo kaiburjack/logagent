@@ -1,42 +1,3 @@
-# The OpenTelemetry Collector as a node agent next to logagent, configured to
-# do the same work. tools/perf/live/compare.sh uses it to compare the CPU and
-# memory of the two agents per node, on the same nodes and the same traffic.
-#
-#   kubectl apply -f deploy/dev/otel-agent.yaml
-#   sh tools/perf/live/compare.sh 60
-#
-# The work matches logagent's dev config (deploy/dev/agent.yaml) as closely as
-# the collector's components allow:
-#
-#   input      /var/log/pods, CRI format parsed and partial lines joined, pod
-#              identity from the path, positions stored on the node. Its own
-#              logs are excluded, as logagent excludes its own.
-#   enrich     pod labels from the apiserver (k8sattributes). logagent gets
-#              them streamed from its control plane instead.
-#   parse      JSON objects lifted, Spring Boot's default layout parsed by a
-#              regex, logfmt for the rest. The level becomes the severity and
-#              msg becomes the body. Stack traces are joined to the line
-#              before them and flushed after 1s.
-#   redact     the thirteen keys and the five shapes from logagent's redact:
-#              list, in the body and in lifted fields.
-#   sinks      Loki (lz4), plus Elasticsearch and OTLP to the collector in
-#              otel-dev (both gzip), in batches of up to a thousand records
-#              or 500ms. Documents use the exporter's own (OTel) layout, while
-#              logagent writes ECS. Since 0.12x the exporter picks the layout
-#              per request, not from the config.
-#
-# Intended differences:
-#   - This collector starts at the end of each file, because the comparison
-#     is about the steady state and logagent has already delivered the older
-#     lines.
-#   - It writes to Loki through Loki's OTLP endpoint, because the collector
-#     has no Loki push exporter. So its streams have OTLP's label names, not
-#     logagent's.
-#   - Documents go to their own data stream.
-#   - Every record has deployment.environment=dev-otel-agent.
-# None of logagent's checks reads anything this collector writes. logagent's
-# auto-detected formats (nginx, klog, Envoy, ...) have no counterpart here
-# beyond the three named above.
 ---
 apiVersion: v1
 kind: Namespace
@@ -49,8 +10,6 @@ metadata:
   name: otel-agent
   namespace: otel-agent
 ---
-# Permissions for k8sattributes: pods for the labels, and replica sets and
-# namespaces to find the workload that owns a pod.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -98,14 +57,8 @@ data:
         include_file_name: false
         storage: file_storage
         operators:
-          # Parses the CRI timestamp, stream and P/F flag, joins partial
-          # lines, and reads the namespace, pod, uid and container from the
-          # path.
           - type: container
             id: container
-          # A line that starts with whitespace is joined to the line before
-          # it. This joins a stack trace's frames, as logagent's multiline
-          # does.
           - type: recombine
             id: multiline
             combine_field: body
@@ -177,8 +130,6 @@ data:
             - {tag_name: app.kubernetes.io/component, key: app.kubernetes.io/component, from: pod}
         pod_association:
           - sources: [{from: resource_attribute, name: k8s.pod.uid}]
-      # The keys and shapes from logagent's redact: list, applied to the body
-      # and to lifted fields. $$ is a literal $ in the collector's config.
       transform/redact:
         error_mode: ignore
         log_statements:
@@ -214,8 +165,6 @@ data:
         timeout: 500ms
 
     exporters:
-      # lz4, because Loki's OTLP endpoint accepts gzip, lz4 and zstd, and lz4
-      # is closest to the snappy compression that logagent's Loki sink uses.
       otlp_http/loki:
         logs_endpoint: http://loki.loki-dev:3100/otlp/v1/logs
         compression: lz4
@@ -265,15 +214,12 @@ spec:
       serviceAccountName: otel-agent
       tolerations:
         - {operator: Exists}
-      # Runs as root, like logagent, because the runtime writes /var/log/pods
-      # as root with mode 0640.
       securityContext:
         runAsUser: 0
         runAsGroup: 0
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: otel-agent
-          # The newest release as of 2026-11-24.
           image: otel/opentelemetry-collector-contrib:0.167.0
           imagePullPolicy: IfNotPresent
           args: ["--config=/etc/otel-agent/config.yaml"]
@@ -292,8 +238,6 @@ spec:
             httpGet: {path: /, port: health}
           livenessProbe:
             httpGet: {path: /, port: health}
-          # The same requests and limits as logagent, so neither agent gets
-          # more resources.
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
             limits: {cpu: "1"}

@@ -17,13 +17,9 @@ defaults:
     shell: bash --noprofile --norc -euo pipefail {0}
 
 env:
-  # Only pushes to main save caches. PRs and the merge queue only restore them.
   SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
 
 jobs:
-  # Audits the workflows for security problems. For PRs and the merge queue,
-  # zizmor reports inline annotations. On main it uploads SARIF to code
-  # scanning, which needs security-events: write.
   zizmor:
     name: zizmor
     if: github.event_name != 'push'
@@ -51,17 +47,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      security-events: write # upload the SARIF report to code scanning
-      actions: read # the upload reads the workflow run (private repositories)
+      security-events: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/pins
         id: pins
-      # Private repositories without GitHub Code Security have no code
-      # scanning. There zizmor reports annotations instead, and findings
-      # still fail the job. Any other API response leads to the upload.
       - name: Code scanning available?
         id: code-scanning
         env:
@@ -89,8 +82,6 @@ jobs:
           advanced-security: false
           annotations: true
 
-  # Every check runs even if an earlier one failed, so that the job reports
-  # all findings.
   lint:
     name: actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks, pint
     runs-on: ubuntu-26.04
@@ -101,23 +92,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0 # gitleaks scans the whole history
-      # Installs the tools from tools/go.mod that this job runs with
-      # scripts/tool.
+          fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
           tools: actionlint gitleaks
           save-cache: ${{ env.SAVE_CACHE }}
       - uses: ./.github/actions/pins
         id: pins
-      # Installs the linters that are not Go tools, at the versions this
-      # repository pins, never the runner image's versions:
-      #   - shellcheck, pinned in tools/images.Dockerfile. It is a static
-      #     binary, copied out of its image.
-      #   - yamllint, pinned in tools/python/requirements.txt, with every
-      #     hash checked.
-      # Their steps below run only if this step succeeded. Otherwise the
-      # runner image's own versions would run instead, with other findings.
       - name: shellcheck and yamllint, the pinned versions
         id: pinned
         env:
@@ -135,13 +116,8 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/shellcheck" --version
           "$bin/yamllint" --version
-      # actionlint checks the run: scripts with the shellcheck installed
-      # above.
       - name: actionlint
         run: scripts/tool actionlint -color
-      # Reports only warnings and errors. Nearly all style and info findings
-      # are SC2086 in the drills and in tools/perf/, where flag lists and PID
-      # lists are split on purpose.
       - name: shellcheck
         if: (success() || failure()) && steps.pinned.outcome == 'success'
         run: git ls-files -z -- '*.sh' scripts/tool | xargs -0 --no-run-if-empty shellcheck --severity=warning
@@ -155,33 +131,19 @@ jobs:
       - name: yamllint
         if: (success() || failure()) && steps.pinned.outcome == 'success'
         run: yamllint --strict --format github .
-      # Versions pinned in more than one place must agree.
       - name: Version pins in sync
         if: success() || failure()
         run: scripts/check-version-sync.sh
-      # Checks that docs/metrics.md matches the metrics the source
-      # registers, that every family is on a dashboard, and that every
-      # dashboard query uses only names, labels and values the source has.
       - name: Metrics, their reference and the dashboards agree
         if: success() || failure()
         run: python3 scripts/metrics-doc.py --check
-      # Looks for secrets in every commit. .gitleaks.toml holds the built-in
-      # rules plus the documented allowlists.
       - name: gitleaks (full history)
         if: success() || failure()
         run: scripts/tool gitleaks git --no-banner --redact --verbose .
-      # Checks the chart's alert rules (.pint.hcl). Each expression must
-      # parse, and each template may use only labels that its query keeps.
-      # Every alert must have a summary, a description and a severity.
       - name: pint
         if: success() || failure()
         run: scripts/pint.sh
 
-  # Runs Semgrep's registry rules over the workflows, the Containerfiles, the
-  # scripts and the C code. scripts/semgrep.sh lists the rule sets and why
-  # each is used. .semgrepignore lists the files that are skipped. The image
-  # is the one pinned in tools/images.Dockerfile. The rules are downloaded
-  # from semgrep.dev.
   semgrep:
     name: Semgrep
     runs-on: ubuntu-26.04
@@ -195,7 +157,6 @@ jobs:
       - name: Semgrep
         run: scripts/semgrep.sh
 
-  # The check to require in branch protection.
   lint-ok:
     name: lint-ok
     if: ${{ always() }}

@@ -1,21 +1,4 @@
 #!/bin/sh
-# Scans the parts of a release for known vulnerabilities with Grype. The
-# Grype version is the one pinned in tools/images.Dockerfile.
-#
-#   scripts/grype.sh vendored       the libraries compiled into the binary
-#                                   (scripts/vendored-sbom.sh), by version
-#   scripts/grype.sh image REF      a local image, by the packages in it
-#   CONTAINER_ENGINE=podman scripts/grype.sh vendored
-#
-# vendored fails on any finding rated high or critical, fixed or not. This
-# tree controls the version of each vendored library. A finding that cannot
-# be fixed by an upgrade is reviewed and listed in .grype.yaml with its
-# reason. image fails on high or critical findings that have a fix, like the
-# Trivy scan of the same image. The packages come from the base image, and a
-# fix that its distribution has not released cannot be pulled.
-#
-# The vulnerability database is downloaded when the copy in
-# $GRYPE_DB_CACHE_DIR (default build/tools/grype-db) is missing or old.
 set -e
 cd "$(dirname "$0")/.."
 engine=${CONTAINER_ENGINE:-docker}

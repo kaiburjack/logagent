@@ -1,15 +1,3 @@
-/* Shows what fuzz_redact's planted-secret property saw for one input: the
- * rule the first byte selects, the plant the last byte picks and where it
- * goes, the line with the plant in it and what redaction made of that line,
- * both with control bytes escaped. It includes fuzz_redact.c for PLANTS and
- * KEYS. On a workstation, with util_pure.c as tools/perf/redact-native.sh
- * makes it:
- *
- *   clang -std=c2y -g -fsanitize=address,undefined -Isrc -Itests -Itests/fuzz \
- *       src/redact.c src/mono.c OUT/util_pure.c tests/fuzz/fuzz_sink.c \
- *       tools/perf/redact/plantshow.c -o OUT/plantshow
- *   OUT/plantshow crash-<hash>
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

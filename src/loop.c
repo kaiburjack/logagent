@@ -11,11 +11,6 @@
 #include "util.h"
 
 static constexpr int LOOP_MAX_EVENTS = 64;
-/* Timers live in chunks allocated as needed and never moved, so owners'
- * pointers stay valid. A typical configuration needs a few dozen, the
- * largest several hundred (up to 16 lanes per sink, 2-3 timers per lane, old
- * and new sinks side by side during a reload). The ceiling catches leaks; it
- * is not a budget. */
 static constexpr size_t LOOP_TIMER_CHUNK = 64;
 static constexpr size_t LOOP_MAX_TIMERS  = 4096;
 
@@ -23,7 +18,7 @@ typedef struct {
     loop_io_fn cb;
     void      *ud;
     uint32_t   events;
-    uint64_t   added_seq; /* the dispatch batch that registered it */
+    uint64_t   added_seq;
     bool       active;
 } io_slot;
 
@@ -32,9 +27,9 @@ struct loop_timer {
     void         *ud;
     uint64_t      deadline_ms;
     uint64_t      repeat_ms;
-    bool          used;   /* the slot belongs to somebody */
-    bool          active; /* ... and is currently armed */
-    bool          manual; /* from loop_timer_new: firing does not release it */
+    bool          used;
+    bool          active;
+    bool          manual;
 };
 
 struct evloop {
@@ -42,31 +37,22 @@ struct evloop {
     io_slot     *slots;
     size_t       slot_count;
     loop_timer  *timer_chunk[LOOP_MAX_TIMERS / LOOP_TIMER_CHUNK];
-    /* One past the highest slot ever claimed. Slots are taken lowest first,
-     * so the two walks per iteration stay as short as the timer count. */
     size_t       timer_top;
     loop_work_fn work;
     void        *work_ud;
     uint64_t     now_ms;
     uint64_t     dispatch_seq;
     bool         stop;
-    /* The last clock read, and the stalled total: see loop_stalled_ms(). */
     uint64_t     looked_ms;
     uint64_t     stalled_ms;
-    /* The last wait's end, and slow stretch counts: see loop_slow_turns(). */
     uint64_t     woke_ms;
     bool         woke;
     uint64_t     slow[_Countof(LOOP_SLOW_MS)];
-    uint64_t     turns; /* loop_turns() */
+    uint64_t     turns;
 };
 
-/* A gap between clock reads this much over the expected one is a stall.
- * Work is bounded to milliseconds a turn. */
 static constexpr uint64_t LOOP_STALL_MS = 1000;
 
-/* A clock read at `now`, `expected` ms after the last. A gap more than
- * LOOP_STALL_MS longer than that adds its excess over `expected` to the
- * stalled time. */
 static void looked(evloop *l, uint64_t now, uint64_t expected)
 {
     uint64_t gap = now > l->looked_ms ? now - l->looked_ms : 0;
@@ -103,7 +89,6 @@ void loop_free(evloop *l)
     free(l);
 }
 
-/* fds are small dense integers, so a flat table indexed by fd is O(1). */
 static io_slot *slot_for(evloop *l, int fd, bool grow)
 {
     if (fd < 0)
@@ -166,8 +151,6 @@ int loop_del_fd(evloop *l, int fd)
     io_slot *s = slot_for(l, fd, false);
     if (!s || !s->active)
         return -1;
-    /* Clear the slot first: an event for this fd may already be in the batch
-     * being dispatched, and dispatch re-checks the slot. */
     s->active = false;
     s->cb     = nullptr;
     s->ud     = nullptr;
@@ -200,8 +183,6 @@ size_t loop_fds_watched(const evloop *l)
     return n;
 }
 
-/* Claims the lowest free slot for a disarmed timer, keeping the walks short;
- * else the table grows. */
 static loop_timer *timer_claim(evloop *l, loop_timer_fn cb, void *ud, bool manual)
 {
     size_t i = 0;
@@ -295,7 +276,6 @@ uint64_t loop_slow_turns(const evloop *l, size_t bound)
     return bound < _Countof(l->slow) ? l->slow[bound] : 0;
 }
 
-/* A wait ended at `now`; a stretch begins. */
 static void woke(evloop *l, uint64_t now)
 {
     l->woke_ms = now;
@@ -303,8 +283,6 @@ static void woke(evloop *l, uint64_t now)
     l->turns++;
 }
 
-/* The next wait begins: count the stretch under every bound it passed.
- * Before the first wait there is no stretch (startup). */
 static void turn_done(evloop *l)
 {
     if (!l->woke)
@@ -322,8 +300,6 @@ uint64_t loop_now_ms(const evloop *l)
 
 static int next_timeout_ms(const evloop *l, bool work_pending)
 {
-    /* `stop` does not shorten the wait: the shutdown drain keeps calling
-     * loop_run_once() after loop_stop(), and must not busy-poll. */
     if (work_pending)
         return 0;
 
@@ -349,9 +325,6 @@ static int next_timeout_ms(const evloop *l, bool work_pending)
 
 static void fire_timers(evloop *l)
 {
-    /* By index, safe against callbacks adding or cancelling timers: chunks
-     * never move. The bound is reread, so a timer claimed above it is
-     * reached in this pass. */
     for (size_t i = 0; i < l->timer_top; i++) {
         loop_timer *t = timer_at(l, i);
         if (!t->active || t->deadline_ms > l->now_ms)
@@ -360,7 +333,6 @@ static void fire_timers(evloop *l)
         loop_timer_fn cb = t->cb;
         void         *ud = t->ud;
         if (t->repeat_ms > 0) {
-            /* Skip missed firings, no catching up. */
             t->deadline_ms += t->repeat_ms;
             if (t->deadline_ms <= l->now_ms)
                 t->deadline_ms = l->now_ms + t->repeat_ms;
@@ -369,7 +341,6 @@ static void fire_timers(evloop *l)
             if (!t->manual)
                 t->used = false;
         }
-        /* A timer with no callback only bounds the sleep. */
         if (cb)
             cb(ud);
     }
@@ -379,17 +350,13 @@ int loop_run_once(evloop *l, int max_wait_ms)
 {
     struct epoll_event events[LOOP_MAX_EVENTS];
 
-    /* Since the last look: the previous turn's sockets and timers. */
     l->now_ms = now_mono_ms();
     looked(l, l->now_ms, 0);
 
     bool work_pending = false;
     if (l->work) {
-        /* The work function may switch to a narrower phase itself. */
         phase_switch(PHASE_WORK);
         work_pending = l->work(l->work_ud);
-        /* Reread the clock: the work may take its whole budget, and a timer
-         * due meanwhile would otherwise wait its whole delay again. */
         l->now_ms = now_mono_ms();
         looked(l, l->now_ms, 0);
     }
@@ -398,14 +365,11 @@ int loop_run_once(evloop *l, int max_wait_ms)
     if (timeout < 0 || timeout > max_wait_ms)
         timeout = max_wait_ms;
 
-    /* Idle, not CPU. The unit tests' stopped clock does not wait; when
-     * nothing came, it advances by the timeout instead (mono.h). */
     turn_done(l);
     phase_switch(PHASE_IDLE);
     int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, mono_wait_ms(timeout));
     if (n < 0) {
         if (errno == EINTR) {
-            /* Still a wait: its time is not the next stretch's. */
             woke(l, now_mono_ms());
             return 0;
         }
@@ -419,21 +383,16 @@ int loop_run_once(evloop *l, int max_wait_ms)
     looked(l, l->now_ms, timeout > 0 ? (uint64_t)timeout : 0);
     woke(l, l->now_ms);
 
-    /* Each batch gets a number, saved by registrations made during it. An
-     * event here belongs to an older registration, so a slot with the
-     * current number is a recycled fd (a callback closed the old one and the
-     * kernel reused it): the event is the dead registration's. */
     l->dispatch_seq++;
 
-    /* Socket work, including all TLS, happens here, not in sink_tick. */
     phase_switch(PHASE_IO);
     for (int i = 0; i < n; i++) {
         int      fd = events[i].data.fd;
         io_slot *s  = slot_for(l, fd, false);
         if (!s || !s->active || !s->cb)
-            continue; /* deregistered by an earlier callback in this batch */
+            continue;
         if (s->added_seq == l->dispatch_seq)
-            continue; /* registered by an earlier callback in this batch */
+            continue;
         s->cb(s->ud, events[i].events);
     }
 
@@ -445,8 +404,6 @@ int loop_run_once(evloop *l, int max_wait_ms)
 int loop_run(evloop *l)
 {
     while (!l->stop) {
-        /* INT32_MAX, not -1: loop_run_once() clamps to it, which with -1
-         * would ignore every timer. */
         if (loop_run_once(l, INT32_MAX) != 0)
             return -1;
     }

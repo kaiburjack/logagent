@@ -5,19 +5,17 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Sustained rate and burst allowance for the agent's own logging. */
 static constexpr unsigned LOG_RATE_PER_SEC = 100u;
 static constexpr unsigned LOG_BURST        = 200u;
-/* A single line never grows past this; anything longer is truncated. */
 static constexpr unsigned LOG_LINE_MAX = 8192u;
 
 static struct {
     log_level level;
     uint64_t  tokens;
     uint64_t  last_refill_ms;
-    uint64_t  suppressed;       /* dropped since the last emitted summary */
+    uint64_t  suppressed;
     uint64_t  suppressed_total;
-    uint64_t  said[LOG_DEBUG + 1]; /* log_said_count() */
+    uint64_t  said[LOG_DEBUG + 1];
     buf       line;
 } g_log = {
     .level          = LOG_INFO,
@@ -88,7 +86,6 @@ static bool take_token(uint64_t now_ms)
     return true;
 }
 
-/* Writes the buffer as one line. A short write is rare and not retried. */
 static void emit(buf *b)
 {
     if (buf_putc(b, '\n') != 0)
@@ -132,8 +129,6 @@ void log_msg(log_level level, const char *fmt, ...)
 
     uint64_t now_real = now_real_ns();
 
-    /* Report what the limiter dropped before this message, so a flood leaves
-     * a trace rather than a silent gap. */
     if (g_log.suppressed > 0) {
         uint64_t n = g_log.suppressed;
         if (start_line(&g_log.line, LOG_WARN, now_real) == 0) {
@@ -146,8 +141,6 @@ void log_msg(log_level level, const char *fmt, ...)
             if (buf_puts(&g_log.line, "\"}") == 0) {
                 emit(&g_log.line);
                 g_log.said[LOG_WARN]++;
-                /* Cleared only once the notice is written: building it can
-                 * fail to allocate, and the count must not be lost. */
                 g_log.suppressed -= n;
             }
         }
@@ -170,7 +163,6 @@ void log_msg(log_level level, const char *fmt, ...)
         return;
     emit(&g_log.line);
 
-    /* Do not let one long message pin memory for the process lifetime. */
     if (g_log.line.cap > LOG_LINE_MAX * 2)
         buf_free(&g_log.line);
 }

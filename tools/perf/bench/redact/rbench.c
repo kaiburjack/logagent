@@ -1,4 +1,3 @@
-/* Instructions for the masking the pipeline does on allocdrill's JSON line. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

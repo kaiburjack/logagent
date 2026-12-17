@@ -1,4 +1,3 @@
-/* podcache.c -- see podcache.h. */
 #include "podcache.h"
 
 #include <ctype.h>
@@ -9,43 +8,30 @@
 #include "log.h"
 #include "util.h"
 
-/* The byte limit for each blob of a pod. Annotations are user input, and
- * some are large. For example, last-applied-configuration contains the whole
- * manifest. */
 static constexpr int PODCACHE_MAX_META_BYTES = 4096;
 static constexpr uint64_t NS_A_SECOND = UINT64_C(1000000000);
-/* Values up to this length are stored first, because rules test short
- * values. */
 static constexpr size_t PODCACHE_SHORT_VALUE = 256;
 
-/* The labels of a namespace, stored once for all of its pods. */
 struct pod_ns_labels {
     uint32_t refs;
     uint32_t count;
-    char     pairs[]; /* "key\0value\0", like a pod's labels */
+    char     pairs[];
 };
 
-/* A namespace and its labels. Every pod in the namespace points to the
- * labels. */
 typedef struct ns_entry {
     struct ns_entry      *next;
     char                  uid[PODCACHE_UID_MAX];
     char                 *name;
-    struct pod_ns_labels *labels; /* never nullptr */
+    struct pod_ns_labels *labels;
     uint64_t              rv;
     bool                  seen;
 } ns_entry;
 
 static void nsl_unref(struct pod_ns_labels *l);
 
-/* A fixed-size table. Beyond PODCACHE_MAX_NAMESPACES, a namespace's labels
- * are unknown. */
 static constexpr uint32_t NS_BUCKETS            = 256;
 static constexpr uint32_t PODCACHE_MAX_NAMESPACES = 16384;
 
-/* A pod that did not fit in the cache: a hash of its UID and the last
- * version received. The version is checked against a snapshot's watermark,
- * like that of a cached pod. */
 typedef struct {
     uint64_t id;
     uint64_t rv;
@@ -56,13 +42,8 @@ struct podcache {
     uint32_t max_labels;
     uint32_t max_pods;
     metric  *m_pods;
-    metric  *m_cut; /* labels and annotations that did not fit */
-    /* Pods refused because the cache was full. Their lines are sent without
-     * labels. */
+    metric  *m_cut;
     metric  *m_refused;
-    /* Refused pods that still exist and are still not cached, for the gauge.
-     * `refused_more` is set when there were more than the array can track.
-     * It stays set until a list shows otherwise. */
     metric      *m_refused_now;
     refused_pod *refused;
     uint32_t     refused_count;
@@ -73,48 +54,37 @@ struct podcache {
     metric  *m_let_go_deleted;
     char    *keep_first;
     bool     track_node;
-    bool     full_warned; /* the max_pods warning is logged once */
+    bool     full_warned;
 
-    /* The cluster's namespaces, by name, if this cache receives them. */
     bool       namespaces;
     bool       ns_synced;
     bool       ns_full_warned;
     uint32_t   ns_count;
-    ns_entry **ns_buckets; /* NS_BUCKETS of them */
+    ns_entry **ns_buckets;
 
-    uint32_t    mask; /* buckets - 1; buckets is a power of two */
+    uint32_t    mask;
     pod_entry **buckets;
-    /* The same entries by namespace/name, and mirror pods by manifest hash,
-     * including kept deleted ones. A static pod's log directory is named by
-     * the hash, not by the mirror pod's UID. */
     pod_entry **name_buckets;
     pod_entry **mirror_buckets;
-    /* The same entries by node and by pod IP, for a control plane. nullptr
-     * otherwise. */
     pod_entry **node_buckets;
     pod_entry **ip_buckets;
 
     uint32_t pod_count;
     uint32_t generation;
     bool     synced;
-    bool recalled_known; /* see podcache_know_recalled */
+    bool recalled_known;
 
     podcache_observer_fn observer;
     void                *observer_ud;
 
-    /* Deleted pods that are kept for their files. See podcache_set_in_use. */
     podcache_in_use_fn in_use;
     void              *in_use_ud;
     uint32_t           deleted_count;
     uint32_t           deleted_seq;
     bool               deleted_full_warned;
 
-    /* Set when the cache may hold a pod that has ended but is not deleted.
-     * Set on put, and cleared when a search finds no such pod. */
     bool maybe_ended;
 };
-
-/* ---------------------------------------------------------------- hashes -- */
 
 static uint32_t fnv(const char *s)
 {
@@ -142,8 +112,6 @@ static uint32_t hash_name(const char *ns, const char *name)
     return h;
 }
 
-/* ---------------------------------------------------------------- lookup -- */
-
 static pod_entry *cache_find(const podcache *pc, const char *uid)
 {
     for (pod_entry *e = pc->buckets[fnv(uid) & pc->mask]; e; e = e->next)
@@ -152,11 +120,8 @@ static pod_entry *cache_find(const podcache *pc, const char *uid)
     return nullptr;
 }
 
-/* The annotation in which a mirror pod stores the hash of its manifest. */
 static const char MIRROR_KEY[] = "kubernetes.io/config.mirror";
 
-/* Returns the mirror pod of manifest `hash`. Prefers a live pod, and
- * otherwise returns a kept deleted one. */
 static pod_entry *cache_find_mirror(const podcache *pc, const char *hash)
 {
     pod_entry *kept = nullptr;
@@ -203,9 +168,6 @@ static pod_entry *cache_find_by_name(const podcache *pc, const char *ns, const c
     return nullptr;
 }
 
-/* Returns whether the UID field of a log directory is an apiserver UID
- * (8-4-4-4-12 hex) and not a kubelet manifest hash (32 hex digits, no
- * dashes). */
 static bool looks_like_uuid(const char *s)
 {
     size_t i = 0;
@@ -221,21 +183,12 @@ static bool looks_like_uuid(const char *s)
     return i == 36;
 }
 
-/* Returns the pod of a log directory. Looks it up by UID first. For static
- * pods, such as the node's control plane, it then looks up the manifest hash
- * that the mirror pod carries, and then the namespace and name. The name
- * lookup returns nullptr if it finds a mirror pod of another manifest. That
- * happens after a manifest was edited, while the old pod's last lines are
- * still read. */
 static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
 {
     const pod_entry *e = id->pod_uid ? cache_find(pc, id->pod_uid) : nullptr;
     if (e)
         return e;
 
-    /* Do not fall back for a real UID. That pod was most likely just
-     * deleted, and the pod that now has its name is a different pod, because
-     * a StatefulSet reuses names. */
     if (id->pod_uid && looks_like_uuid(id->pod_uid))
         return nullptr;
     if (id->pod_uid && *id->pod_uid) {
@@ -252,12 +205,6 @@ static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
     return e;
 }
 
-/* ----------------------------------------------------------------- links -- */
-
-/* One unlink function per chain, because a generic one by field offset
- * needs a cast that -Wcast-align rejects. Each must run before the strings it
- * hashes are freed or replaced. Otherwise a renamed pod would stay linked
- * under its old key. */
 static void unlink_by_name(podcache *pc, pod_entry *e)
 {
     if (!e->namespace_ || !e->name)
@@ -341,8 +288,6 @@ static void entry_free(pod_entry *e)
     free(e);
 }
 
-/* Returns whether the apiserver has another, live mirror pod of the same
- * manifest. */
 static bool mirror_succeeded(const podcache *pc, const pod_entry *e)
 {
     for (const pod_entry *m = pc->mirror_buckets[fnv(e->mirror_of) & pc->mask]; m;
@@ -352,9 +297,6 @@ static bool mirror_succeeded(const podcache *pc, const pod_entry *e)
     return false;
 }
 
-/* Returns whether the agent still reads a deleted pod's files. For a mirror
- * pod this includes the files under its manifest hash, unless a live mirror
- * pod of that manifest, recreated by the kubelet, now covers them. */
 static bool still_read(const podcache *pc, const pod_entry *e)
 {
     if (!pc->in_use)
@@ -364,19 +306,12 @@ static bool still_read(const podcache *pc, const pod_entry *e)
             pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->mirror_of));
 }
 
-/* Removes a kept pod from the mirror index and frees it. Besides the UID
- * table, the mirror index is the only one that holds a kept pod. */
 static void entry_drop(podcache *pc, pod_entry *e)
 {
     unlink_mirror(pc, e);
     entry_free(e);
 }
 
-/* Handles a pod that the apiserver no longer has. Removes it from the name,
- * node and IP indexes. Then frees it, or keeps it unchanged while its files
- * are read. A kept pod stays in the UID table and the mirror index. `pp` is
- * its link in the by-UID chain. Returns whether it was freed, which
- * increments the generation. */
 static bool entry_delete(podcache *pc, pod_entry **pp, pod_entry *e)
 {
     bool keep = still_read(pc, e);
@@ -397,9 +332,6 @@ static bool entry_delete(podcache *pc, pod_entry **pp, pod_entry *e)
     return true;
 }
 
-/* Releases deleted pods whose files are no longer read. Then, while more
- * than max_pods deleted pods remain, releases the one deleted longest ago.
- * The rest of its files is read without labels. */
 static void reap_deleted(podcache *pc)
 {
     if (!pc->deleted_count)
@@ -443,9 +375,6 @@ static void reap_deleted(podcache *pc)
     }
 }
 
-/* ------------------------------------------------------------------ blobs -- */
-
-/* Looks up one key in a "key\0value\0" blob. */
 static const char *blob_get(const char *blob, uint32_t count, const char *key)
 {
     const char *p = blob;
@@ -472,15 +401,13 @@ bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const 
     return true;
 }
 
-/* Returns whether two blobs hold the same pairs in the same order. Both
- * follow the object's member order, so the order is stable. */
 static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
 {
     if (ac != bc)
         return false;
     if (!a || !b)
         return a == b;
-    for (uint32_t i = 0; i < ac * 2; i++) { /* keys and values alternately */
+    for (uint32_t i = 0; i < ac * 2; i++) {
         if (strcmp(a, b) != 0)
             return false;
         a += strlen(a) + 1;
@@ -489,8 +416,6 @@ static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
     return true;
 }
 
-/* Creates a namespace's labels from a blob and frees the blob. Returns
- * nullptr when out of memory. */
 static struct pod_ns_labels *nsl_new(char *blob, uint32_t count)
 {
     const char *end = blob;
@@ -522,8 +447,6 @@ static void nsl_unref(struct pod_ns_labels *l)
         free(l);
 }
 
-/* Returns whether two label sets are equal. nullptr means unknown and is
- * equal only to nullptr. */
 static bool nsl_same(const struct pod_ns_labels *a, const struct pod_ns_labels *b)
 {
     if (a == b)
@@ -532,12 +455,8 @@ static bool nsl_same(const struct pod_ns_labels *a, const struct pod_ns_labels *
            (a->count == 0 || blob_same(a->pairs, a->count, b->pairs, b->count));
 }
 
-/* Appends one pair to the blob. Returns 1 if stored, 0 if it does not fit,
- * and -1 when out of memory. */
 static int store_pair(buf *b, const json_member *m)
 {
-    /* Cut at an embedded NUL (a decoded \u0000), because the blob is read
-     * with strlen. */
     size_t      klen = m->key_len, vlen = m->value->u.str.len;
     const char *knul = memchr(m->key, '\0', klen);
     const char *vnul = memchr(m->value->u.str.s, '\0', vlen);
@@ -545,10 +464,6 @@ static int store_pair(buf *b, const json_member *m)
         klen = (size_t)(knul - m->key);
     if (vnul)
         vlen = (size_t)(vnul - m->value->u.str.s);
-    /* Skip a pair that does not fit and continue. Annotations arrive
-     * sorted, so one large value early in the list
-     * (last-applied-configuration) would otherwise push out every later one,
-     * including the sink override. */
     if (b->len + klen + vlen + 2 > PODCACHE_MAX_META_BYTES)
         return 0;
     if (buf_append(b, m->key, klen) != 0 || buf_append(b, "", 1) != 0 ||
@@ -557,7 +472,6 @@ static int store_pair(buf *b, const json_member *m)
     return 1;
 }
 
-/* Returns whether `key` is one of the lines of `list`. */
 static bool is_a_line_of(const char *list, const char *key, size_t klen)
 {
     for (const char *p = list; *p;) {
@@ -570,14 +484,9 @@ static bool is_a_line_of(const char *list, const char *key, size_t klen)
     return false;
 }
 
-/* The order in which pairs are stored when not all of them fit. See
- * flatten. */
 enum { THE_FIRST, THE_SHORT, THE_REST, PASSES };
-/* A member that is not a string belongs to no pass. */
 static constexpr uint8_t NOT_A_PAIR = PASSES;
 
-/* The number of pairs whose pass is computed once and stored. Nearly every
- * object has fewer pairs. */
 static constexpr uint32_t FLATTEN_CLASSED = 64;
 
 static uint8_t pass_of(const json_member *m, const char *first, size_t first_len)
@@ -589,12 +498,6 @@ static uint8_t pass_of(const json_member *m, const char *first, size_t first_len
     return m->value->u.str.len <= PODCACHE_SHORT_VALUE ? THE_SHORT : THE_REST;
 }
 
-/* Flattens a JSON object of strings into "key\0value\0...", within the count
- * and byte limits. Returns nullptr if there is nothing to store. When out of
- * memory, sets `oom` and returns nullptr. When not all pairs fit, the keys in
- * `first` (one per line) go first, then short values, then the rest. In
- * plain key order, early annotations could push out the one that names the
- * pod's sinks. `cut` counts the pairs left out. */
 static char *flatten(const json_value *obj, uint32_t max_count, const char *first,
                      uint32_t *out_count, uint32_t *cut, bool *oom)
 {
@@ -632,25 +535,16 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
         buf_free(&b);
         return nullptr;
     }
-    return b.p; /* the caller owns the blob */
+    return b.p;
 }
 
-/* The ended instances in one container's status. `state` and
- * `restartCount` describe the latest instance, and `lastState` the one
- * before. The exception is a container that waits to restart. The kubelet
- * then moves the latest instance's `state.terminated` to `lastState`. This
- * case is detected because `lastState` then has the same `containerID` as the
- * status. A container that the runtime lost (a reboot wiped its state) waits
- * with no containerID, and its `lastState` could be either instance. */
 typedef struct {
-    bool              done;    /* the instance of the restart count ended */
-    bool              counted; /* the status has a restart count */
-    /* The end of neither instance is known, because the runtime lost the
-     * container. */
+    bool              done;
+    bool              counted;
     bool              unsure;
     uint64_t          count;
-    const json_value *cur;  /* how that instance ended, or nullptr */
-    const json_value *prev; /* how the one before it ended, or nullptr */
+    const json_value *cur;
+    const json_value *prev;
 } status_ends;
 
 static void status_ends_of(const json_value *item, status_ends *out)
@@ -683,8 +577,6 @@ static void status_ends_of(const json_value *item, status_ends *out)
     }
 }
 
-/* Converts a status's `terminated` object to the stored form. Returns false
- * if it has no exit code or no time. */
 static bool termination_of(const json_value *t, pod_termination *out)
 {
     if (!t || t->kind != JSON_OBJECT)
@@ -695,7 +587,6 @@ static bool termination_of(const json_value *t, pod_termination *out)
     if (!code || code->kind != JSON_NUMBER || !code->u.num.is_int || code->u.num.i < INT32_MIN ||
         code->u.num.i > INT32_MAX)
         return false;
-    /* Go's zero time, 0001-01-01T00:00:00Z, means that no time is set. */
     if (!at.s || at.len < 20 || memcmp(at.s, "1970", 4) < 0 ||
         !rfc3339_parse(at.s, at.len, &ns) || ns < NS_A_SECOND)
         return false;
@@ -705,7 +596,6 @@ static bool termination_of(const json_value *t, pod_termination *out)
     if (sig && sig->kind == JSON_NUMBER && sig->u.num.is_int && sig->u.num.i > 0 &&
         sig->u.num.i <= INT32_MAX)
         out->signal = (int32_t)sig->u.num.i;
-    /* Turned into a single word, because it is written into a record. */
     jstr why = jstr_of(json_object_get(t, "reason"));
     for (size_t i = 0; why.s && i < why.len && i + 1 < sizeof(out->reason); i++) {
         unsigned char c = (unsigned char)why.s[i];
@@ -714,7 +604,6 @@ static bool termination_of(const json_value *t, pod_termination *out)
     return true;
 }
 
-/* Converts an end to the value of its pair, and back. */
 static int end_put(char *out, size_t cap, uint64_t instance, const pod_termination *t)
 {
     return snprintf(out, cap, "%llu %d %d %llu %s", (unsigned long long)instance,
@@ -734,9 +623,6 @@ static bool end_get(const char *v, uint64_t *instance, pod_termination *t)
     return true;
 }
 
-/* Appends one pair for `name` to the blob of ends. Returns false when out of
- * memory. A pair that does not fit is left out, and the function returns
- * true. */
 static bool end_add(buf *b, jstr name, const char *v, size_t vlen, uint32_t max_count,
                     uint32_t *count)
 {
@@ -749,10 +635,6 @@ static bool end_add(buf *b, jstr name, const char *v, size_t vlen, uint32_t max_
     return true;
 }
 
-/* Returns how the pod's container instances ended, as one pair per instance
- * that a status reports (status_ends_of). Each pair is the container name and
- * end_put's value. Where a status is unsure, the pairs are copied from
- * `held`, the cached entry of the pod. */
 static char *flatten_ends(const json_value *pod, const pod_entry *held, uint32_t max_count,
                           uint32_t *out_count, bool *oom)
 {
@@ -808,10 +690,6 @@ static char *flatten_ends(const json_value *pod, const pod_entry *held, uint32_t
     return b.p;
 }
 
-/* Returns the entry names in the lists of `parent`, as a blob with empty
- * values. With `terminated`, returns only entries whose instance terminated
- * (status_ends_of), with their restartCount as the value
- * (pod_meta.finished). */
 static char *flatten_list_names(const json_value *parent, const char *const *lists, size_t nlists,
                                 bool terminated, uint32_t max_count, uint32_t *out_count,
                                 bool *oom)
@@ -861,9 +739,6 @@ static char *flatten_list_names(const json_value *parent, const char *const *lis
     return b.p;
 }
 
-/* Returns the containers whose instance has terminated: a finished init
- * container, or any container between an exit and its next start. The
- * instance's file gets no more lines. The next instance writes its own file. */
 static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint32_t *out_count,
                                 bool *oom)
 {
@@ -873,8 +748,6 @@ static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint3
                               max_count, out_count, oom);
 }
 
-/* --------------------------------------------------------------- mutation -- */
-
 static uint64_t rv_of(const json_value *meta)
 {
     char s[24];
@@ -882,11 +755,10 @@ static uint64_t rv_of(const json_value *meta)
         return 0;
     for (const char *p = s; *p; p++)
         if (!isdigit((unsigned char)*p))
-            return 0; /* not a number, so no ordering check */
+            return 0;
     return strtoull(s, nullptr, 10);
 }
 
-/* Makes room by removing an ended pod. Returns whether one was found. */
 static bool evict_ended(podcache *pc)
 {
     if (!pc->maybe_ended)
@@ -902,11 +774,8 @@ static bool evict_ended(podcache *pc)
     return false;
 }
 
-/* The longest "Kind/name" that is stored. A name is at most 253 bytes. */
 static constexpr size_t OWNER_MAX = 320;
 
-/* Returns the length of `name` without a trailing `-<hash>`, or 0 if it has
- * none. */
 static size_t cut_hash(jstr name, jstr hash)
 {
     if (!hash.s || !hash.len || name.len < hash.len + 2)
@@ -917,12 +786,6 @@ static size_t cut_hash(jstr name, jstr hash)
     return at - 1;
 }
 
-/* Returns the pod's workload as "Kind/name", from the owner reference marked
- * as controller, or nullptr if there is none. The ReplicaSet of a Deployment
- * or Argo Rollout is named `<workload>-<hash>`, and the pod has the hash in
- * pod-template-hash or rollouts-pod-template-hash. Removing the hash gives
- * the workload's name without another request. Any other owner is used as it
- * is. */
 static char *owner_of(const json_value *meta, bool *oom)
 {
     const json_value *refs = json_object_get(meta, "ownerReferences");
@@ -972,8 +835,6 @@ static bool str_same(const char *a, const char *b)
     return a == b || (a && b && strcmp(a, b) == 0);
 }
 
-/* ------------------------------------------------------------ namespaces -- */
-
 static uint32_t fnv_n(const char *s, size_t len)
 {
     uint32_t h = 2166136261u;
@@ -1001,10 +862,6 @@ static void ns_free(ns_entry *n)
     free(n);
 }
 
-/* Points a pod, including a kept deleted one, to its namespace's labels. If
- * the pod already had the same pairs (from the saved state), nothing else
- * changes. Otherwise the generation is incremented, and the observer is
- * called for a live pod. */
 static void ns_stamp_pod(podcache *pc, pod_entry *e, const ns_entry *n)
 {
     if (e->ns_labels == n->labels)
@@ -1019,8 +876,6 @@ static void ns_stamp_pod(podcache *pc, pod_entry *e, const ns_entry *n)
         pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
 }
 
-/* Applies a namespace's labels to all of its cached pods. This walks the
- * whole cache, but it is rare. */
 static void ns_stamp(podcache *pc, const ns_entry *n)
 {
     for (uint32_t i = 0; i <= pc->mask; i++)
@@ -1029,7 +884,6 @@ static void ns_stamp(podcache *pc, const ns_entry *n)
                 ns_stamp_pod(pc, e, n);
 }
 
-/* Gives every pod its namespace's labels, after the first complete list. */
 static void ns_stamp_all(podcache *pc)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
@@ -1064,8 +918,6 @@ bool podcache_namespace_put(podcache *pc, const json_value *ns)
                               &count, &cut, &oom);
     uint64_t  rv    = rv_of(meta);
     ns_entry *n     = ns_find(pc, name.s, name.len);
-    /* Out of memory does not mean "no labels". Keep the old labels, and mark
-     * the entry seen so that the list's sweep keeps it. */
     if (oom) {
         if (n)
             n->seen = true;
@@ -1073,8 +925,6 @@ bool podcache_namespace_put(podcache *pc, const json_value *ns)
     }
     if (n && n->labels->count == count &&
         (count == 0 || blob_same(blob, count, n->labels->pairs, count))) {
-        /* No stored data changed. A namespace that was recreated with the
-         * same labels only gets the new UID. */
         free(blob);
         str_copy(n->uid, sizeof(n->uid), uid);
         if (rv)
@@ -1123,8 +973,6 @@ bool podcache_namespace_put(podcache *pc, const json_value *ns)
     n->labels = labels;
     n->rv     = rv;
     n->seen   = true;
-    /* Before the first complete list, podcache_namespace_set_synced applies
-     * the labels to all pods at once. */
     if (pc->ns_synced)
         ns_stamp(pc, n);
     return true;
@@ -1152,7 +1000,6 @@ void podcache_namespace_sweep(podcache *pc, uint64_t below)
     for (uint32_t i = 0; pc->ns_buckets && i < NS_BUCKETS; i++) {
         for (ns_entry **pp = &pc->ns_buckets[i]; *pp;) {
             ns_entry *n = *pp;
-            /* As for a pod, a namespace newer than the list is kept. */
             if (!n->seen && n->rv && n->rv >= below)
                 n->seen = true;
             if (!n->seen)
@@ -1186,7 +1033,6 @@ static void refused_said(podcache *pc)
     metric_set(pc->m_refused_now, pc->refused_count + (pc->refused_more ? 1u : 0u));
 }
 
-/* Records a refused pod, unless it is already recorded. */
 static void refused_note(podcache *pc, const char *uid, uint64_t rv)
 {
     uint64_t id = fnv1a64(uid, strlen(uid));
@@ -1214,7 +1060,6 @@ static void refused_note(podcache *pc, const char *uid, uint64_t rv)
     refused_said(pc);
 }
 
-/* Removes a pod from the refused list, because it is now cached or gone. */
 static void refused_forget(podcache *pc, const char *uid)
 {
     if (!pc->refused_count)
@@ -1235,8 +1080,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     if (!meta)
         return false;
 
-    /* From here on the UID is a bounded C string, the key of the by-UID
-     * table. */
     char uid[PODCACHE_UID_MAX];
     if (!jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))))
         return false;
@@ -1244,10 +1087,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     pod_entry *e  = cache_find(pc, uid);
     uint64_t   rv = rv_of(meta);
 
-    /* The update is older than the cached entry, for example from a lagging
-     * replica. Ignore it, but the pod exists, so mark it seen for the sweep.
-     * A recalled pod becomes live again if there is room. A pod whose
-     * deletion was received does not. */
     if (e && rv && e->rv && rv < e->rv) {
         e->seen = true;
         if (e->deleted && e->recalled && pc->pod_count < pc->max_pods) {
@@ -1265,18 +1104,12 @@ bool podcache_put(podcache *pc, const json_value *pod)
         return true;
     }
 
-    /* Ended pods stay in the apiserver until they are deleted. The pod of a
-     * finished Job can stay for days. When the cache is full, a live pod
-     * replaces an ended one, which is removed as if deleted. An ended pod is
-     * refused when the cache is full. */
     jstr    phase = jstr_of(json_object_get(json_object_get(pod, "status"), "phase"));
     pod_end ended = JSTR_IS(phase, "Succeeded") ? POD_SUCCEEDED
                     : JSTR_IS(phase, "Failed")  ? POD_FAILED
                                                 : POD_NOT_ENDED;
 
     if ((!e || e->deleted) && pc->pod_count >= pc->max_pods && (ended || !evict_ended(pc))) {
-        /* Refuse the pod instead of growing the cache, and log a warning,
-         * because no filter or route can see a refused pod's labels. */
         if (!pc->full_warned) {
             pc->full_warned = true;
             log_warn("pod cache: %u pods, which is the ceiling (enrich.kubernetes.max_pods); "
@@ -1296,8 +1129,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
         const json_value *status = json_object_get(pod, "status");
         node = jstr_of(json_object_get(json_object_get(pod, "spec"), "nodeName"));
         ip   = jstr_of(json_object_get(status, "podIP"));
-        /* An ended pod keeps its IP in its status while the network gives
-         * the IP to another pod. So keep ended pods out of the IP index. */
         if (ended)
             ip = (jstr){ nullptr, 0 };
     }
@@ -1314,10 +1145,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     char    *ends   = flatten_ends(pod, e, 2 * pc->max_labels, &end_count, &oom);
     char    *owner  = owner_of(meta, &oom);
 
-    /* Namespace labels come from the namespaces this cache receives, or else
-     * from the object's namespaceLabels. Without either, a cache with
-     * `namespaces` keeps the entry's old labels until the namespace arrives.
-     * Any other cache has no namespace labels. */
     struct pod_ns_labels *nsl      = nullptr;
     bool                  nsl_keep = false;
     const json_value     *nsl_obj  = json_object_get(pod, "namespaceLabels");
@@ -1333,16 +1160,11 @@ bool podcache_put(podcache *pc, const json_value *pod)
         nsl_keep = true;
     }
 
-    /* Read the mirror hash from the object, not from the stored annotations,
-     * because it locates the pod's files. */
     char mirror[PODCACHE_UID_MAX];
     if (!jstr_copy(mirror, sizeof(mirror),
                    jstr_of(json_object_get(json_object_get(meta, "annotations"), MIRROR_KEY))))
         mirror[0] = '\0';
 
-    /* The entry is stored whole or not at all, because out of memory does
-     * not mean "the pod has no such label". Keep the old entry, and mark it
-     * seen so that the sweep keeps it. */
     if (oom)
         goto no_memory;
 
@@ -1354,17 +1176,11 @@ bool podcache_put(podcache *pc, const json_value *pod)
         blob_same(done, done_count, e->done, e->done_count) &&
         blob_same(ends, end_count, e->ends, e->end_count) && str_same(owner, e->owner) &&
         (nsl_keep || nsl_same(nsl, e->ns_labels)) && strcmp(mirror, e->mirror_of) == 0) {
-        /* No stored data changed. This is the case for most MODIFIED events
-         * and for every unchanged pod in a snapshot. Incrementing the
-         * generation would make every open file look up its labels, sink
-         * override and metric series again. */
         free(labels);
         free(anns);
         free(done);
         free(ends);
         free(owner);
-        /* The pairs are the same. Use the namespace's shared copy if one was
-         * found. */
         if (!nsl_keep && nsl != e->ns_labels) {
             nsl_unref(e->ns_labels);
             e->ns_labels = nsl;
@@ -1377,7 +1193,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
         return true;
     }
 
-    /* Copy the new strings before freeing any part of the entry. */
     new_ns   = jstr_dup(ns);
     new_name = jstr_dup(nm);
     new_node = jstr_dup(node);
@@ -1385,9 +1200,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     if ((ns.s && !new_ns) || (nm.s && !new_name) || (node.s && !new_node) || (ip.s && !new_ip))
         goto no_memory;
 
-    /* Report cut pairs when the entry is created or changed. A rule that
-     * names a cut key does not match, and without the warning the reason
-     * would be hidden. */
     if (cut) {
         metric_add(pc->m_cut, cut);
         log_warn("pod %s: %u label(s) or annotation(s) do not fit in what is kept of a pod "
@@ -1396,8 +1208,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
                  uid, cut, pc->max_labels, PODCACHE_MAX_META_BYTES);
     }
 
-    /* Copy the node, because the entry's node is freed below, before the
-     * observer runs. */
     char  prev_node_buf[256];
     char *prev_node = nullptr;
     if (e && e->node) {
@@ -1415,17 +1225,12 @@ bool podcache_put(podcache *pc, const json_value *pod)
         pc->buckets[b]  = e;
         pc->pod_count++;
     } else {
-        /* The pod was deleted and is put again, for example by a replica
-         * that missed the deletion. It becomes live again and is relinked
-         * below. */
         if (e->deleted) {
             e->deleted  = false;
             e->recalled = false;
             pc->deleted_count--;
             pc->pod_count++;
         }
-        /* Unlink before the hashed strings are freed. Otherwise a renamed pod
-         * would stay linked under its old key. */
         unlink_all(pc, e);
         free(e->namespace_);
         free(e->name);
@@ -1471,8 +1276,6 @@ bool podcache_put(podcache *pc, const json_value *pod)
     metric_set(pc->m_pods, pc->pod_count);
     if (pc->observer)
         pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, prev_node);
-    /* An ended pod that was removed to make room may be kept like a deleted
-     * pod, under the same limit. */
     if (pc->deleted_count > pc->max_pods)
         reap_deleted(pc);
     refused_forget(pc, uid);
@@ -1500,8 +1303,6 @@ void podcache_remove(podcache *pc, const char *uid)
     for (pod_entry *e = *pp; e; pp = &e->next, e = *pp) {
         if (strcmp(e->uid, uid) == 0) {
             if (e->deleted) {
-                /* The deletion has now been received, so an older list
-                 * cannot make the pod live again. */
                 e->recalled = false;
             } else {
                 entry_delete(pc, pp, e);
@@ -1526,9 +1327,6 @@ void podcache_mark_unseen(podcache *pc)
 
 uint32_t podcache_sweep(podcache *pc, uint64_t below)
 {
-    /* Refused pods follow the same rule as cached ones. They are removed if
-     * the snapshot did not contain them, unless they are newer than the
-     * snapshot. */
     uint32_t still = 0;
     for (uint32_t i = 0; i < pc->refused_count; i++) {
         const refused_pod *r = &pc->refused[i];
@@ -1545,15 +1343,11 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
         for (pod_entry *e = *pp; e;) {
             pod_entry *next = e->next;
             if (e->deleted) {
-                /* Already deleted. Reaped below if its files are no longer
-                 * read. */
                 pp = &e->next;
                 e  = next;
                 continue;
             }
             if (!e->seen && e->rv && e->rv >= below) {
-                /* The entry is newer than the snapshot, so its absence from
-                 * the snapshot means nothing. */
                 e->seen = true;
                 pp      = &e->next;
                 e       = next;
@@ -1561,7 +1355,7 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
             }
             if (!e->seen) {
                 if (!entry_delete(pc, pp, e))
-                    pp = &e->next; /* kept, so still in the chain */
+                    pp = &e->next;
                 dropped++;
             } else {
                 pp = &e->next;
@@ -1573,8 +1367,6 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
     reap_deleted(pc);
     return dropped;
 }
-
-/* -------------------------------------------------------------------- api -- */
 
 static bool meta_known(void *ud, const pod_identity *id)
 {
@@ -1609,11 +1401,6 @@ static uint32_t meta_generation(void *ud)
     return ((const podcache *)ud)->generation;
 }
 
-/* For a pod found by UID in a synced cache, returns the generation of the
- * entry's last change. Otherwise another entry can change the result, so
- * this returns the cache's generation. That is the case if the pod is not
- * cached, was found by name or hash, or the cache is not synced. Bit 32 keeps
- * the two kinds of value apart. */
 static uint64_t meta_changed(void *ud, const pod_identity *id)
 {
     const podcache  *pc = ud;
@@ -1630,8 +1417,6 @@ static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
         return true;
     const char *count = id->container ? blob_get(e->done, e->done_count, id->container) : nullptr;
     if (!count) {
-        /* The container is not in `done`. The instance is still finished if
-         * the status has the end of this instance or a later one. */
         const char *p    = e->ends, *k, *v;
         uint32_t    left = e->end_count;
         while (id->container && instance != POD_INSTANCE_UNKNOWN &&
@@ -1643,8 +1428,6 @@ static bool meta_finished(void *ud, const pod_identity *id, uint64_t instance)
         }
         return false;
     }
-    /* If the restart count is known, only instances up to the terminated one
-     * are finished. A later instance's file is still written. */
     if (*count && instance != POD_INSTANCE_UNKNOWN)
         return instance <= strtoull(count, nullptr, 10);
     return true;
@@ -1672,9 +1455,6 @@ static pod_end_known meta_terminated(void *ud, const pod_identity *id, uint64_t 
         }
         later |= of > instance;
     }
-    /* If the status already describes a later instance, it no longer covers
-     * this one. An ended or deleted pod gets no more status. A recalled pod
-     * may still appear in a list with a newer status. */
     if (later || e->ended != POD_NOT_ENDED || (e->deleted && !e->recalled))
         return POD_END_NEVER;
     return POD_END_NOT_YET;
@@ -1743,10 +1523,6 @@ void podcache_reap(podcache *pc)
     reap_deleted(pc);
 }
 
-/* ------------------------------------------------------- across restarts -- */
-
-/* Writes the pairs of a blob as a JSON object. Adds `also` with the value
- * `also_val` at the end if the blob does not contain `also`. */
 static int blob_save(buf *out, const char *blob, uint32_t count, const char *also,
                      const char *also_val)
 {
@@ -1791,8 +1567,6 @@ int podcache_write_owner(buf *b, const char *owner)
     return 0;
 }
 
-/* Finds how instance `instance` of container `name` ended. Returns false if
- * the pod has no such end. */
 static bool end_find(const pod_entry *e, const char *name, uint64_t instance, pod_termination *out)
 {
     const char *p    = e->ends, *k, *v;
@@ -1805,8 +1579,6 @@ static bool end_find(const pod_entry *e, const char *name, uint64_t instance, po
     return false;
 }
 
-/* Writes `{"terminated":{...}}` with the stored end, or with an empty object
- * if there is none. */
 static int write_terminated(buf *b, const pod_termination *t)
 {
     if (!t)
@@ -1830,8 +1602,6 @@ int podcache_write_status(buf *b, const pod_entry *e, bool counted_only)
     const char *k, *v;
     while (podcache_blob_next(&p, &left, &k, &v))
         said += !counted_only || *v;
-    /* Also count running containers for which the end of the previous
-     * instance is known. */
     p    = e->ends;
     left = e->end_count;
     while (podcache_blob_next(&p, &left, &k, &v))
@@ -1921,7 +1691,6 @@ int podcache_save(const podcache *pc, buf *out)
     return 0;
 }
 
-/* Returns whether the files of a saved pod are still there to read. */
 static bool recalled_in_use(const podcache *pc, const json_value *meta, const char *uid)
 {
     if (!pc->in_use)
@@ -1929,7 +1698,7 @@ static bool recalled_in_use(const podcache *pc, const json_value *meta, const ch
     char ns[256], name[256], hash[PODCACHE_UID_MAX];
     if (!jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
         !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
-        return true; /* podcache_put handles this case */
+        return true;
     if (pc->in_use(pc->in_use_ud, ns, name, uid))
         return true;
     const json_value *ann = json_object_get(meta, "annotations");
@@ -1973,8 +1742,6 @@ uint32_t podcache_recall(podcache *pc, const char *text, size_t len)
 
 void podcache_set_synced(podcache *pc, bool synced)
 {
-    /* This changes the result for every pod that is not cached, from unknown
-     * to absent. So results cached before this must not be reused. */
     if (synced != pc->synced)
         pc->generation++;
     pc->synced = synced;
@@ -1987,8 +1754,6 @@ bool podcache_synced(const podcache *pc)
 
 void podcache_know_recalled(podcache *pc)
 {
-    /* This changes the result for every recalled pod. See
-     * podcache_set_synced. */
     if (!pc->recalled_known)
         pc->generation++;
     pc->recalled_known = true;
@@ -2032,8 +1797,6 @@ const char *podcache_node_of_ip(const podcache *pc, const char *ip, const char *
     }
     return first;
 }
-
-/* --------------------------------------------------------------- lifetime -- */
 
 podcache *podcache_new(const podcache_config *cfg)
 {
@@ -2094,8 +1857,6 @@ podcache *podcache_new(const podcache_config *cfg)
     if (pc->namespaces && !(pc->ns_buckets = calloc(NS_BUCKETS, sizeof(*pc->ns_buckets))))
         goto fail;
 
-    /* Start at 1, not 0. Callers cache results by generation, and "never
-     * looked up" must differ from "looked up in an empty cache". */
     pc->generation = 1;
     return pc;
 

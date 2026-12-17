@@ -1,18 +1,3 @@
-/* What routing costs a record: a table, a pod, and records put to the
- * file's program (route_program, route_run) and to the table as it is
- * written (route_lookup), which is what a table too long for a program is
- * routed by.
- *
- *   bench <scenario> <mode> <count>
- *     scenario  0..N-1, see SCENARIOS
- *     mode      none | prog | plain | build
- *
- * `build` makes the file's program <count> times and routes nothing. The
- * others print the scenario, the program's length and a sum over the rules
- * the records came to, which is the same for prog and plain; `none` makes
- * the records and asks nothing, which is what is taken off. Built and
- * counted by cg.sh.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +33,6 @@ static const char *const SCENARIOS[][2] = {
             "sinks: [loki, gcp] }\n"
             "  - { match: { where: \"duration_ms > 1000 && user != \\\"-\\\"\" }, sinks: [gcp] }\n"
             "  - { match: {}, sinks: [loki] }\n" },
-    /* The rest are written by scenario_text(). */
     { "300 namespaces, a rule each", nullptr },
     { "600 rules: 300 namespaces, errors apart", nullptr },
     { "400 rules by a label", nullptr },
@@ -205,8 +189,6 @@ static const char *scenario_text(size_t which)
         SAY("  - { match: {}, sinks: [loki] }\n");
         break;
     case 18: {
-        /* Packages as teams name them: no two parts of a length, so that
-         * the beginnings the rules are for have some thirty lengths. */
         static const char *const PARTS[] = { "io",       "auth",     "cart",      "orders",
                                              "billing",  "shipping", "inventory", "fulfilment",
                                              "accounting", "notification" };
@@ -223,8 +205,6 @@ static const char *scenario_text(size_t which)
         break;
     }
     case 19:
-        /* Every path a beginning of the next: a record's path has many of
-         * them, and the first in the table is its rule. */
         for (unsigned i = 0; i < 120; i++) {
             static const char DEEP[] = "/api/v1/orders/1234/items/5678/options/colour/red";
             const unsigned    n      = 2 + (i * 7) % 40;
@@ -248,7 +228,6 @@ static const char *scenario_text(size_t which)
     return g_text;
 }
 
-/* A pod the cache knows, with one label. */
 static bool known(void *ud, const pod_identity *id)
 {
     (void)ud;
@@ -280,8 +259,6 @@ static const char *owner(void *ud, const pod_identity *id)
 
 #define F(k, v) { k, sizeof(k) - 1, v, sizeof(v) - 1 }
 
-/* Four records of one service, twelve fields each: what a JSON line of an
- * application with tracing has once its time, level and message are out. */
 typedef struct {
     log_field    f[12];
     log_severity sev;

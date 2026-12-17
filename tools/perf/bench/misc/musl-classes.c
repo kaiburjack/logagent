@@ -1,8 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-/* The slot stride musl gives a request of n bytes: the smallest distance
- * between blocks of that size allocated one after another. */
 static size_t stride(size_t n)
 {
     enum { K = 24 };

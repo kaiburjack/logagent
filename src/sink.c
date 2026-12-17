@@ -1,5 +1,3 @@
-/* Included before sink.h, because sink.h declares netsink_post and
- * netsink_call only when these headers are already included. */
 #include "grpc.h"
 #include "http.h"
 #include "sink.h"
@@ -22,7 +20,6 @@ static metric *series(const char *family_name, metric_kind kind, const char *hel
     return metrics_series(metrics_define(family_name, kind, help, "sink"), sink_name);
 }
 
-/* Level labels, the same as the pipeline's record counters use. */
 static const char *level_of(log_severity sev)
 {
     switch (sev) {
@@ -38,7 +35,6 @@ static const char *level_of(log_severity sev)
     return "unknown";
 }
 
-/* Kind labels of the error counter, in enum order. */
 static const char *kind_of(sink_error_kind kind)
 {
     switch (kind) {
@@ -58,7 +54,6 @@ static const char *kind_of(sink_error_kind kind)
     return "unknown";
 }
 
-/* Cause labels of the wait counter: its own three, then the error kinds. */
 static const char *cause_of(unsigned waits)
 {
     switch (waits) {
@@ -93,7 +88,6 @@ sink_error_kind sink_error_of_status(int http_status)
         return SINK_ERR_THROTTLED;
     if (http_status >= 500)
         return SINK_ERR_SERVER;
-    /* A 2xx counted as a failure had an unusable body. */
     if (http_status >= 200 && http_status < 300)
         return SINK_ERR_ANSWER;
     return SINK_ERR_REJECTED;
@@ -116,7 +110,6 @@ sink_error_kind sink_error_of_grpc(int code)
     case GRPC_DATA_LOSS:
         return SINK_ERR_SERVER;
     case GRPC_OK:
-        /* OK counted as a failure had an unusable message. */
         return SINK_ERR_ANSWER;
     default:
         return SINK_ERR_REJECTED;
@@ -147,8 +140,6 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     if (!rqueue_init(&s->q, cap, max_bytes))
         return false;
 
-    /* Every level resolved now: by first use the table may be full (pod
-     * churn), leaving a count that never starts. */
     metric_family *submitted = metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
                                                "Records accepted into a sink queue.",
                                                (const char *[]){ "sink", "level" }, 2);
@@ -165,8 +156,6 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                "unknown.",
                s->name);
 
-    /* Every reason resolved now, so all show zero from the first scrape: a
-     * series that first appears with a loss hides that loss from rate(). */
     metric_family *dropped = metrics_definev("logagent_sink_dropped_total", METRIC_COUNTER,
                                              "Records discarded without delivery.",
                                              (const char *[]){ "sink", "reason" }, 2);
@@ -175,7 +164,6 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
         s->m.dropped[i]       = metrics_seriesv(dropped, values, 2);
     }
 
-    /* And every kind of failure, for the same reason. */
     metric_family *errors = metrics_definev(
         "logagent_sink_errors_total", METRIC_COUNTER,
         "Failed send attempts, by kind. No response, by how far the attempt got: resolve, connect, "
@@ -199,7 +187,6 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                "over the same interval, it is the destination's response time, including a connect "
                "and a TLS handshake when the request needed them.",
                s->name);
-    /* Every bound from the start, at zero: see the drop reasons above. */
     static const char *const SLOW_OVER[] = { "100ms", "1s", "10s" };
     static_assert(_Countof(SLOW_OVER) == _Countof(SINK_SLOW_MS), "a bound without a spelling");
     metric_family *slow = metrics_definev(
@@ -221,7 +208,6 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                             "Requests refused as too large, by the destination or by something "
                             "on the way to it, whose records went again in smaller requests.",
                             s->name);
-    /* Every cause from the start, at zero, as above. */
     metric_family *wait = metrics_definev(
         "logagent_sink_wait_ms_total", METRIC_COUNTER,
         "Milliseconds a sink held undelivered records, by what it waited for. batch: a batch to "
@@ -263,7 +249,6 @@ bool sink_submit(sink *s, record *r)
     return true;
 }
 
-/* How often a refusal is logged in full: see sink_refused(). */
 static constexpr uint64_t SINK_REFUSALS_EVERY_MS = 60000;
 
 static void refusals_told(sink *s)
@@ -298,14 +283,11 @@ unsigned sink_waits(const sink *s)
     unsigned on = s->vt->waits ? s->vt->waits(s) : (unsigned)SINK_WAIT_NOTHING;
     if (on >= SINK_WAITS)
         on = (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_LOCAL;
-    /* Queued records not yet in hand wait for their batch. */
     if (on == SINK_WAIT_NOTHING && !rqueue_empty(&s->q))
         on = SINK_WAIT_BATCH;
     return on;
 }
 
-/* Counts the time since the last look under the cause then found, and as
- * full time if the queue was full then or is now. */
 static void wait_count(sink *s, uint64_t now_ms)
 {
     if (s->wait.lane || s->wait.kin)
@@ -315,7 +297,6 @@ static void wait_count(sink *s, uint64_t now_ms)
         s->wait.at_ms  = now_ms;
         return;
     }
-    /* The loop's now_ms can be a turn older than the sampler's. */
     if (now_ms <= s->wait.at_ms)
         return;
     uint64_t took = now_ms - s->wait.at_ms;
@@ -326,7 +307,6 @@ static void wait_count(sink *s, uint64_t now_ms)
     s->wait.at_ms = now_ms;
 }
 
-/* Records the current state for the next count. */
 static void wait_look(sink *s)
 {
     if (s->wait.lane || s->wait.kin)
@@ -339,7 +319,6 @@ static void wait_look(sink *s)
 
 bool sink_tick(sink *s, uint64_t now_ms)
 {
-    /* A run of refusals ended: no full line will come to log its count. */
     if (s->refused.pushes && now_ms - s->refused.said_ms >= SINK_REFUSALS_EVERY_MS)
         refusals_told(s);
     wait_count(s, now_ms);
@@ -437,7 +416,6 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
     }
     uint32_t held;
     if (s->vt->oldest && s->vt->oldest(s, &held)) {
-        /* By difference: the stamps are milliseconds truncated to 32 bits. */
         if (!any || (int32_t)(held - *read_ms) < 0)
             *read_ms = held;
         any = true;
@@ -447,7 +425,6 @@ bool sink_oldest(const sink *s, uint32_t *read_ms)
 
 void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
 {
-    /* A sink in a long retry is not ticked: count its time here, per second. */
     wait_count(s, now_ms);
     wait_look(s);
 
@@ -458,8 +435,6 @@ void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g)
     g->records += records;
     g->bytes += bytes;
 
-    /* What a late-logs alert reads: how long the oldest record has been held
-     * by a destination that is down, slow or refusing. */
     uint32_t oldest;
     uint32_t waited = sink_oldest(s, &oldest) ? (uint32_t)now_ms - oldest : 0;
     if (waited > g->waited_ms)
@@ -479,8 +454,6 @@ void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t
     if (!counts)
         return;
 
-    /* The others' state, which the counting sink adds to its own until the
-     * next sample. A sink that was kin until now restarts its count here. */
     unsigned on   = SINK_WAIT_NOTHING;
     bool     full = false;
     for (unsigned i = 0; i < n; i++) {
@@ -511,8 +484,6 @@ void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t
 uint32_t sink_pass_queue(sink *from, sink *to)
 {
     uint32_t moved = 0;
-    /* Push before pop: a push that does not fit leaves the record in place.
-     * Not sink_submit: it was counted as submitted already. */
     for (record *r = rqueue_peek(&from->q); r && rqueue_push(&to->q, r);
          r = rqueue_peek(&from->q)) {
         (void)rqueue_pop(&from->q);
@@ -535,27 +506,21 @@ int sink_local_fd(const sink *s)
     return s->vt->local_fd ? s->vt->local_fd(s) : -1;
 }
 
-/* What became of the records a sink put down. */
 typedef struct {
     uint32_t handed, settled, abandoned;
 } put_down_tally;
 
 static void put_down_one(sink *s, record *r, put_down_tally *t)
 {
-    /* Not sink_submit: it was counted as submitted under this name already. */
     if (s->leaving.to && rqueue_push(&s->leaving.to->q, r)) {
         t->handed++;
         return;
     }
     if (s->leaving.settle) {
-        /* Settled, not abandoned: an abandoned record's position, and its
-         * file's, would never move again while the agent runs. */
         record_release(r);
         t->settled++;
         return;
     }
-    /* Abandoned, not released: releasing acknowledges, and the position
-     * would move past lines nobody received. */
     record_abandon(r);
     t->abandoned++;
 }
@@ -585,7 +550,6 @@ void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where)
 
 void sink_put_down_all(sink *s)
 {
-    /* In hand first: it was read before anything queued. */
     if (s->vt->put_down)
         s->vt->put_down(s);
     put_down_tally t = { 0 };
@@ -640,8 +604,6 @@ bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms)
     return true;
 }
 
-/* -------------------------------------------------------- network sinks -- */
-
 bool netsink_parse_url(netsink_url *u, const char *name, const char *url, const char *expect,
                        const char *bare)
 {
@@ -650,8 +612,6 @@ bool netsink_parse_url(netsink_url *u, const char *name, const char *url, const 
         log_error("sink %s: \"%s\" is not a usable url%s", name, url ? url : "", expect);
         return false;
     }
-    /* A POST to "/" gets a 404 for every batch, and the sink treats a 404
-     * as permanent. */
     if (bare && strcmp(u->path, "/") == 0) {
         str_copy(u->path, sizeof(u->path), bare);
         log_info("sink %s: no path in the url; using %s", name, u->path);
@@ -732,17 +692,11 @@ uint64_t netsink_tick_transport(netsink *ns, uint64_t now_ms)
 bool netsink_busy(netsink *ns, uint64_t now_ms)
 {
     netsink_tick_transport(ns, now_ms);
-    /* Keeps the tick running while a request is in flight. See
-     * netsink_sending. */
     if (ns->state == NETSINK_INFLIGHT) {
         netsink_arm(ns, 1000);
         return true;
     }
     if (ns->state == NETSINK_BACKOFF && now_ms < ns->next_try_ms) {
-        /* The timer and this check use different clocks. If the timer
-         * fires a few milliseconds early, set it again for the rest of the
-         * wait. Otherwise the retry waits until something else wakes the
-         * loop. */
         netsink_arm(ns, ns->next_try_ms - now_ms);
         return true;
     }
@@ -764,9 +718,6 @@ void netsink_take(netsink *ns, uint64_t now_ms)
 
 bool netsink_rested(netsink *ns, uint64_t now_ms, bool holding)
 {
-    /* flush_now is cleared here and in netsink_begin, not when a batch is
-     * released. Otherwise a shutdown that needs two batches would wait a
-     * full batch_timeout for the second one. */
     ns->flush_now = false;
     if (!holding)
         return false;
@@ -800,7 +751,6 @@ void netsink_sending(netsink *ns)
     netsink_arm(ns, 1000);
 }
 
-/* Logs and counts a request that the client could not start. */
 static void netsink_unsent(netsink *ns)
 {
     log_warn("sink %s: could not start the %s", ns->base.name, ns->kind->request);
@@ -851,9 +801,6 @@ bool netsink_mentions(const http_response *r, const char *needle, bool any_case)
     return false;
 }
 
-/* A failed attempt is logged as a warning on the first attempt and every
- * tenth, so that a long outage logs a line every few minutes, not every
- * second. */
 static constexpr uint32_t NETSINK_COMPLAIN_EVERY = 10;
 static constexpr uint64_t NETSINK_BACKOFF_BASE_MS = 500;
 
@@ -879,8 +826,6 @@ void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const 
     ns->next_try_ms = now_ms + delay;
     netsink_arm(ns, delay);
 
-    /* `why` is the error from the attempt. It lets an operator tell a
-     * destination that is down from one that is slow. */
     if (ns->attempt == 1 || ns->attempt % NETSINK_COMPLAIN_EVERY == 0)
         log_warn("sink %s: attempt %u for %u %s failed (%s), retrying in %" PRIu64
                  "ms (stuck for %" PRIu64 "s)",
@@ -948,8 +893,6 @@ void netsink_flush(sink *s)
     ((netsink *)s)->flush_now = true;
 }
 
-/* The sink is not quiet while it holds a batch, because the records have
- * left the queue but their offsets are not checkpointed yet. */
 bool netsink_quiet(const sink *s)
 {
     return ((const netsink *)s)->rec_count == 0;
@@ -971,7 +914,6 @@ unsigned netsink_waits(const sink *s)
     return ns->state == NETSINK_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
 }
 
-/* The batch is in queue order, so its first record is the oldest. */
 bool netsink_oldest(const sink *s, uint32_t *read_ms)
 {
     const netsink *ns = (const netsink *)s;

@@ -1,10 +1,3 @@
-/* Parsers for the formats that are not JSON.
- *
- * Every line in here was copied out of a real Istio 1.30 sidecar running in
- * the development cluster, not written from memory of the format. That is the
- * whole point of these tests: the formats are somebody else's and the only
- * thing worth asserting against is what they actually emit.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +15,6 @@ static json_parse_config limits(void)
     return c;
 }
 
-/* The value of one lifted field, or nullptr. */
 static const char *field(const parsed_line *pl, const char *key, size_t *len)
 {
     size_t klen = strlen(key);
@@ -43,9 +35,6 @@ static bool field_is(const parsed_line *pl, const char *key, const char *want)
     return v && len == strlen(want) && memcmp(v, want, len) == 0;
 }
 
-/* One scratch arena for every test here, freed at the suite's end so the
- * valgrind target sees an empty table -- the same reasoning the runner
- * applies to the metric registry and the logger. */
 static arena g_scratch;
 static bool  g_scratch_ready;
 
@@ -66,17 +55,12 @@ static parsed_line run(text_mode mode, const char *line)
     parsed_line       pl  = { 0 };
     json_parse_config cfg = limits();
 
-    /* Deliberately pre-filled, even though the pipeline no longer does this:
-     * a text parser must not depend on what a parser that declined the line
-     * left behind. That coupling was a real bug once. */
     pl.msg     = line;
     pl.msg_len = strlen(line);
 
     text_parse(mode, a, &cfg, line, strlen(line), &pl);
     return pl;
 }
-
-/* ------------------------------------------------------------- logfmt -- */
 
 static void test_logfmt(void)
 {
@@ -86,27 +70,16 @@ static void test_logfmt(void)
     CHECK(field_is(&pl, "component", "pilot"));
     CHECK(field_is(&pl, "version", "1.30.3"));
 
-    /* msg is the record's message, not one of its fields: a quoted value keeps
-     * its spaces and loses its quotes. */
     CHECK(pl.msg_len == strlen("all good now"));
     CHECK(memcmp(pl.msg, "all good now", pl.msg_len) == 0);
     size_t len;
     CHECK(field(&pl, "msg", &len) == nullptr);
 
-    /* A line with no pairs in it is not logfmt, and saying so leaves it to
-     * travel as an ordinary message rather than as an empty parse. */
     pl = run(TEXT_LOGFMT, "just a sentence with no pairs");
     CHECK(!pl.matched);
     CHECK_U64(pl.field_count, 0);
 }
 
-/* A repeated key is one field, and it is the first one.
- *
- * A logged command line is where this comes from -- `--source=a --source=b` is
- * two well-formed logfmt pairs sharing a key. It matters beyond tidiness: a
- * sink that maps fields onto a keyed namespace refuses the repeat, and Cloud
- * Logging refuses the whole request rather than the entry, permanently. The
- * JSON lifter has always collapsed these; this is the text side agreeing. */
 static void test_logfmt_repeated_key(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -116,13 +89,8 @@ static void test_logfmt_repeated_key(void)
     CHECK(field_is(&pl, "trip", "1"));
     CHECK(field_is(&pl, "keep", "x"));
 
-    /* Two fields, not five: one --source, one trip, one keep -- and msg is the
-     * message rather than a field. */
     CHECK_U64(pl.field_count, 3);
 
-    /* Keys that merely share a fingerprint are not collapsed. The gate is a
-     * length and two end bytes, so these three collide on it and must still
-     * survive the exact comparison behind it. */
     pl = run(TEXT_LOGFMT, "aXc=1 aYc=2 aZc=3");
     CHECK(pl.matched);
     CHECK_U64(pl.field_count, 3);
@@ -131,12 +99,6 @@ static void test_logfmt_repeated_key(void)
     CHECK(field_is(&pl, "aZc", "3"));
 }
 
-/* A key is a name: it has a letter or a digit in it. A dash, a dot and an
- * underscore are key characters and are not keys, and where they stand in
- * front of an equals sign is a line of code in a program's output --
- * "bytes -= n" -- which is not a pair. Lifted, it is a field called "-" that
- * no destination can name, and one of them refuses the whole request it
- * arrives in. */
 static void test_logfmt_a_key_is_a_name(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -152,12 +114,10 @@ static void test_logfmt_a_key_is_a_name(void)
     CHECK(field(&pl, ".", &len) == nullptr);
     CHECK(field(&pl, "--", &len) == nullptr);
 
-    /* With nothing else on it, such a line is not logfmt at all. */
     pl = run(TEXT_LOGFMT, "    q->bytes -= record_footprint(r);");
     CHECK(!pl.matched);
     CHECK_U64(pl.field_count, 0);
 
-    /* The same in the pairs that trail another format's line. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO queue deep: n -= 4 ._=1 component=store");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "component", "store"));
@@ -165,9 +125,6 @@ static void test_logfmt_a_key_is_a_name(void)
     CHECK(field(&pl, "._", &len) == nullptr);
 }
 
-/* A line copied out of the Grafana running in the development cluster. Its
- * timestamp key is "t", its level is a pair, and everything else is context --
- * which is exactly the shape a viewer needs to be told about. */
 static void test_logfmt_grafana(void)
 {
     parsed_line pl =
@@ -181,20 +138,15 @@ static void test_logfmt_grafana(void)
     CHECK(pl.msg_len == strlen("Completed cleanup jobs"));
     CHECK(memcmp(pl.msg, "Completed cleanup jobs", pl.msg_len) == 0);
 
-    /* The rest travels as structured metadata. */
     CHECK(field_is(&pl, "logger", "cleanup"));
     CHECK(field_is(&pl, "duration", "1.798887ms"));
 
-    /* And the three that became the record are not also fields. */
     size_t len;
     CHECK(field(&pl, "t", &len) == nullptr);
     CHECK(field(&pl, "level", &len) == nullptr);
     CHECK(field(&pl, "msg", &len) == nullptr);
 }
 
-/* -------------------------------------------------------------- istio -- */
-
-/* Copied from the sidecar: tab-separated, with a scope. */
 static void test_istio_operational_line(void)
 {
     parsed_line pl = run(TEXT_ISTIO,
@@ -208,12 +160,6 @@ static void test_istio_operational_line(void)
     CHECK(strncmp(pl.msg, "error handling", 14) == 0);
 }
 
-/* The trailing pairs are context, not part of the message. This line is real:
- * "id=2" used to arrive twice, once as metadata and once glued to the end of
- * the message. */
-/* One tab is not yet an istio line. Declining must leave the output
- * untouched -- the AUTO probe and the ISTIO cascade both rely on it -- or a
- * timestamp left behind replaces the CRI clock on a line nothing matched. */
 static void test_istio_decline_leaves_no_trace(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:10:33.737257Z\tonly one tab");
@@ -235,20 +181,11 @@ static void test_istio_message_excludes_trailing_pairs(void)
     CHECK(pl.msg_len == strlen(want));
     CHECK(memcmp(pl.msg, want, pl.msg_len) == 0);
 
-    /* And a message that happens to contain an '=' is still a message: the
-     * trailing chunk only counts as pairs when all of it is pairs. */
     pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tcache\tGET /a?b=c took 3ms");
     CHECK(pl.matched);
     CHECK(strncmp(pl.msg, "GET /a?b=c took 3ms", pl.msg_len) == 0);
 }
 
-/* And without one, which is what most of them look like. */
-/* A message with a tab in it. istio does not usually emit one, but the format
- * gives the message no way to escape a tab, so anything a workload logs through
- * it can contain one -- and everything past the fourth tab-separated chunk used
- * to be dropped from the message entirely rather than kept. */
-/* A tab that ends the line is not a chunk: the message stays the message
- * rather than being filed as the scope of an empty one. */
 static void test_istio_trailing_tab(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tconnected to upstream\t");
@@ -259,9 +196,6 @@ static void test_istio_trailing_tab(void)
     CHECK(memcmp(pl.msg, "connected to upstream", pl.msg_len) == 0);
 }
 
-/* Envoy's shape or nothing. A hand-rolled "[<clock>] message" prefix is
- * common, and read as an access log its words become response codes and
- * byte counts. */
 static void test_envoy_needs_a_request_and_a_status(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "[2026-08-24T10:00:00Z] Starting server on port 8080");
@@ -272,8 +206,6 @@ static void test_envoy_needs_a_request_and_a_status(void)
     pl = run(TEXT_ISTIO, "[2026-08-24T10:00:00.000Z] INFO: worker 3 ready after 12 ms");
     CHECK(!pl.matched);
 
-    /* And a TCP line, whose request is "- - -", lifts no method, path or
-     * protocol for it. */
     pl = run(TEXT_ISTIO,
              "[2026-08-24T10:00:00.000Z] \"- - -\" 0 UF,URX via_upstream - \"-\" 0 0 5 - \"-\" "
              "\"-\" \"-\" \"-\" \"10.0.0.1:443\" outbound|443||svc 10.1.1.1:5000 10.0.0.2:443 "
@@ -285,8 +217,6 @@ static void test_envoy_needs_a_request_and_a_status(void)
     CHECK(field_is(&pl, "response_code", "0"));
 }
 
-/* A status is three digits: "2000" is something else, and the line is not an
- * access log. */
 static void test_nginx_status_is_three_digits(void)
 {
     parsed_line pl = run(TEXT_NGINX,
@@ -317,7 +247,6 @@ static void test_istio_operational_without_scope(void)
     CHECK(strncmp(pl.msg, "FLAG:", 5) == 0);
 }
 
-/* Parts of the sidecar use Go's standard logger instead. */
 static void test_istio_go_standard_line(void)
 {
     parsed_line pl = run(TEXT_ISTIO,
@@ -329,17 +258,12 @@ static void test_istio_go_standard_line(void)
     CHECK(field_is(&pl, "GOMEMLIMIT", "1073741824"));
 }
 
-/* -------------------------------------------------------------- go std -- */
-
 static bool msg_is(const parsed_line *pl, const char *want)
 {
     size_t n = strlen(want);
     return pl->msg_len == n && memcmp(pl->msg, want, n) == 0;
 }
 
-/* Go's standard logger as a mode of its own: what a binary writes when
- * nobody chose a logging library. Every optional piece -- level, caller,
- * pairs -- in every seat it actually appears in. */
 static void test_go_std_console(void)
 {
     parsed_line pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO starting server port=8080");
@@ -349,40 +273,31 @@ static void test_go_std_console(void)
     CHECK(field_is(&pl, "port", "8080"));
     CHECK(msg_is(&pl, "starting server port=8080"));
 
-    /* The Lmicroseconds flag widens the clock. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12.123456 WARN disk nearly full");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(msg_is(&pl, "disk nearly full"));
 
-    /* log.Printf carries no level at all; the clock still comes off. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 starting server on :8080");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
     CHECK(msg_is(&pl, "starting server on :8080"));
 
-    /* Lshortfile puts the file:line before the message. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 server.go:42: listening");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "caller", "server.go:42"));
     CHECK(msg_is(&pl, "listening"));
 
-    /* The printf convention: any-case level with the colon meant as one. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 error: connection refused");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_ERROR);
     CHECK(msg_is(&pl, "connection refused"));
 
-    /* A lower-case bare word may just open a sentence, and stays one. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 error rate is low");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
     CHECK(msg_is(&pl, "error rate is low"));
 
-    /* Nor is a number one, bare or with a colon: log.Printf("%d ...") opens
-     * with a count, a status, a duration, which syslog's and bunyan's
-     * numbering would read as ERROR, FATAL and WARN -- and take out of the
-     * message. */
     static const char *const counted[] = {
         "2026/08/22 13:20:12 3 workers started", "2026/08/22 13:20:12 0 rows affected",
         "2026/08/22 13:20:12 404 not found",     "2026/08/22 13:20:12 200 GET /healthz 1.2ms",
@@ -395,19 +310,16 @@ static void test_go_std_console(void)
         CHECK(msg_is(&pl, counted[k] + strlen("2026/08/22 13:20:12 ")));
     }
 
-    /* The haproxy ingress controller's order: level first, then file:line. */
     pl = run(TEXT_GO, "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "caller", "controller/monitor.go:118"));
     CHECK(msg_is(&pl, "restart required"));
 
-    /* slog's fine-grained spelling still reads as its base level. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 DEBUG+3 cache warm");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_DEBUG);
 
-    /* A URL's port is not a caller. */
     pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO http://x.com/a:8080 down");
     CHECK(pl.matched);
     size_t      flen;
@@ -415,8 +327,6 @@ static void test_go_std_console(void)
     CHECK(fv == nullptr);
     CHECK(msg_is(&pl, "http://x.com/a:8080 down"));
 
-    /* The istio sidecar's stderr voice -- the line whose haproxy claim once
-     * cost a fleet its access-log severities. */
     pl = run(TEXT_GO, "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
                       "package=github.com/KimMachineGun/automemlimit/memlimit "
                       "GOMEMLIMIT=1073741824");
@@ -424,25 +334,17 @@ static void test_go_std_console(void)
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "GOMEMLIMIT", "1073741824"));
 
-    /* A bracket after the clock is nginx's error voice, not claimed here. */
     CHECK(!run(TEXT_GO, "2026/08/22 13:20:12 [error] 44#44: *8 open() failed").matched);
-    /* Not the clock's shape: a short date, a short time, prose. */
     CHECK(!run(TEXT_GO, "2026/8/22 13:20:12 INFO m").matched);
     CHECK(!run(TEXT_GO, "2026/08/22 13:20 INFO m").matched);
     CHECK(!run(TEXT_GO, "2026/08/22 was warn day").matched);
 
-    /* The logfmt tail is gated on pairs through and through: a foreign line
-     * with one stray equals sign must decline, so the auto memo can move. */
     pl = run(TEXT_GO, "level=warn msg=\"queue deep\" component=store");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(!run(TEXT_GO, "plain prose with one stray=pair inside").matched);
 }
 
-/* The chain claims the generic Go voice as itself, ahead of the haproxy
- * ingress-controller voice that wears the same shape -- a fresh istio
- * sidecar file opens with exactly this stderr line, and haproxy claiming it
- * is how six minutes of access logs once shipped without a severity. */
 static void test_go_std_auto_detected(void)
 {
     arena            *a   = scratch_arena();
@@ -455,49 +357,36 @@ static void test_go_std_auto_detected(void)
     CHECK(text_detect(a, &cfg, gm, strlen(gm), &pl, TEXT_NONE) == TEXT_GO);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
-    /* The ingress controller's own line is the same voice, and now says so. */
     memset(&pl, 0, sizeof(pl));
     const char *ic = "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required";
     CHECK(text_detect(a, &cfg, ic, strlen(ic), &pl, TEXT_NONE) == TEXT_GO);
     CHECK(pl.matched && field_is(&pl, "caller", "controller/monitor.go:118"));
 
-    /* nginx's slash-dated error voice still lands on nginx. */
     memset(&pl, 0, sizeof(pl));
     const char *ng = "2026/08/24 10:49:01 [error] 44#44: *8 open() \"/x\" failed, "
                      "client: 10.0.0.9, server: localhost";
     CHECK(text_detect(a, &cfg, ng, strlen(ng), &pl, TEXT_NONE) == TEXT_NGINX);
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* The sidecar's dash-dated tab voice still lands on istio. */
     memset(&pl, 0, sizeof(pl));
     const char *fl = "2026-08-25T14:07:21.210225Z\tinfo\tFLAG: --concurrency=\"0\"";
     CHECK(text_detect(a, &cfg, fl, strlen(fl), &pl, TEXT_NONE) == TEXT_ISTIO);
 
-    /* haproxy's traffic voice keeps its claim. */
     memset(&pl, 0, sizeof(pl));
     const char *hap = "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
                       "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"";
     CHECK(text_detect(a, &cfg, hap, strlen(hap), &pl, TEXT_NONE) == TEXT_HAPROXY);
 
-    /* And spring's dash-dated console never looked slash-dated. */
     memset(&pl, 0, sizeof(pl));
     const char *sp = "2026-08-24T10:11:33.100Z  WARN 1 --- [main] d.l.Noise : queue deep";
     CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_NONE) == TEXT_SPRING);
 }
 
-/* Every voice changing to every other voice: with any stream memo as the
- * hint, a line of any format must yield that format's own answer. The hint
- * may accelerate detection, never distort it -- a hinted claim carries the
- * severity the full chain would have found (possibly under a sibling mode
- * that reads the same shape the same way), and a declined hint falls
- * through to the chain. Bare prose claims nothing under any hint and leaves
- * the record untouched, so the memo it did not move stays available for the
- * next recognisable line. */
 static void test_every_voice_after_every_other(void)
 {
     static const struct {
         const char  *name;
-        text_mode    mode; /* what the unhinted chain answers */
+        text_mode    mode;
         const char  *line;
         log_severity sev;
     } V[] = {
@@ -559,8 +448,6 @@ static void test_every_voice_after_every_other(void)
     arena            *a   = scratch_arena();
     json_parse_config cfg = limits();
 
-    /* The chain's own answers first: the baseline every hinted run below
-     * must reproduce. */
     for (size_t b = 0; b < _Countof(V); b++) {
         parsed_line pl = { 0 };
         arena_reset(a);
@@ -587,7 +474,6 @@ static void test_every_voice_after_every_other(void)
         }
     }
 
-    /* Bare prose after every voice. */
     const char *bare = "   Hello! just some words with no format at all";
     for (size_t h = 0; h < _Countof(V); h++) {
         parsed_line pl = { 0 };
@@ -603,12 +489,6 @@ static void test_every_voice_after_every_other(void)
         CHECK(pl.msg == bare && pl.msg_len == strlen(bare));
     }
 
-    /* And lines shaped like the voices a settled mode reads beyond what the
-     * chain does -- winston's "level: message" and a runtime's Error-led
-     * head are a settled node stream's, and in another stream a sentence --
-     * read after every voice as the chain reads them with none: what a
-     * stream showed before, which a restart or a rotation forgets, does not
-     * change how a line is read. */
     static const char *const LIKE[] = {
         "warn: disk low",
         "error: the build failed, see above",
@@ -644,8 +524,6 @@ static void test_every_voice_after_every_other(void)
     }
 }
 
-/* --------------------------------------------------------------- envoy -- */
-
 #define ACCESS_500                                                                            \
     "[2026-08-22T13:21:06.564Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - \"-\" 0 5 0 0 "    \
     "\"-\" \"curl/8.14.1\" \"d87d23ea-0647-433c-8ee6-6f5e782b2579\" \"logdemo:8080\" "         \
@@ -675,13 +553,10 @@ static void test_envoy_access_log(void)
     CHECK(field_is(&pl, "authority", "logdemo:8080"));
     CHECK(field_is(&pl, "upstream_host", "10.244.0.26:8080"));
 
-    /* Envoy writes "-" where it has no value, which is not a value. */
     size_t len;
     CHECK(field(&pl, "response_flags", &len) == nullptr);
 }
 
-/* The severity an access log does not carry. Without this a 500 arrives with
- * no level at all, and every log viewer shows it as unknown. */
 static void test_envoy_severity_from_status(void)
 {
     CHECK(run(TEXT_ENVOY, ACCESS_500).severity == LOG_SEV_ERROR);
@@ -696,9 +571,6 @@ static void test_envoy_severity_from_status(void)
     CHECK(field_is(&pl, "response_code", "404"));
 }
 
-/* The sidecar's own [ts][pid][level][component] lines and the [LEVEL]-led
- * voices (CoreDNS's, notably) are a level and prose, not access fields --
- * response_code="Running" is how the old fall-through read them. */
 static void test_envoy_own_and_bracket_severity(void)
 {
     parsed_line own = run(TEXT_ENVOY,
@@ -719,16 +591,11 @@ static void test_envoy_own_and_bracket_severity(void)
     CHECK(dns.field_count == 0);
     CHECK(memcmp(dns.msg, "plugin/reload:", 14) == 0);
 
-    /* A bracket that opens neither a clock nor a level is not envoy. */
     CHECK(!run(TEXT_ENVOY, "[foo] bar baz").matched);
 
-    /* gunicorn's "[ts] [pid] [LEVEL] msg" has spaces between its brackets;
-     * the proxy's own voice does not, and the difference is the claim. */
     CHECK(!run(TEXT_ENVOY, "[2026-08-24 12:00:00 +0000] [1] [INFO] Starting gunicorn").matched);
 }
 
-/* Vanilla Envoy's default format has no details/termination/transport
- * columns; the same positions carry different fields than Istio's. */
 static void test_envoy_vanilla_field_order(void)
 {
     parsed_line pl = run(TEXT_ENVOY,
@@ -742,14 +609,11 @@ static void test_envoy_vanilla_field_order(void)
     CHECK(field_is(&pl, "authority", "10.0.0.5:8080"));
     CHECK(!field_is(&pl, "duration", "kube-probe/1.29"));
 
-    /* Istio's longer line keeps its own order. */
     parsed_line ist = run(TEXT_ENVOY, ACCESS_500);
     CHECK(ist.matched);
     CHECK(field_is(&ist, "response_code", "500"));
 }
 
-/* One container, two formats, told apart per line -- which is what makes a
- * single rule for the sidecar enough. */
 static void test_istio_mode_handles_both(void)
 {
     parsed_line access = run(TEXT_ISTIO, ACCESS_500);
@@ -763,7 +627,6 @@ static void test_istio_mode_handles_both(void)
     CHECK(field_is(&own, "scope", "ads"));
 }
 
-/* A line that is not the format the mode expects stays a plain message. */
 static void test_rejects_other_shapes(void)
 {
     CHECK(!run(TEXT_ENVOY, "not an access log at all").matched);
@@ -783,19 +646,6 @@ static void test_mode_names(void)
     CHECK(!text_mode_from_name("grok", &m));
 }
 
-/* A value past max_field_bytes is cut on a code-point boundary and marked.
- *
- * A plain length clamp severs a multi-byte character, and the value then
- * reaches a sink as invalid UTF-8 for something downstream to replace with
- * U+FFFD: corrupted at the end, with nothing to show it was ever longer. The
- * JSON path cuts and marks; this path has to agree, because which parser ran
- * is not something a reader of the output can see.
- *
- * Ten bytes is chosen so the two behaviours cannot be confused. The value is
- * euro signs, three bytes each: a clamp gives ten bytes, which is three
- * characters and one severed byte. Cutting leaves room for the marker, takes
- * the largest whole number of characters that fits in seven, and appends it --
- * six bytes and a marker, nine in all. */
 static void test_long_field_is_cut_on_a_boundary(void)
 {
     arena a;
@@ -815,20 +665,13 @@ static void test_long_field_is_cut_on_a_boundary(void)
     const char *v   = field(&pl, "detail", &len);
     CHECK(v != nullptr);
     if (v) {
-        /* Exactly what the comment above says: two euro signs, six bytes,
-         * and the marker. Bounds alone are also satisfied by a cut that
-         * threw a whole code point away. */
         CHECK_U64(len, 6 + CUT_MARKER_LEN);
         CHECK(len <= cfg.max_field_bytes);
         CHECK(len > CUT_MARKER_LEN);
-        /* Marked, so a reader can tell this from a value that was this long. */
         CHECK(memcmp(v + len - CUT_MARKER_LEN, CUT_MARKER, CUT_MARKER_LEN) == 0);
-        /* And whole: every byte before the marker belongs to a complete
-         * character, which for this input means a multiple of three. */
         CHECK_U64((len - CUT_MARKER_LEN) % 3, 0);
     }
 
-    /* A value that fits is untouched -- no marker, no copy. */
     parsed_line pl2 = { 0 };
     static const char SHORT[] = "msg=hi detail=ok";
     pl2.msg     = SHORT;
@@ -839,7 +682,6 @@ static void test_long_field_is_cut_on_a_boundary(void)
     arena_free(&a);
 }
 
-/* logfmt names the pair its time came from, as parse.c names the member. */
 static void test_logfmt_names_the_pair_the_time_came_from(void)
 {
     arena a;
@@ -858,9 +700,6 @@ static void test_logfmt_names_the_pair_the_time_came_from(void)
     arena_free(&a);
 }
 
-/* logfmt says when its fields are not the whole line, as parse.c does: a
- * value cut, a pair past the cap, a repeated key, a second time or message
- * displacing the first. */
 static void test_logfmt_says_when_the_fields_are_not_the_whole_line(void)
 {
     static const struct {
@@ -894,8 +733,6 @@ static void test_logfmt_says_when_the_fields_are_not_the_whole_line(void)
     }
 }
 
-/* Copied from the logdemo pod in the development cluster, like everything
- * else in this file: Boot 3.4's default layout, application name included. */
 static void test_spring_default_layout(void)
 {
     parsed_line pl =
@@ -914,9 +751,6 @@ static void test_spring_default_layout(void)
     CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
 }
 
-/* A parser's own names are marked plain, so that no sink looks at them
- * again; a name that came out of the line is not, however plain it looks;
- * and whatever is marked is plain in fact. */
 static void test_literal_names_are_plain(void)
 {
     parsed_line pl =
@@ -953,11 +787,9 @@ static void test_literal_names_are_plain(void)
         for (uint32_t i = 0; i < pl.field_count; i++)
             CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
     }
-    CHECK(all_plain >= 2); /* the Spring Boot line and the access log */
+    CHECK(all_plain >= 2);
 }
 
-/* Before Boot 3.4 -- or without spring.application.name -- there is one
- * bracketed token, and it is the thread. */
 static void test_spring_single_bracket(void)
 {
     parsed_line pl =
@@ -972,8 +804,6 @@ static void test_spring_single_bracket(void)
     CHECK(pl.msg_len == 4 && memcmp(pl.msg, "boom", 4) == 0);
 }
 
-/* A joined stack trace: the multiline joiner put the continuation lines
- * behind the message, and they stay there. */
 static void test_spring_joined_trace(void)
 {
     parsed_line pl =
@@ -985,10 +815,6 @@ static void test_spring_joined_trace(void)
     CHECK(memcmp(pl.msg, "boom\njava.lang.RuntimeException", 31) == 0);
 }
 
-/* Boot 2.7.18, copied from the springnoise pod: local wall-clock with a
- * space where 3.0 onward puts the T, no zone anywhere, one bracket. The
- * shape parses -- the severity is the point -- but the timestamp is not
- * believed: the CRI timestamp is exact and a zoneless guess is not. */
 static void test_spring_boot2_layout(void)
 {
     parsed_line pl =
@@ -1003,9 +829,6 @@ static void test_spring_boot2_layout(void)
     CHECK(pl.msg_len == strlen("order 1 accepted for customer cust-1"));
 }
 
-/* Boot 3.5.4, copied from the springnoise pod: the zoned timestamp arrived
- * in 3.0 and the application-name bracket in 3.4 -- the same shape Boot 4
- * still writes, which the cases above cover. */
 static void test_spring_boot35_layout(void)
 {
     parsed_line pl =
@@ -1019,7 +842,6 @@ static void test_spring_boot35_layout(void)
     CHECK(field_is(&pl, "thread", "log-noise"));
 }
 
-/* Everything that is not the layout ships as a message, untouched. */
 static void test_spring_rejects_other_shapes(void)
 {
     CHECK(!run(TEXT_SPRING, "  .   ____          _            __ _ _").matched);
@@ -1029,8 +851,6 @@ static void test_spring_rejects_other_shapes(void)
                .matched);
 }
 
-/* TEXT_AUTO's probe: the first parser that recognises a line names the
- * file's format; prose names nothing and is left untouched. */
 static void test_auto_detection_probe(void)
 {
     arena            *a   = scratch_arena();
@@ -1047,7 +867,6 @@ static void test_auto_detection_probe(void)
     CHECK(text_detect(a, &cfg, lf, strlen(lf), &pl, TEXT_NONE) == TEXT_LOGFMT);
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
 
-    /* Prose with a stray equals sign must not lock the file to logfmt. */
     memset(&pl, 0, sizeof(pl));
     const char *prose = "cache ratio hit=miss imbalance detected during warmup";
     CHECK(text_detect(a, &cfg, prose, strlen(prose), &pl, TEXT_NONE) == TEXT_NONE);
@@ -1058,9 +877,6 @@ static void test_auto_detection_probe(void)
     CHECK(text_detect(a, &cfg, banner, strlen(banner), &pl, TEXT_NONE) == TEXT_NONE);
 }
 
-/* nginx, copied from the pod in the development cluster: the docker image's
- * access format is "combined" plus a trailing x-forwarded-for, which the
- * parser tolerates by not demanding the line end where combined does. */
 static void test_nginx_access_log(void)
 {
     parsed_line pl =
@@ -1086,9 +902,6 @@ static void test_nginx_access_log(void)
     CHECK(field_is(&pl, "response_code", "404"));
     CHECK(field_is(&pl, "path", "/missing-3"));
 
-    /* A fabricated clock is refused, not folded into a plausible one: the
-     * 99ths would shift the timestamp silently, and a year that far out
-     * wraps uint64 nanoseconds. */
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [99/Aug/2026:99:99:99 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
@@ -1098,10 +911,6 @@ static void test_nginx_access_log(void)
              "\"-\" \"-\"");
     CHECK(!pl.matched);
 
-    /* A day the month does not have. "day > 31" alone let this through, and
-     * the civil-day arithmetic then carried it forward -- 31 February became
-     * the 3rd of March, three days in the future and believed over the
-     * runtime's own stamp. rfc3339_parse refuses the same date. */
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [31/Feb/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
@@ -1110,15 +919,12 @@ static void test_nginx_access_log(void)
              "127.0.0.1 - - [30/Feb/2024:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(!pl.matched);
-    /* The 29th of a leap February is a real date and still parses. */
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [29/Feb/2024:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(pl.matched);
     CHECK(pl.has_ts);
 
-    /* A leap second is clamped rather than rolled into the next day, which is
-     * what rfc3339_parse does with the same instant. */
     parsed_line leap = run(TEXT_NGINX,
                            "127.0.0.1 - - [31/Dec/2016:23:59:60 +0000] \"GET / HTTP/1.1\" 200 1 "
                            "\"-\" \"-\" \"-\"");
@@ -1128,21 +934,14 @@ static void test_nginx_access_log(void)
     CHECK(leap.matched && just.matched);
     CHECK_U64(leap.ts_ns, just.ts_ns);
 
-    /* And the bracket has to hold a clock and nothing else: a tail after the
-     * zone was read as a timestamp's business and thrown away. */
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000 junk] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(!pl.matched);
 }
 
-/* The logfmt parser and the JSON parser read the same configured key lists off
- * the same line, so they have to answer "which key wins" the same way -- by
- * the configured order, not by which key the line wrote first. */
 static void test_logfmt_keys_rank_like_json(void)
 {
-    /* `time` outranks `timestamp` in the default list, whichever comes first
-     * in the line. */
     parsed_line pl = run(TEXT_LOGFMT,
                          "timestamp=2020-01-01T00:00:00Z time=2026-08-21T00:00:00Z msg=hi");
     CHECK(pl.matched);
@@ -1150,23 +949,19 @@ static void test_logfmt_keys_rank_like_json(void)
     uint64_t chosen = pl.ts_ns;
     pl = run(TEXT_LOGFMT, "time=2026-08-21T00:00:00Z timestamp=2020-01-01T00:00:00Z msg=hi");
     CHECK(pl.matched && pl.has_ts);
-    CHECK_U64(pl.ts_ns, chosen); /* the same key won both times */
+    CHECK_U64(pl.ts_ns, chosen);
     pl = run(TEXT_LOGFMT, "time=2026-08-21T00:00:00Z msg=hi");
     CHECK(pl.matched && pl.has_ts);
     CHECK_U64(pl.ts_ns, chosen);
 
-    /* And the same for the message, which the same lists rank. */
     pl = run(TEXT_LOGFMT, "message=second msg=first level=info");
     CHECK(pl.matched);
     CHECK(pl.msg_len == 5 && memcmp(pl.msg, "first", 5) == 0);
 
-    /* Epoch zero is an unset field, not the first instant of 1970: the JSON
-     * parser says so and this one shipped it. */
     pl = run(TEXT_LOGFMT, "time=1970-01-01T00:00:00Z msg=hi");
     CHECK(pl.matched);
     CHECK(!pl.has_ts);
 
-    /* An epoch number is a timestamp here as it is there. */
     pl = run(TEXT_LOGFMT, "time=1756000000 msg=hi");
     CHECK(pl.matched);
     CHECK(pl.has_ts);
@@ -1182,7 +977,6 @@ static void test_nginx_error_log(void)
             "request: \"GET /missing-3 HTTP/1.1\", host: \"127.0.0.1\"");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_ERROR);
-    /* Local wall clock, no zone: the CRI timestamp is believed instead. */
     CHECK(!pl.has_ts);
     CHECK(field_is(&pl, "client", "127.0.0.1"));
     CHECK(field_is(&pl, "server", "localhost"));
@@ -1190,10 +984,6 @@ static void test_nginx_error_log(void)
     CHECK(field_is(&pl, "host", "127.0.0.1"));
     CHECK(pl.msg_len > 2 && memcmp(pl.msg, "*8", 2) == 0);
 
-    /* A request's own path, decoded into open()'s message, can spell the
-     * context nginx appends. Which address nginx wrote is then not something
-     * the line can say, and it is not read for context at all: no client
-     * rather than the request's. */
     size_t flen;
     pl = run(TEXT_NGINX,
              "2026/08/24 10:00:00 [error] 29#29: *1 open() \"/usr/share/nginx/html/x, client: "
@@ -1205,9 +995,6 @@ static void test_nginx_error_log(void)
     CHECK(field(&pl, "client", &flen) == nullptr);
     CHECK(field(&pl, "server", &flen) == nullptr);
 
-    /* nginx writes its context in one order -- client, server, request,
-     * upstream, host, referrer -- and a key the order has passed is a
-     * header's text, not nginx's: here the Referer's. */
     pl = run(TEXT_NGINX,
              "2026/08/24 10:00:00 [error] 29#29: *1 open() \"/usr/share/nginx/html/x\" failed "
              "(2: No such file or directory), client: 10.244.0.1, server: localhost, request: "
@@ -1218,8 +1005,6 @@ static void test_nginx_error_log(void)
     CHECK(field_is(&pl, "referrer", "a"));
     CHECK(field(&pl, "upstream", &flen) == nullptr);
 
-    /* And without nginx's client there is no context: the words in a
-     * message that is not about a connection are its own. */
     pl = run(TEXT_NGINX, "2026/08/24 10:00:00 [warn] 1#1: no upstream, server: x");
     CHECK(pl.matched);
     CHECK(field(&pl, "server", &flen) == nullptr);
@@ -1228,7 +1013,6 @@ static void test_nginx_error_log(void)
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_NOTICE);
 
-    /* The entrypoint's own chatter is neither format. */
     CHECK(!run(TEXT_NGINX,
                "/docker-entrypoint.sh: Configuration complete; ready for start up").matched);
 }
@@ -1248,9 +1032,6 @@ static void test_nginx_auto_detected(void)
     CHECK(text_detect(a, &cfg, err, strlen(err), &pl, TEXT_NONE) == TEXT_NGINX);
 }
 
-/* Next.js 15.5.23 in production, copied from the pod: the framework's own
- * lines are glyph-led, and a route-handler failure is a bare V8 stack that
- * the node joiner has already made one record by the time it parses. */
 static void test_nextjs_glyph_lines(void)
 {
     parsed_line pl = run(TEXT_NEXTJS, " \xe2\x9c\x93 Ready in 143ms");
@@ -1280,19 +1061,11 @@ static void test_nextjs_error_stack(void)
     pl = run(TEXT_NEXTJS, "TypeError: x is not a function");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* A lone frame is not an error line; and the app's own prose is prose. */
     CHECK(!run(TEXT_NEXTJS, "    at u (.next/server/app/api/boom/route.js:1:618)").matched);
     CHECK(!run(TEXT_NEXTJS, "handled hello 1 for customer cust-1").matched);
     CHECK(!run(TEXT_NEXTJS, "   - Local:        http://localhost:3000").matched);
 }
 
-/* varnishd, copied from the version-matrix pods -- the same console from
- * the 6.0 LTS through 9. The relayed child lines carry the honest level
- * inside; the bare ones carry none and ship as prose. */
-/* The very common shape "<ts> LEVEL <number> <text>" is not a Spring line --
- * there is no " --- " -- and declining must leave nothing behind: no fields,
- * no timestamp. The AUTO probe trusts that, and so does whatever parses the
- * line next. */
 static void test_spring_decline_leaves_no_trace(void)
 {
     parsed_line pl = run(TEXT_SPRING,
@@ -1302,11 +1075,6 @@ static void test_spring_decline_leaves_no_trace(void)
     CHECK_U64(pl.field_count, 0);
 }
 
-/* Kubernetes' klog text, in all three payload shapes the ecosystem writes:
- * the structured quoted-message form (cert-manager v1.14+), the old
- * quoted-key form with a logger prefix (trust-manager before v0.11), and
- * the plain text every dependency's unstructured call sites still produce.
- * The header's clock has no year and no zone, so it is never believed. */
 static void test_klog_console(void)
 {
     parsed_line pl = run(TEXT_KLOG,
@@ -1326,7 +1094,6 @@ static void test_klog_console(void)
     CHECK(pl.severity == LOG_SEV_ERROR);
     CHECK(field_is(&pl, "err", "ACME client for issuer not initialised/available"));
 
-    /* client-go's unstructured lines share only the header. */
     pl = run(TEXT_KLOG,
              "W0615 15:13:10.657792       1 reflector.go:533] "
              "k8s.io/client-go@v0.27.1/tools/cache/reflector.go:231: failed to list "
@@ -1335,7 +1102,6 @@ static void test_klog_console(void)
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(pl.msg_len > 4 && memcmp(pl.msg, "k8s.io", 6) == 0);
 
-    /* The old klogr serialisation, logger prefix included. */
     pl = run(TEXT_KLOG,
              "I0824 12:00:00.000000       1 sync.go:123] trust/bundle \"msg\"=\"syncing "
              "bundle\" \"bundle\"=\"my-bundle\"");
@@ -1345,7 +1111,6 @@ static void test_klog_console(void)
     CHECK(field_is(&pl, "bundle", "my-bundle"));
     CHECK(pl.msg_len == 14 && memcmp(pl.msg, "syncing bundle", 14) == 0);
 
-    /* An escaped quote inside the message stays inside the message. */
     pl = run(TEXT_KLOG,
              "E0116 00:56:43.353000       1 x.go:1] \"cannot list \\\"secrets\\\" here\" "
              "type=\"*v1.PartialObjectMetadata\"");
@@ -1353,20 +1118,16 @@ static void test_klog_console(void)
     CHECK(pl.msg_len == 26 && memcmp(pl.msg, "cannot list \"secrets\" here", 26) == 0);
     CHECK(field_is(&pl, "type", "*v1.PartialObjectMetadata"));
 
-    /* An escape Go never writes keeps its backslash instead of guessing. */
     pl = run(TEXT_KLOG,
              "E0116 00:56:43.353000       1 x.go:1] \"m\" err=\"a\\\\x41b\"");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "err", "a\\x41b"));
 
-    /* Not the header's shape: prose, a 99th month, a truncated clock. */
     CHECK(!run(TEXT_KLOG, "Info: something else entirely happened here today").matched);
     CHECK(!run(TEXT_KLOG, "I9924 21:49:52.049002       1 util.go:96] \"m\"").matched);
     CHECK(!run(TEXT_KLOG, "I0203 21:49:52       1 util.go:96] plain").matched);
 }
 
-/* trust-manager v0.11+ writes slog text -- logfmt with conditionally quoted
- * values, DEBUG+3-style level names, and Go escapes inside quoted values. */
 static void test_slog_text_reads_as_logfmt(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -1378,7 +1139,6 @@ static void test_slog_text_reads_as_logfmt(void)
     CHECK(field_is(&pl, "logger", "trust/manager/events"));
     CHECK(field_is(&pl, "type", "Warning"));
 
-    /* Escaped quotes inside a value must not end it early. */
     pl = run(TEXT_LOGFMT,
              "time=2026-01-16T00:56:43.353Z level=ERROR msg=\"Failed to watch\" "
              "err=\"secrets is forbidden: User \\\"system:serviceaccount:cert-manager:"
@@ -1390,9 +1150,6 @@ static void test_slog_text_reads_as_logfmt(void)
                                "cannot list"));
     CHECK(field_is(&pl, "reflector", "k8s.io/client-go@v0.34.3"));
 
-    /* The default slog handler's line, source included, under auto: pairs
-     * through and through, so the chain lands it on logfmt with the clock
-     * believed, the level read and the source kept as a field. */
     arena            *a   = scratch_arena();
     json_parse_config cfg = limits();
     memset(&pl, 0, sizeof(pl));
@@ -1409,9 +1166,6 @@ static void test_slog_text_reads_as_logfmt(void)
     CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
 }
 
-/* Argo CD and Argo Rollouts write logrus text: time/level/msg first, data
- * keys sorted, values bare unless they need quoting, empty values as
- * nothing at all after the equals sign. */
 static void test_logrus_reads_as_logfmt(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -1428,7 +1182,6 @@ static void test_logrus_reads_as_logfmt(void)
     CHECK(field_is(&pl, "peer.address", "[::1]:55068"));
     CHECK(pl.msg_len == 13 && memcmp(pl.msg, "finished call", 13) == 0);
 
-    /* logrus spells it "warning", and an empty value is nothing at all. */
     pl = run(TEXT_LOGFMT,
              "time=\"2022-01-05T09:49:34Z\" level=warning msg=\"Reconciliation completed\" "
              "application=bm-in dest-name= dest-namespace=automation time_ms=583");
@@ -1437,7 +1190,6 @@ static void test_logrus_reads_as_logfmt(void)
     CHECK(field_is(&pl, "dest-name", ""));
     CHECK(field_is(&pl, "dest-namespace", "automation"));
 
-    /* An escaped URL inside a quoted error value survives whole. */
     pl = run(TEXT_LOGFMT,
              "time=\"2023-05-28T20:45:26Z\" level=error msg=\"finished unary call\" "
              "error=\"Get \\\"https://github.com/x.git/info/refs\\\": EOF\" "
@@ -1446,7 +1198,6 @@ static void test_logrus_reads_as_logfmt(void)
     CHECK(pl.severity == LOG_SEV_ERROR);
     CHECK(field_is(&pl, "error", "Get \"https://github.com/x.git/info/refs\": EOF"));
 
-    /* A bare msg= token is still the message. */
     pl = run(TEXT_LOGFMT,
              "time=\"2025-03-26T10:31:37Z\" level=info msg=Trace "
              "operation_name=\"exec git\" time_ms=8.437247");
@@ -1455,8 +1206,6 @@ static void test_logrus_reads_as_logfmt(void)
     CHECK(field_is(&pl, "operation_name", "exec git"));
 }
 
-/* zerolog's console encoding, Traefik v3's default voice. Its clock has a
- * zone, so unlike most consoles it is believed. */
 static void test_zerolog_console(void)
 {
     parsed_line pl = run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF Stats collection is enabled.");
@@ -1465,7 +1214,6 @@ static void test_zerolog_console(void)
     CHECK(pl.has_ts);
     CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Stats collection is enabled.", 28) == 0);
 
-    /* Context pairs at the tail, the error's escapes resolved. */
     pl = run(TEXT_ZEROLOG,
              "2024-05-09T14:49:01Z ERR error=\"service \\\"redacted\\\" error: port is "
              "missing\" container=redacted-szcg providerName=swarm");
@@ -1475,7 +1223,6 @@ static void test_zerolog_console(void)
     CHECK(field_is(&pl, "providerName", "swarm"));
     CHECK_U64(pl.msg_len, 0);
 
-    /* The caller segment debug level adds, and a bare error value. */
     pl = run(TEXT_ZEROLOG,
              "2024-11-25T21:40:19+01:00 ERR "
              "github.com/traefik/traefik/v3/pkg/server/router/tcp/router.go:407 > "
@@ -1487,7 +1234,6 @@ static void test_zerolog_console(void)
     CHECK(field_is(&pl, "error", "EOF"));
     CHECK(pl.msg_len == 38 && memcmp(pl.msg, "Error while peeking", 19) == 0);
 
-    /* The colors are on by default, even piped into a container. */
     pl = run(TEXT_ZEROLOG,
              "\x1b[90m2024-04-09T06:49:32Z\x1b[0m \x1b[32mINF\x1b[0m "
              "\x1b[1mStats collection is enabled.\x1b[0m");
@@ -1495,33 +1241,26 @@ static void test_zerolog_console(void)
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Stats collection is enabled.", 28) == 0);
 
-    /* The mode is a cascade: a Traefik container's access-log voice parses
-     * through the same nginx CLF reader the AUTO probe would pick. */
     pl = run(TEXT_ZEROLOG,
              "172.24.0.1 - - [14/Aug/2022:00:00:00 +0000] \"GET / HTTP/1.1\" 200 691 \"-\" "
              "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "router", "whoami@docker"));
 
-    /* A line torn mid-escape still strips clean. */
     pl = run(TEXT_ZEROLOG,
              "\x1b[90m2024-04-09T06:49:32Z\x1b[0m \x1b[32mINF\x1b[0m truncated tail\x1b[");
     CHECK(pl.matched);
     CHECK(pl.msg_len == 14 && memcmp(pl.msg, "truncated tail", 14) == 0);
 
-    /* A message opening with a colon-word is not a caller; it keeps its head. */
     pl = run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF error: > threshold exceeded");
     CHECK(pl.matched);
     CHECK(field(&pl, "caller", &(size_t){0}) == nullptr);
     CHECK(pl.msg_len > 6 && memcmp(pl.msg, "error:", 6) == 0);
 
-    /* A four-letter token is somebody else's level. */
     CHECK(!run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INFO not zerolog").matched);
     CHECK(!run(TEXT_ZEROLOG, "prose that starts with words").matched);
 }
 
-/* Traefik's access log is nginx's CLF with a longer tail; the nginx parser
- * reads it and lifts the extras. */
 static void test_traefik_clf_reads_as_nginx(void)
 {
     parsed_line pl =
@@ -1537,7 +1276,6 @@ static void test_traefik_clf_reads_as_nginx(void)
     CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
     CHECK(field_is(&pl, "duration_ms", "1"));
 
-    /* And plain nginx lines gain nothing. */
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 \"-\" "
              "\"Wget\" \"-\"");
@@ -1545,8 +1283,6 @@ static void test_traefik_clf_reads_as_nginx(void)
     CHECK(!field_is(&pl, "request_count", "6"));
 }
 
-/* haproxy's three voices: the padded stderr diagnostics, the httplog and
- * tcplog traffic lines, and the kubernetes-ingress controller's own log. */
 static void test_haproxy_console(void)
 {
     parsed_line pl = run(TEXT_HAPROXY, "[NOTICE]   (1) : New worker (8) forked");
@@ -1560,12 +1296,10 @@ static void test_haproxy_console(void)
     pl = run(TEXT_HAPROXY, "[WARNING]  (1) : Current worker (8) exited with code 1 (Exit)");
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
 
-    /* Releases before 2.4 kept a day-of-year clock in the middle. */
     pl = run(TEXT_HAPROXY, "[NOTICE] 283/143500 (1) : New worker #1 (8) forked");
     CHECK(pl.matched && pl.severity == LOG_SEV_NOTICE);
     CHECK(pl.msg_len == 24 && memcmp(pl.msg, "New worker #1 (8) forked", 24) == 0);
 
-    /* httplog: status-led severity, the request split into fields. */
     pl = run(TEXT_HAPROXY,
              "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
              "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"");
@@ -1587,21 +1321,18 @@ static void test_haproxy_console(void)
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
     CHECK(field_is(&pl, "path", "/cgi-bin/bug.cgi?"));
 
-    /* A connection that never reached a server: -1 status, empty request. */
     pl = run(TEXT_HAPROXY,
              "127.0.0.1:34548 [15/Oct/2003:15:18:55.798] px-http px-http/<NOSRV> "
              "-1/-1/-1/-1/8490 -1 0 - - CR-- 2/2/2/0/0 0/0 \"\"");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
     CHECK(field_is(&pl, "server", "<NOSRV>"));
 
-    /* tcplog: three timers, no request. */
     pl = run(TEXT_HAPROXY,
              "127.0.0.1:34550 [15/Oct/2003:15:24:28.312] px-tcp px-tcp/srv1 0/0/5007 0 cD "
              "0/0/0/0/0 0/0");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "frontend", "px-tcp"));
 
-    /* The ingress controller's own Go log shares the stream. */
     pl = run(TEXT_HAPROXY,
              "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required : "
              "auxiliary configuration file created");
@@ -1609,12 +1340,9 @@ static void test_haproxy_console(void)
     CHECK(field_is(&pl, "caller", "controller/monitor.go:118"));
     CHECK(pl.msg_len > 16 && memcmp(pl.msg, "restart required", 16) == 0);
 
-    /* An unleveled banner line is prose. */
     CHECK(!run(TEXT_HAPROXY, "2021/02/03 17:19:42 HAProxy Ingress Controller v1.5.0 a5e81ae")
                .matched);
 
-    /* A quote inside the client's own request line cannot steer the field
-     * split: the opener is the first quote after a space, forward. */
     pl = run(TEXT_HAPROXY,
              "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4 - - ---- "
              "1/1/0/0/0 0/0 \"GET /a\\\"b HTTP/1.0\"");
@@ -1622,25 +1350,18 @@ static void test_haproxy_console(void)
     CHECK(field_is(&pl, "method", "GET"));
     CHECK(field_is(&pl, "protocol", "HTTP/1.0"));
 
-    /* A request that is not method-led lifts no method or path, but the line
-     * still parses on its structure. */
     pl = run(TEXT_HAPROXY,
              "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 400 4 - - ---- "
              "1/1/0/0/0 0/0 \"<garbage>\"");
     CHECK(pl.matched);
     CHECK(field(&pl, "method", &(size_t){0}) == nullptr);
 
-    /* The ingress controller's caller must be shaped like one; a message
-     * that opens with a URL keeps its head. */
     pl = run(TEXT_HAPROXY, "2024/07/26 20:23:24 INFO  http://x is down");
     CHECK(pl.matched);
     CHECK(field(&pl, "caller", &(size_t){0}) == nullptr);
     CHECK(pl.msg_len > 8 && memcmp(pl.msg, "http://x", 8) == 0);
 }
 
-/* The Node ecosystem's console voices under one mode. Only the distinctive
- * three -- NestJS, pino-pretty, morgan dev -- may claim a file in AUTO;
- * winston's "info: ..." and Error-led stack heads parse once locked. */
 static void test_node_console(void)
 {
     parsed_line pl = run(TEXT_NODE,
@@ -1652,8 +1373,6 @@ static void test_node_console(void)
     CHECK(field_is(&pl, "context", "NestFactory"));
     CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Starting Nest application...", 28) == 0);
 
-    /* The bootstrap loggers append a time diff; it is the logger's, not the
-     * message's. */
     pl = run(TEXT_NODE,
              "[Nest] 71270  - 08/24/2026, 5:56:11 PM     LOG [RouterExplorer] "
              "Mapped {/health, GET} route +1ms");
@@ -1666,7 +1385,6 @@ static void test_node_console(void)
              "Cannot read properties of undefined +0ms");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* Colored, as Nest actually writes into a pipe. */
     pl = run(TEXT_NODE,
              "\x1b[32m[Nest] 1  - \x1b[39m08/24/2026, 3:49:28 PM \x1b[32m    LOG\x1b[39m "
              "\x1b[38;5;3m[NoiseService] \x1b[39m\x1b[32morder 4 accepted\x1b[39m");
@@ -1675,14 +1393,11 @@ static void test_node_console(void)
     CHECK(field_is(&pl, "context", "NoiseService"));
     CHECK(pl.msg_len == 16 && memcmp(pl.msg, "order 4 accepted", 16) == 0);
 
-    /* A German locale writes dots and a 24-hour clock; ICU 72 a narrow
-     * no-break space before the PM. */
     pl = run(TEXT_NODE, "[Nest] 1  - 24.08.2026, 15:47:42     LOG [Ctx] served");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     pl = run(TEXT_NODE, "[Nest] 1  - 08/24/2026, 3:49:28\xe2\x80\xafPM   ERROR [Ctx] boom");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* pino-pretty, current and the epoch bracket of v6. */
     pl = run(TEXT_NODE, "[17:48:24.011] ERROR (68579): db connect failed");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_ERROR);
@@ -1696,7 +1411,6 @@ static void test_node_console(void)
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "process", "69120 on mac.local"));
 
-    /* morgan's dev format colors its status even piped. */
     pl = run(TEXT_NODE, "\x1b[0mGET /missing \x1b[33m404\x1b[0m 0.130 ms - 4\x1b[0m");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_WARN);
@@ -1709,21 +1423,16 @@ static void test_node_console(void)
     pl = run(TEXT_NODE, "\x1b[0mGET /boom \x1b[31m500\x1b[0m 0.082 ms - 3\x1b[0m");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* A multiline rule can glue the timestamp-less voices underneath a
-     * morgan line; the head still names the record. */
     pl = run(TEXT_NODE, "GET / 200 1.073 ms - 2\ninfo: shipment 4 scheduled");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "response_code", "200"));
 
-    /* And two colored morgan lines glued by the join, exactly as captured
-     * live. */
     pl = run(TEXT_NODE,
              "\x1b[0mGET / \x1b[32m200\x1b[0m 0.480 ms - 2\x1b[0m\n"
              "\x1b[0mGET /missing \x1b[33m404\x1b[0m 0.467 ms - 2\x1b[0m");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "response_code", "200"));
 
-    /* winston: simple, simple with its meta blob, and the padded cli form. */
     pl = run(TEXT_NODE, "info: shipment 4 scheduled");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(pl.msg_len == 20 && memcmp(pl.msg, "shipment 4 scheduled", 20) == 0);
@@ -1736,8 +1445,6 @@ static void test_node_console(void)
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
     CHECK(pl.msg_len == 27 && memcmp(pl.msg, "Server started on port 3000", 27) == 0);
 
-    /* The debug package's ISO clock carries a zone: the one Node clock that
-     * is believed. */
     pl = run(TEXT_NODE, "2026-08-24T15:51:09.402Z app:server listening on port 3000");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_DEBUG);
@@ -1745,7 +1452,6 @@ static void test_node_console(void)
     CHECK(field_is(&pl, "namespace", "app:server"));
     CHECK(pl.msg_len == 22 && memcmp(pl.msg, "listening on port 3000", 22) == 0);
 
-    /* The runtime's own voices: process warnings and stack heads. */
     pl = run(TEXT_NODE,
              "(node:1) [DEP0005] DeprecationWarning: Buffer() is deprecated due to "
              "security and usability issues.");
@@ -1754,19 +1460,13 @@ static void test_node_console(void)
     pl = run(TEXT_NODE, "TypeError: Cannot read properties of undefined (reading 'name')");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* Frames and prose stay prose. */
     CHECK(!run(TEXT_NODE, "    at handler (/app/server.js:4:14)").matched);
     CHECK(!run(TEXT_NODE, "Info: not a winston line, wrong case").matched);
 
-    /* A pino-shaped line whose paren is not followed by a colon declines and
-     * leaves nothing behind -- a phantom "process" field would ride whatever
-     * parses the line next and could flip a container's locked mode. */
     pl = run(TEXT_NODE, "[12:34:56.789] INFO (1) hello");
     CHECK(!pl.matched);
     CHECK_U64(pl.field_count, 0);
 
-    /* A joined morgan record keeps only the bytes count in "bytes", not the
-     * stack trace glued underneath it. */
     pl = run(TEXT_NODE, "GET /x 500 12.3 ms - 99\nError: boom\n    at f (/a.js:1:1)");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "bytes", "99"));
@@ -1792,21 +1492,15 @@ static void test_node_auto_detected(void)
     const char *mg = "\x1b[0mGET / \x1b[32m200\x1b[0m 1.073 ms - 2\x1b[0m";
     CHECK(text_detect(a, &cfg, mg, strlen(mg), &pl, TEXT_NONE) == TEXT_NODE);
 
-    /* winston's shape is one prose can wear; it never claims a file. */
     memset(&pl, 0, sizeof(pl));
     const char *ws = "info: shipment 4 scheduled";
     CHECK(text_detect(a, &cfg, ws, strlen(ws), &pl, TEXT_NONE) == TEXT_NONE);
 
-    /* And pino-pretty's bracket does not get mistaken for envoy's -- an
-     * envoy win locks the istio mode, which reads both sidecar voices. */
     memset(&pl, 0, sizeof(pl));
     const char *ev = "[2026-08-24T13:12:01.001Z] \"GET /ok HTTP/1.1\" 200 - 1 12";
     CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl, TEXT_NONE) == TEXT_ISTIO);
 }
 
-/* A container that speaks two formats locks the mode that reads both: an
- * Envoy access line locks istio (the sidecar's tab lines still parse), and
- * a Traefik-tailed CLF locks zerolog (the app log still parses). */
 static void test_detect_locks_the_wider_voice(void)
 {
     arena            *a = scratch_arena();
@@ -1819,20 +1513,16 @@ static void test_detect_locks_the_wider_voice(void)
                       "\"-\" \"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms";
     CHECK(text_detect(a, &cfg, clf, strlen(clf), &pl, TEXT_NONE) == TEXT_ZEROLOG);
 
-    /* Plain nginx CLF stays nginx. */
     memset(&pl, 0, sizeof(pl));
     const char *ngx = "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
                       "\"-\" \"curl/8.0\"";
     CHECK(text_detect(a, &cfg, ngx, strlen(ngx), &pl, TEXT_NONE) == TEXT_NGINX);
 
-    /* Traefik's zerolog voice then parses under the zerolog lock. */
     memset(&pl, 0, sizeof(pl));
     CHECK(text_parse(TEXT_ZEROLOG, a, &cfg, clf, strlen(clf), &pl));
     CHECK(field_is(&pl, "router", "whoami@docker"));
 }
 
-/* The varnish manager's relay is varnish's own line, inner level and all --
- * not the head of a Node stack. */
 static void test_varnish_relay_detected(void)
 {
     arena            *a = scratch_arena();
@@ -1845,14 +1535,11 @@ static void test_varnish_relay_detected(void)
     CHECK(text_detect(a, &cfg, relay, strlen(relay), &pl, TEXT_NONE) == TEXT_VARNISH);
     CHECK(pl.severity == LOG_SEV_INFO);
 
-    /* A bare Error line is still not varnish's to claim. */
     memset(&pl, 0, sizeof(pl));
     const char *bare = "Error: reservation failed for order 12";
     CHECK(text_detect(a, &cfg, bare, strlen(bare), &pl, TEXT_NONE) == TEXT_NEXTJS);
 }
 
-/* An istio chunk with a tab glued to a pair is message, not context; judging
- * it all-pairs dropped the text from the record. */
 static void test_istio_tab_chunk_stays(void)
 {
     parsed_line pl =
@@ -1861,8 +1548,6 @@ static void test_istio_tab_chunk_stays(void)
     CHECK(memmem(pl.msg, pl.msg_len, "part-c", 6) != nullptr);
 }
 
-/* morgan writes "-" for a response with no Content-Length; a placeholder is
- * not a value. */
 static void test_morgan_dash_placeholder(void)
 {
     parsed_line pl = run(TEXT_NODE, "GET /style.css 304 1.234 ms - -");
@@ -1871,9 +1556,6 @@ static void test_morgan_dash_placeholder(void)
     CHECK(field_is(&pl, "response_code", "304"));
 }
 
-/* The branches the coverage report said nothing had ever walked: logfmt's
- * escape decoding, klog's bare pair values, winston's http and silly
- * levels, Traefik's unquoted service URL, and the field-name export. */
 static void test_logfmt_escapes_decode(void)
 {
     parsed_line pl = run(TEXT_LOGFMT, "level=info msg=\"a\\nb\\tc\" q=1");
@@ -1912,7 +1594,6 @@ static void test_traefik_unquoted_service_url(void)
     CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
 }
 
-/* Checks that every format's config name reads back as that format. */
 static void test_mode_names_round_trip(void)
 {
     static const struct {
@@ -1933,7 +1614,6 @@ static void test_mode_names_round_trip(void)
     }
 }
 
-/* nats-server, which argo-events' eventbus pods run verbatim. */
 static void test_nats_console(void)
 {
     parsed_line pl = run(TEXT_NATS, "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server");
@@ -1950,12 +1630,10 @@ static void test_nats_console(void)
     pl = run(TEXT_NATS, "[1] 2025/02/05 23:24:35.274423 [ERR] connection refused");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* An aligned continuation line has no header of its own. */
     CHECK(!run(TEXT_NATS, "  Version:  2.10.25").matched);
     CHECK(!run(TEXT_NATS, "[7] 2025/99/05 23:24:52.677852 [INF] bad month").matched);
 }
 
-/* redis-server, running beside every Argo CD. */
 static void test_redis_console(void)
 {
     parsed_line pl = run(TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections");
@@ -1968,7 +1646,6 @@ static void test_redis_console(void)
              "1:C 06 Jan 2021 02:19:16.025 # oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo");
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
 
-    /* The day arrives unpadded too. */
     pl = run(TEXT_REDIS, "14:S 6 Jan 2021 02:19:16.025 - Connecting to MASTER 10.0.0.5:6379");
     CHECK(pl.matched && pl.severity == LOG_SEV_DEBUG);
 
@@ -1976,7 +1653,6 @@ static void test_redis_console(void)
     CHECK(!run(TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 ! bad level").matched);
 }
 
-/* The AUTO probe recognises all three new formats on their first lines. */
 static void test_new_formats_auto_detected(void)
 {
     arena            *a   = scratch_arena();
@@ -2009,16 +1685,12 @@ static void test_new_formats_auto_detected(void)
     const char *hd = "[NOTICE]   (1) : New worker (8) forked";
     CHECK(text_detect(a, &cfg, hd, strlen(hd), &pl, TEXT_NONE) == TEXT_HAPROXY);
 
-    /* An Argo CD logrus line lands on logfmt, as it always has. */
     memset(&pl, 0, sizeof(pl));
     const char *lr = "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" "
                      "grpc.code=OK protocol=grpc";
     CHECK(text_detect(a, &cfg, lr, strlen(lr), &pl, TEXT_NONE) == TEXT_LOGFMT);
 }
 
-/* PostgreSQL's stderr log under the prefixes operators actually run: the
- * default, Debian's %u@%d, the pgBadger-recommended pairs, and Spilo's run
- * of bare escapes. Every line here was captured from a postgres:16 pod. */
 static void test_postgres_console(void)
 {
     parsed_line pl = run(TEXT_POSTGRES,
@@ -2029,13 +1701,11 @@ static void test_postgres_console(void)
     CHECK(field_is(&pl, "pid", "81"));
     const char *msg = "duplicate key value violates unique constraint \"users_pkey\"";
     CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
-    /* UTC is a zone with a known offset, so the clock is believed. */
     uint64_t want;
     CHECK(rfc3339_parse("2026-09-07T11:03:55.845Z", 24, &want));
     CHECK(pl.has_ts && pl.ts_ns == want);
     CHECK(pl.field_count == 1);
 
-    /* A part on its own keeps its name and has no severity of its own. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:03:56.166 UTC [81] postgres@postgres STATEMENT:  insert into users "
              "values (1)");
@@ -2045,7 +1715,6 @@ static void test_postgres_console(void)
     CHECK(field_is(&pl, "db", "postgres"));
     CHECK(pl.msg_len == 40 && memcmp(pl.msg, "STATEMENT:  insert into users values (1)", 40) == 0);
 
-    /* [unknown] is the server saying it does not know yet. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:03:56.161 UTC [81] [unknown]@[unknown] LOG:  connection received: "
              "host=[local]");
@@ -2053,9 +1722,6 @@ static void test_postgres_console(void)
     CHECK(field_is(&pl, "pid", "81"));
     CHECK(pl.field_count == 1);
 
-    /* The pairs keep their configured names; the [5-1] line counter is
-     * noise; CEST names a zone without saying its offset, so the CRI clock
-     * stands; and the duration line's number is a field. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 13:03:56 CEST [81]: [12-1] user=postgres,db=postgres,app=sampler,"
              "client=[local] LOG:  duration: 202.081 ms  statement: select pg_sleep(0.2)");
@@ -2071,13 +1737,11 @@ static void test_postgres_console(void)
     msg = "duration: 202.081 ms  statement: select pg_sleep(0.2)";
     CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
 
-    /* Empty pairs, from a process with no session, lift nothing. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 13:03:04 CEST [55]: [3-1] user=,db=,app=,client= LOG:  database "
              "system is ready to accept connections");
     CHECK(pl.matched && pl.field_count == 1 && field_is(&pl, "pid", "55"));
 
-    /* Spilo's bare run stays whole, as the prefix it is. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 16:33:56 IST [81]: [5-1] 6a9e9a1c.51 744 postgres postgres psql "
              "[local] ERROR:  duplicate key value violates unique constraint \"users_pkey\"");
@@ -2090,8 +1754,6 @@ static void test_postgres_console(void)
              "socket \"/var/run/postgresql/.s.PGSQL.5432\"");
     CHECK(pl.matched && field_is(&pl, "prefix", "6a9e99e9.37 0"));
 
-    /* A numeric zone, the way tzdata abbreviates most of the world now, is
-     * an offset and is believed -- in both widths. */
     pl = run(TEXT_POSTGRES, "2026-09-07 13:03:56 +02 [81] FATAL:  role \"nobody\" does not exist");
     CHECK(pl.matched && pl.severity == LOG_SEV_FATAL);
     CHECK(rfc3339_parse("2026-09-07T13:03:56+02:00", 25, &want));
@@ -2113,9 +1775,6 @@ static void test_postgres_console(void)
     CHECK(pl.matched && pl.severity == LOG_SEV_UNKNOWN);
     CHECK(pl.msg_len > 9 && memcmp(pl.msg, "CONTEXT:  ", 10) == 0);
 
-    /* The prefix managed services ship, "%t:%r:%u@%d:[%p]:", joins every
-     * escape with a colon and no space: the same three shapes, read the
-     * same way, and the client address is what is left over. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:03:56 UTC:10.0.0.5(52314):app@appdb:[81]:LOG:  connection "
              "authorized: user=app database=appdb");
@@ -2130,21 +1789,16 @@ static void test_postgres_console(void)
     msg = "connection authorized: user=app database=appdb";
     CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
 
-    /* An IPv6 client is split at its colons and whole again as the prefix. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:03:56 UTC:2001:db8::1(52314):app@appdb:[81]:LOG:  disconnection");
     CHECK(pl.matched && field_is(&pl, "prefix", "2001:db8::1(52314)"));
     CHECK(field_is(&pl, "user", "app") && field_is(&pl, "pid", "81"));
 
-    /* A word of pairs keeps the colons its values hold. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:03:56 UTC [81]: user=app,db=appdb,client=2001:db8::1 LOG:  hello");
     CHECK(pl.matched && field_is(&pl, "client", "2001:db8::1"));
     CHECK(field_is(&pl, "pid", "81") && pl.field_count == 4);
 
-    /* Under a numeric zone that prefix puts a colon and two digits straight
-     * behind the hours. They are the client's, not the zone's minutes: the
-     * offset is three hours and the clock is believed. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 08:03:56 -03:10.0.0.5(52314):app@appdb:[81]:LOG:  connection received");
     CHECK(pl.matched);
@@ -2153,18 +1807,11 @@ static void test_postgres_console(void)
     CHECK(field_is(&pl, "user", "app") && field_is(&pl, "pid", "81"));
     CHECK(field_is(&pl, "prefix", "10.0.0.5(52314)"));
 
-    /* A date the record's clock cannot hold is refused, the way the shared
-     * RFC 3339 parser refuses it: nanoseconds in a uint64 end in 2554. The
-     * last representable second is believed. */
     pl = run(TEXT_POSTGRES, "2554-07-21 23:34:33.709 UTC [1] LOG:  the last second");
     CHECK(pl.matched && pl.has_ts);
     CHECK(rfc3339_parse("2554-07-21T23:34:33.709Z", 24, &want));
     CHECK(pl.ts_ns == want);
 
-    /* Not the format: one space after the colon, a colon with no tag, a
-     * lower-case tag, a month that does not exist, a day its month does
-     * not have, a year past the clock's range, and a spring line whose
-     * clock has the same first ten bytes. Each declines without a trace. */
     static const char *const NOT[] = {
         "2026-09-07 11:03:55.845 UTC [81] LOG: one space",
         "2026-09-07 11:03:55.845 UTC [81] hello:  world",
@@ -2187,9 +1834,6 @@ static void test_postgres_console(void)
     }
 }
 
-/* Pgpool-II, whose elog is PostgreSQL's: the 4.2+ default prefix names the
- * process, the older one only the pid, and neither carries a zone. Captured
- * from pgpool/pgpool:latest and :4.1 pods. */
 static void test_pgpool_console(void)
 {
     parsed_line pl =
@@ -2223,9 +1867,6 @@ static void test_pgpool_console(void)
     CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
 }
 
-/* A record the postgres joiner assembled: the parts behind their message,
- * each relieved of the prefix it repeated, and a statement's tab-led lines
- * as they were. */
 static void test_postgres_joined_parts(void)
 {
     parsed_line pl = run(TEXT_POSTGRES,
@@ -2249,7 +1890,6 @@ static void test_postgres_joined_parts(void)
     want = "duration: 0.176 ms  statement: select 1\n\t from users\n\t where id = 1";
     CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
 
-    /* pgpool's parts, the same way. */
     pl = run(TEXT_POSTGRES,
              "2026-09-07 11:02:55: pid 249: ERROR:  failed to make persistent db connection\n"
              "2026-09-07 11:02:55: pid 249: DETAIL:  connection to host:\"pg-default:5432\" "
@@ -2259,8 +1899,6 @@ static void test_postgres_joined_parts(void)
            "DETAIL:  connection to host:\"pg-default:5432\" failed";
     CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
 
-    /* The tag is looked for on the first line only: a joined line's own
-     * tag cannot become the record's. */
     pl = run(TEXT_POSTGRES, "2026-09-07 11:03:55.845 UTC [81] prose\n"
                             "2026-09-07 11:03:55.845 UTC [81] ERROR:  not this one");
     CHECK(!pl.matched);
@@ -2282,8 +1920,6 @@ static void test_postgres_auto_detected(void)
     CHECK(text_detect(a, &cfg, pp, strlen(pp), &pl, TEXT_NONE) == TEXT_POSTGRES);
     CHECK(pl.matched && field_is(&pl, "process", "main"));
 
-    /* The memo declines the prose around a container's first start and the
-     * chain finds nothing else, so it ships plain -- and the memo stays. */
     memset(&pl, 0, sizeof(pl));
     const char *init = "PostgreSQL init process complete; ready for start up.";
     pl.msg     = init;
@@ -2291,17 +1927,11 @@ static void test_postgres_auto_detected(void)
     CHECK(text_detect(a, &cfg, init, strlen(init), &pl, TEXT_POSTGRES) == TEXT_NONE);
     CHECK(!pl.matched);
 
-    /* Spring's clock shares the first ten bytes and still lands on spring. */
     memset(&pl, 0, sizeof(pl));
     const char *sp = "2026-08-24 09:55:33.242  INFO 1 --- [main] d.l.LogNoise : order accepted";
     CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_POSTGRES) == TEXT_SPRING);
 }
 
-/* A line is its bytes and a length, and nothing promises a terminator behind
- * it: the tailer hands over a slice of its read buffer, or a reassembly
- * buffer that still holds an earlier record's bytes past the end. Every cut
- * of these lines is read from a block of exactly its size, so a read past
- * the length is one the sanitiser sees. */
 static void test_postgres_reads_within_the_line(void)
 {
     static const char *const LINES[] = {
@@ -2328,9 +1958,6 @@ static void test_postgres_reads_within_the_line(void)
         }
     }
 
-    /* The zone's sign as the last byte, and two digits of an earlier record
-     * behind it: they are not this line's, so there is no zone, no tag, and
-     * no claim. */
     char   stale[64];
     size_t n = strlen("2026-09-07 11:03:55.8451 +");
     memset(stale, '0', sizeof(stale));
@@ -2353,7 +1980,6 @@ static void test_varnish_console(void)
     pl = run(TEXT_VARNISH, "Info: Child (27) said Child starts");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
-    /* The relay: outer Info, inner Warning -- the inner one is the truth. */
     pl = run(TEXT_VARNISH,
              "Info: Child (27) said Warning: mlock() of VSM failed: Cannot allocate memory");
     CHECK(pl.matched);
@@ -2362,21 +1988,14 @@ static void test_varnish_console(void)
     pl = run(TEXT_VARNISH, "Error: Child (27) died signal=6 (core dumped)");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
 
-    /* The launch-time relay runs at Error -- the inner level still wins,
-     * downward as well as up. */
     pl = run(TEXT_VARNISH, "Error: Child (25) said Info: Child starts");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
-    /* The two rarer manager prefixes, from the mgt sources: CLI
-     * authentication failures and CLI command traffic. */
     pl = run(TEXT_VARNISH, "Security: CLI Authentication failure from telnet");
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
     pl = run(TEXT_VARNISH, "Cli: CLI telnet Rd ping");
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
-    /* A panic's head line is a plain Error line; its backtrace body arrives
-     * as bare lines and ships as prose, as do the launch messages. varnishd
-     * never says Notice. */
     pl = run(TEXT_VARNISH,
              "Error: Child (27) Panic at: Mon, 24 Aug 2026 12:00:00 GMT");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
@@ -2386,8 +2005,6 @@ static void test_varnish_console(void)
     CHECK(!run(TEXT_VARNISH, "Notice: nothing varnish would ever say").matched);
 }
 
-/* varnishncsa's NCSA output -- the request URL absolute rather than a bare
- * path -- is the nginx parser's food, and detection agrees. */
 static void test_varnishncsa_reads_as_nginx(void)
 {
     arena *a = scratch_arena();
@@ -2400,8 +2017,6 @@ static void test_varnishncsa_reads_as_nginx(void)
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "path", "http://127.0.0.1/"));
 
-    /* And a varnishd file is claimed on its Debug opener, not mistaken for
-     * a Node console. */
     memset(&pl, 0, sizeof(pl));
     const char *dbg = "Debug: Version: varnish-9.0.0 revision abc";
     CHECK(text_detect(a, &cfg, dbg, strlen(dbg), &pl, TEXT_NONE) == TEXT_VARNISH);

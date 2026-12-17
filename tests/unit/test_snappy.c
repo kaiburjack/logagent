@@ -6,11 +6,6 @@
 #include "suites.h"
 #include "test.h"
 
-
-/* ------------------------------------------------------------- checks -- */
-
-/* Compresses all of `data` into `out` as one run of a stream. Returns 0, or
- * -1 on failure. */
 static int sn_whole(buf *out, const char *data, size_t n)
 {
     snappy_stream ss;
@@ -59,7 +54,6 @@ static void test_empty_and_tiny(void)
     round_trip("one byte", "x", 1);
     round_trip("short", "hello", 5);
 
-    /* An empty input is a single zero-length varint and nothing else. */
     buf b = BUF_INIT;
     CHECK(sn_whole(&b, "", 0) == 0);
     CHECK_U64(b.len, 1);
@@ -67,8 +61,6 @@ static void test_empty_and_tiny(void)
     buf_free(&b);
 }
 
-/* Below the matcher's lookahead margin a block is emitted as one literal,
- * which is the boundary most worth walking over. */
 static void test_margin_boundary(void)
 {
     char data[64];
@@ -82,8 +74,6 @@ static void test_margin_boundary(void)
     }
 }
 
-/* Literal lengths of 60 and above move out of the tag byte and into one,
- * two, or three trailing bytes. */
 static void test_literal_length_forms(void)
 {
     static const size_t sizes[] = { 59, 60, 61, 255, 256, 257, 65535, 65536, 70000 };
@@ -92,7 +82,6 @@ static void test_literal_length_forms(void)
     if (!data)
         return;
 
-    /* Incompressible enough that the encoder has to emit literals. */
     uint32_t x = 123456789u;
     for (size_t i = 0; i < 70000; i++) {
         x    = x * 1103515245u + 12345u;
@@ -113,10 +102,6 @@ static void test_repetitive(void)
     memset(data, 'a', sizeof(data));
     round_trip("all one byte", data, sizeof(data));
 
-    /* This must actually compress, not merely survive the trip: a run of one
-     * byte is the case back-references exist for. A copy encodes at most 64
-     * bytes in three, so 21:1 is the format's ceiling and anything near it
-     * means the matcher is extending runs properly. */
     buf b = BUF_INIT;
     CHECK(sn_whole(&b, data, sizeof(data)) == 0);
     CHECK(b.len < sizeof(data) / 15);
@@ -127,8 +112,6 @@ static void test_repetitive(void)
     round_trip("short period", data, sizeof(data));
 }
 
-/* Log lines are the actual workload: highly repetitive prefixes with a little
- * variation, which is what the copy encoding is good at. */
 static void test_log_lines(void)
 {
     buf lines = BUF_INIT;
@@ -143,23 +126,15 @@ static void test_log_lines(void)
 
     buf b = BUF_INIT;
     CHECK(sn_whole(&b, lines.p, lines.len) == 0);
-    /* Loki's push path lives or dies on this ratio. */
     CHECK(b.len < lines.len / 5);
     buf_free(&b);
     buf_free(&lines);
 }
 
-/* A literal of up to sixteen bytes between two matches is written as one
- * sixteen-byte copy, reading past its end and writing past the cursor; a
- * literal in the block's tail is not. Every literal length from one to
- * twenty, in both places, and a literal that ends exactly on the matcher's
- * margin, each decoded back to the byte. */
 static void test_short_literals(void)
 {
     char data[1024];
     for (size_t lit = 1; lit <= 20; lit++) {
-        /* Sixty repeating bytes, the literal, sixty more of the run, then a
-         * tail literal of the same length at the very end. */
         size_t n = 0;
         memset(data + n, 'r', 60);
         n += 60;
@@ -171,12 +146,10 @@ static void test_short_literals(void)
             data[n++] = (char)('a' + (i % 26));
         round_trip("literal between matches, and at the tail", data, n);
 
-        /* The literal ends where the matcher stops looking. */
         round_trip("literal into the margin", data, 60 + lit + 15);
         round_trip("literal into the margin, one short", data, 60 + lit + 14);
     }
 
-    /* Many short literals in a row, as digits between copies of an entry. */
     size_t n = 0;
     for (unsigned i = 0; i < 40 && n + 24 < sizeof data; i++) {
         memcpy(data + n, "entry-", 6);
@@ -188,8 +161,6 @@ static void test_short_literals(void)
     round_trip("digits between copies", data, n);
 }
 
-/* Input longer than 64 KB in one run, so the encoder must keep every offset
- * inside sixteen bits. */
 static void test_multiple_blocks(void)
 {
     size_t n    = 200 * 1024;
@@ -201,8 +172,6 @@ static void test_multiple_blocks(void)
     uint32_t x = 42;
     for (size_t i = 0; i < n; i++) {
         x = x * 1103515245u + 12345u;
-        /* Compressible, but with enough noise to produce real matches rather
-         * than one enormous run. */
         data[i] = (char)((x >> 24) % 8 + 'a');
     }
 
@@ -213,10 +182,6 @@ static void test_multiple_blocks(void)
     free(data);
 }
 
-/* The block format written a piece at a time into a buffer of the caller's,
- * some pieces cut back before they are taken and takes now after one piece
- * and now after several: what decodes is what was kept, whatever length was
- * hinted. */
 static uint32_t g_sseed = 4242;
 static unsigned srnd(unsigned n)
 {
@@ -224,8 +189,6 @@ static unsigned srnd(unsigned n)
     return (g_sseed >> 16) % n;
 }
 
-/* Fed: appended in quarter-blocks and taken after each, as a copying caller
- * would. */
 static bool sn_feed(snappy_stream *ss, buf *out, buf *in, const char *data, size_t n)
 {
     while (n > 0) {
@@ -238,7 +201,6 @@ static bool sn_feed(snappy_stream *ss, buf *out, buf *in, const char *data, size
     return true;
 }
 
-/* As sn_feed(), in pieces of `piece` bytes. */
 static bool sn_feed_by(snappy_stream *ss, buf *out, buf *in, const char *data, size_t n,
                        size_t piece)
 {
@@ -265,8 +227,6 @@ static void test_stream_round_trips(void)
     unsigned      bad = 0, rounds = 0;
     for (size_t n = 0; n <= 400000; n = n < 70 ? n + 1 : n * 2 + 13, rounds++) {
         for (int cut = 0; cut < 2; cut++) {
-            /* A hint of nothing, of the length, and of far more: the length the
-             * format starts with comes out right either way. */
             for (size_t hint = 0; hint < 3; hint++) {
                 buf_reset(&z);
                 buf_reset(&kept);
@@ -312,9 +272,6 @@ static void test_stream_round_trips(void)
     free(b);
 }
 
-/* A run longer than a block -- written whole and taken at once -- with a
- * repeat just inside and just past what a two-byte offset reaches: the far one
- * has to be found out and written as literals, not as an offset that wraps. */
 static void test_stream_region_reach(void)
 {
     enum { LEN = 90000 };
@@ -326,10 +283,6 @@ static void test_stream_region_reach(void)
         buf_reset(&in);
         bad += snappy_stream_begin(&ss, &z, LEN) != 0;
         bad += buf_reserve(&in, LEN) != 0;
-        /* Filler that matches all along keeps the encoder probing every
-         * position rather than skipping ahead as it does over noise, so the
-         * one stretch of noise is in its table where it was first written
-         * and looked up where it is written again. */
         char *p = in.p;
         for (size_t i = 0; i < LEN; i++)
             p[i] = "abcdefgh"[i % 8];
@@ -352,10 +305,6 @@ static void test_stream_region_reach(void)
     buf_free(&in);
 }
 
-/* Checks that a run longer than 64 KB with no match in it decodes. A take
- * compresses everything written since the last one, so the Loki sink can
- * produce such a run from incompressible lines. Its literal is then longer
- * than a two-byte length can hold, and needs the three-byte form. */
 static void test_stream_literal_past_64k(void)
 {
     static const size_t SIZES[] = { 65536, 65537, 70000, 300000 };
@@ -385,13 +334,6 @@ static void test_stream_literal_past_64k(void)
     buf_free(&want);
 }
 
-/* Checks that snappy_stream_slack() is enough when more than a quarter of a
- * block is written between takes, as the Loki sink writes it. The sink closes
- * pieces once they reach 16 KB, so each piece passes that by the entry that
- * crossed the line. Here that entry is 32 KB, a stack trace joined into one,
- * and it comes after the short last pieces of other streams left a block less
- * a byte waiting. The input is log lines, which compress well, so that the
- * run's output does not use up its own reserve. */
 static void test_stream_slack_holds_past_a_quarter_block(void)
 {
     static constexpr size_t PIECES[] = { 16896, 16896, 16896, 14847, 16384 + 32768 };
@@ -429,10 +371,6 @@ static void test_stream_slack_holds_past_a_quarter_block(void)
     buf_free(&z);
 }
 
-/* What a stream asks of `out` past what it writes is snappy_stream_slack(): a
- * buffer with exactly the output and that much room is never grown -- which
- * is what the Loki sink's keep rests on, so that the buffer is not freed and
- * made again around every push. */
 static void test_stream_slack_is_enough(void)
 {
     char *b = malloc(300000);

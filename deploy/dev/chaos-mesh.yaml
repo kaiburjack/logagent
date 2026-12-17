@@ -1,56 +1,11 @@
-# Helm values for Chaos Mesh in the development cluster. The chart itself is
-# not in this repository.
-#
-#   helm repo add chaos-mesh https://charts.chaos-mesh.org
-#   helm upgrade --install chaos-mesh chaos-mesh/chaos-mesh \
-#       --version 2.8.8 --namespace chaos-mesh --create-namespace \
-#       -f deploy/dev/chaos-mesh.yaml
-#   kubectl -n chaos-mesh port-forward svc/chaos-dashboard 2333:2333
-#
-# The chart is installed from its repository, not copied into this one, as
-# with deploy/dev/istio.yaml. With its CRDs the chart is fifty thousand lines,
-# too large to read or to review in a diff. The version is pinned here
-# instead, so the repository decides what gets installed, not the chart
-# repository on the day of the install.
-#
-# WHY THIS IS HERE. The integration suite already kills processes on purpose.
-# For example, "crash restart loses nothing" sends SIGKILL during a write and
-# then checks exact record counts. It cannot inject faults other than a
-# process dying, and this cluster had two such faults. The apiserver became
-# unreachable from one pod's network namespace, while every other pod on the
-# same node reached it in under a millisecond. And a disk filled until Loki
-# stopped accepting writes. Killing pods would have found neither. Chaos Mesh
-# reproduces both on demand: NetworkChaos the first, and an IOChaos ENOSPC
-# fault the second. So a bug seen once can get a test.
-#
-# The experiments are in deploy/dev/chaos/. They are manifests instead of
-# dashboard clicks, so that every injected fault can be reviewed.
-
-# kind runs containerd, not docker. The chaos daemon needs the containerd
-# socket to enter a container's namespaces. Wrong values here do not fail at
-# install. They fail later, when a fault is injected.
 chaosDaemon:
   runtime: containerd
   socketPath: /run/containerd/containerd.sock
-  # Run the daemon on every node, including the control-plane node. The daemon
-  # on the target pod's node injects the fault, so pods on a node without a
-  # daemon cannot be faulted. The logagent DaemonSet tolerates every taint, so
-  # an agent runs on the control-plane node too.
   tolerations:
     - operator: Exists
 
 controllerManager:
-  # One replica. The chart default is three, for a leader election quorum.
-  # That suits a cluster that runs scheduled chaos unattended, but not six
-  # nodes on a laptop.
   replicaCount: 1
 
 dashboard:
-  # No token and no login. Anyone who reaches this port can kill any pod in the
-  # cluster and cut any pod off from anything. That is more access than the
-  # unauthenticated Grafana next to it gives, and the same reasons apply. The
-  # dashboard is a ClusterIP Service with nothing in front of it, reached only
-  # by port-forward, in a cluster that holds no data anyone would miss.
-  #
-  # Change this setting first if any of that stops being true.
   securityMode: false

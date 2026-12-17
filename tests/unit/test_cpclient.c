@@ -1,11 +1,3 @@
-/* test_cpclient.c -- tests for a subscription to a control-plane replica. The
- * tests run the client against a stub replica on the stopped clock (mono.h).
- *
- * The docguard tests check the guard's rules on a clock the tests control.
- * These tests check the client that uses the guard: when it counts the time a
- * document has been delayed, and when it does not. A running agent needs five
- * minutes to show either case. Here it is one step of the clock.
- */
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -21,8 +13,6 @@
 #include "suites.h"
 #include "test.h"
 
-/* Records the documents the agent applied: how many, and the version of the
- * last one. */
 typedef struct {
     unsigned taken;
     uint64_t rv;
@@ -38,7 +28,6 @@ static bool take(void *ud, const char *text, size_t len, uint64_t rv)
     return true;
 }
 
-/* A stub replica: a listener on a loopback port that the kernel picks. */
 typedef struct {
     int  listener;
     char endpoint[32];
@@ -67,16 +56,12 @@ static void replica_close(replica *r)
     r->listener = -1;
 }
 
-/* Runs one pass of the agent's loop. */
 static void turn(evloop *l, cpclient *cc)
 {
     (void)cpclient_tick(cc, now_mono_ms());
     (void)loop_run_once(l, 5);
 }
 
-/* Accepts the client's next subscription, reads its request up to the blank
- * line, and sends the head of a streaming response. Returns the socket, or -1
- * on failure. */
 static int subscription(replica *r, evloop *l, cpclient *cc)
 {
     int fd = -1;
@@ -106,7 +91,6 @@ static int subscription(replica *r, evloop *l, cpclient *cc)
     return fd;
 }
 
-/* Sends one frame on the stream, as its own chunk. */
 static bool send_frame(int fd, const char *frame)
 {
     char   chunk[1024];
@@ -115,9 +99,6 @@ static bool send_frame(int fd, const char *frame)
     return len > 0 && (size_t)len < sizeof(chunk) && write(fd, chunk, (size_t)len) == len;
 }
 
-/* Sends the first frames from a replica that is behind the agent: the
- * override document at version 50, while the agent's active one is at 100,
- * and a node with no pods. */
 static bool snapshot_behind(int fd)
 {
     return send_frame(fd, "{\"type\":\"ADDED\",\"kind\":\"Override\",\"resourceVersion\":\"50\","
@@ -142,14 +123,6 @@ static cpclient *client(evloop *l, const replica *r, took *t)
     return cpclient_new(l, &cfg);
 }
 
-/* Checks that silence does not make the agent apply an older document. A
- * replica that is behind sends an older document, which is delayed. Then the
- * stream ends and no replica responds, for example because the replica was
- * deleted, its node is gone, and the Service has no ready endpoint. Silence
- * does not mean that the history went back, so the agent keeps the active
- * document for as long as it receives nothing. If the patience counted during
- * the silence, the agent would apply the older document after five minutes,
- * save it, and lower the guard to its version. */
 static void test_silence_puts_nothing_in_force(void)
 {
     evloop *l = loop_new();
@@ -167,7 +140,6 @@ static void test_silence_puts_nothing_in_force(void)
                 turn(l, cc);
             CHECK_U64(t.taken, 0);
             CHECK(cpclient_ready(cc));
-            /* End the stream, and stop every replica. */
             CHECK(write(fd, "0\r\n\r\n", 5) == 5);
             close(fd);
         }
@@ -186,11 +158,6 @@ static void test_silence_puts_nothing_in_force(void)
         loop_free(l);
 }
 
-/* Checks that the agent follows a replica that stays connected. Every
- * keepalive reports that the replica can read the apiserver, and every
- * document it sends is older than the active one, which means the history
- * went back. After DOCGUARD_PATIENCE_MS the agent applies the older
- * document. */
 static void test_a_replica_heard_throughout_is_followed(void)
 {
     evloop *l = loop_new();
@@ -227,17 +194,6 @@ static void test_a_replica_heard_throughout_is_followed(void)
         loop_free(l);
 }
 
-/* Checks that a delayed document is dropped when its subscription ends.
- * After etcd is restored from a snapshot, every replica sends documents older
- * than the active one. The first replica was cut off from the apiserver
- * before the restore. It sends the last version it read, 90, and then its
- * subscription ends. The next subscription goes to a replica that reads the
- * restored history at version 80, and that reports the whole time that it
- * can read the apiserver. The patience counts only for this second replica,
- * because the document delayed from the first one was dropped with its
- * subscription. After five minutes the agent applies version 80, which the
- * cluster holds, and not version 90 from the cut-off replica, which no longer
- * exists anywhere. */
 static void test_what_is_held_back_ends_with_its_subscription(void)
 {
     evloop *l = loop_new();
@@ -288,15 +244,6 @@ static void test_what_is_held_back_ends_with_its_subscription(void)
         loop_free(l);
 }
 
-/* Checks that an unstamped LogConfig set does not replace a stamped one. A
- * replica that starts while the apiserver restarts lists the LogConfig CRD
- * and gets a 404 three times before the apiserver has registered the CRD. The
- * replica then treats the CRD as not installed and sends an empty set without
- * a resourceVersion. If the agent applied that set, its LogConfig rules would
- * become empty. Files that only those rules delivered would be marked as
- * finished and resumed at their end a second later, so their backlog would
- * never be read. Because the empty set is delayed, the next set applied is
- * the stamped one that follows when the CRD responds. */
 static void test_an_unstamped_logconfig_set_does_not_empty_a_stamped_one(void)
 {
     evloop *l = loop_new();

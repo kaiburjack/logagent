@@ -107,7 +107,6 @@ tests:
         documentIndex: 0
       - matchRegex: {path: 'data["logagent.json"]', pattern: '"timezone":"browser"'}
         documentIndex: 0
-      # One line: see the template's header, and scripts/chart-lint.sh for its size.
       - matchRegex: {path: 'data["logagent.json"]', pattern: '^\{"annotations":.*\}$'}
         documentIndex: 0
       - notMatchRegex: {path: 'data["logagent.json"]', pattern: '\n'}

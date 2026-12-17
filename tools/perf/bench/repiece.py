@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Splits a captured OTLP request the way the OTLP sink splits a group, so
-that the cost of the split can be measured on the same records. The records of
-each ResourceLogs are moved into new ResourceLogs that each repeat the
-Resource and the Scope. A new one starts once the records reach `piece` bytes.
-   python3 tools/perf/bench/repiece.py <request.pb> <piece bytes> > out.pb"""
 import sys
 
 def varint(b, i):

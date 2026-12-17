@@ -28,8 +28,6 @@ outputs:
 runs:
   using: composite
   steps:
-    # Every `FROM <image>:<tag>[@<digest>] AS <name>` line becomes the outputs
-    # <name> (the image reference) and <name>-version (the tag).
     - id: read
       shell: bash
       run: |

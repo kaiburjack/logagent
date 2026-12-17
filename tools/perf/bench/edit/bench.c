@@ -1,19 +1,3 @@
-/* What the edit rules cost a record: a table, a pod, and records run through
- * the file's program (edit_run), through the rules as they are written
- * (edit_apply), through the same rules written out by hand in C where there
- * is such a function below -- what machine code made for the rules could
- * come to -- or only copied, which is what all of them begin with here, and
- * what is taken off.
- *
- *   bench <scenario> <mode> <count>
- *     scenario  0..N-1, see SCENARIOS
- *     mode      copy | prog | plain | hand | build
- *
- * `build` makes the file's program <count> times and runs nothing. The
- * others print the scenario, the program's length and a sum over what was
- * left, which is the same for prog, plain and hand. Built and counted by
- * cg.sh.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +47,6 @@ static const char *const SCENARIOS[][2] = {
       "  - match: { container: istio-proxy }\n    remove: [upstream_host]\n"
       "  - match: { where: \"method != GET && code < 400\" }\n    remove: [span_id]\n"
       "  - match: { namespace: \"kube-*\" }\n    remove: [\"*\"]\n" },
-    /* The rest are written by scenario_text(). */
     { "300 rules, 6 of them this pod's", nullptr },
     { "40 rules under one condition", nullptr },
     { "100 rules, each a logger's", nullptr },
@@ -166,7 +149,6 @@ static const char *scenario_text(size_t which)
     return g_text;
 }
 
-/* A pod the cache knows, with one label. */
 static bool known(void *ud, const pod_identity *id)
 {
     (void)ud;
@@ -198,8 +180,6 @@ static const char *owner(void *ud, const pod_identity *id)
 
 #define F(k, v) { k, sizeof(k) - 1, v, sizeof(v) - 1 }
 
-/* Four records of one service, twelve fields each: what a JSON line of an
- * application with tracing has once its time, level and message are out. */
 typedef struct {
     log_field    f[12];
     log_severity sev;
@@ -231,9 +211,6 @@ static const shape SHAPES[] = {
         F("debug_sql", "update cart set items = ? where id = ?"), F("loglvl", "warn") },
       LOG_SEV_WARN, "cart updated slowly: the lock on the row was held by another request" },
 };
-
-/* ---- the rules of four scenarios, written out: what is asked of a record
- * and done to it, with nothing looked up that the rules already say ---- */
 
 #define IS(f, name) ((f).key_len == sizeof(name) - 1 && memcmp((f).key, name, sizeof(name) - 1) == 0)
 

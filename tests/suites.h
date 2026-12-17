@@ -1,5 +1,3 @@
-/* suites.h -- declares every unit suite in one place, so that the runner and
- * each suite's definition use the same prototype. */
 #ifndef LOGAGENT_TEST_SUITES_H
 #define LOGAGENT_TEST_SUITES_H
 
@@ -46,4 +44,4 @@ void suite_loop(void);
 void suite_tlscrypto(void);
 void suite_sandbox(void);
 
-#endif /* LOGAGENT_TEST_SUITES_H */
+#endif

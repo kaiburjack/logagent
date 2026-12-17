@@ -1,12 +1,3 @@
-/* test_cacerts.c -- the trust anchors compiled into the binary.
- *
- * What the Cloud Logging sink verifies logging.googleapis.com against when no
- * ca_file is configured. The bundle is embedded from src/cacerts.pem as it
- * is, preamble and all, so this checks what the binary actually carries: that
- * mbedTLS parses every certificate in it, that they are the roots the file
- * claims to hold, and that none has expired -- an anchor past its date is a
- * sink that stops delivering on that day with a certificate error nobody
- * changed anything to cause. */
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -26,14 +17,10 @@
 
 static void test_the_bundle_parses_whole(void)
 {
-    /* Parsing a certificate reads its key through the library's
-     * cryptography, which has to have been started -- as conn.c starts it
-     * before its first connection. */
     CHECK(psa_crypto_init() == PSA_SUCCESS);
 
     mbedtls_x509_crt chain;
     mbedtls_x509_crt_init(&chain);
-    /* The terminator counted in, which is how conn.c hands it over. */
     int failed = mbedtls_x509_crt_parse(&chain, (const unsigned char *)LOGAGENT_GOOGLE_CA_PEM,
                                         strlen(LOGAGENT_GOOGLE_CA_PEM) + 1);
     CHECK(failed == 0);
@@ -56,8 +43,6 @@ static void test_the_bundle_parses_whole(void)
     CHECK_U64(expired, 0);
 
     mbedtls_x509_crt_free(&chain);
-    /* And stopped, so that what it allocated is not left for the leak
-     * checkers to find at exit. */
     mbedtls_psa_crypto_free();
 }
 
@@ -66,11 +51,6 @@ static void on_conn(void *ud)
     (void)ud;
 }
 
-/* A bundle mbedTLS can read some of and not all -- a system bundle with a
- * certificate in a form or an algorithm it does not take -- trusts the rest,
- * and the connection goes on to its handshake. Turned down whole, every
- * connection failed before it began, for as long as the file said what it
- * said, and the sink delivered nothing. */
 static void test_a_bundle_partly_read_trusts_what_was_read(void)
 {
     int                l = socket(AF_INET, SOCK_STREAM, 0);
@@ -83,7 +63,6 @@ static void test_a_bundle_partly_read_trusts_what_was_read(void)
     CHECK(listen(l, 4) == 0);
     CHECK(getsockname(l, (struct sockaddr *)&a, &al) == 0);
 
-    /* "Not a certificate at all", as a certificate. */
     static const char junk[] = "-----BEGIN CERTIFICATE-----\n"
                                "Tm90IGEgY2VydGlmaWNhdGUgYXQgYWxs\n"
                                "-----END CERTIFICATE-----\n";
@@ -119,8 +98,6 @@ static void test_a_bundle_partly_read_trusts_what_was_read(void)
         loop_free(loop);
     free(pem);
     close(l);
-    /* As the case above, for the leak checkers; the suite starts no other
-     * connection after this one. */
     mbedtls_psa_crypto_free();
 }
 #endif

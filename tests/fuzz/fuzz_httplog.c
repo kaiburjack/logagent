@@ -1,17 +1,3 @@
-/* Deciding that a record's lifted fields are an HTTP request.
- *
- * Two sinks act on this answer, and everything it reads came off a log line:
- * the keys and the values are both an application's, and neither is
- * NUL-terminated. The values are checked before they are believed -- three
- * digits for a status, digits for a size, capitals for a method -- and each
- * of those checks is a small loop over borrowed bytes.
- *
- * The input is a run of NUL-separated tokens, taken as alternating keys and
- * values, which is exactly the shape a parser hands over. More than
- * PARSE_MAX_FIELDS of them is deliberately reachable: the mask is that wide
- * wide and a field past that has to stay an ordinary field rather than
- * wrapping onto somebody else's bit.
- */
 #include "fuzz.h"
 #include "httplog.h"
 #include "record.h"
@@ -45,7 +31,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     for (uint32_t i = 0; i + 1 < ntok && n < MAX_TOKENS / 2; i += 2) {
         if (lens[i] == 0)
-            continue; /* a field with no name is not a field */
+            continue;
         fields[n].key     = tok[i];
         fields[n].key_len = lens[i];
         fields[n].val     = tok[i + 1];
@@ -81,9 +67,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     httplog_val slot[HTTPLOG_COUNT] = { 0 };
     field_mask  mask                = httplog_slots(r, slot);
 
-    /* The record's own field storage, which is the only place a slot may
-     * point: the fields it was built from are this input's bytes and are gone
-     * as far as the sinks are concerned. */
     const char *blob     = r->msg + r->msg_len;
     const char *blob_end = blob + r->blob_len;
 
@@ -100,17 +83,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         sink_u64(httplog_number(&slot[i]));
     }
 
-    /* Nothing taken and nothing claimed have to agree in both directions:
-     * a mask naming fields nobody read would have a sink drop them from the
-     * document and put them nowhere else. */
     FUZZ_ASSERT(field_mask_any(mask) == (taken != 0), "the mask and the slots disagree");
     for (uint32_t i = 0; i < 64; i++) {
         if (field_mask_get(mask, i))
             FUZZ_ASSERT(i < n, "the mask names a field the record does not have");
     }
 
-    /* Same record, same answer: the decision is a property of the fields and
-     * not of anything left over from the call before. */
     httplog_val again[HTTPLOG_COUNT] = { 0 };
     field_mask  mask2 = httplog_slots(r, again);
     FUZZ_ASSERT(memcmp(&mask2, &mask, sizeof(mask)) == 0,

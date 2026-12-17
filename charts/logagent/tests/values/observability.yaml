@@ -1,5 +1,3 @@
-# ServiceMonitors, the PrometheusRule and the dashboard, with the knobs a
-# platform team sets: common labels, pull secrets, a namespace override.
 commonLabels:
   team: observability
 imagePullSecrets:

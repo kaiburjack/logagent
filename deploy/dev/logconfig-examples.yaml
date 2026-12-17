@@ -1,29 +1,10 @@
-# Example LogConfigs for the dev cluster, one per tier.
-#
-#   kubectl apply -f charts/logagent/crds/logconfigs.yaml   # the CRD first
-#   kubectl apply -f deploy/dev/logconfig-examples.yaml
-#   kubectl get lc -A                                # tier, accepted, reason
-#
-# Together they test the whole precedence order on the demo workloads. The
-# cluster default matches everything, the demo namespace ships less from its
-# sidecars, and the logdemo application has its own app-tier resources that
-# outrank both.
 ---
-# Cluster default: everything goes to loki, es and otlp. It is in the control
-# plane's own namespace, which makes it cluster-wide. That is also why only
-# operators, not teams, may create resources in that namespace.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
   name: default
   namespace: logagent-dev
 spec:
-  # No resource below names a format. The auto parser tries the parsers on
-  # each stream's lines and remembers the one that matched. It detects again
-  # as soon as a line stops matching. auto multiline joining turns on when a
-  # file shows a sign of it: a line that starts with a timestamp, a Node
-  # stack trace, a klog header, or a Go dump's "panic:" line. These two
-  # settings let every team's resource leave parsing out entirely.
   multiline:
     - mode: auto
   parser:
@@ -31,9 +12,6 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# Namespace default for demo. The istio-proxy sidecars are noisy, so only
-# their records at warn or above are shipped, and the rest are dropped. Every
-# other container in the namespace falls through to the cluster default above.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -46,10 +24,6 @@ spec:
     - match: {container: istio-proxy}
       action: drop
 ---
-# Application tier: the logdemo app, a Spring Boot service. The selector
-# makes this an app-tier resource, which outranks both defaults for the pods
-# it matches. It sets only routes. The cluster default's auto multiline mode
-# joins its stack traces into one record.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -62,8 +36,6 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# The Spring Boot 2.7 part of the version matrix: same parser, its own
-# resource.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -76,7 +48,6 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# The Spring Boot 3.5 part.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:
@@ -89,10 +60,6 @@ spec:
   routes:
     - sinks: [loki, es, otlp]
 ---
-# By workload: the gateway Deployment's pods, selected by the Deployment that
-# created them, not by a label. So the resource applies to every pod a
-# rollout creates, regardless of its template's labels. Records at warn or
-# above go to all three sinks, and all other records only to loki.
 apiVersion: logagent.dev/v1alpha1
 kind: LogConfig
 metadata:

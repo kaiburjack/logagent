@@ -1,4 +1,3 @@
-/* lcstore.c -- see lcstore.h. */
 #include "lcstore.h"
 
 #include <stdarg.h>
@@ -26,13 +25,8 @@ static constexpr int LC_DEFAULT_PORT = 443;
 
 static constexpr unsigned LC_BUCKETS = 256u;
 
-/* Compile once for a burst of watch events, such as a kubectl apply of a
- * directory. */
 static constexpr unsigned LC_COMPILE_DEBOUNCE_MS = 100u;
 
-/* Pacing for the status writer. One patch is in flight at a time, writes are
- * at least LC_WRITE_SPACING_MS apart, and a resource that the apiserver keeps
- * refusing gets its own backoff. */
 static constexpr unsigned LC_WRITE_SPACING_MS  = 250u;
 static constexpr unsigned LC_WRITE_BACKOFF_MS  = 5000u;
 static constexpr unsigned LC_WRITE_BACKOFF_MAX = 60000u;
@@ -42,37 +36,30 @@ typedef struct lc_entry {
     struct lc_entry *next;
 
     char  uid[64];
-    char *ns;     /* in the entry arena */
+    char *ns;
     char *name;
-    char *origin; /* "ns/name" */
+    char *origin;
 
-    int64_t  gen;     /* metadata.generation (changes only with the spec) */
-    uint64_t spec_fp; /* hash of the spec (spec_fingerprint) */
+    int64_t  gen;
+    uint64_t spec_fp;
     bool    seen;
 
-    /* Memory for the results of parsing the spec. Reset completely before
-     * each new parse. */
     arena a;
 
-    unsigned    band; /* LC_BAND_* */
-    const char *tier; /* "application" / "namespace" / "cluster" */
+    unsigned    band;
+    const char *tier;
     bool        has_selector;
 
-    /* The compiled fragments: YAML list entries ready to concatenate. */
     char    *frag_routes, *frag_collect, *frag_multiline, *frag_text, *frag_edit;
     uint32_t n_routes, n_collect, n_multiline, n_text, n_edit;
 
-    char   **sinks; /* sink names the routes use, for the unknown-sink check */
+    char   **sinks;
     uint32_t n_sinks;
 
-    /* The verdict. A rejection found while parsing is final until the spec
-     * changes. compile() can also reject an accepted resource. */
     bool accepted;
     char reason[64];
     char message[256];
 
-    /* The object's .status as last received, so that each verdict is written
-     * only once. */
     int64_t st_gen;
     char    st_accepted[8];
     char    st_reason[64];
@@ -85,30 +72,27 @@ typedef struct lc_entry {
 } lc_entry;
 
 struct lcstore {
-    evloop *loop; /* nullptr: no status writer, as in the unit tests */
+    evloop *loop;
 
     char     cp_ns[256];
     bool     status_updates;
-    cpstore *agent_cfg_store; /* borrowed */
+    cpstore *agent_cfg_store;
 
-    /* The agents' ConfigMap, parsed and cached by its generation. */
     config  *agent_parsed;
     uint32_t agent_parsed_gen;
     bool     agent_parse_failed;
-    /* The last seen generation of the agents' ConfigMap. A change triggers a
-     * recompile. */
     uint32_t agent_seen_gen;
 
     lc_entry *buckets[LC_BUCKETS];
     uint32_t  count;
     bool      synced;
-    bool      listing; /* a LIST is in progress, entries partly updated */
+    bool      listing;
     bool      dirty;
     uint64_t  compile_at_ms;
     bool      compiled_once;
 
-    buf               text;   /* the compiled document */
-    config_logconfig *parsed; /* the document as parsed by the agents' parser */
+    buf               text;
+    config_logconfig *parsed;
     uint32_t          generation;
 
     void (*observer)(void *ud);
@@ -116,8 +100,6 @@ struct lcstore {
 
     k8s_object_sink sink;
 
-    /* The status writer's HTTP client. The watcher uses its own client for
-     * the watch stream. */
     http_client *http;
     char         host[256];
     uint16_t     port;
@@ -129,9 +111,7 @@ struct lcstore {
     char         auth[8208];
     bool         writing;
     lc_entry    *inflight;
-    int64_t      inflight_gen; /* the in-flight patch's observedGeneration */
-    /* The verdict the in-flight patch writes. The status has these values
-     * once the patch succeeds. */
+    int64_t      inflight_gen;
     char inflight_accepted[8];
     char inflight_reason[64];
     char inflight_message[256];
@@ -145,21 +125,13 @@ struct lcstore {
     metric *m_generation;
     metric *m_status_writes;
     metric *m_status_errors;
-    /* The number of status writes that failed in a row (see
-     * LC_COMPLAIN_EVERY). */
     uint32_t status_failing;
 };
 
-/* A failed status write is logged as a warning for the first failure in a
- * row and for every tenth. Other failures are logged at debug level. */
 static constexpr uint32_t LC_COMPLAIN_EVERY = 10;
-
-/* ------------------------------------------------------------- verdicts -- */
 
 LA_PRINTF(3, 4) static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...);
 
-/* Rejects a resource while its spec is parsed. The rejection stays until the
- * spec changes. */
 static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
 {
     e->accepted = false;
@@ -168,8 +140,6 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(e->message, sizeof(e->message), fmt, ap);
     va_end(ap);
-    /* A rejected resource contributes nothing, including the fragments built
-     * so far. */
     e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = e->frag_edit = nullptr;
     e->n_routes = e->n_collect = e->n_multiline = e->n_text = e->n_edit = 0;
     e->n_sinks  = 0;
@@ -177,9 +147,6 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
 
 LA_PRINTF(3, 4) static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...);
 
-/* Rejects a resource during compile(). The resource is left out of this
- * document, but its fragments are kept, because a later compile may accept
- * it again. */
 static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...)
 {
     e->accepted = false;
@@ -189,8 +156,6 @@ static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...)
     vsnprintf(e->message, sizeof(e->message), fmt, ap);
     va_end(ap);
 }
-
-/* -------------------------------------------------------------- charset -- */
 
 static bool span_in(jstr s, const char *extra)
 {
@@ -215,14 +180,12 @@ static bool valid_label_value(jstr s)
     return s.len <= 63 && span_in(s, "._-");
 }
 
-/* Checks a sink name with the same rule as config.c, so that a resource can
- * route to any sink an agent can have. The name is written quoted. */
 static bool valid_sink_name(jstr s)
 {
     if (s.len == 0 || s.len >= CONFIG_NAME_MAX)
         return false;
     if (s.len == 4 && memcmp(s.s, "none", 4) == 0)
-        return false; /* reserved: the annotation's "none" means no sink */
+        return false;
     for (size_t i = 0; i < s.len; i++) {
         unsigned char c = (unsigned char)s.s[i];
         if (c < 0x20 || c == 0x7f || c == ',' || c == ' ' || c == '\t')
@@ -231,9 +194,6 @@ static bool valid_sink_name(jstr s)
     return true;
 }
 
-/* Checks a routes[].match.field: "key", "key=glob" or "key!=glob". A name
- * must come before any '=', because an empty name would make the agents
- * reject the whole document. */
 static bool valid_field_condition(jstr s)
 {
     const char *eq = memchr(s.s, '=', s.len);
@@ -245,8 +205,6 @@ static bool valid_field_condition(jstr s)
     return name > 0;
 }
 
-/* Returns whether the agents' parser accepts the expression. If not, writes
- * the parser's error message to `err`. */
 static bool expr_parses(const char *s, size_t len, char *err, size_t errcap)
 {
     arena a;
@@ -256,9 +214,6 @@ static bool expr_parses(const char *s, size_t len, char *err, size_t errcap)
     return ok;
 }
 
-/* Checks a routes[].match.where. It must pass the same checks as
- * safe_scalar, but with a length limit of 1024 for expressions, and the
- * agents' parser must accept it. */
 static bool valid_where(jstr s, char *err, size_t errcap)
 {
     if (s.len == 0 || s.len > 1024) {
@@ -275,8 +230,6 @@ static bool valid_where(jstr s, char *err, size_t errcap)
     return expr_parses(s.s, s.len, err, errcap);
 }
 
-/* Checks a field name in an edit rule with the same rule as the agents
- * (config.c). */
 static bool valid_field_name(jstr s)
 {
     if (!s.s || s.len == 0 || s.len > (size_t)PARSE_MAX_KEY_BYTES)
@@ -289,7 +242,6 @@ static bool valid_field_name(jstr s)
     return true;
 }
 
-/* Checks a value that an edit rule sets. The value may be empty. */
 static bool valid_set_value(const json_value *v)
 {
     if (!v || v->kind != JSON_STRING || v->u.str.len > 256)
@@ -302,9 +254,6 @@ static bool valid_set_value(const json_value *v)
     return true;
 }
 
-/* Checks a glob or pattern for the generated YAML. It must not contain a
- * control character, because a control character could start a new line.
- * put_quoted escapes everything else. */
 static bool safe_scalar(jstr s)
 {
     if (s.len == 0 || s.len > 256)
@@ -317,16 +266,12 @@ static bool safe_scalar(jstr s)
     return true;
 }
 
-/* ------------------------------------------------------------- emission -- */
-
 #define TRY(x)                                                                                     \
     do {                                                                                           \
         if ((x) != 0)                                                                              \
             return -1;                                                                             \
     } while (0)
 
-/* Writes `s` as a double-quoted YAML scalar, with '"' and backslash escaped,
- * so that a glob such as `*\\[warn\\]*` arrives unchanged. */
 static int put_quoted(buf *b, const char *s)
 {
     TRY(buf_putc(b, '"'));
@@ -338,9 +283,6 @@ static int put_quoted(buf *b, const char *s)
     return buf_putc(b, '"');
 }
 
-/* Writes the head of one list entry: the origin, an optional priority, and
- * the match block. Every value has passed a character check, and the final
- * parse of the compiled document catches any mistake. */
 static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *container,
                     const char *stream, const char *minsev, const char *where,
                     const char *message, const char *field)
@@ -382,8 +324,6 @@ static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *c
 
 #undef TRY
 
-/* ----------------------------------------------------------- spec parse -- */
-
 static char *astrndup(lc_entry *e, jstr s)
 {
     return arena_strndup(&e->a, s.s, s.len);
@@ -391,24 +331,16 @@ static char *astrndup(lc_entry *e, jstr s)
 
 static char *frag_take(lc_entry *e, const buf *b)
 {
-    /* An empty fragment stays nullptr, which means the section has no
-     * entries. */
     if (b->len == 0)
         return nullptr;
     return arena_strndup(&e->a, b->p, b->len);
 }
 
-/* Returns the selector as an agent expression, or nullptr if the selector is
- * invalid or memory runs out. The label keys are sorted and always use the
- * bracket form, because label keys can contain dots and slashes. */
 static char *selector_where(lc_entry *e, const json_value *ml, const json_value *owner)
 {
     jstr keys[8], vals[8];
     uint32_t n = 0;
 
-    /* The owner selects a workload in this namespace by its exact kind and
-     * name. Neither can contain glob characters, so the owner matches exactly
-     * one workload. */
     jstr okind = { nullptr, 0 }, oname = { nullptr, 0 };
     if (owner) {
         if (owner->kind != JSON_OBJECT)
@@ -424,7 +356,7 @@ static char *selector_where(lc_entry *e, const json_value *ml, const json_value 
 
     for (const json_member *m = ml ? ml->u.obj.first : nullptr; m; m = m->next) {
         if (n >= 8)
-            return nullptr; /* the CRD schema also allows at most 8 */
+            return nullptr;
         if (!m->value || m->value->kind != JSON_STRING)
             return nullptr;
         keys[n] = (jstr){ m->key, m->key_len };
@@ -436,7 +368,7 @@ static char *selector_where(lc_entry *e, const json_value *ml, const json_value 
     if (ml && n == 0)
         return nullptr;
 
-    for (uint32_t i = 1; i < n; i++) { /* insertion sort, n <= 8 */
+    for (uint32_t i = 1; i < n; i++) {
         jstr k = keys[i], v = vals[i];
         uint32_t j = i;
         while (j > 0) {
@@ -472,17 +404,11 @@ static char *selector_where(lc_entry *e, const json_value *ml, const json_value 
     return out;
 }
 
-/* A rule's match block, as used by routes[] and edit[]. */
 typedef struct {
     const char *container, *stream, *minsev, *message, *field;
-    /* The rule's where combined with the selector, or the selector alone. */
     const char *where;
 } lc_match;
 
-/* Checks each condition of a match block and combines the rule's where with
- * the selector `sel`. `what` names the rule, for example "routes[3]". Rejects
- * the entry if a condition is invalid. Returns -1 only when out of memory,
- * and 0 otherwise. */
 static int parse_match(lc_entry *e, const json_value *match, const char *what, const char *sel,
                        lc_match *m)
 {
@@ -494,9 +420,6 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
             entry_reject(e, "InvalidValue", "%s.match.message", what);
             return 0;
         }
-        /* The copy is checked because put_head() writes no line for a
-         * nullptr condition. A failed copy would make the rule match more,
-         * and a drop rule could then drop a whole namespace. */
         if (!(m->message = astrndup(e, js)))
             return -1;
     }
@@ -556,9 +479,6 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
         buf_free(&w);
         if (!m->where)
             return -1;
-        /* The agents parse the combined expression, which is longer and more
-         * deeply nested. If it is rejected here, only this resource fails,
-         * not the whole document. */
         if (sel && !expr_parses(m->where, strlen(m->where), why, sizeof(why))) {
             entry_reject(e, "InvalidValue", "%s.match.where: behind the selector, %s", what, why);
             return 0;
@@ -567,17 +487,12 @@ static int parse_match(lc_entry *e, const json_value *match, const char *what, c
     return 0;
 }
 
-/* The severity names used in the document, indexed by log_severity. */
 static const char *const LC_SEVERITY[] = {
     [LOG_SEV_TRACE] = "trace", [LOG_SEV_DEBUG] = "debug", [LOG_SEV_INFO] = "info",
     [LOG_SEV_NOTICE] = "notice", [LOG_SEV_WARN] = "warn", [LOG_SEV_ERROR] = "error",
     [LOG_SEV_FATAL] = "fatal",
 };
 
-/* Returns whether a rename map gives the same result in any order. This
- * matters because the apiserver returns the keys sorted, not in the order
- * they were written. A chain, a swap, or one new name for two fields rejects
- * the entry. Each step needs its own rule. */
 static bool rename_order_free(lc_entry *e, const json_value *map, const char *what)
 {
     for (const json_member *a = map->u.obj.first; a; a = a->next) {
@@ -610,8 +525,6 @@ static bool rename_order_free(lc_entry *e, const json_value *map, const char *wh
     return true;
 }
 
-/* Writes an edit rule's actions, after checking and quoting them. An empty or
- * invalid rule rejects the entry. Returns -1 only when out of memory. */
 static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *what)
 {
     const json_value *rm = json_object_get(r, "remove");
@@ -715,8 +628,6 @@ static int put_edit_acts(lc_entry *e, buf *b, const json_value *r, const char *w
     return rc;
 }
 
-/* Parses one spec into fragments and a verdict. Copies the data it keeps into
- * the entry arena, which the caller has reset. */
 static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 {
     e->accepted = true;
@@ -731,9 +642,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 
     e->has_selector = selector != nullptr;
     if (e->has_selector && cp_ns) {
-        /* It is not yet defined whether a platform-wide application rule
-         * should take precedence over a team's own rule. Rejecting it now
-         * keeps the option to allow it later. */
         entry_reject(e, "SelectorInControlPlaneNamespace",
                      "a selector in the control plane's namespace has no defined tier; "
                      "put application rules in the application's namespace");
@@ -755,7 +663,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     buf b = BUF_INIT;
     int rc = 0;
 
-    /* routes */
     const json_value *routes = json_object_get(spec, "routes");
     if (routes && routes->kind == JSON_ARRAY) {
         for (uint32_t i = 0; i < routes->u.arr.count && e->accepted; i++) {
@@ -811,10 +718,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                         rc = -1;
                         break;
                     }
-                    /* List each distinct name once. The sink check uses
-                     * this list, and a name missing from it would not be
-                     * checked. So a resource with more than 256 distinct
-                     * names is rejected. */
                     bool listed = false;
                     for (uint32_t l = 0; l < e->n_sinks && !listed; l++)
                         listed = strcmp(e->sinks[l], name) == 0;
@@ -841,8 +744,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         buf_reset(&b);
     }
 
-    /* collect: the exclusions first, because they are more specific, then
-     * the default. */
     const json_value *collect = json_object_get(spec, "collect");
     if (e->accepted && rc == 0 && collect) {
         const json_value *excl = json_object_get(collect, "exclude");
@@ -853,9 +754,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     entry_reject(e, "InvalidValue", "collect.exclude[%u]", i);
                     break;
                 }
-                /* The copy is checked because put_head() treats a nullptr
-                 * container as every container, which would exclude the
-                 * whole namespace. */
                 char *excluded = astrndup(e, js);
                 if (!excluded) {
                     rc = -1;
@@ -878,7 +776,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         buf_reset(&b);
     }
 
-    /* multiline */
     const json_value *mline = json_object_get(spec, "multiline");
     if (e->accepted && rc == 0 && mline && mline->kind == JSON_ARRAY) {
         for (uint32_t i = 0; i < mline->u.arr.count && e->accepted; i++) {
@@ -919,7 +816,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 }
                 container = astrndup(e, js);
                 if (!container) {
-                    rc = -1; /* nullptr means every container */
+                    rc = -1;
                     break;
                 }
             }
@@ -950,7 +847,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         buf_reset(&b);
     }
 
-    /* parser: written to the document's text section */
     const json_value *parser = json_object_get(spec, "parser");
     if (e->accepted && rc == 0 && parser && parser->kind == JSON_ARRAY) {
         for (uint32_t i = 0; i < parser->u.arr.count && e->accepted; i++) {
@@ -972,7 +868,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 }
                 container = astrndup(e, js);
                 if (!container) {
-                    rc = -1; /* nullptr means every container */
+                    rc = -1;
                     break;
                 }
             }
@@ -986,7 +882,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         buf_reset(&b);
     }
 
-    /* edit */
     const json_value *edit = json_object_get(spec, "edit");
     if (e->accepted && rc == 0 && edit && edit->kind == JSON_ARRAY) {
         for (uint32_t i = 0; i < edit->u.arr.count && e->accepted && rc == 0; i++) {
@@ -1007,9 +902,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             e->n_edit++;
         }
     }
-    /* The agents accept or reject the document as a whole. So an edit rule
-     * the agents would reject is rejected here with their reason, and only
-     * this resource fails. */
     if (e->accepted && rc == 0 && b.len) {
         buf t = BUF_INIT;
         if (buf_puts(&t, "version: 1\nedit:\n") != 0 || buf_append(&t, b.p, b.len) != 0) {
@@ -1018,8 +910,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             char              why[CONFIG_ERROR_MAX] = { 0 };
             config_logconfig *d = config_logconfig_parse(nullptr, t.p, t.len, why, sizeof(why));
             if (!d) {
-                /* Remove the line number, because it refers to a document
-                 * nobody sees. */
                 const char *at    = why;
                 const char *colon = strstr(why, ": ");
                 if (strncmp(why, "line ", 5) == 0 && colon)
@@ -1037,8 +927,6 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     if (rc != 0 && e->accepted)
         entry_reject(e, "Internal", "out of memory compiling the resource");
 }
-
-/* --------------------------------------------------------------- entries -- */
 
 static uint32_t uid_hash(const char *uid)
 {
@@ -1074,9 +962,6 @@ static void entry_unlink(lcstore *s, lc_entry *e)
     s->count--;
 }
 
-/* Stores the object's .status. The watch event caused by a status write also
- * arrives here, so neither two replicas nor one replica writes the same
- * verdict twice. */
 static void adopt_status(lc_entry *e, const json_value *obj)
 {
     const json_value *st = json_object_get(obj, "status");
@@ -1101,14 +986,9 @@ static bool status_current(const lc_entry *e)
            strcmp(e->st_reason, e->reason) == 0 && strcmp(e->st_message, e->message) == 0;
 }
 
-/* ----------------------------------------------------------- object sink -- */
-
 static void sink_mark_unseen(void *ud)
 {
     lcstore *s = ud;
-    /* Until the sweep, the store holds a mix of new and stale entries,
-     * because a list can span pages. Compiling that mix would send a
-     * document that matches no real state of the resources. */
     s->listing = true;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1158,9 +1038,6 @@ static uint64_t fp_value(uint64_t h, const json_value *v)
     }
 }
 
-/* Returns a 64-bit hash of a resource's spec. The hash is needed because
- * after an etcd restore, a resource can come back with the same generation
- * but a different spec. */
 static uint64_t spec_fingerprint(const json_value *obj)
 {
     return fp_value(14695981039346656037ull, json_object_get(obj, "spec"));
@@ -1177,9 +1054,6 @@ static bool sink_put(void *ud, const json_value *obj)
         !jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
         !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
         return false;
-    /* Both values go into the document. The apiserver validates them, so this
-     * check is only a safety net. A document that does not parse would block
-     * every change, not only this resource's. */
     if (!safe_scalar((jstr){ ns, strlen(ns) }) || !safe_scalar((jstr){ name, strlen(name) })) {
         log_warn("logconfigs: ignoring a resource whose namespace or name is not printable");
         return false;
@@ -1199,22 +1073,14 @@ static bool sink_put(void *ud, const json_value *obj)
             return false;
         str_copy(e->uid, sizeof(e->uid), uid);
         arena_init(&e->a, 4096);
-        e->gen        = -1; /* force the first parse */
+        e->gen        = -1;
         lc_entry **pp = &s->buckets[uid_hash(uid) & (LC_BUCKETS - 1)];
         e->next       = *pp;
         *pp           = e;
         s->count++;
     }
-    /* Accept any resourceVersion. Lists are consistent reads, so an older
-     * object means etcd was restored, and the older object is the resource's
-     * current state. */
     e->seen = true;
 
-    /* The generation changes only when the spec changes. The same generation
-     * and spec means that only the status changed, for example after a
-     * status write. Store the status and do not recompile. A different spec
-     * at the same generation (see spec_fingerprint) is parsed like any other
-     * change. */
     uint64_t fp = spec_fingerprint(obj);
     if (gen == e->gen && fp == e->spec_fp) {
         adopt_status(e, obj);
@@ -1260,8 +1126,6 @@ static void sink_remove(void *ud, const char *uid)
 
 static void sink_sweep(void *ud, uint64_t below)
 {
-    /* `below` is unused. LogConfig lists are consistent reads, and there are
-     * few LogConfigs. */
     (void)below;
     lcstore *s = ud;
     for (uint32_t i = 0; i < LC_BUCKETS; i++) {
@@ -1291,12 +1155,8 @@ static void sink_set_synced(void *ud)
 {
     lcstore *s = ud;
     s->synced  = true;
-    /* Compile even when there are no resources, because readiness waits for
-     * a compile. */
     s->dirty = true;
 }
-
-/* -------------------------------------------------------------- compile -- */
 
 static const config *agent_cfg(lcstore *s)
 {
@@ -1326,9 +1186,6 @@ static const config *agent_cfg(lcstore *s)
     return s->agent_parsed;
 }
 
-/* Writes the edit section in the order the rules apply. Every matching rule
- * applies and the last one wins, so the cluster tier comes first, then
- * namespaces, then applications. `list` is sorted by band, lowest first. */
 static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
 {
     int  rc  = 0;
@@ -1352,11 +1209,6 @@ static int put_edits(buf *out, lc_entry *const *list, uint32_t n)
     return rc;
 }
 
-/* Rejects resources whose edit rules would not fit a record under the
- * agents' ConfigMap limits: too many fields, or a value that is too long. An
- * agent would silently leave such rules out (config.c). Works in rounds,
- * because the parser reports only a few resources at a time. Returns how
- * many resources were rejected, or -1 when out of memory. */
 static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
 {
     static const char head[] = "version: 1\n";
@@ -1369,7 +1221,6 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
             buf_free(&doc);
             return -1;
         }
-        /* No edit rules, so there is nothing to check. */
         if (doc.len == sizeof(head) - 1) {
             buf_free(&doc);
             return left;
@@ -1378,9 +1229,6 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
         config_logconfig *d        = config_logconfig_parse(acfg, doc.p, doc.len, err, sizeof(err));
         buf_free(&doc);
         if (!d) {
-            /* Each resource's rules were parsed on their own, and the
-             * document limits keep them in bounds. If they still fail
-             * together, the final parse in compile() reports the error. */
             log_debug("logconfigs: the edit rules do not parse against the agents' ConfigMap "
                       "(%s)",
                       err);
@@ -1411,23 +1259,15 @@ static int edits_crowded(const config *acfg, lc_entry *const *list, uint32_t n)
     }
 }
 
-/* How much of the document the accepted resources use. */
 typedef struct {
     uint32_t routes, collect, mline, text, edit;
     size_t   bytes;
 } lc_taken;
 
-/* Applies the document limits to whole resources, by tier: the cluster tier
- * first, then namespace defaults, then applications, in sorted order within
- * each tier. A resource that does not fit is left out, with the reason in its
- * status. A later resource that fits is still included. */
 static void draw_ceilings(lc_entry *const *list, uint32_t n, lc_taken *t)
 {
     *t = (lc_taken){ 0 };
     for (uint32_t end = n; end > 0;) {
-        /* The list is sorted by band, lowest first. Walking the bands from
-         * the end gives the cluster tier first. Within a band, walking
-         * forward keeps the sorted order. */
         uint32_t start = end - 1;
         while (start > 0 && list[start - 1]->band == list[end - 1]->band)
             start--;
@@ -1472,9 +1312,6 @@ static int entry_cmp(const void *pa, const void *pb)
     c = strcmp(a->name, b->name);
     if (c)
         return c;
-    /* Compare the uid last so that the order is total. After a delete and
-     * recreate, two entries can briefly have the same namespace and name, and
-     * the output must be identical on every replica. */
     return strcmp(a->uid, b->uid);
 }
 
@@ -1488,8 +1325,6 @@ static void compile(lcstore *s)
                 list[n++] = e;
     qsort(list, n, sizeof(*list), entry_cmp);
 
-    /* Reset the rejections made by the last compile. Rejections made while
-     * parsing stay. */
     for (uint32_t i = 0; i < n; i++) {
         lc_entry *e = list[i];
         if (!e->accepted && (strcmp(e->reason, "DuplicateDefault") == 0 ||
@@ -1502,8 +1337,6 @@ static void compile(lcstore *s)
         }
     }
 
-    /* Allow one resource without a selector per namespace. Because the list
-     * is sorted, every replica picks the same one. */
     const char *dflt_ns = nullptr;
     unsigned    dflt_band = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -1519,9 +1352,6 @@ static void compile(lcstore *s)
         dflt_band = e->band;
     }
 
-    /* Check sink names. An agent would skip a resource that names a sink it
-     * does not have. Rejecting the resource here puts the reason in its
-     * status. */
     const config *acfg = agent_cfg(s);
     for (uint32_t i = 0; acfg && i < n; i++) {
         lc_entry *e = list[i];
@@ -1529,10 +1359,6 @@ static void compile(lcstore *s)
             if (config_sink_index(acfg, e->sinks[k]) < 0)
                 entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
-    /* Apply the document limits, then check that the edit rules within those
-     * limits fit in a record. A resource rejected for record room frees
-     * space under the document limits, so the limits are applied again. Each
-     * round rejects at least one more resource for good, so the loop ends. */
     lc_taken t;
     for (;;) {
         draw_ceilings(list, n, &t);
@@ -1554,14 +1380,13 @@ static void compile(lcstore *s)
         }
     }
 
-    /* Write the document. A section is written only if it has entries. */
     buf out = BUF_INIT;
     int rc  = 0;
     if (t.routes + t.collect + t.mline + t.text + t.edit > 0) {
         rc |= buf_puts(&out, "version: 1\n");
         const struct {
             const char *key;
-            size_t      off; /* offset of the fragment pointer in lc_entry */
+            size_t      off;
         } sections[4] = {
             { "routes", offsetof(lc_entry, frag_routes) },
             { "collect", offsetof(lc_entry, frag_collect) },
@@ -1593,7 +1418,6 @@ static void compile(lcstore *s)
         return;
     }
 
-    /* Parse the document with the agents' parser first (see lcstore.h). */
     char              err[256] = { 0 };
     config_logconfig *parsed = config_logconfig_parse(nullptr, out.p ? out.p : "", out.len, err,
                                                       sizeof(err));
@@ -1602,15 +1426,10 @@ static void compile(lcstore *s)
                   "keeping the previous one",
                   err);
         buf_free(&out);
-        /* This still counts as a compile. The previous document stays
-         * active, and readiness must not wait for a compiler bug to be
-         * fixed. */
         s->compiled_once = true;
         return;
     }
 
-    /* The verdicts are final now. Count them and mark the statuses that need
-     * writing. */
     uint32_t rejected = 0;
     for (uint32_t i = 0; i < n; i++) {
         lc_entry *e = list[i];
@@ -1621,8 +1440,6 @@ static void compile(lcstore *s)
     metric_set(s->m_objects, n);
     metric_set(s->m_rejected, rejected);
 
-    /* Add a NUL terminator. If memory runs out here, the previous document
-     * stays. */
     bool terminated = buf_reserve(&out, 1) == 0;
     if (terminated)
         out.p[out.len] = '\0';
@@ -1649,8 +1466,6 @@ static void compile(lcstore *s)
         s->observer(s->observer_ud);
 }
 
-/* -------------------------------------------------------- status writer -- */
-
 static bool read_token_file(lcstore *s)
 {
     if (!s->token_file || !*s->token_file) {
@@ -1669,7 +1484,7 @@ static void patch_done(void *ud, const http_response *r)
     lc_entry *e = s->inflight;
     s->inflight = nullptr;
     if (!e)
-        return; /* deleted while the patch was in flight */
+        return;
 
     if (r->ok && (r->status == 200 || r->status == 201)) {
         metric_inc(s->m_status_writes);
@@ -1678,10 +1493,6 @@ static void patch_done(void *ud, const http_response *r)
                      s->status_failing);
         s->status_failing = 0;
         e->st_attempts = 0;
-        /* Store the written status now instead of waiting for the watch
-         * event, so that the next compile does not queue the same write.
-         * Store the values the patch carried, because the entry may have
-         * changed in the meantime and still need a write. */
         e->st_gen = s->inflight_gen;
         str_copy(e->st_accepted, sizeof(e->st_accepted), s->inflight_accepted);
         str_copy(e->st_reason, sizeof(e->st_reason), s->inflight_reason);
@@ -1691,8 +1502,6 @@ static void patch_done(void *ud, const http_response *r)
         return;
     }
     if (r->ok && r->status == 404) {
-        /* The resource was deleted after the verdict and before the write.
-         * There is nothing to write. */
         e->st_dirty = false;
         return;
     }
@@ -1703,8 +1512,6 @@ static void patch_done(void *ud, const http_response *r)
         backoff = LC_WRITE_BACKOFF_MAX;
     e->st_attempts++;
     e->st_retry_ms = now_mono_ms() + jitter_ms(backoff);
-    /* Teams see their verdicts only in the status, so a failing writer is
-     * logged, not only counted. */
     s->status_failing++;
     log_level level =
         s->status_failing == 1 || s->status_failing % LC_COMPLAIN_EVERY == 0 ? LOG_WARN : LOG_DEBUG;
@@ -1774,15 +1581,11 @@ static void start_patch(lcstore *s, lc_entry *e)
     }
 }
 
-/* ----------------------------------------------------------------- tick -- */
-
 uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
 {
     if (s->http)
         http_tick(s->http, now_ms);
 
-    /* The valid sink names come from the agents' ConfigMap, so recompile
-     * when it changes. */
     if (s->agent_cfg_store && cpstore_ready(s->agent_cfg_store)) {
         uint32_t g = cpstore_generation(s->agent_cfg_store);
         if (g != s->agent_seen_gen) {
@@ -1791,9 +1594,6 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
         }
     }
 
-    /* The first compile waits until the first read of the agents' ConfigMap
-     * finishes. Otherwise a resource that names a missing sink would be
-     * written as Accepted and then rejected. */
     bool evidence = !s->agent_cfg_store || cpstore_answered(s->agent_cfg_store);
     if (s->dirty && s->synced && !s->listing && evidence) {
         if (!s->compile_at_ms)
@@ -1807,9 +1607,6 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
 
     if (s->http && s->status_updates && s->compiled_once && !s->writing &&
         now_ms >= s->next_write_ms) {
-        /* Start at most one patch per tick. `writing` alone does not ensure
-         * this, because a request that fails at once completes inside
-         * start_patch and clears `writing`. */
         bool started = false;
         for (uint32_t i = 0; i < LC_BUCKETS && !started; i++)
             for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1824,8 +1621,6 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
         return 100;
     return 1000;
 }
-
-/* ------------------------------------------------------------ accessors -- */
 
 const k8s_object_sink *lcstore_sink(lcstore *s)
 {
@@ -1867,7 +1662,6 @@ const route_table *lcstore_routes(const lcstore *s)
 
 void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it), void *ud)
 {
-    /* Sort the resources in the order they apply. */
     lc_entry *list[LC_MAX_CRS] = { nullptr };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
@@ -1906,8 +1700,6 @@ uint32_t lcstore_rejected(const lcstore *s)
     return rejected;
 }
 
-/* ------------------------------------------------------------- lifetime -- */
-
 lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
 {
     if (!cfg->cp_namespace || !*cfg->cp_namespace) {
@@ -1939,8 +1731,6 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
         .ud          = s,
     };
 
-    /* Start with an empty parsed document, so that lcstore_routes never
-     * returns nullptr. */
     char err[128];
     s->parsed = config_logconfig_parse(nullptr, "", 0, err, sizeof(err));
     if (!s->parsed)
@@ -1965,7 +1755,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
                        "LogConfig status writes the apiserver refused.", nullptr), nullptr);
 
     if (!l || !cfg->status_updates)
-        return s; /* store and compiler only, without a status writer */
+        return s;
 
     const char *host = LC_DEFAULT_HOST;
     uint16_t    port = LC_DEFAULT_PORT;

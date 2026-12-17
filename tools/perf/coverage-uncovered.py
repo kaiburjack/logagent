@@ -1,22 +1,3 @@
-"""Lists what no test ran, per file of src/, from llvm-cov's lcov exports.
-
-    python3 -I tools/perf/coverage-uncovered.py [--summary] a.info [b.info ...]
-
-Each export comes from one binary: the agent, the unit tests, or a fuzz
-target. This script merges them line by line. A line that any of them ran
-counts as run. The binaries are exported one at a time, not read by one
-llvm-cov run, because a fuzz target builds the same sources with other
-defines. Given both, llvm-cov sees the function's shape differ between them,
-reports it as mismatched, and counts it as never run.
-
-With --summary, prints a table of lines, functions and branches run per file
-of src/, least covered first, and the total. Otherwise prints each file, from
-the least covered to the most: the functions no test entered, then the line
-ranges no test ran inside the entered functions, under the function each
-range is in. Only lines that llvm-cov counts are listed. Blank lines and
-braces are not counted, so a range may span lines that were never counted.
-See tools/perf/coverage.sh.
-"""
 import bisect
 import sys
 
@@ -39,7 +20,7 @@ def merge(paths):
                     continue
                 elif line.startswith('FN:'):
                     at, fn = line[3:].split(',', 1)
-                    fn = fn[fn.rfind(':') + 1:]  # drop the file prefix of a static's name
+                    fn = fn[fn.rfind(':') + 1:]
                     rec['fn'].setdefault(fn, int(at.split(',')[0]))
                 elif line.startswith('FNDA:'):
                     count, fn = line[5:].split(',', 1)

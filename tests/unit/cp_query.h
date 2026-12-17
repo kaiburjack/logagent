@@ -1,7 +1,3 @@
-/* cp_query.h: checkpoint queries for the tests, built on checkpoint_find().
- * Each returns true if the file's entry is of one kind: a position, a skip
- * mark, or a stop. The `_rotated` forms also match an entry under the name
- * the file had before it was rotated. */
 #ifndef LOGAGENT_TEST_CP_QUERY_H
 #define LOGAGENT_TEST_CP_QUERY_H
 
@@ -52,4 +48,4 @@ static inline bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, u
     return true;
 }
 
-#endif /* LOGAGENT_TEST_CP_QUERY_H */
+#endif

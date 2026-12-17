@@ -1,11 +1,3 @@
-/* How much a line costs to scan, in nanoseconds, against the shapes of
- * traffic the dev cluster actually carries. Run via scripts/devpod.sh:
- *
- *   make -C /work bench-redact
- *
- * The corpus is deliberately dominated by clean lines, because that is what
- * a fleet is: the scanner's price is set by the lines with nothing to find.
- */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -41,7 +33,6 @@ static void bench(const char *name, const redact_rule *r, const char *line)
     size_t   len  = strlen(line);
     unsigned iter = 2000000;
 
-    /* Warm up, and learn whether this line masks. */
     const char *msg     = line;
     size_t      msg_len = len;
     uint32_t    masked  = redact_apply(r, &scratch, &out, &msg, &msg_len, nullptr, 0);
@@ -72,7 +63,6 @@ int main(void)
     redact_rule keys_only = r;
     keys_only.shapes      = 0;
 
-    /* The fleet's actual voices, none carrying a secret. */
     const char *envoy =
         "[2026-08-27T14:21:02.108Z] \"GET /api/orders/1442 HTTP/1.1\" 200 - 0 512 3 2 "
         "\"10.244.0.7\" \"Mozilla/5.0\" \"9c1b-4f7a\" \"gateway.demo\" \"10.244.0.31:8080\"";
@@ -84,7 +74,6 @@ int main(void)
         "order 1442 accepted for customer 9917 in 3ms";
     const char *prose = "starting worker pool with 8 threads, queue depth 1024, backoff 250ms";
 
-    /* The rare line that does mask. */
     const char *secrets =
         "login ok user=bob password=hunter2 Authorization: Bearer "
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig token=\"abc123\"";

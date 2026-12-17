@@ -28,10 +28,6 @@ spec:
       path: /metrics
       interval: {{ $.Values.serviceMonitor.interval }}
       scrapeTimeout: {{ $.Values.serviceMonitor.scrapeTimeout }}
-      # Sets the labels that the alerts and the dashboard use. Adds the
-      # agent's node. Drops the operator's `container` target label (always
-      # "logagent"), so that the agent's own `container` label, the container
-      # a series counts, is kept.
       relabelings:
         - sourceLabels: [__meta_kubernetes_pod_node_name]
           targetLabel: node

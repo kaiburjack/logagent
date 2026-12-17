@@ -1,8 +1,3 @@
-/* The LZ4 frame compressor. Every case compresses, decodes with the reference
- * decoder in tests/lz4_ref.c -- written from the format description, and
- * strict about the block's end rules -- and checks the bytes came back; what
- * a real receiver makes of the output is scripts/otel-check.sh's to show, and
- * the real lz4's (tools/perf/bench/lz4/interop.sh). */
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,11 +6,8 @@
 #include "suites.h"
 #include "test.h"
 
-/* A context for round_trip, freed at the end of the suite. */
 static lz4_ctx *g_wctx;
 
-/* Compresses all of `in` into `out` as one frame, fed to a stream at once.
- * Returns 0, or -1 on failure. */
 static int lz4_whole(buf *out, const char *in, size_t n)
 {
     if (!g_wctx && !(g_wctx = lz4_new()))
@@ -55,8 +47,6 @@ static unsigned rnd(unsigned n)
     return (g_seed >> 16) % n;
 }
 
-/* The reference's own hash, against the published values, so that what it
- * says of the encoder's descriptor checksum can be believed. */
 static void test_xxh32_vectors(void)
 {
     CHECK_U64(lz4_ref_xxh32("", 0), 0x02CC5D05u);
@@ -83,8 +73,6 @@ static void test_every_byte_value(void)
     round_trip(b, sizeof(b), __LINE__);
 }
 
-/* A run is a match of the byte before it, at an offset of one, which a
- * decoder copies over itself. */
 static void test_runs(void)
 {
     char b[5000];
@@ -94,9 +82,6 @@ static void test_runs(void)
     }
 }
 
-/* Literal lengths either side of the nibble's 15 and of each 255 after it,
- * and match lengths either side of 4 + 15 and 4 + 15 + 255: a literal run of
- * k bytes no hash can match, then a long repeat, then a run of m matched. */
 static void test_lengths_at_the_edges(void)
 {
     static const size_t EDGES[] = { 1, 2, 13, 14, 15, 16, 17, 254, 255, 256, 269, 270, 271, 524, 525, 526 };
@@ -121,11 +106,8 @@ static void test_lengths_at_the_edges(void)
     free(b);
 }
 
-/* A repeat exactly 65535 back is a match; one 65536 back cannot be, and the
- * encoder has to find that out rather than write an offset of zero. */
 static void test_offsets_at_the_window(void)
 {
-    /* The repeat is 64 bytes at 100 + gap, and twenty more follow it. */
     size_t n = 100 + 65537 + 64 + 20;
     char  *b = malloc(n);
     CHECK(b != nullptr);
@@ -140,7 +122,6 @@ static void test_offsets_at_the_window(void)
     free(b);
 }
 
-/* Bytes with nothing to match: each block goes as it is, and says so. */
 static void test_incompressible(void)
 {
     size_t n = 100000;
@@ -151,12 +132,10 @@ static void test_incompressible(void)
     for (size_t i = 0; i < n; i++)
         b[i] = (char)rnd(256);
     size_t z = round_trip(b, n, __LINE__);
-    CHECK(z > n && z <= n + 19); /* stored: the input, two block sizes and the framing */
+    CHECK(z > n && z <= n + 19);
     free(b);
 }
 
-/* What the sink sends: the same shape of record over and over, the values
- * changing. It has to compress, and well. */
 static void test_records(void)
 {
     buf b = BUF_INIT;
@@ -170,7 +149,6 @@ static void test_records(void)
     buf_free(&b);
 }
 
-/* Random mixtures of every kind of piece, at random lengths. */
 static void test_mixtures(void)
 {
     char *b = malloc(20000);
@@ -208,10 +186,6 @@ static void test_mixtures(void)
     free(b);
 }
 
-/* A frame written in pieces: begin, feed, end. Whatever the cuts, it decodes
- * to the input -- linked blocks of 64 KB, whose matches reach back into the
- * blocks before them, which is what keeps a frame written this way nearly as
- * small as one block of everything. */
 static lz4_ctx *g_lctx;
 
 static bool stream_pieces(const char *in, size_t n, size_t hint, buf *out)
@@ -252,7 +226,6 @@ static void test_stream_header(void)
     CHECK(g_lctx != nullptr);
     CHECK_U64(lz4_stream_begin(g_lctx, &z, 0), 0);
     CHECK_U64(lz4_stream_end(g_lctx, &z), 0);
-    /* Version 01 with linked blocks, blocks of up to 64 KB. */
     static const unsigned char d[] = { 0x40, 0x40 };
     unsigned char want[] = { 0x04, 0x22, 0x4D, 0x18, 0x40, 0x40,
                              (unsigned char)((lz4_ref_xxh32(d, 2) >> 8) & 0xff), 0, 0, 0, 0 };
@@ -266,13 +239,11 @@ static void test_stream_round_trips(void)
     CHECK(b != nullptr);
     if (!b)
         return;
-    /* Short, every length a block's end rules care about. */
     for (size_t n = 0; n <= 64; n++) {
         for (size_t i = 0; i < n; i++)
             b[i] = (char)('a' + i % 3);
         stream_round_trip(b, n, __LINE__);
     }
-    /* Mixtures, long enough to slide the window several times over. */
     for (unsigned round = 0; round < 60; round++) {
         size_t n = 0, want = 1 + rnd(round < 50 ? 70000 : 600000);
         while (n < want) {
@@ -289,8 +260,6 @@ static void test_stream_round_trips(void)
                 break;
             default:
                 if (n > 0) {
-                    /* Often from far back: across blocks, and past the
-                     * window, where nothing may be named. */
                     size_t from = n > 70000 && rnd(2) ? n - 60000 - rnd(10000) : rnd((unsigned)n);
                     for (size_t i = 0; i < piece; i++)
                         b[n + i] = b[from + i % (n - from)];
@@ -303,16 +272,12 @@ static void test_stream_round_trips(void)
         }
         stream_round_trip(b, n, __LINE__);
     }
-    /* Incompressible, past the window: blocks go stored, and say so. */
     for (size_t i = 0; i < 300000; i++)
         b[i] = (char)rnd(256);
     stream_round_trip(b, 300000, __LINE__);
     free(b);
 }
 
-/* Checks that a request of many blocks, as the sink sends it, is the same
- * frame however it is cut into pieces. Blocks always start every 64 KB of
- * input, and the window keeps the 64 KB a match can reach. */
 static void test_stream_records(void)
 {
     buf b = BUF_INIT, whole = BUF_INIT, z = BUF_INIT;
@@ -332,10 +297,6 @@ static void test_stream_records(void)
     g_lctx = nullptr;
 }
 
-/* Written in the stream's own window and taken from there: some pieces cut
- * back before they were taken, takes now after one piece and now after
- * several, and now and then a piece past a block. What decodes is what was
- * kept. */
 static void test_stream_written_in_place(void)
 {
     g_lctx = lz4_new();
@@ -379,10 +340,6 @@ static void test_stream_written_in_place(void)
     g_lctx = nullptr;
 }
 
-/* What a stream asks of `out` past what it writes is lz4_stream_slack(): a
- * buffer with exactly the frame and that much room is never grown -- which is
- * what the OTLP sink's keep rests on, so that the buffer is not freed and made
- * again around every export. */
 static void test_stream_slack_is_enough(void)
 {
     g_lctx = lz4_new();

@@ -14,27 +14,18 @@
 #include "http.h"
 #include "yaml.h"
 
-/* The largest config file the agent reads. Real ones are far smaller. */
 static constexpr unsigned CONFIG_MAX_FILE = 1u << 20;
 
-/* Limits for input.inflight_per_file: the range that a config file may set,
- * and the minimum used when the file does not set it. */
 static constexpr uint32_t INFLIGHT_PER_FILE_MIN         = 8;
 static constexpr uint32_t INFLIGHT_PER_FILE_MAX         = 65536;
 static constexpr uint32_t INFLIGHT_PER_FILE_MIN_DEFAULT = 1024;
-
-/* --------------------------------------------------------------- binder -- */
 
 typedef struct {
     config *c;
     char   *err;
     size_t  errcap;
     bool    failed;
-    /* Set for a LogConfig document. Unknown sink names are skipped here,
-     * because leave_out() checks them. */
     bool    sinks_unknown;
-    /* Set if a rule reads a namespace label, which needs the namespaces
-     * watched. asks_namespaces_line is the line of the first such rule. */
     bool    asks_namespaces;
     int     asks_namespaces_line;
 } binder;
@@ -69,10 +60,6 @@ static bool want_kind(binder *b, const yaml_node *n, yaml_kind kind, const char 
     return false;
 }
 
-/* Each bind_* function below leaves the current (default) value unchanged
- * when the key is missing, so a config file only needs the settings it
- * changes. */
-
 static bool bind_string(binder *b, yaml_node *map, const char *key, const char *path,
                         const char **out)
 {
@@ -89,8 +76,6 @@ static bool bind_string(binder *b, yaml_node *map, const char *key, const char *
     return true;
 }
 
-/* Like bind_string(), but accepts "" as a value. For example, an empty
- * sink_annotation turns the feature off. */
 static bool bind_string_allow_empty(binder *b, yaml_node *map, const char *key, const char *path,
                                     const char **out)
 {
@@ -197,7 +182,6 @@ static bool bind_duration(binder *b, yaml_node *map, const char *key, const char
     return true;
 }
 
-/* Binds a list of non-empty strings, such as the JSON key lists. */
 static bool bind_string_list(binder *b, yaml_node *map, const char *key, const char *path,
                              const char **out, uint32_t *out_count, uint32_t cap)
 {
@@ -223,10 +207,6 @@ static bool bind_string_list(binder *b, yaml_node *map, const char *key, const c
     return true;
 }
 
-/* Binds a map of any names to values, such as request headers or resource
- * attributes. Each value is still read with yaml_map_get(), because that
- * marks the pair used. find_unused() rejects the file if any pair is left
- * unused. */
 static bool bind_kv_map(binder *b, yaml_node *map, const char *key, const char *path,
                         sink_kv *out, uint32_t *out_count, uint32_t cap)
 {
@@ -258,11 +238,6 @@ static bool bind_kv_map(binder *b, yaml_node *map, const char *key, const char *
     return true;
 }
 
-/* Returns why a header name is invalid, or nullptr if it is valid.
- * header_value_fault() does the same for a value. An RFC 9110 name or value
- * cannot contain CR or LF, which would split the request. http.c checks
- * again, but checking here lets `logagent -t` report the error before
- * anything is deployed. */
 static const char *header_name_fault(const char *name)
 {
     if (!name || !*name)
@@ -283,18 +258,12 @@ static const char *header_value_fault(const char *value)
     for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
         if (*p == '\r' || *p == '\n')
             return "a header value cannot carry a carriage return or a newline";
-        /* RFC 9110 allows a tab in a field value. Other control bytes may be
-         * dropped or changed in transit. */
         if (*p < 0x20 && *p != '\t')
             return "a header value cannot carry a control character";
     }
     return nullptr;
 }
 
-/* Returns why a value is invalid for a static label, or nullptr if it is
- * valid. Loki rejects a whole push if a label holds a character that it
- * cannot decode, and it treats U+FFFD as one (see build_labels in
- * sink_loki.c). Loki also drops a label with an empty value. */
 static const char *static_value_fault(const char *value)
 {
     size_t len = value ? strlen(value) : 0;
@@ -316,8 +285,6 @@ static const char *static_value_fault(const char *value)
     return nullptr;
 }
 
-/* Returns the length of `name="value",` in a Loki label set, including the
- * escapes. */
 static size_t static_label_text(const char *name, const char *value)
 {
     size_t n = strlen(name) + strlen(value) + 4;
@@ -326,9 +293,6 @@ static size_t static_label_text(const char *name, const char *value)
     return n;
 }
 
-/* The stream labels by name. An unknown name is an error. Otherwise a typo
- * such as "containers" for "container" would merge all of a pod's
- * containers into one stream. */
 static const struct {
     const char *name;
     uint32_t    bit;
@@ -345,8 +309,6 @@ uint32_t config_stream_label_names(const sink_config *sc)
     if (strcmp(sc->type, "loki") != 0)
         return 0;
     uint32_t n = (uint32_t)__builtin_popcount(sc->labels) + (sc->cluster ? 1 : 0);
-    /* Loki counts every name except service_name. Loki adds service_name
-     * itself to a stream that has none. */
     for (uint32_t i = 0; i < sc->label_field_count; i++)
         n += strcmp(sc->label_fields[i], "service_name") != 0;
     for (uint32_t i = 0; i < sc->static_label_count; i++)
@@ -365,7 +327,6 @@ uint32_t sink_label_bit_named(const char *name)
 
 static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *out)
 {
-
     yaml_node *n = yaml_map_get(map, "labels");
     if (!n)
         return true;
@@ -397,9 +358,6 @@ static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *o
     return true;
 }
 
-/* Binds label_fields, the parsed fields that become stream labels. Names are
- * checked the way Loki checks label names, because Loki rejects a whole push
- * with a malformed one. */
 static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_config *s)
 {
     yaml_node *n = yaml_map_get(map, "label_fields");
@@ -432,17 +390,12 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
                 return false;
             }
         }
-        /* A name of only underscores passes the check above, but it is not
-         * a valid name. Loki rejects every push that has one as a label. */
         if (!says_something) {
             berr(b, item->line,
                  "%s: \"%s\" is not a usable label name; it needs a letter or a digit", path,
                  name);
             return false;
         }
-        /* Loki rejects a repeated label name. This loop catches repeats
-         * within this list. bind_sinks() catches clashes with the sink's
-         * other labels. */
         for (uint32_t k = 0; k < s->label_field_count; k++) {
             if (strcmp(s->label_fields[k], name) == 0) {
                 berr(b, item->line, "%s: \"%s\" is listed twice", path, name);
@@ -454,9 +407,6 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
     return true;
 }
 
-/* Finds the first key, in file order, that the binder never looked up, and
- * sets *key and *line. It searches into the values of used keys, so the error
- * names the misspelled key itself, not its parent. */
 static bool find_unused(const yaml_node *n, const char **key, int *line)
 {
     if (!n)
@@ -482,11 +432,6 @@ static bool find_unused(const yaml_node *n, const char **key, int *line)
     return false;
 }
 
-/* ------------------------------------------------------------ match rule -- */
-
-/* Binds a key condition. "key" tests that the key exists, "key=glob" tests
- * its value, and "key!=glob" negates the value test, so that "all but these"
- * needs only one rule. */
 static bool bind_condition(binder *b, yaml_node *map, const char *key, const char *path,
                            kv_condition *out)
 {
@@ -529,9 +474,6 @@ static bool bind_condition(binder *b, yaml_node *map, const char *key, const cha
     return true;
 }
 
-/* Binds the fields of a match block. They are under a "match:" key, or
- * directly in a filter list entry, which reads better without the extra
- * nesting. */
 static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_rule *out)
 {
     char sub[192];
@@ -623,18 +565,15 @@ static bool bind_match(binder *b, yaml_node *map, const char *key, const char *p
 
     yaml_node *n = yaml_map_get(map, key);
     if (!n)
-        return true; /* no match block, so the rule matches everything */
+        return true;
     if (n->kind == YAML_SCALAR && n->u.scalar.len == 0)
-        return true; /* "match:" with nothing under it */
+        return true;
     if (!want_kind(b, n, YAML_MAP, path))
         return false;
 
     return bind_match_fields(b, n, path, out);
 }
 
-/* Rejects a match block that decides about a whole file but tests something
- * that varies per record. Such a rule would never match, so it is an error at
- * load time. */
 static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, const char *path)
 {
     if (match_rule_is_file_scoped(m))
@@ -646,10 +585,6 @@ static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, co
     return false;
 }
 
-/* Like require_file_scoped(), but also rejects labels and annotations, so
- * that the rule tests only the path. Multiline and redact rules are chosen
- * once per file and cached, and the choice cannot be delayed until pod
- * metadata arrives. */
 static bool require_path_only(binder *b, const match_rule *m, yaml_node *n, const char *path)
 {
     if (!require_file_scoped(b, m, n, path))
@@ -662,8 +597,6 @@ static bool require_path_only(binder *b, const match_rule *m, yaml_node *n, cons
          path);
     return false;
 }
-
-/* -------------------------------------------------------------- sections -- */
 
 static bool bind_filter_list(binder *b, yaml_node *map, const char *key, const char *path,
                              match_rule **out, uint32_t *out_count)
@@ -695,9 +628,6 @@ static bool bind_filter_list(binder *b, yaml_node *map, const char *key, const c
             !require_file_scoped(b, &rules[i], item, sub))
             return false;
 
-        /* A filter that tests nothing matches every file. The check uses
-         * match_rule_is_specific(), so that the list of fields is kept in one
-         * place. */
         if (!match_rule_is_specific(&rules[i])) {
             berr(b, item->line,
                  "%s tests nothing, so it matches every file; name a namespace, pod, container, "
@@ -815,8 +745,6 @@ static bool bind_buffer(binder *b, yaml_node *root)
     return true;
 }
 
-/* Binds the labels for one part of a workload's identity: one name, or a
- * list of names to try in order. */
 static bool bind_fallbacks(binder *b, yaml_node *map, const char *key, const char *path,
                            label_fallbacks *out)
 {
@@ -843,8 +771,6 @@ static bool bind_fallbacks(binder *b, yaml_node *map, const char *key, const cha
                             WORKLOAD_MAX_LABELS);
 }
 
-/* Binds enrich.workload, the pod labels for each part of a workload's
- * identity. enrich.app_label is another name for enrich.workload.app. */
 static bool bind_workload(binder *b, yaml_node *map, enrich_config *en)
 {
     if (!bind_fallbacks(b, map, "app_label", "enrich.app_label", &en->workload[WL_APP]))
@@ -871,9 +797,6 @@ static bool bind_workload(binder *b, yaml_node *map, enrich_config *en)
     return true;
 }
 
-/* Returns true if a sink already writes this name on a record. These names
- * are the path and workload facts, cluster, severity, the agent's marks and
- * the members of a stdout line. */
 static bool enrich_name_taken(const char *name)
 {
     static const char *const TAKEN[] = {
@@ -888,16 +811,6 @@ static bool enrich_name_taken(const char *name)
     return false;
 }
 
-/* Binds enrich.fields. Each entry has a name and the place on the pod to read
- * its value from:
- *
- *     fields:
- *       version: [app.kubernetes.io/version, version]
- *       commit:  { annotations: [example.com/git-commit] }
- *       team:    { labels: [team], annotations: [example.com/team] }
- *
- * A list, or a single name, means pod labels. The map form can also name
- * annotations and namespace labels. Labels are tried before annotations. */
 static bool bind_enrich_fields(binder *b, yaml_node *map, enrich_config *en)
 {
     yaml_node *n = yaml_map_get(map, "fields");
@@ -930,8 +843,6 @@ static bool bind_enrich_fields(binder *b, yaml_node *map, enrich_config *en)
 
         pod_field *f = &en->fields[en->field_count];
         *f           = (pod_field){ .name = e->key };
-        /* Call yaml_map_get() because it marks the pair used. See
-         * bind_kv_map(). */
         yaml_node *v = yaml_map_get(n, e->key);
         if (v && v->kind == YAML_MAP) {
             char sub[160];
@@ -976,9 +887,6 @@ bool config_loki_tenant_ok(const char *id)
     return n > 0 && strcmp(id, ".") != 0 && strcmp(id, "..") != 0;
 }
 
-/* Checks a sink's tenant_from. Only a loki sink may set it, and it must be
- * "namespace" or the name of an enrich.fields entry. The sink also needs a
- * valid `tenant` for the records that have no usable value. */
 static bool loki_tenant_from_ok(binder *b, int line, const char *path, const sink_config *s,
                                 bool is_loki)
 {
@@ -1014,9 +922,6 @@ static bool loki_tenant_from_ok(binder *b, int line, const char *path, const sin
     return true;
 }
 
-/* Each sink writes pod fields in the same place as other pod facts, so the
- * name of a pod field must not clash with anything else the sink writes
- * there. */
 static bool enrich_fields_fit_sinks(binder *b)
 {
     const config *c = b->c;
@@ -1025,24 +930,16 @@ static bool enrich_fields_fit_sinks(binder *b)
         for (uint32_t k = 0; k < c->sink_count; k++) {
             const sink_config *s    = &c->sinks[k];
             const char        *with = nullptr;
-            /* In Loki, a stream label and structured metadata with the same
-             * name are ambiguous. Elasticsearch keeps them apart. */
             if (strcmp(s->type, "loki") == 0)
                 for (uint32_t j = 0; j < s->static_label_count && !with; j++)
                     if (strcmp(s->static_labels[j].name, name) == 0)
                         with = "static_labels";
-            /* An OTLP Resource holds the pod fields as
-             * k8s.pod.label.<name>. */
             for (uint32_t j = 0; j < s->resource_attr_count && !with; j++) {
                 const char *attr = s->resource_attributes[j].name;
                 if (strncmp(attr, POD_FIELD_OTLP_PREFIX, sizeof(POD_FIELD_OTLP_PREFIX) - 1) == 0 &&
                     strcmp(attr + sizeof(POD_FIELD_OTLP_PREFIX) - 1, name) == 0)
                     with = "resource_attributes";
             }
-            /* Cloud Logging has one label map per entry, which holds both
-             * pod fields and fields taken from the line. In Loki, naming a
-             * pod field in label_fields is how it becomes a stream label, so
-             * Loki is not checked here. */
             if (strcmp(s->type, "cloud_logging") == 0)
                 for (uint32_t j = 0; j < s->label_field_count && !with; j++)
                     if (strcmp(s->label_fields[j], name) == 0)
@@ -1064,9 +961,6 @@ static int by_name(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* Builds enrich.keep_first: every label and annotation name that the
- * settings read. The list is sorted and unique, so that its user can compare
- * it with the previous list and read every pod again when it changes. */
 static bool settle_keep_first(config *c)
 {
     enrich_config *en = &c->enrich;
@@ -1169,7 +1063,6 @@ static bool bind_cp_client(binder *b, yaml_node *k, enrich_config *en)
         !bind_duration(b, n, "reconnect_max", "enrich.kubernetes.control_plane.reconnect_max",
                        1000, 600000, &en->control_plane.reconnect_max_ms))
         return false;
-    /* The backoff doubles from min to max, so min must not be above max. */
     if (en->control_plane.reconnect_min_ms > en->control_plane.reconnect_max_ms) {
         berr(b, n->line,
              "enrich.kubernetes.control_plane.reconnect_min (%llums) must not exceed "
@@ -1181,9 +1074,6 @@ static bool bind_cp_client(binder *b, yaml_node *k, enrich_config *en)
     return true;
 }
 
-/* Getting pods from a control plane needs its endpoint. Without one, the
- * agent would run with no pod metadata, and the documents saved by the last
- * run would stay applied forever. */
 static bool cp_source_reachable(binder *b, yaml_node *k, const enrich_config *en)
 {
     if (!en->kubernetes || en->source != POD_SOURCE_CONTROL_PLANE ||
@@ -1205,7 +1095,6 @@ static bool bind_enrich(binder *b, yaml_node *root)
 
     enrich_config *en = &b->c->enrich;
 
-    /* An empty sink_annotation is allowed and turns the feature off. */
     if (!bind_string_allow_empty(b, n, "sink_annotation", "enrich.sink_annotation",
                                  &en->sink_annotation) ||
         !bind_workload(b, n, en) || !bind_enrich_fields(b, n, en) ||
@@ -1235,9 +1124,6 @@ static bool bind_enrich(binder *b, yaml_node *root)
            bind_pod_source(b, k, en) && bind_cp_client(b, k, en) && cp_source_reachable(b, k, en);
 }
 
-/* Binds the control plane's settings. They are bound in both modes, so that
- * a DaemonSet and a Deployment can share one ConfigMap, and a typo is an
- * error in both. */
 static bool bind_control_plane(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "control_plane");
@@ -1252,8 +1138,6 @@ static bool bind_control_plane(binder *b, yaml_node *root)
                   &cp->max_subscribers) ||
         !bind_duration(b, n, "restart_when_stale", "control_plane.restart_when_stale", 0,
                        86400000, &cp->stale_restart_ms) ||
-        /* At most a minute, because an agent drops a subscription that is
-         * silent for 90 s. */
         !bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 60000,
                        &cp->keepalive_ms) ||
         !bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,
@@ -1268,9 +1152,6 @@ static bool bind_control_plane(binder *b, yaml_node *root)
         if (!bind_string(b, ov, "configmap", "control_plane.overrides.configmap",
                          &cp->overrides.configmap) ||
             !bind_string(b, ov, "key", "control_plane.overrides.key", &cp->overrides.key) ||
-            /* The minimum keeps the polling of one ConfigMap from loading
-             * the apiserver. The maximum limits how long a kubectl edit takes
-             * to apply. */
             !bind_duration(b, ov, "poll", "control_plane.overrides.poll", 1000, 300000,
                            &cp->overrides.poll_ms))
             return false;
@@ -1283,8 +1164,6 @@ static bool bind_control_plane(binder *b, yaml_node *root)
         if (!bind_string(b, ac, "configmap", "control_plane.agent_config.configmap",
                          &cp->agent_config.configmap) ||
             !bind_string(b, ac, "key", "control_plane.agent_config.key", &cp->agent_config.key) ||
-            /* Polled less often, because the DaemonSet's ConfigMap rarely
-             * changes. */
             !bind_duration(b, ac, "poll", "control_plane.agent_config.poll", 5000, 3600000,
                            &cp->agent_config.poll_ms))
             return false;
@@ -1333,8 +1212,6 @@ static bool bind_telemetry(binder *b, yaml_node *root)
 
 static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multiline_rule *out)
 {
-    /* Whether this rule sets its own patterns instead of inheriting them.
-     * Only then is a mode that ignores the patterns an error. */
     bool explicit_pattern = yaml_map_get(n, "start") || yaml_map_get(n, "continuation");
 
     yaml_node *mode = yaml_map_get(n, "mode");
@@ -1378,8 +1255,6 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multi
     return true;
 }
 
-/* Binds parse.text, which sets the format of a container's lines that are
- * not JSON. */
 static bool bind_text(binder *b, yaml_node *parse)
 {
     yaml_node *n = yaml_map_get(parse, "text");
@@ -1420,8 +1295,6 @@ static bool bind_text(binder *b, yaml_node *parse)
         text_override *o = &b->c->text.rules[i];
         char           sub[96];
         snprintf(sub, sizeof(sub), "%s.match", path);
-        /* A text rule chooses a parser for a whole file, so it may test only
-         * what is fixed for the file, labels included. */
         if (!bind_match(b, item, "match", sub, &o->match) ||
             !require_file_scoped(b, &o->match, yaml_map_get(item, "match"), sub))
             return false;
@@ -1449,8 +1322,6 @@ static bool bind_parse(binder *b, yaml_node *root)
     if (!want_kind(b, n, YAML_MAP, "parse"))
         return false;
 
-    /* Bind parse.text first, because the sections below may return early.
-     * Otherwise its keys would be reported as unknown on those paths. */
     if (!bind_text(b, n))
         return false;
 
@@ -1481,8 +1352,6 @@ static bool bind_parse(binder *b, yaml_node *root)
     if (!want_kind(b, m, YAML_MAP, "parse.multiline"))
         return false;
 
-    /* The top level of parse.multiline is the default rule. "rules:" holds
-     * overrides per container, which start as a copy of the default rule. */
     yaml_node *dflt = yaml_map_get(m, "default");
     if (dflt) {
         const char *s;
@@ -1536,7 +1405,7 @@ static bool bind_parse(binder *b, yaml_node *root)
         if (!want_kind(b, item, YAML_MAP, path))
             return false;
 
-        ov[i].rule = b->c->multiline.dflt; /* copy mode, patterns and limits */
+        ov[i].rule = b->c->multiline.dflt;
 
         char sub[96];
         snprintf(sub, sizeof(sub), "%s.match", path);
@@ -1551,9 +1420,6 @@ static bool bind_parse(binder *b, yaml_node *root)
     return true;
 }
 
-/* Returns true if s is a key that the redact scanner can find: 2 to
- * REDACT_MAX_KEY_LEN bytes of logfmt key characters. Any other key could
- * never match. */
 static bool redact_key_ok(const char *s)
 {
     size_t n = 0;
@@ -1591,7 +1457,7 @@ static bool bind_redact_rule(binder *b, yaml_node *n, const char *path, redact_r
     if (shapes) {
         if (!want_kind(b, shapes, YAML_SEQ, sub))
             return false;
-        out->shapes = 0; /* a list replaces the inherited shapes, like keys */
+        out->shapes = 0;
         for (uint32_t i = 0; i < shapes->u.seq.count; i++) {
             yaml_node  *item = shapes->u.seq.items[i];
             const char *name;
@@ -1620,9 +1486,6 @@ static bool bind_redact_rule(binder *b, yaml_node *n, const char *path, redact_r
     return true;
 }
 
-/* Binds the top-level redact section. Its own keys and shapes are the
- * default. Each entry in `rules:` replaces them for the workloads it matches,
- * and matches on the path only (require_path_only()). */
 static bool bind_redact(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "redact");
@@ -1655,7 +1518,7 @@ static bool bind_redact(binder *b, yaml_node *root)
         if (!want_kind(b, item, YAML_MAP, path))
             return false;
 
-        ov[i].rule = b->c->redact.dflt; /* inherit keys and shapes */
+        ov[i].rule = b->c->redact.dflt;
 
         char sub[96];
         snprintf(sub, sizeof(sub), "%s.match", path);
@@ -1670,9 +1533,6 @@ static bool bind_redact(binder *b, yaml_node *root)
     return true;
 }
 
-/* Returns a sink's queue depth when none is set: one batch plus one, because
- * a queue with n slots holds n - 1 records, and at least 16. The queue rounds
- * the depth up to a power of two. */
 static uint32_t queue_for_batch(uint32_t batch_entries)
 {
     return batch_entries + 1 < 16 ? 16 : batch_entries + 1;
@@ -1688,25 +1548,14 @@ uint32_t sink_batch_entries(const sink_config *s)
 
 uint64_t sink_batch_bytes(const sink_config *s)
 {
-    /* Use half the request size. The other half is for the framing around
-     * the entries. */
     if (s->type && strcmp(s->type, "cloud_logging") == 0 &&
         s->batch_bytes > CLOUD_LOGGING_MAX_REQUEST / 2)
         return CLOUD_LOGGING_MAX_REQUEST / 2;
     return s->batch_bytes;
 }
 
-/* The byte limit for a queue whose depth is set above one batch but whose
- * bytes are not set. Without it, the queue would be limited to one batch's
- * bytes. One batch's bytes is used if that is larger. */
 static constexpr uint64_t QUEUE_BYTES_WHEN_DEEPENED = 16u * 1024u * 1024u;
 
-/* Sets a sink's queue size once its batch size is known. 0 means not set.
- *   - Neither set: one batch, in records and in bytes.
- *   - Depth set above one batch, bytes not set: that depth, and
- *     QUEUE_BYTES_WHEN_DEEPENED bytes.
- *   - Depth set to one batch or less, bytes not set: one batch's bytes.
- *   - Bytes set, depth not set: those bytes, and one batch of records. */
 static void settle_queue(sink_config *s)
 {
     uint32_t batch    = queue_for_batch(sink_batch_entries(s));
@@ -1719,9 +1568,6 @@ static void settle_queue(sink_config *s)
                                                                       : bytes;
 }
 
-/* Returns true if a url has a user name before its host, which means an @ in
- * the authority. The authority is the part between the scheme and the first
- * '/', '?' or '#'. An @ in the path is part of the path. */
 static bool url_has_userinfo(const char *url)
 {
     const char *p = strstr(url, "://");
@@ -1735,8 +1581,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "sinks");
     if (!n) {
-        /* Keep the built-in stdout sink. It was created before `buffer:` was
-         * read, so give it those sizes now, as a configured sink gets them. */
         b->c->sinks[0].queue_records = b->c->buffer.queue_records;
         b->c->sinks[0].queue_bytes   = b->c->buffer.queue_bytes;
         settle_queue(&b->c->sinks[0]);
@@ -1769,17 +1613,11 @@ static bool bind_sinks(binder *b, yaml_node *root)
         s->batch_entries = 1000;
         s->batch_timeout_ms = 1000;
         s->batches_in_flight = 1;
-        /* 3 MiB is below Loki's default message limit of 4 MiB. The gap
-         * leaves room for error in the sink's estimate of the encoded
-         * size. */
         s->max_push_bytes = 3u << 20;
         s->path          = "-";
         s->timeout_ms    = 30000;
         s->structured_metadata = true;
         s->document_ids        = true;
-        /* The default labels are the smallest set that people select by (see
-         * SINK_LABEL_*). The rest is sent as structured metadata. `pod` is not
-         * included, because it changes on every rollout. */
         s->labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
 
         char sub[64];
@@ -1834,8 +1672,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (!bind_string(b, item, "tenant", sub, &s->tenant))
             return false;
         if (s->tenant) {
-            /* The tenant becomes a header value. A line break in it would
-             * start a second header, and http.c would refuse every send. */
             const char *bad = header_value_fault(s->tenant);
             if (bad) {
                 berr(b, item->line, "%s: %s", sub, bad);
@@ -1952,9 +1788,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
             }
         }
 
-        /* `transport` takes a name instead of a bool, so that the config
-         * names the transport it uses. The name other than "grpc" depends on
-         * the type bound above: "rest" for Cloud Logging, "http" for OTLP. */
         snprintf(sub, sizeof(sub), "%s.transport", path);
         const char *transport = nullptr;
         if (!bind_string(b, item, "transport", sub, &transport))
@@ -1974,9 +1807,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
             berr(b, item->line, "%s needs both a name and a type", path);
             return false;
         }
-        /* lz4 is an OTLP/HTTP Content-Encoding. gRPC receivers accept gzip,
-         * and Elasticsearch accepts gzip or deflate, so lz4 would fail every
-         * request to them. */
         if (s->compression == SINK_COMPRESS_LZ4 && strcmp(s->type, "otlp") != 0) {
             berr(b, item->line, "%s.compression lz4 is for an otlp sink; this one takes \"gzip\" "
                                 "or \"none\"",
@@ -2019,8 +1849,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (s->tenant_from && !loki_tenant_from_ok(b, item->line, path, s, is_loki))
             return false;
         if (is_stdout && s->batches_in_flight > 1) {
-            /* A stdout sink writes each record as it arrives, so there is no
-             * round trip to overlap. */
             berr(b, item->line, "%s.batches_in_flight is for a sink that sends over a network; "
                                 "a stdout sink has no batches",
                  path);
@@ -2031,8 +1859,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 berr(b, item->line, "%s is an elasticsearch sink and needs a url", path);
                 return false;
             }
-            /* Compile the template and discard it, so that a bad template
-             * fails the load and `logagent -t`. */
             es_index  ix;
             char      why[CONFIG_ERROR_MAX];
             if (!es_index_compile(&ix, s->index, why, sizeof(why))) {
@@ -2040,8 +1866,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 return false;
             }
             es_index_free(&ix);
-            /* A username without a password file, or the reverse, cannot
-             * authenticate. */
             if ((s->username != nullptr) != (s->password_file != nullptr)) {
                 berr(b, item->line, "%s needs username and password_file together, or neither",
                      path);
@@ -2070,7 +1894,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 berr(b, item->line, "%s is an otlp sink and needs a url", path);
                 return false;
             }
-            /* CR or LF would split the request. See header_name_fault(). */
             for (uint32_t k = 0; k < s->header_count; k++) {
                 const char *bad = header_name_fault(s->headers[k].name);
                 if (!bad)
@@ -2081,10 +1904,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 }
             }
         }
-        /* Parse the url the way the sink will, so that `logagent -t` reports
-         * what startup would. Credentials before the host are an error and
-         * are not stripped, because no sink sends them and the url is logged.
-         * The error names the setting, not its value. */
         if (s->url) {
             if (url_has_userinfo(s->url)) {
                 berr(b, item->line,
@@ -2106,16 +1925,11 @@ static bool bind_sinks(binder *b, yaml_node *root)
             }
         }
 #if !LOGAGENT_HAVE_TLS
-        /* A build without TLS rejects an https endpoint instead of sending
-         * logs unencrypted. Checked here so that `logagent -t` reports it
-         * too. */
         if (s->url && strncmp(s->url, "https://", 8) == 0) {
             berr(b, item->line,
                  "%s uses https, but this build has no TLS support (build with TLS=1)", path);
             return false;
         }
-        /* Cloud Logging accepts only https, so a build without TLS cannot
-         * have this sink. */
         if (is_gcp && !s->url) {
             berr(b, item->line,
                  "%s is a cloud_logging sink, which needs TLS; this build has none "
@@ -2124,17 +1938,11 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
         }
 #endif
-        /* This is an error, not a fallback to the other transport, because
-         * the sink would still deliver and nobody would notice the change. */
         if (s->grpc && !grpc_available()) {
             berr(b, item->line,
                  "%s.transport is grpc, which this build cannot speak (build with H2=1)", path);
             return false;
         }
-        /* A field in label_fields cannot use a name that the Cloud Logging
-         * sink already writes into the entry's labels: the workload keys and
-         * the agent's marks. With a duplicate key, one of the values is
-         * silently lost. */
         if (is_gcp) {
             static const char *const TAKEN[] = {
                 RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED, RECORD_MARK_JOINED,
@@ -2157,9 +1965,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
             }
         }
         if (is_loki) {
-            /* A field in label_fields may not repeat a stream label, because
-             * Loki rejects the push. Other sinks write the stream labels apart
-             * from these fields. */
             for (uint32_t k = 0; k < s->label_field_count; k++) {
                 if (sink_label_bit_named(s->label_fields[k]) & s->labels) {
                     berr(b, item->line,
@@ -2189,8 +1994,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
         }
         if (is_otlp) {
-            /* A Resource has each attribute once. If there were two, the
-             * receiver would decide which one to keep. */
             static const char *const WRITTEN[] = {
                 OTLP_RES_K8S_NAMESPACE, OTLP_RES_K8S_POD,      OTLP_RES_K8S_POD_UID,
                 OTLP_RES_K8S_CONTAINER, OTLP_RES_K8S_NODE,     OTLP_RES_SERVICE_NAME,
@@ -2216,9 +2019,6 @@ static bool bind_sinks(binder *b, yaml_node *root)
             }
         }
         if (is_loki || is_es) {
-            /* The cluster name and the static labels are on every record. A
-             * name that Loki rejects, or one that the sink already writes,
-             * would fail every push. */
             static const char *const TAKEN[] = {
                 "cluster", "severity", RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED,
                 RECORD_MARK_JOINED,
@@ -2285,22 +2085,11 @@ static bool bind_sinks(binder *b, yaml_node *root)
         b->c->sink_count++;
     }
 
-    /* See sink_config.lift_nulls. */
     for (uint32_t k = 0; k < b->c->sink_count; k++)
         b->c->sinks[k].lift_nulls = b->c->json.lift_nulls;
     return true;
 }
 
-/* Binds a list in the `routes:` format: ordered rules, each with a match and
- * an action, where the first match wins. The file's routing table and the
- * documents that the control plane pushes both use it, so they have the same
- * match syntax and errors.
- *
- * `src` controls two differences. First, an empty match matches every
- * record. That is the catch-all at the end of the file's table. A pushed
- * table is checked before the file's, so a catch-all there would hide the
- * whole file, and a pushed rule must test something. Second, only the
- * file's rules get a priority from their position. */
 static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_source src,
                             route_table *out)
 {
@@ -2312,7 +2101,7 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
     out->rules = nullptr;
     out->count = 0;
     if (n->u.seq.count == 0)
-        return true; /* the caller decides whether an empty list is allowed */
+        return true;
 
     route_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
     if (!rules) {
@@ -2332,16 +2121,9 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
         rules[i].source = src;
         rules[i].origin = nullptr;
 
-        /* A file rule gets a priority from its position, so the file order
-         * is the evaluation order. A pushed rule sets its own priority.
-         * Without one, its priority is 0 and it goes first. */
         if (allow_catchall) {
             rules[i].priority = (i + 1) * ROUTE_PRIORITY_STEP;
         } else {
-            /* A compiled LogConfig rule always has a priority. A missing
-             * priority is a bug in the compiler, and 0 would put the rule
-             * among the overrides. Its origin names the resource, so that a
-             * drop can be traced to it. */
             if (src == ROUTE_FROM_LOGCONFIG) {
                 if (!yaml_map_get(item, "priority")) {
                     berr(b, item->line, "%s has no priority; a compiled rule must say its tier",
@@ -2353,9 +2135,6 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
                     return false;
             }
             snprintf(sub, sizeof(sub), "%s.priority", path);
-            /* A compiled rule's priority lies between the overrides (from 0)
-             * and the file's table (from ROUTE_PRIORITY_STEP). A value in
-             * either of those ranges is an error. */
             if (!bind_u32(b, item, "priority", sub, src == ROUTE_FROM_LOGCONFIG ? 1 : 0,
                           src == ROUTE_FROM_LOGCONFIG ? ROUTE_PRIORITY_STEP - 1 : UINT32_MAX,
                           &rules[i].priority))
@@ -2443,20 +2222,6 @@ static bool bind_routes(binder *b, yaml_node *root)
     return bind_route_list(b, n, "routes", ROUTE_FROM_CONFIG, &b->c->routes);
 }
 
-/* ------------------------------------------------------------------ edit --
- *
- *     edit:
- *       - match: { container: api }
- *         remove: [trace_flags, "debug_*"]
- *         rename: { usr: user }
- *         set:    { team: payments }
- *
- * See edit.h. `remove` takes field names or patterns over the names.
- * `rename` and `set` take exact field names. */
-
-/* Returns true if s is a valid field name for an edit rule. It may be as long
- * as a key parsed from a line (PARSE_MAX_KEY_BYTES), and must not contain a
- * control character that a terminal would act on. */
 static bool edit_name_ok(const char *s)
 {
     size_t n = strlen(s);
@@ -2505,8 +2270,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
              path);
         return false;
     }
-    /* `severity` replaces any severity, and `default_severity` sets one only
-     * where there is none. With both, default_severity could never apply. */
     if (sev && unset) {
         berr(b, unset->line, "%s takes severity or default_severity, not both", path);
         return false;
@@ -2535,7 +2298,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 berr(b, remove->line, "out of memory");
                 return false;
             }
-            /* A pattern without wildcards is an exact name. */
             cond_insn step = g->kind == GLOB_PLAN_EXACT
                                  ? (cond_insn){ .op  = EDIT_REMOVE,
                                                 .key = g->head,
@@ -2551,8 +2313,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
         if (!want_kind(b, rename, YAML_MAP, sub))
             return false;
         for (const yaml_pair *e = rename->u.map.first; e; e = e->next) {
-            /* Call yaml_map_get() because it marks the pair used. See
-             * bind_kv_map(). */
             yaml_node  *v = yaml_map_get(rename, e->key);
             const char *to;
             if (!edit_name_ok(e->key)) {
@@ -2573,10 +2333,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 berr(b, e->line, "%s renames \"%s\" to the name it has", sub, e->key);
                 return false;
             }
-            /* Renames apply in order. A rename that gives a value back its
-             * earlier name, as in (a: b, b: a), does not move the value, and
-             * the values that the names in between held are lost. It is not a
-             * swap. */
             const char *was = e->key;
             for (uint16_t k = r->act_count; k-- > 0;) {
                 const cond_insn *up = &r->acts[k];
@@ -2584,7 +2340,7 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                     break;
                 const edit_text *named = up->arg;
                 if (named->len == strlen(was) && memcmp(named->s, was, named->len) == 0)
-                    was = up->key; /* NUL-terminated, a key from the file */
+                    was = up->key;
             }
             if (was != e->key && strcmp(was, to) == 0) {
                 berr(b, e->line,
@@ -2628,8 +2384,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 berr(b, e->line, "%s.%s must be a value", sub, e->key);
                 return false;
             }
-            /* A set value may be no longer than a value parsed from a line,
-             * which is limited by parse.json.max_field_bytes. */
             if (strlen(val) > b->c->json.max_field_bytes) {
                 berr(b, e->line,
                      "%s.%s is %zu bytes, and parse.json.max_field_bytes lets a field have %zu",
@@ -2654,9 +2408,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
         }
     }
 
-    /* Add the severity step after the field steps. The order does not
-     * matter, because this step changes no field, and all of a rule's tests
-     * run before any of its actions. */
     if (sev || unset) {
         yaml_node   *v = sev ? sev : unset;
         const char  *s;
@@ -2686,8 +2437,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
     return true;
 }
 
-/* Returns true if a rule in the table sets this field or renames a field to
- * it. */
 static bool edit_makes(const edit_table *t, const char *key, size_t len)
 {
     for (uint32_t i = 0; i < t->count; i++)
@@ -2702,10 +2451,6 @@ static bool edit_makes(const edit_table *t, const char *key, size_t len)
     return false;
 }
 
-/* Checks that no rule removes or renames a severity, time or message key.
- * The parser never makes a field from such a key (parse.h), so removing or
- * renaming it finds nothing. This is an error unless a rule in the table
- * creates a field with that name. */
 static bool edit_names_are_fields(binder *b, const yaml_node *n, const edit_table *t)
 {
     const json_parse_config *jc = &b->c->json;
@@ -2771,9 +2516,6 @@ static bool bind_edit(binder *b, yaml_node *root)
     if (!edit_names_are_fields(b, n, t))
         return false;
 
-    /* A record has at most PARSE_MAX_FIELDS fields, and the sinks rely on
-     * that limit. The fields parsed from a line plus the fields that the
-     * rules add must fit. */
     if (b->c->json.max_fields + t->adds > PARSE_MAX_FIELDS) {
         berr(b, n->line,
              "edit sets %u fields of its own and parse.json.max_fields lets a line have %u: "
@@ -2784,13 +2526,6 @@ static bool bind_edit(binder *b, yaml_node *root)
     return true;
 }
 
-/* -------------------------------------------------------------- defaults -- */
-
-/* Returns a new non-zero number for every configuration object built, either
- * a loaded file or a pushed document. Users cache decisions and compare
- * generations to check that the cache still refers to live memory. 0 means
- * "never resolved". All kinds share one sequence, so a generation identifies
- * one object. */
 static uint32_t next_generation(void)
 {
     static uint32_t g = 0;
@@ -2815,39 +2550,17 @@ config *config_defaults(void)
     c->input.max_line_bytes    = 256u * 1024u;
     c->input.max_record_bytes  = 256u * 1024u;
     c->input.max_open_files    = 512;
-    /* The most records that one file may have read but not yet acknowledged.
-     * It also limits how much of one file a sink gets per round trip, so it
-     * must be larger than a batch (1000 entries). At 256 and a 50 ms sink, one
-     * container is limited to 5000 lines/s. More costs memory per file for
-     * little gain. A config file that does not set it gets a value from its
-     * sinks. See inflight_from_sinks(). */
     c->input.inflight_per_file   = INFLIGHT_PER_FILE_MIN_DEFAULT;
     c->input.inflight_from_sinks = true;
     c->input.scan_interval_ms  = 10000;
-    /* 100 ms is short compared with the delay a reader notices, because a
-     * sink holds a batch for 1 s anyway. It is long compared with the gap
-     * between a busy container's lines. The cost is wakeups, about 25 us
-     * each. Lines read a few at a time also cost 50% more than lines read in
-     * a run, because the caches are cold. At 3,500 lines/s into three sinks
-     * the agent uses 7.6 mCPU at 20 ms, 6.5 at 50 ms, 5.3 at 100 ms, and no
-     * less at 200 ms. */
     c->input.read_interval_ms  = 100;
     c->input.iteration_budget  = 1024u * 1024u;
-    /* Long enough for a writer that is in the middle of a line at rotation.
-     * Short enough that a node rotating hundreds of files does not keep
-     * their descriptors open for long. */
     c->input.rotated_linger_ms = 2000;
     c->input.max_deleted_bytes = (size_t)1 << 30;
 
     c->checkpoint.path        = "/var/lib/logagent/positions";
     c->checkpoint.interval_ms = 5000;
 
-    /* The sink queue smooths the flow and holds no backlog. When it is full,
-     * the tailer stops reading, and the rest stays in the kubelet's files.
-     * It only needs to hold the batch that fills while another batch is in
-     * flight. A deeper queue costs memory and does not make the sink faster.
-     * 0 means "not set", which gives one batch of the sink's own size, in
-     * records and bytes. See settle_queue(). */
     c->buffer.queue_records = 0;
     c->buffer.queue_bytes   = 0;
 
@@ -2856,10 +2569,8 @@ config *config_defaults(void)
     c->enrich.kubernetes         = true;
     c->enrich.resync_ms          = 10 * 60 * 1000;
     c->enrich.max_labels_per_pod = 32;
-    /* 0 means not set, so the role decides. See config_max_pods(). */
     c->enrich.max_pods           = 0;
     c->enrich.startup_grace_ms   = 2000;
-    /* source defaults to apiserver, which is 0. */
     c->enrich.control_plane.reconnect_min_ms = 250;
     c->enrich.control_plane.reconnect_max_ms = 30000;
 
@@ -2867,12 +2578,6 @@ config *config_defaults(void)
     c->control_plane.max_subscribers = 256;
     c->control_plane.keepalive_ms    = 20000;
     c->control_plane.subscriber_buffer = 1u << 20;
-    /* The default labels for each part of a workload's identity, based on
-     * the labels that real pods have. "k8s-app" names the add-ons, and
-     * "component" names the static control plane pods. "tier" is not used,
-     * because all control plane pods have tier=control-plane, which would
-     * merge etcd and the apiserver into one workload. "app" stays first,
-     * because moving it would rename existing workloads. */
     static const char *const APP[]       = { "app", "app.kubernetes.io/name", "k8s-app",
                                              "app.kubernetes.io/component", "component" };
     static const char *const INSTANCE[]  = { "app.kubernetes.io/instance", "release" };
@@ -2903,14 +2608,10 @@ config *config_defaults(void)
     c->security.seccomp  = true;
 
     parse_config_defaults(&c->json);
-    /* JSON parsing covers a whole line, as in config_parse(). */
     c->json.max_line_bytes = c->input.max_line_bytes;
     parse_config_index(&c->json);
 
     c->multiline.dflt = multiline_rule_defaults();
-    /* c->redact stays zeroed: no keys and no shapes, so masking is off. The
-     * operator decides what counts as a secret. A default would only be a
-     * guess. */
 
     c->sinks[0].name             = "stdout";
     c->sinks[0].type             = "stdout";
@@ -2936,10 +2637,6 @@ config *config_defaults(void)
     c->sinks[0].labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
     c->sink_count                = 1;
 
-    /* A catch-all route to the one sink. It is allocated from the arena, so
-     * that config_free() stays one arena_free(). Its priority is the same as
-     * in a routes list with one rule, so overrides and LogConfig rules also
-     * come before it. */
     route_rule *r = arena_calloc(&c->arena, sizeof(*r));
     if (!r || !route_rule_ready(r, &c->arena)) {
         config_free(c);
@@ -2949,8 +2646,6 @@ config *config_defaults(void)
     r->priority      = ROUTE_PRIORITY_STEP;
     c->routes.rules  = r;
     c->routes.count  = 1;
-    /* Build keep_first for the defaults too, because a process without a
-     * config file uses them. */
     if (!settle_keep_first(c)) {
         config_free(c);
         return nullptr;
@@ -2958,13 +2653,6 @@ config *config_defaults(void)
     return c;
 }
 
-/* ----------------------------------------------------------------- load -- */
-
-/* Returns how much one file may have in flight when the config does not set
- * it. This is the most that any sink can carry, with all its batches full and
- * in flight, so that one busy container can fill everything its sink may
- * send. The result is at least INFLIGHT_PER_FILE_MIN_DEFAULT and at most
- * INFLIGHT_PER_FILE_MAX. */
 static uint32_t inflight_from_sinks(const config *c)
 {
     uint64_t most = INFLIGHT_PER_FILE_MIN_DEFAULT;
@@ -2985,8 +2673,6 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
             snprintf(err, errcap, "out of memory");
         return nullptr;
     }
-    /* 0 means "not set". A config file cannot set 0, because the minimum it
-     * can set is INFLIGHT_PER_FILE_MIN. */
     c->input.inflight_per_file = 0;
     c->text_hash               = fnv1a64(text, len);
     c->text_len                = len;
@@ -3012,17 +2698,12 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
 
     binder b = { .c = c, .err = err, .errcap = errcap };
 
-    /* The order matters. The buffer settings are the sinks' defaults, and
-     * the sinks must exist before routes can name them. */
     bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
               bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_security(&b, root) &&
               bind_enrich(&b, root) &&
               bind_control_plane(&b, root) &&
               bind_parse(&b, root) && bind_redact(&b, root) && bind_edit(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root) && enrich_fields_fit_sinks(&b);
-    /* A rule on a namespace label never matches if no namespace is known,
-     * and a filter with such a rule would stay undecided forever. Report the
-     * line now. */
     if (ok && b.asks_namespaces && !(c->enrich.kubernetes && c->enrich.namespaces)) {
         berr(&b, b.asks_namespaces_line,
              "a label of a namespace is asked about, and nothing watches the namespaces: set "
@@ -3030,8 +2711,6 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
              "list and watch namespaces)");
         ok = false;
     }
-    /* termination_records needs the pods, because the reason a container
-     * instance ended comes from its pod's status. */
     if (ok && c->input.termination_records && !c->enrich.kubernetes) {
         yaml_node *in = yaml_map_get(root, "input");
         yaml_node *tr = in ? yaml_map_get(in, "termination_records") : nullptr;
@@ -3039,8 +2718,6 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
              "input.termination_records needs the pods, and enrich.kubernetes.enabled is false");
         ok = false;
     }
-    /* enrich.fields also needs the pods, because a pod's fields are read
-     * from its labels and annotations. */
     if (ok && c->enrich.field_count && !c->enrich.kubernetes) {
         yaml_node *en = yaml_map_get(root, "enrich");
         yaml_node *f  = en ? yaml_map_get(en, "fields") : nullptr;
@@ -3052,15 +2729,9 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         berr(&b, 0, "out of memory reading enrich");
         ok = false;
     }
-    /* JSON parsing covers the whole length of a line. A smaller limit would
-     * send a long JSON line as a plain message without fields, and without
-     * any sign of the reason. */
     if (ok) {
         c->json.max_line_bytes = c->input.max_line_bytes;
-        /* The key lists are final from here on. */
         parse_config_index(&c->json);
-        /* If the config file does not set inflight_per_file, derive it from
-         * the sinks. */
         c->input.inflight_from_sinks = !c->input.inflight_per_file;
         if (c->input.inflight_from_sinks)
             c->input.inflight_per_file = inflight_from_sinks(c);
@@ -3190,8 +2861,6 @@ config *config_hold(config *c)
     return c;
 }
 
-/* A sink name must be a plain word, because the pod annotation separates
- * names with commas or spaces, and reads "none" as no sink. */
 bool config_sink_name_ok(const char *name, size_t len)
 {
     if (len == 0 || len >= CONFIG_NAME_MAX || (len == 4 && memcmp(name, "none", 4) == 0))
@@ -3214,11 +2883,6 @@ int config_sink_index(const config *c, const char *name)
     return -1;
 }
 
-/* ---------------------------------------------------------------- overlay --
- *
- * See config.h. The document is parsed into its own `config`, which uses only
- * the arena, the sink names and the route table. This way bind_route_list()
- * checks an override with the same code as the file. */
 struct config_overlay {
     config  *shim;
     char    *text;
@@ -3266,9 +2930,6 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
     o->text[len] = '\0';
     o->len       = len;
 
-    /* Copy the sink names instead of pointing to them, because an overlay
-     * outlives the config it was parsed against, and a reload frees that
-     * config. */
     for (uint32_t i = 0; i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
         o->shim->sinks[i].name = arena_strdup(&o->shim->arena, base->sinks[i].name);
         if (!o->shim->sinks[i].name) {
@@ -3280,7 +2941,6 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
         o->shim->sink_count++;
     }
 
-    /* An empty document is valid and means no overrides. */
     if (all_space(text, len))
         return o;
 
@@ -3303,8 +2963,6 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
         return nullptr;
     }
 
-    /* A likely mistake is a block pasted from the agent's ConfigMap. Name the
-     * expected key instead of reporting "unknown setting". */
     if (yaml_map_get(root, "routes")) {
         if (errcap)
             snprintf(err, errcap,
@@ -3385,14 +3043,6 @@ uint32_t config_overlay_rule_count(const config_overlay *o)
     return o ? o->rule_count : 0;
 }
 
-/* -------------------------------------------------------------- logconfig --
- *
- * See config.h. The structure is like the overlay's: a shim config with the
- * arena, sink names, route table and edit table. It adds the collect,
- * multiline and text lists. A route without a priority, or an unknown
- * version, is an error. */
-/* How many left-out resources a document describes by name. The count of
- * left-out resources goes on past this number. */
 static constexpr uint32_t LC_LEFT_OUT_NAMED = 16;
 
 struct config_logconfig {
@@ -3403,13 +3053,9 @@ struct config_logconfig {
     uint32_t            multiline_count;
     text_override      *text;
     uint32_t            text_count;
-    /* The edit rules are in the shim's edit table, each with its origin. */
     char               *doc;
     size_t              doc_len;
     uint32_t            rule_count;
-    /* The number of resources left out, and the first LC_LEFT_OUT_NAMED of
-     * them in the form that config_logconfig_left_out() returns. See
-     * leave_out(). */
     uint32_t            left_out;
     const char         *left_out_origin[LC_LEFT_OUT_NAMED];
     const char         *left_out_sink[LC_LEFT_OUT_NAMED];
@@ -3495,9 +3141,6 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
         snprintf(sub, sizeof(sub), "%s.match", path);
         if (!bind_match(b, item, "match", sub, &ov[i].match))
             return false;
-        /* These rules may test labels, not only the path. Unlike the
-         * ConfigMap's rules, the pipeline resolves them against pod metadata,
-         * and delays a file until its metadata arrives. */
         if (!require_file_scoped(b, &ov[i].match, item, sub))
             return false;
         if (!yaml_map_get(item, "mode")) {
@@ -3517,12 +3160,6 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
-/* Binds the edit section: rules in the format of the ConfigMap's `edit:`,
- * each with its origin. Checks that depend on the agent's config, such as the
- * number of added fields or the length of a set value, are done in
- * leave_out(), because the control plane checks its own output without an
- * agent config. Removing or renaming a severity, time or message key is not
- * an error here. It just finds nothing. */
 static bool bind_lc_edit(binder *b, yaml_node *n, config_logconfig *d)
 {
     if (!want_kind(b, n, YAML_SEQ, "edit"))
@@ -3604,8 +3241,6 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
-/* Returns the resource that a LogConfig list entry was compiled from, or
- * nullptr. */
 static const char *lc_origin(yaml_node *item)
 {
     const char *s = nullptr;
@@ -3613,8 +3248,6 @@ static const char *lc_origin(yaml_node *item)
     return o && yaml_as_string(o, &s) ? s : nullptr;
 }
 
-/* Returns the first sink named by a route entry that `base` does not have, or
- * nullptr. */
 static const char *lc_foreign_sink(const config *base, yaml_node *item)
 {
     yaml_node *sinks = item && item->kind == YAML_MAP ? yaml_map_get(item, "sinks") : nullptr;
@@ -3626,7 +3259,6 @@ static const char *lc_foreign_sink(const config *base, yaml_node *item)
     return nullptr;
 }
 
-/* Returns entry i of a section, or nullptr. */
 static yaml_node *lc_item(yaml_node *seq, uint32_t i)
 {
     return seq && seq->kind == YAML_SEQ && i < seq->u.seq.count ? seq->u.seq.items[i] : nullptr;
@@ -3640,12 +3272,6 @@ static bool lc_gone(const char *const *gone, uint32_t n, const char *origin)
     return false;
 }
 
-/* Returns true if the edit rules of `t` that are marked in `in` fit a record,
- * after the ConfigMap's rules and next to the fields that `base` lets a line
- * have. `all` holds the ConfigMap's `mine` rules and has room for the rest.
- * The rules fit if they add no more fields than there is room for, as
- * bind_edit() checks, and if no set value is longer than
- * parse.json.max_field_bytes. */
 static bool lc_edit_fits(const config *base, edit_rule *all, uint32_t mine, const edit_table *t,
                          const uint8_t *in)
 {
@@ -3665,11 +3291,6 @@ static bool lc_edit_fits(const config *base, edit_rule *all, uint32_t mine, cons
     return base->json.max_fields + trial.adds <= PARSE_MAX_FIELDS;
 }
 
-/* Adds to `gone` the resources whose edit rules do not fit a record, and
- * marks in `alone` the rules without an origin that do not fit. It goes in
- * rule order and takes all of a resource's rules together. A resource is
- * kept if it fits together with the rules kept before it. Returns false only
- * when out of memory. */
 static bool lc_edit_crowded(const config *base, config_logconfig *d, const char **gone,
                             uint32_t *ngone, uint8_t *alone)
 {
@@ -3685,8 +3306,6 @@ static bool lc_edit_crowded(const config *base, config_logconfig *d, const char 
     if (mine)
         memcpy(all, base->edit.rules, (size_t)mine * sizeof(*all));
 
-    /* Try all of them at once first. If they all fit, no further checks are
-     * needed. */
     for (uint32_t i = 0; i < t->count; i++)
         in[i] = !lc_gone(gone, *ngone, t->rules[i].origin);
     if (!lc_edit_fits(base, all, mine, t, in)) {
@@ -3694,7 +3313,7 @@ static bool lc_edit_crowded(const config *base, config_logconfig *d, const char 
         for (uint32_t i = 0; i < t->count; i++) {
             const char *o = t->rules[i].origin;
             if (in[i] || lc_gone(gone, *ngone, o))
-                continue; /* already decided with its resource */
+                continue;
             for (uint32_t j = i; j < t->count; j++)
                 if (j == i || (o && t->rules[j].origin && strcmp(t->rules[j].origin, o) == 0))
                     in[j] = 2;
@@ -3720,16 +3339,6 @@ static bool lc_edit_crowded(const config *base, config_logconfig *d, const char 
     return true;
 }
 
-/* Leaves out a resource, with all its rules in every section, when its
- * routes name a sink that this agent does not have, or when its edit rules
- * do not fit a record after the ConfigMap's rules and those of earlier
- * resources (lc_edit_fits()). The rest of the document applies. Rejecting
- * the whole document would let one team's typo block changes to every
- * team's LogConfigs. A rule without an origin is left out by itself.
- *
- * This function runs on a document that is already fully bound. Entry i of
- * each section is rule i of what was bound. Returns false only when out of
- * memory. */
 static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
 {
     yaml_node  *routes = yaml_map_get(root, "routes");
@@ -3796,8 +3405,6 @@ static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
         const char *o = et->rules[i].origin;
         if (o ? lc_gone(gone, ngone, o) : alone[i])
             continue;
-        /* Skip the copy when the rule is already in place. A rule is large,
-         * and the copy is a memcpy(). */
         if (keep != i)
             et->rules[keep] = et->rules[i];
         keep++;
@@ -3833,13 +3440,11 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     }
     arena_init(&d->shim->arena, 8u * 1024u);
     d->shim->generation = next_generation();
-    /* leave_out() checks the agent's limit on the length of a set value. */
     d->shim->json.max_field_bytes = SIZE_MAX;
     memcpy(d->doc, text, len);
     d->doc[len] = '\0';
     d->doc_len  = len;
 
-    /* Copy the sink names, as the overlay does. */
     for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
         d->shim->sinks[i].name = arena_strdup(&d->shim->arena, base->sinks[i].name);
         if (!d->shim->sinks[i].name) {
@@ -3851,8 +3456,6 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         d->shim->sink_count++;
     }
 
-    /* An empty document means there are no LogConfigs. The control plane
-     * pushes one when the last resource is deleted. */
     if (all_space(text, len))
         return d;
 
@@ -3875,13 +3478,8 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         return nullptr;
     }
 
-    /* leave_out() checks the sink names, and whether the edit rules fit a
-     * record, after the whole document is bound. */
     binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = true };
 
-    /* Reject the whole document if the version is not 1. A new version means
-     * that the meaning changed, and applying only the parts this parser
-     * supports would apply a policy that nobody wrote. */
     yaml_node  *v = yaml_map_get(root, "version");
     const char *vs;
     if (!v || !yaml_as_string(v, &vs)) {
@@ -4021,8 +3619,6 @@ text_mode config_text_for(const config *c, const pod_identity *id)
     return c->text.dflt;
 }
 
-/* A rule that cannot be decided yet counts as not matching, so the choice of
- * parser is never delayed until pod metadata arrives. */
 text_mode config_text_for_meta(const config *c, const pod_identity *id, const pod_meta *meta)
 {
     for (uint32_t i = 0; i < c->text.rule_count; i++) {
@@ -4032,9 +3628,6 @@ text_mode config_text_for_meta(const config *c, const pod_identity *id, const po
     return c->text.dflt;
 }
 
-/* Never returns the ConfigMap's default, because `auto` exists to replace
- * it. The first matching rule decides. If its mode is auto, this function
- * returns false. */
 bool config_text_rule_for_meta(const config *c, const pod_identity *id, const pod_meta *meta,
                                text_mode *out)
 {
@@ -4078,8 +3671,6 @@ const multiline_rule *config_multiline_for(const config *c, const pod_identity *
     return &c->multiline.dflt;
 }
 
-/* Works like config_text_rule_for_meta(). It uses the rules only, never the
- * default, and returns nullptr if the first matching rule's mode is auto. */
 const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id)
 {
     for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
@@ -4101,8 +3692,6 @@ const redact_rule *config_redact_for(const config *c, const pod_identity *id)
     return &c->redact.dflt;
 }
 
-/* --------------------------------------------------------------- reload -- */
-
 static bool differs(const char *a, const char *b)
 {
     if (a == b)
@@ -4123,8 +3712,6 @@ static bool label_fields_differ(const sink_config *a, const sink_config *b)
     return false;
 }
 
-/* A different order counts as a difference. Reordered pairs at worst replace
- * a sink without need, so the pairs are not sorted. */
 static bool kv_map_differs(const sink_kv *a, uint32_t an, const sink_kv *b, uint32_t bn)
 {
     if (an != bn)
@@ -4152,29 +3739,17 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { differs(cur->input.pods_dir, next->input.pods_dir), "input.pods_dir" },
         { differs(cur->checkpoint.path, next->checkpoint.path), "checkpoint.path" },
         { differs(cur->telemetry.listen, next->telemetry.listen), "telemetry.listen" },
-        /* The counter is opened once, and the metric exists only if that
-         * worked. Enabling it later would leave a series that nothing
-         * writes. */
         { cur->telemetry.instructions != next->telemetry.instructions,
           "telemetry.instructions" },
-        /* Applied once at startup and never undone. */
         { cur->security.landlock != next->security.landlock, "security.landlock" },
         { cur->security.seccomp != next->security.seccomp, "security.seccomp" },
         { cur->input.read_chunk != next->input.read_chunk, "input.read_chunk" },
         { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
         { cur->input.max_record_bytes != next->input.max_record_bytes,
           "input.max_record_bytes" },
-        /* The watcher's accept and routes-nowhere callbacks are set at
-         * startup, and watcher_reconfigure() changes neither. */
         { cur->input.skip_unrouted != next->input.skip_unrouted, "input.skip_unrouted" },
-        /* Sinks copy this value when they are created, and the parser reads
-         * the current value. The two must agree, so a change needs a
-         * restart. */
         { cur->json.lift_nulls != next->json.lift_nulls, "parse.json.lift_nulls" },
 
-        /* The apiserver watch is built once from these settings. There is no
-         * k8s_reconfigure(). enrich.sink_annotation, workload, fields and
-         * workload_metrics are not listed, because a reload applies them. */
         { cur->enrich.kubernetes != next->enrich.kubernetes, "enrich.kubernetes.enabled" },
         { cur->enrich.namespaces != next->enrich.namespaces, "enrich.kubernetes.namespaces" },
         { differs(cur->enrich.endpoint, next->enrich.endpoint), "enrich.kubernetes.endpoint" },
@@ -4188,14 +3763,9 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "enrich.kubernetes.startup_grace" },
         { cur->enrich.max_labels_per_pod != next->enrich.max_labels_per_pod,
           "enrich.kubernetes.max_labels_per_pod" },
-        /* Compare the effective value, so that writing out the default is
-         * not a change. Only an agent reloads, so the agent's default is
-         * used. */
         { config_max_pods(cur, false) != config_max_pods(next, false),
           "enrich.kubernetes.max_pods" },
 
-        /* The same applies here. The client copies these settings when it
-         * is built at startup. */
         { cur->enrich.source != next->enrich.source, "enrich.kubernetes.source" },
         { differs(cur->enrich.control_plane.endpoint, next->enrich.control_plane.endpoint),
           "enrich.kubernetes.control_plane.endpoint" },
@@ -4206,7 +3776,6 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { cur->enrich.control_plane.reconnect_max_ms != next->enrich.control_plane.reconnect_max_ms,
           "enrich.kubernetes.control_plane.reconnect_max" },
 
-        /* The control plane builds all of this once, at startup. */
         { differs(cur->control_plane.listen, next->control_plane.listen),
           "control_plane.listen" },
         { cur->control_plane.max_subscribers != next->control_plane.max_subscribers,
@@ -4252,11 +3821,6 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
     return true;
 }
 
-/* A sink's open file or connection, its current batch and its batch-sized
- * arrays are never rebuilt while a batch is in flight. So a changed sink is
- * replaced, and the old sink first delivers the records it holds.
- * config_sink_same() must compare every setting, or a change would be
- * accepted but not applied. */
 #if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(sink_config) == 824,
               "a sink_config field was added or resized: compare it in config_sink_same, "
@@ -4283,12 +3847,9 @@ bool config_sink_same(const sink_config *a, const sink_config *b, const char **w
         { differs(a->index, b->index), "index" },
         { differs(a->pipeline, b->pipeline), "pipeline" },
         { differs(a->username, b->username), "username" },
-        /* Compare the path, not the contents. A rotated Secret keeps its
-         * file name, and the sink reads it again on the next rejection. */
         { differs(a->password_file, b->password_file), "password_file" },
         { differs(a->api_key_file, b->api_key_file), "api_key_file" },
         { a->document_ids != b->document_ids, "document_ids" },
-        /* Compare the path, not the contents, as for password_file. */
         { differs(a->header_file, b->header_file), "header_file" },
         { kv_map_differs(a->headers, a->header_count, b->headers, b->header_count),
           "headers" },
@@ -4301,15 +3862,10 @@ bool config_sink_same(const sink_config *a, const sink_config *b, const char **w
         { a->body_mode != b->body_mode, "body" },
         { a->compression != b->compression, "compression" },
         { a->insecure != b->insecure, "insecure" },
-        /* The transport decides which client the sink was built with, and
-         * a sink is never rebuilt while a batch is in flight. */
         { a->grpc != b->grpc, "transport" },
         { a->structured_metadata != b->structured_metadata, "structured_metadata" },
         { a->labels != b->labels, "labels" },
         { label_fields_differ(a, b), "label_fields" },
-        /* Compare the batch before the queue. A queue size that is not set
-         * follows the batch size, so this order makes the reload report the
-         * batch as the change. */
         { a->batch_entries != b->batch_entries, "batch_entries" },
         { a->batch_bytes != b->batch_bytes, "batch_bytes" },
         { a->queue_records != b->queue_records, "queue_records" },
@@ -4319,8 +3875,6 @@ bool config_sink_same(const sink_config *a, const sink_config *b, const char **w
         { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
         { a->timeout_ms != b->timeout_ms, "timeout" },
         { a->idle_timeout_ms != b->idle_timeout_ms, "idle_timeout" },
-        /* config_reload_ok() already rejects a change. It is compared here
-         * so that every field is compared. */
         { a->lift_nulls != b->lift_nulls, "parse.json.lift_nulls" },
     };
     for (size_t k = 0; k < _Countof(settings); k++) {

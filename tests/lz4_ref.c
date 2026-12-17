@@ -1,12 +1,3 @@
-/* A deliberately plain LZ4 frame decoder, for checking src/lz4.c.
- *
- * Written from the format descriptions (lz4_Frame_format.md,
- * lz4_Block_format.md), not from the encoder: a byte at a time, every length
- * and offset checked before it is used, and every rule a strict decoder holds
- * a block to enforced -- the last five bytes literals, no match starting in
- * the last twelve -- so that an encoder breaking one of them fails here and
- * not first in somebody's collector. Speed is not a goal.
- */
 #include "lz4_ref.h"
 
 #include <string.h>
@@ -59,16 +50,12 @@ uint32_t lz4_ref_xxh32(const void *data, size_t n)
     return h;
 }
 
-/* One block, appended to out; `from` is where the block's output begins, and
- * `reach` the first byte a match may name: `from` itself for an independent
- * block, the frame's first byte for a linked one, whose matches may name what
- * the blocks before it decoded to. */
 static bool block(const unsigned char *p, size_t n, buf *out, size_t from, size_t reach)
 {
     size_t i = 0;
     for (;;) {
         if (i >= n)
-            return false; /* a block ends with a sequence of literals, not with nothing */
+            return false;
         unsigned token = p[i++];
         size_t   lit   = token >> 4;
         if (lit == 15) {
@@ -86,8 +73,6 @@ static bool block(const unsigned char *p, size_t n, buf *out, size_t from, size_
             return false;
         i += lit;
         if (i == n) {
-            /* The last sequence: only literals, and at least five of them --
-             * unless the whole block is shorter than that. */
             size_t produced = out->len - from;
             return lit >= 5 || produced == lit;
         }
@@ -108,10 +93,6 @@ static bool block(const unsigned char *p, size_t n, buf *out, size_t from, size_
         match += 4;
         if (offset == 0 || offset > out->len - reach)
             return false;
-        /* No match may start in the block's last twelve bytes, nor end in its
-         * last five: what is left of the input says where that is, and the
-         * block's own output is all of it once decoded, so it is checked once
-         * the block is done -- here only that a match ends before the end. */
         for (size_t k = 0; k < match; k++) {
             char c = out->p[out->len - offset];
             if (buf_putc(out, c) != 0)
@@ -120,8 +101,6 @@ static bool block(const unsigned char *p, size_t n, buf *out, size_t from, size_
     }
 }
 
-/* Whether every match of the decoded block kept to the end-of-block rules:
- * re-walked over the compressed bytes, now that the block's length is known. */
 static bool ends_by_the_rules(const unsigned char *p, size_t n, size_t total)
 {
     size_t i = 0, at = 0;
@@ -164,20 +143,20 @@ bool lz4_ref_uncompress(const char *in, size_t n, buf *out)
         return false;
     unsigned flg = p[4], bd = p[5];
     if ((flg >> 6) != 1 || (flg & 0x02) || (bd & 0x8f))
-        return false; /* version 01; the reserved bits are zero */
+        return false;
     unsigned bmax_code = (bd >> 4) & 7;
     if (bmax_code < 4)
         return false;
-    size_t block_max = (size_t)1 << (2 * bmax_code + 8); /* 4: 64 KB ... 7: 4 MB */
+    size_t block_max = (size_t)1 << (2 * bmax_code + 8);
     bool   indep = flg & 0x20;
     bool   bchk = flg & 0x10, csize = flg & 0x08, cchk = flg & 0x04, dict = flg & 0x01;
     size_t hdr  = 6 + (csize ? 8 : 0) + (dict ? 4 : 0);
     if (n < hdr + 1)
         return false;
     if (((lz4_ref_xxh32(p + 4, hdr - 4) >> 8) & 0xff) != p[hdr])
-        return false; /* the descriptor's checksum */
+        return false;
     if (dict)
-        return false; /* no dictionary is ever named here */
+        return false;
     size_t i = hdr + 1;
 
     for (;;) {
@@ -186,7 +165,7 @@ bool lz4_ref_uncompress(const char *in, size_t n, buf *out)
         uint32_t size = rd32(p + i);
         i += 4;
         if (size == 0)
-            break; /* the end mark */
+            break;
         bool   stored = size & 0x80000000u;
         size_t len    = size & 0x7fffffffu;
         if (len > block_max || n - i < len + (bchk ? 4 : 0))
@@ -217,5 +196,5 @@ bool lz4_ref_uncompress(const char *in, size_t n, buf *out)
         if (want != out->len)
             return false;
     }
-    return i == n; /* one frame, and nothing after it */
+    return i == n;
 }

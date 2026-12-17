@@ -1,23 +1,6 @@
 #!/bin/sh
-# Runs one agent under valgrind through the changes that allocate and free the
-# most memory.
-#
-#   scripts/devpod.sh run "sh scripts/leakdrill.sh"
-#
-# The unit and integration suites already run under sanitizers. But each agent
-# in them runs for a few seconds with one configuration. This drill looks for
-# leaks that need a sequence of events: a container appears and goes away, a
-# filter rule matches and then does not, a routing rule discards a container
-# and then does not, with a reload between each step. Each step frees a table
-# and builds a new one, and each could leak the old table.
-#
-# The drill checks that the reloads happened before it trusts a clean
-# memcheck report, because a drill that did nothing also leaks nothing. It
-# fails with a clear message when they did not.
 set -e
 
-# valgrind does not start with a very high file descriptor limit, and
-# container images often set one.
 ulimit -n 1024 2>/dev/null || true
 
 BIN=${1:-./build/logagent}
@@ -27,13 +10,13 @@ PORT=${LEAKDRILL_PORT:-19581}
 rm -rf $R
 mkdir -p $R/pods
 
-mk() { # namespace pod uid container -> path of its log
+mk() {
   d=$R/pods/$1_$2_$3/$4
   mkdir -p "$d"
   echo "$d/0.log"
 }
 
-cfg() { # filters routes
+cfg() {
   cat > $R/config.yaml <<YAML
 input:
   pods_dir: $R/pods
@@ -43,9 +26,6 @@ $1
 sinks:
   - { name: out, type: stdout, path: "$R/out.ndjson" }
   - { name: other, type: stdout, path: "$R/other.ndjson" }
-  # A TLS sink pointed at the agent's own telemetry port, which does not
-  # use TLS. The handshake fails, but the TLS library's cryptography is
-  # initialized first, so its memory is checked too.
   - { name: tls, type: loki, url: "https://127.0.0.1:$PORT/loki/api/v1/push" }
 routes:
 $2
@@ -54,7 +34,7 @@ shutdown:
 YAML
 }
 
-feed() { # file count prefix
+feed() {
   i=0
   while [ $i -lt $2 ]; do
     i=$((i + 1))
@@ -77,10 +57,6 @@ valgrind --error-exitcode=99 --leak-check=full --show-leak-kinds=all \
          "$BIN" -c $R/config.yaml -p $R/positions -a 127.0.0.1:$PORT -l info \
          >$R/agent.out 2>$R/agent.err &
 VG=$!
-# Waits until the telemetry endpoint responds. The agent installs its signal
-# handlers before that, and a SIGHUP sent earlier would stop the agent
-# instead of reloading it. How long startup takes under valgrind depends on
-# the machine.
 i=0
 until curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do
   i=$((i + 1))
@@ -92,7 +68,7 @@ until curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do
 done
 sleep 2
 
-step() { # description filters routes
+step() {
   printf '  %s\n' "$1"
   cfg "$2" "$3"
   kill -HUP $VG 2>/dev/null || true
@@ -140,14 +116,10 @@ feed "$D" 20 delta
 sleep 4
 
 kill -TERM $VG 2>/dev/null || true
-# Under set -e, a bare `wait` on a process that exits non-zero would end the
-# script here. valgrind exits non-zero when it finds an error, and that is
-# the case the report below is for.
 rc=0
 wait $VG || rc=$?
 sleep 1
 
-# A clean report means something only if the drill did its work.
 reloads=$(grep -c 'configuration reloaded' $R/agent.err || true)
 delivered=$(cat $R/out.ndjson $R/other.ndjson 2>/dev/null | wc -l | tr -d ' ')
 echo "--- did the work: $reloads reload(s), $delivered record(s) delivered"

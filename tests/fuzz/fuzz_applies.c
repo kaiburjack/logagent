@@ -1,44 +1,11 @@
-/* Checks that match_rule_applies() agrees with match_rule_matches(). The
- * agent relies on this to skip a file without reading it.
- *
- * A rule can be checked in two ways. match_rule_matches() checks one record,
- * and routes every line. match_rule_applies() checks a whole file before any
- * of it has been read, and returns NEVER, MAYBE or ALWAYS. The watcher uses
- * NEVER to decide not to open a file at all.
- *
- * So the two must agree. The important direction is the one that is easy to
- * get wrong. If applies() returns NEVER for a file whose records matches()
- * would accept, the file is never opened and its lines are never collected.
- * The loss is silent, because nothing after that decision sees the lines.
- * The other direction only costs a wasted read.
- *
- *   applies == NEVER   =>  matches() is false for every record of that file
- *   applies == ALWAYS  =>  matches() is true  for every record of that file
- *
- * This target builds a rule, a pod and a record from the input and checks
- * exactly these two rules. The strings come from a small list of globs and
- * values, not from raw bytes, because two random strings never match and a
- * fuzzer that never matches anything explores nothing.
- *
- * The rule's `where` expression is built from a grammar of accessors,
- * operators and values, so that most inputs have one that parses. Some
- * inputs also pass raw bytes to the parser. The expression is the part of
- * the rule that matters most here. Both functions test the fixed conditions
- * the same way, so those cannot disagree. The expression is the only part
- * evaluated against an input that has only the pod. Only
- * expr_is_file_scoped() decides whether that evaluation is valid.
- */
 #include <string.h>
 
 #include "fuzz.h"
 #include "route.h"
 
-/* Globs for the rule. They overlap with VALUES below on purpose, and include
- * globs that match everything and globs that match nothing. */
 static const char *const PATTERNS[] = {
     "prod", "api", "app", "web-1", "*", "a*", "*d", "?", "", "prod-*", "nope",
 };
-/* The actual names and values of the pod. */
 static const char *const VALUES[] = {
     "prod", "api", "app", "web-1", "prod-1", "", "other",
 };
@@ -51,10 +18,6 @@ static const char *pick(const char *const *tab, size_t n, uint8_t b, bool allow_
     return tab[b % n];
 }
 
-/* A pod cache with one label and one annotation, so that a metadata condition
- * has a definite result. `known` separates "the pod has no such label" from
- * "the pod is not in the cache". The two functions must agree in both
- * cases. */
 typedef struct {
     bool        known;
     const char *label_key, *label_val;
@@ -87,11 +50,6 @@ static const char *meta_annotation(void *ud, const pod_identity *id, const char 
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    /* The first 18 bytes build the rule, the pod, the cache and the record.
-     * The rest is the record's message, which a `message:` glob reads. The
-     * record's stream and severity come from other bytes than the rule's.
-     * If they came from the same byte, they could never disagree with the
-     * rule, and a disagreement is what this target looks for. */
     if (size < 18)
         return 0;
 
@@ -124,26 +82,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .where        = nullptr,
     };
 
-    /* Add an expression. It is the part of the NEVER check that is not
-     * trivially true. Both functions test the fixed conditions the same way,
-     * so those cannot disagree. The expression is the only part that
-     * match_rule_check() evaluates against an input with only the pod. Only
-     * expr_is_file_scoped() keeps it from evaluating an expression that needs
-     * more than the pod. If an expression reads a record and is still judged
-     * file-scoped, the file is never opened.
-     *
-     * The expression is built from a grammar, not taken as raw bytes. Random
-     * bytes rarely parse as an expression. A target fed only raw bytes would
-     * spend its whole run in the parser's error paths and never reach the
-     * evaluator under test. It would also need a seed corpus to be useful,
-     * and a fresh checkout has none. Some inputs still go in raw, to fuzz the
-     * parser itself. */
     arena *scratch = fuzz_scratch();
     char   ebuf[128];
     char   etext[192];
 
     if ((data[16] & 0x0cu) == 0) {
-        /* Raw bytes, to fuzz expr_parse itself. */
         size_t elen = size > 18 ? size - 18 : 0;
         if (elen > 96)
             elen = 96;
@@ -177,8 +120,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             m.where = expr_parse(scratch, etext, (size_t)n, ebuf, sizeof(ebuf));
     }
 
-    /* The strings are borrowed. This identity is never freed, as
-     * pod_identity documents for an identity built only for matching. */
     pod_identity id = {
         .namespace_ = (char *)(uintptr_t)pick(VALUES, _Countof(VALUES), data[13], false),
         .pod        = (char *)(uintptr_t)pick(VALUES, _Countof(VALUES), data[14], false),
@@ -201,7 +142,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .ud         = &c,
     };
 
-    /* One lifted field, so a `field:` condition has something to read. */
     const char *fkey = pick(KEYS, _Countof(KEYS), data[9], false);
     const char *fval = pick(VALUES, _Countof(VALUES), data[10], false);
     log_field   field = {
@@ -224,11 +164,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     match_applies ap      = match_rule_applies(&m, &id, &meta);
     bool          matched = match_rule_matches(&m, &in, &meta);
 
-    /* A wrong NEVER loses data, because the watcher does not open a file
-     * that no rule can take a record from. */
     if (ap == APPLIES_NEVER)
         FUZZ_ASSERT(!matched, "a rule that can never match this file's records matched one");
-    /* For ALWAYS, the pipeline picks this rule for every line of the file. */
     if (ap == APPLIES_ALWAYS)
         FUZZ_ASSERT(matched, "a rule that matches every record of this file did not match one");
 

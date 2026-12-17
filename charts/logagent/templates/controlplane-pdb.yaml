@@ -9,8 +9,6 @@ metadata:
     app.kubernetes.io/component: control-plane
 spec:
   minAvailable: {{ .Values.controlPlane.podDisruptionBudget.minAvailable }}
-  # A replica that is not ready (its first list of the cluster has not
-  # completed) protects nothing: let a drain evict it.
   unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:

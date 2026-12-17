@@ -1,7 +1,3 @@
-/* The sandbox: the policy a configuration yields, the seccomp program as the
- * kernel would run it, and both layers in force -- in a child, since neither
- * can be undone.
- */
 #include "sandbox.h"
 
 #include <errno.h>
@@ -32,10 +28,6 @@ static int write_file(const char *path, const char *text)
     return close(fd) == 0 && n == (ssize_t)len ? 0 : -1;
 }
 
-/* ---------------------------------------------------------------- filter -- */
-
-/* struct seccomp_data as the program sees it: int nr at 0, __u32 arch at 4,
- * __u64 instruction_pointer at 8, __u64 args[6] from 16, in native order. */
 typedef struct {
     unsigned char b[64];
 } seccomp_data;
@@ -52,11 +44,8 @@ static seccomp_data sdata(long nr, uint32_t arch, uint64_t arg2)
 
 static constexpr uint32_t RET_ALLOW = 0x7fff0000u;
 static constexpr uint32_t RET_EPERM = 0x00050001u;
-static constexpr uint32_t BAD       = 0xdeadu; /* the program did something unexpected */
+static constexpr uint32_t BAD       = 0xdeadu;
 
-/* The four instructions the program uses, run as the kernel's interpreter
- * runs them: every load in bounds and aligned, every jump forwards and inside
- * the program. */
 static uint32_t run_filter(const sandbox_insn *prog, unsigned n, const seccomp_data *d)
 {
     uint32_t a  = 0;
@@ -108,7 +97,6 @@ static void test_filter_jumps_stay_inside(void)
             CHECK(i + 1u + prog[i].jf < n);
         }
     }
-    /* Too small a buffer is no program, not half of one. */
     CHECK_U64(sandbox_filter(prog, n - 1), 0);
 }
 
@@ -118,13 +106,12 @@ static void test_filter_verdicts(void)
         return;
     const uint32_t process = sandbox_relaxed() ? RET_ALLOW : RET_EPERM;
 
-    /* What the agent does all day. */
     CHECK_U64(verdict(SYS_read, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_openat, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_epoll_pwait, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_connect, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_accept4, 0), RET_ALLOW);
-    CHECK_U64(verdict(SYS_bind, 0), RET_ALLOW); /* musl's resolver binds its UDP socket */
+    CHECK_U64(verdict(SYS_bind, 0), RET_ALLOW);
 
     CHECK_U64(verdict(SYS_execve, 0), process);
     CHECK_U64(verdict(SYS_execveat, 0), process);
@@ -140,8 +127,6 @@ static void test_filter_verdicts(void)
     CHECK_U64(verdict(SYS_keyctl, 0), RET_EPERM);
     CHECK_U64(verdict(SYS_process_vm_readv, 0), RET_EPERM);
 
-    /* socket(2): the protocol decides. The kernel reads an int, so only the
-     * low half of the register counts. */
     CHECK_U64(verdict(SYS_socket, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_socket, IPPROTO_TCP), RET_ALLOW);
     CHECK_U64(verdict(SYS_socket, 262), RET_EPERM);
@@ -158,26 +143,19 @@ static void test_filter_foreign_conventions(void)
     sandbox_insn prog[SANDBOX_FILTER_MAX];
     unsigned     n = sandbox_filter(prog, SANDBOX_FILTER_MAX);
 
-    /* Another architecture's numbering, even for a harmless call. */
-    seccomp_data d = sdata(SYS_read, 0x40000003u /* AUDIT_ARCH_I386 */, 0);
+    seccomp_data d = sdata(SYS_read, 0x40000003u, 0);
     CHECK_U64(run_filter(prog, n, &d), RET_EPERM);
-    d = sdata(SYS_read, 0x40000028u /* AUDIT_ARCH_ARM */, 0);
+    d = sdata(SYS_read, 0x40000028u, 0);
     CHECK_U64(run_filter(prog, n, &d), RET_EPERM);
-    /* And our own, for the same call, is allowed: the refusals above are
-     * the arch's doing. */
     d = sdata(SYS_read, sandbox_audit_arch(), 0);
     CHECK_U64(run_filter(prog, n, &d), RET_ALLOW);
 
 #if defined(__x86_64__)
-    /* The x32 ABI shares the arch value and sets a bit in the number. */
     d = sdata(SYS_read | 0x40000000, sandbox_audit_arch(), 0);
     CHECK_U64(run_filter(prog, n, &d), RET_EPERM);
 #endif
 }
 
-/* ---------------------------------------------------------------- policy -- */
-
-/* The access of the rule for path, or -1 when there is none. */
 static int rule_for(const sandbox_policy *p, const char *path)
 {
     for (unsigned i = 0; i < p->count; i++)
@@ -194,8 +172,6 @@ static unsigned writable_rules(const sandbox_policy *p)
     return n;
 }
 
-/* The CA file is read whichever scheme the url has; a build without TLS
- * refuses an https one. */
 #if LOGAGENT_HAVE_TLS
 #define ES_URL "https://es:9200"
 #else
@@ -242,17 +218,14 @@ static void test_policy_agent(void)
     CHECK_U64((uint64_t)rule_for(&p, "/var/log/pods"), SANDBOX_READ | SANDBOX_LIST);
     CHECK_U64((uint64_t)rule_for(&p, "/var/lib/logagent"),
               SANDBOX_READ | SANDBOX_LIST | SANDBOX_WRITE);
-    /* The one place written to. */
     CHECK_U64(writable_rules(&p), 1);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/logagent"), SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/es-ca"), SANDBOX_READ);
-    /* Two files in one directory are one rule. */
     CHECK_U64((uint64_t)rule_for(&p, "/etc/es-auth"), SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/var/run/secrets/kubernetes.io/serviceaccount"),
               SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/resolv.conf"), SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/hosts"), SANDBOX_READ);
-    /* Never the whole of a parent such as /etc or /. */
     CHECK(rule_for(&p, "/etc") < 0);
     CHECK(rule_for(&p, "/") < 0);
     for (unsigned i = 0; i < p.count; i++)
@@ -285,21 +258,17 @@ static void test_policy_control_plane(void)
 
     CHECK(p.landlock);
     CHECK(!p.seccomp);
-    /* Nothing written, no logs read. */
     CHECK_U64(writable_rules(&p), 0);
     CHECK(rule_for(&p, "/var/log/pods") < 0);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/apiserver"), SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/apiserver-token"), SANDBOX_READ);
     CHECK(rule_for(&p, "/var/run/secrets/kubernetes.io/serviceaccount") < 0);
-    /* The shared secret, read again for each subscription. */
     CHECK_U64((uint64_t)rule_for(&p, "/etc/logagent-cp"), SANDBOX_READ);
 
     sandbox_policy_free(&p);
     config_free(c);
 }
 
-/* An agent subscribed to a control plane reads the shared secret again
- * before each subscription, and asks the apiserver nothing. */
 static void test_policy_agent_of_a_control_plane(void)
 {
     static const char yaml[] = "enrich:\n"
@@ -324,7 +293,6 @@ static void test_policy_agent_of_a_control_plane(void)
     config_free(c);
 }
 
-/* Both layers are fixed for the life of the process. */
 static void test_security_needs_a_restart(void)
 {
     static const char on[]  = "security: { landlock: true, seccomp: true }\n";
@@ -357,19 +325,16 @@ static void test_policy_merges_and_resolves(void)
     CHECK_U64(p.rules[0].access, SANDBOX_READ | SANDBOX_WRITE);
     CHECK(p.rules[0].required);
 
-    /* A file at the root is a rule on the file, not on everything. */
     sandbox_policy_add_file(&p, "/ca.pem");
     CHECK_U64((uint64_t)rule_for(&p, "/ca.pem"), SANDBOX_READ);
     CHECK(rule_for(&p, "/") < 0);
 
-    /* A relative name is the working directory's. */
     char cwd[PATH_MAX], want[PATH_MAX + 8];
     CHECK(getcwd(cwd, sizeof(cwd)) != nullptr);
     snprintf(want, sizeof(want), "%s/conf", cwd);
     sandbox_policy_add_file(&p, "conf/config.yaml");
     CHECK_U64((uint64_t)rule_for(&p, want), SANDBOX_READ);
 
-    /* An empty or absent name is no rule. */
     unsigned before = p.count;
     sandbox_policy_add_file(&p, "");
     sandbox_policy_add_file(&p, nullptr);
@@ -377,10 +342,6 @@ static void test_policy_merges_and_resolves(void)
     sandbox_policy_free(&p);
 }
 
-/* What a reload may add under the policy the agent started with: a file to
- * write in a directory it may write to, or beneath one; a file to read where
- * it may read. Anything else needs a restart, and a reload that needs one is
- * refused rather than left to fail at the first write. */
 static void test_policy_covers(void)
 {
     sandbox_policy p = { 0 };
@@ -390,7 +351,6 @@ static void test_policy_covers(void)
     CHECK(sandbox_policy_covers(&p, "/srv/out/a.ndjson", SANDBOX_WRITE));
     CHECK(sandbox_policy_covers(&p, "/srv/out/deeper/a.ndjson", SANDBOX_WRITE));
     CHECK(!sandbox_policy_covers(&p, "/srv/elsewhere/a.ndjson", SANDBOX_WRITE));
-    /* Beside the directory, not in it; and a name it merely starts with. */
     CHECK(!sandbox_policy_covers(&p, "/srv/out.ndjson", SANDBOX_WRITE));
     CHECK(!sandbox_policy_covers(&p, "/srv/outer/a.ndjson", SANDBOX_WRITE));
 
@@ -398,13 +358,11 @@ static void test_policy_covers(void)
     CHECK(!sandbox_policy_covers(&p, "/srv/secrets/token", SANDBOX_WRITE));
     CHECK(!sandbox_policy_covers(&p, "/etc/token", SANDBOX_READ));
 
-    /* No file is nothing to cover. */
     CHECK(sandbox_policy_covers(&p, "", SANDBOX_WRITE));
     CHECK(sandbox_policy_covers(&p, nullptr, SANDBOX_READ));
     sandbox_policy_free(&p);
 }
 
-/* What a mounted Secret looks like, and a symlink out of its directory. */
 static void test_policy_follows_symlinks_out(void)
 {
     char root[] = "/tmp/logagent-test-sandbox-XXXXXX";
@@ -432,12 +390,10 @@ static void test_policy_follows_symlinks_out(void)
     sandbox_policy p = { 0 };
     snprintf(path, sizeof(path), "%s/mount/token", root);
     sandbox_policy_add_file(&p, path);
-    /* The swap stays beneath the mount: one rule. */
     CHECK_U64(p.count, 1);
     snprintf(target, sizeof(target), "%s/mount", root);
     CHECK_U64((uint64_t)rule_for(&p, target), SANDBOX_READ);
 
-    /* The same, named through a link in a parent, as /var/run is /run. */
     snprintf(target, sizeof(target), "%s/alias", root);
     CHECK(symlink(".", target) == 0);
     snprintf(path, sizeof(path), "%s/alias/mount/token", root);
@@ -460,13 +416,6 @@ static void test_policy_follows_symlinks_out(void)
     CHECK(system(cmd) == 0);
 }
 
-/* A name outside a mounted Secret that is a symlink into it -- a CA bundle
- * where a TLS library looks, leading to the Secret's ca.crt. Where it leads
- * resolves into the writer's timestamped directory, and the rule was put on
- * that: the next update removed it, and the file was refused from then on,
- * TLS to the sink with it, until a restart. The rule is on the mount; and a
- * reload asking whether the file is covered still hears yes after the
- * update. */
 static void test_policy_follows_symlinks_into_a_mount(void)
 {
     char root[] = "/tmp/logagent-test-sandbox-XXXXXX";
@@ -494,7 +443,6 @@ static void test_policy_follows_symlinks_into_a_mount(void)
     snprintf(target, sizeof(target), "%s/mount/..v1", real_root);
     CHECK(rule_for(&p, target) < 0);
 
-    /* The update: a new directory, the link swapped, the old one gone. */
     snprintf(path, sizeof(path), "mkdir -p %s/mount/..v2", root);
     CHECK(system(path) == 0);
     snprintf(path, sizeof(path), "%s/mount/..v2/ca.crt", root);
@@ -507,8 +455,6 @@ static void test_policy_follows_symlinks_into_a_mount(void)
     CHECK(sandbox_policy_covers(&p, link, SANDBOX_READ));
     sandbox_policy_free(&p);
 
-    /* A name at the root that leads elsewhere: a rule where it leads, as
-     * well as on the name. Made only where the root can be written to. */
     char at_root[64];
     snprintf(at_root, sizeof(at_root), "/logagent-test-sandbox-%d.pem", (int)getpid());
     snprintf(target, sizeof(target), "%s/mount/ca.crt", real_root);
@@ -525,10 +471,6 @@ static void test_policy_follows_symlinks_into_a_mount(void)
     CHECK(system(path) == 0);
 }
 
-/* An item with a path of its own in a Secret: kubelet names es/password
- * through es -> ..data/es, and every update replaces what that leads to. A
- * rule on es is a rule on the directory of the moment, gone at the next
- * update; the rule is on the mount. */
 static void test_policy_on_the_mount_for_a_nested_item(void)
 {
     char root[] = "/tmp/logagent-test-sandbox-XXXXXX";
@@ -566,8 +508,6 @@ static void test_policy_on_the_mount_for_a_nested_item(void)
     CHECK(!p.overflow);
     sandbox_policy_free(&p);
 
-    /* A file named in the mount itself, and links that are not the
-     * writer's -- a way up, an alias -- are taken as they are. */
     snprintf(path, sizeof(path), "%s/mount/token", root);
     CHECK(sandbox_lasting_dir(path, got));
     CHECK_STR(got, target);
@@ -589,10 +529,6 @@ static void test_policy_on_the_mount_for_a_nested_item(void)
     CHECK(system(cmd) == 0);
 }
 
-/* ---------------------------------------------------------------- in force -- */
-
-/* What the child found wrong, one line each, read by the parent, and then
- * CHILD_DONE to say it got to the end. */
 static int g_report = -1;
 
 #define CHILD_DONE "-- done --"
@@ -612,7 +548,6 @@ static int g_report = -1;
     (void)!write(g_report, line, (size_t)n);
 }
 
-/* That a call failed, and with the errno a layer gives it. */
 #define REFUSED(call, want)                                                                \
     do {                                                                                   \
         errno = 0;                                                                         \
@@ -631,7 +566,6 @@ static int g_report = -1;
             wrong("%s: %s", #call, strerror(errno));                                       \
     } while (0)
 
-/* ALLOWED for a call that returns a descriptor, which is closed again. */
 #define ALLOWED_FD(call)                                                                   \
     do {                                                                                   \
         errno   = 0;                                                                       \
@@ -653,7 +587,7 @@ static void in_child(const char *root, int held)
     sandbox_policy_add(&pol, ro, SANDBOX_READ | SANDBOX_LIST, true);
     sandbox_policy_add(&pol, rw, SANDBOX_READ | SANDBOX_LIST | SANDBOX_WRITE, true);
     snprintf(p, sizeof(p), "%s/missing", root);
-    sandbox_policy_add(&pol, p, SANDBOX_READ, false); /* skipped, not fatal */
+    sandbox_policy_add(&pol, p, SANDBOX_READ, false);
 
     sandbox_result r;
     char           err[256] = { 0 };
@@ -661,8 +595,6 @@ static void in_child(const char *root, int held)
         wrong("apply: %s", err);
         return;
     }
-    /* What a reload is held to: the rule for the path that was missing was
-     * never made, so a file there is not covered -- whatever the names say. */
     char missing_file[PATH_MAX + 48];
     snprintf(missing_file, sizeof(missing_file), "%s/missing/config.yaml", root);
     char ro_file[PATH_MAX + 48];
@@ -677,7 +609,6 @@ static void in_child(const char *root, int held)
     printf("    in force: %s%s\n", what, sandbox_relaxed() ? " (relaxed: sanitizer build)" : "");
     fflush(stdout);
 
-    /* Open before: still readable, whatever the rules say. */
     char b[8];
     ALLOWED(pread(held, b, sizeof(b), 0));
 
@@ -690,8 +621,6 @@ static void in_child(const char *root, int held)
         snprintf(p, sizeof(p), "%s/new", ro);
         REFUSED(open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600), EACCES);
 
-        /* The checkpoint's dance: a temporary, written, renamed over, and the
-         * directory opened to be synced. */
         snprintf(p, sizeof(p), "%s/positions.tmp", rw);
         snprintf(q, sizeof(q), "%s/positions", rw);
         int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600);
@@ -708,8 +637,6 @@ static void in_child(const char *root, int held)
         snprintf(p, sizeof(p), "%s/link", rw);
         REFUSED(symlink("file", p), EACCES);
 
-        /* The watcher: directories watched, and a file it holds watched by
-         * way of its descriptor. */
         int ifd = inotify_init1(IN_CLOEXEC);
         ALLOWED(inotify_add_watch(ifd, ro, IN_CREATE));
         snprintf(p, sizeof(p), "%s/file", ro);
@@ -742,8 +669,8 @@ static void in_child(const char *root, int held)
             wrong("an ordinary TCP socket: %s", strerror(errno));
         REFUSED(listen(s, 1), EPERM);
         close(s);
-        REFUSED(socket(AF_INET, SOCK_STREAM, 262 /* IPPROTO_MPTCP */), EPERM);
-        REFUSED(syscall(SYS_unshare, 0x10000000 /* CLONE_NEWUSER */), EPERM);
+        REFUSED(socket(AF_INET, SOCK_STREAM, 262), EPERM);
+        REFUSED(syscall(SYS_unshare, 0x10000000), EPERM);
         REFUSED(syscall(SYS_io_uring_setup, 8, nullptr), EPERM);
         if (!sandbox_relaxed()) {
             char *const argv[] = { (char *)"true", nullptr };
@@ -800,10 +727,6 @@ static void test_in_force(void)
         have += (size_t)n;
     said[have] = '\0';
     close(pipefd[0]);
-    /* Whether the child got through is CHILD_DONE, not its exit status: a
-     * tool it runs under may exit it with a status of its own -- valgrind
-     * does, for the parent's heap and descriptors that it inherited and that
-     * _exit leaves as they are. A signal is a crash whatever ran it. */
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid);
     CHECK(WIFEXITED(status));

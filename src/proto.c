@@ -2,11 +2,8 @@
 
 #include <string.h>
 
-/* The wide arms: called only with v >= 0x80 (proto.h inlines the rest). */
 size_t pb_varint_size_wide(uint64_t v)
 {
-    /* 7 bits a byte: with highest set bit k a value takes k / 7 + 1 bytes,
-     * which is (9k + 73) / 64 for k in 0..63, without a loop or a division. */
     unsigned k = 63u - (unsigned)__builtin_clzll(v);
     return (k * 9u + 73u) >> 6;
 }
@@ -22,7 +19,6 @@ size_t pb_varint_put_wide(char *p, uint64_t v)
     return (size_t)(at - p) + 1;
 }
 
-/* Writes v at p, which must have room for pb_varint_size(v) bytes. */
 static void varint_put(char *p, uint64_t v)
 {
     (void)pb_varint_put(p, v);
@@ -50,7 +46,6 @@ int pb_uint64(buf *b, uint32_t field, uint64_t v)
     return pb_varint(b, v);
 }
 
-/* proto3 sign-extends a negative int32/int64 to 64 bits (ten bytes). */
 int pb_int64(buf *b, uint32_t field, int64_t v)
 {
     return pb_uint64(b, field, (uint64_t)v);
@@ -77,8 +72,6 @@ int pb_begin(buf *b, uint32_t field, size_t *marker)
 {
     if (pb_tag(b, field, PB_WIRE_LEN) != 0)
         return -1;
-    /* One byte reserved for the length covers bodies under 128 bytes, which
-     * pb_end() then fills in place without shifting the child. */
     if (buf_reserve(b, 1) != 0)
         return -1;
     *marker = b->len;
@@ -96,7 +89,6 @@ int pb_end(buf *b, size_t marker)
         return 0;
     }
 
-    /* The body outgrew its length byte; only the child (the tail) shifts. */
     if (buf_reserve(b, n - 1) != 0)
         return -1;
     mem_shift_up(b->p + marker + 1, body, n - 1);
@@ -118,13 +110,10 @@ int pb_fixed64(buf *b, uint32_t field, uint64_t v)
 
 int pb_double(buf *b, uint32_t field, double v)
 {
-    /* memcpy: the type pun without an aliasing violation; a register move. */
     uint64_t bits;
     memcpy(&bits, &v, sizeof bits);
     return pb_fixed64(b, field, bits);
 }
-
-/* ------------------------------------------------------------- reading -- */
 
 void pb_read_init(pb_reader *r, const void *data, size_t len)
 {
@@ -140,8 +129,6 @@ static bool read_varint(pb_reader *r, uint64_t *out)
 
     while (r->p < r->end) {
         uint8_t byte = *r->p++;
-        /* Ten bytes is the most a 64-bit value can occupy; the tenth carries
-         * one bit. An eleventh means the encoding is not one. */
         if (shift > 63) {
             r->bad = true;
             return false;
@@ -153,7 +140,6 @@ static bool read_varint(pb_reader *r, uint64_t *out)
         }
         shift += 7;
     }
-    /* Ran off the end mid-varint. */
     r->bad = true;
     return false;
 }
@@ -176,9 +162,6 @@ bool pb_read(pb_reader *r, pb_field *f)
         return false;
 
     memset(f, 0, sizeof *f);
-    /* Field 0 does not exist (zero bytes would read as endless empty fields),
-     * and the format caps numbers at 29 bits. A plain cast would wrap a
-     * larger number onto a small field, such as a status code. */
     uint64_t field = tag >> 3;
     if (field == 0 || field > 536870911u) {
         r->bad = true;
@@ -202,7 +185,6 @@ bool pb_read(pb_reader *r, pb_field *f)
         uint64_t n;
         if (!read_varint(r, &n))
             return false;
-        /* A length is the sender's claim: check it against what is left. */
         if (n > (uint64_t)(r->end - r->p))
             break;
         f->data = r->p;
@@ -219,7 +201,6 @@ bool pb_read(pb_reader *r, pb_field *f)
         return true;
 
     default:
-        /* 3 and 4 are the obsolete group markers; 6 and 7 are unused. */
         break;
     }
 
@@ -242,19 +223,16 @@ int pb_end_big(buf *b, size_t marker)
     size_t n    = pb_varint_size(body);
 
     if (n == 2) {
-        /* 128 through 16383 bytes: written in place, nothing moves. */
         b->p[marker]     = (char)(0x80 | (body & 0x7f));
         b->p[marker + 1] = (char)(body >> 7);
         return 0;
     }
     if (n == 1) {
-        /* Smaller than expected: the child moves back one byte. */
         memmove(b->p + marker + 1, b->p + marker + 2, body);
         b->p[marker] = (char)body;
         b->len -= 1;
         return 0;
     }
-    /* Larger than two bytes can hold; as in pb_end(), only the child moves. */
     if (buf_reserve(b, n - 2) != 0)
         return -1;
     mem_shift_up(b->p + marker + 2, body, n - 2);

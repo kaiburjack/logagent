@@ -1,17 +1,3 @@
-/* What the length prefix costs.
- *
- * pb_begin() reserves one byte for a child's length and pb_end() shifts the
- * whole child forward when it turns out to need two. That is the right trade
- * for the Loki push request, whose inner messages are a label pair and a
- * timestamp -- both comfortably under 128 bytes. A Cloud Logging entry is not:
- * it is a few hundred bytes, and so is the Struct inside it, so both pay a
- * memmove of their own body every time.
- *
- * This measures that against the alternative -- reserving two bytes up front
- * and never shifting -- on a message shaped like the one the sink actually
- * writes. Nothing is changed on the strength of an argument; the number
- * decides.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,8 +17,6 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-/* The fields a lifted JSON line leaves behind, and the message it came from:
- * enough of them, and long enough, that an entry lands where a real one does. */
 static const char *const KEYS[] = { "method",   "path",   "response_code", "duration",
                                     "user_id",  "region", "upstream",      "retries" };
 static const char *const VALS[] = { "GET",
@@ -47,8 +31,6 @@ static const char *const VALS[] = { "GET",
 static const char MSG[] =
     "handled request for /api/v1/items in 37ms upstream items.prod.svc.cluster.local";
 
-/* One entry, the way sink_gcp.c writes it: a Struct payload inside an entry,
- * both of them past the one-byte length. */
 static int entry_one_byte(buf *b)
 {
     size_t e;
@@ -96,8 +78,6 @@ static int entry_one_byte(buf *b)
     return pb_end(b, e);
 }
 
-/* The same message, with the two children that are always large opened with
- * the sized pair. */
 static int entry_two_byte(buf *b)
 {
     size_t e;
@@ -149,7 +129,6 @@ static void run(const char *name, int (*fn)(buf *), size_t *size_out)
 {
     buf b = BUF_INIT;
 
-    /* Once for the size and to warm the allocation. */
     if (fn(&b) != 0) {
         fprintf(stderr, "bench: encode failed\n");
         exit(1);

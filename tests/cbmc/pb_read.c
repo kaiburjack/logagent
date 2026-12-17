@@ -1,18 +1,4 @@
 // cbmc: --unwind 12
-/* One pb_read, for every message of up to MESSAGE_MAX_BYTES bytes -- every
- * sequence of bytes, which is what a server may answer with. It reads
- * nothing outside the message. When it hands a field back, the cursor has
- * moved on by two bytes at least and is still in the message, the field
- * number is one the format has, and a length-delimited value is the bytes
- * that end where the cursor now is. When it declines, the reader says the
- * message was bad, unless there was no message.
- *
- * A walk over a message is this call again and again, each time on what is
- * left: what holds for one call on any bytes holds for every call of the
- * walk, and since each field takes two bytes the walk ends.
- *
- * Twenty bytes hold a tag at its longest, a varint at its longest and one
- * byte longer than that, and a length that claims more than is there. */
 #include <stdlib.h>
 
 #include "proto.c"

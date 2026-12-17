@@ -1,32 +1,3 @@
-# Grafana for the development cluster, with all three datasources set up:
-# Prometheus for the agent's own metrics, and Loki and Elasticsearch for the
-# logs it shipped.
-#
-# Dashboards are provisioned from charts/logagent/files/dashboards/, which is
-# their source of truth. They are in git, they come back with the cluster, and
-# they do not depend on anyone clicking Save. Apply both:
-#
-#   kubectl create configmap grafana-dashboards -n monitoring \
-#       --from-file=charts/logagent/files/dashboards/ --dry-run=client -o yaml | \
-#       kubectl apply --server-side -f -
-#   kubectl apply -f deploy/dev/grafana.yaml
-#
-# The ConfigMap is applied server-side, because the dashboards are too large
-# for the last-applied-configuration annotation that plain `kubectl apply`
-# writes. An object's annotations can hold at most 262144 bytes, so the
-# apiserver refuses the ConfigMap when it is applied the plain way.
-#
-# allowUiUpdates is on, so dashboards can still be edited in the browser.
-# Those edits are stored in Grafana's database, which is on a volume. To keep
-# an edit, export the JSON back into charts/logagent/files/dashboards/.
-#
-#   kubectl apply -f deploy/dev/grafana.yaml
-#   kubectl -n monitoring port-forward svc/grafana 3000:3000
-#   open http://localhost:3000
-#
-# Anonymous access is on, with the Admin role, so dashboards can be built
-# without logging in. This is for development only. Never deploy this manifest
-# anywhere other people can reach it.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -44,10 +15,6 @@ data:
         url: http://prometheus.monitoring:9090
         isDefault: true
         jsonData:
-          # Must match Prometheus's scrape_interval. Grafana uses it as the
-          # minimum for $__rate_interval and for a panel's step. At the
-          # default of 15s, every panel would be smoothed to 15s, however
-          # often the data arrived.
           timeInterval: 5s
       - name: Loki
         uid: loki
@@ -60,15 +27,8 @@ data:
         access: proxy
         url: http://elasticsearch.es-dev:9200
         jsonData:
-          # One datasource for every namespace's index. The sink writes
-          # logs-k8s-<namespace>, and Elastic's built-in template makes each
-          # of those a data stream. A wildcard reads them all as one.
           index: "logs-k8s-*"
           timeField: "@timestamp"
-          # These two settings make Explore show the documents as *logs*, not
-          # as rows of JSON. They name the field that holds the line and the
-          # field that holds the level used for colouring. Both are ECS
-          # names, and the sink sends ECS names so that this works.
           logMessageField: message
           logLevelField: log.level
 ---
@@ -83,8 +43,6 @@ spec:
   ports:
     - {name: http, port: 3000, targetPort: http}
 ---
-# Makes Grafana load dashboards from a directory, so that nobody has to
-# import them by hand.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -145,15 +103,7 @@ spec:
           readinessProbe:
             httpGet: {path: /api/health, port: http}
           resources:
-            # The scheduler reserves this much for Grafana. Rendering can
-            # use more than 1Gi.
             requests: {cpu: "100m", memory: "512Mi"}
-            # No memory limit, on purpose. A limit is a kill switch, not a
-            # budget. The kernel OOM-kills the container as soon as it
-            # passes the limit, with no warning and no chance to shed load.
-            # This machine has headroom, and the scheduler needs only the
-            # request. A process that grows unexpectedly is better watched
-            # than killed.
             limits: {cpu: "2"}
           volumeMounts:
             - {name: datasources, mountPath: /etc/grafana/provisioning/datasources}
@@ -165,22 +115,11 @@ spec:
           configMap: {name: grafana-datasources}
         - name: dashboard-provider
           configMap: {name: grafana-dashboard-provider}
-        # Created from charts/logagent/files/dashboards/ (see the header).
-        # Optional, so that Grafana still starts when the ConfigMap does not
-        # exist.
         - name: dashboards
           configMap: {name: grafana-dashboards, optional: true}
         - name: data
           persistentVolumeClaim: {claimName: grafana-data}
 ---
-# Grafana's data. It survives a new pod and a restart of the node. An emptyDir
-# survives neither, because it belongs to the pod. With an emptyDir, anything
-# that replaces the pod (a node reboot, an image pull, an edit to this file)
-# would start Grafana from nothing and lose everything saved in it.
-#
-# local-path stores the volume under /var/local-path-provisioner on the node.
-# In kind, that is the node container's own filesystem. It survives a restart
-# of the cluster but not `devpod.sh down`, which deletes the node on purpose.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

@@ -1,11 +1,3 @@
-/* test_cpustat.c -- tests for the CPU usage readings of this process.
- *
- * CPU time is always available and never goes backwards. Instruction counts
- * are available only where the machine has performance counters and the
- * sandbox allows reading them. On a virtual machine or in a container that is
- * usually not the case. So the tests check that both outcomes are safe, not
- * that instruction counts are available.
- */
 #include "cpustat.h"
 
 #include <signal.h>
@@ -24,8 +16,6 @@
 #include "suites.h"
 #include "test.h"
 
-/* C23 makes __has_include mandatory. The defined() test is for cppcheck, as
- * in cpustat.c. */
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/perf_event.h>)
 #include <linux/perf_event.h>
@@ -33,8 +23,6 @@
 #endif
 #endif
 
-/* Does enough arithmetic that the counters have something to count, but not
- * so much that the test becomes slow. */
 static uint64_t burn(void)
 {
     uint64_t x = 1;
@@ -49,15 +37,7 @@ static void test_cpu_ms_goes_forwards(void)
     CHECK(burn() != 0);
     uint64_t after = cpustat_cpu_ms();
 
-    /* The value never goes backwards. That is the main rule for a counter,
-     * because Prometheus treats a decrease as a restart. */
     CHECK(after >= before);
-    /* Check that the value moved, because a constant, or the wall clock read
-     * while nothing waits, would also pass the check above. It may not move
-     * at once. A virtual machine's kernel can count the time a processor was
-     * taken away from it as interrupt time, and charge a process nothing for
-     * tens of milliseconds of its work. A clock that has still not moved
-     * after seconds of work never moves. */
     for (int more = 0; more < 2000 && after == before; more++) {
         CHECK(burn() != 0);
         uint64_t now = cpustat_cpu_ms();
@@ -65,18 +45,9 @@ static void test_cpu_ms_goes_forwards(void)
         after = now;
     }
     CHECK(after > before);
-    /* It is process time, not wall time. A few million multiplications cost
-     * some CPU time, and nothing here waits. */
     CHECK(after > 0);
 }
 
-/* Checks the perf_event_attr bytes that the counter is opened with: a
- * hardware event, the 64-byte size of the first version, the instructions
- * event, and the flags inherit, exclude_kernel and exclude_hv. The flags word
- * is checked only on little-endian machines, which put the first bit-field
- * member in the lowest bit. Where the kernel's header is available, the bytes
- * are also compared with the layout that the header gives for the same
- * request. */
 static void test_the_attribute_is_the_kernels(void)
 {
     unsigned char attr[CPUSTAT_PERF_ATTR_SIZE];
@@ -108,28 +79,19 @@ static void test_the_attribute_is_the_kernels(void)
 #endif
 }
 
-/* Checks that without cpustat_init nothing is open, so cpustat_instructions
- * returns false instead of reading a file descriptor it does not have. */
 static void test_instructions_absent_until_asked(void)
 {
     uint64_t v = 0xdeadbeef;
     CHECK(!cpustat_instructions(&v));
-    /* It also leaves the caller's variable unchanged. */
     CHECK_U64(v, 0xdeadbeef);
 }
 
-/* Checks both outcomes of requesting the counter. Usually the kernel refuses
- * it, and that must be safe. The metric is then never defined. If the kernel
- * grants it, that must be safe too, and the count must never go backwards.
- * The outcome depends on the machine, so the test covers both. */
 static void test_instructions_either_way(void)
 {
     cpustat_init(true);
 
     uint64_t a = 0, b = 0;
     if (!cpustat_instructions(&a)) {
-        /* No counter. Every later read also returns false, instead of a
-         * stale or uninitialised value. */
         CHECK(!cpustat_instructions(&b));
         cpustat_free();
         CHECK(!cpustat_instructions(&b));
@@ -139,18 +101,12 @@ static void test_instructions_either_way(void)
     CHECK(burn() != 0);
     CHECK(cpustat_instructions(&b));
     CHECK(b >= a);
-    /* Something was counted. Four million iterations are more than zero
-     * instructions on any machine that has a counter. */
     CHECK(b > 0);
 
-    /* After cpustat_free it returns false, instead of reading a descriptor
-     * that was closed. */
     cpustat_free();
     CHECK(!cpustat_instructions(&b));
 }
 
-/* Checks that the counter is not opened when it is not requested, even if
- * the machine supports it. */
 static void test_instructions_can_be_declined(void)
 {
     cpustat_init(false);
@@ -159,11 +115,6 @@ static void test_instructions_can_be_declined(void)
     cpustat_free();
 }
 
-/* Checks that the kernel's counts of context switches and page faults are
- * read and never go backwards. Each sleep is a voluntary switch, except one
- * that ends before the process leaves the CPU, so a hundred sleeps add well
- * over fifty. Memory touched for the first time causes minor faults, which
- * are served from memory. */
 static void test_switches_and_faults_are_read(void)
 {
     cpustat_usage before, after;
@@ -187,15 +138,10 @@ static void test_switches_and_faults_are_read(void)
     CHECK(cpustat_usage_read(&after));
     CHECK(after.voluntary >= before.voluntary + 50);
     CHECK(after.involuntary >= before.involuntary);
-    /* Eight megabytes are two thousand pages of 4 KiB, or four huge pages of
-     * 2 MiB. Either way that is more than one fault. */
     CHECK(after.minor_faults >= before.minor_faults + 2);
     CHECK(after.major_faults >= before.major_faults);
 }
 
-/* Checks involuntary switches with two processes on one CPU. The scheduler
- * takes each process off the CPU to run the other, which is an involuntary
- * switch. */
 static void test_a_contended_cpu_is_involuntary_switches(void)
 {
 #ifdef __linux__
@@ -214,8 +160,6 @@ static void test_a_contended_cpu_is_involuntary_switches(void)
     fflush(stdout);
     pid_t rival = fork();
     if (rival == 0) {
-        /* The child inherits the CPU affinity. It exits when its parent
-         * dies or after ten seconds, whichever comes first. */
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         time_t until = time(nullptr) + 10;
         while (time(nullptr) < until)
@@ -248,9 +192,6 @@ static void test_a_contended_cpu_is_involuntary_switches(void)
 #endif
 }
 
-/* Checks parsing of cpu.stat as the kernel writes it for a container with a
- * CPU limit, for one without, and for the root cgroup, which has no periods
- * to count. */
 static void test_throttling_is_read_from_cpu_stat(void)
 {
     cpustat_throttle t;
@@ -275,8 +216,6 @@ static void test_throttling_is_read_from_cpu_stat(void)
     CHECK_U64(t.throttled_periods, 0);
     CHECK_U64(t.throttled_ms, 0);
 
-    /* Without these lines the parser returns false and clears the old
-     * values. */
     t = (cpustat_throttle){ 1, 2, 3 };
     CHECK(!cpustat_throttle_parse("usage_usec 5\nuser_usec 3\nsystem_usec 2\n", &t));
     CHECK_U64(t.periods, 0);
@@ -284,14 +223,10 @@ static void test_throttling_is_read_from_cpu_stat(void)
     CHECK_U64(t.throttled_ms, 0);
     CHECK(!cpustat_throttle_parse("", &t));
 
-    /* A key must be a whole word at the start of a line. One key is never
-     * read as a shortened form of another, a key in the middle of a line
-     * does not count, and a key without a number after it is ignored. */
     CHECK(cpustat_throttle_parse("x nr_periods 9\nnr_throttled 5\n", &t));
     CHECK_U64(t.periods, 0);
     CHECK_U64(t.throttled_periods, 5);
     CHECK(!cpustat_throttle_parse("nr_periods \nnr_throttled x\n", &t));
-    /* The last line need not end in a newline. */
     CHECK(cpustat_throttle_parse("nr_periods 7", &t));
     CHECK_U64(t.periods, 7);
 }

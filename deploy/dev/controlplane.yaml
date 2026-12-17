@@ -1,41 +1,10 @@
-# The control plane. It runs one apiserver watch for the whole cluster and
-# streams each node's part of it to the agent on that node.
-#
-#   scripts/devpod.sh run make          # build the binary first
-#   kubectl apply -f deploy/dev/controlplane.yaml
-#
-# The agents in agent.yaml use it through this block in their ConfigMap, and
-# mount the same Secret:
-#
-#   enrich:
-#     kubernetes:
-#       source: control_plane
-#       control_plane:
-#         endpoint: logagent-control-plane.logagent-dev:9551
-#         token_file: /etc/logagent-cp/token
-#
-# When you add this block to a running fleet, roll the new binary to every
-# node *before* you change the ConfigMap. An unknown key is a fatal startup
-# error, not a warning, so an old binary that reads `source:` stops collecting
-# logs.
-#
-# The control plane uses the same image, the same binary and the same config
-# format as the agent. Only the `--control-plane` flag differs. This is on
-# purpose. There is one thing to build and version, and a config mistake fails
-# in both roles, not only in the one nobody is watching.
 ---
-# The control plane's own service account. The security benefit of the
-# control plane is that only its two pods can read every pod in the cluster,
-# instead of an agent on every node. That benefit exists only because the
-# agents' account has no grants (see agent.yaml).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: logagent-control-plane
   namespace: logagent-dev
 ---
-# The only grant in the cluster to read pods: get, list and watch, nothing
-# else. The control plane's account holds it. The agents hold no grants.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -58,10 +27,6 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
-# Overrides are kept in a ConfigMap, because a ConfigMap survives a rolling
-# restart, is the same for both replicas, and can be edited with kubectl. The
-# control plane only reads two ConfigMaps: the overrides, and the DaemonSet's
-# ConfigMap, whose sink names it checks LogConfig resources against.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -87,10 +52,6 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
-# The control plane watches LogConfigs in the whole cluster and writes each
-# resource's verdict to its status. This is a *separate* ClusterRole on
-# purpose, so that the pods grant stays pods-only. Only the control plane can
-# read LogConfigs, and it can write only their status.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -116,23 +77,6 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
-# This file does not contain the overrides ConfigMap, logagent-overrides.
-# Operators create and edit it with kubectl (see docs/config.md). If it does
-# not exist, nothing is overridden. If this file contained it, every
-# `kubectl apply` of this file would replace the saved overrides with an empty
-# document, and every agent would drop its overrides within five seconds.
-
-# The shared token. Each agent sends it, and the control plane checks it.
-#
-# This is a development value stored in git. That is fine for a kind cluster,
-# but a real cluster should generate the token, keep it in a secret manager,
-# and deliver it here the way the cluster delivers its other secrets.
-#
-# A subscriber can only read. So someone with the token learns one node's pods
-# and the rules sent to it, but can change nothing. The stream also carries
-# the overrides and LogConfig rules, which decide whether logs ship at all. A
-# real cluster should therefore replace the shared token with a TokenReview
-# against the apiserver, so that each agent proves its own identity.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -149,106 +93,21 @@ metadata:
   namespace: logagent-dev
 data:
   config.yaml: |
-    # In control-plane mode only enrich, control_plane and telemetry are used.
-    # Sinks and routes are ignored, because the control plane never opens a
-    # log file. They are still parsed and validated. With one config format for
-    # both roles, a typo fails here too, not only on the node nobody checked.
     enrich:
       kubernetes:
         enabled: true
-        # No `source:` here. A control plane watches the apiserver. It cannot
-        # subscribe to another control plane, and `source: control_plane` in
-        # this mode is a startup error.
-        #
-        # The list covers the whole cluster, so it is paged. Each request
-        # returns a hundred pods, and the list follows the continue token to
-        # the end.
         resync: 10m
-        # For the whole cluster, not per node. This limits memory as well as
-        # capacity. Each pod costs an entry plus up to three 4 KB blobs for
-        # labels, annotations and container names: 12.6 KB at most, and about
-        # 800 bytes in practice. 500 pods limit the cache to 6.3 MB. This
-        # cluster has about fifty pods.
-        #
-        # A real cluster sets this above its pod count, with room to grow, and
-        # adds 12.6 KB to the memory request for each pod it allows.
         max_pods: 500
 
     control_plane:
       listen: 0.0.0.0:9551
-      # One slot per agent, plus spare slots. This limits memory as well as
-      # capacity, because an unresponsive fleet can cost max_subscribers x
-      # subscriber_buffer. This cluster has six nodes. Eight slots leave room
-      # for old and new agents to overlap during a rollout, and cost at most
-      # 4 MB.
-      #
-      # A real cluster sets this to its node count plus room for a rollout,
-      # and redoes the memory arithmetic at the bottom of this file. 400 nodes
-      # with the buffer below need 200 MB. Raise the memory request for that,
-      # and do not shrink the buffer. A buffer too small for a snapshot drops
-      # its subscriber.
       max_subscribers: 8
-      # The control plane sends a keepalive to every subscriber at this
-      # interval. It resets the agent's idle deadline, because a node whose
-      # pods do not change gets no other traffic. A failed keepalive write also
-      # detects a peer that went away without closing the connection.
       keepalive: 20s
-      # Per subscriber. A subscriber with more pending data than this is
-      # dropped instead of queued for. It reconnects and gets a fresh
-      # snapshot, which has a bounded size. Buffering for a peer that has
-      # stopped reading would have no bound.
-      #
-      # This limits the data that has *not* drained, not the data sent. Each
-      # write goes to the socket at once, and only the part the kernel does not
-      # accept is kept. So the buffer does not need to hold a node's whole
-      # slice. For example, sixty pods and 130 KB of frames pass through a
-      # 64 KB buffer without using it. Do not size it by the largest node's
-      # slice.
-      #
-      # 512 KB is four times what this cluster's largest node needs for a
-      # snapshot, and eight of them are the 4 MB in the budget below. Do not go
-      # much lower either. If a snapshot does not fit, the subscriber is
-      # dropped on every reconnect, for ever.
       subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
-      # Off (0), because a liveness restart does not fix the fault this
-      # setting was written for.
-      #
-      # In that fault the control plane could not open new connections to the
-      # apiserver, while its existing connections kept working. A capture on
-      # the node, with the control plane stale for fourteen minutes:
-      #
-      #   pod eth0 tx     == host veth rx exactly (every packet leaves)
-      #   conntrack       SYN_RECV, DNAT and masquerade both applied
-      #   node eth0       10.89.0.4:39618 > 10.89.0.7:6443  [S]
-      #                   10.89.0.7:6443 > 10.89.0.4:39618  [S.]   <- SYN-ACK
-      #                   10.89.0.4:39618 > 10.89.0.7:6443  [S]    <- resent SYN
-      #
-      # The apiserver's SYN-ACK reached the node but never the pod. conntrack
-      # stayed in SYN_RECV, and the client kept resending its SYN. The cause
-      # was kindnet's enforcement of the control plane's ingress-only
-      # NetworkPolicy, which drops the replies to connections the pod opens.
-      # This cluster does not apply that policy, and
-      # deploy/dev/controlplane-networkpolicy.yaml explains why.
-      #
-      # A liveness probe cannot fix a fault like this. It restarts the
-      # container in the same sandbox, with the same address, so the next
-      # connection fails the same way. This was measured with an injected
-      # network partition: ip=10.244.3.25 before and after the restart, and
-      # the new process still could not list.
-      #
-      # A restart also makes things worse. A control plane that has already
-      # synced serves its stale cache and stays in the Service endpoints. A
-      # restarted one cannot pass /readyz without a first list, so it leaves
-      # the endpoints entirely. Stale data is the better of the two.
-      #
-      # logagent_k8s_stale_seconds shows the problem. Fixing it is an
-      # operator's job, not a probe's.
       restart_when_stale: 0
 
-      # The DaemonSet's configuration. The control plane refuses LogConfig
-      # resources that name a sink this configuration does not define.
       agent_config:
         configmap: logagent
         key: config.yaml
@@ -257,21 +116,12 @@ data:
       overrides:
         configmap: logagent-overrides
         key: overrides.yaml
-        # Polled, not watched, because it is one object that rarely changes.
-        # Edit it with kubectl. Both replicas read the change within one poll.
         poll: 5s
 
     telemetry:
       listen: 0.0.0.0:9550
       log_level: info
 ---
-# ClusterIP, not headless, on purpose.
-#
-# The agent's resolver (src/conn.c) caches a name's addresses for a minute,
-# and connects to the address it last connected to first. With a headless
-# Service, each agent would keep using the same control-plane pod, so the
-# agents would not spread across the replicas. A ClusterIP lets kube-proxy
-# pick a pod for each connection.
 apiVersion: v1
 kind: Service
 metadata:
@@ -291,15 +141,6 @@ metadata:
   name: logagent-control-plane
   namespace: logagent-dev
 spec:
-  # Two replicas, so that a rolling restart never leaves the agents without a
-  # source. They do not coordinate, and they do not need to. The fan-out is
-  # read-only, so there is no leader to elect. The two replicas are at
-  # slightly different points in the apiserver's stream. So every entry
-  # carries the resourceVersion it was built from, and an agent refuses an
-  # update older than the one it has. Otherwise a reconnect to the replica
-  # that is further behind could move a label back to an older value. A label
-  # that matches an exclude rule stops the agent from reading that file for
-  # good.
   replicas: 2
   strategy:
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
@@ -314,25 +155,15 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9550"
         prometheus.io/path: /metrics
-        # No Istio sidecar. It would put an Envoy in front of a long-lived
-        # streaming connection for no benefit, and add one more container
-        # writing logs nobody needs.
         sidecar.istio.io/inject: "false"
     spec:
       serviceAccountName: logagent-control-plane
-      # Nothing here needs the host or root. The control plane watches the
-      # apiserver and serves two ports. fsGroup lets the non-root user read
-      # its projected service-account token, which the kubelet writes with
-      # mode 0600.
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
-      # Prefers to put the two replicas on different nodes, because two
-      # replicas on one node fail together. It is a preference, not a rule,
-      # so both replicas still start when only one node has room.
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -343,7 +174,6 @@ spec:
                   matchLabels: {app: logagent-control-plane}
       containers:
         - name: logagent
-          # Used only for its libc. See deploy/dev/agent.yaml.
           image: gcr.io/distroless/base-nossl-debian13:latest
           imagePullPolicy: IfNotPresent
           command:
@@ -363,13 +193,6 @@ spec:
           ports:
             - {name: fanout, containerPort: 9551}
             - {name: telemetry, containerPort: 9550}
-          # In control-plane mode, /readyz succeeds once the first list of
-          # the cluster has finished and the overrides and LogConfig
-          # resources have been read. A replica that served agents before
-          # that would tell every agent that its node has no pods and that
-          # nothing is overridden. An agent cannot tell that apart from real
-          # data. Keeping the replica out of the Service endpoints until then
-          # is the simplest way to prevent it.
           startupProbe:
             httpGet: {path: /readyz, port: telemetry}
             periodSeconds: 1
@@ -380,41 +203,9 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: telemetry}
             periodSeconds: 10
-            # Six failures in a row, so a restart needs a minute of failures,
-            # not one bad probe. /healthz returns 503 only when
-            # restart_when_stale is set and the apiserver has not been
-            # reached for that long. It is 0 above, so this probe fails only
-            # when the process stops responding.
             failureThreshold: 6
           resources:
-            # 32Mi. The arithmetic below shows that the process cannot reach
-            # it. Every term is a configured maximum, not a measurement, so
-            # the total is the most the process can use, not what it uses:
-            #
-            #   apiserver connection   12.0 MB   K8S_MAX_PAGE_BYTES (2 MB) x 6:
-            #                                    two receive buffers, and a
-            #                                    parse of about 4x the bytes
-            #   pod cache               6.3 MB   max_pods 500 x 12.6 KB, each
-            #                                    pod with all three blobs full
-            #   subscriber buffers      4.0 MB   max_subscribers 8 x 512KB
-            #   the rest                2.5 MB   binary, TLS, listeners, the
-            #                                    LogConfig and override
-            #                                    documents
-            #   pod cache buckets       0.2 MB   4096 x 4 tables of pointers
-            #   ----------------------------------------------------------
-            #                          25.0 MB   of the 33.5 MB request
-            #
-            # Measured at rest with 56 pods and one agent: 3.3 MB resident,
-            # 1.8 MB working set. Reaching 25 MB needs every limit to be
-            # reached at once, which does not happen here.
-            #
-            # Raising max_pods or max_subscribers uses up this budget. The
-            # arithmetic is written out so that it can be redone, not guessed.
             requests: {cpu: 100m, memory: 32Mi}
-            # A CPU limit only, for the same reason as the other containers
-            # here. A memory limit turns a spike into a kill. The bounds above
-            # keep memory in check. A limit would only decide what happens
-            # when those bounds are wrong.
             limits: {cpu: "2"}
           volumeMounts:
             - {name: work, mountPath: /work}

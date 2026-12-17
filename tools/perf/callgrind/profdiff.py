@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""Compares the self cost per function of two ddprof/instr.py profiles, and
-lists the functions whose cost changed most.
-   python3 tools/perf/callgrind/profdiff.py <prof a> <prof b> [n]"""
 import re, sys
 
 def load(p):

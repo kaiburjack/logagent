@@ -1,51 +1,4 @@
 #!/usr/bin/env python3
-"""Kills the agent at random while containers write, rotate and restart.
-Checks that every written line arrived at least once, and that no line arrived
-that was not written.
-
-  scripts/devpod.sh run "python3 tools/perf/drills/killdrill.py"
-  scripts/devpod.sh run "SECS=300 PODS=8 RATE=400 OUTAGE=1 python3 tools/perf/drills/killdrill.py"
-
-The containers write their logs the way the runtime and the kubelet do:
-- Lines are in CRI format. Some are split into partial (P) fragments that end
-  with a full (F) fragment. Some are written in two write() calls with a
-  pause between them.
-- A rotation renames N.log, and the writer keeps writing to the old inode for
-  a moment before it opens the new N.log.
-- A container restart starts (N+1).log. Sometimes the old instance's last
-  line is left as a P fragment that no F fragment ever ends, as when a
-  container dies in the middle of a line.
-Rotated files are kept. No agent can read a file that the kubelet deletes
-while the agent is down, so the drill only checks that no readable line is
-lost.
-
-The agent ships everything to an Elasticsearch bulk stub. The drill kills it
-with SIGKILL at random intervals (and sometimes stops it with SIGTERM), keeps
-it down for a random time, and starts it again. With OUTAGE=1 the stub also
-rejects every request (503) for random periods. At the end the writing stops,
-and the agent runs until everything has arrived or DRAIN seconds pass. Then
-the drill reports the missing lines (lost), the lines that arrived but were
-never written (garbled), and how many lines arrived more than once (replays,
-which at-least-once delivery allows).
-
-With MULTILINE=1 a container also writes stack traces: a head line and up to
-five frames that start with a tab, in one write, joined by `multiline:
-indented`. Each trace must arrive as one whole record. A head without its
-frames, or a frame on its own, counts as garbled. With OVERLAP (a percentage
-of the stops), the next agent starts as soon as the old one receives SIGTERM,
-as a pod that replaces a terminating pod does. The new agent waits for the
-old agent's lock on the saved positions, and the two together must neither lose
-nor garble a line.
-
-Settings (environment variables, defaults in parentheses): BIN
-(build/logagent), SECS (120), PODS (4), RATE (lines per second per container,
-200), ROTATE (lines between rotations, 1500), RESTART (rotations between
-container restarts, 3), KILL_MIN_MS (300), KILL_MAX_MS (4000), DOWN_MAX_MS
-(1500), TERM_PCT (15), OUTAGE (0), MULTILINE (0), OVERLAP (0, the percentage
-of stops that overlap), DRAIN (120), SEED (current time), PORT (19996),
-TELEMETRY (127.0.0.1:19995), DIR (a temporary directory under
-tools/perf/data/work).
-"""
 import gzip
 import http.server
 import json
@@ -86,12 +39,10 @@ TELEMETRY = env('TELEMETRY', '127.0.0.1:19995')
 rng = random.Random(SEED)
 
 
-# ------------------------------------------------------------------ stub --
-
 class Stub:
     def __init__(self):
         self.lock = threading.Lock()
-        self.received = []  # every message, in arrival order
+        self.received = []
         self.down = False
         self.requests = 0
         self.refused = 0
@@ -134,7 +85,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         messages = []
         lines = body.split(b'\n')
-        for i in range(1, len(lines), 2):  # action line, then the document
+        for i in range(1, len(lines), 2):
             if not lines[i]:
                 continue
             doc = json.loads(lines[i])
@@ -150,8 +101,6 @@ def serve():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
-
-# --------------------------------------------------------------- writers --
 
 def ts():
     t = time.time()
@@ -170,7 +119,7 @@ class Container:
         self.rotations = 0
         self.rot_serial = 0
         self.fd = self.open()
-        self.lag_fd = None  # the old inode, still written for a moment after a rotation
+        self.lag_fd = None
         self.lag_left = 0
 
     def path(self):
@@ -191,7 +140,6 @@ class Container:
             self.lag_left -= 1
         msg = self.message()
         if MULTILINE and rng.random() < 0.2:
-            # A stack trace: head and frames in one write, one record.
             lines = [msg] + ['\tat frame%d(%s)' % (j, msg[:24])
                              for j in range(rng.randint(1, 5))]
             expected.add('\n'.join(lines))
@@ -200,14 +148,12 @@ class Container:
             return
         expected.add(msg)
         if rng.random() < 0.05:
-            # Split into P fragments ended by an F.
             cuts = sorted(rng.sample(range(1, len(msg)), min(2, len(msg) - 1)))
             parts = [msg[a:b] for a, b in zip([0] + cuts, cuts + [len(msg)])]
             for p in parts[:-1]:
                 os.write(fd, ('%s stdout P %s\n' % (ts(), p)).encode())
             os.write(fd, ('%s stdout F %s\n' % (ts(), parts[-1])).encode())
         elif rng.random() < 0.02:
-            # Torn line: written in two parts with a pause between them.
             line = ('%s stdout F %s\n' % (ts(), msg)).encode()
             k = rng.randint(1, len(line) - 1)
             os.write(fd, line[:k])
@@ -236,7 +182,6 @@ class Container:
         os.rename(self.path(), aside)
         if self.lag_fd is not None:
             os.close(self.lag_fd)
-        # The runtime keeps writing to the renamed file for a moment.
         self.lag_fd = self.fd
         self.lag_left = rng.randint(0, 5)
         if self.lag_left == 0:
@@ -249,7 +194,6 @@ class Container:
             os.close(self.lag_fd)
             self.lag_fd = None
         if rng.random() < 0.5:
-            # Died in the middle of a line: a P fragment that no F fragment ends.
             frag = self.message()
             expected.add(frag)
             os.write(self.fd, ('%s stdout P %s\n' % (ts(), frag)).encode())
@@ -290,8 +234,6 @@ class Writer:
             c.close()
 
 
-# ----------------------------------------------------------------- agent --
-
 def config(root):
     path = os.path.join(root, 'config.yaml')
     with open(path, 'w') as f:
@@ -326,7 +268,7 @@ class Agent:
         self.kills = 0
         self.terms = 0
         self.overlaps = 0
-        self.died = []  # unexpected exits and failed stops
+        self.died = []
 
     def start(self):
         self.proc = subprocess.Popen([BIN, '-c', self.cfg, '-l', 'warn'], stdout=self.log,
@@ -339,7 +281,6 @@ class Agent:
             self.proc = None
 
     def overlap(self):
-        """Sends SIGTERM to the agent and starts the next one at once."""
         self.check_alive()
         if not self.proc:
             self.start()
@@ -379,8 +320,6 @@ class Agent:
             self.proc.wait()
         self.proc = None
 
-
-# ----------------------------------------------------------------- drill --
 
 def outages(stop):
     while not stop.is_set():
@@ -445,7 +384,7 @@ def main():
         if not agent.proc:
             agent.start()
         time.sleep(1)
-    time.sleep(2)  # let requests still in flight arrive
+    time.sleep(2)
     agent.kill(term=True)
 
     with STUB.lock:

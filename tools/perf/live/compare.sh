@@ -1,14 +1,4 @@
 #!/bin/sh
-# Compares logagent with another node agent that does the same work, on every
-# node over the same SECS seconds. The other agent is Fluent Bit
-# (deploy/dev/fluentbit-agent.yaml), or with OTHER=otel the OpenTelemetry
-# Collector (deploy/dev/otel-agent.yaml). Reports processor time from
-# schedstat, wakeups, resident and peak memory, and the lines each agent read
-# in the window.
-#   sh tools/perf/live/compare.sh [secs]
-#   OTHER=otel sh tools/perf/live/compare.sh [secs]
-# Runs on the workstation. Reads each kind node container's /proc through
-# podman, and each agent's own counters through a port-forward.
 SECS=${1:-60}
 OTHER=${OTHER:-fluentbit}
 case $OTHER in
@@ -22,17 +12,12 @@ NODES="logagent-control-plane logagent-worker logagent-worker2 logagent-worker3 
 W=$(mktemp -d)
 K="kubectl --context kind-logagent"
 
-# Sums over all threads. logagent has one thread and the others have several,
-# and /proc/<pid>/schedstat counts only the first thread.
-sample() { # node pid -> "sched vol rssKB hwmKB"
+sample() {
   [ -n "$2" ] || { echo "0 0 0 0"; return; }
   podman exec $1 sh -c "s=\$(cat /proc/$2/task/*/schedstat | awk '{s += \$1} END {printf \"%d\", s}'); v=\$(cat /proc/$2/task/*/status | awk '/^voluntary_ctxt_switches/{s += \$2} END {printf \"%d\", s}'); r=\$(awk '/^VmRSS/{print \$2}' /proc/$2/status); h=\$(awk '/^VmHWM/{print \$2}' /proc/$2/status); echo \$s \$v \$r \$h"
 }
 
-# Sums the lines read by all agents of one kind: logagent's own counter, or
-# the other agent's input count. Uses one port-forward per pod, one pod at a
-# time.
-lines() { # kind -> total
+lines() {
   total=0
   if [ "$1" = logagent ]; then
     pods=$($K -n logagent-dev get pods -o name | grep -v control-plane)
@@ -46,8 +31,6 @@ lines() { # kind -> total
     pf=$!
     i=0
     until curl -s -o /dev/null localhost:19990$path || [ $i -gt 50 ]; do i=$((i + 1)); done
-    # The value is the field after the labels. Fluent Bit writes a timestamp
-    # after the value, so the last field would be the timestamp.
     n=$(curl -s localhost:19990$path | awk -v p="$pat" '$0 ~ p {sub(/^[^ ]*[}] /, ""); s += $1} END {printf "%d", s}')
     kill $pf 2>/dev/null; wait $pf 2>/dev/null
     total=$((total + ${n:-0}))
@@ -61,17 +44,17 @@ for n in $NODES; do
 done
 la0=$(lines logagent); oc0=$(lines other)
 for n in $NODES; do
-  # shellcheck disable=SC2046 # PID lists, split on purpose
+  # shellcheck disable=SC2046
   sample $n $(cat $W/la.$n) > $W/la.a.$n
-  # shellcheck disable=SC2046 # PID lists, split on purpose
+  # shellcheck disable=SC2046
   sample $n $(cat $W/oc.$n) > $W/oc.a.$n
 done
 t0=$(date +%s)
 while [ $(($(date +%s) - t0)) -lt $SECS ]; do sleep 1; done
 for n in $NODES; do
-  # shellcheck disable=SC2046 # PID lists, split on purpose
+  # shellcheck disable=SC2046
   sample $n $(cat $W/la.$n) > $W/la.b.$n
-  # shellcheck disable=SC2046 # PID lists, split on purpose
+  # shellcheck disable=SC2046
   sample $n $(cat $W/oc.$n) > $W/oc.b.$n
 done
 la1=$(lines logagent); oc1=$(lines other)

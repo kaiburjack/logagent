@@ -1,11 +1,3 @@
-/* Compresses captured request bodies natively: per body the bytes in and out,
- * and the best of several timed rounds in microseconds and GB/s, with the
- * checksum's own share. Built by run.sh against any src/ tree. Each body goes
- * to the gzip stream in one piece, or in one call on a tree that has the
- * one-shot compressors. BENCH_SNAPPY=1 times snappy instead, the Loki sink's
- * codec, and BENCH_LZ4=1 lz4, the OTLP sink's other one. BENCH_STREAM=1 feeds
- * the stream 16 KB at a time, as the OTLP sink does.
- *   bench <rounds> <body>...                                               */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,8 +124,6 @@ int main(int argc, char **argv)
         }
         (void)sink;
         const char *name = strrchr(argv[a], '/') ? strrchr(argv[a], '/') + 1 : argv[a];
-        /* BENCH_OUT=<dir> keeps each body's last output, to compare two
-         * builds byte for byte or to hand to gunzip. */
         const char *dir = getenv("BENCH_OUT");
         if (dir) {
             char path[1024];

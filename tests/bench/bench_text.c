@@ -1,15 +1,3 @@
-/* One authentic line of every supported format through its parser, in
- * nanoseconds. Run via scripts/devpod.sh:
- *
- *   make -C /work bench-text
- *
- * Each line is the shape its ecosystem actually writes -- most are lifted
- * from the unit suite's own samples -- and every case asserts that the
- * parser recognised it, so a number here is never the price of declining.
- * JSON goes through parse_line, the pipeline's first try; everything else
- * through text_parse with its mode fixed, the way a configured or detected
- * container runs.
- */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -63,28 +51,12 @@ static const struct {
       "2026-09-07 11:05:10.946: main pid 166: LOG:  memory cache initialized" },
 };
 
-/* The JSON side, which goes through parse_line rather than text_parse.
- *
- * Two widths on purpose. An application line carries a handful of keys; an
- * Envoy access log configured as JSON carries as many as the operator asked
- * for, and thirty is an ordinary number for one. The lifter's work is per key
- * -- and one part of it, the duplicate check, is per key against every key
- * already taken -- so a number from the narrow line says nothing about the
- * wide one. That is the shape this file was missing.
- *
- * Thirty is also near the default parse.json.max_fields of 32, which is where
- * the lifter stops: a wider line costs no more than this one.
- */
 static const struct {
     const char *name;
     const char *line;
 } JSON_CASES[] = {
     { "json", "{\"level\":\"info\",\"msg\":\"line 42 container 7\","
               "\"response_code\":200,\"duration\":12}" },
-    /* Envoy's JSON access log with a customised field set: the standard
-     * operators plus tracing and mesh identity. Values are the ones the text
-     * envoy case above carries, so the two are the same request in the two
-     * spellings and the cost of each is comparable. */
     { "json-envoy",
       "{\"start_time\":\"2026-08-22T13:21:06.564Z\",\"method\":\"GET\","
       "\"path\":\"/api/v2/orders?page=3\",\"protocol\":\"HTTP/1.1\","
@@ -186,9 +158,6 @@ int main(void)
         report(CASES[c].name, len, now_ns() - t1, ITER, matched);
     }
 
-    /* The same lines through detection with no memo -- the whole chain, as
-     * the first line of every stream pays it -- so a new voice's probe can
-     * be seen in what every other voice now costs to find. */
     puts("detect, no memo:");
     for (size_t c = 0; c < _Countof(CASES); c++) {
         const char *line = CASES[c].line;

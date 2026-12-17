@@ -1,7 +1,3 @@
-// A stock NestJS application context, so logagent meets the framework's own
-// ConsoleLogger -- startup lines, contexts, levels, an error with its stack
-// -- rather than lines a test wrote to look real. Nothing about logging is
-// configured.
 require('reflect-metadata');
 const { NestFactory } = require('@nestjs/core');
 const { Module, Logger } = require('@nestjs/common');

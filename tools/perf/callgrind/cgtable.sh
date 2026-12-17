@@ -1,5 +1,4 @@
 #!/bin/sh
-# The two tables in scripts/allocdrill.sh's header, for one binary.
 B=${1:-./build/arm64/logagent}
 for f in json spring; do
   BIN=$B FORMAT=$f SINK=gcp sh tools/perf/callgrind/cg.sh t-$f-gcp-bare

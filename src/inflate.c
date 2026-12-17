@@ -1,20 +1,13 @@
-/* inflate.c -- see inflate.h.
- *
- * A DEFLATE decoder after RFC 1951 and Mark Adler's puff: a canonical Huffman
- * code is fully given by the count of codes per length and the symbols in
- * code order. Where puff decodes a bit at a time, here the next FASTBITS bits
- * look up any code that short at once (nearly every code in a log); the bit
- * walk handles longer codes and a code cut off by the end of input. */
 #include "inflate.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#include "deflate.h" /* gzip_crc32_more */
+#include "deflate.h"
 
 enum {
-    WSIZE     = 32768,     /* the farthest back a distance reaches */
-    WIN       = 2 * WSIZE, /* the window: that much history, and as much room */
+    WSIZE     = 32768,
+    WIN       = 2 * WSIZE,
     FASTBITS  = 10,
     MAXBITS   = 15,
     MAXLCODES = 286,
@@ -23,36 +16,32 @@ enum {
 };
 
 typedef struct {
-    /* Indexed by the next FASTBITS input bits: (length << 9) | symbol for a
-     * code of at most FASTBITS bits; 0 for a longer code or none. */
     uint16_t fast[1u << FASTBITS];
-    uint16_t count[MAXBITS + 1]; /* how many codes have each length */
-    uint16_t symbol[FIXLCODES];  /* the symbols, in code order */
+    uint16_t count[MAXBITS + 1];
+    uint16_t symbol[FIXLCODES];
 } huff;
 
 typedef struct {
     const unsigned char *in;
     size_t               n;
     size_t               pos;
-    uint64_t             bitbuf; /* the next bitcnt bits of input, low bit first */
+    uint64_t             bitbuf;
     unsigned             bitcnt;
-    bool                 short_input; /* a read went past the end */
+    bool                 short_input;
 
     unsigned char *win;
-    size_t         wpos;    /* where the next byte of output goes */
-    size_t         flushed; /* win[flushed, wpos) has not been handed over */
+    size_t         wpos;
+    size_t         flushed;
     gunzip_out    *out;
     void          *ud;
     bool           stopped;
-    uint32_t       crc;    /* of the member's output handed over so far */
-    uint64_t       member; /* the member's output so far */
+    uint32_t       crc;
+    uint64_t       member;
     uint64_t       produced;
 
     huff lit;
     huff dist;
 } inf;
-
-/* ------------------------------------------------------------- input -- */
 
 static void refill(inf *s)
 {
@@ -62,8 +51,6 @@ static void refill(inf *s)
     }
 }
 
-/* The next `k` bits, at most 16, as a number whose low bit came first.
- * Fewer left: 0, and short_input set. */
 static unsigned bits(inf *s, unsigned k)
 {
     if (s->bitcnt < k) {
@@ -84,8 +71,6 @@ static uint32_t rd32(const unsigned char *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* ------------------------------------------------------------ output -- */
-
 static bool flush(inf *s)
 {
     if (s->stopped)
@@ -104,8 +89,6 @@ static bool flush(inf *s)
     return true;
 }
 
-/* Room for at least one more byte: a full window is handed over, and its
- * last WSIZE bytes kept as the history the next distances reach into. */
 static bool room(inf *s)
 {
     if (s->wpos < WIN)
@@ -117,9 +100,6 @@ static bool room(inf *s)
     return true;
 }
 
-/* Copies `len` bytes from `dist` back; the caller has checked `dist` against
- * the member's output so far. wpos is at least `dist`: before the first slide
- * it is all the output, after one it is never under WSIZE. */
 static bool copy(inf *s, unsigned dist, unsigned len)
 {
     while (len) {
@@ -134,7 +114,7 @@ static bool copy(inf *s, unsigned dist, unsigned len)
             memcpy(to, from, chunk);
         } else {
             for (size_t i = 0; i < chunk; i++)
-                to[i] = from[i]; /* overlapping: a run repeating itself */
+                to[i] = from[i];
         }
         s->wpos += chunk;
         s->member += chunk;
@@ -142,8 +122,6 @@ static bool copy(inf *s, unsigned dist, unsigned len)
     }
     return true;
 }
-
-/* ----------------------------------------------------- Huffman codes -- */
 
 static unsigned reverse(unsigned code, unsigned len)
 {
@@ -153,9 +131,6 @@ static unsigned reverse(unsigned code, unsigned len)
     return r;
 }
 
-/* Builds `h` from the code lengths of `n` symbols. Returns 0 for a complete
- * code, > 0 for an incomplete one (allowed only for a single-symbol code; the
- * caller checks), < 0 for an oversubscribed one. */
 static int build(huff *h, const unsigned char *length, unsigned n)
 {
     memset(h->count, 0, sizeof(h->count));
@@ -163,7 +138,7 @@ static int build(huff *h, const unsigned char *length, unsigned n)
         h->count[length[sym]]++;
     memset(h->fast, 0, sizeof(h->fast));
     if (h->count[0] == n)
-        return 0; /* no codes at all: complete, and nothing decodes */
+        return 0;
 
     int left = 1;
     for (unsigned len = 1; len <= MAXBITS; len++) {
@@ -181,9 +156,6 @@ static int build(huff *h, const unsigned char *length, unsigned n)
         if (length[sym])
             h->symbol[offs[length[sym]]++] = (uint16_t)sym;
 
-    /* Canonical codes: a length's first code is one past the previous
-     * length's last, doubled; codes go in symbol order. The input holds
-     * codes high bit first, so the table index is the code reversed. */
     unsigned code = 0, index = 0;
     for (unsigned len = 1; len <= FASTBITS; len++) {
         for (unsigned i = 0; i < h->count[len]; i++, index++, code++) {
@@ -198,7 +170,6 @@ static int build(huff *h, const unsigned char *length, unsigned n)
 
 enum { SHORT = -1, BAD = -2 };
 
-/* Bit by bit, puff's way: what the table does not hold. */
 static int decode_slow(inf *s, const huff *h)
 {
     if (s->bitcnt < MAXBITS)
@@ -221,7 +192,7 @@ static int decode_slow(inf *s, const huff *h)
         first <<= 1;
         code <<= 1;
     }
-    return BAD; /* a code the stream does not have */
+    return BAD;
 }
 
 static int decode(inf *s, const huff *h)
@@ -237,8 +208,6 @@ static int decode(inf *s, const huff *h)
     }
     return decode_slow(s, h);
 }
-
-/* ------------------------------------------------------------ blocks -- */
 
 static gunzip_status fault(int sym)
 {
@@ -262,7 +231,7 @@ static gunzip_status codes(inf *s)
             return GUNZIP_OK;
         sym -= 257;
         if (sym >= 29)
-            return GUNZIP_CORRUPT; /* 286 and 287: in the fixed code, never sent */
+            return GUNZIP_CORRUPT;
         unsigned len = DEFLATE_LEN_BASE[sym] + bits(s, DEFLATE_LEN_EXTRA[sym]);
         int      d   = decode(s, &s->dist);
         if (d < 0)
@@ -273,7 +242,7 @@ static gunzip_status codes(inf *s)
         if (s->short_input)
             return GUNZIP_TRUNCATED;
         if (dist > s->member)
-            return GUNZIP_CORRUPT; /* before the member began */
+            return GUNZIP_CORRUPT;
         if (!copy(s, dist, len))
             return GUNZIP_STOPPED;
     }
@@ -281,14 +250,13 @@ static gunzip_status codes(inf *s)
 
 static gunzip_status stored(inf *s)
 {
-    bits(s, s->bitcnt & 7u); /* to the byte boundary */
+    bits(s, s->bitcnt & 7u);
     unsigned len  = bits(s, 16);
     unsigned nlen = bits(s, 16);
     if (s->short_input)
         return GUNZIP_TRUNCATED;
     if (len != (~nlen & 0xffffu))
         return GUNZIP_CORRUPT;
-    /* The bytes the bit reader already took, then the input itself. */
     while (len && s->bitcnt >= 8) {
         if (!room(s))
             return GUNZIP_STOPPED;
@@ -355,7 +323,7 @@ static gunzip_status dynamic(inf *s)
     if (s->short_input)
         return GUNZIP_TRUNCATED;
     if (build(&s->lit, lengths, 19) != 0)
-        return GUNZIP_CORRUPT; /* the code-length code must be complete */
+        return GUNZIP_CORRUPT;
 
     index = 0;
     while (index < nlen + ndist) {
@@ -370,7 +338,7 @@ static gunzip_status dynamic(inf *s)
         unsigned      rep;
         if (sym == 16) {
             if (index == 0)
-                return GUNZIP_CORRUPT; /* a repeat of nothing */
+                return GUNZIP_CORRUPT;
             len = lengths[index - 1];
             rep = 3 + bits(s, 2);
         } else if (sym == 17) {
@@ -386,9 +354,8 @@ static gunzip_status dynamic(inf *s)
             lengths[index++] = len;
     }
     if (lengths[256] == 0)
-        return GUNZIP_CORRUPT; /* no way to end the block */
+        return GUNZIP_CORRUPT;
 
-    /* Incomplete only as a code of one symbol: one length of 1. */
     int err = build(&s->lit, lengths, nlen);
     if (err < 0 || (err > 0 && nlen != s->lit.count[0] + s->lit.count[1]))
         return GUNZIP_CORRUPT;
@@ -397,8 +364,6 @@ static gunzip_status dynamic(inf *s)
         return GUNZIP_CORRUPT;
     return codes(s);
 }
-
-/* ----------------------------------------------------------- members -- */
 
 static gunzip_status header(inf *s)
 {
@@ -410,9 +375,9 @@ static gunzip_status header(inf *s)
         return GUNZIP_CORRUPT;
     unsigned flg = p[3];
     if (flg & 0xe0u)
-        return GUNZIP_CORRUPT; /* reserved */
+        return GUNZIP_CORRUPT;
     size_t at = 10;
-    if (flg & 4u) { /* FEXTRA */
+    if (flg & 4u) {
         if (left - at < 2)
             return GUNZIP_TRUNCATED;
         size_t xlen = (size_t)p[at] | (size_t)p[at + 1] << 8;
@@ -421,7 +386,7 @@ static gunzip_status header(inf *s)
             return GUNZIP_TRUNCATED;
         at += xlen;
     }
-    for (unsigned f = 8; f <= 16; f <<= 1) { /* FNAME, then FCOMMENT */
+    for (unsigned f = 8; f <= 16; f <<= 1) {
         if (!(flg & f))
             continue;
         const unsigned char *z = memchr(p + at, 0, left - at);
@@ -429,7 +394,7 @@ static gunzip_status header(inf *s)
             return GUNZIP_TRUNCATED;
         at = (size_t)(z - p) + 1;
     }
-    if (flg & 2u) { /* FHCRC */
+    if (flg & 2u) {
         if (left - at < 2)
             return GUNZIP_TRUNCATED;
         at += 2;
@@ -458,7 +423,6 @@ static gunzip_status body(inf *s)
 
 static gunzip_status trailer(inf *s)
 {
-    /* To the byte boundary, returning whole buffered bytes to the input. */
     bits(s, s->bitcnt & 7u);
     s->pos -= s->bitcnt / 8;
     s->bitbuf = 0;
@@ -492,9 +456,8 @@ gunzip_status gunzip(const void *in, size_t n, gunzip_out *out, void *ud, uint64
     s->out = out;
     s->ud  = ud;
 
-    gunzip_status st = GUNZIP_TRUNCATED; /* nothing at all */
+    gunzip_status st = GUNZIP_TRUNCATED;
     for (bool first = true; s->pos < s->n; first = false) {
-        /* After a whole member, anything not starting another is ignored. */
         if (!first && !(s->n - s->pos >= 2 && s->in[s->pos] == 0x1f && s->in[s->pos + 1] == 0x8b))
             break;
         s->crc    = 0;
@@ -507,7 +470,6 @@ gunzip_status gunzip(const void *in, size_t n, gunzip_out *out, void *ud, uint64
         if (st != GUNZIP_OK)
             break;
     }
-    /* What came before a fault is the file's for as far as it was whole. */
     if (st == GUNZIP_TRUNCATED || st == GUNZIP_CORRUPT)
         flush(s);
     if (produced)

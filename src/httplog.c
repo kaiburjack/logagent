@@ -4,7 +4,6 @@
 
 #include "util.h"
 
-/* Which lifted field name fills which slot. */
 static const struct {
     const char *name;
     uint8_t     len;
@@ -14,21 +13,13 @@ static const struct {
     { "protocol", 8, HTTPLOG_PROTOCOL },      { "response_code", 13, HTTPLOG_STATUS },
     { "status", 6, HTTPLOG_STATUS },          { "bytes_received", 14, HTTPLOG_REQ_SIZE },
     { "bytes_sent", 10, HTTPLOG_RESP_SIZE },  { "bytes", 5, HTTPLOG_RESP_SIZE },
-    /* Both are milliseconds from our parsers: envoy writes the duration bare,
-     * haproxy names the unit. A value like "31.2ms" fails the digit check and
-     * stays an ordinary field. */
     { "duration", 8, HTTPLOG_LATENCY_MS },    { "duration_ms", 11, HTTPLOG_LATENCY_MS },
     { "user_agent", 10, HTTPLOG_UA },         { "remote_addr", 11, HTTPLOG_REMOTE_IP },
     { "referer", 7, HTTPLOG_REFERER },
 };
 
-/* The HTTP_FIELDS entries a key could be, by its first byte: most keys
- * (`level`, `msg`, `caller`) are rejected by one lookup instead of thirteen
- * name comparisons. Built from the table so it cannot go stale. */
 static uint16_t HF_FIRST[256];
 
-/* Built on first use, not by an init each user must remember: an unbuilt
- * table is all zeroes, which looks just like logs that are not access logs. */
 static void http_fields_index(void)
 {
     static bool ready;
@@ -41,8 +32,6 @@ static void http_fields_index(void)
 
 static bool all_digits(const char *s, uint32_t n)
 {
-    /* At most 18 digits, so it fits the int64 the sinks write; a 19th could
-     * pass INT64_MAX and get the whole record refused. */
     if (n == 0 || n > 18)
         return false;
     for (uint32_t i = 0; i < n; i++)
@@ -51,7 +40,6 @@ static bool all_digits(const char *s, uint32_t n)
     return true;
 }
 
-/* An HTTP method as the access logs write it: a short run of capitals. */
 static bool looks_like_method(const char *s, uint32_t n)
 {
     if (n < 3 || n > 10)
@@ -73,9 +61,8 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (idx >= PARSE_MAX_FIELDS)
-            break; /* the mask cannot describe it, so it stays a field */
+            break;
 
-        /* Only the entries sharing the key's first letter. */
         uint16_t candidates = f.key_len ? HF_FIRST[(unsigned char)f.key[0]] : 0;
         while (candidates) {
             size_t k = (size_t)__builtin_ctz(candidates);
@@ -84,8 +71,7 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
                 continue;
             unsigned s = HTTP_FIELDS[k].slot;
             if (slot[s].v || f.val_len == 0)
-                break; /* first spelling wins; an empty value says nothing */
-
+                break;
 
             bool ok = true;
             switch (s) {
@@ -95,11 +81,8 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
                               break;
             case HTTPLOG_REQ_SIZE:
             case HTTPLOG_RESP_SIZE: ok = all_digits(f.val, f.val_len); break;
-            /* A latency is sent as a Duration, which ends at ten thousand
-             * years (15 digits of ms). 14 digits always fit; a value past the
-             * end gets the whole request refused, so it stays a field. */
             case HTTPLOG_LATENCY_MS: ok = f.val_len <= 14 && all_digits(f.val, f.val_len); break;
-            default: break; /* the string fields are whatever they are */
+            default: break;
             }
             if (!ok)
                 break;
@@ -111,9 +94,6 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
         }
     }
 
-    /* Neither a method nor a status: not a request. Clear the slots too (a
-     * lone `path` fills the URL slot), so "nothing was taken" holds even for
-     * a caller that does not check the mask first. */
     if (!slot[HTTPLOG_METHOD].v && !slot[HTTPLOG_STATUS].v) {
         memset(slot, 0, HTTPLOG_COUNT * sizeof(*slot));
         return (field_mask){ { 0 } };

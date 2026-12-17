@@ -1,21 +1,4 @@
 #!/bin/sh
-# Tests the Loki sink end to end against a real Loki.
-#
-# Builds a synthetic pod log tree and runs the real binary on it with a Loki
-# sink. Then it queries the server and checks that it returns what was sent:
-# the lines, the stream labels, and the structured metadata taken from JSON.
-#
-# A stub server only shows that the agent sends something. A real Loki is
-# needed to show that the protobuf field numbers, the snappy framing and the
-# label syntax are right. A stub would likely get these wrong in the same way
-# as the agent.
-#
-#   scripts/devpod.sh run scripts/loki-check.sh
-#
-# LOKI overrides the endpoint. The default is the dev instance in
-# deploy/dev/loki.yaml. The default uses the short service name, which
-# resolves through the pod's search domains. So it works with any cluster DNS
-# domain.
 set -e
 
 LOKI=${LOKI:-http://loki.loki-dev:3100}
@@ -50,8 +33,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- a synthetic node ------------------------------------------------------
-
 mkdir -p "$ROOT/pods/${NS}_api-0_${UID_A}/api"
 mkdir -p "$ROOT/pods/${NS}_worker-0_${UID_A}/worker"
 mkdir -p "$ROOT/pods/${NS}_bulk-0_${UID_A}/bulk"
@@ -84,18 +65,10 @@ telemetry:
   listen: $ADDR
 YAML
 
-# A plain line, a JSON line whose fields are extracted, and a stack trace that
-# must arrive as one entry, not four.
 {
     printf '%s stdout F plain line one\n' "$(ts)"
     printf '%s stdout F {"level":"error","msg":"disk full","disk":"/dev/sda","pct":97}\n' "$(ts)"
     printf '%s stderr F written to stderr\n' "$(ts)"
-    # A JSON line with field names that the sink also writes as identity
-    # labels. Applications often log a `pod` or `node` field. Structured
-    # metadata is a list of pairs and can hold the same name twice. Loki
-    # decides which value a query sees. The check below makes sure the
-    # encoder writes the pairs in the order that makes Loki show the
-    # agent's value.
     printf '%s stdout F {"msg":"impostor","pod":"not-my-pod","node":"not-my-node"}\n' "$(ts)"
 } > "$API"
 
@@ -107,9 +80,6 @@ YAML
     printf '%s stdout F after the trace\n' "$(ts)"
 } > "$WRK"
 
-# A stream much longer than the chunk size the sink uses for one stream. The
-# sink sends it as several StreamAdapters with the same labels in one push.
-# Loki must put all of them into the same stream.
 python3 - "$BULK" "$BULK_LINES" <<'PY'
 import sys, time
 path, n = sys.argv[1], int(sys.argv[2])
@@ -122,19 +92,11 @@ with open(path, "w") as f:
 PY
 WANT=$((6 + BULK_LINES))
 
-# --- run -------------------------------------------------------------------
-
 echo "loki-check: namespace $NS -> $LOKI"
 NODE_NAME=check-node "$BIN" -c "$ROOT/config.yaml" -p "$ROOT/positions" -l debug \
     2> "$ROOT/agent.log" &
 pid=$!
 
-# Wait until Loki has acknowledged every record, not just until the records
-# are queued.
-#
-# The pattern matches any label set that contains sink="loki", instead of
-# listing all labels. These series also carry a role label, and a pattern
-# with only the sink label would not match them.
 sent=0
 i=0
 while [ "$i" -lt 100 ]; do
@@ -163,10 +125,6 @@ kill $pid 2>/dev/null
 wait $pid 2>/dev/null || true
 pid=
 
-# --- read it back ----------------------------------------------------------
-
-# Loki indexes accepted data shortly after it accepts it. So this loop
-# queries until the data appears, instead of guessing how long that takes.
 i=0
 while [ "$i" -lt 60 ]; do
     now=$(date -u +%s)
@@ -207,21 +165,11 @@ has "labels carry the container"    "$parsed" '"container": "api"'
 has "labels carry the stream"       "$parsed" '"stream": "stderr"'
 has "labels carry the pod"          "$parsed" '"pod": "worker-0"'
 
-# The JSON line: the message is extracted, and the other fields become
-# structured metadata, including the severity derived from "level".
 has "json message was lifted"       "$parsed" '"line": "disk full"'
 has "json field became metadata"    "$parsed" '"disk": "/dev/sda"'
 has "severity was derived"          "$parsed" '"severity": "ERROR"'
 
-# The identity comes from the agent, not from the workload. A container that
-# logs a field called `pod` must not be able to rename itself. An application
-# that logs a `node` field must not make its lines appear to come from another
-# node. The encoder writes the identity after the extracted fields for this
-# reason. This check shows that a real Loki then returns the agent's values.
 has "the line arrived"              "$parsed" '"line": "impostor"'
-# Check the impostor's own entry, not the whole output. Every other entry
-# already has the right pod and node, so a search over all entries would
-# prove nothing about this one.
 impostor=$(printf '%s' "$parsed" | grep -F '"line": "impostor"')
 has "identity beats the log line"   "$impostor" '"pod": "api-0"'
 has "and so does the node"          "$impostor" '"node": "check-node"'
@@ -234,7 +182,6 @@ if printf '%s' "$parsed" | grep -q 'not-my-pod"'; then
     fi
 fi
 
-# The stack trace: one entry with four lines, marked as joined.
 has "stack trace joined"            "$parsed" 'at com.example.Main.main'
 has "join is recorded in metadata"  "$parsed" '"joined_lines": "4"'
 

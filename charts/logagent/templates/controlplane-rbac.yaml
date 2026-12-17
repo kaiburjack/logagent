@@ -4,8 +4,6 @@
 {{- $lc := include "logagent.clusterName" (dict "root" . "name" (printf "%s-logconfigs" $cp)) }}
 {{- $sa := include "logagent.cpServiceAccountName" . }}
 {{- if .Values.controlPlane.serviceAccount.create }}
-# The control plane's own identity, so the agents need none. Then two pods
-# can read every pod in the cluster, instead of one pod on every node.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -54,9 +52,6 @@ subjects:
     name: {{ $sa }}
     namespace: {{ include "logagent.namespace" . }}
 ---
-# Watch LogConfigs cluster-wide and write the result for each one to its
-# status. This is a separate role, so that the role that reads pods grants
-# nothing for LogConfigs.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -88,9 +83,6 @@ subjects:
     name: {{ $sa }}
     namespace: {{ include "logagent.namespace" . }}
 ---
-# Read-only access to two ConfigMaps by name: the overrides ConfigMap, and
-# the agents' ConfigMap, whose sink names the control plane checks LogConfig
-# resources against.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

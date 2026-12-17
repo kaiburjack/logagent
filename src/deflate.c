@@ -15,25 +15,15 @@
 #include <immintrin.h>
 #endif
 
-/* DEFLATE's limits (RFC 1951). The tunables below trade output size against
- * instructions on request bodies (see tests/bench/bench_gzip.c); they are
- * #ifndef macros so `make bench-gzip` can set them with -D. */
 #ifndef DF_WINDOW
 #define DF_WINDOW 32768u
 #endif
-/* Positions are masked with DF_WINDOW - 1, so it must be a power of two;
- * DEFLATE cannot name a distance beyond 32 KB. */
 static_assert((DF_WINDOW & (DF_WINDOW - 1u)) == 0u && DF_WINDOW <= 32768u,
               "DF_WINDOW must be a power of two and at most 32 KB");
 
-/* The shortest match looked for, and the bytes hashed: a 3-byte match saves
- * little at fixed codes, and a 3-byte hash crowds the chains. */
 static constexpr unsigned DF_MIN_MATCH = 4u;
 static constexpr unsigned DF_MAX_MATCH = 258u;
 
-/* 15 bits of hash, a head per window position; a call clears and uses as many
- * heads as its input has bytes. On mixed logs 15 bits take 7 to 12% less work
- * than 13, at the same size. */
 #ifndef DF_HASH_BITS
 #define DF_HASH_BITS 15u
 #endif
@@ -42,18 +32,10 @@ static constexpr unsigned DF_HASH_SIZE     = 1u << DF_HASH_BITS;
 static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
               "the hash is between a thousand heads and a head for every value of a slot");
 
-/* Chain steps per position: a key repeated within a record pushes the
- * previous record's match down the chain. No length stops the search early:
- * a 258-byte match is usually a step away, and stopping at 64 makes a body
- * 12% larger. */
 #ifndef DF_MAX_CHAIN
 #define DF_MAX_CHAIN 8u
 #endif
 
-/* Positions inside a match that go into the chains: all, below DF_INSERT_LONG;
- * else the first and last DF_INSERT_EDGE and every DF_INSERT_STRIDE-th. A
- * later match beginning inside is found at most a stride on and extended
- * backwards (see df_find); inserting all costs 3.7 times as much. */
 #ifndef DF_INSERT_LONG
 #define DF_INSERT_LONG 32u
 #endif
@@ -66,11 +48,6 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
 static_assert(DF_INSERT_STRIDE >= 1u, "a stride of nothing does not advance");
 static_assert(DF_INSERT_LONG > 2u * DF_INSERT_EDGE, "a long match has an inside");
 
-/* ------------------------------------------------------------------ crc -- */
-
-/* CRC-32 as gzip has it, by one of four ways the processor allows; by table
- * it is nearly half of gzip's work. The table way runs anywhere and the tests
- * hold the others to it: eight tables, eight bytes a step. */
 static uint32_t g_crc_table[8][256];
 static bool     g_crc_ready;
 
@@ -89,8 +66,6 @@ static void crc_init(void)
     g_crc_ready = true;
 }
 
-/* Advances the CRC register, not the checksum (no inversion in or out), so a
- * body can be split between two ways. */
 static uint32_t crc_tables(uint32_t c, const unsigned char *p, size_t n)
 {
     if (!g_crc_ready)
@@ -111,8 +86,6 @@ static uint32_t crc_tables(uint32_t c, const unsigned char *p, size_t n)
 
 #if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define DF_CRC_ARM 1
-/* arm64's CRC32 instruction, four words a step. Every ARMv8.1 core has it, so
- * it is assumed; only this function is compiled for it. */
 __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsigned char *p,
                                                         size_t n)
 {
@@ -129,12 +102,6 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
     return c;
 }
 
-/* The same by polynomial multiplication (PMULL), laid out as in crc_clmul()
- * with the same constants. CRC instructions form one dependency chain (a
- * word per three cycles); eight independent lanes of 16 bytes keep the
- * processor busy: on an M4 67 GB/s, 34 with four lanes, 83 with SHA3's EOR3.
- * The lanes fold to 16 bytes, which the CRC instruction finishes with the
- * rest. A body shorter than 128 bytes goes to the CRC instruction alone. */
 #define DF_PMULL_LO(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 0), (k)))
 #define DF_PMULL_HI(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 1), (k)))
 #define DF_FOLD_EOR(x, k_lo, k_hi, next)                                                          \
@@ -145,9 +112,9 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
 #define DF_CRC_PMULL(FOLD)                                                                        \
     if (n < 128)                                                                                  \
         return crc_arm(c, p, n);                                                                  \
-    const poly64_t k1024_lo = 0x01e88ef372, k1024_hi = 0x014a7fe880; /* x^1056, x^992 */          \
-    const poly64_t k512_lo = 0x0154442bd4, k512_hi = 0x01c6e41596;   /* x^544, x^480 */           \
-    const poly64_t k128_lo = 0x01751997d0, k128_hi = 0x00ccaa009e;   /* x^160, x^96 */            \
+    const poly64_t k1024_lo = 0x01e88ef372, k1024_hi = 0x014a7fe880; \
+    const poly64_t k512_lo = 0x0154442bd4, k512_hi = 0x01c6e41596; \
+    const poly64_t k128_lo = 0x01751997d0, k128_hi = 0x00ccaa009e; \
     uint64x2_t     x1      = veorq_u64(DF_LOAD(p), vsetq_lane_u64(c, vdupq_n_u64(0), 0));         \
     uint64x2_t     x2 = DF_LOAD(p + 16), x3 = DF_LOAD(p + 32), x4 = DF_LOAD(p + 48);              \
     uint64x2_t     x5 = DF_LOAD(p + 64), x6 = DF_LOAD(p + 80), x7 = DF_LOAD(p + 96);              \
@@ -196,8 +163,6 @@ __attribute__((target("+crc+aes+sha3"))) static uint32_t crc_arm_pmull_eor3(uint
 #undef DF_PMULL_HI
 #undef DF_PMULL_LO
 
-/* PMULL is in nearly every arm64 core but not required, and SHA3 is missing
- * on some (Neoverse N1): detected from hwcap on Linux; Apple has both. */
 static unsigned cpu_arm_features(void)
 {
     enum { HAS_PMULL = 1u, HAS_SHA3 = 2u, KNOWN = 4u };
@@ -228,25 +193,14 @@ static bool cpu_adds_three_ways(void)
 
 #if defined(__x86_64__)
 #define DF_CRC_CLMUL 1
-/* x86-64's crc32 instruction uses another polynomial, so gzip's CRC is done
- * by carry-less multiplication (Gopal et al., "Fast CRC Computation for
- * Generic Polynomials Using PCLMULQDQ Instruction", Intel 2009). Eight
- * 128-bit lanes take 128 bytes a step: multiplying by x^1056 and x^992 mod P
- * moves a lane 1024 bits on. The lanes then fold to one, then to 64 bits,
- * and Barrett reduction leaves 32. Eight lanes keep the multiplier busy
- * through each lane's nine-cycle chain. The constants are bit-reflected and
- * shifted up one, since a carry-less product of reflected values comes out
- * one bit low. A body shorter than 128 bytes, and the last 15 bytes or fewer
- * of a longer one, go to the tables. Detected once; only this function is
- * compiled for it. */
 __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const unsigned char *p,
                                                             size_t n)
 {
-    const __m128i k1024 = _mm_set_epi64x(0x014a7fe880, 0x01e88ef372); /* x^992, x^1056 */
-    const __m128i k512  = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4); /* x^480, x^544 */
-    const __m128i k128  = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0); /* x^96, x^160 */
-    const __m128i k5    = _mm_set_epi64x(0, 0x0163cd6124);            /* x^64 */
-    const __m128i poly  = _mm_set_epi64x(0x01f7011641, 0x01db710641); /* 1/P, P */
+    const __m128i k1024 = _mm_set_epi64x(0x014a7fe880, 0x01e88ef372);
+    const __m128i k512  = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4);
+    const __m128i k128  = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0);
+    const __m128i k5    = _mm_set_epi64x(0, 0x0163cd6124);
+    const __m128i poly  = _mm_set_epi64x(0x01f7011641, 0x01db710641);
     const __m128i low32 = _mm_set_epi32(0, -1, 0, -1);
     if (n < 128)
         return crc_tables(c, p, n);
@@ -283,11 +237,9 @@ __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const un
 #undef FOLD
 #undef LOAD
 
-    /* 128 bits to 64, and 64 to 32 with the bits to reduce below them. */
     x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), _mm_clmulepi64_si128(x1, k128, 0x10));
     x1 = _mm_xor_si128(_mm_srli_si128(x1, 4),
                        _mm_clmulepi64_si128(_mm_and_si128(x1, low32), k5, 0x00));
-    /* Barrett: the quotient by P, times P, taken away. */
     __m128i q = _mm_clmulepi64_si128(_mm_and_si128(x1, low32), poly, 0x10);
     q         = _mm_clmulepi64_si128(_mm_and_si128(q, low32), poly, 0x00);
     x1        = _mm_xor_si128(x1, q);
@@ -296,24 +248,17 @@ __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const un
 
 static bool cpu_multiplies_without_carries(void)
 {
-    static int known; /* 0 not asked yet, 1 it does, -1 it does not */
+    static int known;
     if (!known) {
         unsigned a = 0, b = 0, c = 0, d = 0;
-        /* Leaf 1, ECX bit 1: PCLMULQDQ. */
         known = __get_cpuid(1, &a, &b, &c, &d) && (c & 2u) ? 1 : -1;
     }
     return known > 0;
 }
 #endif
 
-/* The signature of every way. Each advances the register with no
- * inversion. */
 typedef uint32_t crc_fn(uint32_t c, const unsigned char *p, size_t n);
 
-/* Returns the fastest way this machine has. The choice is made once, so that a
- * stream fed one document at a time does not check the processor each time.
- * Kept out of line: inlined into stream_run, it changes the register use of
- * the match finder and costs about 1% there. */
 [[gnu::noinline]] static crc_fn *crc_here(void)
 {
     static crc_fn *fn;
@@ -362,13 +307,6 @@ bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out)
     return true;
 }
 
-/* ----------------------------------------------------------- bit writer -- */
-
-/* DEFLATE packs bits from the low end of each byte; Huffman codes go most
- * significant bit first, so they are reversed once when the tables are built.
- * Bits collect in a word and leave four bytes at a time into memory the
- * caller reserved for the worst case, so nothing here can fail. At most 31
- * bits are put at once. */
 typedef struct {
     unsigned char *out;
     uint64_t       acc;
@@ -399,8 +337,6 @@ static void bw_flush(bitw *w)
     }
 }
 
-/* --------------------------------------------------------- fixed tables -- */
-
 const uint16_t DEFLATE_LEN_BASE[29] = { 3,  4,  5,  6,  7,  8,  9,  10,  11,  13,
                                        15, 17, 19, 23, 27, 31, 35, 43,  51,  59,
                                        67, 83, 99, 115, 131, 163, 195, 227, 258 };
@@ -414,14 +350,10 @@ const uint8_t DEFLATE_DIST_EXTRA[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
                                         4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
                                         9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
-/* Per symbol, the bits a fixed block writes, with their count above them. A
- * length entry includes its extra bits, so a match needs no slot search; a
- * distance's slot is found by distance up to 256, by its top bits beyond.
- * Derived from the RFC's code lengths, so no second copy can disagree. */
-static uint16_t g_lit[256];              /* bits << 12 | code */
-static uint32_t g_len[DF_MAX_MATCH + 1]; /* bits << 24 | code and extra */
-static uint8_t  g_dist_slot_near[256];   /* by distance - 1 */
-static uint8_t  g_dist_slot_far[256];    /* by (distance - 1) >> 7 */
+static uint16_t g_lit[256];
+static uint32_t g_len[DF_MAX_MATCH + 1];
+static uint8_t  g_dist_slot_near[256];
+static uint8_t  g_dist_slot_far[256];
 static uint8_t  g_dist_code[30];
 static uint32_t g_end_of_block;
 static bool     g_tables_ready;
@@ -438,7 +370,6 @@ static uint16_t reverse_bits(uint16_t v, unsigned n)
 
 static void tables_init(void)
 {
-    /* RFC 1951 section 3.2.6, verbatim as lengths. */
     uint8_t bits[288];
     for (unsigned i = 0; i < 144; i++)
         bits[i] = 8;
@@ -449,8 +380,6 @@ static void tables_init(void)
     for (unsigned i = 280; i < 288; i++)
         bits[i] = 8;
 
-    /* The canonical assignment: count the lengths, give each length a starting
-     * code one past the end of the shorter ones, hand them out in order. */
     unsigned count[16] = { 0 };
     for (unsigned i = 0; i < 288; i++)
         count[bits[i]]++;
@@ -471,8 +400,6 @@ static void tables_init(void)
 
     for (unsigned slot = 0; slot < 29; slot++) {
         unsigned last = slot == 28 ? DF_MAX_MATCH : DEFLATE_LEN_BASE[slot + 1] - 1u;
-        /* The last slot is a length on its own, 258, and the one before it
-         * stops a length short of it. */
         if (slot == 27)
             last = DF_MAX_MATCH - 1;
         for (unsigned len = DEFLATE_LEN_BASE[slot]; len <= last; len++) {
@@ -482,7 +409,6 @@ static void tables_init(void)
         }
     }
 
-    /* Distances are a flat five-bit code, 0 through 29. */
     for (unsigned slot = 0; slot < 30; slot++) {
         g_dist_code[slot] = (uint8_t)reverse_bits((uint16_t)slot, 5);
         unsigned last     = slot == 29 ? 32768u : DEFLATE_DIST_BASE[slot + 1] - 1u;
@@ -502,7 +428,6 @@ static inline void emit_literal(bitw *w, unsigned c)
     bw_put(w, g_lit[c] & 0xfffu, g_lit[c] >> 12);
 }
 
-/* A length and its distance in one put: at most 13 and 18 bits. */
 static inline void emit_match(bitw *w, unsigned len, unsigned dist)
 {
     uint32_t l     = g_len[len];
@@ -512,23 +437,14 @@ static inline void emit_match(bitw *w, unsigned len, unsigned dist)
     bw_put(w, (l & 0xffffffu) | d << lbits, lbits + 5u + DEFLATE_DIST_EXTRA[slot]);
 }
 
-/* ------------------------------------------------------- the match finder -- */
-
-/* head maps a hash to its latest position; prev links each hash's positions
- * backwards, modulo the window. Only head is cleared per call: chains are
- * entered through head, and an insert writes prev at once, so every prev
- * entry a walk reaches was written in the same call. */
 struct gzip_ctx {
     uint16_t *head;
     uint16_t *prev;
 
-    /* Streaming (gzip_stream_*): the window searched for matches, made at
-     * the first stream; the finder's place in it; and the bit writer, CRC
-     * and length carried from piece to piece. */
-    buf           *win;  /* own, or the process's: see gzip_shared() */
+    buf           *win;
     buf            own;
-    size_t         taken; /* written and given to the stream */
-    size_t         ran;   /* checksummed and looked at */
+    size_t         taken;
+    size_t         ran;
     size_t         pos, anchor;
     unsigned       rep;
     unsigned       shift;
@@ -538,18 +454,14 @@ struct gzip_ctx {
     uint64_t       total;
 };
 
-/* An empty head: all bytes 0xff, as the clear writes. */
 static constexpr uint16_t DF_NIL = 0xffff;
 static_assert(DF_NIL >= DF_WINDOW, "DF_NIL has to be a value no position in the window takes");
 
-/* `shift` is 32 minus the hash bits this call uses. */
 static inline unsigned hash4(uint32_t v, unsigned shift)
 {
     return (v * 2654435761u) >> shift;
 }
 
-/* How many bytes at a and b are equal, up to max: 32 a step (matches here
- * average about 150 bytes), then 8, then the word's first difference. */
 static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b, unsigned max)
 {
     unsigned l = 0;
@@ -582,7 +494,6 @@ static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b
     return l;
 }
 
-/* `at` is where the bytes at position `pos` are. */
 static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *at, size_t pos,
                           unsigned shift)
 {
@@ -591,12 +502,6 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
     head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
 }
 
-/* The match finder over win[0..end): writes each match from ctx->pos up to
- * `limit`, with the literals before it. A stream holds back a longest match
- * until it ends, so each position sees as much input ahead as if the whole
- * input were there. A stream's win[] starts at a multiple of the window
- * (stream_slide()), so offsets keep the tables' low bits. Always inlined, so
- * that the bit writer and the finder's state stay in registers. */
 [[gnu::always_inline]] static inline void df_find(gzip_ctx *ctx, bitw *wp,
                                                   const unsigned char *win, size_t end,
                                                   size_t limit, unsigned shift)
@@ -615,8 +520,6 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
         uint32_t here   = load_u32(AT(pos));
         unsigned best = 0, best_dist = 0;
 
-        /* The last match's distance first: records repeat a record apart.
-         * A maximal match there skips the search. */
         if (rep && load_u32(AT(pos - rep)) == here) {
             best      = same_bytes(AT(pos), AT(pos - rep), maxlen);
             best_dist = rep;
@@ -626,19 +529,12 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
         uint16_t slot = head[h];
         if (best < maxlen) {
             unsigned last = 0;
-            /* Bounds the slot explicitly: only DF_NIL is >= DF_WINDOW, but
-             * that invariant lives in four places and this loop indexes a
-             * heap array with the slot. */
             for (unsigned chain = 0; chain < DF_MAX_CHAIN && slot < DF_WINDOW; chain++) {
-                /* 1 to DF_WINDOW back. An entry that does not go back in
-                 * time was overwritten; the chain ends there. */
                 unsigned dist = (((unsigned)pos - slot - 1u) & (DF_WINDOW - 1)) + 1u;
                 if (dist <= last || dist > pos)
                     break;
                 last                     = dist;
                 const unsigned char *cand = AT(pos - dist);
-                /* The hashed bytes and the byte that would beat the best:
-                 * most candidates fail one of these two compares. */
                 if (load_u32(cand) == here && cand[best] == AT(pos)[best]) {
                     unsigned l = same_bytes(AT(pos), cand, maxlen);
                     if (l > best) {
@@ -660,9 +556,6 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
             continue;
         }
 
-        /* Extend the match backwards: inside an earlier long match only
-         * every DF_INSERT_STRIDE-th position is in the chains, so the
-         * match may begin earlier, over literals not yet written. */
         size_t from = pos;
         unsigned len  = best;
         while (from > anchor && from > best_dist && len < DF_MAX_MATCH &&
@@ -675,8 +568,6 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
         emit_match(w, len, best_dist);
         rep = best_dist;
 
-        /* Insert the covered positions (see DF_INSERT_LONG) while four
-         * bytes remain to hash. */
         size_t mend = pos + best;
         size_t stop = mend + DF_MIN_MATCH <= end ? mend : end - DF_MIN_MATCH + 1;
         size_t k    = pos + 1;
@@ -705,8 +596,6 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
     *wp         = lw;
 }
 
-/* ------------------------------------------------------------------ gzip -- */
-
 gzip_ctx *gzip_new(void)
 {
     gzip_ctx *ctx = calloc(1, sizeof(*ctx));
@@ -719,7 +608,6 @@ gzip_ctx *gzip_new(void)
         gzip_free(ctx);
         return nullptr;
     }
-    /* Not cleared here: a call clears the heads it uses. */
     return ctx;
 }
 
@@ -751,23 +639,13 @@ void gzip_free(gzip_ctx *ctx)
     free(ctx);
 }
 
-/* -------------------------------------------------------------- stream -- */
-
-/* A stream's window: the input, written by gzip_stream_feed() or a caller of
- * gzip_stream_room() and read in place. It keeps at least the last DF_WINDOW;
- * past DF_SLIDE_AT, stream_slide() drops whole windows. gzip_stream_feed()
- * keeps writes between runs small enough to stay inside DF_STREAM_WIN. */
 static constexpr size_t DF_STREAM_WIN = 4 * (size_t)DF_WINDOW;
 static_assert(DF_STREAM_WIN <= STREAM_WINDOW_KEEP,
               "a window kept smaller than its working size is made again every stream");
 static constexpr size_t DF_SLIDE_AT   = 3 * (size_t)DF_WINDOW;
 
-/* Held back from the finder until more arrives or the stream ends: a longest
- * match, so no position sees less ahead than in one call over everything. */
 static constexpr size_t DF_LOOKAHEAD = DF_MAX_MATCH;
 
-/* Input gathered before the finder runs. A run costs a call, a reserve and a
- * CRC start, noticeable if paid per 1 KB document. */
 static constexpr size_t DF_RUN_EVERY = (size_t)DF_WINDOW / 4;
 
 static_assert(DF_SLIDE_AT + DF_LOOKAHEAD + 2 * DF_RUN_EVERY <= DF_STREAM_WIN,
@@ -779,19 +657,14 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
         return -1;
     if (!g_tables_ready)
         tables_init();
-    /* A window grown past its working size by a large document is freed
-     * here, not kept. */
     buf_reset(ctx->win);
     if (ctx->win->cap > STREAM_WINDOW_KEEP)
         buf_free(ctx->win);
     if (buf_reserve(ctx->win, DF_STREAM_WIN) != 0)
         return -1;
-    /* RFC 1952: magic, deflate, no flags, no mtime, no extra flags, unknown OS.
-     * Nothing identifies the machine that wrote it. */
     static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
     if (buf_append(out, HDR, sizeof(HDR)) != 0)
         return -1;
-    /* One fixed-Huffman block for the whole member: BFINAL=1, BTYPE=01. */
     ctx->acc   = 1u | 1u << 1;
     ctx->nbits = 3;
 
@@ -814,9 +687,6 @@ buf *gzip_stream_room(gzip_ctx *ctx)
     return ctx->win;
 }
 
-/* Makes room by dropping input no match can reach, in whole windows, so what
- * is kept still begins at a multiple of the window (see df_find). Unwritten
- * literals before that point are written first. */
 static int stream_slide(gzip_ctx *ctx, buf *out)
 {
     size_t keep = ctx->pos > DF_WINDOW ? (ctx->pos - DF_WINDOW) & ~((size_t)DF_WINDOW - 1) : 0;
@@ -843,9 +713,6 @@ static int stream_slide(gzip_ctx *ctx, buf *out)
     return 0;
 }
 
-/* Checksums and counts all taken input, then runs the finder: to a longest
- * match from the end, or with `final` to the end plus the trailing literals.
- * Then slides, if the finder is far enough in. */
 static int stream_run(gzip_ctx *ctx, buf *out, bool final)
 {
     if (ctx->taken > ctx->ran) {
@@ -858,9 +725,6 @@ static int stream_run(gzip_ctx *ctx, buf *out, bool final)
     size_t               end   = ctx->ran;
     size_t               limit = final ? end : end > DF_LOOKAHEAD ? end - DF_LOOKAHEAD : 0;
     if (final || limit > ctx->pos) {
-        /* Room for every byte from the anchor as a nine-bit literal (a
-         * match is never longer than its literals), the waiting bits and
-         * the end of block. */
         if (buf_reserve(out, (end - ctx->anchor) * 9 / 8 + 32) != 0)
             return -1;
         bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
@@ -925,8 +789,6 @@ size_t gzip_rest(gzip_ctx *ctx)
 
 size_t gzip_stream_slack(size_t n)
 {
-    /* stream_run's and stream_slide's reserve: every byte not yet written as
-     * a nine-bit literal, which the window bounds. */
     size_t m = n < DF_STREAM_WIN ? n : DF_STREAM_WIN;
     return m * 9 / 8 + 32;
 }

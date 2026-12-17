@@ -1,4 +1,1 @@
-# yamllint, for the Lint workflow and local runs. requirements.txt is this
-# file compiled with every hash: pip-compile --generate-hashes
-# requirements.in. Dependabot (pip ecosystem) keeps both files current.
 yamllint

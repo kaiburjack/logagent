@@ -6,22 +6,13 @@
 
 #include "util.h"
 
-/* The block format's limits (lz4_Block_format.md): a match is at least four
- * bytes and reaches back at most 65535; a block's last five bytes are always
- * literals and no match starts in its last twelve, so a decoder can copy in
- * wide strides unchecked. */
 static constexpr unsigned LZ_MIN_MATCH     = 4u;
 static constexpr unsigned LZ_LAST_LITERALS = 5u;
 static constexpr unsigned LZ_MF_LIMIT      = 12u;
 static constexpr size_t   LZ_MAX_DISTANCE  = 65535u;
 
-/* Blocks of up to 4 MB, the most the descriptor can name: an OTLP request is
- * under 3 MB, so it is one block and the finder sees all of it. */
-static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31; /* a block size: kept as it was */
+static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31;
 
-/* The match table: 8192 entries, 32 KB. On captured OTLP requests 64 KB was
- * 3% slower for 0.5% fewer bytes, 16 KB 6% slower for 1.5% more, and two-byte
- * entries 4% slower. */
 static constexpr unsigned LZ_MAX_HASH_BITS = 13u;
 static constexpr unsigned LZ_MIN_HASH_BITS = 8u;
 
@@ -33,8 +24,6 @@ static void put32le(char *p, uint32_t v)
     p[3] = (char)(v >> 24);
 }
 
-/* xxHash32 (seed 0) of under four bytes, where its byte-wise tail is all of
- * it: the descriptor checksum is bits 8-15 of the hash of its two bytes. */
 static uint32_t xxh32_under4(const unsigned char *p, size_t n)
 {
     static constexpr uint32_t P1 = 2654435761u;
@@ -54,15 +43,11 @@ static uint32_t xxh32_under4(const unsigned char *p, size_t n)
     return h;
 }
 
-/* Only compared with itself, so byte order does not matter: on a big-endian
- * machine this is a different hash, not a wrong one. */
 static uint32_t hash4(uint32_t bytes, uint32_t shift)
 {
     return (bytes * 2654435761u) >> shift;
 }
 
-/* A length past what its nibble holds: 255 for every 255 of it, then the
- * rest, which may be 0. */
 static char *put_more(char *op, size_t v)
 {
     while (v >= 255) {
@@ -73,8 +58,6 @@ static char *put_more(char *op, size_t v)
     return op;
 }
 
-/* A sequence: the token, the literals' length past fifteen, the literals, the
- * offset, and the match's length past nineteen. */
 static char *emit_sequence(char *op, const char *lit, size_t lit_len, size_t offset,
                            size_t match)
 {
@@ -102,7 +85,6 @@ static char *emit_sequence(char *op, const char *lit, size_t lit_len, size_t off
     return op;
 }
 
-/* The block's last sequence: literals and nothing after them. */
 static char *emit_last(char *op, const char *lit, size_t lit_len)
 {
     if (lit_len >= 15) {
@@ -115,9 +97,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-/* Compresses n bytes at `base` in `win` (win[i] is stream position
- * win_base + i, as the table holds). Matches start from `lo` on, at most
- * LZ_MAX_DISTANCE back. The end rules are the block's own. */
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
                                                           uint64_t win_base, const char *base,
                                                           size_t n, const char *lo,
@@ -129,7 +108,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     if (n < LZ_MF_LIMIT + 1)
         return emit_last(op, anchor, n);
 
-    /* A match may begin before mflimit and must end by matchlimit. */
     const char *mflimit    = iend - LZ_MF_LIMIT;
     const char *matchlimit = iend - LZ_LAST_LITERALS;
     const char *ip         = base + 1;
@@ -138,9 +116,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     const uint32_t lo_pos = POS(lo);
 
     for (;;) {
-        /* The next position to try: each one while matches come, further apart
-         * the longer none does, so incompressible input costs little more than
-         * a copy (LZ4's default acceleration). */
         const char *cand;
         unsigned    tries = 1u << 6;
         for (;;) {
@@ -158,8 +133,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
             ip += tries++ >> 6;
         }
 
-        /* Extend back over the literals while both sides agree: the hash finds
-         * a match, not where it begins. */
         while (ip > anchor && cand > lo && ip[-1] == cand[-1]) {
             ip--;
             cand--;
@@ -175,8 +148,6 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
             if (ip > mflimit)
                 return emit_last(op, anchor, (size_t)(iend - anchor));
 
-            /* Insert two back, and try the next position at once: records
-             * repeat field by field, so a match often follows a match. */
             table[hash4(load_u32(ip - 2), shift)] = POS(ip - 2);
             uint32_t h                          = hash4(load_u32(ip), shift);
             uint32_t t                          = table[h];
@@ -194,29 +165,21 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
 #undef PTR
 }
 
-/* -------------------------------------------------------------- stream -- */
-
-/* A stream's blocks are linked (a match may reach the 64 KB before its block)
- * and 64 KB each, the most this descriptor allows: 5% fewer instructions and
- * 0.5% fewer bytes than 32 KB. Input is written into the window (by
- * lz4_stream_feed() or a caller of lz4_stream_room()) and blocks are made in
- * place. The window keeps the 64 KB before the next block, slides at
- * LZ_SLIDE_AT, and stays inside LZ_SWIN while each take is under a block. */
 static constexpr size_t  LZ_SBLOCK   = (size_t)64 << 10;
 static constexpr size_t  LZ_HISTORY  = (size_t)64 << 10;
 static constexpr size_t  LZ_SLIDE_AT = LZ_HISTORY + 2 * LZ_SBLOCK;
 static constexpr size_t  LZ_SWIN     = LZ_SLIDE_AT + LZ_SBLOCK;
 static_assert(LZ_SWIN <= STREAM_WINDOW_KEEP, "a window kept smaller than its working size is made again every stream");
-static constexpr uint8_t LZ_SFLG     = 0x40; /* version 01, linked blocks */
-static constexpr uint8_t LZ_SBD      = 0x40; /* blocks of up to 64 KB */
+static constexpr uint8_t LZ_SFLG     = 0x40;
+static constexpr uint8_t LZ_SBD      = 0x40;
 
 struct lz4_ctx {
     uint32_t table[1u << LZ_MAX_HASH_BITS];
     unsigned shift;
-    buf     *win; /* own, or the process's: see lz4_shared() */
+    buf     *win;
     buf      own;
-    uint64_t win_base; /* the stream position of win->p[0] */
-    size_t   done;     /* everything in the window before this is in a block */
+    uint64_t win_base;
+    size_t   done;
 };
 
 lz4_ctx *lz4_new(void)
@@ -266,8 +229,6 @@ int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
 {
     if (!ctx)
         return -1;
-    /* A window grown past its working size by a large piece is freed here,
-     * not kept. */
     buf_reset(ctx->win);
     if (ctx->win->cap > STREAM_WINDOW_KEEP)
         buf_free(ctx->win);
@@ -296,8 +257,6 @@ buf *lz4_stream_room(lz4_ctx *ctx)
     return ctx->win;
 }
 
-/* The block from `done` to `upto`, which the window holds with the 64 KB
- * before it. */
 static int stream_block(lz4_ctx *ctx, buf *out, size_t upto)
 {
     size_t len = upto - ctx->done;
@@ -329,7 +288,6 @@ int lz4_stream_take(lz4_ctx *ctx, buf *out)
         if (stream_block(ctx, out, ctx->done + LZ_SBLOCK) != 0)
             return -1;
     if (ctx->win->len >= LZ_SLIDE_AT && ctx->done > LZ_HISTORY) {
-        /* Down to the 64 KB a match in the next block may reach. */
         size_t drop = ctx->done - LZ_HISTORY;
         memmove(ctx->win->p, ctx->win->p + drop, ctx->win->len - drop);
         ctx->win->len -= drop;
@@ -357,15 +315,13 @@ int lz4_stream_end(lz4_ctx *ctx, buf *out)
     if (lz4_stream_take(ctx, out) != 0 || stream_block(ctx, out, ctx->win->len) != 0 ||
         buf_reserve(out, 4) != 0)
         return -1;
-    put32le(out->p + out->len, 0); /* the end mark */
+    put32le(out->p + out->len, 0);
     out->len += 4;
     return 0;
 }
 
 size_t lz4_stream_slack(size_t n)
 {
-    /* stream_block's reserve, for a block that cannot be longer than
-     * LZ_SBLOCK. */
     size_t m = n < LZ_SBLOCK ? n : LZ_SBLOCK;
     return 4 + m + m / 255 + 16;
 }

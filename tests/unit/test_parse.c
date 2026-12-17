@@ -9,9 +9,6 @@ static arena             g_arena;
 static buf               g_rendered;
 static json_parse_config g_cfg;
 
-/* A parse as text: everything a parsed_line says, by content rather than by
- * pointer, so that two parses of one line can be held up against each other
- * after the second has reset the arena the first one's strings were in. */
 static void describe(buf *b, bool ok, const parsed_line *pl, const char *line)
 {
     buf_reset(b);
@@ -35,13 +32,6 @@ static void describe(buf *b, bool ok, const parsed_line *pl, const char *line)
     }
 }
 
-/* Every line is parsed twice: with the lists as they were left, unindexed --
- * the way these tests set them up, so the lists are walked for every key --
- * and indexed, where a key's role comes from the slots. The two must agree to
- * the byte, because the index is a shortcut to what the lists say and never
- * a different answer. The indexed parse is the one handed back. */
-/* run()'s descriptions of the two parses, kept between calls and freed with
- * the suite. */
 static buf walked_text, indexed_text;
 
 static bool run(const char *line, parsed_line *out)
@@ -91,9 +81,6 @@ static void test_plain_line_untouched(void)
     parsed_line pl;
     CHECK(!run("just a log line", &pl));
     CHECK(!pl.matched);
-    /* Nothing at all, message included: a parser that declined the line must
-     * not leave anything behind for the next one to mistake for its own work.
-     * The caller supplies the line as the message; see pipeline.c. */
     CHECK(pl.msg == nullptr);
     CHECK_U64(pl.msg_len, 0);
     CHECK(!pl.has_ts);
@@ -107,8 +94,6 @@ static void test_not_an_object(void)
     parsed_line pl;
     CHECK(!run("[1,2,3]", &pl));
     CHECK(!pl.matched);
-    /* Malformed JSON that starts with '{' is declined like anything else, and
-     * the caller ships it verbatim. */
     CHECK(!run("{broken", &pl));
     CHECK(pl.msg == nullptr);
 }
@@ -124,13 +109,9 @@ static void test_lifts_message_severity_time(void)
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(pl.has_ts);
     CHECK_U64(pl.ts_ns, 1787302800000000000ULL);
-    /* The three consumed keys do not reappear as fields. */
     CHECK_U64(pl.field_count, 0);
 }
 
-/* The member a time was read from is named, as it was written, so that the
- * pipeline can give it back as a field when it does not believe the time;
- * the one that won is named when several were candidates. */
 static void test_names_the_member_the_time_came_from(void)
 {
     setup();
@@ -156,15 +137,12 @@ static void test_names_the_member_the_time_came_from(void)
     CHECK(pl.ts_key == nullptr);
 }
 
-/* Priority is the order the keys are configured in, not the order the
- * application happened to serialise them in. */
 static void test_key_priority(void)
 {
     setup();
     parsed_line pl;
     CHECK(run("{\"message\":\"second choice\",\"msg\":\"first choice\"}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "first choice");
-    /* "message" is a candidate too, so it is consumed rather than lifted. */
     CHECK_U64(pl.field_count, 0);
 }
 
@@ -173,84 +151,63 @@ static void test_numeric_timestamps(void)
     setup();
     parsed_line pl;
 
-    CHECK(run("{\"ts\":1755766800}", &pl)); /* seconds */
+    CHECK(run("{\"ts\":1755766800}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800000000000ULL);
 
-    CHECK(run("{\"ts\":1755766800123}", &pl)); /* milliseconds */
+    CHECK(run("{\"ts\":1755766800123}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800123000000ULL);
 
-    CHECK(run("{\"ts\":1755766800123456}", &pl)); /* microseconds */
+    CHECK(run("{\"ts\":1755766800123456}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800123456000ULL);
 
-    CHECK(run("{\"ts\":1755766800123456789}", &pl)); /* nanoseconds */
+    CHECK(run("{\"ts\":1755766800123456789}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800123456789ULL);
 
-    CHECK(run("{\"ts\":1755766800.5}", &pl)); /* fractional seconds */
+    CHECK(run("{\"ts\":1755766800.5}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800500000000ULL);
 
-    /* Quoted, which is how plenty of libraries write it. The same stamp had
-     * three spellings and two answers between them: unquoted here and the
-     * same digits in a logfmt value were both read as an epoch, and this one
-     * was not read at all. */
     CHECK(run("{\"ts\":\"1755766800\"}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800000000000ULL);
     CHECK(run("{\"ts\":\"1755766800123456789\"}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == 1755766800123456789ULL);
-    /* And a quoted RFC 3339 stamp still parses as one. */
     CHECK(run("{\"ts\":\"2026-08-21T09:00:00.123456789Z\"}", &pl));
     CHECK(pl.has_ts);
-    /* A quoted string that is neither is not a timestamp. */
     CHECK(run("{\"ts\":\"yesterday\"}", &pl));
     CHECK(!pl.has_ts);
 
     CHECK(run("{\"ts\":-1}", &pl));
     CHECK(!pl.has_ts);
 
-    /* A number too large to be a date. Converting a double that does not fit
-     * into a uint64_t is undefined behaviour rather than a wrong answer, and
-     * any container can log one of these. Found by fuzzing. */
     CHECK(run("{\"ts\":6.6e86}", &pl));
     CHECK(!pl.has_ts);
 
     CHECK(run("{\"ts\":1e300}", &pl));
     CHECK(!pl.has_ts);
 
-    /* The largest value that still is a date: a shade under 2^64 nanoseconds,
-     * which runs out in the year 2554. Either side of that boundary has to
-     * behave, or the check is just moving the crash. */
-    CHECK(run("{\"ts\":18446744073}", &pl)); /* seconds -> just inside */
+    CHECK(run("{\"ts\":18446744073}", &pl));
     CHECK(pl.has_ts);
 
-    CHECK(run("{\"ts\":1.9e19}", &pl)); /* nanoseconds -> just outside */
+    CHECK(run("{\"ts\":1.9e19}", &pl));
     CHECK(!pl.has_ts);
 }
 
-/* Every unit bracket ends in a multiply, and every one of those multiplies can
- * carry a value that is well inside the bracket past what a uint64 of
- * nanoseconds holds -- where unsigned arithmetic wraps silently to a date in
- * 1970 rather than failing. The floating-point path beside it has always
- * refused these; the integer path did not. */
 static void test_numeric_timestamp_overflow(void)
 {
     setup();
     parsed_line pl;
 
-    CHECK(run("{\"ts\":99999999999}", &pl)); /* seconds, x1e9 */
+    CHECK(run("{\"ts\":99999999999}", &pl));
     CHECK(!pl.has_ts);
 
-    CHECK(run("{\"ts\":99999999999999}", &pl)); /* milliseconds, x1e6 */
+    CHECK(run("{\"ts\":99999999999999}", &pl));
     CHECK(!pl.has_ts);
 
-    CHECK(run("{\"ts\":99999999999999999}", &pl)); /* microseconds, x1e3 */
+    CHECK(run("{\"ts\":99999999999999999}", &pl));
     CHECK(!pl.has_ts);
 
-    /* The last second that does fit still parses, so the check is a ceiling
-     * and not a blanket refusal of large numbers. */
     CHECK(run("{\"ts\":18446744073}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == UINT64_C(18446744073000000000));
 
-    /* Nanoseconds are not multiplied and so cannot overflow at all. The
-     * largest a JSON integer goes here is INT64_MAX, which is the year 2262. */
     CHECK(run("{\"ts\":9223372036854775807}", &pl));
     CHECK(pl.has_ts && pl.ts_ns == UINT64_C(9223372036854775807));
 }
@@ -269,10 +226,10 @@ static void test_severity_spellings(void)
         { "{\"level\":\"err\"}", LOG_SEV_ERROR },
         { "{\"level\":\"panic\"}", LOG_SEV_FATAL },
         { "{\"level\":\"trace\"}", LOG_SEV_TRACE },
-        { "{\"level\":3}", LOG_SEV_ERROR },   /* syslog */
-        { "{\"level\":30}", LOG_SEV_INFO },   /* bunyan / pino */
-        { "{\"level\":50}", LOG_SEV_ERROR },  /* bunyan / pino */
-        { "{\"level\":500}", LOG_SEV_ERROR }, /* Cloud Logging */
+        { "{\"level\":3}", LOG_SEV_ERROR },
+        { "{\"level\":30}", LOG_SEV_INFO },
+        { "{\"level\":50}", LOG_SEV_ERROR },
+        { "{\"level\":500}", LOG_SEV_ERROR },
         { "{\"severity\":\"CRITICAL\"}", LOG_SEV_FATAL },
     };
 
@@ -281,10 +238,8 @@ static void test_severity_spellings(void)
         CHECK(pl.severity == CASES[i].want);
     }
 
-    /* Something that means nothing stays unknown rather than becoming INFO. */
     CHECK(run("{\"level\":\"purple\"}", &pl));
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
-    /* ...and is still consumed, not lifted, because it is a candidate key. */
     CHECK_U64(pl.field_count, 0);
 }
 
@@ -295,43 +250,28 @@ static void test_field_lifting(void)
     CHECK(run("{\"msg\":\"hi\",\"user\":\"ada\",\"count\":42,\"ok\":true,\"nil\":null,"
               "\"nested\":{\"a\":1},\"list\":[1,2]}",
               &pl));
-    /* Five, not six: `nil` is null and lift_nulls is off by default. */
     CHECK_U64(pl.field_count, 5);
 
     check_field(&pl, "user", "ada");
     check_field(&pl, "count", "42");
     check_field(&pl, "ok", "true");
     CHECK(field(&pl, "nil") == nullptr);
-    /* Objects and arrays are rendered back to compact JSON. */
     check_field(&pl, "nested", "{\"a\":1}");
     check_field(&pl, "list", "[1,2]");
 }
 
-/* parse.json.lift_nulls, both ways.
- *
- * A null is the line saying it has nothing there, and by default that is not
- * worth a field -- on a measured Envoy access log fifty-three of eighty-nine
- * fields were null, half the bytes of every entry. Turned on, the null is
- * lifted as the four characters "null" for the sinks to render.
- *
- * The decision is here rather than in a sink because this is the last place
- * the type is known: further down, a null and the string "null" are the same
- * four bytes. So a string that spells it is lifted either way. */
 static void test_lift_nulls(void)
 {
     setup();
     parsed_line pl;
     const char *doc = "{\"msg\":\"hi\",\"a\":null,\"b\":1,\"c\":\"null\"}";
 
-    /* Off, which is the default. */
     CHECK(run(doc, &pl));
     CHECK_U64(pl.field_count, 2);
     CHECK(field(&pl, "a") == nullptr);
     check_field(&pl, "b", "1");
-    /* The string that spells it is a string, and survives. */
     check_field(&pl, "c", "null");
 
-    /* On. */
     g_cfg.lift_nulls = true;
     CHECK(run(doc, &pl));
     CHECK_U64(pl.field_count, 3);
@@ -341,8 +281,6 @@ static void test_lift_nulls(void)
     g_cfg.lift_nulls = false;
 }
 
-/* One field per name: the first wins, the same answer routing gives, and a
- * sink mapping fields onto a keyed namespace never sees a repeat. */
 static void test_duplicate_keys_lift_once(void)
 {
     setup();
@@ -367,10 +305,8 @@ static void test_field_limits(void)
     setup();
     g_cfg.max_field_bytes = 8;
     CHECK(run("{\"k\":\"0123456789abcdef\"}", &pl));
-    /* Cut to (cap - marker) and marked, so a reader can tell. */
     check_field(&pl, "k", "01234...");
 
-    /* An over-long value is cut on a UTF-8 boundary, never mid-code-point. */
     setup();
     g_cfg.max_field_bytes = 6;
     CHECK(run("{\"k\":\"a\\u00e9\\u00e9\\u00e9\"}", &pl));
@@ -381,10 +317,6 @@ static void test_field_limits(void)
     }
 }
 
-/* Whether the fields hold all of the line: everything lifted as it was, or
- * something left out, cut or set aside. A line whose role members are each
- * the one that took the role, and whose nulls are skipped as nothing, is
- * whole; each way of leaving something out is not. */
 static void test_says_when_the_fields_are_not_the_whole_line(void)
 {
     static const struct {
@@ -395,16 +327,16 @@ static void test_says_when_the_fields_are_not_the_whole_line(void)
     } t[] = {
         { "{\"a\":\"1\",\"b\":{\"c\":2},\"msg\":\"m\",\"level\":\"info\",\"time\":3}", 0, 0, false },
         { "{\"a\":\"1\",\"n\":null}", 0, 0, false },
-        { "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}", 2, 0, true },        /* past the cap */
-        { "{\"a\":\"1\",\"b\":\"2\",\"msg\":\"m\"}", 2, 0, false },     /* a role at the cap */
-        { "{\"a\":\"1\",\"b\":\"2\",\"n\":null}", 2, 0, false },        /* a null at the cap */
-        { "{\"k\":\"0123456789abcdef\"}", 0, 8, true },                  /* cut */
-        { "{\"k\":{\"deep\":\"0123456789\"}}", 0, 8, true },             /* cut, rendered */
-        { "{\"a\":\"1\",\"a\":\"2\"}", 0, 0, true },                     /* a repeat */
-        { "{\"\":\"1\"}", 0, 0, true },                                  /* an empty key */
-        { "{\"msg\":\"m\",\"message\":\"n\"}", 0, 0, true },             /* a second message */
-        { "{\"time\":\"yesterday\",\"a\":\"1\"}", 0, 0, true },          /* a time nothing read */
-        { "{\"level\":\"loud\",\"a\":\"1\"}", 0, 0, true },            /* a level nothing read */
+        { "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}", 2, 0, true },
+        { "{\"a\":\"1\",\"b\":\"2\",\"msg\":\"m\"}", 2, 0, false },
+        { "{\"a\":\"1\",\"b\":\"2\",\"n\":null}", 2, 0, false },
+        { "{\"k\":\"0123456789abcdef\"}", 0, 8, true },
+        { "{\"k\":{\"deep\":\"0123456789\"}}", 0, 8, true },
+        { "{\"a\":\"1\",\"a\":\"2\"}", 0, 0, true },
+        { "{\"\":\"1\"}", 0, 0, true },
+        { "{\"msg\":\"m\",\"message\":\"n\"}", 0, 0, true },
+        { "{\"time\":\"yesterday\",\"a\":\"1\"}", 0, 0, true },
+        { "{\"level\":\"loud\",\"a\":\"1\"}", 0, 0, true },
     };
     for (size_t i = 0; i < _Countof(t); i++) {
         setup();
@@ -419,7 +351,6 @@ static void test_says_when_the_fields_are_not_the_whole_line(void)
                        pl.lift_incomplete, t[i].incomplete);
     }
 
-    /* A key longer than any field may have. */
     setup();
     char long_key[300];
     int  n = snprintf(long_key, sizeof(long_key), "{\"");
@@ -452,11 +383,6 @@ static void test_disabled_and_oversized(void)
     CHECK_U64(pl.field_count, 0);
 }
 
-/* The scratch arena is reset on every call, including the ones that decline
- * before looking at the line. The text parsers and the redactor draw on the
- * same arena afterwards and this is the one reset on the emit path, so a
- * stream declined here on every line -- JSON parsing off, or entries over
- * max_line_bytes -- would grow it for the life of the process. */
 static void test_declining_still_resets_the_scratch(void)
 {
     setup();
@@ -465,7 +391,6 @@ static void test_declining_still_resets_the_scratch(void)
     size_t base = arena_bytes(&g_arena);
     CHECK(base > 0);
 
-    /* What a later stage leaves behind: a block of its own. */
     CHECK(arena_alloc(&g_arena, 256 * 1024) != nullptr);
     CHECK(arena_bytes(&g_arena) > base);
     g_cfg.enabled = false;
@@ -480,15 +405,12 @@ static void test_declining_still_resets_the_scratch(void)
     CHECK_U64(arena_bytes(&g_arena), base);
 }
 
-/* The message key has to be a string. A "msg" that is an object is not a
- * message, and the line should keep its original text. */
 static void test_wrong_typed_keys(void)
 {
     setup();
     parsed_line pl;
     CHECK(run("{\"msg\":{\"a\":1},\"x\":1}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "{\"msg\":{\"a\":1},\"x\":1}");
-    /* Still consumed, so it does not turn up twice. */
     CHECK(field(&pl, "msg") == nullptr);
     check_field(&pl, "x", "1");
 }
@@ -508,16 +430,9 @@ static void test_custom_keys(void)
     CHECK_MEM(pl.msg, pl.msg_len, "boom");
     CHECK(pl.severity == LOG_SEV_ERROR);
     CHECK(pl.has_ts);
-    /* "msg" is no longer special, so it is now an ordinary field. */
     check_field(&pl, "msg", "decoy");
 }
 
-/* An indexed configuration reads a line exactly as an unindexed one does:
- * the index is the lists' first letters worked out once instead of for
- * every line, and nothing else. Lines that use every role, none, and keys
- * that share a first letter with a role's without being one; then the lists
- * are changed and indexed again, because an index left over from the lists
- * it was made for would make the new names invisible. */
 static void test_indexed_config_agrees(void)
 {
     static const char *const LINE[] = {
@@ -555,7 +470,6 @@ static void test_indexed_config_agrees(void)
             CHECK_STR(b, a);
         }
     }
-    /* And the custom names were found as roles, not lifted as fields. */
     parsed_line pl;
     CHECK(run(LINE[4], &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "boom");
@@ -569,18 +483,15 @@ static void test_severity_from_fields(void)
 {
     log_severity sev;
 
-    /* A level spelled under its own key. */
     log_field level[] = { FLD("user", "bob"), FLD("level", "warn") };
     sev               = LOG_SEV_UNKNOWN;
     CHECK(parse_severity_from_fields(level, 2, &sev));
     CHECK(sev == LOG_SEV_WARN);
 
-    /* The words win over the number, whichever comes first. */
     log_field both[] = { FLD("status", "500"), FLD("severity", "info") };
     CHECK(parse_severity_from_fields(both, 2, &sev));
     CHECK(sev == LOG_SEV_INFO);
 
-    /* The access parsers' map, from a lifted status. */
     log_field s5[] = { FLD("response_code", "503") };
     CHECK(parse_severity_from_fields(s5, 1, &sev) && sev == LOG_SEV_ERROR);
     log_field s4[] = { FLD("status", "404") };
@@ -588,13 +499,9 @@ static void test_severity_from_fields(void)
     log_field s2[] = { FLD("status", "200") };
     CHECK(parse_severity_from_fields(s2, 1, &sev) && sev == LOG_SEV_INFO);
 
-    /* An unreadable level still leaves the status to speak. ("verbose"
-     * would not do here: it is a real spelling, and it would win.) */
     log_field fallback[] = { FLD("level", "chatty"), FLD("response_code", "500") };
     CHECK(parse_severity_from_fields(fallback, 2, &sev) && sev == LOG_SEV_ERROR);
 
-    /* What can never pass as a status: words, durations, gRPC codes,
-     * truncated or masked values, and 1xx, which maps to nothing. */
     struct {
         log_field f;
     } no[] = {
@@ -606,7 +513,7 @@ static void test_severity_from_fields(void)
     for (size_t i = 0; i < _Countof(no); i++) {
         sev = LOG_SEV_UNKNOWN;
         CHECK(!parse_severity_from_fields(&no[i].f, 1, &sev));
-        CHECK(sev == LOG_SEV_UNKNOWN); /* a refusal touches nothing */
+        CHECK(sev == LOG_SEV_UNKNOWN);
     }
 }
 
@@ -643,14 +550,6 @@ static void test_severity_from_fields(void)
 #define GOLDEN_28 "M=1 msg={\"a\":\"\\x5c/slash\\x5cb\\x5cf\\x5cr\\x5ct\",\"u\":\"\\x5cu0041\\x5cu00Ff\"} ts=- sev=0 fields=[a=/slash\\x08\\x0c\\x0d\\x09;u=A\\xc3\\xbf]"
 #define GOLDEN_29 "M=1 msg={\"x\":1e400,\"y\":9223372036854775807,\"w\":9223372036854775808} ts=- sev=0 fields=[x=1e400;y=9223372036854775807;w=9223372036854775808]"
 
-/* ---------------------------------------------------------------- golden --
- *
- * Every shape the lift has to get right, rendered to one line each and pinned.
- * The expectations were produced by the tree-walking implementation before
- * the single-pass one replaced it, so this is the differential test between
- * the two: same lines, same bytes out, or the swap is wrong. Bytes outside
- * printable ASCII are spelled \xNN so a NUL or a decoded escape is visible,
- * and the rendering escapes a backslash the same way. */
 static void render_parsed(const parsed_line *pl, buf *out)
 {
     buf_reset(out);
@@ -740,8 +639,6 @@ static void test_golden(void)
         CHECK_STR(out.p, CASES[i].want);
     }
 
-    /* Generated shapes: a value over max_field_bytes, more members than
-     * max_fields, and nesting past the ceiling. */
     static char big[4096];
     size_t      n = 0;
     n += (size_t)snprintf(big + n, sizeof(big) - n, "{\"long\":\"");
@@ -752,8 +649,6 @@ static void test_golden(void)
     CHECK(parse_line(&g_arena, &g_rendered, &g_cfg, big, n, &pl));
     CHECK(pl.matched && pl.msg == big && pl.msg_len == n);
     CHECK_U64(pl.field_count, 2);
-    /* Cut to max_field_bytes with the marker inside the limit: 1021 x's and
-     * the three dots. */
     CHECK_U64(pl.fields[0].val_len, 1024);
     CHECK_U64((unsigned char)pl.fields[0].val[1020], 'x');
     CHECK_MEM(pl.fields[0].val + 1021, 3, "...");
@@ -781,8 +676,6 @@ static void test_golden(void)
     buf_free(&out);
 }
 
-/* An empty candidate matches nothing, and is not read past its end: a key
- * that starts with a decoded NUL matches its first byte. */
 static void test_empty_candidate_matches_nothing(void)
 {
     static const char *const keys[] = { "", "level" };
@@ -791,10 +684,6 @@ static void test_empty_candidate_matches_nothing(void)
     CHECK_U64(parse_key_rank(keys, 2, "level", 5), 1);
 }
 
-/* Names whose fingerprints file them in one slot. Three of them are more
- * than a slot holds, and keys in that slot are walked through the lists
- * instead: the answers have to be the lists' either way, which run() holds
- * every parse to. */
 static void test_role_slots_that_overflow(void)
 {
     static char names[3][3];
@@ -814,8 +703,8 @@ static void test_role_slots_that_overflow(void)
     g_cfg.time_keys[0]       = names[1];
     g_cfg.time_key_count     = 1;
     g_cfg.severity_keys[0]   = names[2];
-    g_cfg.severity_keys[1]   = names[2]; /* repeated: its rank is its first place */
-    g_cfg.severity_keys[2]   = names[0]; /* and a message name as a severity too */
+    g_cfg.severity_keys[1]   = names[2];
+    g_cfg.severity_keys[2]   = names[0];
     g_cfg.severity_key_count = 3;
     parse_config_index(&g_cfg);
     CHECK(g_cfg.role_slot[__builtin_ctzll(key_bloom_bit(names[0], 2))].count == PARSE_SLOT_WALK);
@@ -827,17 +716,13 @@ static void test_role_slots_that_overflow(void)
     CHECK(run(line, &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "warn");
     CHECK(pl.has_ts);
-    CHECK(pl.severity == LOG_SEV_ERROR); /* names[2] ranks first */
+    CHECK(pl.severity == LOG_SEV_ERROR);
     check_field(&pl, "other", "1");
     CHECK_U64(pl.field_count, 1);
 }
 
 static void test_key_candidates_by_prefix(void)
 {
-    /* A candidate is matched on its whole length and not a byte more or
-     * less, however short: the ranking looks at the first two bytes before
-     * comparing, and a one-byte candidate against a one-byte key has only
-     * the one to look at. */
     setup();
     g_cfg.message_keys[0]    = "m";
     g_cfg.message_keys[1]    = "ms";
@@ -856,8 +741,6 @@ static void test_key_candidates_by_prefix(void)
     CHECK_MEM(pl.msg, pl.msg_len, "two");
     CHECK_U64(pl.field_count, 0);
 
-    /* Keys sharing a candidate's first bytes are fields: "mx" and "mes"
-     * beside "message", "messages" past it, "lvl" beside "l". */
     CHECK(run("{\"mx\":\"a\",\"mes\":\"b\",\"messages\":\"c\",\"lvl\":\"d\",\"message\":\"three\"}",
               &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "three");
@@ -868,7 +751,6 @@ static void test_key_candidates_by_prefix(void)
     check_field(&pl, "lvl", "d");
     CHECK_U64(pl.field_count, 4);
 
-    /* Rank, not order: "m" outranks "message" wherever it stands. */
     CHECK(run("{\"message\":\"later\",\"m\":\"first\"}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "first");
 }

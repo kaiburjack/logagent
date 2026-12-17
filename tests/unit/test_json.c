@@ -43,8 +43,6 @@ static void test_scalars(void)
     CHECK_U64((uint64_t)json_number_double(n), 1500);
 }
 
-/* A nanosecond timestamp needs 61 bits and does not survive a double, which is
- * why the integer and the original text are both kept. */
 static void test_large_integers(void)
 {
     json_value *n = parse("1755763200123456789");
@@ -56,11 +54,6 @@ static void test_large_integers(void)
     CHECK_MEM(n->u.num.raw, n->u.num.raw_len, "1755763200123456789");
 }
 
-/* An integer is added up as its digits are walked when it has eighteen or
- * fewer, and checked step by step when it has more; where the two meet, and
- * where the second one stops fitting, are the lengths worth reading back.
- * Every length from one digit to twenty-one, both signs, against what the
- * C library makes of the same text. */
 static void test_integers_of_every_length(void)
 {
     static const char DIGITS[] = "987654321098765432109";
@@ -83,7 +76,6 @@ static void test_integers_of_every_length(void)
         }
     }
 
-    /* The edges of the range themselves, and one past each. */
     static const struct {
         const char *text;
         bool        fits;
@@ -133,7 +125,6 @@ static void test_objects_and_arrays(void)
     check_str(json_object_get(obj, "d"), "e");
     CHECK(json_object_get(v, "nope") == nullptr);
 
-    /* Members keep document order, which is what the field lifter relies on. */
     CHECK_MEM(v->u.obj.first->key, v->u.obj.first->key_len, "a");
 }
 
@@ -143,12 +134,9 @@ static void test_string_escapes(void)
     check_str(parse("\"a\\\\b\""), "a\\b");
     check_str(parse("\"\\n\\t\\r\\b\\f\\/\""), "\n\t\r\b\f/");
     check_str(parse("\"\\u0041\\u00e9\""), "A\xC3\xA9");
-    /* A surrogate pair becomes one four-byte code point. */
     check_str(parse("\"\\ud83d\\ude00\""), "\xF0\x9F\x98\x80");
-    /* A lone surrogate cannot be encoded and becomes U+FFFD. */
     check_str(parse("\"\\ud83d\""), "\xEF\xBF\xBD");
 
-    /* An escaped NUL is legal JSON and must survive with its length intact. */
     json_value *v = parse("\"a\\u0000b\"");
     CHECK(v != nullptr && v->kind == JSON_STRING);
     if (v && v->kind == JSON_STRING) {
@@ -157,15 +145,6 @@ static void test_string_escapes(void)
     }
 }
 
-/* The span scan reads eight bytes at a time, so where a string ends relative
- * to a word boundary decides which arm of it answers: inside a word, exactly
- * on one, or past the twenty-four byte window into the memchr path. Every
- * length from nothing to well past that boundary is walked here, with each of
- * the three bytes that can end a span placed at each position in turn.
- *
- * A scan that stopped one byte early or late, or that read a lane's flag from
- * the wrong neighbour, would show up as a string of the wrong length rather
- * than as a parse failure -- which is to say, silently. */
 static void test_string_span_boundaries(void)
 {
     char doc[128], body[64];
@@ -175,15 +154,12 @@ static void test_string_span_boundaries(void)
             body[i] = (char)('a' + (i % 26));
         body[n] = '\0';
 
-        /* Clean: the whole run, then the closing quote. */
         CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s\"", body) < sizeof(doc));
         json_value *v = parse(doc);
         CHECK(v != nullptr && v->kind == JSON_STRING);
         if (v && v->kind == JSON_STRING)
             CHECK_MEM(v->u.str.s, v->u.str.len, body);
 
-        /* An escape at each position: everything before it is borrowed, the
-         * rest is decoded, and the two halves must join up. */
         for (size_t at = 0; at < n; at++) {
             char want[64];
             memcpy(want, body, n);
@@ -208,8 +184,6 @@ static void test_string_span_boundaries(void)
                 CHECK_MEM(v->u.str.s, v->u.str.len, want);
         }
 
-        /* A raw control byte at each position is not legal JSON, wherever in
-         * the word it falls. */
         for (size_t at = 0; at < n; at++) {
             char raw[64];
             memcpy(raw, body, n);
@@ -218,19 +192,13 @@ static void test_string_span_boundaries(void)
             CHECK(parse(doc) == nullptr);
         }
 
-        /* Unterminated, at every length: the scan must run out rather than
-         * walk off the end. */
         CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s", body) < sizeof(doc));
         CHECK(parse(doc) == nullptr);
     }
 
-    /* A high byte is not a control byte, and must not end a span -- the
-     * lane test for "less than 0x20" is the one that could get this wrong. */
     check_str(parse("\"caf\xC3\xA9 au lait, twenty-eight bytes\""),
               "caf\xC3\xA9 au lait, twenty-eight bytes");
 
-    /* A quote immediately after a backslash-escaped backslash: the escape is
-     * consumed, so the quote that follows really does close the string. */
     check_str(parse("\"ends with a backslash\\\\\""), "ends with a backslash\\");
 }
 
@@ -247,7 +215,6 @@ static void test_rejections(void)
         CHECK(parse(BAD[i]) == nullptr);
 }
 
-/* Log lines are overwhelmingly not JSON; that has to be cheap and correct. */
 static void test_parse_object_only(void)
 {
     arena_reset(&g_arena);
@@ -278,7 +245,6 @@ static void test_writer(void)
     CHECK(json_write(&b, parse("{\"a\":1,\"b\":[true,null],\"c\":\"x\"}")) == 0);
     CHECK_MEM(b.p, b.len, "{\"a\":1,\"b\":[true,null],\"c\":\"x\"}");
 
-    /* Numbers go back out exactly as they came in, not through a double. */
     buf_reset(&b);
     CHECK(json_write(&b, parse("{\"t\":1755763200123456789}")) == 0);
     CHECK_MEM(b.p, b.len, "{\"t\":1755763200123456789}");
@@ -290,11 +256,6 @@ static void test_writer(void)
     buf_free(&b);
 }
 
-/* Whether the scan and the tree agree on a text: the same members in the
- * same order, the same keys and scalar bytes, and a refusal for exactly what
- * the tree refuses. The fuzz target asks the same of every input it makes;
- * these are the inputs the scan's sixteen-byte windows and its pad make
- * interesting, kept so that a change to either is held to them by name. */
 static bool scan_agrees(const char *text, size_t len)
 {
     arena_reset(&g_arena);
@@ -331,10 +292,6 @@ static bool scan_agrees(const char *text, size_t len)
 static void test_scan_windows_and_pad(void)
 {
     char text[256];
-    /* A value and a key of every length up to past two windows, closed,
-     * unterminated, escaped at the end, and broken by a control byte -- so
-     * that the byte that stops the search falls at every place a window or
-     * the pad puts it, the text's end included. */
     for (unsigned len = 0; len <= 40; len++) {
         char run[48];
         memset(run, 'x', len);
@@ -357,7 +314,7 @@ static void test_scan_windows_and_pad(void)
         CHECK(scan_agrees(text, n));
         if (len) {
             n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}", run);
-            text[6 + len / 2] = '\t'; /* a raw control byte inside the string */
+            text[6 + len / 2] = '\t';
             CHECK(scan_agrees(text, n));
             text[6 + len / 2] = '\0';
             CHECK(scan_agrees(text, n));
@@ -373,8 +330,6 @@ static void test_scan_windows_and_pad(void)
 
 static void test_scan_batch_boundaries(void)
 {
-    /* Seventy members read a batch at a time come out as they do one by one,
-     * whatever the batch: one, seven, or the thirty-two parse_line asks for. */
     char   text[2048];
     size_t n = 0;
     text[n++] = '{';
@@ -408,11 +363,9 @@ static void test_scan_batch_boundaries(void)
         } while (rc > 0);
         CHECK_U64(seen, 70);
         CHECK(rc == 0);
-        CHECK(json_scan_batch(&sc, got, 1, &count) == -1 && count == 0); /* closed */
+        CHECK(json_scan_batch(&sc, got, 1, &count) == -1 && count == 0);
     }
 
-    /* A malformed member after two good ones: the two are handed over and
-     * the batch says the line is not JSON. */
     json_scan        sc;
     json_scan_member got[8];
     uint32_t         count;

@@ -77,7 +77,14 @@ CI runs all of these on every pull request that touches what they cover, and the
 workflow runs each fuzz target for minutes and the integration tests under the sanitizers
 several times over. Our sources build warning-free under the Makefile's `WARNINGS`
 (`-Wconversion` and more besides) and analyse clean: fix findings, and silence a genuine false
-positive at its site, with the reason, never by disabling a check.
+positive at its site with the tool's bare directive, never by disabling a check.
+
+The code has no comments. Names, small functions and tests say what the code does; the reasons
+for a design go in `docs/`, and the reasons for a change in its commit message. The exceptions
+are tool directives (`NOLINT`, `shellcheck`, `hadolint`, `zizmor`, `x-release-please-version`,
+the version after a pinned action's digest, the `// cbmc:` and `// expect:` lines that
+`tests/cbmc/run.sh` reads) and the chart's `# --` value descriptions, which helm-docs turns
+into its README.
 
 Rules for changes:
 
@@ -135,7 +142,8 @@ digest-only refreshes of an image, are approved by the "Dependabot auto-merge" w
 What Dependabot can't bump:
 
 - the toolchain image: its compilers follow their branch heads, and moving a pin, or the base
-  image's digest, rebuilds LLVM and GCC from source; see `deploy/dev/toolchain/Containerfile`;
+  image's digest, rebuilds LLVM and GCC from source; see "The toolchain image" in
+  [docs/development.md](docs/development.md);
 - the vendored libraries in `third_party/` (`scripts/vendor-mbedtls.sh` for Mbed TLS);
 - the kubeconform schema commits and `KUBE_VERSIONS` in `scripts/chart-lint.sh`: bump them when
   a Kubernetes minor is released.

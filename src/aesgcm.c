@@ -2,7 +2,6 @@
 
 #include <string.h>
 
-/* Both defined either way, so #if never tests an undefined name. */
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #if defined(__linux__)
@@ -20,35 +19,11 @@
 #define AESGCM_X86 0
 #endif
 
-/* Records sealed here: how a test tells this path from the library's, which
- * produces the same bytes. */
 static uint64_t g_sealed;
 
-/* GCM (NIST SP 800-38D) with a 96-bit nonce:
- *
- *   J0      = nonce || 0x00000001
- *   C       = P xor AES(J0 + 1), AES(J0 + 2), ...   the counter in the last
- *                                                    four bytes, big-endian
- *   S       = GHASH_H(A padded || C padded || len(A) || len(C)), H = AES(0)
- *   tag     = S xor AES(J0)
- *
- * GHASH multiplies by H in GF(2^128), bit-reflected. As in Gueron and
- * Kounavis, "Intel Carry-Less Multiplication Instruction and its Usage for
- * Computing the GCM Mode" (Intel, rev. 2.02), blocks are byte-reversed, so a
- * carry-less product is the field product shifted down a bit; it is shifted
- * back and reduced modulo x^128 + x^7 + x^2 + x + 1. Four products are
- * summed and reduced once: X = (X + C1)H^4 + C2 H^3 + C3 H^2 + C4 H.
- *
- * Constant time: no table index or branch depends on a secret. */
-
 #if AESGCM_ARM || AESGCM_X86
-/* The round keys and how many rounds: 10 for a 128-bit key, 14 for 256. */
 enum { AESGCM_MAX_ROUND_KEYS = 15 };
 
-/* FIPS-197 key expansion, with SubWord done by the processor's AES round: a
- * word repeated across the state makes ShiftRows a no-op, so a round with a
- * zero key applies the S-box to each byte. Words are little-endian, as the
- * key's bytes lie, so RotWord rotates right by 8 and Rcon is the low byte. */
 static bool expand_key(const uint8_t *key, size_t key_len, uint32_t (*sub_word)(uint32_t),
                        uint8_t rk[AESGCM_MAX_ROUND_KEYS][16], int *rounds)
 {
@@ -82,8 +57,6 @@ static void wipe(void *p, size_t n)
         *v++ = 0;
 }
 
-/* The bit lengths of the additional data and the text, big-endian, as the
- * last block hashed. */
 static void lengths_block(uint8_t out[16], size_t ad_len, size_t len)
 {
     uint64_t a = (uint64_t)ad_len * 8, c = (uint64_t)len * 8;
@@ -93,9 +66,7 @@ static void lengths_block(uint8_t out[16], size_t ad_len, size_t len)
     }
 }
 
-#endif /* AESGCM_ARM || AESGCM_X86 */
-
-/* ------------------------------------------------------------------ arm64 -- */
+#endif
 
 #if AESGCM_ARM
 __attribute__((target("+aes"))) static uint32_t sub_word_arm(uint32_t w)
@@ -117,8 +88,6 @@ __attribute__((target("+aes"))) static inline uint8x16_t arm_block(const arm_key
     return veorq_u8(vaeseq_u8(s, k->rk[k->nr - 1]), k->rk[k->nr]);
 }
 
-/* Four blocks, a round of each in turn: the rounds of one block wait on one
- * another, those of four do not. */
 __attribute__((target("+aes"))) static inline void arm_block4(const arm_keys *k, uint8x16_t *s0,
                                                               uint8x16_t *s1, uint8x16_t *s2,
                                                               uint8x16_t *s3)
@@ -143,7 +112,6 @@ static inline uint8x16_t arm_reverse(uint8x16_t x)
     return vextq_u8(x, x, 8);
 }
 
-/* A carry-less 128 x 128 product, not reduced: low and high halves. */
 typedef struct {
     uint64x2_t lo, hi;
 } arm_wide;
@@ -163,12 +131,9 @@ __attribute__((target("+aes"))) static inline arm_wide arm_clmul(uint64x2_t a, u
     return (arm_wide){ veorq_u64(t0, vextq_u64(z, m, 1)), veorq_u64(t1, vextq_u64(m, z, 1)) };
 }
 
-/* The register shifted by n bytes as one 128-bit value: up (PSLLDQ) and
- * down (PSRLDQ). */
 #define ARM_UP(x, n)   vreinterpretq_u32_u8(vextq_u8(vdupq_n_u8(0), vreinterpretq_u8_u32(x), 16 - (n)))
 #define ARM_DOWN(x, n) vreinterpretq_u32_u8(vextq_u8(vreinterpretq_u8_u32(x), vdupq_n_u8(0), (n)))
 
-/* Shifted up a bit and reduced: the field product, in the reversed bytes. */
 static inline uint64x2_t arm_reduce(arm_wide p)
 {
     uint32x4_t t3 = vreinterpretq_u32_u64(p.lo), t6 = vreinterpretq_u32_u64(p.hi);
@@ -198,8 +163,6 @@ __attribute__((target("+aes"))) static inline uint64x2_t arm_mul(uint64x2_t a, u
     return arm_reduce(arm_clmul(a, b));
 }
 
-/* A block of the text or the additional data, hashed into x: reversed into
- * the multiplier's order and multiplied by H. */
 __attribute__((target("+aes"))) static inline uint64x2_t arm_absorb(uint64x2_t x, uint8x16_t blk,
                                                                     uint64x2_t h)
 {
@@ -212,7 +175,6 @@ __attribute__((target("+aes"))) static inline uint8x16_t arm_counter(uint8x16_t 
         vsetq_lane_u32(__builtin_bswap32(n), vreinterpretq_u32_u8(j0), 3));
 }
 
-/* Hashes `n` bytes, the last block padded with zeros. */
 __attribute__((target("+aes"))) static uint64x2_t arm_absorb_bytes(uint64x2_t x, const uint8_t *p,
                                                                    size_t n, uint64x2_t h)
 {
@@ -290,11 +252,9 @@ __attribute__((target("+aes"))) static void arm_seal(const uint8_t rk[][16], int
     wipe(&k, sizeof(k));
 }
 
-/* AES and PMULL are in nearly every arm64 core but not required, so they
- * are detected: from hwcap on Linux; Apple processors have both. */
 static bool arm_can(void)
 {
-    static int known; /* 0 not asked yet, 1 it can, -1 it cannot */
+    static int known;
     if (!known) {
 #if defined(__linux__)
         unsigned long hw = getauxval(AT_HWCAP);
@@ -307,9 +267,7 @@ static bool arm_can(void)
     }
     return known > 0;
 }
-#endif /* AESGCM_ARM */
-
-/* ----------------------------------------------------------------- x86-64 -- */
+#endif
 
 #if AESGCM_X86
 #define AESGCM_X86_TARGET __attribute__((target("aes,pclmul,ssse3,sse4.1")))
@@ -488,11 +446,9 @@ x86_seal(const uint8_t rk[][16], int nr, const uint8_t nonce[12], const uint8_t 
 #undef X86_LOAD
 #undef X86_STORE
 
-/* Leaf 1, ECX: bit 25 AES-NI, bit 1 PCLMULQDQ, bit 9 SSSE3, bit 19 SSE4.1;
- * every x86-64 of the last ten years has them. Checked once. */
 static bool x86_can(void)
 {
-    static int known; /* 0 not asked yet, 1 it can, -1 it cannot */
+    static int known;
     if (!known) {
         unsigned a = 0, b = 0, c = 0, d = 0;
         unsigned want = (1u << 25) | (1u << 1) | (1u << 9) | (1u << 19);
@@ -500,16 +456,12 @@ static bool x86_can(void)
     }
     return known > 0;
 }
-#endif /* AESGCM_X86 */
-
-/* -------------------------------------------------------------------- api -- */
+#endif
 
 bool aesgcm_seal(const uint8_t *key, size_t key_len, const uint8_t nonce[12], const uint8_t *ad,
                  size_t ad_len, const uint8_t *in, size_t len, uint8_t *out, uint8_t tag[16])
 {
 #if AESGCM_ARM || AESGCM_X86
-    /* Every slot written, the ones past the last round key as zeros: the
-     * sealers load all of them. */
     uint8_t rk[AESGCM_MAX_ROUND_KEYS][16] = { { 0 } };
     int     nr = 0;
 #if AESGCM_ARM

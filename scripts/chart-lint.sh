@@ -1,45 +1,4 @@
 #!/usr/bin/env bash
-# Lints and unit-tests the Helm chart without a cluster:
-#
-#   LOGAGENT_IMAGE=logagent:dev scripts/chart-lint.sh
-#
-# For every values variant (the defaults, charts/logagent/ci/*-values.yaml and
-# charts/logagent/tests/values/*.yaml), the script:
-#   - lints the chart with `helm lint --strict`.
-#   - renders it and validates it with kubeconform -strict against the last
-#     three Kubernetes minors. This includes the CRD schema of
-#     ServiceMonitor. The LogConfig CRD has no published schema, so the
-#     apiserver checks it in scripts/chart-smoke.sh instead.
-#   - renders it and lints it with kube-linter (.kube-linter.yaml).
-#   - renders the agent's config.yaml and the control plane's, and checks each
-#     with the agent itself in the image LOGAGENT_IMAGE: `logagent -t -c`, with
-#     --control-plane for the control plane's.
-#
-# Then it checks that:
-#   - no selector holds a version label. This covers the selectors of
-#     Services, workloads, the PDB, the NetworkPolicy, the ServiceMonitors and
-#     the anti-affinity. A Service whose selector includes the version loses
-#     its endpoints on every rollout.
-#   - a new chart version alone changes no pod template, as long as the image
-#     is pinned by tag or by digest. Without a pin, the image itself changes,
-#     which is correct. A changed pod template restarts every pod for no
-#     reason.
-#   - each dashboard's ConfigMap is small enough for `kubectl apply` to store
-#     in its last-applied-configuration annotation.
-#
-# Finally, helm-unittest runs charts/logagent/tests/*_test.yaml, and helm-docs
-# must leave charts/logagent/README.md unchanged. helm-docs rewrites the file
-# in place, so after a failure the file is up to date and only needs to be
-# committed.
-#
-# The tools are the versions pinned in tools/go.mod (kube-linter:
-# tools/kube-linter/go.mod), run with scripts/tool. Environment:
-#   LOGAGENT_IMAGE      the agent's image to check the configs with; without
-#                       it that step is skipped, with a warning
-#   CONTAINER_ENGINE    docker (default) or podman
-#   KUBECONFORM_CACHE   directory to cache downloaded schemas in (optional)
-# The script also runs with macOS's bash 3.2, so empty arrays are expanded as
-# ${a[@]+...}.
 set -euo pipefail
 shopt -s nullglob
 
@@ -47,11 +6,6 @@ cd "$(dirname "$0")/.."
 CHART=charts/logagent
 tool() { scripts/tool "$@"; }
 
-# The last three Kubernetes minors. Their schemas are pinned by commit:
-# Kubernetes (yannh/kubernetes-json-schema) and CRDs (datreeio/CRDs-catalog).
-# A released version's schema never changes. Update the refs when adding a
-# new minor here. Do this by hand, because no Dependabot ecosystem covers
-# them.
 KUBE_VERSIONS=(1.35.11 1.36.7 1.37.3)
 K8S_SCHEMAS_REF=e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1
 CRD_SCHEMAS_REF=b47880ea17febcd167ee477066b2dee882a5c37a
@@ -60,7 +14,7 @@ SCHEMA_CRD="https://raw.githubusercontent.com/datreeio/CRDs-catalog/$CRD_SCHEMAS
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-chmod 755 "$WORK" # the agent's container reads it as another user
+chmod 755 "$WORK"
 cache=()
 if [ -n "${KUBECONFORM_CACHE:-}" ]; then
   mkdir -p "$KUBECONFORM_CACHE"
@@ -71,13 +25,10 @@ if [ -z "${LOGAGENT_IMAGE:-}" ]; then
   echo "::warning::LOGAGENT_IMAGE is not set: the rendered configs are not checked by the agent"
 fi
 
-# Prints the `config.yaml: |` block scalar of the ConfigMap in a rendered
-# template.
 config_of() {
   awk '/^  config.yaml: \|$/ { on = 1; next } on && /^    / { print substr($0, 5); next } on { exit }' "$1"
 }
 
-# check_config FILE [--control-plane]: checks FILE with the agent itself.
 check_config() {
   local file=$1
   shift
@@ -87,8 +38,6 @@ check_config() {
     "$LOGAGENT_IMAGE" "$@" -t -c "/cfg/$(basename "$file")"
 }
 
-# versioned_selectors FILE: fails on a version label inside any selector
-# block (selector, matchLabels, podSelector, labelSelector) of FILE.
 versioned_selectors() {
   if ! awk '
     { indent = match($0, /[^ ]/) - 1 }
@@ -128,10 +77,6 @@ for v in default "$CHART"/ci/*-values.yaml "$CHART"/tests/values/*.yaml; do
 done
 
 echo "::group::a chart version alone rolls no pod"
-# Renders the workloads from this chart and from a copy with a different
-# version and appVersion, and compares them without their own metadata.
-# Labels in the workload's metadata do not restart pods. The token Secret is
-# set by name, because `helm template` cannot look up the generated one.
 cp -R "$CHART" "$WORK/bumped"
 sed -E 's/^(version|appVersion): .*/\1: "99.99.99"/' "$CHART/Chart.yaml" > "$WORK/bumped/Chart.yaml"
 without_metadata() { awk '/^metadata:/ { skip = 1; next } skip && /^[^ ]/ { skip = 0 } !skip'; }
@@ -151,12 +96,6 @@ done
 echo "::endgroup::"
 
 echo "::group::each dashboard's ConfigMap fits in the annotation an apply keeps of it"
-# `kubectl apply`, and Argo CD with its default settings, store the applied
-# object as JSON in the last-applied-configuration annotation. The apiserver
-# rejects an object whose annotations total more than 262144 bytes. This
-# check counts the size of that JSON: every byte of each rendered ConfigMap,
-# plus one for each quote and backslash, plus five for each of < > &, which
-# Go writes as \u003c and similar.
 tool helm template logagent "$CHART" --namespace logagent --set grafanaDashboard.enabled=true \
   --show-only templates/grafana-dashboard.yaml > "$WORK/dashboard.yaml"
 if ! LC_ALL=C awk -v max=262144 '

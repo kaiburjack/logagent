@@ -1,12 +1,3 @@
-# The same tiny application built against whichever Spring Boot the build arg
-# names, so the agent's spring parser is tested against what each major
-# version actually prints rather than a memory of it.
-#
-#   podman build --build-arg BOOT_VERSION=2.7.18 -t springnoise:2.7.18 deploy/dev/springnoise
-#   podman build --build-arg BOOT_VERSION=3.5.4  -t springnoise:3.5.4  deploy/dev/springnoise
-#
-# Nothing is tuned: no logback.xml, no pattern override. Java 17 is the one
-# release every Boot from 2.7 to current runs on.
 FROM docker.io/library/maven:3-eclipse-temurin-17 AS build
 ARG BOOT_VERSION=3.5.4
 WORKDIR /src

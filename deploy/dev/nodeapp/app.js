@@ -1,8 +1,3 @@
-// The polyglot Node voice, each line produced by the real library: morgan's
-// dev access format, pino through pino-pretty, winston's simple format, and
-// the runtime's own uncaught-style stacks via console.error. Defaults
-// everywhere -- what these emit into a container is exactly what logagent
-// has to read.
 const express = require('express');
 const morgan = require('morgan');
 const pino = require('pino');

@@ -1,7 +1,4 @@
 // cbmc: --unwind 11
-/* A varint, for every one of the 2^64 values: it is written in as many bytes
- * as it was measured at, one to ten, into a buffer of exactly that size, and
- * reading those bytes gives the value back and ends on the last of them. */
 #include <stdlib.h>
 
 #include "proto.c"

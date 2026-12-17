@@ -41,27 +41,6 @@ long long it_now_ms(void)
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L;
 }
 
-/* Waiting for a count to grow.
- *
- * The suite runs its cases concurrently, with dozens of agents at a time. A
- * deadline that is enough on an idle machine is too short on a loaded one.
- * For example, a rotation case can wait eight seconds for records that arrive
- * after nine. Multiplying every deadline would fix that, but then every real
- * failure takes that much longer to report, such as forty seconds to learn
- * that a count was wrong.
- *
- * A fixed deadline measures the wrong thing. What tells a slow agent from a
- * stuck one is whether anything still arrives. A slow agent delivers late,
- * and a broken agent delivers nothing more. So these helpers apply the
- * caller's timeout to each stall, and restart it whenever the count changes.
- * A loaded machine gets as long as it needs, and a real failure is reported
- * quickly.
- *
- * IT_WAIT_CEILING_MS limits the total wait, for the case where something
- * delivers one record at a time forever.
- *
- * The caller passes plain milliseconds. LOGAGENT_ITEST_TIMEOUT_SCALE
- * multiplies them for a machine slower than the ones this was written on. */
 #define IT_WAIT_CEILING_MS 60000
 
 static int scaled(int timeout_ms)
@@ -76,9 +55,6 @@ static int scaled(int timeout_ms)
     return timeout_ms * scale;
 }
 
-/* Polls `probe` every 20 ms until it returns at least `want`. Returns false
- * once the value has not changed for `stall_ms`, or after IT_WAIT_CEILING_MS
- * in total. */
 static bool wait_for_progress(unsigned long long (*probe)(const void *ud), const void *ud,
                               unsigned long long want, int stall_ms)
 {
@@ -102,8 +78,6 @@ static bool wait_for_progress(unsigned long long (*probe)(const void *ud), const
     return false;
 }
 
-/* This wait uses a plain deadline, because a listening socket has no partial
- * progress to observe. */
 bool it_wait_port(int port, int timeout_ms)
 {
     timeout_ms = scaled(timeout_ms);
@@ -126,12 +100,6 @@ bool it_wait_port(int port, int timeout_ms)
     return false;
 }
 
-/* Appends to `inodes`, up to `cap` entries, the inodes of the sockets
- * listening on `port`, read from one of the kernel's TCP tables. Each line of
- * the table reads
- *   sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
- * The port is in hex after the last colon of the local address, and LISTEN is
- * state 0A. */
 static void listen_inodes(const char *table, int port, unsigned long *inodes, size_t cap,
                           size_t *n)
 {
@@ -144,7 +112,7 @@ static void listen_inodes(const char *table, int port, unsigned long *inodes, si
         unsigned      st    = 0;
         unsigned long inode = 0;
         if (sscanf(line, " %*d: %127s %*s %x %*s %*s %*s %*s %*s %lu", local, &st, &inode) != 3)
-            continue; /* the header line */
+            continue;
         const char *colon = strrchr(local, ':');
         if (st == 0x0A && colon && strtol(colon + 1, nullptr, 16) == port && *n < cap)
             inodes[(*n)++] = inode;
@@ -183,8 +151,6 @@ bool it_port_is_pids(int port, pid_t pid)
     closedir(d);
     return own;
 }
-
-/* ------------------------------------------------------------ scratch -- */
 
 char *it_tmpdir(void)
 {
@@ -268,8 +234,6 @@ char *it_make_container_dir(const char *root, const char *ns, const char *pod, c
     return path;
 }
 
-/* --------------------------------------------------------------- files -- */
-
 int it_append(const char *path, const void *data, size_t len)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644);
@@ -330,15 +294,6 @@ char *it_read_file(const char *path)
     return p;
 }
 
-/* Replaces the file at `path` with `len` bytes of `data`. Writes a temporary
- * file next to it and renames it over `path`, instead of truncating and
- * filling the file in place. Another process reads these files while they
- * are rewritten. This applies to the files a case and its stubs share, and
- * to the Secrets and tokens a case gives the agent. With fopen("w"), a
- * reader between the truncate and the write sees an empty file, so it reads
- * a count of zero, a status no case set, or an unusable credential. A reader
- * sees a rename either completely or not at all, like the swap of `..data`
- * that updates a mounted Secret. Returns 0, or -1 on error. */
 static int replace_file(const char *path, const void *data, size_t len)
 {
     char tmp[PATH_MAX];
@@ -362,8 +317,6 @@ int it_write_file(const char *path, const char *text)
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
                   const char *msg)
 {
-    /* Write the whole line, however long. A line cut to the buffer size would
-     * lose its newline and run into the next line written. */
     const char *at = ts ? ts : "2026-08-21T09:00:00.000000000Z";
     char        line[65536];
     int         n = snprintf(line, sizeof(line), "%s %s %s %s\n", at, stream, tag, msg);
@@ -380,8 +333,6 @@ int it_append_cri(const char *path, const char *ts, const char *stream, const ch
     return rc;
 }
 
-/* ------------------------------------------------------------- process -- */
-
 static bool          g_spawn_nofile;
 static struct rlimit g_spawn_nofile_is;
 
@@ -391,12 +342,6 @@ void it_next_spawn_nofile(unsigned long soft, unsigned long hard)
     g_spawn_nofile_is = (struct rlimit){ .rlim_cur = soft, .rlim_max = hard };
 }
 
-/* Makes the calling child receive SIGKILL when `parent`, the case that
- * forked it, dies. Returns false if the parent already died. Without this,
- * an agent or stub left behind by a killed case keeps its port. The next case
- * given that port, in this run or the next, then connects to the old
- * process. Each case's own process in turn dies with the runner (see
- * tests/harness.c). */
 static bool die_with_case(pid_t parent)
 {
     return prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent;
@@ -420,11 +365,6 @@ int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
         if (limited && setrlimit(RLIMIT_NOFILE, &g_spawn_nofile_is) != 0)
             _exit(126);
         if (stderr_path) {
-            /* O_APPEND, because an agent and a control plane can share one
-             * log. Without it, each process writes at its own offset. One
-             * then overwrites the other's lines, or writes after a run of
-             * NULs when the other truncated the file at its start, and a
-             * case cannot find the line it looks for. */
             int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o644);
             if (fd >= 0) {
                 dup2(fd, STDERR_FILENO);
@@ -480,8 +420,6 @@ void it_kill(it_proc *p)
     free(p->stderr_path);
     p->stderr_path = nullptr;
 }
-
-/* --------------------------------------------------------------- output -- */
 
 size_t it_count_lines(const char *path)
 {
@@ -574,8 +512,6 @@ void it_wait_settled(const char *path, int quiet_ms, int timeout_ms)
     }
 }
 
-/* A minimal JSON reader. It handles only what the agent's own JSON writer
- * produces, because these lines come from that writer. */
 char *it_json_str(const char *line, const char *key)
 {
     char pattern[64];
@@ -612,7 +548,7 @@ char *it_json_str(const char *line, const char *key)
         case 'u': {
             unsigned v = 0;
             if (sscanf(p + 1, "%4x", &v) == 1) {
-                out[o++] = (char)v; /* only control characters use this form */
+                out[o++] = (char)v;
                 p += 4;
             }
             break;
@@ -633,12 +569,6 @@ bool it_json_true(const char *line, const char *key)
     return strstr(line, pattern) != nullptr;
 }
 
-
-/* -------------------------------------------------------------- metrics -- */
-
-/* Sends one blocking HTTP/1.0 GET. The agent's telemetry server closes the
- * connection after each HTTP/1.0 request, so reading to EOF gets the whole
- * response. */
 static char *http_get(int port, const char *path)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -765,10 +695,6 @@ int it_dial(int port)
 int it_dribble_until_closed(int fd, int gap_ms, int budget_ms)
 {
     for (int waited = 0; waited < budget_ms; waited += gap_ms) {
-        /* Send one more byte of a request line that never ends. If the server
-         * has closed the socket, the write fails, or the server's kernel
-         * sends a reset that the next read reports. Either way, the close has
-         * arrived. */
         if (write(fd, "G", 1) != 1)
             return waited;
 
@@ -793,10 +719,6 @@ int it_http_status(int port, const char *path)
     return status;
 }
 
-/* Returns whether the label pair `pair` appears in a series' label section
- * `labels`. The pair has the form `key="value"` and is `plen` bytes long, not
- * NUL-terminated. It must start at a pair boundary, so that `app="x"` does
- * not match `myapp="x"`. */
 static bool label_pair_present(const char *labels, size_t llen, const char *pair, size_t plen)
 {
     if (plen > llen)
@@ -815,20 +737,11 @@ bool it_metric(int port, const char *name, unsigned long long *out)
     char *body = http_get(port, "/metrics");
     if (!body)
         return false;
-    /* Ignore a scrape that was refused or cut short. A line cut after
-     * "logagent_files_open " would read as 0, which is exactly the value that
-     * a wait for a gauge to come back down looks for. So only a 200 response
-     * is read, and only the lines that end with a newline. */
     if (strncmp(body, "HTTP/1.", 7) != 0 || atoi(body + 9) != 200) {
         free(body);
         return false;
     }
 
-    /* The query is a family name with optional label pairs. A series matches
-     * if it has every queried pair. Extra labels on the series are allowed.
-     * The values of all matching series are summed. So a family can get a
-     * new label without breaking the tests that do not use it, and a query
-     * without labels returns the family total. */
     const char *brace = strchr(name, '{');
     size_t      flen  = brace ? (size_t)(brace - name) : strlen(name);
 
@@ -850,7 +763,6 @@ bool it_metric(int port, const char *name, unsigned long long *out)
                 if (close && close[1] == ' ') {
                     bool ok = true;
                     if (brace) {
-                        /* Check each queried pair. */
                         const char *q = brace + 1;
                         while (ok && *q && *q != '}') {
                             const char *end = strchr(q, '"');
@@ -898,11 +810,6 @@ static unsigned long long probe_metric(const void *ud)
 
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms)
 {
-    /* A want of 0 is met by every reading, including the 0 that probe_metric
-     * returns for an unreachable agent, because probe_metric cannot tell a
-     * missing series from a dead process. Such a check can never fail, so
-     * this function fails it instead. Use it_wait_metric_below to wait for a
-     * gauge to come back down. */
     if (want == 0) {
         fprintf(stderr, "it_wait_metric(%s, 0) cannot fail; use it_wait_metric_below\n", name);
         return false;
@@ -936,8 +843,6 @@ bool it_wait_metric_below(int port, const char *name, unsigned long long want, i
     return false;
 }
 
-/* ------------------------------------------------------------ stub sink -- */
-
 static int stub_read_status(const it_stub *s)
 {
     FILE *f = fopen(s->ctl, "r");
@@ -950,8 +855,6 @@ static int stub_read_status(const it_stub *s)
     return status;
 }
 
-/* Returns the token lifetime in seconds from the control file, which holds
- * "<status> <token-ttl-seconds>". The default is 3600. */
 static int stub_read_ttl(const it_stub *s)
 {
     FILE *f = fopen(s->ctl, "r");
@@ -974,10 +877,6 @@ static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
     snprintf(out, cap, "%s/stub.%s", s->dir, what);
 }
 
-/* Replaces the stub file `what` with `text` (see replace_file). nullptr
- * writes an empty file. The stub reads settings while the case may be
- * writing them, and the case reads counters while the stub may be updating
- * them. */
 static void stub_write_file(const it_stub *s, const char *what, const char *text)
 {
     char path[600];
@@ -991,15 +890,10 @@ static unsigned long stub_read_count(const it_stub *s, const char *what);
 static bool stub_header_of(const it_stub *s, const char *what, const char *name, char *out,
                            size_t cap);
 
-/* Saves a body accepted while it_stub_keep() is active. Appends it to
- * stub.kept, which a case searches as a whole. Also writes it alone to
- * stub.kept.<n>, numbered in the order received, for a case that must parse
- * each body separately, such as a compressed one. */
 static void stub_keep(const it_stub *s, const char *body, size_t len, const char *headers)
 {
     char path[600];
     if (headers) {
-        /* Also save the request headers, as stub.kepthdr.<n>. */
         char hwhat[32];
         snprintf(hwhat, sizeof(hwhat), "kepthdr.%lu", stub_read_count(s, "keptn"));
         stub_file(s, hwhat, path, sizeof(path));
@@ -1020,22 +914,15 @@ static void stub_keep(const it_stub *s, const char *body, size_t len, const char
     stub_write_u64(s, "keptn", n + 1);
 }
 
-/* Saves the header block of the request just read, so that a case can check
- * any header without the stub having to parse it. */
 static void stub_save_headers(const it_stub *s, const char *head)
 {
     stub_write_file(s, "headers", head);
 }
 
-/* Format of the ConfigMap response: the stored `data` block inside the
- * object a client expects. */
 #define CM_SHAPE                                                                                   \
     "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"logagent-overrides\","      \
     "\"namespace\":\"logagent-ns\",\"resourceVersion\":\"%lu\"},%s}"
 
-/* Reads the stub file `what` into `out`, NUL-terminated, at most cap - 1
- * bytes. Returns the number of bytes read, or 0 if the file is missing or
- * empty. For a pod LIST, 0 means "no pods", not an error. */
 static size_t stub_read_file(const it_stub *s, const char *what, char *out, size_t cap)
 {
     char path[600];
@@ -1064,8 +951,6 @@ static void stub_write_u64(const it_stub *s, const char *what, unsigned long v)
     stub_write_file(s, what, text);
 }
 
-/* Like stub_read_u64, but a missing or empty file reads as 0 instead of 1.
- * For counters, which start at 0, not versions, which start at 1. */
 static unsigned long stub_read_count(const it_stub *s, const char *what)
 {
     char text[64];
@@ -1095,20 +980,13 @@ static void stub_note(const it_stub *s, unsigned long long body_bytes, int statu
     fclose(f);
 }
 
-/* The parts of one request the stub uses: the method and path to route the
- * response, the headers for the case to check, and the body length. The body
- * itself goes into a separate buffer. */
 typedef struct {
     char   method[12];
     char   path[512];
-    /* The whole header block, verbatim and NUL-terminated, so that a case
-     * can check headers the stub does not use, such as Content-Type or
-     * Authorization. Truncated, not grown, because no sink sends a request
-     * whose headers do not fit in 4 KB. */
     char   headers[4096];
     bool   metadata_flavor;
     long   body_len;
-    size_t body_have; /* bytes stored in the capture buffer */
+    size_t body_have;
 } stub_req;
 
 static long long stub_mono_us(void)
@@ -1118,19 +996,6 @@ static long long stub_mono_us(void)
     return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000L;
 }
 
-/* Reads one request from `fd` into `req`, and up to bodycap - 1 bytes of its
- * body into `bodybuf`. Returns false if the connection closes first, or if
- * the request head does not fit in 8 KB. A kept connection carries several
- * requests, so this is called once per request.
- *
- * `pace_us` is the time between body reads after the first, for the slow
- * stub. It lets the scenario control the upload rate. The pace follows the
- * clock: read n is due n * `pace_us` after the start. If the stub was kept
- * off the CPU and a read is late, the reads that came due meanwhile follow
- * at once. If the stub instead slept a fixed time before every read, a
- * starved stub would read at a fraction of the rate. The data still in the
- * client's kernel after its last write would then take longer to drain than
- * the scenario's timeout. */
 static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodycap,
                               unsigned pace_us)
 {
@@ -1156,7 +1021,6 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
             }
     }
 
-    /* "METHOD /path HTTP/1.1" */
     const char *sp = strchr(head, ' ');
     if (sp && (size_t)(sp - head) < sizeof(req->method)) {
         memcpy(req->method, head, (size_t)(sp - head));
@@ -1175,8 +1039,6 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
     memcpy(req->headers, head, hlen);
     req->headers[hlen] = '\0';
 
-    /* The metadata server rejects requests without this header, and so does
-     * the stub, because a missing header is the bug to catch. */
     req->metadata_flavor = strcasestr(head, "metadata-flavor: google") != nullptr;
 
     const char *cl = strcasestr(head, "content-length:");
@@ -1251,10 +1113,6 @@ static bool write_whole(int fd, const char *p, size_t n)
     return true;
 }
 
-/* Writes the response head `resp` with an extra X-Pad header of `pad` bytes
- * after the status line. The end of the head follows 200 ms after the rest,
- * so that a client has read past any head size limit of its own before it
- * sees the end. */
 static bool write_padded_head(int fd, const char *resp, size_t n, unsigned long pad)
 {
     size_t first = 0;
@@ -1275,9 +1133,6 @@ static bool write_padded_head(int fd, const char *resp, size_t n, unsigned long 
     return write_whole(fd, "\r\n", 2) && write_whole(fd, resp + first, n - first);
 }
 
-/* Sends a response cut short after its head and 100 bytes of its body (see
- * it_stub_cut_answer). The caller closes `fd` afterwards, which resets the
- * connection for IT_CUT_RESET. */
 static void stub_cut_answer(int fd, int status, it_cut how)
 {
     char head[256];
@@ -1301,16 +1156,12 @@ static void stub_cut_answer(int fd, int status, it_cut how)
     if (!write_whole(fd, head, (size_t)n) || !write_whole(fd, part, sizeof(part)))
         return;
     if (how == IT_CUT_HOLD) {
-        /* Wait until the client gives up on the rest at its deadline, or
-         * sends nothing for 60 seconds. */
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         char          drain[512];
         while (poll(&pfd, 1, 60000) > 0 && read(fd, drain, sizeof(drain)) > 0) {
         }
         return;
     }
-    /* Give the client time to read what was sent before the connection
-     * ends. */
     usleep(200 * 1000);
     if (how == IT_CUT_RESET) {
         struct linger lg = { .l_onoff = 1, .l_linger = 0 };
@@ -1318,10 +1169,6 @@ static void stub_cut_answer(int fd, int status, it_cut how)
     }
 }
 
-/* Writes the metadata server's response for `path` into `out`. Returns its
- * length, or -1 for an unknown path. The values are fixed because the tests
- * check them. The token changes with each request, so that a refresh is
- * visible. */
 static int stub_metadata_body(const it_stub *s, const char *path, unsigned token_no, char *out,
                               size_t cap)
 {
@@ -1355,15 +1202,9 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
                         stub_read_ttl(s));
     }
 
-    return -1; /* 404 */
+    return -1;
 }
 
-/* --------------------------------------------------------------- gRPC -- */
-
-/* Reads the gRPC response settings from the stub file "grpc", which holds
- * "<grpc-status> <trailers-only>". it_stub_grpc_reply() and
- * it_stub_grpc_trailers_only() write it. The stub reads it again for every
- * request, so that a scenario can change it during a run. */
 static void grpc_read_reply(const it_stub *s, int *code, bool *trailers_only)
 {
     char   text[64];
@@ -1383,59 +1224,30 @@ static void grpc_read_reply(const it_stub *s, int *code, bool *trailers_only)
 
 #if LOGAGENT_HAVE_H2
 
-/* A gRPC server built on the same nghttp2 library that the agent links. The
- * other stubs in this file print their protocol as text, which works because
- * HTTP/1.1 is text. HTTP/2 is binary. A hand-written frame stream would be a
- * second implementation of the code under test, and could share the
- * client's bugs.
- *
- * Like the HTTP stub, it takes one connection at a time, because the accept
- * loop is serial. It serves calls on that connection until the client closes
- * it.
- */
-
 typedef struct {
     it_stub *s;
     int32_t  stream_id;
-    char    *msg;      /* the request message, without the 5-byte prefix */
+    char    *msg;
     size_t   cap;
     size_t   len;
-    bool     overflow; /* more data arrived than fits in msg */
-    size_t   seen;     /* bytes of DATA, including the 5-byte prefix */
+    bool     overflow;
+    size_t   seen;
     bool     answered;
-    bool     bad_frame; /* it_stub_grpc_bad_frame: send a bad frame */
-    /* The request headers, as "name: value" lines like the HTTP stub saves,
-     * so that it_stub_last_header() works in both modes. HPACK delivers them
-     * decoded one at a time, not as one block, so they are collected here. */
+    bool     bad_frame;
     char     hdrs[4096];
     size_t   hdrs_len;
-    /* The names of the headers sent never-indexed, one per line. */
     char     noindex[1024];
     size_t   noindex_len;
-    /* The first byte of the 5-byte message prefix, the gRPC compressed flag.
-     * The prefix is stripped from the body, so the flag is saved here for
-     * scenarios that check it. */
     unsigned char flag;
     bool          have_flag;
-    /* For a long response (it_stub_reply_bytes): the filler bytes still to
-     * send, and whether the prefix was sent. */
     unsigned long long reply_left;
     bool               reply_prefixed;
-    /* Otherwise the framed message from it_stub_set_reply, prefix included,
-     * and how much of it was sent. */
     const uint8_t *reply;
     size_t         reply_len, reply_off;
-    /* The response trailers, which end the stream. grpc_end_message()
-     * submits them from the read callback that ends the message. If they
-     * were submitted earlier, nghttp2 would send them first, and the stream
-     * would end without a message. Their values are stored here or in
-     * grpc_answer's static details buffer. */
     nghttp2_nv trailers[5];
     size_t     trailer_count;
     char       code_text[16];
     char       pushback[64];
-    /* it_stub_grpc_early: respond on the first part of the message, and
-     * close the connection once the response is sent. */
     bool early;
     bool hang_up;
 } grpc_conn;
@@ -1457,7 +1269,7 @@ static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
 
     size_t need = namelen + 2 + valuelen + 2;
     if (gc->hdrs_len + need >= sizeof(gc->hdrs))
-        return 0; /* headers past the buffer are dropped, not a failure */
+        return 0;
     memcpy(gc->hdrs + gc->hdrs_len, name, namelen);
     gc->hdrs_len += namelen;
     gc->hdrs[gc->hdrs_len++] = ':';
@@ -1470,8 +1282,6 @@ static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
     return 0;
 }
 
-/* Returns how many filler response headers to send before the trailers, so
- * that a scenario can push grpc-status past the client's header table. */
 static int stub_grpc_pad(const it_stub *s)
 {
     char   text[32];
@@ -1487,8 +1297,6 @@ static size_t stub_grpc_long(const it_stub *s)
     return v > IT_GRPC_LONG_HEADER_MAX ? IT_GRPC_LONG_HEADER_MAX : v;
 }
 
-/* Marks the end of the message data without END_STREAM, and submits the
- * trailers, which end the stream after the message. */
 static void grpc_end_message(nghttp2_session *sess, int32_t stream_id, grpc_conn *gc,
                              uint32_t *data_flags)
 {
@@ -1502,8 +1310,6 @@ static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, ui
 {
     (void)ud;
 
-    /* A filler message of the length the scenario set, for a case about a
-     * response longer than the client accepts. */
     grpc_conn *gc = source->ptr;
     if ((gc->reply_left || !gc->reply_prefixed) && stub_read_count(gc->s, "replybytes")) {
         size_t n = 0;
@@ -1528,8 +1334,6 @@ static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, ui
         return (nghttp2_ssize)(n + put);
     }
 
-    /* The message the scenario set, or an empty WriteLogEntriesResponse,
-     * which has no fields: the 5-byte prefix and a zero-length message. */
     size_t put = gc->reply_len - gc->reply_off < length ? gc->reply_len - gc->reply_off : length;
     memcpy(out, gc->reply + gc->reply_off, put);
     gc->reply_off += put;
@@ -1538,8 +1342,6 @@ static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, ui
     return (nghttp2_ssize)put;
 }
 
-/* Encodes `in` as standard base64 with padding, for
- * grpc-status-details-bin. Returns the output length. */
 static size_t grpc_b64(char *out, size_t cap, const unsigned char *in, size_t n)
 {
     static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1578,12 +1380,8 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         return;
     gc->answered = true;
 
-    /* it_stub_grpc_hold_pinging: never respond. The serving loop sends the
-     * pings. */
     if (stub_read_count(gc->s, "pingms"))
         return;
-    /* it_stub_grpc_bad_frame: the serving loop sends a forbidden frame
-     * instead of a response. */
     if (stub_read_count(gc->s, "badframe")) {
         gc->bad_frame = true;
         return;
@@ -1594,29 +1392,19 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     bool trailers_only = false;
     grpc_read_reply(gc->s, &code, &trailers_only);
 
-    /* A message over the limit from it_stub_max_body gets only an HTTP
-     * status, as from a proxy in front of the service. */
     unsigned long maxbody = stub_read_count(gc->s, "maxbody");
     if (maxbody && gc->seen >= 5 && gc->seen - 5 > maxbody)
         http = (int)stub_read_count(gc->s, "maxstatus");
 
-    /* Record the number of bytes that arrived, not the number that fit in
-     * the capture buffer. The buffer is bounded, and a scenario still needs
-     * the true byte count. */
     stub_note(gc->s, (unsigned long long)(gc->seen >= 5 ? gc->seen - 5 : 0),
               http == 0 ? 200 : http);
     stub_save_body(gc->s, gc->msg, gc->len);
-    /* Save the compressed flag as one more header, x-grpc-compressed-flag,
-     * instead of in a file of its own. A scenario then reads it with
-     * it_stub_last_header() like any other header. */
     if (gc->have_flag && gc->hdrs_len + 32 < sizeof(gc->hdrs))
         gc->hdrs_len += (size_t)snprintf(gc->hdrs + gc->hdrs_len,
                                          sizeof(gc->hdrs) - gc->hdrs_len,
                                          "x-grpc-compressed-flag: %u\r\n", gc->flag);
     stub_write_file(gc->s, "headers", gc->hdrs);
     stub_write_file(gc->s, "noindex", gc->noindex_len ? gc->noindex : "");
-    /* Clear the headers here, not when the next request's HEADERS frame
-     * arrives, because by then the new headers have already been captured. */
     gc->hdrs_len    = 0;
     gc->noindex_len = 0;
     gc->hdrs[0]  = '\0';
@@ -1626,8 +1414,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     char *code_text = gc->code_text;
     snprintf(code_text, sizeof(gc->code_text), "%d", code);
 
-    /* Room for the largest details a scenario can set (it_stub_grpc_reply),
-     * and for their base64 form. */
     static unsigned char raw[IT_GRPC_DETAILS_MAX + 1];
     static char          details[(IT_GRPC_DETAILS_MAX + 2) / 3 * 4 + 8];
     details[0]     = '\0';
@@ -1635,9 +1421,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     if (raw_len)
         grpc_b64(details, sizeof(details), raw, raw_len);
 
-    /* it_stub_grpc_reset_stream and it_stub_grpc_end_unanswered: reset the
-     * stream without a response. A server that has sent GOAWAY does this with
-     * a stream it will not accept. */
     char rst[8] = "";
     if (stub_read_file(gc->s, "rst", rst, sizeof(rst)) && (rst[0] == '1' || rst[0] == '2')) {
         nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, stream_id,
@@ -1651,9 +1434,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     while (pn > 0 && (pushback[pn - 1] == '\n' || pushback[pn - 1] == '\r'))
         pushback[--pn] = '\0';
 
-    /* A non-200 response carries no gRPC status, because the call did not
-     * reach the service. The client must derive a status from the HTTP status
-     * alone. Sending a gRPC status here would test the wrong path. */
     if (http != 0 && http != 200) {
         const nghttp2_nv nva[] = { GRPC_NV(":status", http_status) };
         nghttp2_submit_response2(sess, stream_id, nva, 1, nullptr);
@@ -1666,7 +1446,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
             GRPC_NV("content-type", "application/grpc"),
             GRPC_NV("grpc-status", code_text),
         };
-        /* A negative status means that no grpc-status is sent. */
         size_t n = code < 0 ? 2 : 3;
         if (details[0])
             nva[n++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
@@ -1674,10 +1453,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         return;
     }
 
-    /* Filler response headers, if the scenario set them
-     * (it_stub_grpc_header_pad), enough to fill any client's header table. A
-     * proxy in front of a server adds its own headers, and the trailers with
-     * grpc-status arrive after all of them. */
     enum { GRPC_PAD_MAX = 96 };
     nghttp2_nv head[3 + GRPC_PAD_MAX];
     char       pad_names[GRPC_PAD_MAX][24];
@@ -1689,9 +1464,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         snprintf(pad_names[i], sizeof(pad_names[i]), "x-filler-%03d", i);
         head[nh] = (nghttp2_nv)GRPC_NV(pad_names[i], "y");
     }
-    /* it_stub_grpc_long_header: '~' takes 13 bits in HPACK's Huffman code, so
-     * nghttp2 sends the value without Huffman coding, and its length on the
-     * wire equals the requested length. */
     size_t longn = stub_grpc_long(gc->s);
     if (longn) {
         static char longv[IT_GRPC_LONG_HEADER_MAX + 1];
@@ -1711,8 +1483,6 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-retry-pushback-ms", pushback);
     gc->trailer_count = nt;
 
-    /* The framed response message: the one the scenario set, or an empty
-     * one. */
     static uint8_t message[5 + 64 * 1024];
     size_t mlen = stub_read_file(gc->s, "reply", (char *)message + 5, sizeof(message) - 5);
     message[0]  = 0;
@@ -1737,8 +1507,6 @@ static int grpc_on_data(nghttp2_session *sess, uint8_t flags, int32_t stream_id,
     (void)stream_id;
     grpc_conn *gc = ud;
 
-    /* Drop the 5-byte message prefix, so that a scenario checks the protobuf
-     * message itself, as it checks the JSON body in the HTTP stub. */
     size_t skip = 0;
     if (gc->seen < 5) {
         if (gc->seen == 0 && len > 0) {
@@ -1767,21 +1535,12 @@ static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
     grpc_conn *gc = ud;
 
     if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
-        /* A new call. HTTP/2 connections are long-lived, and the agent uses
-         * one connection for many calls. So this serves one call after
-         * another on the same socket. Otherwise a scenario could not check
-         * that the connection is reused. */
         gc->stream_id = frame->hd.stream_id;
         gc->len       = 0;
         gc->seen      = 0;
         gc->overflow  = false;
         gc->answered  = false;
         gc->have_flag = false;
-        /* Do not clear the headers here. nghttp2 passes each header to
-         * grpc_on_header as it decodes it, before this callback runs for the
-         * frame that carried them. Clearing them here would discard the
-         * headers just captured. grpc_answer() clears them after saving
-         * them. */
     }
 
     if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
@@ -1795,8 +1554,6 @@ static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
     return 0;
 }
 
-/* Serves gRPC calls on `fd` until the client closes the connection or an
- * error ends the session. */
 static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 {
     nghttp2_session_callbacks *cbs = nullptr;
@@ -1812,11 +1569,6 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
                      .cap       = bodycap,
                      .early     = stub_read_count(s, "grpcearly") != 0 };
 
-    /* With it_stub_grpc_early, the flow-control window stays at its initial
-     * size. The client can send 64 KB and then waits, part way through a
-     * longer request. Also allow header blocks as large as the details and
-     * the long header a scenario can set, because by default nghttp2 sends no
-     * header block over 64 KB. */
     nghttp2_option *opt = nullptr;
     if (nghttp2_option_new(&opt) == 0) {
         if (gc.early)
@@ -1837,7 +1589,6 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
     nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 1);
 
     for (;;) {
-        /* Send everything nghttp2 has queued. */
         for (;;) {
             const uint8_t *out = nullptr;
             nghttp2_ssize  n   = nghttp2_session_mem_send2(sess, &out);
@@ -1856,11 +1607,6 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
             break;
 
         if (gc.bad_frame) {
-            /* WINDOW_UPDATE on stream 0 with an increment of 0: length 4,
-             * type 8, no flags. This is a connection error, so the client
-             * ends the session. Then read and discard whatever the client
-             * sends, with the connection open, until the client closes it
-             * or sends nothing for 30 seconds. */
             static const uint8_t frame[13] = { 0, 0, 4, 8 };
             if (write(fd, frame, sizeof(frame)) != (ssize_t)sizeof(frame))
                 break;
@@ -1872,9 +1618,6 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
         }
 
         if (gc.hang_up) {
-            /* The response is sent. Send FIN, then read and discard what
-             * the client still sends until it closes too, or sends nothing
-             * for 5 seconds. */
             shutdown(fd, SHUT_WR);
             struct pollfd pfd = { .fd = fd, .events = POLLIN };
             uint8_t       drain[8192];
@@ -1883,7 +1626,6 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
             break;
         }
 
-        /* Send a PING whenever the client was quiet for the interval. */
         unsigned long ping_ms = stub_read_count(s, "pingms");
         if (ping_ms) {
             struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -1908,18 +1650,16 @@ done:
     nghttp2_session_del(sess);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
-
-/* ---- IT_STUB_PARALLEL ----------------------------------------------------- */
+#endif
 
 typedef struct {
     int      fd;
     char    *buf;
     size_t   have, cap;
-    size_t   head;      /* size of request line and headers, once complete */
-    size_t   need;      /* head plus Content-Length */
-    bool     held;      /* a complete request is held */
-    uint64_t answer_ms; /* when to respond, in monotonic ms */
+    size_t   head;
+    size_t   need;
+    bool     held;
+    uint64_t answer_ms;
 } par_conn;
 
 static uint64_t par_now_ms(void)
@@ -1936,9 +1676,6 @@ static void par_close(par_conn *c)
     *c = (par_conn){ .fd = -1 };
 }
 
-/* Returns whether the bytes so far form a complete request, and sets head
- * and need. Handles only what the agent's client sends: a body with a
- * Content-Length, no chunked encoding. */
 static bool par_whole(par_conn *c)
 {
     if (!c->head) {
@@ -1979,8 +1716,6 @@ static void par_answer(const it_stub *s, par_conn *c)
 {
     int status = stub_read_status(s);
     if (status == IT_STUB_HANG) {
-        /* Never respond. The request stays held until the client gives up
-         * or the scenario ends. */
         c->answer_ms = UINT64_MAX;
         return;
     }
@@ -1999,17 +1734,9 @@ static void par_answer(const it_stub *s, par_conn *c)
                            stub_read_count(s, "counted") + par_occurrences(body, blen, needle));
     }
 
-    /* The response body is one of these:
-     * - a per-document _bulk response, if the scenario set a rule
-     *   (it_stub_bulk_rule)
-     * - for another 200, the body from it_stub_set_reply(), for a server
-     *   whose success response has content, or else "{}"
-     * - no body for any other 2xx status
-     * - "stub says <status>" for an error */
     static char text[512 * 1024];
     text[0] = '\0';
     if (status == 200 && stub_bulk_reply(s, body, blen, text, sizeof(text)) > 0) {
-        /* text holds the per-document _bulk response */
     } else if (status == 200) {
         if (!stub_read_file(s, "reply", text, 512))
             snprintf(text, sizeof(text), "{}");
@@ -2019,8 +1746,6 @@ static void par_answer(const it_stub *s, par_conn *c)
         snprintf(text, sizeof(text), "stub says %d", status);
     }
     static char resp[sizeof(text) + 256];
-    /* Send the response in one write, so that the stub does not wait for the
-     * client to acknowledge the first part. */
     int n = snprintf(resp, sizeof(resp),
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s", status,
                      taken ? "OK" : "No", status == 200 ? "application/json" : "text/plain",
@@ -2029,8 +1754,6 @@ static void par_answer(const it_stub *s, par_conn *c)
         par_close(c);
         return;
     }
-    /* Keep the connection. Any bytes the client sent after this request are
-     * the start of its next one. */
     memmove(c->buf, c->buf + c->need, c->have - c->need);
     c->have -= c->need;
     c->head = c->need = 0;
@@ -2044,7 +1767,7 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
     for (int i = 0; i < PAR_MAX; i++)
         conn[i] = (par_conn){ .fd = -1 };
     unsigned most = 0;
-    unsigned seen = 0; /* complete requests received */
+    unsigned seen = 0;
 
     for (;;) {
         struct pollfd pfd[PAR_MAX + 1];
@@ -2068,8 +1791,6 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
                         wait = (int)left;
                 }
             }
-            /* Watch held connections too, so that a client that gives up
-             * and closes the connection no longer counts as held. */
             pfd[n]   = (struct pollfd){ .fd = c->fd, .events = POLLIN };
             who[n++] = i;
         }
@@ -2135,8 +1856,6 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
     }
 }
 
-/* Builds a _bulk response in `out` from the request body and the rule from
- * it_stub_bulk_rule(). Returns its length, or 0 if no rule is active. */
 static int stub_bulk_reply(const it_stub *s, const char *body, size_t len, char *out, size_t cap)
 {
     char   rule[512];
@@ -2174,22 +1893,8 @@ static int stub_bulk_reply(const it_stub *s, const char *body, size_t len, char 
     return (int)n;
 }
 
-/* Serves requests until the stub is killed. IT_STUB_PARALLEL has its own
- * loop. The other modes take one connection at a time.
- *
- * In the HTTP modes, every response says Connection: close, on purpose.
- * The exceptions are a 204 or 304 while it_stub_drop_kept() or
- * it_stub_keep_conns() is active, and the 503 of IT_STUB_EARLY_HELD. The
- * accept loop is serial. A client that kept an idle connection open between
- * polls, as http.c does, would block every other client in the listen
- * backlog. Three clients share this stub in control-plane scenarios (the pod
- * watch, the override store, the LogConfig watch). Closing after each
- * request lets them take turns. */
 static void stub_serve(it_stub *s, int lfd)
 {
-    /* A write to a client that timed out and closed the connection must fail
-     * with an error. It must not kill the stub, which other clients still
-     * use. */
     signal(SIGPIPE, SIG_IGN);
 
     if (s->mode == IT_STUB_PARALLEL) {
@@ -2197,9 +1902,6 @@ static void stub_serve(it_stub *s, int lfd)
         return;
     }
 
-    /* Larger than the largest request a scenario sends on purpose: a
-     * document at the Elasticsearch sink's limit of 1 MiB, plus the documents
-     * around it. */
     static char body[2 * 1024 * 1024];
     unsigned    tokens  = 0;
     unsigned    watches = 0;
@@ -2214,10 +1916,6 @@ static void stub_serve(it_stub *s, int lfd)
 
 #if LOGAGENT_HAVE_H2
         if (s->mode == IT_STUB_GRPC) {
-            /* Count accepted connections, to tell a reused connection from a
-             * client that reconnects for every call. The request counter
-             * cannot show this, because it counts answered streams, and a
-             * reconnecting client makes just as many. */
             stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
             int st = stub_read_status(s);
             if (st == IT_STUB_RESET) {
@@ -2237,17 +1935,10 @@ static void stub_serve(it_stub *s, int lfd)
         if (s->mode == IT_STUB_HTTP)
             stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
         unsigned answered_here = 0;
-        /* Whether the last response left the connection open. After a
-         * response with Connection: close, the client closes the
-         * connection. It is not a kept connection, whichever side closes
-         * it. */
         bool kept_open = false;
         for (;;) {
             int pre = stub_read_status(s);
 
-            /* The early modes respond after the headers alone and never read
-             * the body. The client is still sending when the response
-             * arrives, which is the situation under test. */
             if (pre == IT_STUB_EARLY_HELD) {
                 char   hdr[4096];
                 size_t have = 0;
@@ -2263,11 +1954,7 @@ static void stub_serve(it_stub *s, int lfd)
                 stub_note(s, 0, 503);
                 const char *r503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
                 (void)!write(fd, r503, strlen(r503));
-                /* Respond normally from now on. */
                 it_stub_respond(s, 200);
-                /* Keep the connection open, unread, until the client closes
-                 * it or 15 seconds pass. The next connection is not accepted
-                 * until then. */
                 struct pollfd held = { .fd = fd, .events = POLLRDHUP };
                 (void)poll(&held, 1, 15000);
                 break;
@@ -2292,9 +1979,6 @@ static void stub_serve(it_stub *s, int lfd)
                 break;
             }
 
-            /* On a kept connection, wait for the next request, for the
-             * client to close it, or for the stub's idle timeout (see
-             * it_stub_keep_conns()). */
             unsigned long idle = s->mode == IT_STUB_HTTP && answered_here > 0 && kept_open
                                      ? stub_read_count(s, "keepconns")
                                      : 0;
@@ -2317,8 +2001,6 @@ static void stub_serve(it_stub *s, int lfd)
                 break;
             kept_open = false;
 
-            /* Close a kept connection when the next request arrives on it
-             * (see it_stub_drop_kept()). */
             unsigned long drop = s->mode == IT_STUB_HTTP ? stub_read_count(s, "dropkept") : 0;
             if (answered_here++ > 0 && drop > 0) {
                 stub_write_u64(s, "dropkept", drop - 1);
@@ -2328,12 +2010,8 @@ static void stub_serve(it_stub *s, int lfd)
 
             int status = stub_read_status(s);
             if (status == IT_STUB_SLOW)
-                status = 200; /* read slowly, now accepted */
+                status = 200;
 
-            /* Reject a body over the limit from it_stub_max_body, as Loki
-             * rejects a push over its message size limit. The values are
-             * read with stub_read_count, because a stub without a limit has
-             * no file, and that must mean no limit, not a limit of 1 byte. */
             char          refusal[200] = "";
             unsigned long maxbody      = stub_read_count(s, "maxbody");
             if (maxbody && req.body_len > (long)maxbody) {
@@ -2349,15 +2027,11 @@ static void stub_serve(it_stub *s, int lfd)
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
             stub_save_headers(s, req.headers);
-            /* Keep accepted bodies as the parallel stub does, for a
-             * scenario that checks the order of arrival. */
             if (status >= 200 && status < 300 && stub_read_count(s, "keep"))
                 stub_keep(s, body, req.body_have < sizeof(body) ? req.body_have : sizeof(body),
                           req.headers);
 
             if (status == IT_STUB_INTERIM) {
-                /* RFC 9110: an interim response is not the final response,
-                 * so a 204 follows. */
                 const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
                 if (write(fd, cont, strlen(cont)) != (ssize_t)strlen(cont))
                     break;
@@ -2366,9 +2040,6 @@ static void stub_serve(it_stub *s, int lfd)
             if (status == IT_STUB_RESET)
                 break;
             if (status == IT_STUB_HANG) {
-                /* Keep the connection open and never respond, so that the
-                 * agent's request timeout is what gets tested. The parent
-                 * kills the stub when the scenario is done. */
                 for (;;)
                     pause();
             }
@@ -2377,14 +2048,11 @@ static void stub_serve(it_stub *s, int lfd)
             int  n;
 
             if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/configmaps")) {
-                /* `stored` holds the escaped document, in which each byte
-                 * can take six. */
                 static char stored[2 * 1024 * 1024];
                 size_t      have = stub_read_file(s, "configmap", stored, sizeof(stored));
                 unsigned long rv = stub_read_u64(s, "cmrv");
 
                 if (strcmp(req.method, "GET") == 0) {
-                    /* Room for the object around `stored`. */
                     static char payload[2 * 1024 * 1024 + 1024];
                     if (!have) {
                         n = snprintf(resp, sizeof(resp),
@@ -2414,18 +2082,10 @@ static void stub_serve(it_stub *s, int lfd)
                 continue;
             }
 
-            /* The LogConfig API. This check comes before the generic
-             * branch, which only looks at watch=1 and would return the pod
-             * list for a LogConfig LIST. A LIST with nothing set
-             * returns 404, as when the CRD is not installed. The control
-             * plane must treat that as a working cluster. */
             if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/apis/logagent.dev/")) {
                 static char payload[256 * 1024];
 
                 if (strstr(req.path, "/status")) {
-                    /* A status patch. Save it for the scenario to check,
-                     * and respond with the empty object a client needs, or
-                     * with the error status the scenario set. */
                     body[req.body_have < sizeof(body) ? req.body_have : sizeof(body) - 1] = '\0';
                     stub_append_file(s, "lcstatus", body);
                     stub_write_u64(s, "lcstatuses", stub_read_count(s, "lcstatuses") + 1);
@@ -2461,15 +2121,6 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
                 if (is_watch) {
-                    /* Each event is delivered once and then removed. The
-                     * client opens a new watch within 250 ms of this stream
-                     * closing. An event served again on the next stream
-                     * would re-create an object that a DELETED event just
-                     * removed. A real apiserver also delivers each event
-                     * once. The file is taken with an atomic rename, so an
-                     * event that the test writes at this moment goes into a
-                     * new lcwatch file. A read followed by a truncate could
-                     * lose it. */
                     char wpath[600], taken[640];
                     stub_file(s, "lcwatch", wpath, sizeof(wpath));
                     snprintf(taken, sizeof(taken), "%s.taken", wpath);
@@ -2490,16 +2141,11 @@ static void stub_serve(it_stub *s, int lfd)
                         break;
                     if (plen && write(fd, payload, plen) != (ssize_t)plen)
                         break;
-                    break; /* close, as a real apiserver eventually does */
+                    break;
                 }
 
                 unsigned long lcnth = stub_read_count(s, "lclists") + 1;
                 stub_write_u64(s, "lclists", lcnth);
-                /* Hold this LIST while the lclisthold setting equals its
-                 * number (it_stub_hold_logconfig_list). The LIST is counted
-                 * first, so that the case knows the client has reached it.
-                 * The client has received every earlier response and gets
-                 * no later one while the case inspects it. */
                 while (stub_read_count(s, "lclisthold") == lcnth)
                     usleep(10000);
                 unsigned long lcrefuse = stub_read_count(s, "lcliststatus");
@@ -2536,12 +2182,6 @@ static void stub_serve(it_stub *s, int lfd)
                 continue;
             }
 
-            /* The namespaces. This check comes before the generic branch,
-             * which would return the pods. A ConfigMap's path also contains
-             * this prefix and is handled above. A LIST returns what the case
-             * set, or an empty list. A watch is a stream that ends at once,
-             * so a change to the list is seen at the client's next
-             * resync. */
             if (s->mode == IT_STUB_APISERVER &&
                 (strcmp(req.path, "/api/v1/namespaces") == 0 ||
                  strncmp(req.path, "/api/v1/namespaces?", 19) == 0)) {
@@ -2599,19 +2239,6 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
-                /* Choose the page the way the apiserver does.
-                 *
-                 * A request with resourceVersion=0 is served from the watch
-                 * cache. That path ignores `limit` and returns no continue
-                 * token, so it returns the whole collection every time. A
-                 * consistent read honors both. A test that could not tell
-                 * them apart could not tell whether the control plane
-                 * paginates at all. Pagination is what prevents a response
-                 * of a hundred megabytes on a large cluster.
-                 *
-                 * Each page falls back to "pods" when the case has not set
-                 * it. So a scenario that does not care about paging sets one
-                 * body and gets it for every request. */
                 const char *which = "pods";
                 if (is_watch)
                     which = "watch";
@@ -2629,10 +2256,6 @@ static void stub_serve(it_stub *s, int lfd)
                         "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                         "\"items\":[]}");
 
-                /* Generated pods, built page by page: "fatpods" pods with an
-                 * annotation of "fatbytes" bytes each. As in the apiserver,
-                 * a consistent read honors `limit` and `continue`, and a
-                 * watch-cache read (resourceVersion=0) returns all of them. */
                 unsigned long fat = is_watch ? 0 : stub_read_count(s, "fatpods");
                 if (fat) {
                     unsigned long fatbytes = stub_read_count(s, "fatbytes");
@@ -2697,11 +2320,6 @@ static void stub_serve(it_stub *s, int lfd)
                 if (!refuse && !is_watch && strstr(req.path, "continue="))
                     refuse = stub_read_count(s, "contstatus");
                 if (refuse) {
-                    /* One verb is served and the other is not. This is a
-                     * role with list but not watch, or an apiserver whose
-                     * lists fail while its watches work. A refused watch is
-                     * counted like any other watch request, because cases
-                     * about this measure how often the client makes one. */
                     if (is_watch) {
                         watches++;
                         stub_write_u64(s, "watches", watches);
@@ -2717,8 +2335,6 @@ static void stub_serve(it_stub *s, int lfd)
                 }
 
                 if (is_watch && stub_read_count(s, "watchbyrv")) {
-                    /* Like the apiserver, return only the events newer than
-                     * the resourceVersion the watch starts from. */
                     const char   *rv   = strstr(req.path, "resourceVersion=");
                     unsigned long from = rv ? strtoul(rv + 16, nullptr, 10) : 0;
                     size_t        keep = 0;
@@ -2739,16 +2355,13 @@ static void stub_serve(it_stub *s, int lfd)
                 if (is_watch) {
                     watches++;
                     stub_write_u64(s, "watches", watches);
-                    /* No Content-Length. A watch is a stream that ends when
-                     * the connection closes, and the agent must handle
-                     * that. */
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
                     if (write(fd, resp, (size_t)n) != n)
                         break;
                     if (plen && write(fd, payload, plen) != (ssize_t)plen)
                         break;
-                    break; /* close, as a real apiserver eventually does */
+                    break;
                 }
 
                 n = snprintf(resp, sizeof(resp),
@@ -2768,9 +2381,6 @@ static void stub_serve(it_stub *s, int lfd)
                 const char *ctype = "text/plain";
 
                 if (!req.metadata_flavor) {
-                    /* The real server does this too. The header exists so
-                     * that a request that did not mean to reach the
-                     * metadata server is rejected. */
                     status = 403;
                 } else if (status == 200) {
                     bool is_token =
@@ -2793,10 +2403,6 @@ static void stub_serve(it_stub *s, int lfd)
                              "Content-Length: %d\r\n\r\n%s",
                              status, stub_reason(status), ctype, plen, payload);
             } else if (status == 204 || status == 304) {
-                /* Keep the connection open while a drop is pending, so that
-                 * there is a kept connection to drop (it_stub_drop_kept),
-                 * and while the stub keeps connections like a real server
-                 * (it_stub_keep_conns). */
                 unsigned long kept_ms =
                     s->mode == IT_STUB_HTTP ? stub_read_count(s, "keepconns") : 0;
                 bool keep =
@@ -2809,14 +2415,9 @@ static void stub_serve(it_stub *s, int lfd)
                              "HTTP/1.1 %d %s\r\n%s%sContent-Length: 0\r\n\r\n", status,
                              stub_reason(status), keep ? "" : "Connection: close\r\n", said);
             } else if (stub_read_count(s, "cut") > 0) {
-                /* The connection is finished after a cut response, however
-                 * it ends. */
                 stub_cut_answer(fd, status, (it_cut)stub_read_count(s, "cut"));
                 break;
             } else if (stub_read_count(s, "replybytes") > 0) {
-                /* A filler body of the length the scenario set. The client
-                 * may close the connection as soon as it reads the length,
-                 * which is what the case tests. */
                 unsigned long want = stub_read_count(s, "replybytes");
                 n = snprintf(resp, sizeof(resp),
                              "HTTP/1.1 %d %s\r\nConnection: close\r\n"
@@ -2834,9 +2435,6 @@ static void stub_serve(it_stub *s, int lfd)
                 }
                 break;
             } else {
-                /* The body the case set, or the placeholder, up to the size
-                 * of `msg`. The head goes into `resp` and the body into
-                 * `msg`, and both are sent in one writev. */
                 static char msg[512 * 1024];
                 const char *ctype = "application/json";
                 int         mlen;
@@ -2844,7 +2442,6 @@ static void stub_serve(it_stub *s, int lfd)
                     (mlen = stub_bulk_reply(s, body, req.body_have < sizeof(body) ? req.body_have
                                                                                    : sizeof(body),
                                             msg, sizeof(msg))) > 0) {
-                    /* msg holds the per-document _bulk response */
                 } else if (refusal[0]) {
                     mlen  = snprintf(msg, sizeof(msg), "%s", refusal);
                     ctype = "text/plain";
@@ -2852,14 +2449,10 @@ static void stub_serve(it_stub *s, int lfd)
                     mlen  = snprintf(msg, sizeof(msg), "stub says %d", status);
                     ctype = "text/plain";
                 }
-                /* A redirect carries a Location header, as a real one does.
-                 * The agent is expected to log that location. */
                 char location[128] = "";
                 if (status >= 300 && status < 400)
                     snprintf(location, sizeof(location),
                              "Location: http://127.0.0.1:%d/elsewhere\r\n", s->port);
-                /* A 429 or 503 carries Retry-After, if the scenario set it
-                 * (it_stub_retry_after). */
                 unsigned long after = s->mode == IT_STUB_HTTP && (status == 429 || status == 503)
                                           ? stub_read_count(s, "retryafter")
                                           : 0;
@@ -2881,8 +2474,6 @@ static void stub_serve(it_stub *s, int lfd)
                 struct iovec out[2] = { { resp, (size_t)n }, { msg, (size_t)mlen } };
                 ssize_t      sent   = writev(fd, out, 2);
                 size_t       all    = (size_t)n + (size_t)mlen;
-                /* A long response may not go out in one writev. Send the
-                 * rest. */
                 while (sent > 0 && (size_t)sent < all) {
                     size_t  done = (size_t)sent;
                     ssize_t w    = done < (size_t)n
@@ -2905,11 +2496,6 @@ static void stub_serve(it_stub *s, int lfd)
     }
 }
 
-/* ------------------------------------------------------ stub settings -- */
-
-/* Which stub modes read each setting. If a scenario sets a setting that its
- * stub's mode never reads, the setting has no effect, but the scenario's
- * checks can still pass. So stub_reads() fails the test when that happens. */
 #define MODE(m)   (1u << (m))
 #define FAMILY    (MODE(IT_STUB_HTTP) | MODE(IT_STUB_METADATA) | MODE(IT_STUB_APISERVER))
 #define APISERVER MODE(IT_STUB_APISERVER)
@@ -2987,12 +2573,6 @@ static void stub_reads(const it_stub *s, const char *what)
     test_failf(__FILE__, __LINE__, "\"%s\" is not in the stub's table of settings", what);
 }
 
-/* Fails the test if `status` is a special value (IT_STUB_HANG and the
- * others) that the stub's mode does not support. The HTTP, metadata and
- * apiserver modes support all of them. The gRPC stub supports IT_STUB_HANG
- * and IT_STUB_RESET. The parallel stub supports IT_STUB_HANG. IT_STUB_SLOW
- * and IT_STUB_EARLY_HELD are valid only as the status a stub is started
- * with, because they configure its listening socket. */
 static void stub_answers(const it_stub *s, int status)
 {
     if (status > 0)
@@ -3099,14 +2679,9 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     it_stub_respond(s, status);
     unlink(s->log);
     unlink(s->body);
-    /* Delete the last request's headers too, like its body. Otherwise a stub
-     * started in a directory used before would report headers from an
-     * earlier run. The check most easily fooled is a negative one, such as
-     * "this request had no Authorization header". */
     char headers[600];
     stub_file(s, "headers", headers, sizeof(headers));
     unlink(headers);
-    /* Delete the other settings and counters, for the same reason. */
     for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
                                                           "conns", "firstms", "keep", "kept",
                                                           "keptn", "reply", "dropkept",
@@ -3134,9 +2709,6 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     int on = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     if (status == IT_STUB_SLOW || status == IT_STUB_EARLY_HELD) {
-        /* Accepted sockets inherit this receive buffer. It is small, so
-         * that the client must follow the stub's read pace instead of
-         * handing the whole upload to the kernel at once. */
         int rcv = 16 * 1024;
         setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
     }
@@ -3157,8 +2729,6 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
         return false;
     }
     if (s->pid == 0) {
-        /* Use _exit, not exit, so that the child does not flush the test
-         * runner's buffered output a second time. */
         if (die_with_case(parent))
             stub_serve(s, lfd);
         _exit(0);
@@ -3181,8 +2751,6 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
                    details_len, (unsigned)IT_GRPC_DETAILS_MAX);
     stub_reads(s, "grpc");
     char text[64];
-    /* The trailers-only flag is in the same file. Read it back first and
-     * keep it, because a scenario sets the two separately. */
     int  code = 0;
     bool only = false;
     grpc_read_reply(s, &code, &only);
@@ -3290,8 +2858,6 @@ void it_stub_token_break(it_stub *s, unsigned from)
     stub_write_u64(s, "tokenbreak", from);
 }
 
-/* Looks up `name` in the list of never-indexed header names that
- * grpc_answer saved for the last call. */
 bool it_stub_last_never_indexed(const it_stub *s, const char *name)
 {
     char   list[1024];
@@ -3324,13 +2890,11 @@ bool it_stub_kept_header(const it_stub *s, unsigned n, const char *name, char *o
     return stub_header_of(s, what, name, out, cap);
 }
 
-/* Copies the value of header `name` from the header block saved in stub
- * file `what`. Returns false if the block has no such header. */
 static bool stub_header_of(const it_stub *s, const char *what, const char *name, char *out,
                            size_t cap)
 {
     if (cap == 0)
-        return false; /* no room for a value, not even a terminator */
+        return false;
     out[0] = '\0';
 
     char head[4096];
@@ -3348,9 +2912,6 @@ static bool stub_header_of(const it_stub *s, const char *what, const char *name,
                 v++;
                 vlen--;
             }
-            /* Trim the end too, as itlib.h promises. Otherwise a value with a
-             * trailing space fails a string comparison with a value that
-             * looks the same in the output. */
             while (vlen && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
                 vlen--;
             if (vlen >= cap)
@@ -3364,7 +2925,6 @@ static bool stub_header_of(const it_stub *s, const char *what, const char *name,
     return false;
 }
 
-/* Reads the path from the request line saved in stub.headers. */
 bool it_stub_last_path(const it_stub *s, char *out, size_t cap)
 {
     if (cap)
@@ -3374,7 +2934,6 @@ bool it_stub_last_path(const it_stub *s, char *out, size_t cap)
     if (stub_read_file(s, "headers", head, sizeof(head)) == 0)
         return false;
 
-    /* "METHOD /path?query HTTP/1.1" */
     const char *sp = strchr(head, ' ');
     if (!sp)
         return false;
@@ -3404,7 +2963,6 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
     return n;
 }
 
-/* Stores the ConfigMap as the object's `data` block, or deletes it. */
 void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
 {
     stub_reads(s, "configmap");
@@ -3416,9 +2974,6 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
         return;
     }
 
-    /* Escape the whole document, whatever it contains and however long. A
-     * document cut to a fixed buffer would lose its end and still parse. An
-     * unescaped control character would make JSON that no parser accepts. */
     size_t len   = strlen(overrides_yaml);
     size_t cap   = 64 + 6 * len;
     char  *block = malloc(cap);

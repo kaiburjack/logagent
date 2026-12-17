@@ -1,8 +1,3 @@
-/* sink_stdout.c -- newline-delimited JSON to stdout or a file.
- *
- * The development and test destination: it runs the whole pipeline without a
- * network, and its output is what the integration tests assert against.
- */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,8 +7,6 @@
 #include "sink.h"
 #include "util.h"
 
-/* Records written per tick at most, so a backlog cannot starve sockets and
- * timers. */
 static constexpr int STDOUT_SINK_BATCH = 1000;
 
 typedef struct {
@@ -55,7 +48,6 @@ static int format_record(buf *b, const record *r)
         append_field(b, WORKLOAD_KEYS[WL_COMPONENT], r->src->workload[WL_COMPONENT]) != 0)
         return -1;
 
-    /* The pod's own fields (enrich.fields). */
     const char *fname, *fval;
     size_t      nlen, vlen;
     for (uint32_t n = 0; source_field_at(r->src, n, &fname, &nlen, &fval, &vlen); n++)
@@ -68,7 +60,6 @@ static int format_record(buf *b, const record *r)
         append_field(b, "severity", log_severity_name(r->severity)) != 0)
         return -1;
 
-    /* Only when true: they are rare, and the common line stays small. */
     if (r->truncated && buf_puts_lit(b, ",\"truncated\":true") != 0)
         return -1;
     if (r->reassembled && buf_puts_lit(b, ",\"reassembled\":true") != 0)
@@ -109,7 +100,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
     (void)now_ms;
 
     unsigned written = 0;
-    unsigned buffered = 0; /* fwrite reached stdio, but not yet the sink */
+    unsigned buffered = 0;
     for (; written < STDOUT_SINK_BATCH; written++) {
         record *r = rqueue_pop(&s->q);
         if (!r)
@@ -122,8 +113,6 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
             continue;
         }
         if (fwrite(ss->line.p, 1, ss->line.len, ss->out) != ss->line.len) {
-            /* Retrying a broken stdout is useless; holding the record stalls
-             * the checkpoint. The failed write lost this tick's buffer too. */
             log_warn("sink %s: write failed: %s", s->name, strerror(errno));
             sink_failed(s, SINK_ERR_LOCAL);
             sink_dropped(s, SINK_DROP_UNWRITABLE, 1 + buffered);
@@ -135,8 +124,6 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
         record_release(r);
     }
 
-    /* The flush is the real write, so `sent` is counted only here. It only
-     * goes up: a counter that drops reads to Prometheus as a restart. */
     if (buffered) {
         if (fflush(ss->out) != 0) {
             log_warn("sink %s: flush failed after %u record(s): %s", s->name, buffered,
@@ -187,7 +174,7 @@ sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t
         ss->out      = stdout;
         ss->own_file = false;
     } else {
-        ss->out = fopen(path, "ae"); /* append, close-on-exec */
+        ss->out = fopen(path, "ae");
         if (!ss->out) {
             log_error("sink %s: cannot open %s: %s", name, path, strerror(errno));
             free(ss);

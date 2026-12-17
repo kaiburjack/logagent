@@ -19,12 +19,8 @@
 #include "log.h"
 #include "util.h"
 
-/* Kubelet's service-account mount; the apiserver clients' default files. */
 #define SA_DIR "/var/run/secrets/kubernetes.io/serviceaccount"
 
-/* Sanitizer reports read /proc/self/maps and start llvm-symbolizer, which
- * inherits Landlock and reads the binary; LeakSanitizer uses clone and
- * ptrace. So a sanitizer build keeps the write rules exact and opens the rest. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer) || \
     __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
@@ -43,9 +39,6 @@ bool sandbox_relaxed(void)
     return SANDBOX_RELAXED;
 }
 
-/* ---------------------------------------------------------------- policy -- */
-
-/* path made absolute against the working directory; false if too long. */
 static bool absolute(const char *path, char out[PATH_MAX])
 {
     if (path[0] == '/')
@@ -57,7 +50,6 @@ static bool absolute(const char *path, char out[PATH_MAX])
     return n > 0 && n < PATH_MAX;
 }
 
-/* The directory an absolute path is named in: "/" for a name at the root. */
 static void parent_of(const char *abs, char out[PATH_MAX])
 {
     str_copy(out, PATH_MAX, abs);
@@ -71,7 +63,6 @@ static void parent_of(const char *abs, char out[PATH_MAX])
         *slash = '\0';
 }
 
-/* Whether `path` is `dir` or lies beneath it. */
 static bool beneath(const char *path, const char *dir)
 {
     size_t n = strlen(dir);
@@ -104,9 +95,6 @@ void sandbox_policy_add(sandbox_policy *p, const char *path, uint32_t access, bo
     p->rules[p->count++] = (sandbox_rule){ .path = copy, .access = access, .required = required };
 }
 
-/* Whether a symlink's text is a name kubelet's atomic writer keeps beside a
- * Secret's or ConfigMap's items: "..data" or its timestamped target. Not
- * "..", which goes up. */
 static bool kubelet_link(const char *text)
 {
     return text[0] == '.' && text[1] == '.' && text[2] != '\0' && text[2] != '/';
@@ -118,9 +106,6 @@ bool sandbox_lasting_dir(const char *file, char out[PATH_MAX])
     if (!file || !*file || !absolute(file, abs))
         return false;
     parent_of(abs, out);
-    /* From the root down, the first directory that is a writer's link
-     * (es -> ..data/es for es/password): its target is replaced on every
-     * update, while the directory holding the link is the mount, which stays. */
     char prefix[PATH_MAX];
     for (size_t i = 1; out[i - 1] != '\0'; i++) {
         if (out[i] != '/' && out[i] != '\0')
@@ -143,9 +128,6 @@ bool sandbox_lasting_dir(const char *file, char out[PATH_MAX])
     return true;
 }
 
-/* The lasting directory of a resolved path. A resolved path goes through
- * the writer's timestamped directory (`..2026_12_06_...`), which every update
- * replaces; the mount above it stays. */
 static void lasting_real_dir(const char *real, char out[PATH_MAX])
 {
     parent_of(real, out);
@@ -160,8 +142,6 @@ static void lasting_real_dir(const char *real, char out[PATH_MAX])
     }
 }
 
-/* Read access to `file` via its directory, or to the file alone when that
- * is the root, which would grant everything. */
 static void add_read_via(sandbox_policy *p, const char *file, const char *dir)
 {
     sandbox_policy_add(p, strcmp(dir, "/") == 0 ? file : dir, SANDBOX_READ, false);
@@ -178,23 +158,14 @@ void sandbox_policy_add_file(sandbox_policy *p, const char *file)
     }
     add_read_via(p, abs, dir);
 
-    /* Also where the name leads now, if outside the directory: e.g. a CA
-     * bundle linked into /usr/share or into a mounted Secret (the rule then
-     * goes on the mount, not on the directory the next update removes). A
-     * Secret's own swap stays beneath its mount and needs nothing more. A
-     * name at the root has a rule on itself only, which Landlock ties to
-     * the inode at startup, so its target needs its own rule. */
     char real[PATH_MAX], real_dir[PATH_MAX], dir_real[PATH_MAX];
     if (!realpath(abs, real))
         return;
     lasting_real_dir(real, real_dir);
-    /* Compared resolved: the directory may go through a link (/var/run). */
     if (strcmp(dir, "/") == 0 || !beneath(real_dir, realpath(dir, dir_real) ? dir_real : dir))
         add_read_via(p, real, real_dir);
 }
 
-/* Reread by the apiserver clients: the trust anchors on every connection,
- * the projected token whenever it may have rotated. */
 static void add_apiserver_files(sandbox_policy *p, const enrich_config *e)
 {
     if (!e->plaintext)
@@ -202,9 +173,6 @@ static void add_apiserver_files(sandbox_policy *p, const enrich_config *e)
     sandbox_policy_add_file(p, e->token_file ? e->token_file : SA_DIR "/token");
 }
 
-/* The resolver's files, reread on lookups (musl every time, glibc on
- * change; glibc also reads NSS and address sorting). Rules on the files,
- * since their directory is all of /etc. */
 static const char *const RESOLVER_FILES[] = {
     "/etc/resolv.conf", "/etc/hosts",    "/etc/services",
     "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf",
@@ -215,27 +183,18 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
 {
     *p = (sandbox_policy){ .landlock = c->security.landlock, .seccomp = c->security.seccomp };
 
-    /* Reloads reread it, and a ConfigMap replaces it by a swap. */
     sandbox_policy_add_file(p, config_path);
     for (size_t i = 0; i < _Countof(RESOLVER_FILES); i++)
         sandbox_policy_add(p, RESOLVER_FILES[i], SANDBOX_READ, false);
 
     if (control_plane) {
-        /* Pod and LogConfig watches and both ConfigMap stores; nothing is
-         * written locally (state lives in the apiserver). The shared secret
-         * is reread for each subscription. */
         add_apiserver_files(p, &c->enrich);
         sandbox_policy_add_file(p, c->control_plane.token_file);
         return;
     }
 
-    /* Log files are opened here, the checkpoint's GC lists it, and the
-     * watcher adopts new files. */
     sandbox_policy_add(p, c->input.pods_dir, SANDBOX_READ | SANDBOX_LIST, false);
 
-    /* The position file and the documents saved beside it are written to a
-     * temporary and renamed over; the directory is opened for fsync. It must
-     * exist: the agent does not start without it (checkpoint_dir_usable). */
     if (c->checkpoint.path && *c->checkpoint.path) {
         char abs[PATH_MAX], dir[PATH_MAX];
         if (absolute(c->checkpoint.path, abs)) {
@@ -246,16 +205,11 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
         }
     }
 
-    /* The apiserver's pod watch, or the control plane's subscription,
-     * whose shared secret is reread before each one. */
     if (c->enrich.kubernetes && c->enrich.source == POD_SOURCE_APISERVER)
         add_apiserver_files(p, &c->enrich);
     if (c->enrich.kubernetes && c->enrich.source == POD_SOURCE_CONTROL_PLANE)
         sandbox_policy_add_file(p, c->enrich.control_plane.token_file);
 
-    /* Trust anchors load per connection; credentials and headers are
-     * reread to pick up a rotated Secret. A stdout sink's file was opened at
-     * creation and needs no rule. */
     for (uint32_t i = 0; i < c->sink_count; i++) {
         const sink_config *s = &c->sinks[i];
         sandbox_policy_add_file(p, s->ca_file);
@@ -299,13 +253,11 @@ bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t a
     return ok;
 }
 
-/* ---------------------------------------------------------------- filter -- */
-
 #if defined(__linux__) && defined(__x86_64__)
-#define SANDBOX_AUDIT_ARCH 0xC000003Eu /* AUDIT_ARCH_X86_64 */
+#define SANDBOX_AUDIT_ARCH 0xC000003Eu
 #define SANDBOX_DENY_X32   1
 #elif defined(__linux__) && defined(__aarch64__)
-#define SANDBOX_AUDIT_ARCH 0xC00000B7u /* AUDIT_ARCH_AARCH64 */
+#define SANDBOX_AUDIT_ARCH 0xC00000B7u
 #define SANDBOX_DENY_X32   0
 #else
 #define SANDBOX_AUDIT_ARCH 0u
@@ -318,19 +270,15 @@ uint32_t sandbox_audit_arch(void)
 }
 
 #if SANDBOX_AUDIT_ARCH
-/* Classic BPF from linux/filter.h and linux/seccomp.h, stable kernel ABI,
- * spelled out because the release sysroots lack kernel headers. */
-static constexpr uint16_t BPF_LD_W_ABS  = 0x20; /* BPF_LD | BPF_W | BPF_ABS */
-static constexpr uint16_t BPF_JEQ_K     = 0x15; /* BPF_JMP | BPF_JEQ | BPF_K */
-static constexpr uint16_t BPF_JSET_K    = 0x45; /* BPF_JMP | BPF_JSET | BPF_K */
-static constexpr uint16_t BPF_RET_K     = 0x06; /* BPF_RET | BPF_K */
-static constexpr uint32_t RET_ALLOW     = 0x7fff0000u; /* SECCOMP_RET_ALLOW */
-static constexpr uint32_t RET_EPERM     = 0x00050000u | 1u; /* SECCOMP_RET_ERRNO | EPERM */
-static constexpr uint32_t X32_BIT       = 0x40000000u; /* __X32_SYSCALL_BIT */
+static constexpr uint16_t BPF_LD_W_ABS  = 0x20;
+static constexpr uint16_t BPF_JEQ_K     = 0x15;
+static constexpr uint16_t BPF_JSET_K    = 0x45;
+static constexpr uint16_t BPF_RET_K     = 0x06;
+static constexpr uint32_t RET_ALLOW     = 0x7fff0000u;
+static constexpr uint32_t RET_EPERM     = 0x00050000u | 1u;
+static constexpr uint32_t X32_BIT       = 0x40000000u;
 static constexpr uint32_t IPPROTO_MPTCP_ = 262u;
 
-/* struct seccomp_data: int nr; __u32 arch; __u64 instruction_pointer;
- * __u64 args[6]. socket's protocol is an int: the low half of args[2]. */
 static constexpr uint32_t OFF_NR   = 0u;
 static constexpr uint32_t OFF_ARCH = 4u;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -339,10 +287,6 @@ static constexpr uint32_t OFF_ARG2_LOW = 16u + 2u * 8u + 4u;
 static constexpr uint32_t OFF_ARG2_LOW = 16u + 2u * 8u;
 #endif
 
-/* What the agent never calls once running: ways to run other code (a
- * program, process, thread, namespace with its own capabilities), to reach
- * what it has no business with, or kernel interfaces with a history of
- * exploits and no use here. */
 static const uint32_t DENIED[] = {
 #if !SANDBOX_RELAXED
     SYS_execve,
@@ -363,13 +307,9 @@ static const uint32_t DENIED[] = {
     SYS_process_vm_writev,
     SYS_unshare,
     SYS_setns,
-    /* Listeners are set up before. listen() on an unbound socket binds a
-     * kernel-chosen port, which Landlock's bind rule does not see. */
     SYS_listen,
-    /* IORING_OP_SOCKET and others act without a syscall seccomp sees. */
     SYS_io_uring_setup,
     SYS_bpf,
-    /* The instruction counter is opened before. */
     SYS_perf_event_open,
     SYS_userfaultfd,
     SYS_add_key,
@@ -378,21 +318,13 @@ static const uint32_t DENIED[] = {
 };
 #endif
 
-/* The program, every refusal EPERM:
- *   - a call through another architecture's convention (i386 int 0x80 on
- *     amd64, AArch32 on arm64, and on amd64 all of x32) fails: its numbers
- *     are not ours, so nothing below could judge it, and the agent makes none;
- *   - a call in DENIED fails;
- *   - socket and socketpair fail for IPPROTO_MPTCP, which Landlock's TCP rules
- *     do not cover;
- *   - everything else is allowed. */
 unsigned sandbox_filter(sandbox_insn *out, unsigned cap)
 {
 #if SANDBOX_AUDIT_ARCH
     const unsigned ndeny = (unsigned)_Countof(DENIED);
     const unsigned base  = 3u + (SANDBOX_DENY_X32 ? 1u : 0u);
-    const unsigned sock  = base + ndeny; /* socket, socketpair */
-    const unsigned proto = sock + 3u;    /* after the allow */
+    const unsigned sock  = base + ndeny;
+    const unsigned proto = sock + 3u;
     const unsigned deny  = proto + 3u;
     const unsigned len   = deny + 1u;
     if (len > cap || deny > 255u)
@@ -429,8 +361,6 @@ unsigned sandbox_filter(sandbox_insn *out, unsigned cap)
 #endif
 }
 
-/* ----------------------------------------------------------------- apply -- */
-
 void sandbox_describe(const sandbox_result *r, char *out, size_t cap)
 {
     if (r->landlock_abi > 0 && r->seccomp)
@@ -445,7 +375,6 @@ void sandbox_describe(const sandbox_result *r, char *out, size_t cap)
 
 #if defined(__linux__)
 
-/* linux/landlock.h, for the same reason as the filter's constants. */
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
 #endif
@@ -469,18 +398,13 @@ static constexpr uint64_t LL_FS_MAKE_REG    = 1ull << 8;
 static constexpr uint64_t LL_FS_TRUNCATE    = 1ull << 14;
 static constexpr uint64_t LL_FS_IOCTL_DEV   = 1ull << 15;
 static constexpr uint64_t LL_NET_BIND_TCP   = 1ull << 0;
-static constexpr uint64_t LL_SCOPE_ALL      = (1ull << 0) | (1ull << 1); /* abstract unix, signal */
+static constexpr uint64_t LL_SCOPE_ALL      = (1ull << 0) | (1ull << 1);
 
-/* The rights a rule on a non-directory may carry. */
 static constexpr uint64_t LL_FILE_RIGHTS =
     LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_TRUNCATE | LL_FS_IOCTL_DEV;
 
-/* The newest ABI known here; newer kernels' extra rights are not handled. */
 static constexpr int LL_NEWEST_ABI = 11;
 
-/* Every file system right of the ABI, handled so refused unless granted.
- * 1: execute .. make_sym; 2: refer; 3: truncate; 5: ioctl_dev;
- * 9: resolve_unix. */
 static uint64_t ll_handled_fs(int abi)
 {
     if (abi >= 9)
@@ -494,9 +418,6 @@ static uint64_t ll_handled_fs(int abi)
     return (1ull << 13) - 1;
 }
 
-/* Never granted: execute, refer (renames between directories), making
- * directories, links, devices, sockets and fifos, removing directories,
- * device ioctls, connecting to pathname sockets. */
 static uint64_t ll_grant(uint32_t access)
 {
     uint64_t g = 0;
@@ -529,8 +450,6 @@ LA_PRINTF(3, 4) static bool fail(char *err, size_t errcap, const char *fmt, ...)
     return false;
 }
 
-/* Adds the rule for path. *added: a rule was added; *absent: nothing
- * exists at the path. */
 static bool ll_add(int rfd, const char *path, uint64_t allowed, uint64_t handled, bool required,
                    bool *added, bool *absent, char *err, size_t errcap)
 {
@@ -567,7 +486,6 @@ static bool ll_add(int rfd, const char *path, uint64_t allowed, uint64_t handled
     return true;
 }
 
-/* "a, b, c": the applied rules that grant `bit`. */
 static void list_rules(const sandbox_policy *p, const bool *added, uint32_t bit, char *out,
                        size_t cap)
 {
@@ -597,8 +515,6 @@ static bool apply_landlock(sandbox_policy *p, sandbox_result *out, char *err, si
     }
     out->landlock_kernel_abi = (int)kernel;
     int abi                  = kernel > LL_NEWEST_ABI ? LL_NEWEST_ABI : (int)kernel;
-    /* ABI 6 scopes only where the kernel reports the signal scoping erratum
-     * fixed, as go-landlock does. */
     if (abi >= 6) {
         long errata = syscall(SYS_landlock_create_ruleset, nullptr, 0, LL_CREATE_RULESET_ERRATA);
         if (errata < 0 || !(errata & 0x2))
@@ -651,10 +567,8 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
     struct {
         unsigned short len;
         sandbox_insn  *filter;
-    } fprog = { .len = (unsigned short)n, .filter = prog }; /* struct sock_fprog */
+    } fprog = { .len = (unsigned short)n, .filter = prog };
 
-    /* SECCOMP_SET_MODE_FILTER with SECCOMP_FILTER_FLAG_TSYNC: every thread,
-     * including the resolver's (sandbox_on_confined). */
     long rc = syscall(SYS_seccomp, 1, 1, &fprog);
     if (rc == 0) {
         out->seccomp = true;
@@ -666,7 +580,6 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
     if (rc > 0)
         return fail(err, errcap, "seccomp: thread %ld could not be synchronised", rc);
     if (errno == EINVAL || errno == ENOSYS || errno == EACCES || errno == EPERM) {
-        /* EPERM: the container runtime's profile refuses seccomp(2). */
         log_warn("sandbox: seccomp is not available (%s); the filter is not applied",
                  strerror(errno));
         return true;
@@ -674,7 +587,7 @@ static bool apply_seccomp(sandbox_result *out, char *err, size_t errcap)
     return fail(err, errcap, "seccomp: %s", strerror(errno));
 }
 
-#endif /* __linux__ */
+#endif
 
 static void (*g_confined)(void *ud);
 static void *g_confined_ud;
@@ -710,8 +623,6 @@ bool sandbox_apply(sandbox_policy *p, sandbox_result *out, char *err, size_t err
     if (p->overflow)
         return fail(err, errcap, "the sandbox needs more than %u paths, or a path that is too "
                                  "long", SANDBOX_MAX_RULES);
-    /* Both Landlock and seccomp need it without CAP_SYS_ADMIN, and nothing
-     * here ever gains privileges. */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return fail(err, errcap, "prctl(PR_SET_NO_NEW_PRIVS): %s", strerror(errno));
     if (p->landlock && !apply_landlock(p, out, err, errcap))

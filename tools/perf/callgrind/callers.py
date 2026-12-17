@@ -1,5 +1,4 @@
 import re, subprocess, sys
-# usage: callers.py <callgrind.out> <function-substring> [n]
 out, want = sys.argv[1], sys.argv[2]
 n = int(sys.argv[3]) if len(sys.argv) > 3 else 12
 text = subprocess.run(["callgrind_annotate", "--tree=caller", "--inclusive=yes", out],

@@ -1,4 +1,3 @@
-/* mono.c -- the monotonic clock; see mono.h. */
 #include "mono.h"
 
 #include <time.h>
@@ -12,9 +11,9 @@ static uint64_t kernel_ms(void)
 
 #if defined(LOGAGENT_MONO_FAKE)
 
-static bool     g_stopped; /* reads g_at until moved */
+static bool     g_stopped;
 static uint64_t g_at;
-static uint64_t g_ahead; /* offset over the kernel's clock while running */
+static uint64_t g_ahead;
 
 uint64_t now_mono_ms(void)
 {

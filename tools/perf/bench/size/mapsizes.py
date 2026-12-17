@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Breaks down the bytes of an lld link map by origin.
-
-usage: mapsizes.py MAP [TOP]   (a map from -Wl,-Map=FILE; see README.md)
-
-Groups every input section by its origin (one of our modules, mbedTLS TLS or
-crypto, nghttp2, musl, libgcc, or the linker itself) and by its output section
-(.text, .rodata, .eh_frame, ...). Prints a table of the groups, and the TOP
-largest of our own modules and of the library objects.
-"""
 import collections
 import re
 import sys
@@ -21,7 +12,6 @@ SECTIONS = (".text", ".rodata", ".eh_frame", ".eh_frame_hdr", ".rela.dyn",
 
 
 def origin(f):
-    """Returns (group, object) for an input file path as lld prints it."""
     if f.startswith("<internal>"):
         return "linker", "<internal>"
     m = re.search(r"/(lib[a-z0-9_]+)\.a\(([^)]+)\)$", f)
@@ -57,7 +47,6 @@ for line in open(path, encoding="utf-8", errors="replace"):
         by_obj[(group, obj)][out] += size
     elif rest.lstrip().startswith(".") and rest == rest.lstrip():
         out = rest.strip()
-    # any other line is a symbol line, already counted in its section
 
 def norm(sec):
     for s in SECTIONS:

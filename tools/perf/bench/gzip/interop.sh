@@ -1,10 +1,4 @@
 #!/bin/sh
-# Checks that the real gzip decodes what src/deflate.c writes, byte for byte,
-# from the stream fed in one piece and in many, and prints what each input
-# compresses to. The inputs are every captured body in tools/perf/data/bodies
-# and generated inputs larger than the stream's window. Runs on the
-# workstation.
-#   sh tools/perf/bench/gzip/interop.sh [src dir]
 set -e
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 SRC=${1:-$ROOT/src}

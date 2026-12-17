@@ -1,8 +1,3 @@
-/* gcemeta.c -- see gcemeta.h.
- *
- * A small state machine over one HTTP client: fetch each fact in turn, then
- * the token, then wait until the token needs replacing.
- */
 #include "gcemeta.h"
 
 #include <stdarg.h>
@@ -15,8 +10,6 @@
 #include "log.h"
 #include "util.h"
 
-/* Plain HTTP by design: the service is link-local, and no certificate can be
- * issued for 169.254.169.254. */
 #define GM_HOST "metadata.google.internal"
 static constexpr int GM_PORT = 80;
 
@@ -27,27 +20,21 @@ static constexpr int GM_MAX_RESPONSE       = 16384;
 static constexpr unsigned GM_BACKOFF_BASE = 500u;
 static constexpr unsigned GM_BACKOFF_MAX  = 60000u;
 
-/* Percent of a token's lifetime used before replacing it; the last fifth
- * (twelve minutes an hour) covers a briefly unavailable server. */
 static constexpr int GM_REFRESH_FRACTION = 80;
 
-/* A token with no expiry, or an absurd one, is taken as good for this long. */
 static constexpr int GM_DEFAULT_LIFETIME_S = 3600;
 static constexpr int GM_MAX_LIFETIME_S     = 24 * 3600;
 
 typedef struct {
     const char *path;
-    size_t      field; /* index into gcemeta::raw */
+    size_t      field;
     bool        required;
 } fact_spec;
 
 enum { GM_PROJECT, GM_CLUSTER, GM_LOCATION, GM_INSTANCE, GM_ZONE, GM_FACT_COUNT };
 
-/* The project comes first, so a missing metadata server is reported before
- * anything GKE-specific is tried. */
 static const fact_spec FACTS[GM_FACT_COUNT] = {
     [GM_PROJECT]  = { "/computeMetadata/v1/project/project-id", GM_PROJECT, true },
-    /* GKE-only instance attributes: a 404 is normal on a plain VM. */
     [GM_CLUSTER]  = { "/computeMetadata/v1/instance/attributes/cluster-name", GM_CLUSTER, false },
     [GM_LOCATION] = { "/computeMetadata/v1/instance/attributes/cluster-location", GM_LOCATION,
                       false },
@@ -62,18 +49,18 @@ struct gcemeta {
     char         host[128];
     uint16_t     port;
 
-    bool     inflight; /* a request is in progress */
-    unsigned step;     /* which fact is next, until facts_done */
-    unsigned attempt;  /* consecutive failures, for the backoff curve */
-    uint64_t next_ms;  /* earliest monotonic time to act again */
+    bool     inflight;
+    unsigned step;
+    unsigned attempt;
+    uint64_t next_ms;
 
     char     *raw[GM_FACT_COUNT];
     gce_facts facts;
     bool      facts_done;
 
     char    *token;
-    uint64_t token_serial;     /* bumped for every token handed out */
-    uint64_t token_expires_ms; /* monotonic; 0 when there is no token */
+    uint64_t token_serial;
+    uint64_t token_expires_ms;
     uint64_t token_refresh_ms;
 
     char err[192];
@@ -99,8 +86,6 @@ static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...)
     g->attempt++;
     g->next_ms = now_ms + delay;
 
-    /* Warn once, then debug: a missing metadata server stays missing a while,
-     * and the sink already reports that it cannot send. */
     if (first)
         log_warn("gce metadata: %s (retrying, in %llums)", g->err, (unsigned long long)delay);
     else
@@ -114,7 +99,6 @@ static void succeeded(gcemeta *g)
     g->err[0]   = '\0';
 }
 
-/* "projects/123456789/zones/europe-west3-a" -> "europe-west3-a". */
 static const char *zone_tail(const char *s)
 {
     const char *slash = strrchr(s, '/');
@@ -138,7 +122,6 @@ static void publish_facts(gcemeta *g)
              g->facts.instance_name ? g->facts.instance_name : "?");
 }
 
-/* Facts come as bare text; nothing promises no trailing newline, so trim. */
 static char *trimmed_copy(const char *s, size_t len)
 {
     while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' '))
@@ -178,8 +161,6 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
         return false;
     }
 
-    /* A missing, non-positive or implausible expiry is replaced: refreshing
-     * too often costs a request an hour, trusting a wrong one silent 401s. */
     int64_t secs = GM_DEFAULT_LIFETIME_S;
     if (exp && exp->kind == JSON_NUMBER && exp->u.num.is_int) {
         secs = exp->u.num.i;
@@ -187,7 +168,6 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
         double d = json_number_double(exp);
         secs     = d > 0 && d < (double)GM_MAX_LIFETIME_S ? (int64_t)d : 0;
     } else if (exp && exp->kind == JSON_STRING) {
-        /* Quoted by a proxy or stub: only plain digits are trusted. */
         jstr    js  = jstr_of(exp);
         int64_t num = 0;
         secs        = 0;
@@ -229,7 +209,6 @@ static void done(void *ud, const http_response *r)
         return;
     }
 
-    /* A 404 on an optional fact is not a failure: a VM outside GKE. */
     if (r->status == 404 && !token_request && !FACTS[step].required) {
         log_debug("gce metadata: no %s on this instance", FACTS[step].path);
         succeeded(g);
@@ -267,8 +246,6 @@ static void start(gcemeta *g, uint64_t now_ms)
     bool        token_request = g->facts_done;
     const char *path          = token_request ? GM_TOKEN_PATH : FACTS[g->step].path;
 
-    /* The server refuses requests without this header, which keeps a browser
-     * or a request-forgery bug from reading credentials out of it. */
     http_header hdrs[1] = { { "Metadata-Flavor", "Google" } };
 
     g->inflight = true;
@@ -334,8 +311,6 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
 {
     http_tick(g->http, now_ms);
 
-    /* An expired token is worse than none: its 401s look like a permissions
-     * problem. Drop it once stale, whatever the refresh is doing. */
     if (g->token && now_ms >= g->token_expires_ms) {
         log_warn("gce metadata: the access token expired before it could be replaced");
         free(g->token);
@@ -384,7 +359,6 @@ void gcemeta_invalidate_token(gcemeta *g, uint64_t serial)
     g->token            = nullptr;
     g->token_expires_ms = 0;
     g->token_refresh_ms = 0;
-    /* Clear the backoff too: the metadata server did not fail. */
     g->next_ms = 0;
 }
 

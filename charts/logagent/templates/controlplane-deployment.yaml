@@ -12,10 +12,6 @@ metadata:
   annotations:
     ignore-check.kube-linter.io/unset-memory-requirements: "no memory limit on purpose: the bound is max_subscribers x subscriber_buffer, and a limit would only decide what happens when that arithmetic is wrong"
 spec:
-  # The replicas do not coordinate and need no leader, because the fan-out is
-  # read-only. Every entry carries the resourceVersion it was built from, and
-  # an agent rejects an entry older than the one it has. So reconnecting to a
-  # replica that is further behind cannot set a label back to an older value.
   replicas: {{ $cp.replicas }}
   revisionHistoryLimit: {{ $cp.revisionHistoryLimit }}
   strategy:
@@ -48,7 +44,6 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "logagent.cpServiceAccountName" . }}
-      # The control plane watches the apiserver, so it needs the token.
       automountServiceAccountToken: true
       enableServiceLinks: false
       {{- with $cp.priorityClassName }}
@@ -143,8 +138,6 @@ spec:
         {{- if $cp.affinity }}
         {{- toYaml $cp.affinity | nindent 8 }}
         {{- else }}
-        # Prefer different nodes, so that one node failure cannot stop all
-        # replicas.
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100

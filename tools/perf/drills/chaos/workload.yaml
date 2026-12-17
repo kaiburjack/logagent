@@ -1,25 +1,3 @@
-# The containers for the chaos drill. tools/perf/drills/chaos/chaos.py applies
-# this file, and puts the generator gen.pl in the ConfigMap chaos-gen.
-#
-#   steady  10 pods, 50 lines/s on stdout and 5 on stderr, running until
-#           stopped
-#   fast     5 pods, 400 lines/s (about 130 KB/s). With its default limit of
-#            10 MiB, the kubelet rotates each log every 80 s.
-#   crashy   5 pods, 100 lines/s. Each instance dies after 20-90 s in one of
-#            three ways (exit after a line, SIGKILL, a last line without its
-#            newline). Each instance gets a new N.log, and the pods go through
-#            a crash loop's backoff.
-#
-# chaos.py also creates Jobs of short-lived pods while it runs. They are
-# deleted as soon as they finish. Every pod writes its ledger to
-# /var/lib/chaos-ledger on its node.
-#
-# The check counts what reached Elasticsearch, so this namespace routes its
-# own lines there with a namespace default LogConfig. A namespace default
-# takes precedence over a cluster-wide LogConfig and the ConfigMap's own
-# routes. The agents' ConfigMap must define the sinks this route names.
-# Without an `es` sink the agents do not accept the route, and chaos.py setup
-# exits when nothing arrives.
 apiVersion: v1
 kind: Namespace
 metadata:

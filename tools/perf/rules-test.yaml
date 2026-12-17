@@ -1,17 +1,8 @@
-# Promtool tests of the alert rules, run by tools/perf/rules-test.sh. Each
-# case feeds made-up series to the rules and checks the ALERTS series they
-# produce. That series shows whether an alert fires, for which labels, and
-# when. tools/perf/rules-text.yaml checks the text of each firing alert.
 rule_files:
   - ../../charts/logagent/files/prometheus-rules.yaml
 evaluation_interval: 1m
 
 tests:
-  # The agent counts what it finds at startup once, when it starts. The
-  # rules read the counter's value, not its increase, for the first hour
-  # after the start. The hour is measured by the process's own uptime. c's
-  # node clock was two hours behind when the agent started, and its alerts
-  # still fire.
   - interval: 1m
     input_series:
       - series: 'logagent_uptime_seconds{pod="a"}'
@@ -32,7 +23,6 @@ tests:
         values: '8192+0x180'
       - series: 'logagent_reread_bytes_total{pod="c", why="no_positions"}'
         values: '2000000+0x180'
-      # b found nothing at startup, so no alert fires for it.
       - series: 'logagent_uptime_seconds{pod="b"}'
         values: '0+60x180'
       - series: 'logagent_start_time_seconds{pod="b"}'
@@ -63,11 +53,6 @@ tests:
       - expr: ALERTS{alertname="LogagentPositionsNotRead"}
         eval_time: 2h
 
-  # LogagentSinkFailing fires when a sink spends more than half its time
-  # waiting on failures. a waits on its credentials (auth). d waits out a
-  # Retry-After (throttled) while no request fails. c waits on two causes,
-  # neither of them for half the time. b has one failed attempt among
-  # thousands, and does not fire.
   - interval: 1m
     input_series:
       - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="auth"}'
@@ -103,10 +88,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="d", sink="loki", severity="warning"}'
             value: 1
 
-  # An outage stays one alert while it lasts, even when its cause changes.
-  # Here connections are refused for half an hour, and then the destination
-  # returns 503s while it starts. At the change, neither cause covers more
-  # than half of the ten minutes, but together they cover all of them.
   - interval: 1m
     input_series:
       - series: 'logagent_sink_wait_ms_total{pod="a", sink="loki", cause="connect"}'
@@ -135,10 +116,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="a", sink="loki", severity="warning"}'
             value: 1
 
-  # A sink that fails two ways in turn, four minutes each. An example is a
-  # load balancer in front of a dead backend, which times out some
-  # connections and refuses others. Neither cause is ever more than six of
-  # the ten minutes for five minutes in a row, and the alert still fires.
   - interval: 1m
     input_series:
       - series: 'logagent_sink_wait_ms_total{pod="b", sink="loki", cause="connect"}'
@@ -157,9 +134,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", severity="warning"}'
             value: 1
 
-  # A pod watch that is stale for the whole test. Its requests fail to
-  # connect for ten minutes and then time out. The alert fires once and
-  # keeps firing through the change.
   - interval: 1m
     input_series:
       - series: 'logagent_k8s_stale_seconds{pod="a"}'
@@ -205,12 +179,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentEnrichmentStale", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # LogagentSinkSlow fires when the destination responds, but slower than
-  # the node writes. a's queue is full and its requests are in flight most
-  # of the time, so it fires. b's queue is full because its destination
-  # refuses requests, which is LogagentSinkFailing. c has requests in flight
-  # all the time and keeps up. d's queue is full behind a batch that is not
-  # sent, and d does not wait for responses.
   - interval: 1m
     input_series:
       - series: 'logagent_sink_full_ms_total{pod="a", sink="loki"}'
@@ -249,8 +217,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentSinkFailing", alertstate="firing", pod="b", sink="loki", severity="warning"}'
             value: 1
 
-  # a restarts three times in half an hour and fires. b restarts once and
-  # does not.
   - interval: 1m
     input_series:
       - series: 'logagent_start_time_seconds{pod="a"}'
@@ -264,11 +230,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentRestarting", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # LogagentStalled fires for more than ten seconds of not running in ten
-  # minutes. A process that was stopped for longer than that was not
-  # scraped during the stop. c's counter is 15 minutes higher when it is
-  # next scraped, and every sample in the ten minutes before then is from
-  # after the stop. The alert fires when c comes back, for ten minutes.
   - interval: 1m
     input_series:
       - series: 'logagent_loop_stalled_ms_total{pod="a"}'
@@ -291,11 +252,6 @@ tests:
       - expr: ALERTS{alertname="LogagentStalled", pod=~"b|c"}
         eval_time: 35m
 
-  # LogagentLogFilesUnreadable fires once per cause. Files whose reads fail
-  # have their own cause, read. A directory that cannot be listed is
-  # reported like a file that cannot be opened. With the same cause, both
-  # are one alert. d has four files and eight directories with cause
-  # permission.
   - interval: 1m
     input_series:
       - series: 'logagent_files_unreadable{pod="a", cause="permission"}'
@@ -332,9 +288,6 @@ tests:
           - labels: '{pod="d", cause="permission"}'
             value: 1
 
-  # The file limit, missing watches and deferred files. Each alert fires
-  # only after its condition has lasted as long as its rule requires. b has
-  # each condition for a few minutes only, and does not fire.
   - interval: 1m
     input_series:
       - series: 'logagent_files_over_limit{pod="a"}'
@@ -370,15 +323,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentFilesWaiting", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # Configuration that differs from what is running. The cases: a reload
-  # that was refused and not fixed, LogConfig resources the control plane
-  # could not compile (one alert for all its replicas), and documents the
-  # agents refused or left out (one alert for the fleet, with the number of
-  # agents). A refused document stays inactive as long as the refusal
-  # lasts. a and d refused the overrides at minute 5, and b refused the
-  # LogConfig document. Each refusal is counted once, and the alert still
-  # fires half an hour later. e also refused the overrides, but received
-  # rules it could use five minutes later, so it is not counted.
   - interval: 1m
     input_series:
       - series: 'logagent_config_last_reload_successful{pod="a"}'
@@ -467,10 +411,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentLogConfigLeftOut", alertstate="firing", namespace="logs", severity="warning"}'
             value: 1
 
-  # LogagentBacklog fires for as long as the agent is behind. a fell behind
-  # over twenty minutes and has stayed there since. d is working off its
-  # backlog. Both still fire an hour later. b's backlog is below the
-  # threshold, and c's lasted only ten minutes.
   - interval: 1m
     input_series:
       - series: 'logagent_unread_bytes{pod="a"}'
@@ -499,8 +439,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentBacklog", alertstate="firing", pod="d", severity="warning"}'
             value: 1
 
-  # A control plane that keeps refusing agents, one that refused an agent
-  # once, and a pod cache that is full.
   - interval: 1m
     input_series:
       - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="token"}'
@@ -509,9 +447,6 @@ tests:
         values: '0+0x5 1+0x25'
       - series: 'logagent_cp_connects_denied_total{pod="cp-2", cause="unknown_pod"}'
         values: '0+0x5 1+0x25'
-      # The cache refused four pods at minute 5. The counter counts them
-      # then and not again. The gauge counts the pods that still run without
-      # their labels. Three still do an hour later, and none from minute 70.
       - series: 'logagent_k8s_pods_refused_total{pod="a"}'
         values: '0+0x5 4+0x85'
       - series: 'logagent_k8s_pods_refused{pod="a"}'
@@ -535,10 +470,6 @@ tests:
       - expr: ALERTS{alertname="LogagentPodCacheFull"}
         eval_time: 75m
 
-  # Namespace watches. norole never listed the namespaces, because its role
-  # forbids it, and also has two other failures. quiet listed them and then
-  # received nothing more, with no request failing. once had failures in
-  # one minute only. well has no problem. norole and quiet fire.
   - interval: 1m
     input_series:
       - series: 'logagent_k8s_namespace_errors_total{pod="norole", cause="forbidden"}'
@@ -581,8 +512,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentNamespacesNotRead", alertstate="firing", pod="quiet", severity="warning"}'
             value: 1
 
-  # A sandbox layer that is enabled but not available fires. A layer that is
-  # turned off does not.
   - interval: 1m
     input_series:
       - series: 'logagent_sandbox_info{pod="a", layer="landlock", state="unavailable"}'
@@ -598,11 +527,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentSandboxUnavailable", alertstate="firing", pod="a", layer="landlock", state="unavailable", severity="warning"}'
             value: 1
 
-  # A stale watch is reported with the cause of most of its failed requests
-  # in the last ten minutes. a's requests are refused by its role, with a
-  # timeout now and then. b's requests do not fail at all. c connects to a
-  # control plane that is not there. d's errors have no cause label, and
-  # its alert still fires, without a cause.
   - interval: 1m
     input_series:
       - series: 'logagent_k8s_stale_seconds{pod="a"}'
@@ -645,10 +569,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentControlPlaneStale", alertstate="firing", pod="c", severity="warning"}'
             value: 1
 
-  # LogConfig watches. In a cluster without the CRD, the control plane
-  # checks about every five minutes. That is normal, and nocrd does not
-  # fire. held had LogConfigs and is now refused, so it fires, with the
-  # cause.
   - interval: 1m
     input_series:
       - series: 'logagent_cp_logconfig_stale_seconds{pod="nocrd"}'
@@ -679,10 +599,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentLogConfigStale", alertstate="firing", pod="held", severity="warning"}'
             value: 1
 
-  # Alerts that take their cause from a label: positions that cannot be
-  # written, deleted logs abandoned unread, records dropped, a refused
-  # reload, and a full metrics registry. Each fires once per cause. a's
-  # refused reload comes from a process that exports no cause.
   - interval: 1m
     input_series:
       - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="no_space"}'
@@ -709,10 +625,6 @@ tests:
         values: '1+0x20'
       - series: 'logagent_config_reload_refused{pod="c", cause="invalid"}'
         values: '0+0x20'
-      # The registry refused series at minute 5, and counted them then. The
-      # series are missing as long as the registry is full, which for a is
-      # past the hour. c also had series refused, and had room again ten
-      # minutes later.
       - series: 'logagent_metrics_series_refused_total{pod="a"}'
         values: '0+0x5 34+0x85'
       - series: 'logagent_metrics_series_refused{pod="a"}'
@@ -761,12 +673,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentMetricsIncomplete", alertstate="firing", pod="a", severity="warning"}'
             value: 1
 
-  # A failure counted at startup, before the first scrape. For example, a
-  # document kept next to the positions could not be read when the agent
-  # started. The series starts at the count, and increase() does not see
-  # it. The rule reports the starting value of a series that is new in the
-  # last fifteen minutes, for those fifteen minutes. A series that starts at
-  # zero does not fire.
   - interval: 1m
     input_series:
       - series: 'logagent_checkpoint_write_failures_total{pod="s", cause="permission"}'
@@ -782,12 +688,6 @@ tests:
       - expr: ALERTS{alertname="LogagentPositionsNotWritten"}
         eval_time: 25m
 
-  # Scans an hour apart, the longest input.scan_interval. A scan counts
-  # what it could not do once an hour, and the state holds for the whole
-  # hour. From its scan at minute 5 on, a is over the file limit, is
-  # missing two watches, and may not read four files and one directory. b
-  # had all of that for one scan only. c has two open files whose reads
-  # fail.
   - interval: 1m
     input_series:
       - series: 'logagent_file_limit_hits_total{pod="a"}'
@@ -827,7 +727,6 @@ tests:
       - series: 'logagent_files_unreadable{pod="c", cause="permission"}'
         values: '0+0x185'
     promql_expr_test:
-      # Between two scans. Nothing has been counted for half an hour.
       - expr: ALERTS{alertname="LogagentFileLimitReached", alertstate="firing"}
         eval_time: 40m
         exp_samples:
@@ -851,7 +750,6 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="c", cause="read", severity="warning"}'
             value: 1
-      # Two hours later, after a scan in which b had none of these problems.
       - expr: ALERTS{alertname="LogagentFileLimitReached", alertstate="firing"}
         eval_time: 160m
         exp_samples:
@@ -869,14 +767,9 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="LogagentLogFilesUnreadable", alertstate="firing", pod="c", cause="read", severity="warning"}'
             value: 1
-      # b's alerts end a few minutes after the scan that found none.
       - expr: ALERTS{alertname=~"LogagentFileLimitReached|LogagentWatchesFailing|LogagentLogFilesUnreadable", pod="b"}
         eval_time: 70m
 
-  # The agent retries a failed positions write every checkpoint.interval,
-  # which is at most ten minutes. One failure counted every ten minutes
-  # keeps the alert firing the whole time, including the ninth minute after
-  # each failure.
   - interval: 1m
     input_series:
       - series: 'logagent_checkpoint_write_failures_total{pod="a", cause="read_only"}'
@@ -898,12 +791,6 @@ tests:
           - labels: 'ALERTS{alertname="LogagentPositionsNotWritten", alertstate="firing", pod="a", cause="read_only", severity="warning"}'
             value: 1
 
-  # A rollout of the agents across a large cluster, or nodes added for most
-  # of an hour. A new agent starts every minute. Each is refused as
-  # unknown_pod because it connects before its pod's address has reached
-  # the control plane, and it subscribes seconds later. Nothing is wrong,
-  # and nothing fires. An agent that is refused for longer triggers
-  # LogagentControlPlaneStale on its own pod.
   - interval: 1m
     input_series:
       - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="unknown_pod"}'
@@ -916,10 +803,6 @@ tests:
       - expr: ALERTS{alertname="LogagentControlPlaneRefusing"}
         eval_time: 40m
 
-  # Agents retry the control plane every twelve minutes, from a
-  # reconnect_max of ten plus jitter. cp-1 refuses them every time, and the
-  # alert fires for as long as they retry. cp-2 refused agents for two
-  # minutes while they started, which happens on every rollout.
   - interval: 1m
     input_series:
       - series: 'logagent_cp_connects_denied_total{pod="cp-1", cause="token"}'

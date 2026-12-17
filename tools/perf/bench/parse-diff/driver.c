@@ -1,9 +1,3 @@
-/* parse_line of a reference revision against the tree's, on every field of the
- * parsed line, by content. The configuration comes from the first five bytes:
- * lifting, nulls, indexing, field limits, and lists of role names from a small
- * pool, so that names collide in their fingerprints, repeat in a list, stand in
- * two lists, or are empty. The line is the rest, in a buffer of its own so that
- * ASan sees any read past it. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

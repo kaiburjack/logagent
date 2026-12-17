@@ -1,7 +1,4 @@
 #!/bin/sh
-# Runs a short sustained load against the real Loki. Checks that the sink
-# keeps up, that memory stays flat, and that nothing is dropped. It is not a
-# 24-hour soak test. It only catches a sink that leaks or stalls.
 set -e
 
 LOKI=${LOKI:-http://loki.loki-dev:3100}
@@ -28,9 +25,6 @@ telemetry:
   listen: $ADDR
 YAML
 
-# Timestamps must be close to the current time. Loki rejects entries that are
-# too old or more than a few minutes in the future, so a fixed timestamp would
-# make this script fail on a later day.
 now=$(date -u +%Y-%m-%dT%H:%M:%S)
 
 per=$((LINES / 4))
@@ -51,10 +45,6 @@ NODE_NAME=soak-node build/logagent -c "$ROOT/config.yaml" -p "$ROOT/positions" -
     2> "$ROOT/agent.log" &
 pid=$!
 
-# get FAMILY{PAIR} prints the sum of all series of FAMILY that have the label
-# PAIR, regardless of their other labels and the label order. It prints
-# nothing if no series matches. An exact series name would not match,
-# because every series also has a role label.
 get() {
     fam=${1%%\{*}
     pair=$(printf '%s' "$1" | sed -n 's/^[^{]*{\(.*\)}$/\1/p')

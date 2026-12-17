@@ -1,16 +1,4 @@
 #!/bin/sh
-# Runs every check a change must pass before it is pushed. Run it in the
-# builder:
-#   scripts/devpod.sh run 'sh tools/perf/verify.sh'
-# Every job of .github/workflows/ci.yml that runs in a container has a pass
-# here, so that a push is green before it is made. Two other checks run
-# elsewhere. The chart job's lint is scripts/chart-lint.sh, run on a machine
-# with helm when the chart changed. The Lint workflow is tools/perf/lint.sh,
-# run on the workstation.
-# The script prints one line per pass. The full output of each pass is in
-# /tmp/v-<pass>.log. The exit status is non-zero if any pass failed. The
-# passes run one after another, because the integration runs share port
-# ranges.
 cd "$(dirname "$0")/../.." || exit 1
 ulimit -n 4096 2>/dev/null || true
 
@@ -27,10 +15,7 @@ pass() {
 
 jobs=$(sh scripts/cpus.sh)
 pass build    make -j"$jobs" build/logagent build/unit_tests build/itest static-arm64
-# The release image builds each architecture on a machine of the other one.
 pass cross    make -j"$jobs" static-amd64
-# Checks the hardening of the three binaries. The self-test runs first, to
-# show that the check catches a binary that lacks each property.
 pass hardening sh -c 'sh tools/perf/hardening-selftest.sh && sh scripts/hardening-check.sh build/amd64/logagent build/arm64/logagent build/logagent'
 pass fuzz-build make -j"$jobs" fuzz-build
 pass unit     make test

@@ -1,46 +1,3 @@
-# Ingress policy for the control plane. The fan-out has no TLS, so this policy
-# is its access control.
-#
-# THIS FILE IS NOT APPLIED IN THE KIND CLUSTER, and deploy/dev/controlplane.yaml
-# does not include it. It is the setup for a cluster whose CNI enforces
-# NetworkPolicy correctly, such as Calico, Cilium or GKE Dataplane V2. It is
-# kept here to document why the fan-out can run without TLS.
-#
-# Why it is not applied here: kindnet enforces NetworkPolicy by sending every
-# packet with a pod IP at either end to an nftables NFQUEUE, where a userspace
-# daemon accepts or drops it:
-#
-#   ip saddr @podips-v4 queue flags bypass to 101
-#   ip daddr @podips-v4 queue flags bypass to 101
-#
-# A reply to a connection that the pod opened arrives on an ephemeral port.
-# kindnet checks it against the ingress rules below, which allow only ports
-# 9551 and 9550. The reply matches neither, so kindnet drops it. As a result an
-# ingress-only policy breaks every outbound connection the pod makes. In
-# conntrack the flow stops at SYN_RECV. The SYN went out and the server
-# replied, but the reply never reached the socket.
-#
-#   pod selected by this policy      apiserver, Loki, everything: connect times out
-#   the same pod, label removed      connects in under 50 ms
-#   this policy + `egress: [{}]`     still times out, so egress is not the cause
-#   the same policy with `ingress: - {}`   works, because replies then match
-#
-# Measured on kindest/kindnetd:v20260820-69b56db7 with two busybox pods on one
-# node that differ only in the label this policy selects. A correct
-# implementation tracks connections and does not check replies against the
-# policy. On a CNI that enforces NetworkPolicy correctly, this policy costs the
-# control plane nothing.
-#
-# How this outage shows on the agent side, in case it happens again:
-# logagent_k8s_stale_seconds rises on the control plane pods only, they log
-# `kubernetes: listing pods: connect to 10.96.0.1:443 timed out after 10000ms`,
-# and then they reject agents with "no pod holds that address" because their
-# pod cache goes stale.
-#
-# To apply it on a cluster that enforces it correctly:
-#
-#   kubectl apply -f deploy/dev/controlplane-networkpolicy.yaml
-#
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -51,14 +8,11 @@ spec:
     matchLabels: {app: logagent-control-plane}
   policyTypes: [Ingress]
   ingress:
-    # The fan-out port, open only to agent pods.
     - from:
         - namespaceSelector: {}
           podSelector:
             matchLabels: {app: logagent}
       ports:
         - {protocol: TCP, port: 9551}
-    # The metrics port, open to any client. On a cluster where the Prometheus
-    # pod is known, allow only that pod.
     - ports:
         - {protocol: TCP, port: 9550}

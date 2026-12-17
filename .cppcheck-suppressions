@@ -1,79 +1,22 @@
-# cppcheck findings that are not problems.
-#
-# Every entry needs a reason. Without reasons, nobody knows why an entry is
-# here, and a real finding can hide behind twenty false ones. When an entry
-# stops being true, delete it instead of adding another.
-
-# ------------------------------------------------------------------- src/ --
-
-# `sign * (oh * 3600 + om * 60)` widens an int to int64. Both operands come
-# from two-digit fields that are already checked to be <= 23 and <= 59, so
-# the largest possible value is 86340. That is far inside the range of an
-# int.
 truncLongCastAssignment:src/util.c
 
-# tm() is called ten times in tailer.c, and cppcheck sees none of these
-# calls. The check stays on for the rest of the tree, where it finds exported
-# functions that nothing calls.
 unusedFunction:src/tailer.c
 
-# A protobuf tag is (field << 3) | wire_type, and PB_WIRE_VARINT is zero
-# because the protobuf spec defines varint as wire type 0. The term shows
-# which wire type the line means, so the redundant `| 0` is intended.
-# cppcheck does not report the same expression built from a macro, because
-# it does not reason about macro values. These constants are constexpr, and
-# cppcheck can see their value.
 badBitmaskCheck:src/sink_loki.c
 
-# Labels as values: run() in edit.c moves from one program step to the next
-# with a table of `&&label` and `goto *table[op]`. cppcheck reads `&&` as the
-# boolean operator and the goto as an expression statement, and then reports
-# every label as unused. The code below triggers all three findings, and gcc
-# and clang compile it with -Wall -Wextra without a warning:
-#     enum { ADD, END };
-#     int run(const unsigned char *ops)
-#     {
-#         static const void *const OPS[] = { [ADD] = &&add, [END] = &&end };
-#         int n = 0;
-#         goto *OPS[*ops];
-#     add:
-#         n++;
-#         goto *OPS[*++ops];
-#     end:
-#         return n;
-#     }
 assignBoolToPointer:src/edit.c
 constStatement:src/edit.c
 unusedLabel:src/edit.c
 
-# Where to put const on a local variable or a parameter, mostly. The
-# findings are real, but fixing them would touch every function in the tree.
 constParameterCallback
 constParameterPointer
 constVariablePointer
 constVariable
 
-# ----------------------------------------------------------------- tests/ --
-
-# The unit tests assert with CHECK, which records a failure and continues.
-# So cppcheck is right that the line after `CHECK(p != NULL)` can dereference
-# a null pointer, and the case then crashes instead of reporting. No failure
-# is lost, because the harness counts a crashed child as a failure. Making
-# every assertion return early would change the whole suite.
 nullPointerRedundantCheck:tests/*
 nullPointerArithmeticRedundantCheck:tests/*
 
-# A fixture written through one name and read through another. The tests
-# build a match_rule array, pass filter_check a filter_set that points into
-# it, and then change an element between assertions. cppcheck does not follow
-# the alias into another translation unit and reports the writes as never
-# read.
 unreadVariable:tests/*
 redundantAssignment:tests/*
 
-# ------------------------------------------------------------ tests/fuzz/ --
-
-# libFuzzer calls LLVMFuzzerTestOneInput, and cppcheck cannot see that call.
-# The check stays on for the rest of tests/, where it finds test helpers that
-# nothing calls.
 unusedFunction:tests/fuzz/*

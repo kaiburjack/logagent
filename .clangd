@@ -1,7 +1,2 @@
-# This project targets Linux only (epoll, inotify, signalfd). When the editor
-# runs on a host without Linux headers, clangd reports every system include as
-# missing and hides real problems in the noise. So clangd diagnostics are off,
-# and the compilers decide: `make` on Linux and `make static` (clang
-# cross-compiling against musl) both build with -Wall -Wextra and no warnings.
 Diagnostics:
   Suppress: '*'

@@ -1,41 +1,3 @@
-# The development toolchain, built from source at the commits named below.
-#
-#   podman build -f deploy/dev/toolchain/Containerfile \
-#       -t localhost/logagent-toolchain:2026-12-14 deploy/dev/toolchain
-#   podman save --format docker-archive localhost/logagent-toolchain:2026-12-14 \
-#       | podman exec -i <kind node> ctr -n k8s.io images import -
-#
-# The tools are built from source because the tree is built as C2y, and the
-# compilers' development branches define what C2y is at any given time. A
-# release lags by months. GCC 15 has no _Countof, and clang 23 has no `if`
-# declarations. So the builder compiles with LLVM main. It runs analyses with
-# that LLVM's clang and clang-tidy, with the analyzer of GCC master, and with
-# cppcheck main.
-#
-# Each tool is pinned to a commit, not to a branch. The person who edits this
-# file picks the latest commit, so that two builds of this file are the same
-# build. To move forward, put the new hashes here and rebuild. The date in the
-# tag records when. The base images are pinned by digest for the same reason,
-# and for one more. When a tag moves, every cached stage built on it misses
-# the cache, and that includes the LLVM stage. The LLVM and cppcheck hashes
-# below are the branch heads of 2026-12-14.
-#
-# GCC is pinned to the last commit before r17-6214, of 2026-11-13. GCC is here
-# only for its analyzer, so its pin is the newest commit whose analyzer is
-# correct on this tree. The analyzer on master is not, up to and including its
-# head of 2026-12-14 (5fccf32). analyzer-probe.c, next to this file, holds the
-# two idioms that the analyzer misreads, and explains how to tell when the pin
-# can move. The last step below compiles it.
-#
-# The result is the image of the dev builder (deploy/dev/builder.yaml) and the
-# image that CI builds, tests and analyses in. It is not small, because it
-# holds two compilers and their runtimes. Every CI job pulls it, so CI runs
-# exactly the tools in it. CI publishes it as
-# ghcr.io/<owner>/logagent-toolchain:<tree>, where <tree> is the git tree hash
-# of this directory (git rev-parse HEAD:deploy/dev/toolchain). So any change
-# here makes a new image (.github/workflows/toolchain.yml). A developer builds
-# it as above, or pulls the published image, and imports it into the kind node.
-
 ARG GCC_COMMIT=104f7f7d145d1d6e8a773c31442fdc782b44f681
 ARG LLVM_COMMIT=433832e3fc12c0cb832639ec3bae4984634de919
 ARG CPPCHECK_COMMIT=ea435c19220e75521c213938784b6e260b716825
@@ -48,20 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         zlib1g-dev libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Each stage fetches only the pinned commit, with depth 1, because the history
-# is not needed and GCC's history is large. GitHub serves a fetch by hash.
-# gcc.gnu.org's own server does not.
-#
-# Each compiler stage fetches, builds, installs and deletes its source and
-# build trees in one RUN step, so that its only layer holds the installed
-# files. CI's registry cache stores that layer, and a later build pulls it.
-# The source and build trees are gigabytes that nothing reads again.
 FROM base AS gcc
 ARG GCC_COMMIT
-# C only, and no bootstrap. The host compiler builds GCC once, which is enough
-# for a tool that is rebuilt whenever the pin moves. No libsanitizer, because
-# this tree uses clang's sanitizers, in the fuzz build. libsanitizer is also
-# the part of a development branch that is most often broken.
 # hadolint ignore=DL3003
 RUN git init -q gcc && cd gcc \
     && git remote add origin https://github.com/gcc-mirror/gcc.git \
@@ -75,16 +25,6 @@ RUN git init -q gcc && cd gcc \
 
 FROM base AS llvm
 ARG LLVM_COMMIT
-# clang and clang-tidy for the analyzers, lld for linking, and compiler-rt for
-# the sanitizers and libFuzzer of the fuzz build. Two targets: the builder's
-# own, and the other one that the release image is built for.
-#
-# Every tool links against one shared libLLVM and libclang-cpp, as
-# distributions ship LLVM, instead of having its own copy of both. This makes
-# the install a fifth of the size, which matters because every CI job pulls
-# this image. The installed C++ headers, CMake files and static libraries are
-# only for building against LLVM, which nothing here does, so they are
-# deleted. compiler-rt's libraries are under lib/clang/ and are kept.
 # hadolint ignore=DL3003
 RUN git init -q llvm-project && cd llvm-project \
     && git remote add origin https://github.com/llvm/llvm-project.git \
@@ -116,12 +56,6 @@ RUN git init -q cppcheck && cd cppcheck \
     && ninja -C cppcheck-build -j"$(nproc)" install \
     && rm -rf /cppcheck /cppcheck-build
 
-# The libraries that the release binaries link against. The release binaries
-# are static musl binaries for x86_64 and aarch64. clang cross-compiles both
-# from this one image, given each target's libc: musl's headers and libc.a,
-# the crt objects, and libgcc. Alpine's musl-dev and gcc packages provide
-# these, and Alpine's own GCC links the same binary against them natively. So
-# the sysroot for each architecture is Alpine 3.25's own, taken from its image.
 # hadolint ignore=DL3029
 FROM --platform=linux/amd64 docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS sysroot-amd64
 RUN apk add --no-cache musl-dev gcc
@@ -129,11 +63,6 @@ RUN apk add --no-cache musl-dev gcc
 FROM --platform=linux/arm64 docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS sysroot-arm64
 RUN apk add --no-cache musl-dev gcc
 
-# The builder image: the three tools on a plain Debian trixie, plus what they
-# need to run and what the Makefile and the scripts need. Both compilers link
-# against the distribution's binutils, glibc headers and libgcc. The Makefile
-# and the scripts use make, python3, curl, openssl and valgrind. Nothing is
-# installed when the pod starts.
 FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -148,14 +77,9 @@ COPY --from=sysroot-amd64 /usr/include /opt/sysroot/x86_64-alpine-linux-musl/usr
 COPY --from=sysroot-amd64 /usr/lib /opt/sysroot/x86_64-alpine-linux-musl/usr/lib
 COPY --from=sysroot-arm64 /usr/include /opt/sysroot/aarch64-alpine-linux-musl/usr/include
 COPY --from=sysroot-arm64 /usr/lib /opt/sysroot/aarch64-alpine-linux-musl/usr/lib
-# clang is the compiler, and `cc` is a link to clang for tools that call cc.
-# gcc is on the path for its analyzer. The distribution's gcc is not
-# installed, only its libgcc and crt files, which clang links against.
 RUN ln -s clang /usr/lib/llvm-24/bin/cc
 ENV PATH=/usr/lib/llvm-24/bin:/opt/gcc/bin:/opt/cppcheck/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY analyzer-probe.c /tmp/analyzer-probe.c
-# The pipes only shorten the version output. pipefail would make them fail
-# when head exits early.
 # hadolint ignore=DL4006
 RUN gcc --version | head -1 && clang --version | head -1 \
     && clang-tidy --version | grep -i version && cppcheck --version \

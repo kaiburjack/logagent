@@ -1,24 +1,9 @@
-# Copies up to sixteen bytes inline in buf_append, instead of calling memcpy.
-#
-# Not applied, pending a measurement on a real x86-64 node. musl's x86-64
-# memcpy is a call plus a rep movs even for a copy of a few bytes, and the
-# encoders append a few bytes at a time. Any gain would show up in cycles on
-# x86-64. In arm64 instruction counts (callgrind, static musl, allocdrill,
-# 400,000 JSON lines, 2026-11-29) the change was -1.0% on Cloud Logging over
-# TLS, +0.46% on Elasticsearch, +0.17% on Loki and -0.09% on OTLP, because
-# musl's arm64 memcpy is already good assembly.
-#
-#   git apply tools/perf/experiments/inline-short-copy.patch
 --- a/src/util.h
 +++ b/src/util.h
-@@ -110,6 +110,36 @@
+@@ -54,6 +54,32 @@
  [[nodiscard]] int buf_append(buf *b, const void *data, size_t n);
  [[nodiscard]] int buf_putc(buf *b, char c);
  #else
-+/* n bytes, one to sixteen, without a call: two loads of the widest width that
-+ * fits and two stores, the second ending where the copy ends. They overlap
-+ * when n is not that width, and neither touches a byte outside the n. Both
-+ * loads come before either store. */
 +static inline void copy_short(char *dst, const void *from, size_t n)
 +{
 +    const char *src = from;
@@ -48,15 +33,8 @@
  [[nodiscard]] static inline int buf_append(buf *b, const void *data, size_t n)
  {
      if (n == 0)
-@@ -119,10 +149,16 @@
-     /* The length first, then the bytes: with nothing left to do after the
-      * copy but return, nothing has to be kept in a saved register across it,
-      * here or in a caller this is inlined into -- and where it is not
--     * inlined, this is called ten times for a Cloud Logging entry. */
-+     * inlined, this is called ten times for a Cloud Logging entry. Most of
-+     * those are a few bytes, a key or a separator, and a few bytes are copied
-+     * here rather than by a call: musl's memcpy, which the shipping image
-+     * links, is a call and a rep movs for each of them. */
+@@ -62,7 +88,10 @@
+         return buf_append_slow(b, data, n);
      size_t at = b->len;
      b->len    = at + n;
 -    memcpy(b->p + at, data, n);
@@ -66,4 +44,4 @@
 +        memcpy(b->p + at, data, n);
      return 0;
  }
-
+ 

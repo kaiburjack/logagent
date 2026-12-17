@@ -1,11 +1,4 @@
 #!/bin/sh
-# Compares the self cost per function of two cgab.sh runs on one shape, and
-# lists the functions whose cost changed most. It reads the profiles those
-# runs left, and runs nothing again. In the builder:
-#   sh tools/perf/callgrind/cgabdiff.sh <tag a> <tag b> <shape> [n]
-# where shape is json-loki, spring-gcp, ... or replica. LTO suffixes are
-# removed from the names, so each function is one row, whichever copy of it
-# ran.
 set -u
 cd "$(dirname "$0")/../../.." || exit 1
 [ $# -ge 3 ] || { echo "usage: $0 <tag a> <tag b> <shape> [n]" >&2; exit 2; }

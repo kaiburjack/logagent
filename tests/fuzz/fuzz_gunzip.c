@@ -1,15 +1,3 @@
-/* gunzip, over arbitrary bytes.
- *
- * The input is read two ways. As a compressed file: whatever it holds, the
- * decoder reads and writes only what it owns -- the sanitizers' part -- hands
- * its output over in pieces no larger than its window, and counts what it
- * handed over. And as a plain one: compressed by the agent's own writer, it
- * has to come back as it went in.
- *
- * The corpus starts from tests/unit/inflate_vectors.h, Go's compress/gzip as
- * the kubelet uses it, so the mutations start from dynamic codes and stored
- * blocks rather than from nothing.
- */
 #include <string.h>
 
 #include "deflate.h"
@@ -18,11 +6,9 @@
 
 typedef struct {
     uint64_t total;
-    buf     *keep; /* null: only counted */
+    buf     *keep;
 } taken;
 
-/* Far more than any input here decodes to, and few enough that a stream of
- * repeats does not make one input take a minute. */
 enum { CAP = 8u << 20 };
 
 static bool take(void *ud, const unsigned char *p, size_t n)

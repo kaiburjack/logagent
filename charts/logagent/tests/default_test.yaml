@@ -11,8 +11,6 @@ templates:
 release:
   name: rel
   namespace: ns
-# A fixed appVersion: release-please bumps Chart.yaml, and the image tag
-# default must not tie this suite to the current release.
 chart:
   appVersion: 9.9.9
 tests:

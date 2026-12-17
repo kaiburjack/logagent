@@ -10,7 +10,6 @@ void parse_config_defaults(json_parse_config *cfg)
     cfg->enabled = true;
 
     static const char *const SEV[]  = { "level", "severity", "lvl" };
-    /* "t" is Grafana's and go-kit's logfmt time key. */
     static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
     static const char *const MSG[]  = { "msg", "message", "log" };
 
@@ -20,7 +19,6 @@ void parse_config_defaults(json_parse_config *cfg)
         cfg->time_keys[cfg->time_key_count++] = TIME[i];
     for (size_t i = 0; i < _Countof(MSG); i++)
         cfg->message_keys[cfg->message_key_count++] = MSG[i];
-    /* Not indexed: the caller may still edit the lists. */
 
     cfg->lift_fields     = true;
     cfg->lift_nulls      = false;
@@ -29,32 +27,26 @@ void parse_config_defaults(json_parse_config *cfg)
     cfg->max_line_bytes  = 64u * 1024u;
 }
 
-/* ------------------------------------------------------------ conversion -- */
-
-/* An epoch number in seconds, milliseconds, microseconds or nanoseconds;
- * the magnitude gives the unit (no overlap before the year 5138). */
 static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
 {
     if (v->is_int) {
         if (v->i <= 0)
             return false;
         uint64_t u = (uint64_t)v->i;
-        /* Refuse a value whose nanoseconds overflow a uint64 (past 2554)
-         * instead of letting it wrap; the CRI timestamp is then used. */
-        if (u < 100000000000ULL) { /* seconds */
+        if (u < 100000000000ULL) {
             if (u > UINT64_MAX / 1000000000ULL)
                 return false;
             *out_ns = u * 1000000000ULL;
-        } else if (u < 100000000000000ULL) { /* milliseconds */
+        } else if (u < 100000000000000ULL) {
             if (u > UINT64_MAX / 1000000ULL)
                 return false;
             *out_ns = u * 1000000ULL;
-        } else if (u < 100000000000000000ULL) { /* microseconds */
+        } else if (u < 100000000000000000ULL) {
             if (u > UINT64_MAX / 1000ULL)
                 return false;
             *out_ns = u * 1000ULL;
         } else {
-            *out_ns = u; /* nanoseconds */
+            *out_ns = u;
         }
         return true;
     }
@@ -73,8 +65,6 @@ static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
     else
         ns = d;
 
-    /* Converting an out-of-range double is undefined behaviour, and a line
-     * may carry 6.6e86. Written as !(ns < limit) so NaN is refused too. */
     if (!(ns < 18446744073709551616.0))
         return false;
 
@@ -82,7 +72,6 @@ static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
     return true;
 }
 
-/* See parse.h. */
 bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
 {
     if (rfc3339_parse(s, len, out_ns))
@@ -103,13 +92,10 @@ bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
     return ts_from_number(&v, out_ns);
 }
 
-/* Out of line: it holds the lifting path's only floating point, which
- * inlined would cost every line register saves and constant loads. */
 [[gnu::noinline]] static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
 {
     switch (v->kind) {
     case JSON_STRING:
-        /* Also accepts an epoch number in a string, as logfmt does. */
         return parse_ts_from_text(v->s, v->len, out_ns);
     case JSON_NUMBER:
         return ts_from_number(v, out_ns);
@@ -118,7 +104,6 @@ bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
     }
 }
 
-/* A string, or a number as it was written: pino's 30 is a level too. */
 static bool sev_from_scalar(const json_scalar *v, log_severity *out)
 {
     switch (v->kind) {
@@ -130,18 +115,10 @@ static bool sev_from_scalar(const json_scalar *v, log_severity *out)
     }
 }
 
-/* See parse.h. The configured order decides, not the order in the line. */
 uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
 {
     for (uint32_t i = 0; i < count; i++) {
-        /* Compared in place, without strlen: this is a hot path. The loop
-         * stops at the candidate's NUL, so k[key_len] is at worst its
-         * terminator. */
         const char *k = keys[i];
-        /* The first two bytes reject nearly every key. A byte always follows
-         * the key (its closing quote, or the arena's terminator), so reading
-         * key[1] of a one-byte key is safe. An empty candidate matches
-         * nothing and is not read past its NUL. */
         if (k[0] != key[0] || k[0] == '\0' || (key_len > 1 && k[1] != key[1]))
             continue;
         size_t j = 1;
@@ -153,7 +130,6 @@ uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key
     return UINT32_MAX;
 }
 
-/* The first bytes of a list's names, as bits (low five bits of each). */
 static uint32_t first_bytes(const char *const *keys, uint32_t count)
 {
     uint32_t mask = 0;
@@ -162,14 +138,11 @@ static uint32_t first_bytes(const char *const *keys, uint32_t count)
     return mask;
 }
 
-/* The role slot of a key: the index of its key_bloom_bit(). */
 static unsigned role_slot_of(const char *key, size_t key_len)
 {
     return (unsigned)__builtin_ctzll(key_bloom_bit(key, key_len));
 }
 
-/* Files a list's names in the role slots. Empty names are skipped (they
- * match nothing); a repeated name is filed at its first rank only. */
 static void file_roles(json_parse_config *cfg, const char *const *keys, uint32_t count,
                        uint8_t role)
 {
@@ -205,30 +178,20 @@ void parse_config_index(json_parse_config *cfg)
     cfg->indexed = true;
 }
 
-/* ------------------------------------------------------------------ lift -- */
-
-/* Where a rendered value sits in the shared buffer. The buffer may move
- * while later fields are rendered, so offsets become pointers at the end. */
 typedef struct {
     uint32_t field;
     size_t   off;
 } copied_ref;
 
-/* Members taken off the scanner per call. */
 static constexpr uint32_t SCAN_BATCH = 32;
 
-/* The three roles' state on a line so far. */
 typedef struct {
     const char *msg;
     size_t      msg_len;
     uint32_t    msg_rank, ts_rank, sev_rank;
-    uint32_t    members; /* members that were a candidate for one of the three */
+    uint32_t    members;
 } role_state;
 
-/* A role candidate ranked mr, tr and sr in the three lists. It takes each
- * role where it ranks better than the current holder, and is consumed either
- * way, so a malformed "time" does not become a field. Out of line to keep
- * its locals out of the main loop. */
 [[gnu::noinline]] static void take_role(role_state *rs, parsed_line *out, const char *key,
                                         size_t key_len, const json_scalar *v, uint32_t mr,
                                         uint32_t tr, uint32_t sr)
@@ -241,7 +204,6 @@ typedef struct {
 
     if (tr < rs->ts_rank) {
         uint64_t ns;
-        /* Zero means unset; the CRI timestamp is used. */
         if (ts_from_scalar(v, &ns) && ns != 0) {
             rs->ts_rank     = tr;
             out->ts_ns      = ns;
@@ -263,9 +225,6 @@ typedef struct {
     rs->members++;
 }
 
-/* Renders a value that is too long or nested into the shared buffer, cut
- * to the cap, and records its place in *ref. False when the buffer cannot
- * grow. */
 [[gnu::noinline]] static bool render_value(buf *rendered, const json_scalar *v, size_t cap,
                                            parsed_line *out, log_field *f, copied_ref *ref)
 {
@@ -279,7 +238,6 @@ typedef struct {
 
     size_t n = rendered->len - off;
     if (n > cap) {
-        /* A cap no longer than the marker gets no marker. */
         bool   mark = cap > CUT_MARKER_LEN;
         size_t keep = mark ? cap - CUT_MARKER_LEN : cap;
         n             = utf8_cut(rendered->p + off, n, keep);
@@ -294,7 +252,7 @@ typedef struct {
 
     ref->field = out->field_count;
     ref->off   = off;
-    f->val     = nullptr; /* patched below, once the buffer stops moving */
+    f->val     = nullptr;
     f->val_len = (uint32_t)n;
     return true;
 }
@@ -304,9 +262,6 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 {
     parsed_line_reset(out);
 
-    /* Reset before the early return: this is the emit path's only reset of
-     * the arena the text parsers and redactor also use. Skipped, a stream
-     * that is never JSON would grow it without bound. */
     arena_reset(scratch);
     buf_reset(rendered);
 
@@ -317,9 +272,6 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     if (!json_scan_begin(&sc, scratch, line, len))
         return false;
 
-    /* One pass in document order. A malformed line is found only when
-     * reached, so on error *out is cleared; matched is set only after the
-     * closing brace with nothing after it. */
     role_state rs = { .msg_rank = UINT32_MAX, .ts_rank = UINT32_MAX, .sev_rank = UINT32_MAX };
 
     bool       lifting = cfg->lift_fields && cfg->max_fields != 0;
@@ -328,8 +280,6 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     copied_ref refs[PARSE_MAX_FIELDS];
     uint32_t   ref_count = 0;
 
-    /* First-byte masks, for keys the slots cannot decide (every key when
-     * not indexed). */
     bool     walk  = !cfg->indexed;
     uint32_t mmask = cfg->message_first, tmask = cfg->time_first, smask = cfg->severity_first;
     if (walk) {
@@ -352,8 +302,6 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             size_t             key_len = batch[b].key_len;
             const json_scalar *v       = &batch[b].val;
 
-            /* Roles first; nearly every key's slot is empty. A role
-             * candidate is never a field. */
             uint64_t bit = 0;
             if (key_len) {
                 bit                         = key_bloom_bit(key, key_len);
@@ -394,19 +342,12 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
                 continue;
             bool null = v->kind == JSON_NULL;
             if (out->field_count >= max || key_len == 0 || key_len > PARSE_MAX_KEY_BYTES) {
-                /* Left out and marked, unless it is a null that would not
-                 * be lifted anyway. */
                 out->lift_incomplete |= !(null && !cfg->lift_nulls);
                 continue;
             }
-            /* Decided here, the only place a null and the string "null" can
-             * still be told apart. */
             if (null && !cfg->lift_nulls)
                 continue;
 
-            /* One field per name, the first; a sink with keyed fields would
-             * reject the batch over a repeat. The bloom bit gates the scan,
-             * as in text.c. */
             if (parsed_line_has_key(out, key, key_len, bit)) {
                 out->lift_incomplete = true;
                 continue;
@@ -417,14 +358,12 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             f->key       = key;
             f->key_len   = (uint32_t)key_len;
             if (v->s && v->len <= cap) {
-                /* Common case: the value is contiguous bytes in the line or
-                 * the scratch arena, which live until the record is built. */
                 f->val     = v->s;
                 f->val_len = (uint32_t)v->len;
             } else if (render_value(rendered, v, cap, out, f, &refs[ref_count])) {
                 ref_count++;
             } else {
-                lifting              = false; /* out of memory: keep the fields already collected */
+                lifting              = false;
                 out->lift_incomplete = true;
                 continue;
             }
@@ -432,14 +371,11 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         }
     }
 
-    /* A role candidate that took no role (a second "msg", an unreadable
-     * "time") is in neither the fields nor a role: the lift is incomplete. */
     out->lift_incomplete |= rs.members > (uint32_t)(rs.msg_rank != UINT32_MAX) +
                                              (uint32_t)(rs.ts_rank != UINT32_MAX) +
                                              (uint32_t)(rs.sev_rank != UINT32_MAX);
 
     out->matched = true;
-    /* The line is the message until a message key said otherwise. */
     out->msg     = rs.msg ? rs.msg : line;
     out->msg_len = rs.msg ? rs.msg_len : len;
 
@@ -449,9 +385,6 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     return true;
 }
 
-/* A level word beats a status (level=warn beside status=200 is a warning).
- * A status must be exactly three digits, so a duration or gRPC code is not
- * one. */
 bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out)
 {
     log_severity status = LOG_SEV_UNKNOWN;

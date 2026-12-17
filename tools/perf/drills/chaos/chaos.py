@@ -1,53 +1,4 @@
 #!/usr/bin/env python3
-"""Chaos drill for the dev fleet in the kind cluster. While containers log
-numbered lines, it does to the nodes and pods what production does to them.
-Then it compares what reached Elasticsearch with what was written.
-
-    python3 tools/perf/drills/chaos/chaos.py all --minutes 30 [--seed N]
-    python3 tools/perf/drills/chaos/chaos.py setup | run | finish | check | teardown
-
-It runs on the workstation and drives kubectl (context kind-logagent) and
-podman (the kind nodes are podman containers). workload.yaml routes the chaos
-namespace to the sinks `es` and `loki`. The agents' ConfigMap must define
-both, with `es` as an elasticsearch sink with index "logs-k8s-%{namespace}".
-setup exits if no line arrives there. The drill writes everything it does and
-observes to tools/perf/data/chaos/<stamp>/ (--out sets another directory):
-events.jsonl, with one line per action for its start and its end, and
-report.json from the check. --only a_node_kill,a_agent_kill limits the
-actions. --no-cluster-restart skips the restart of every node. finish stops
-the writing but keeps the containers, so that the check can read their log
-files on the nodes. teardown removes them.
-
-The drill picks actions at random, one every 10-40 s, at most three at a time
-and never two on one node (gen.pl and workload.yaml describe the containers):
-  agent     SIGKILL; delete the pod (SIGTERM); SIGSTOP for 10-40 s (the
-            liveness probe may kill it); a rollout of the whole DaemonSet;
-            drop all network traffic of the agent's pod for 20-60 s;
-            no agent on the node for 4-5 min (three rotations of a fast pod),
-            or for about 8 min, which is longer than the kubelet keeps a
-            rotated file
-  node      graceful reboot (podman stop/start); hard kill (podman kill);
-            power loss (freeze the agent and containerd, cut off the tail of
-            every drill log that was only in the page cache, then hard kill);
-            restart the kubelet; restart containerd
-  cluster   stop the apiserver's node for 30-60 s; stop and start every node
-            (once, in the middle of the run)
-  services  scale Elasticsearch, Loki or the OTLP collector to 0 for 30-120 s;
-            scale the agents' control plane to 0, or SIGKILL one replica
-  workload  delete a pod (or force-delete it: SIGKILL); roll a deployment;
-            drain a node of drill pods and uncordon it
-Running the whole time: containers that crash (crashy), and Jobs whose pods
-are deleted when they finish.
-
-The check: each run (one container instance, one stream) wrote seqs 1..N, and
-its ledger on the node records N or a lower bound of N. Elasticsearch must
-hold every one of these seqs. It keeps one document per record id, so a
-replay is not a duplicate there unless the id changed. A missing seq is the
-agent's loss if a log file on the node still holds it. Seqs that a power loss
-cut out of a file, or that are no longer in the run's files, are counted
-separately (see check()). A document without labels.run is a line that did
-not parse. The generator never writes such a line, so it counts as garbled.
-"""
 import argparse
 import json
 import os
@@ -111,8 +62,6 @@ def sleep(s):
     STOP.wait(s)
 
 
-# ------------------------------------------------------------ cluster state --
-
 def agent_pod(node):
     r = kc('-n', 'logagent-dev', 'get', 'pods', '-l', 'app=logagent', '--field-selector',
            f'spec.nodeName={node}', '-o', 'jsonpath={.items[0].metadata.name} {.items[0].status.podIP}')
@@ -153,14 +102,11 @@ def start_node(node):
     return False
 
 
-# The agent is the logagent process without --control-plane in its command line.
 PIDS_AGENT = ('for p in $(pgrep -x logagent); do tr "\\0" " " < /proc/$p/cmdline | '
               'grep -q -- --control-plane || echo $p; done')
 PIDS_CP = ('for p in $(pgrep -x logagent); do tr "\\0" " " < /proc/$p/cmdline | '
            'grep -q -- --control-plane && echo $p; done')
 
-
-# ------------------------------------------------------------------ actions --
 
 def a_agent_kill(node):
     r = node_sh(node, f'for p in $({PIDS_AGENT}); do kill -KILL $p && echo $p; done')
@@ -188,21 +134,10 @@ AWAY = 'chaos.logagent.dev/agent-away'
 
 
 def a_agent_away(node):
-    """Removes the agent from the node for longer than three rotations of a
-    fast pod (one rotation about every 80 s). No agent holds the pod's files
-    open meanwhile. The kubelet compresses the rotated file the agent was
-    reading, and a whole file is written, rotated and compressed while no
-    agent runs."""
     return agent_away(node, random.randint(240, 300))
 
 
 def a_agent_away_long(node):
-    """Removes the agent from the node for longer than the kubelet keeps a
-    rotated file of a fast pod (five files, and the fifth rotation deletes
-    the oldest). The compressed copy of the file the agent was reading is
-    deleted before the agent returns. Of the lines written while the agent
-    was away, only the files rotated since then are left, and no saved
-    position points into them."""
     return agent_away(node, random.randint(450, 510))
 
 
@@ -219,8 +154,6 @@ def agent_away(node, secs):
 
 
 def agents_back():
-    """Puts the agent back on every node. An a_agent_away that was cut short
-    leaves a node without its agent."""
     for n in WORKERS:
         kc('label', 'node', n, f'{AWAY}-')
     wait_rollout('logagent-dev', 'ds/logagent', 240)
@@ -262,11 +195,6 @@ def a_node_kill(node):
     return {'down_s': round(now() - t0, 1), 'ready': ready}
 
 
-# Freezes the agent and containerd, so that nothing reads or writes the logs.
-# Then cuts a random tail off every drill log on the node. The tail stands for
-# the data that was in the page cache and never reached the disk: up to 30 s
-# of the file's writes, the kernel's dirty_expire_centisecs. Prints, for each
-# file, its size, the size kept, and the seq range of each run in the cut.
 POWER_LOSS = r'''
 for p in $(%s) $(pgrep -x containerd); do kill -STOP $p; done
 now=$(date +%%s)
@@ -415,9 +343,6 @@ def a_drain(node):
     return {'secs': secs, 'drained': r.returncode == 0}
 
 
-# (action, weight). The actions in WHOLE affect the whole cluster. They get
-# no node, and only one of them runs at a time. The others get a free worker
-# node.
 ACTIONS = [
     (a_agent_kill, 10), (a_agent_delete, 5), (a_agent_freeze, 5), (a_agents_rollout, 1),
     (a_agent_partition, 4), (a_node_reboot, 3), (a_node_kill, 3), (a_node_power_loss, 3),
@@ -486,10 +411,8 @@ def run(minutes, seed, only=None, cluster_restart=True):
         event('start', action=fn.__name__, node=node)
         try:
             res = fn(node)
-        except Exception as e:  # keep the drill going and record the error
+        except Exception as e:
             res = {'exception': repr(e)}
-        # Rename result fields that clash with the event's own fields, so that
-        # they do not overwrite them.
         res = {(f'{k}_' if k in ('action', 'node', 'took', 'kind', 't') else k): v
                for k, v in res.items()}
         try:
@@ -502,8 +425,6 @@ def run(minutes, seed, only=None, cluster_restart=True):
     while now() < end:
         threads = [t for t in threads if t.is_alive()]
         if not restarted and now() >= restart_at:
-            # Wait for all other actions to finish, so that the cluster restart
-            # runs alone.
             for t in threads:
                 t.join()
             go(a_cluster_restart, None)
@@ -538,8 +459,6 @@ def run(minutes, seed, only=None, cluster_restart=True):
     jt.join(timeout=60)
     event('run_done')
 
-
-# -------------------------------------------------------------------- setup --
 
 def es_request(method, path, body=None, timeout=120):
     data = json.dumps(body).encode() if body is not None else None
@@ -593,9 +512,6 @@ def setup():
     kc('apply', '-f', '-', input=cm.stdout)
     for d in DEPLOYS:
         wait_rollout('chaos', f'deploy/{d}', 300)
-    # The check counts documents in Elasticsearch. Stop here if the fleet's
-    # configuration does not send this namespace there, because the drill
-    # would then be useless.
     with EsForward():
         deadline = now() + 180
         while True:
@@ -616,10 +532,6 @@ def setup():
 
 
 def finish():
-    """Stops the writing and waits until Elasticsearch has received no new
-    document for a minute. Each container writes its last seq to its ledger
-    and keeps running, so that its log files stay on the node for the
-    check."""
     STOP.set()
     wait_nodes(ALL_NODES, 600)
     agents_back()
@@ -645,8 +557,6 @@ def finish():
     event('drained', docs=last)
 
 
-# -------------------------------------------------------------------- check --
-
 def ledgers():
     runs = {}
     for n in WORKERS:
@@ -660,9 +570,6 @@ def ledgers():
     return runs
 
 
-# Reports what the drill's log files on a node still hold. For each file and
-# run it prints the lowest and highest seq and the number of lines. If the
-# count is hi - lo + 1, the file holds every line of the run from lo to hi.
 ON_DISK = r"""
 cd /var/log/pods 2>/dev/null || exit 0
 for f in chaos_*/*/*.log chaos_*/*/*.log.*; do
@@ -715,8 +622,6 @@ def seqs_of(run, lo, hi):
 
 
 def cut_out(events):
-    """Returns, per run, the seq ranges that a power loss cut out of a
-    file."""
     cut = {}
     for e in events:
         if e.get('kind') == 'end' and e.get('action') == 'a_node_power_loss':
@@ -727,8 +632,6 @@ def cut_out(events):
 
 
 def node_deaths(events):
-    """Returns, per node, the time windows in which the node was going down,
-    was down, or was coming back up."""
     starts, out = {}, {}
     for e in events:
         if e.get('action') not in ('a_node_reboot', 'a_node_kill', 'a_node_power_loss',
@@ -754,7 +657,6 @@ def prom(query):
 
 
 def spans(xs):
-    """Formats [1,2,3,7,9,10] as '1-3,7,9-10'. Shows at most 12 spans."""
     out, start, prev = [], None, None
     for x in xs:
         if start is None:
@@ -770,20 +672,6 @@ def spans(xs):
 
 
 def check():
-    """Checks that every seq a run wrote is in Elasticsearch. Each missing
-    seq gets one of these classes:
-      on_disk_lost   still in a whole log file on the node. This is the
-                     agent's loss.
-      cut            a power loss cut it out of the file before it was read.
-      died_with_node not in a whole file on disk, and the run's ledger
-                     stopped while its node went down. The line was in the
-                     container's pipe and never reached the file.
-      not_on_disk    not in a whole file on disk for another reason, for
-                     example because the kubelet deleted the file. The agent
-                     may or may not have had a chance to read it. See the
-                     events.
-    A document without labels.run counts as garbled, except the agent's
-    termination records, which are counted as termination_records."""
     events = [json.loads(l) for l in open(os.path.join(OUT, 'events.jsonl'))]
     led = ledgers()
     disk = on_disk()
@@ -841,13 +729,8 @@ def check():
                     report[k][run] = {'count': len(xs), 'seqs': spans(xs), 'last': last,
                                       'es_max': es_hi.get(run, 0), 'ledger': led.get(run),
                                       'files': disk.get(run, [])}
-        # A file cut by a power loss ends in the middle of a line. Its last
-        # record is the start of that line, shipped as it is. Such records
-        # are counted as garbled_cut, not as garbled.
         cut_files = {c['file'] for e in events if e.get('action') == 'a_node_power_loss'
                      for c in e.get('cuts', [])}
-        # The agent's record of how a container instance ended has no seq,
-        # and is not a line from the generator.
         ended = {'match': {'labels.event': 'container_terminated'}}
         report['termination_records'] = es_request('POST', f'/{INDEX}/_count', {
             'query': {'bool': {'must_not': {'exists': {'field': 'labels.run'}},
@@ -868,9 +751,6 @@ def check():
     for name in ('dns_block_ms', 'records_dropped', 'sink_dropped', 'deleted_bytes_abandoned', 'file_shrinks',
                  'file_truncations', 'records_truncated', 'read_errors', 'file_open_errors',
                  'watch_errors', 'checkpoint_write_failures', 'sink_errors', 'cp_client_failures'):
-        # A rebooted node gives its agent a new address and so a new series.
-        # increase() does not count the first sample of a series, so the
-        # report also gives the sum of each series' highest value.
         r = prom(f'sum(increase(logagent_{name}_total{{namespace="logagent-dev"}}[{window}]))')
         m = prom(f'sum(max_over_time(logagent_{name}_total{{namespace="logagent-dev"}}[{window}]))')
         if r or m:

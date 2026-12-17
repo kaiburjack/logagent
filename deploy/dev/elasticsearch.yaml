@@ -1,44 +1,3 @@
-# A single-node Elasticsearch for the development cluster.
-#
-#   kubectl apply -f deploy/dev/elasticsearch.yaml
-#   sh scripts/devpod.sh run scripts/es-check.sh     # send, then read back
-#
-# This is not a production setup: one node, no replicas, no security, and a
-# heap sized to fit next to everything else on a laptop. It exists so that
-# the Elasticsearch sink can be tested against a real server, for the reason
-# that scripts/loki-check.sh gives for Loki. A stub only shows that the agent
-# sends something. Only a real server shows that the bulk framing, the ECS
-# field names and the mapping are correct.
-#
-# The bulk endpoint is http://elasticsearch.es-dev:9200. It uses the short
-# service name, so that the pod's own search domains complete it. This is
-# deliberate, and loki.yaml does the same, because the GKE cluster this was
-# developed against does not use cluster.local.
-#
-# THERE IS NO INDEX TEMPLATE HERE, and that matters. Elastic ships one: an
-# index template named `logs`, matching `logs-*-*`, that composes
-# `ecs@mappings` (types for the whole ECS field set) and `logs@settings`. If
-# the sink writes to `logs-k8s-%{namespace}`, every field the agent sends is
-# already mapped, and better than a hand-written mapping would do it:
-# @timestamp as a date that accepts the agent's nine fractional digits,
-# http.response.status_code and event.duration as longs, client.ip as an ip,
-# labels.* as keywords, message as match_only_text and url.original as
-# wildcard. A hand-written template would probably not use the last two types.
-#
-# This has two consequences. The name must contain two dashes, or it does not
-# match `logs-*-*` and gets dynamic mapping instead. And the index it creates
-# is a *data stream*, which accepts only the `create` action. That is why the
-# sink sends `create`.
-#
-# To extend that mapping rather than replace it, define the component template
-# `logs@custom`. The built-in template includes it, and works without it. It
-# is Elastic's intended extension point, and needs about a tenth of the YAML
-# that a complete template of your own would need.
-#
-# Security is off. Anyone who reaches port 9200 can read and delete every log
-# the cluster has collected. The unauthenticated Grafana next to it gives the
-# same access, and the cluster holds nothing that anybody minds losing. If
-# that changes, turn security on first.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -54,37 +13,10 @@ data:
     cluster.name: logagent-dev
     network.host: 0.0.0.0
 
-    # One node that forms its own cluster and skips the bootstrap checks.
-    # The checks are right for a real deployment but not for this one,
-    # because each of them tests a setting that is deliberately not set up
-    # for production here.
     discovery.type: single-node
 
-    # No TLS, no users, no API keys. The sink supports all three, and the
-    # integration suite tests basic auth and an API key. Turning them on here
-    # would need a Secret to create and rotate, for a server that holds test
-    # data on a laptop.
     xpack.security.enabled: false
 
-    # Uncomment the two settings below to make this node reject writes under
-    # any real load.
-    #
-    # The sink handles a bulk response document by document. Only a real
-    # server that rejects part of a real batch shows that the sink keeps the
-    # rejected documents and releases the others. A queue of one causes this.
-    # With six agents writing at once, 30 documents came back with 429, all 30
-    # were sent again, and nothing was dropped. That is the full contract,
-    # shown on a real server rather than only asserted in a test.
-    #
-    # One sink alone cannot cause it. The sink has only one request in flight
-    # and waits for the response, so it never queues behind itself. It takes
-    # the whole fleet.
-    #
-    # thread_pool.write.size: 1
-    # thread_pool.write.queue_size: 1
-
-    # Basic license and no monitoring collection. Nothing here needs a
-    # license check or reporting home.
     xpack.license.self_generated.type: basic
     xpack.monitoring.collection.enabled: false
 ---
@@ -105,7 +37,7 @@ metadata:
   namespace: es-dev
 spec:
   replicas: 1
-  strategy: {type: Recreate}   # one volume, one writer
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app: elasticsearch}
   template:
@@ -116,30 +48,13 @@ spec:
     spec:
       containers:
         - name: elasticsearch
-          # The current release, as the -wolfi variant. This is Elastic's
-          # hardened image, built on Chainguard's base instead of UBI. It is
-          # 742MB instead of 759MB, but size is not the reason. The bundled
-          # JDK and Lucene are most of both images, and the base OS adds
-          # little. The reason is the smaller set of packages in it.
-          #
-          # The version matters. 8.17 bundles a JDK that dies with SIGILL on
-          # its first native call under this hypervisor. The guest advertises
-          # SVE2, the SVE vector-length probe fails, and that JDK crashes. The
-          # JDK in 9.5 handles this. It logs a warning and disables SVE. The
-          # -XX:UseSVE=0 flag below disables SVE from the start, so that the
-          # warning is not logged on every start.
           image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.6.0
           imagePullPolicy: IfNotPresent
           env:
-            # 1 GB minimum and maximum heap. The two should be equal for the
-            # JVM, and this cluster runs five other workloads on the same
-            # virtual machine.
             - {name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g -XX:UseSVE=0"}
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:
             - {containerPort: 9200}
-          # Elasticsearch takes most of a minute to start on this hardware. A
-          # liveness probe that begins before then only causes a restart loop.
           startupProbe:
             httpGet: {path: /_cluster/health, port: 9200}
             periodSeconds: 3

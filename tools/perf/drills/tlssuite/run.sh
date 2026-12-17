@@ -1,5 +1,4 @@
 #!/bin/sh
-# For each TLS version and suite: the agent ships 3000 lines to an https Elasticsearch stub; the stub counts what it decrypted.
 R=/tmp/tlssuite; rm -rf $R; mkdir -p $R
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $R/key.pem -out $R/cert.pem -days 2 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
 port=19801

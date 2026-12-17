@@ -1,6 +1,4 @@
 #!/bin/sh
-# The lz4 compressor on three captured OTLP bodies under callgrind, by source
-# line (in the builder):   sh tools/perf/bench/lz4/cg.sh [src dir]
 ulimit -n 4096
 SRC=${1:-src}
 U=$(sh tools/perf/bench/pure-util.sh "$SRC")

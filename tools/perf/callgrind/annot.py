@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# Prints the disassembly of one function, with each instruction's callgrind
-# count divided by the number of iterations.
-# usage: annot.py <callgrind.out> <binary> <function> <iterations>
 import sys, subprocess, re, collections
 cg, binary, fn, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 costs = collections.Counter(); addr = 0; skip = False

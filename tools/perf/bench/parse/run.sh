@@ -1,11 +1,4 @@
 #!/bin/sh
-# Counts the instructions per parse_line for the five line shapes in bench.c,
-# natively on the macOS workstation (instructions retired, from
-# /usr/bin/time -l):
-#   sh tools/perf/bench/parse/run.sh [src dir] [tag] [arm64|x86_64]
-# src dir defaults to the tree. tools/perf/bench/oldsrc.sh <rev> creates one
-# for an older revision. x86_64 runs under Rosetta, which counts translated
-# code, so compare x86_64 counts only with each other.
 set -e
 D=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$D/../../../.." && pwd)
 SRC=${1:-$ROOT/src}; TAG=${2:-tree}; ARCH=${3:-arm64}

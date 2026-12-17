@@ -1,26 +1,4 @@
 #!/bin/sh
-# Regenerates src/cacerts.pem, the trust anchors for Google's API endpoints.
-# src/cacerts.c embeds this file into the binary.
-#
-#   scripts/devpod.sh run scripts/mkcacerts.sh
-#
-# The agent ships as a single static binary in a FROM scratch image, so there
-# is no /etc/ssl to read at runtime and no ca-certificates package to update.
-# So the anchors must be in the binary. This script copies them from the
-# distribution's Mozilla bundle instead of downloading them, because a build
-# step that fetches its own trust anchors over the network would need trust
-# anchors to do so securely.
-#
-# The set is Google Trust Services' roots plus the GlobalSign roots that
-# cross-sign them, the same set as pki.goog/roots.pem. Operators who need a
-# different set, for example behind a corporate proxy that re-signs all
-# traffic, set the sink's ca_file to their own file instead. See
-# docs/config.md.
-#
-# The file is PEM with a comment header that lists the certificates. mbedTLS
-# skips everything before the first certificate, so the header costs nothing
-# at runtime. tests/unit/test_cacerts.c checks that the embedded file parses
-# completely and that no certificate has expired.
 set -e
 
 SRC=${SRC:-/usr/share/ca-certificates/mozilla}

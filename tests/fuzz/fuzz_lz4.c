@@ -1,16 +1,7 @@
-/* The LZ4 frame compressor, whose block loop writes through a raw cursor with
- * no bounds check. Every byte it writes must land inside the reservation each
- * block makes, and what it wrote must decode, through the reference decoder
- * (strict about the block's end rules), to exactly the input. Under the
- * sanitiser a read or write past either buffer is the crash this exists to
- * find.
- */
 #include "fuzz.h"
 #include "lz4.h"
 #include "lz4_ref.h"
 
-/* Where a stream's pieces end: from the input itself, so a mutator steers
- * them, and anything from one byte to more than a window. */
 static size_t next_cut(uint32_t *state, size_t left)
 {
     *state      = *state * 1103515245u + 12345u;
@@ -27,9 +18,6 @@ static uint32_t seed_of(const uint8_t *data, size_t size)
     return h ^ (uint32_t)size;
 }
 
-/* The input, and the input again and again with one byte changing, until it
- * is past every window a stream keeps: the slides are where a stream can lose
- * a byte, and a mutator's inputs are a few kilobytes. */
 static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
 {
     size_t   n = size == 0 ? 0 : ((size_t)300000 / size + 1) * size;
@@ -44,8 +32,6 @@ static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
     return p;
 }
 
-/* The same bytes as a stream, cut where the input says: linked blocks whose
- * matches reach back into the blocks before them. */
 static void stream_check(lz4_ctx *ctx, const uint8_t *data, size_t size)
 {
     buf      z = { 0 }, back = { 0 };
@@ -64,9 +50,6 @@ static void stream_check(lz4_ctx *ctx, const uint8_t *data, size_t size)
     buf_free(&back);
 }
 
-/* The input as pieces written in the stream's own window: cut where the input
- * says, every one whose first byte is odd cut back again before it is taken,
- * takes after some pieces and not others. What decodes is what was kept. */
 static void in_place_check(lz4_ctx *ctx, const uint8_t *data, size_t size)
 {
     buf      z = { 0 }, back = { 0 }, kept = { 0 };
@@ -97,8 +80,6 @@ static void in_place_check(lz4_ctx *ctx, const uint8_t *data, size_t size)
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    /* One context for the run, as a sink keeps one: its table and window
-     * carry from input to input, which is the state a mutator gets to probe. */
     static lz4_ctx *ctx;
     if (!ctx && !(ctx = lz4_new()))
         return 0;

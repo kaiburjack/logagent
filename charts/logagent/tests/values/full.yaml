@@ -1,7 +1,3 @@
-# Values with every sink type and most config sections, set as in
-# deploy/dev/agent.yaml. They include strings that the chart's YAML emitter
-# must quote (`-`, `%{...}`, `@timestamp`, a glob). scripts/chart-lint.sh
-# runs the agent to check the rendered file.
 config:
   input:
     pods_dir: /var/log/pods

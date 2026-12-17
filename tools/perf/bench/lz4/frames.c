@@ -1,7 +1,3 @@
-/* Writes src/lz4.c's frames of each input file, for the real lz4 to decode
- * (interop.sh): <out dir>/<name>.lz4 from the stream fed in one piece, and
- * <name>.s.lz4 from the stream fed in pieces of 1 to 40000 bytes.
- *   frames <out dir> <file>...                                              */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

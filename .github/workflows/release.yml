@@ -1,46 +1,5 @@
 name: Release
 
-# On every push to main:
-#   1. release-please updates the release PR. If the push merged the release
-#      PR, it creates the vX.Y.Z tag and a draft GitHub release instead.
-#   2. The image job publishes ghcr.io/<owner>/logagent:edge and :sha-<short>.
-#      For a release it also publishes :X.Y.Z, :X.Y, :X (from 1.0 on) and
-#      :latest.
-#   3. For a release only, the jobs also:
-#      - build the static musl binaries for amd64 and arm64 in the toolchain
-#        image and archive them.
-#      - checksum and sign the archives and the Helm chart package, create a
-#        build provenance attestation for them, and upload them to the draft.
-#      - push the chart to oci://ghcr.io/<owner>/charts/logagent, and sign
-#        and attest it by digest.
-#      - publish the draft release, as the last step.
-#
-# Cosign writes the signatures of the image and the chart to a separate
-# package, ghcr.io/<owner>/logagent-signatures (set by COSIGN_REPOSITORY).
-# Their build provenance attestations are kept only in GitHub's attestation
-# store. The reason is that GHCR has no referrers API. A signature or an
-# attestation stored next to the image would be a tag named after the image
-# digest (sha256-<hex>), pushed after the image's own tags. The package page
-# shows the newest tag in its pull command, and that tag is not an image.
-#
-# All jobs are in this one workflow because tags and releases created with
-# the default GITHUB_TOKEN do not trigger other workflows. Every job builds
-# the commit in the release-please job's `revision` output. For a release,
-# this is the tagged commit (release-please's `sha`). Otherwise it is the
-# pushed commit. A manual run builds only a tag whose commit is on main.
-#
-# Recovery: to build and publish a release that is still a draft, run this
-# workflow manually on main with `tag: vX.Y.Z`. For example, do this after
-# the release's run failed and later commits have landed
-# (docs/repository-setup.md, section 7).
-#
-# No job in this workflow restores or saves a cache. setup-go's cache is
-# off, and there is no BuildKit cache and no actions/cache. This is so that
-# a poisoned cache cannot end up inside signed release artifacts. The only
-# thing built in advance is the toolchain image that compiles the binaries.
-# Only workflows on main publish it (toolchain.yml), and every job here
-# refers to it by digest.
-
 on:
   push:
     branches: [main]
@@ -53,11 +12,6 @@ on:
 
 permissions: {}
 
-# One run at a time per event type. A new run waits in the queue, and a
-# running release is never cancelled. The queue holds one pending run, and a
-# newer run replaces it. A push may replace a pending push, because the
-# newest push still sees every merged release PR. A manual recovery run has
-# its own group, so that it cannot replace the release of a pending push.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: false
@@ -66,36 +20,22 @@ defaults:
   run:
     shell: bash --noprofile --norc -euo pipefail {0}
 
-# The image, the chart and their signatures go to the GHCR namespace of the
-# repository owner, in lowercase. The "Registry names" step of each
-# publishing job sets IMAGE, CHART_REPO, CHART_NAME and SIGNATURES.
-
 jobs:
   release-please:
     name: release-please
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    # This environment holds the optional App private key as a secret.
-    # Restrict the environment to the main branch (docs/repository-setup.md).
     environment: release
     permissions:
-      contents: write # create the tag on the release commit and the draft release
-      pull-requests: write # open and update the release PR
-      issues: write # create and set the release PR's labels
+      contents: write
+      pull-requests: write
+      issues: write
     outputs:
       release_created: ${{ steps.release.outputs.release_created || steps.rebuild.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name || steps.rebuild.outputs.tag_name }}
       version: ${{ steps.release.outputs.version || steps.rebuild.outputs.version }}
-      # The commit to build. This is the release commit, or for the edge
-      # image the pushed commit. It is always on main, because the rebuild
-      # step checks the tag of a manual run.
       revision: ${{ steps.release.outputs.sha || steps.rebuild.outputs.revision || github.sha }}
     steps:
-      # Optional GitHub App. With its token, the release PR triggers CI. PRs
-      # opened with GITHUB_TOKEN do not. To use the App, set the repository
-      # variable CI_APP_CLIENT_ID and the secret CI_APP_PRIVATE_KEY in the
-      # "release" environment (docs/repository-setup.md). Without them, the
-      # job uses GITHUB_TOKEN.
       - name: GitHub App token (optional)
         id: app-token
         if: github.event_name == 'push' && vars.CI_APP_CLIENT_ID != ''
@@ -123,10 +63,6 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v1.2.3"; exit 1; }
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           [ "$draft" = true ] || { echo "::error::$TAG is not a draft release"; exit 1; }
-          # Require a run on main, because the signing identity is
-          # release.yml@refs/heads/main. Also require that the tag's commit is
-          # on main, so that it was reviewed and tested like every release. A
-          # tag can point to any commit, including an unmerged one.
           [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run this workflow on main"; exit 1; }
           rev=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve $TAG"; exit 1; }
@@ -134,10 +70,6 @@ jobs:
           [[ "$rel" = ahead || "$rel" = identical ]] || { echo "::error::$TAG ($rev) is not on main" ; exit 1; }
           printf 'release_created=true\ntag_name=%s\nversion=%s\nrevision=%s\n' "$TAG" "${TAG#v}" "$rev" | tee -a "$GITHUB_OUTPUT"
 
-  # The toolchain image that builds the binaries and the container image. This
-  # job builds and publishes it if this commit's toolchain is new. CI does the
-  # same on the same push. The workflow that comes second finds the image
-  # already published.
   toolchain:
     name: Toolchain
     uses: ./.github/workflows/toolchain.yml
@@ -145,15 +77,8 @@ jobs:
       publish: true
     permissions:
       contents: read
-      packages: write # publish a missing toolchain image (main only)
+      packages: write
 
-  # Builds the static musl binaries with `make static` at the release version.
-  # They are cross-compiled in the toolchain image, with a read-only token.
-  # The binary for the runner's architecture is run once with -V to check its
-  # version. Each binary is archived with the same license files as the
-  # container image's /licenses (logagent, mbedtls, nghttp2, musl). The
-  # archives are reproducible. File times are the commit time, entries are
-  # sorted, and owner and group are 0.
   binaries:
     name: Binaries
     needs: [release-please, toolchain]
@@ -162,7 +87,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -210,20 +135,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Packages the chart with the helm pinned in tools/go.mod. Writes
-  # checksums.txt for the chart package and the archives, and signs it
-  # keylessly (checksums.txt.sigstore.json). Uploads all these files to
-  # release-please's draft release. Creates a build provenance attestation
-  # for every file in checksums.txt.
   assets:
     name: Sign and upload the release assets
     needs: [release-please, binaries]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
-      contents: write # upload assets to the draft release
-      id-token: write # keyless signing (Sigstore) and attestations
-      attestations: write # store the build provenance attestation
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -235,7 +155,6 @@ jobs:
           path: dist
       - uses: ./.github/actions/pins
         id: pins
-      # The cache is off (see the header).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.pins.outputs.go-version }}
@@ -275,13 +194,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Builds the release container image for linux/amd64 and linux/arm64 from
-  # the Containerfile, a static musl binary in a FROM scratch image. The
-  # binaries are cross-compiled in the toolchain image. The build stage runs
-  # each binary once, the foreign one under QEMU. The job pushes the image
-  # with its tags and signs it by digest into SIGNATURES (see the header).
-  # The image index holds BuildKit SBOM and provenance attestations. The job
-  # also creates a GitHub build provenance attestation.
   image:
     name: Container image
     needs: [release-please, toolchain]
@@ -289,9 +201,9 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write # push to ghcr.io
-      id-token: write # keyless signing (Sigstore) and attestations
-      attestations: write # store the build provenance attestation
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -315,9 +227,6 @@ jobs:
           RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
           SHA: ${{ needs.release-please.outputs.revision }}
         run: |
-          # For a release, use the release version. For an edge build, use the
-          # last release version, then -dev, then the short commit hash. That
-          # is the version `make` sets by default, plus the commit.
           if [ "$CREATED" = true ]; then
             v=$RELEASE_VERSION
           else
@@ -325,8 +234,6 @@ jobs:
           fi
           echo "version=$v" | tee -a "$GITHUB_OUTPUT"
           echo "short-sha=${SHA::7}" | tee -a "$GITHUB_OUTPUT"
-          # Use the commit time, not the build time, so that images are
-          # reproducible.
           epoch=$(git log -1 --format=%ct)
           echo "epoch=$epoch" | tee -a "$GITHUB_OUTPUT"
           echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$GITHUB_OUTPUT"
@@ -337,10 +244,6 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
-          # The commit built is the release-please job's `revision`. It can
-          # differ from github.sha, which the action uses by default for
-          # type=sha and the revision label. The edge tag moves only when the
-          # build is the head of main.
           tags: |
             type=raw,value=edge,enable=${{ github.event_name == 'push' && needs.release-please.outputs.revision == github.sha }}
             type=raw,value=sha-${{ steps.version.outputs.short-sha }},enable=${{ github.event_name == 'push' }}
@@ -348,12 +251,6 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' }}
             type=semver,pattern={{major}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' && !startsWith(needs.release-please.outputs.tag_name, 'v0.') }}
             type=raw,value=latest,enable=${{ needs.release-please.outputs.release_created == 'true' }}
-          # These values override the action's defaults:
-          #   - created is the commit time instead of the build time.
-          #   - revision is the commit built instead of github.sha.
-          #   - version matches the output of `logagent -V`.
-          #   - description and licenses do not depend on the repository
-          #     settings.
           labels: |
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
             org.opencontainers.image.revision=${{ needs.release-please.outputs.revision }}
@@ -366,8 +263,6 @@ jobs:
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.description=A Kubernetes log agent in C: one static binary, run as a DaemonSet
             org.opencontainers.image.licenses=MIT AND (Apache-2.0 OR GPL-2.0-or-later)
-      # cache-binary is off because this publishing job uses no cache (see
-      # the header). BuildKit and binfmt are pinned by digest, as in CI.
       - uses: ./.github/actions/pins
         id: pins
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -383,11 +278,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # No cache-from or cache-to here, because of cache poisoning (see the
-      # header). buildx passes SOURCE_DATE_EPOCH as a build arg. It fixes the
-      # config and history timestamps, and rewrite-timestamp clamps the file
-      # times in the layer to it. So the image manifest of each platform is
-      # reproducible from the commit and the toolchain.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         env:
@@ -413,8 +303,6 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
           COSIGN_REPOSITORY: ${{ env.SIGNATURES }}
         run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
-      # Stored only in GitHub's attestation store (see the header). That is
-      # where `gh attestation verify` looks.
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -422,10 +310,6 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: false
 
-  # Pushes the chart package from the assets job to GHCR as an OCI artifact,
-  # with the pinned helm. It is the same file as the release asset, and the
-  # job checks it against the signed checksums.txt first. Then the job signs
-  # and attests the chart by digest.
   chart:
     name: Helm chart (OCI)
     needs: [release-please, assets]
@@ -433,9 +317,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      packages: write # push to ghcr.io
-      id-token: write # keyless signing (Sigstore) and attestations
-      attestations: write # store the build provenance attestation
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
@@ -448,8 +332,6 @@ jobs:
             echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
             echo "SIGNATURES=ghcr.io/$owner/logagent-signatures"
           } >> "$GITHUB_ENV"
-      # The checkout and Go provide the helm pinned in tools/go.mod. The cache
-      # is off (see the header).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.revision }}
@@ -477,8 +359,6 @@ jobs:
           HELM_CONFIG_HOME: ${{ runner.temp }}/helm-config
         run: |
           printf '%s' "$REGISTRY_TOKEN" | scripts/tool helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          # With errexit, a failed assignment would end the step without
-          # showing helm's error. So print the output before failing.
           if ! out=$(scripts/tool helm push "dist/logagent-$VERSION.tgz" "$CHART_REPO" 2>&1); then
             echo "$out"
             echo "::error::helm push failed"
@@ -498,7 +378,6 @@ jobs:
         run: |
           printf '%s' "$REGISTRY_TOKEN" | cosign login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           cosign sign --yes "$CHART_NAME@$DIGEST"
-      # Stored only in GitHub's attestation store, like the image's.
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -506,8 +385,6 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: false
 
-  # The last step of a release. Publishes the draft release after the
-  # binaries, the image and the chart are published.
   publish-release:
     name: Publish the GitHub release
     needs: [release-please, assets, image, chart]
@@ -515,7 +392,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      contents: write # publish (un-draft) the release
+      contents: write
     steps:
       - name: Registry names
         run: |

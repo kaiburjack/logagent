@@ -1,17 +1,3 @@
-# Istio for the development cluster, set up as the routing example in
-# docs/config.md expects. Access logs go to stdout. The kubelet writes them to
-# the container log files, and logagent reads them from there.
-#
-#   istioctl install -y -f deploy/dev/istio.yaml
-#   kubectl label namespace demo istio-injection=enabled
-#   kubectl -n demo rollout restart deploy/logdemo
-#
-# The access log stays in Istio's default text format on purpose. JSON would be
-# less work for the agent, but users should not have to reconfigure their mesh
-# for the log agent. So logagent parses Envoy's default format instead. A
-# parse.text.rules entry selects the "istio" parser for the sidecar. That parser
-# also handles the sidecar's own operational lines. Those lines are
-# tab-separated and are never JSON, whatever the configuration.
 apiVersion: install.istio.io/v1alpha1
 kind: IstioOperator
 spec:

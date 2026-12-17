@@ -1,10 +1,4 @@
 #!/bin/sh
-# Runs the agent once by hand, for reproducing a problem.
-#
-#   scripts/repro.sh            build/logagent against a synthetic tree
-#
-# This script is not part of the test suite on purpose. It is for reading the
-# agent's own log when a scenario fails, and it checks nothing.
 set -e
 
 BIN=${BIN:-build/logagent}

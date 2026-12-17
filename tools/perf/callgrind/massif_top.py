@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# Prints the top-level allocation sites of a massif snapshot, with the call
-# chain that identifies each one.
-# usage: massif_top.py massif.out [snapshot-index|peak|median]
 import sys, re
 lines = open(sys.argv[1]).read().split('\n')
 snaps = []; cur = None
@@ -17,15 +14,11 @@ if which == 'peak': s = max(detailed, key=lambda s: s['heap'])
 elif which == 'median': s = sorted(detailed, key=lambda s: s['heap'])[len(detailed) // 2]
 else: s = [x for x in snaps if x['n'] == int(which)][0]
 print('snapshot', s['n'], 'heap', s['heap'])
-# Tree lines look like "nN: bytes 0xADDR: fn (file:line)", indented one space
-# per depth level.
 def parse(l):
     m = re.match(r'^( *)n(\d+): (\d+) (.*)$', l)
     return (len(m.group(1)), int(m.group(3)), m.group(4)) if m else None
 nodes = [parse(l) for l in s['tree']]
 nodes = [n for n in nodes if n]
-# For each depth-1 node, follow the first child at each level, up to six
-# levels down, and use that chain as the node's name.
 out = []
 for i, (d, b, txt) in enumerate(nodes):
     if d != 1: continue

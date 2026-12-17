@@ -1,7 +1,5 @@
 // cbmc: --unwind 12
 // expect: failure
-/* The message is one byte shorter than pb_read is told: the read of that
- * byte is what has to be found. */
 #include <stdlib.h>
 
 #include "proto.c"

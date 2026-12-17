@@ -1,5 +1,3 @@
-# The control plane, with LogConfigs and a fleet-sized
-# subscription.
 controlPlane:
   enabled: true
   config:

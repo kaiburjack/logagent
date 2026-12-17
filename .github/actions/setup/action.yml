@@ -43,8 +43,6 @@ runs:
       with:
         path: build/tools
         key: ${{ steps.key.outputs.bin }}
-    # On a miss, restore the module and build caches of the newest earlier
-    # build of this set of tools. That leaves little to download or compile.
     - if: steps.bin.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -57,7 +55,7 @@ runs:
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ steps.pins.outputs.go-version }}
-        cache: false # this action has its own caches, which only main saves
+        cache: false
     - if: steps.bin.outputs.cache-hit != 'true'
       name: Build the tools
       shell: bash

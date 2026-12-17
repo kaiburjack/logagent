@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# A stand-in control plane for the drill. It serves one subscription stream
-# that sends the override document (empty), the LogConfig document, the node's
-# pods and SYNCED, and then a KEEPALIVE every 20 s.
-# usage: cpstub.py <port> <pods.json> <logconfig>
 import json, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, pods, lc = int(sys.argv[1]), json.load(open(sys.argv[2])), open(sys.argv[3]).read()

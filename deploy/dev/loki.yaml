@@ -1,19 +1,3 @@
-# Single-binary Loki for development and integration testing.
-#
-# Monolithic mode, with filesystem storage on a PersistentVolumeClaim, so that
-# the logs the agent sent are still there after the pod or the node restarts.
-# This is NOT a production Loki deployment. It exists so that the agent's Loki
-# sink can be tested against a real server rather than a stub.
-#
-#   kubectl apply -f deploy/dev/loki.yaml
-#
-# Push endpoint: http://loki.loki-dev:3100/loki/api/v1/push
-#
-# Note the short form. Scripts address this service as "loki.loki-dev" and let
-# the pod's search domains complete the name, because the DNS domain is not
-# the same everywhere. kind uses the usual "cluster.local", but the GKE cluster
-# this was first developed against was created with "kb-test". A name with a
-# hardcoded ".svc.cluster.local" works in only one of them.
 ---
 apiVersion: v1
 kind: Namespace
@@ -33,11 +17,6 @@ data:
       http_listen_port: 3100
       grpc_listen_port: 9096
       log_level: info
-      # The agent sends batches of up to ten thousand entries. That is a few
-      # megabytes of protobuf before snappy, well below these limits. But the
-      # 4MB gRPC default is close enough to be worth raising. A push rejected
-      # for its size is retried forever, and looks like an outage rather than
-      # a setting.
       grpc_server_max_recv_msg_size: 33554432
       grpc_server_max_send_msg_size: 33554432
 
@@ -55,8 +34,6 @@ data:
 
     schema_config:
       configs:
-        # Structured metadata requires v13 and tsdb. The agent's Loki sink
-        # writes pod labels and lifted JSON fields as structured metadata.
         - from: 2024-01-01
           store: tsdb
           object_store: filesystem
@@ -67,50 +44,22 @@ data:
 
     limits_config:
       allow_structured_metadata: true
-      # By default Loki keeps everything forever. On a real volume, that fills
-      # the disk of a development cluster. At 90,000 lines a second the chunks
-      # alone are 4 GB an hour, 100 GB a day.
-      #
-      # One hour keeps the volume within a known size. OSS Loki has no
-      # size-based retention, so time is the only control, and it must be
-      # chosen from the rate. Measured at 90,000 lines a second (24 MB/s as
-      # Loki counts it), the volume holds 15 GB of chunks and 15 GB of
-      # write-ahead log. The compactor deletes chunks a couple of hours after
-      # they expire. The write-ahead log is kept from one checkpoint to the
-      # next. Both grow with the rate, to about 65 GB together at 200,000
-      # lines a second.
       retention_period: 1h
       volume_enabled: true
       reject_old_samples: false
-      # Sized for 200,000 lines a second, with headroom. That is 54 MB/s as
-      # Loki counts it (the line plus its structured metadata, about 270
-      # bytes per entry). The load generator's lines are one stream, so the
-      # per-stream limit must equal the tenant limit.
       ingestion_rate_mb: 128
       ingestion_burst_size_mb: 256
       per_stream_rate_limit: 128MB
       per_stream_rate_limit_burst: 256MB
 
-    # Tens of megabytes a second arrive on a few streams, so chunks fill in
-    # seconds rather than hours. Cutting chunks at a target size, instead of
-    # waiting for the idle timer, keeps few chunks in memory and the WAL
-    # replay short. The ingester rebuilds its state from the WAL.
     ingester:
       chunk_target_size: 8388608
       chunk_encoding: snappy
       chunk_idle_period: 2m
       max_chunk_age: 30m
-      # The volume is a directory on the podman machine's only disk. The
-      # image store and every other volume share that disk, and it runs near
-      # 90% full. With the default threshold of 0.90, the ingester rejects
-      # every push above it with "Ingester is shutting down". Every agent
-      # then keeps its pending records for as long as the disk stays that
-      # full.
       wal:
         disk_full_threshold: 0.98
 
-    # The compactor applies retention, but only when retention_enabled is
-    # set.
     compactor:
       working_directory: /loki/compactor
       retention_enabled: true
@@ -183,20 +132,6 @@ spec:
             periodSeconds: 5
           resources:
             requests: {cpu: "100m", memory: "256Mi"}
-            # No memory limit, on purpose. A limit does not budget memory.
-            # The kernel OOM-kills the container as soon as it crosses the
-            # limit, with no warning and no chance to shed load. This
-            # machine has headroom, the scheduler only needs the request,
-            # and a process that grows unexpectedly is better observed than
-            # killed.
-            #
-            # The CPU limit also sets the number of threads that run Go
-            # code, because Loki sets GOMAXPROCS from it. With a limit of
-            # two, at 90,000 lines a second, Loki used 1.2 cores on average.
-            # But one push in 200 took 0.7 s instead of 0.01 s, whenever
-            # writing a full chunk and the garbage collector used both
-            # threads. Every agent stopped reading for that long. 200,000
-            # lines a second need about three cores on average.
             limits: {cpu: "8"}
           volumeMounts:
             - {name: config, mountPath: /etc/loki}
@@ -208,16 +143,6 @@ spec:
         - name: data
           persistentVolumeClaim: {claimName: loki-data}
 ---
-# The volume survives the pod and a restart of the node. An emptyDir would
-# not, because it belongs to the pod. Anything that replaces the pod, such as
-# a node reboot, an image pull or an edit to this file, would start with an
-# empty volume, and every dashboard would lose its data up to that moment.
-#
-# local-path puts the volume under /var/local-path-provisioner on the node,
-# which in kind is the node container's own filesystem. It survives a cluster
-# restart but not `devpod.sh down`, which deletes the node on purpose.
-# local-path does not enforce the size. 50Gi is only the request. Loki's
-# actual usage is described in the retention note above.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

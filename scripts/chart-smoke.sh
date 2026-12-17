@@ -1,40 +1,4 @@
 #!/usr/bin/env bash
-# Tests the Helm chart in a cluster. Installs charts/logagent into a new
-# namespace of a kind cluster and checks that:
-#   - the DaemonSet (and the control plane, if the values enable it) starts,
-#     and `helm test` passes, so every pod serves /readyz and /metrics;
-#   - a line logged by a pod in that namespace is printed by the agent on the
-#     pod's node, with the pod's `app` label. The label comes from the
-#     apiserver or from the control plane, depending on the values;
-#   - an upgrade that changes only the chart version restarts no pod, and a
-#     config change does.
-# Then uninstalls the release and deletes the namespace it created.
-#
-#   scripts/chart-smoke.sh [--kube-context NAME] VALUES_FILE [helm install args ...]
-#   e.g. scripts/chart-smoke.sh charts/logagent/ci/kind-values.yaml \
-#          --set image.repository=localhost/logagent --set image.tag=dev
-#
-# The agents read only that namespace (config.input.include is set to it),
-# from the beginning, and write to the default stdout sink. So the script
-# looks for the line in `kubectl logs` of the agent.
-#
-# Safety: the script runs only against a kind cluster (the current context
-# must be `kind-*`), unless a context is named with --kube-context or
-# KUBE_CONTEXT. Every kubectl and helm call uses that context. The script
-# stops if the namespace already exists, and its cleanup removes only what
-# it created (the namespace and the release in it). Helm installs the
-# LogConfig CRD from crds/ if the cluster does not have it, and never removes
-# it.
-#
-# Environment:
-#   KUBE_CONTEXT  kube context to use (same as --kube-context, any name)
-#   NAMESPACE     namespace to create and delete (default
-#                 logagent-smoke-<directory>-<values name>, e.g.
-#                 logagent-smoke-ci-kind-controlplane)
-#   KEEP=1        leave the namespace and release installed (for debugging)
-# helm is the version pinned in tools/go.mod (scripts/tool). kubectl comes
-# from PATH (the runner's kubectl in CI). The script also runs with macOS's
-# bash 3.2.
 set -euo pipefail
 
 usage="usage: $0 [--kube-context NAME] VALUES_FILE [helm install args ...]"
@@ -56,7 +20,6 @@ VALUES=$(cd "$(dirname "$VALUES")" && pwd)/$(basename "$VALUES")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-# Use the named context, or the current one if it is a kind cluster.
 if [ -z "$CONTEXT" ]; then
   CONTEXT=$(kubectl config current-context 2>/dev/null) || CONTEXT=""
   case "$CONTEXT" in
@@ -74,9 +37,6 @@ kubectl config get-contexts "$CONTEXT" >/dev/null 2>&1 || {
 kubectl() { command kubectl --context "$CONTEXT" "$@"; }
 helm() { "$ROOT/scripts/tool" helm --kube-context "$CONTEXT" "$@"; }
 
-# The default namespace is logagent-smoke-<parent directory>-<file name
-# without -values>, made into a valid DNS label. For example,
-# charts/logagent/ci/kind-values.yaml gives logagent-smoke-ci-kind.
 name=$(basename "$VALUES" .yaml)
 name=$(basename "$(dirname "$VALUES")")-${name%-values}
 name=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')
@@ -96,8 +56,6 @@ cleanup() {
       --selector app.kubernetes.io/instance="$RELEASE" || true
     echo "::endgroup::"
   fi
-  # Remove only what this run created, never a namespace (or a release in
-  # it) that existed before.
   if [ -n "$CREATED_NS" ] && [ "${KEEP:-0}" != 1 ]; then
     helm uninstall "$RELEASE" --namespace "$NAMESPACE" --wait >/dev/null 2>&1 || true
     kubectl delete namespace "$NAMESPACE" --wait=false >/dev/null 2>&1 || true
@@ -126,8 +84,6 @@ echo "::group::helm test"
 helm test "$RELEASE" --namespace "$NAMESPACE" --logs --timeout 3m
 echo "::endgroup::"
 
-# Starts a pod that logs one unique line. It uses the chart's test image,
-# which is pinned by digest, so the script needs no image of its own.
 image=$(helm get hooks "$RELEASE" --namespace "$NAMESPACE" | awk '$1 == "image:" { print $2; exit }')
 [ -n "$image" ] || { echo "no test image in the release's hooks" >&2; exit 1; }
 token="logagent-smoke-$(date +%s)-$$"
@@ -145,8 +101,6 @@ echo "the marker runs on $node, its agent is $agent"
 found=""
 for _ in $(seq 1 60); do
   kubectl --namespace "$NAMESPACE" logs "$agent" > "$WORK/agent.log" 2>/dev/null || true
-  # No -q on the last grep. With -q it would stop reading early, the grep
-  # before it would get SIGPIPE, and pipefail would fail the pipeline.
   if grep -F "$token" "$WORK/agent.log" | grep -F "\"pod\":\"$MARKER\"" | grep -F "\"app\":\"$MARKER\"" >/dev/null; then
     found=1
     break
@@ -162,10 +116,6 @@ fi
 grep -F "$token" "$WORK/agent.log" | head -1
 echo "::endgroup::"
 
-# Prints the generations of the DaemonSet and the control plane's
-# Deployment. A generation increases when the object's spec changes, which
-# includes the pod template. A change to the object's own labels does not
-# increase it.
 generations() {
   kubectl --namespace "$NAMESPACE" get daemonset,deployment \
     --selector "app.kubernetes.io/instance=$RELEASE" \
@@ -186,8 +136,6 @@ if [ "$before" != "$after" ]; then
   diff -u "$WORK/r1.yaml" "$WORK/r2.yaml" || true
   exit 1
 fi
-# Check that the test detects a rollout when there is one, using a config
-# change.
 helm upgrade "$RELEASE" "$WORK/chart" --namespace "$NAMESPACE" --reuse-values \
   --set config.telemetry.log_level=debug >/dev/null
 changed=$(generations)

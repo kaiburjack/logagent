@@ -1,11 +1,3 @@
-/* Integration tests: the real binary, real files, real rotation.
- *
- * Each scenario builds a temporary /var/log/pods tree and runs logagent on
- * it, with the stdout sink writing to a file. It then changes the tree the
- * way a kubelet would and checks the agent's output.
- *
- *   build/itest build/logagent
- */
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <elf.h>
@@ -39,24 +31,9 @@
 
 static const char *g_binary;
 
-/* Ports come from a counter, which works only while there is one counter. When
- * each case runs in its own child process, it gets a range of ports large
- * enough for the few listeners it opens: the agent's telemetry port and a few
- * stubs. The cases that run at the same time use the ranges on either side.
- * When cases run in this process one at a time, there is one counter and no
- * range (g_port_end is 0).
- *
- * It also works only while there is one runner. A second runner started next to
- * it, such as a filtered run during a long run, also numbers its cases from 0.
- * The two runners would then use the same ports for the same case. The second
- * bind would fail, the checks of one runner would read the other runner's
- * agent, and a stub would count requests from both. So each runner first claims
- * a slot of ports by listening on the slot's claim port. A runner that finds
- * the claim port taken uses the next slot. All slots are below the kernel's
- * ephemeral ports (32768 and up), which any outgoing connection may get. */
 enum { PORTS_PER_CASE = 16 };
 static const struct {
-    int claim; /* the runner that holds the slot listens on this port */
+    int claim;
     int first;
     int end;
 } PORT_SLOTS[] = {
@@ -68,10 +45,6 @@ static int g_slot_end   = 32768;
 static int g_next_port  = 20000;
 static int g_port_end;
 
-/* The socket stays open until the runner exits and is never closed here. The
- * kernel releases it when the process ends, however it ends. It is
- * close-on-exec, so that an agent started by a case does not keep the slot
- * after the runner exits. */
 static bool claim_port_slot(void)
 {
     for (size_t i = 0; i < _Countof(PORT_SLOTS); i++) {
@@ -100,13 +73,6 @@ static void seed_ports(unsigned index)
     g_port_end  = g_next_port + PORTS_PER_CASE;
 }
 
-/* Returns the next port in the case's range. The port after the range belongs
- * to the next case, which runs at the same time. If both use one port, the
- * second bind fails, and an agent that cannot bind its port exits while the
- * checks keep reading the other agent's metrics. So a case that asks for more
- * ports than its range fails at the call site. So does a request past the end
- * of the slot, because those ports are claim ports, the other slot or ephemeral
- * ports. */
 static int next_port_at(const char *file, int line)
 {
     if (g_next_port >= g_slot_end)
@@ -126,9 +92,6 @@ static int next_port_at(const char *file, int line)
 #define UID_E "5e6f7081-92a3-b4c5-d6e7-f8091a2b3c4d"
 #define TS    "2026-08-21T09:00:00.000000000Z"
 
-/* Whether the agent is an AddressSanitizer or ThreadSanitizer build. `make
- * ASAN=1 itest` and `make TSAN=1 itest` build this harness with the agent's
- * flags, so this harness's own build shows it. */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define ITEST_SANITIZED 1
 #elif defined(__has_feature)
@@ -141,7 +104,7 @@ static int next_port_at(const char *file, int line)
 #endif
 
 typedef struct {
-    char    root[256]; /* short enough that the paths joined below fit */
+    char    root[256];
     char    pods[PATH_MAX];
     char    positions[PATH_MAX];
     char    out[PATH_MAX];
@@ -150,7 +113,7 @@ typedef struct {
     char    addr[64];
     int     port;
     it_proc proc;
-    unsigned failures_before; /* test_failures at env creation, see env_done */
+    unsigned failures_before;
 } env;
 
 static void env_init(env *e)
@@ -170,10 +133,6 @@ static void env_init(env *e)
     snprintf(e->positions, sizeof(e->positions), "%s/positions", e->root);
     snprintf(e->out, sizeof(e->out), "%s/out.ndjson", e->root);
     snprintf(e->errlog, sizeof(e->errlog), "%s/agent.err", e->root);
-    /* The config file gets its own directory because the agent watches the
-     * config's directory for ConfigMap-style atomic swaps. If the output and
-     * position files were in the same directory, every write to them would
-     * trigger a reload. */
     char confdir[320];
     snprintf(confdir, sizeof(confdir), "%s/conf", e->root);
     it_mkdirs(confdir);
@@ -181,8 +140,6 @@ static void env_init(env *e)
     it_mkdirs(e->pods);
 }
 
-/* Writes a configuration file. Scenarios build it with printf because every
- * path in it is a temporary directory chosen at run time. */
 LA_PRINTF(2, 3) static void env_config(env *e, const char *fmt, ...);
 
 static void env_config(env *e, const char *fmt, ...)
@@ -200,26 +157,13 @@ static void env_config(env *e, const char *fmt, ...)
     }
     fputs(text, f);
 
-    /* Added to every scenario's configuration. Several cases end with a sink
-     * that holds a batch it cannot deliver, because that is what they test.
-     * Without this, each of them would wait for the production drain timeout on
-     * shutdown. */
     if (!strstr(text, "shutdown:"))
         fputs("shutdown: { drain_timeout: 200ms }\n", f);
     fclose(f);
 }
 
-/* The agent's log level. It is "warn" unless a scenario checks a message that
- * the agent logs only at a finer level. Such a scenario sets this for its own
- * start and restores it afterwards. */
 static const char *g_agent_level = "warn";
 
-/* Waits until the agent reports that it is ready. The listener opens before the
- * agent waits for the first pod metadata and before the first directory scan,
- * so an open port alone means little. When the agent is ready, it has scanned,
- * and the starting offset of every file it found is decided. So a line that a
- * scenario appends after this is read, regardless of -b. This can take up to
- * enrich.kubernetes.startup_grace (2 s) on top of the start. */
 static void env_wait_started(env *e)
 {
     if (!it_wait_port(e->port, 5000))
@@ -230,8 +174,6 @@ static void env_wait_started(env *e)
         test_failf(__FILE__, __LINE__, "agent on %s did not become ready", e->addr);
 }
 
-/* Starts the agent with the configuration file. Only the settings that a
- * scenario cannot know in advance are passed as flags. */
 static void env_start_config_on(env *e, int port)
 {
     e->port = port;
@@ -249,7 +191,6 @@ static void env_start_config_on(env *e, int port)
     env_wait_started(e);
 }
 
-/* Same as env_start_config_on(), on a new port. */
 static void env_start_config(env *e)
 {
     env_start_config_on(e, next_port());
@@ -272,8 +213,6 @@ static void env_start(env *e, const char *begin)
     env_wait_started(e);
 }
 
-/* Stops the agent gracefully. The agent flushes, drains its queues and writes
- * its positions. */
 static void env_stop(env *e)
 {
     if (e->proc.pid <= 0)
@@ -284,9 +223,6 @@ static void env_stop(env *e)
         it_kill(&e->proc);
         test_failf(__FILE__, __LINE__, "agent exited with %d, not 0", rc);
     }
-    /* When a metric family finds the table full, the agent logs one line and
-     * never exports that family. That fails the scenario, regardless of what it
-     * tests. */
     it_lines l = it_read_lines(e->errlog);
     for (size_t i = 0; i < l.count; i++)
         if (strstr(l.line[i], "metrics: family table full"))
@@ -294,10 +230,6 @@ static void env_stop(env *e)
     it_free_lines(&l);
 }
 
-/* When a scenario fails, prints the last 40 lines of its agent's log, because
- * the reason for a failure is usually there. On a CI runner it is the only
- * place. With LOGAGENT_ITEST_KEEP=1 it also keeps the scenario's directory
- * (configuration, positions, output) and prints its path. */
 static void env_done(env *e)
 {
     it_kill(&e->proc);
@@ -318,7 +250,6 @@ static void env_done(env *e)
     it_rmtree(e->root);
 }
 
-/* Prints the agent's own stderr. Called when a scenario fails. */
 static void show_agent_log(env *e)
 {
     it_lines l = it_read_lines(e->errlog);
@@ -327,10 +258,6 @@ static void show_agent_log(env *e)
     it_free_lines(&l);
 }
 
-/* Polls the agent's own log for a line that contains `needle`. The messages a
- * sink logs about a failure are part of its contract. A person who reads the
- * log at warning level, the level these agents run at, must learn what
- * happened, not only that something happened. */
 static bool agent_logged(env *e, const char *needle, int timeout_ms)
 {
     for (int waited = 0;; waited += 100) {
@@ -350,7 +277,6 @@ static bool agent_logged(env *e, const char *needle, int timeout_ms)
     }
 }
 
-/* Returns how many lines of the agent's log so far contain `needle`. */
 static uint64_t agent_count(const env *e, const char *needle)
 {
     it_lines l = it_read_lines(e->errlog);
@@ -361,7 +287,6 @@ static uint64_t agent_count(const env *e, const char *needle)
     return n;
 }
 
-/* Returns true if no line of the agent's log so far contains `needle`. */
 static bool agent_never_logged(env *e, const char *needle)
 {
     it_lines l     = it_read_lines(e->errlog);
@@ -383,12 +308,6 @@ static bool expect_lines(env *e, size_t want, int timeout_ms)
     test_failf(__FILE__, __LINE__, "expected %zu record(s), got %zu", want,
                it_count_lines(e->out));
 
-    /* Prints the messages that did arrive. A count alone shows that a case
-     * failed. The messages show which record is missing, so they tell "the
-     * agent is slow" apart from "the agent lost the lines written to the
-     * rotated inode". The agent's own log is usually empty here, because these
-     * cases run it at warn and a healthy agent logs nothing at warn. Without
-     * this, a flaky failure prints only a number. */
     it_lines l = it_read_lines(e->out);
     fprintf(stderr, "       arrived (%zu):", l.count);
     for (size_t i = 0; i < l.count && i < 40; i++) {
@@ -403,7 +322,6 @@ static bool expect_lines(env *e, size_t want, int timeout_ms)
     return false;
 }
 
-/* Returns true if any output line has exactly this message. */
 static bool has_message(const it_lines *l, const char *msg)
 {
     for (size_t i = 0; i < l->count; i++) {
@@ -416,9 +334,6 @@ static bool has_message(const it_lines *l, const char *msg)
     return false;
 }
 
-/* Counts the output lines that contain a substring. The access log scenarios
- * find a record by its path rather than by its exact message, because the
- * message is the whole access log line. */
 static size_t count_containing(const it_lines *l, const char *needle)
 {
     size_t n = 0;
@@ -428,7 +343,6 @@ static size_t count_containing(const it_lines *l, const char *needle)
     return n;
 }
 
-/* Counts the lines of a file that contain `what`. */
 static size_t count_lines_saying(const char *path, const char *what)
 {
     it_lines l = it_read_lines(path);
@@ -451,9 +365,6 @@ static size_t count_message(const it_lines *l, const char *msg)
     return n;
 }
 
-/* Counts the occurrences of `needle` in `hay`. Used to check how many times
- * something appears in a request body, not only whether it appears. Overlapping
- * matches are not counted. None of the callers have any. */
 static size_t count_substr(const char *hay, const char *needle)
 {
     size_t n   = 0;
@@ -474,12 +385,6 @@ static void append_numbered(const char *path, const char *prefix, int from, int 
     }
 }
 
-/* Like append_numbered(), but stamps each line with the current time, as a
- * container runtime does. So no line is older than its file, and no line is
- * newer than the agent's last guard of a file that does not contain the line.
- * The agent checks these times when it finds a compressed copy that no saved
- * position names. The fixed TS, months before any file here was created, would
- * fail that check. */
 static void append_numbered_now(const char *path, const char *prefix, int from, int to)
 {
     for (int i = from; i <= to; i++) {
@@ -495,22 +400,18 @@ static void append_numbered_now(const char *path, const char *prefix, int from, 
     }
 }
 
-/* ------------------------------------------------------------ scenarios -- */
-
 static void scenario_tails_new_and_existing_pods(void)
 {
     env e;
     env_init(&e);
 
     char *a = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
-    append_numbered(a, "before", 1, 2); /* written before the agent starts */
+    append_numbered(a, "before", 1, 2);
 
     env_start(&e, "end");
 
     append_numbered(a, "after", 1, 5);
 
-    /* A pod created after the agent started must be found through inotify, not
-     * by waiting for the next periodic scan. */
     char *b = it_make_container_dir(e.root, "prod", "api-2", UID_B, "server", "0.log");
     append_numbered(b, "newpod", 1, 3);
 
@@ -519,15 +420,12 @@ static void scenario_tails_new_and_existing_pods(void)
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 8);
 
-        /* The agent starts at the end of the file, so the lines already there
-         * are not sent. */
         CHECK(!has_message(&l, "before-1"));
         CHECK(!has_message(&l, "before-2"));
         CHECK(has_message(&l, "after-1"));
         CHECK(has_message(&l, "after-5"));
         CHECK(has_message(&l, "newpod-3"));
 
-        /* The metadata comes only from the file path. */
         for (size_t i = 0; i < l.count; i++) {
             char *msg = it_json_str(l.line[i], "message");
             char *ns  = it_json_str(l.line[i], "namespace");
@@ -615,18 +513,15 @@ static void scenario_partial_reassembly(void)
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
     env_start(&e, "end");
 
-    /* The kubelet splits a line over 16 KiB into P fragments and ends it with
-     * an F fragment. */
     it_append_cri(p, TS, "stdout", "P", "part-one ");
     it_append_cri(p, TS, "stdout", "P", "part-two ");
     it_append_cri(p, TS, "stdout", "F", "part-three");
-    /* A normal line after the joined one must be unaffected. */
     it_append_cri(p, TS, "stdout", "F", "separate");
 
     if (expect_lines(&e, 2, 8000)) {
         it_wait_settled(e.out, 300, 2000);
         it_lines l = it_read_lines(e.out);
-        CHECK_U64(l.count, 2); /* the three fragments form one record */
+        CHECK_U64(l.count, 2);
 
         char *m0 = it_json_str(l.line[0], "message");
         CHECK_STR(m0, "part-one part-two part-three");
@@ -645,9 +540,6 @@ static void scenario_partial_reassembly(void)
     env_done(&e);
 }
 
-/* containerd copies each stream in its own goroutine, so a complete line from
- * the other stream can land between a P fragment and its F. The agent keeps a
- * partial line per stream. */
 static void scenario_partial_streams_interleaved(void)
 {
     env e;
@@ -698,14 +590,10 @@ static void scenario_rotation(void)
     if (!expect_lines(&e, 5, 8000))
         goto out;
 
-    /* Do what the kubelet does: rename the current file, then create a new one
-     * at the same path. The rotated name is intentionally not "*.log". */
     char rotated[PATH_MAX];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
     CHECK(rename(p, rotated) == 0);
 
-    /* Lines written to the rotated inode after the rename must still arrive,
-     * because the agent still has that file open. */
     append_numbered(rotated, "rotated", 1, 3);
     append_numbered(p, "post", 1, 4);
 
@@ -716,7 +604,6 @@ static void scenario_rotation(void)
         CHECK(has_message(&l, "rotated-3"));
         CHECK(has_message(&l, "post-1"));
         CHECK(has_message(&l, "post-4"));
-        /* No line may be delivered twice across the rotation. */
         CHECK_U64(count_message(&l, "pre-1"), 1);
         CHECK_U64(count_message(&l, "post-4"), 1);
         it_free_lines(&l);
@@ -728,17 +615,6 @@ out:
     env_done(&e);
 }
 
-/* A deterministic version of the rotation test.
- *
- * The agent gets time to read the renamed file to its end and to see that
- * the scan no longer finds it. Only then does the test write to the rotated
- * inode. A busy node produces this order by chance: the kubelet renames the
- * file, the agent reads nothing because the writer has not flushed, and the
- * writer flushes a moment later. The agent keeps the rotated file open for
- * rotated_linger so that it still gets those lines. If it closed the file,
- * the inotify watch would go with it, and no later scan would find the file,
- * because the rotated name does not end in .log.
- */
 static void scenario_rotation_late_write(void)
 {
     env e;
@@ -754,12 +630,9 @@ static void scenario_rotation_late_write(void)
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
     CHECK(rename(p, rotated) == 0);
 
-    /* Wait long enough for a scan to run, find the file gone, retire it and
-     * read it to EOF. */
     it_wait_settled(e.out, 400, 3000);
     it_sleep_ms(500);
 
-    /* Now write only to the rotated inode, which the agent still has open. */
     append_numbered(rotated, "late", 1, 4);
 
     if (expect_lines(&e, 7, 8000)) {
@@ -787,8 +660,6 @@ static void scenario_truncation(void)
     if (!expect_lines(&e, 5, 8000))
         goto out;
 
-    /* Truncating in place is what `> file` does. The agent must notice that the
-     * file is now shorter than its read offset and start over. */
     CHECK(it_truncate(p, 0) == 0);
     it_sleep_ms(400);
     append_numbered(p, "fresh", 1, 3);
@@ -799,7 +670,7 @@ static void scenario_truncation(void)
         CHECK_U64(l.count, 8);
         CHECK(has_message(&l, "fresh-1"));
         CHECK(has_message(&l, "fresh-3"));
-        CHECK_U64(count_message(&l, "old-1"), 1); /* not sent again */
+        CHECK_U64(count_message(&l, "old-1"), 1);
         it_free_lines(&l);
     }
 
@@ -809,14 +680,6 @@ out:
     env_done(&e);
 }
 
-/* Checks truncation when the file grows past the agent's read offset again
- * before the agent reads it. This happens with a writer faster than one read,
- * or with an agent delayed by a sink, which is when someone clears a node's
- * disk. The file size does not show the truncation, because by the time the
- * agent looks, the file is longer than the position again. The bytes before the
- * position have changed, and that shows it. If the agent kept reading from the
- * old position, it would miss the new lines before it and split the first line
- * after it in two. */
 static void scenario_truncated_and_regrown_between_reads(void)
 {
     env e;
@@ -828,10 +691,9 @@ static void scenario_truncated_and_regrown_between_reads(void)
     if (!expect_lines(&e, 5, 8000))
         goto out;
 
-    /* The agent is stopped, so it reads nothing in between. */
     CHECK(kill(e.proc.pid, SIGSTOP) == 0);
     CHECK(it_truncate(p, 0) == 0);
-    append_numbered(p, "fresh", 1, 12); /* longer than the five old lines */
+    append_numbered(p, "fresh", 1, 12);
     CHECK(kill(e.proc.pid, SIGCONT) == 0);
 
     if (expect_lines(&e, 17, 8000)) {
@@ -843,7 +705,7 @@ static void scenario_truncated_and_regrown_between_reads(void)
             snprintf(msg, sizeof(msg), "fresh-%d", i);
             CHECK_U64(count_message(&l, msg), 1);
         }
-        CHECK_U64(count_message(&l, "old-1"), 1); /* not sent again */
+        CHECK_U64(count_message(&l, "old-1"), 1);
         it_free_lines(&l);
     }
     unsigned long long cut = 0;
@@ -867,8 +729,6 @@ static void scenario_unlinked_file_is_drained(void)
     if (!expect_lines(&e, 3, 8000))
         goto out;
 
-    /* Write, then unlink at once. The directory entry is gone, but the agent's
-     * open fd keeps the inode alive, so these lines can still be read. */
     append_numbered(p, "late", 1, 4);
     CHECK(unlink(p) == 0);
 
@@ -885,11 +745,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a restart reads a file that was rotated twice while the agent was
- * down. The middle file was written in full, rotated away and never opened. The
- * agent must not take a rotated file without a position for one it already
- * read. Otherwise up to a whole rotation of a container's logs would be lost
- * without notice. */
 static void scenario_restart_reads_a_file_rotated_twice_while_down(void)
 {
     env e;
@@ -900,12 +755,8 @@ static void scenario_restart_reads_a_file_rotated_twice_while_down(void)
     append_numbered(p, "first", 1, 3);
     if (!expect_lines(&e, 3, 8000))
         goto out;
-    /* The file is read to its end and acknowledged before this stop. */
     env_stop(&e);
 
-    /* Rotation one: the file the agent read becomes t1, and a new 0.log starts.
-     * Rotation two: that new file, which the agent never opened, becomes t2,
-     * and a third 0.log starts. */
     char t1[PATH_MAX], t2[PATH_MAX];
     snprintf(t1, sizeof(t1), "%s.20260821-120000", p);
     CHECK(rename(p, t1) == 0);
@@ -918,13 +769,10 @@ static void scenario_restart_reads_a_file_rotated_twice_while_down(void)
     if (expect_lines(&e, 9, 12000)) {
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
-        /* The four lines nobody had read, and the two in the newest file. */
         CHECK(has_message(&l, "missed-1"));
         CHECK(has_message(&l, "missed-4"));
         CHECK(has_message(&l, "current-1"));
         CHECK(has_message(&l, "current-2"));
-        /* No line is sent twice. The first file was read to its end before the
-         * agent stopped, and its position records that. */
         CHECK_U64(count_message(&l, "first-1"), 1);
         CHECK_U64(count_message(&l, "first-3"), 1);
         CHECK_U64(count_message(&l, "missed-1"), 1);
@@ -938,10 +786,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that the unread tail of a file rotated while the agent is down is
- * still delivered. The position follows the inode to its rotated name. The
- * restart opens the rotated file, reads it to the end and then drops the
- * position, so the restart after that sends nothing again. */
 static void scenario_restart_drains_a_file_rotated_while_down(void)
 {
     env e;
@@ -952,10 +796,8 @@ static void scenario_restart_drains_a_file_rotated_while_down(void)
     append_numbered(p, "pre", 1, 5);
     if (!expect_lines(&e, 5, 8000))
         goto out;
-    env_stop(&e); /* the position is at the end of what was read */
+    env_stop(&e);
 
-    /* While the agent is down, the container keeps writing, the kubelet rotates
-     * the file, and the new file starts at the old name. */
     append_numbered(p, "rotated", 1, 3);
     char rotated[PATH_MAX];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
@@ -974,13 +816,8 @@ static void scenario_restart_drains_a_file_rotated_while_down(void)
         CHECK_U64(count_message(&l, "pre-5"), 1);
         it_free_lines(&l);
     }
-    /* The rotated file is the pod's log under another name, and its records are
-     * sent as the pod's. None of this deserves a warning. */
     CHECK(agent_never_logged(&e, "cannot derive pod identity"));
 
-    /* The rotated file is now read, closed and its position dropped. The next
-     * restart finds nothing pending on the rotated file and resumes the new
-     * file at its exact position. */
     env_stop(&e);
     append_numbered(p, "later", 1, 1);
     env_start(&e, "end");
@@ -998,8 +835,6 @@ out:
     env_done(&e);
 }
 
-/* Returns what the positions file on disk holds for the file at `path`: 'm' for
- * a mark, 'p' for a position, 's' for a stop, 0 for nothing. */
 static char on_record(const env *e, const char *path)
 {
     char     kind = 0;
@@ -1016,8 +851,6 @@ static char on_record(const env *e, const char *path)
     return kind;
 }
 
-/* Returns whether the positions file on disk holds a stop entry with an offset
- * to resume from. */
 static bool stop_resumes(const env *e)
 {
     bool     is = false;
@@ -1032,14 +865,12 @@ static bool stop_resumes(const env *e)
     return is;
 }
 
-/* Does what the kubelet does to the rotated file before the latest one: gzips
- * it into "<name>.gz" and deletes the plain file. Returns false on error. */
 static bool compress_like_the_kubelet(const char *path)
 {
     char *raw = it_read_file(path);
     if (!raw)
         return false;
-    size_t n = strlen(raw); /* log lines contain no NUL */
+    size_t n = strlen(raw);
     gzip_ctx *ctx = gzip_new();
     buf       gz  = BUF_INIT;
     bool      ok  = ctx && gzip_stream_begin(ctx, &gz, n) == 0 &&
@@ -1057,8 +888,6 @@ static bool compress_like_the_kubelet(const char *path)
     return ok;
 }
 
-/* Returns the index of the first output line whose message is exactly `msg`, or
- * SIZE_MAX. */
 static size_t index_of_message(const it_lines *l, const char *msg)
 {
     for (size_t i = 0; i < l->count; i++) {
@@ -1071,14 +900,6 @@ static size_t index_of_message(const it_lines *l, const char *msg)
     return SIZE_MAX;
 }
 
-/* Checks a restart after the agent was down for three rotations. The file the
- * agent was reading was rotated with unread lines in it, and the kubelet
- * compressed it at the next rotation. The file after it was written, rotated
- * and compressed while the agent was down, so no position names it. The next
- * one is a plain rotated file, and then comes the live file. The position
- * follows its file into the compressed copy, and the next copy is read in full.
- * Every line is sent once, in the order it was written. After that, nothing is
- * read again. */
 static void scenario_restart_reads_what_compressed_rotations_owed(void)
 {
     env e;
@@ -1091,8 +912,6 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
         goto out;
     env_stop(&e);
 
-    /* At each rotation the kubelet compresses every rotated file except the
-     * latest, then renames the live file. */
     char first[PATH_MAX], second[PATH_MAX], third[PATH_MAX];
     snprintf(first, sizeof(first), "%s.20260821-120000", p);
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
@@ -1110,7 +929,6 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     CHECK(compress_like_the_kubelet(second));
     CHECK(rename(p, third) == 0);
     append_numbered_now(p, "post", 1, 2);
-    /* Also add an empty copy, as a power cut can leave one. */
     char *q = it_make_container_dir(e.root, "default", "web-2", UID_B, "app", "0.log");
     char  empty[PATH_MAX];
     snprintf(empty, sizeof(empty), "%s.20260821-110000.gz", q);
@@ -1121,9 +939,6 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
         fclose(f);
 
     env_start(&e, "end");
-    /* Check which rotated files the restart found and how much of each it read:
-     * two compressed copies, one from its position and one in full, and the
-     * latest rotated file, plain and in full. */
     unsigned long long n = 0;
     CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 2,
                          10000));
@@ -1136,8 +951,6 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
     CHECK_U64(n, 1);
     CHECK(it_metric(e.port, "logagent_rotated_bytes_read_total{from=\"plain\"}", &n));
     CHECK_U64(n, latest);
-    /* The files are read from where reading stopped, so no position was
-     * discarded. */
     CHECK(it_metric(e.port, "logagent_files_reread_total", &n));
     CHECK_U64(n, 0);
     CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
@@ -1173,22 +986,14 @@ static void scenario_restart_reads_what_compressed_rotations_owed(void)
         CHECK(has_message(&l, "later-1"));
         it_free_lines(&l);
     }
-    /* After they are read, the next start does not count them as pending
-     * again. */
     CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
     CHECK_U64(n, 0);
-    /* It does not open them again either. The previous stop came while the
-     * agent still had the copies open, and it left each copy a position at its
-     * end. Nothing is past that position, and the start that found this has
-     * marked them. As long as a copy has a position, every check must
-     * decompress it. A mark avoids that. */
     env_stop(&e);
     char copy[PATH_MAX];
     snprintf(copy, sizeof(copy), "%s.gz", first);
     CHECK(on_record(&e, copy) == 'm');
     snprintf(copy, sizeof(copy), "%s.gz", second);
     CHECK(on_record(&e, copy) == 'm');
-    /* The empty copy, which never held anything, is marked too. */
     CHECK(on_record(&e, empty) == 'm');
 
 out:
@@ -1197,14 +1002,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a restart after the agent was down for longer than the kubelet keeps
- * rotated files. The file the agent was reading was rotated, compressed and,
- * three rotations later, deleted. The lines written to it after the agent
- * stopped are gone with it, and no position has anything left to follow. The
- * files after it were written, rotated and compressed while no agent ran, so no
- * position names them. They are still on the node and are read in full, in the
- * order they were written, followed by the plain rotated file and the live
- * file. The next start does not read them again. */
 static void scenario_restart_reads_the_copies_a_long_stop_left(void)
 {
     env e;
@@ -1238,8 +1035,6 @@ static void scenario_restart_reads_the_copies_a_long_stop_left(void)
     CHECK(compress_like_the_kubelet(third));
     CHECK(rename(p, fourth) == 0);
     append_numbered(p, "post", 1, 2);
-    /* The kubelet keeps only this many rotated files, so the oldest is
-     * deleted. */
     CHECK(unlink(gone) == 0);
 
     env_start(&e, "end");
@@ -1270,12 +1065,10 @@ static void scenario_restart_reads_the_copies_a_long_stop_left(void)
             CHECK(i == 0 || (at != SIZE_MAX && at > was));
             was = at;
         }
-        /* These lines are no longer on the node. */
         CHECK_U64(count_message(&l, "lost-1"), 0);
         it_free_lines(&l);
     }
 
-    /* The copies are read to their ends and closed. Each copy keeps a mark. */
     CHECK(it_wait_metric_below(e.port, "logagent_files_open", 2, 10000));
     env_stop(&e);
     char copy[PATH_MAX];
@@ -1292,8 +1085,6 @@ static void scenario_restart_reads_the_copies_a_long_stop_left(void)
         CHECK(has_message(&l, "later-1"));
         it_free_lines(&l);
     }
-    /* They are read only once. The copies are still on the node, and their
-     * marks record them as read. */
     CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
     CHECK_U64(n, 0);
 
@@ -1303,12 +1094,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a long stop with a container whose lines all have the same length and
- * end the same way, like probe logs. Its file and that file's copy are gone.
- * The next copy holds, at the guard's offset, the same bytes the guard was
- * taken from, in a line written while the agent was down. This copy is not the
- * original file, so it must be read in full, not from the offset where the file
- * was read to. */
 static void scenario_a_later_copy_ending_alike_is_read_whole(void)
 {
     static const char MSG[] = "GET /healthz 200 from the kubelet probe";
@@ -1356,19 +1141,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a rotated file the agent read while running is not read again
- * from its compressed copy. The kubelet compresses the file at the next
- * rotation and removes the plain file. The agent marks the copy as read when
- * the file goes away, so no later start reads it. At a start, a copy that no
- * entry names counts as unread.
- *
- * The running agent does not read the copy either, although its scans see the
- * copy before it is marked. The scans check the copies here because an
- * undeliverable copy of another container exists. The mark is based on what the
- * agent read from the file, not on what the positions file last recorded. Here
- * the positions file has less than was read for the first file and nothing at
- * all for the second, because it is not written between the start and the
- * stop. */
 static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(void)
 {
     env e;
@@ -1405,9 +1177,6 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
         goto out;
     env_stop(&e);
 
-    /* A copy made while no agent ran, of a container whose sink accepts
-     * nothing. The agent reads it at the start, and it stays pending as long as
-     * the sink refuses. */
     char held[PATH_MAX], held_copy[PATH_MAX];
     snprintf(held, sizeof(held), "%s.20260821-110000", q);
     snprintf(held_copy, sizeof(held_copy), "%s.gz", held);
@@ -1417,8 +1186,6 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
     CHECK(it_wait_metric(e.port, "logagent_rotated_files_read_total{from=\"compressed\"}", 1,
                          10000));
 
-    /* The file is read past the position on disk, then rotated, and compressed
-     * at the next rotation. */
     char first[PATH_MAX], second[PATH_MAX], copy[2][PATH_MAX];
     snprintf(first, sizeof(first), "%s.20260821-120000", p);
     snprintf(second, sizeof(second), "%s.20260821-130000", p);
@@ -1433,14 +1200,12 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
         goto out;
     CHECK(compress_like_the_kubelet(first));
 
-    /* And the file after it, which no written position names. */
     CHECK(rename(p, second) == 0);
     append_numbered_now(p, "third", 1, 2);
     if (!expect_lines(&e, 10, 8000))
         goto out;
     CHECK(compress_like_the_kubelet(second));
 
-    /* The scans check the copies more than once after their files are gone. */
     unsigned long long n = 0;
     CHECK(it_metric(e.port, "logagent_scans_total", &n));
     CHECK(it_wait_metric(e.port, "logagent_scans_total", n + 3, 10000));
@@ -1468,7 +1233,6 @@ static void scenario_a_rotation_read_while_running_is_not_read_from_its_copy(voi
             CHECK_U64(count_message(&l, "next-1"), 1);
             it_free_lines(&l);
         }
-        /* Only the pending copy is read, and no other. */
         CHECK(it_metric(e.port, "logagent_rotated_files_read_total", &n));
         CHECK_U64(n, 1);
         env_stop(&e);
@@ -1482,11 +1246,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a start does not read the compressed copies that were on a node
- * before any agent collected there. The first agent skips them, as it skips the
- * plain rotated file next to them, and every later start does the same. A later
- * start finds positions, and it must not take a copy that no position names for
- * an unread one. */
 static void scenario_a_first_agent_reads_no_compressed_copy(void)
 {
     env e;
@@ -1533,13 +1292,6 @@ static void scenario_a_first_agent_reads_no_compressed_copy(void)
     env_done(&e);
 }
 
-/* Runs a test where the agent is behind on a rotated file because its sink is
- * down, and the kubelet compresses and removes the file. The agent keeps
- * reading through its open descriptor, and the undelivered lines are in the
- * copy. If the agent is then killed (`killed`) or stopped while the sink is
- * still down, the next start reads those lines from the copy, starting where
- * delivery stopped, and then reads the next file. None of it is counted as
- * lost, at the stop or at the start. */
 static void behind_on_a_compressed_file(bool killed)
 {
     env e;
@@ -1555,8 +1307,6 @@ static void behind_on_a_compressed_file(bool killed)
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
     append_numbered(p, "owed", 1, 200);
 
-    /* A queue of sixteen and a sink that accepts nothing, so the agent reads
-     * the file only that far. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -1575,21 +1325,17 @@ static void behind_on_a_compressed_file(bool killed)
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* A rotation and the one after it. The first rotated file is compressed and
-     * removed while the agent still has it open and has sent none of it. */
     char rotated[PATH_MAX];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
     CHECK(rename(p, rotated) == 0);
     append_numbered(p, "next", 1, 3);
     CHECK(it_wait_metric(e.port, "logagent_files_held_after_rotation", 1, 10000));
     CHECK(compress_like_the_kubelet(rotated));
-    /* Wait until the agent sees the deletion, then give it time to write
-     * positions. */
     CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_held", 1, 10000));
     it_sleep_ms(1000);
 
     if (killed)
-        it_kill(&e.proc); /* SIGKILL: no drain, no final positions */
+        it_kill(&e.proc);
     else
         env_stop(&e);
     it_stub_stop(&loki);
@@ -1639,11 +1385,10 @@ static void scenario_clean_restart_resumes_exactly(void)
     append_numbered(p, "first", 1, 10);
     if (!expect_lines(&e, 10, 8000))
         goto out;
-    env_stop(&e); /* flushes, drains, writes positions */
+    env_stop(&e);
 
     CHECK(it_file_size(e.positions) > 0);
 
-    /* Lines written while the agent is down must not be missed. */
     append_numbered(p, "gap", 1, 3);
 
     env_start(&e, "end");
@@ -1652,8 +1397,6 @@ static void scenario_clean_restart_resumes_exactly(void)
     if (expect_lines(&e, 18, 8000)) {
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
-        /* A clean shutdown saves the position of everything it delivered, so
-         * the restart sends nothing twice and skips nothing. */
         CHECK_U64(l.count, 18);
         CHECK_U64(count_message(&l, "first-1"), 1);
         CHECK_U64(count_message(&l, "first-10"), 1);
@@ -1669,28 +1412,18 @@ out:
     env_done(&e);
 }
 
-/* Checks crashes and rotations together, where the position file's rules
- * interact. The test has a file read to its end and kept in the positions file,
- * and rotated files with unread tails. The agent is killed before each
- * rotation, so no shutdown writes a final position. Every line must arrive.
- * Duplicates are allowed, because the agent errs in that direction. A line that
- * appears nowhere is the failure. */
 static void scenario_crashes_across_rotations_lose_nothing(void)
 {
     env e;
     env_init(&e);
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
 
-    /* Read to the end of the first file, then kill the agent without a
-     * flush. */
     env_start(&e, "end");
     append_numbered(p, "first", 1, 4);
     if (!expect_lines(&e, 4, 8000))
         goto out;
     it_kill(&e.proc);
 
-    /* While the agent is down: the rest of that file, a rotation, and a new
-     * file. */
     append_numbered(p, "owed", 1, 3);
     char t1[PATH_MAX];
     snprintf(t1, sizeof(t1), "%s.20260821-120000", p);
@@ -1703,9 +1436,6 @@ static void scenario_crashes_across_rotations_lose_nothing(void)
                    it_count_lines(e.out));
     it_kill(&e.proc);
 
-    /* Do it again: more lines go to the file the agent was reading, that file
-     * is rotated away, and a third file takes the name. The agent had read part
-     * of the rotated file, but not its last lines. */
     append_numbered(p, "more", 1, 3);
     char t2[PATH_MAX];
     snprintf(t2, sizeof(t2), "%s.20260821-130000", p);
@@ -1753,7 +1483,7 @@ static void scenario_crash_restart_loses_nothing(void)
     if (!expect_lines(&e, 10, 8000))
         goto out;
 
-    it_kill(&e.proc); /* SIGKILL: no flush, no final checkpoint */
+    it_kill(&e.proc);
 
     append_numbered(p, "during", 1, 3);
     env_start(&e, "end");
@@ -1763,8 +1493,6 @@ static void scenario_crash_restart_loses_nothing(void)
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
 
-        /* Delivery is at least once. Duplicates are allowed after a crash,
-         * losses are not. */
         for (int i = 1; i <= 10; i++) {
             char msg[32];
             snprintf(msg, sizeof(msg), "pre-%d", i);
@@ -1789,14 +1517,6 @@ out:
     env_done(&e);
 }
 
-/* After an unclean shutdown, a machine can come back with the tail of a log
- * file missing. The kubelet's appends were still in the page cache, while the
- * position taken from them was fsynced and renamed into place. So the file ends
- * before its own position.
- *
- * Everything before that position was delivered, because an offset is written
- * only after every sink has acknowledged it. So all that survived was already
- * sent, and reading it again would send all of it a second time. */
 static void scenario_lost_tail_is_not_replayed(void)
 {
     env e;
@@ -1807,12 +1527,10 @@ static void scenario_lost_tail_is_not_replayed(void)
     append_numbered(p, "pre", 1, 10);
     if (!expect_lines(&e, 10, 8000))
         goto out;
-    env_stop(&e); /* the position is now at the end of the file */
+    env_stop(&e);
 
     size_t whole = it_file_size(p);
     CHECK(whole > 40);
-    /* Cut mid-line on purpose, because a lost write leaves a byte count, not a
-     * whole number of records. */
     CHECK(it_truncate(p, (off_t)(whole - 40)) == 0);
 
     env_start(&e, "end");
@@ -1822,7 +1540,6 @@ static void scenario_lost_tail_is_not_replayed(void)
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 15);
-        /* Each line once, not twice. */
         for (int i = 1; i <= 10; i++) {
             char msg[32];
             snprintf(msg, sizeof(msg), "pre-%d", i);
@@ -1833,8 +1550,6 @@ static void scenario_lost_tail_is_not_replayed(void)
         it_free_lines(&l);
     }
 
-    /* The shrink is counted and logged. A node that loses writes is worth
-     * knowing about even when no sink misses anything because of it. */
     unsigned long long shrinks = 0;
     CHECK(it_metric(e.port, "logagent_file_shrinks_total", &shrinks));
     CHECK_U64(shrinks, 1);
@@ -1853,14 +1568,6 @@ out:
     env_done(&e);
 }
 
-/* Checks the cost of the rule above, so that a test pins it. A log truncated in
- * place under a running agent is read again from the start (see
- * scenario_truncation). A log truncated while the agent is down looks exactly
- * like one that lost its tail. It is resumed at the end of what is there, so
- * the lines written between the truncation and the first scan are never read.
- *
- * That cost is acceptable because it is bounded by one file's length. A replay
- * has no bound and reaches every sink. */
 static void scenario_truncated_while_down_resumes_at_the_end(void)
 {
     env e;
@@ -1874,7 +1581,7 @@ static void scenario_truncated_while_down_resumes_at_the_end(void)
     env_stop(&e);
 
     CHECK(it_truncate(p, 0) == 0);
-    append_numbered(p, "missed", 1, 3); /* written while no agent was running */
+    append_numbered(p, "missed", 1, 3);
 
     env_start(&e, "end");
     append_numbered(p, "after", 1, 4);
@@ -1898,15 +1605,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a position recorded without a file birth time, for a file at that path
- * with that inode number but shorter than the position. Nothing shows that this
- * is the file the position was taken from. The filesystem gives a freed inode
- * number to the next file it creates, and a rotation while the agent was down
- * does that at this very path. So the file is read from its start, as unread.
- * The collector that runs at startup sees the file first. It must not take the
- * birth it finds on the file as the birth of the recorded position. Otherwise
- * the position would look valid, the file would be resumed at its end, and
- * everything in it would be lost. */
 static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
 {
     env e;
@@ -1932,8 +1630,6 @@ static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
         CHECK(has_message(&l, "new-3"));
         it_free_lines(&l);
     }
-    /* The metrics count a file shorter than its position, and one file read in
-     * full from its first byte while it had a position on record. */
     unsigned long long n = 0;
     CHECK(it_metric(e.port, "logagent_file_shrinks_total", &n));
     CHECK_U64(n, 1);
@@ -1948,10 +1644,6 @@ static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
     env_done(&e);
 }
 
-/* Checks that a positions file this version cannot read is counted as a replay
- * of every file on the node. Each file there is read from its first byte, and
- * the metrics count it with its size. A file that appears afterwards is new and
- * is not counted. */
 static void scenario_a_replay_for_want_of_positions_is_counted(void)
 {
     env e;
@@ -1996,12 +1688,6 @@ static void scenario_a_replay_for_want_of_positions_is_counted(void)
     env_done(&e);
 }
 
-/* Checks that a start counts a file that was deleted while the agent was down.
- * A start cannot check whether a deleted file held more than was delivered. So
- * the previous run recorded each file's length next to its position. With that,
- * the start reports nothing for a file that was delivered to its end before it
- * went. For a file whose sink accepted nothing when the agent was killed, it
- * reports all the bytes that were waiting. */
 static void scenario_a_file_gone_while_down_is_counted(void)
 {
     env e;
@@ -2031,8 +1717,6 @@ static void scenario_a_file_gone_while_down_is_counted(void)
     env_stop(&e);
     CHECK_U64(count_lines_saying(e.positions, "seen "), 0);
 
-    /* This file was delivered to its end and is now gone, so nothing is
-     * missing. */
     CHECK(unlink(sent) == 0);
     env_start_config(&e);
     unsigned long long n = 1;
@@ -2041,8 +1725,6 @@ static void scenario_a_file_gone_while_down_is_counted(void)
     CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &n));
     CHECK_U64(n, 0);
 
-    /* The sink accepts nothing, and the agent is killed with a file read but
-     * not delivered. The file is deleted before the next start. */
     it_stub_respond(&stub, 503);
     append_numbered(held, "never-taken", 1, 4);
     size_t waiting = it_file_size(held);
@@ -2066,7 +1748,6 @@ static void scenario_a_file_gone_while_down_is_counted(void)
     CHECK(agent_logged(&e, "job-0", 2000));
     CHECK_U64(count_lines_saying(e.errlog, "that were not delivered"), 1);
 
-    /* Only the start that found the loss reports it. Later starts do not. */
     env_stop(&e);
     env_start_config(&e);
     CHECK(it_metric(e.port, "logagent_files_gone_undelivered_total", &n));
@@ -2080,19 +1761,12 @@ static void scenario_a_file_gone_while_down_is_counted(void)
     env_done(&e);
 }
 
-/* Checks that an unreadable positions file is counted. A positions file that
- * exists but cannot be read is left untouched for as long as the agent runs,
- * because it holds positions that a later start may still read. So nothing this
- * run delivers is saved, and a restart sends it again. The checkpoint
- * write-failure metric counts this at every checkpoint that could not write.
- * The reason is logged once, when the agent reads the file. The checkpoints do
- * not log "flush failed". */
 static void scenario_unreadable_positions_are_counted(void)
 {
     env e;
     env_init(&e);
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
-    CHECK(symlink(e.positions, e.positions) == 0); /* self-loop, never opens */
+    CHECK(symlink(e.positions, e.positions) == 0);
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -2110,8 +1784,6 @@ static void scenario_unreadable_positions_are_counted(void)
         unsigned long long failed = 0;
         CHECK(it_metric(e.port, "logagent_checkpoint_write_failures_total", &failed));
         CHECK(failed >= 2);
-        /* All failures have the cause "unread". The file was not read, so the
-         * agent does not overwrite it. */
         unsigned long long unread = 0;
         CHECK(it_metric(e.port, "logagent_checkpoint_write_failures_total{cause=\"unread\"}",
                         &unread));
@@ -2135,13 +1807,12 @@ static void scenario_malformed_lines_still_ship(void)
 
     it_append(p, "this is not a CRI line at all\n", 30);
     it_append_cri(p, TS, "stdout", "F", "well formed");
-    it_append(p, "2026-08-21T09:00:00Z stdout\n", 28); /* truncated CRI line */
+    it_append(p, "2026-08-21T09:00:00Z stdout\n", 28);
 
     if (expect_lines(&e, 3, 8000)) {
         it_wait_settled(e.out, 300, 2000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 3);
-        /* Unparseable bytes are sent as they are rather than dropped. */
         CHECK(has_message(&l, "this is not a CRI line at all"));
         CHECK(has_message(&l, "well formed"));
         CHECK(has_message(&l, "2026-08-21T09:00:00Z stdout"));
@@ -2176,7 +1847,6 @@ static void scenario_binary_and_utf8_payloads(void)
         CHECK_STR(m1, "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80");
         free(m1);
 
-        /* Invalid UTF-8 must not produce an unparseable output line. */
         char *m2 = it_json_str(l.line[2], "message");
         CHECK(m2 && strstr(m2, "\xEF\xBF\xBD") != nullptr);
         CHECK(m2 && strstr(m2, "bytes") != nullptr);
@@ -2196,7 +1866,6 @@ static void scenario_overlong_line_is_cut(void)
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
     env_start(&e, "end");
 
-    /* Longer than the 256 KiB line cap, with no newline until the very end. */
     size_t big_len = 300u * 1024u;
     char  *big     = malloc(big_len);
     CHECK(big != nullptr);
@@ -2207,7 +1876,6 @@ static void scenario_overlong_line_is_cut(void)
         it_append(p, "TAIL\n", 5);
         free(big);
     }
-    /* A normal line after it shows that the reader recovered. */
     it_append_cri(p, TS, "stdout", "F", "after the monster");
 
     if (expect_lines(&e, 2, 10000)) {
@@ -2217,9 +1885,9 @@ static void scenario_overlong_line_is_cut(void)
         CHECK(it_json_true(l.line[0], "truncated"));
 
         char *m0 = it_json_str(l.line[0], "message");
-        CHECK(m0 && strlen(m0) < 300u * 1024u); /* the line was really cut */
+        CHECK(m0 && strlen(m0) < 300u * 1024u);
         CHECK(m0 && strlen(m0) > 200u * 1024u);
-        CHECK(m0 && strstr(m0, "TAIL") == nullptr); /* the tail was discarded */
+        CHECK(m0 && strstr(m0, "TAIL") == nullptr);
         free(m0);
 
         char *m1 = it_json_str(l.line[1], "message");
@@ -2239,8 +1907,6 @@ static void scenario_many_containers(void)
     env_init(&e);
     env_start(&e, "end");
 
-    /* Twenty files written at the same time. The round-robin reader must not
-     * starve any of them. */
     enum { N = 20 };
     char *paths[N];
     for (int i = 0; i < N; i++) {
@@ -2261,7 +1927,6 @@ static void scenario_many_containers(void)
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, N * 10);
-        /* Spot-check the first and last line of each file. */
         for (int i = 0; i < N; i++) {
             char first[64], last[64];
             snprintf(first, sizeof(first), "p%d-r1", i);
@@ -2278,10 +1943,6 @@ static void scenario_many_containers(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------- M2: config and processing -- */
-
-/* Counts output records whose "container" field is exactly `name`. */
 static size_t count_container(const it_lines *l, const char *name)
 {
     size_t n = 0;
@@ -2294,7 +1955,6 @@ static size_t count_container(const it_lines *l, const char *name)
     return n;
 }
 
-/* Returns the first output line whose message equals `msg`, or nullptr. */
 static const char *find_message(const it_lines *l, const char *msg)
 {
     for (size_t i = 0; i < l->count; i++) {
@@ -2307,15 +1967,6 @@ static const char *find_message(const it_lines *l, const char *msg)
     return nullptr;
 }
 
-/* Checks that a restart continues the way the previous run would have. The
- * position can be inside a line. The head of a line longer than max_line_bytes
- * is sent as a record, its acknowledgement moves the position to the cut, and
- * the rest is discarded when its newline is read. If the agent stops before
- * that, the restart must not send the rest of the line as a separate record.
- * Also, a line with no timestamp of its own takes the time of the line before
- * it. The previous run had that time, and the restart must have it too. If the
- * restart stamped the line with the clock, a sink that drops repeats would take
- * a replay of the line for a new record. */
 static void scenario_restart_inside_a_cut_line(void)
 {
     env e;
@@ -2334,7 +1985,6 @@ static void scenario_restart_inside_a_cut_line(void)
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F", "before");
-    /* Longer than the cap, with its newline not written yet. */
     static char head[1600];
     int         n = snprintf(head, sizeof(head), "2026-08-21T09:00:05.000000000Z stdout F ");
     memset(head + n, 'x', sizeof(head) - (size_t)n);
@@ -2412,8 +2062,6 @@ static void scenario_config_file_routes(void)
     env_done(&e);
 }
 
-/* An excluded container is never opened, so its lines cannot appear even after
- * the agent has run for a while. */
 static void scenario_input_filters(void)
 {
     env e;
@@ -2483,8 +2131,6 @@ static void scenario_multiline_java(void)
     it_append_cri(log, TS, "stdout", "F", "\tat com.example.B.go(B.java:44)");
     it_append_cri(log, TS, "stdout", "F", "after the trace");
 
-    /* The line after the trace closes the trace, and the flush timeout closes
-     * that line. */
     if (expect_lines(&e, 2, 5000)) {
         it_wait_settled(e.out, 600, 4000);
         it_lines l = it_read_lines(e.out);
@@ -2497,8 +2143,6 @@ static void scenario_multiline_java(void)
         if (joined) {
             CHECK(it_json_true(joined, "joined"));
             char *n = it_json_str(joined, "lines");
-            /* "lines" is a number, not a JSON string, so look for it in the raw
-             * text. */
             free(n);
             CHECK(strstr(joined, "\"lines\":3") != nullptr);
         }
@@ -2516,12 +2160,6 @@ static void scenario_multiline_java(void)
     env_done(&e);
 }
 
-/* Checks that a stop sends nothing of a trace whose head the agent holds while
- * the frames are not written yet. This happens with a rollout and a container
- * that writes a trace one line at a time. The next start reads the head again,
- * with the frames written in between, and the trace arrives as one record. If
- * the stop sent the head, the head would go out alone and the frames would
- * follow as a separate record. */
 static void scenario_multiline_stop_keeps_an_open_trace(void)
 {
     env e;
@@ -2561,13 +2199,6 @@ static void scenario_multiline_stop_keeps_an_open_trace(void)
     env_done(&e);
 }
 
-/* Checks that a stop sends a trace that was read in full. A stop reads what was
- * written before it. A trace read in full is a group that is still open, so the
- * stop closes it by its timeout a moment later, as would have happened anyway,
- * and sends it with the rest. That is the only chance to send it on a node that
- * does not come back. If the agent kept the trace, the container's last record,
- * such as its shutdown message or its final exception, would be read and never
- * sent. */
 static void scenario_multiline_stop_sends_a_trace_read_whole(void)
 {
     env e;
@@ -2604,11 +2235,6 @@ static void scenario_multiline_stop_sends_a_trace_read_whole(void)
     env_done(&e);
 }
 
-/* Checks the exception to the rule above, where the file grew after the stop
- * began. The new lines may be the group's next frames, which this run does not
- * read. If the timeout closed the trace, it would go out without them, and the
- * frames would come back at the next start as a separate record. So the agent
- * keeps the trace, and the next start reads it in full. */
 static void scenario_multiline_stop_keeps_a_trace_its_file_went_on_with(void)
 {
     env e;
@@ -2651,14 +2277,6 @@ static void scenario_multiline_stop_keeps_a_trace_its_file_went_on_with(void)
     env_done(&e);
 }
 
-/* Checks that multiline auto keeps its grouping style across a restart. Auto
- * picks the stream's style from the first line that shows one and keeps it for
- * the life of the file. Here the previous run saw a Node error first and
- * grouped the Node way, where every line that is not a stack frame starts a
- * record. The agent is killed while it holds the dated line "next" open, and
- * the restart resumes on that line, which has a timestamp. If the restart
- * picked the style from that line, every undated line after it (the next error
- * and its frame) would join it, which the previous run would never do. */
 static void scenario_multiline_auto_restart_keeps_its_voice(void)
 {
     env e;
@@ -2706,8 +2324,6 @@ static void scenario_multiline_auto_restart_keeps_its_voice(void)
     env_done(&e);
 }
 
-/* A group that no line follows must still be sent when the flush timeout
- * expires. */
 static void scenario_multiline_flush_timeout(void)
 {
     env e;
@@ -2744,22 +2360,6 @@ static void scenario_multiline_flush_timeout(void)
 static unsigned long long minor_faults(pid_t pid);
 static bool               malloc_is_glibcs(pid_t pid);
 
-/* Runs a test that a push the size of the recent pushes reuses their buffers.
- * If a push returned its buffers, the next push would map them again and fault
- * them in one page at a time. So, for pushes of one size and one sink at a
- * time, the agent must fault in no new pages from the third push on. Each batch
- * has a quiet pod's line after the busy pod's lines, and the quiet pod's next
- * line is pushed alone between two batches. The compressed copy keeps the
- * worst-case size its compressor reserves, and a body that compresses well
- * leaves most of it unwritten. OTLP's run of one group's records keeps the size
- * of the batch's largest group, not its last. No buffer gives up its space to
- * the small push in between.
- *
- * The batch is cut by count at the quiet pod's line. That line is written after
- * the agent has read all of the busy pod's lines, so the quiet pod's group is
- * the batch's last however long the reading takes. The one-second batch timer
- * sends the lone line, and no batch of the busy pod's waits that long for the
- * line that completes it. */
 static void retention_for(const char *type, const char *path, const char *extra, const char *reply)
 {
     enum { LINES = 2000, WIDTH = 240 };
@@ -2791,9 +2391,6 @@ static void retention_for(const char *type, const char *path, const char *extra,
                type, port, path, LINES + 1, extra);
     env_start_config(&e);
 
-    /* Half of each line is random and half repeats, which compresses about two
-     * to one, like real log lines. That leaves most of the reserve
-     * unwritten. */
     size_t             cap  = (size_t)LINES * (sizeof(TS) + 16 + WIDTH);
     char              *text = malloc(cap);
     static uint32_t    x    = 0x2545f491u;
@@ -2813,33 +2410,17 @@ static void retention_for(const char *type, const char *path, const char *extra,
             text[len++] = '\n';
         }
         CHECK(it_append(log, text, len) == 0);
-        /* The quiet pod's line is read after the busy pod's lines, into the
-         * same batch, so its group is the batch's last. Each push reads the
-         * busy pod's lines and the quiet pod's two lines. */
         CHECK(it_wait_metric(e.port, "logagent_lines_read_total",
                              (unsigned long long)push * (LINES + 2) - 2, 10000));
         it_append_cri(quiet, TS, "stdout", "F", "tick");
         CHECK(it_stub_wait_requests(&stub, 2 * push - 1, 10000));
         CHECK_U64(it_stub_requests(&stub), 2 * push - 1);
-        /* Then the quiet pod's next line goes in a push of its own. */
         it_append_cri(quiet, TS, "stdout", "F", "tock");
         CHECK(it_stub_wait_requests(&stub, 2 * push, 10000));
-        it_sleep_ms(100); /* let the push complete and release its buffers */
+        it_sleep_ms(100);
         faults[push] = minor_faults(e.proc.pid);
     }
     free(text);
-    /* If each push returned its buffers, the next push would fault in every
-     * page it writes: three pushes, three compressed bodies of faults. The
-     * limit is one body. That leaves room for a growth that happens once, such
-     * as the scratch arena taking another block of about twenty pages, and is
-     * still a third of the cost of the smallest failure it is meant to catch.
-     *
-     * This is measured only where the agent's malloc is glibc's, as in the dev
-     * build. musl's malloc, used by the static binary, unmaps a group of slots
-     * once all of them are free. There, each wave of records (one block per
-     * line) is faulted in again by the next wave, regardless of what the sinks
-     * keep, so the count would measure the records rather than the buffers this
-     * test is about. */
     unsigned long long pages = (it_stub_body_bytes(&stub) - sent_before) /
                                (unsigned long long)sysconf(_SC_PAGESIZE);
     unsigned long long late  = faults[6] - faults[3];
@@ -2857,18 +2438,6 @@ static void retention_for(const char *type, const char *path, const char *extra,
     env_done(&e);
 }
 
-/* Checks that a wave of records reuses the memory of the previous wave. Each
- * push carries 500 lines, about two hundred kilobytes of records, freed
- * together when the push completes, and the next push's records take those
- * blocks again. musl's allocator unmaps a group of slots once all of them are
- * free. Without blocks kept for the next records, every push would fault in
- * every page of its records again, about fifty pages per push. The faults are
- * counted under musl and glibc alike, over the fourth to the sixth push (after
- * the sink's buffers reach their size), with no requests to the agent in
- * between. A scrape renders /metrics into its own buffer, which this test does
- * not count. The limit is a fifth of one push's records per push. The test does
- * not count under a sanitizer, because the sanitizer's allocator keeps freed
- * memory in quarantine and hands out fresh memory on purpose. */
 static void scenario_a_wave_of_records_reuses_the_last(void)
 {
     enum { LINES = 500, WIDTH = 240, PUSHES = 6 };
@@ -2913,7 +2482,7 @@ static void scenario_a_wave_of_records_reuses_the_last(void)
         }
         CHECK(it_append(log, text, len) == 0);
         CHECK(it_stub_wait_requests(&stub, push, 10000));
-        it_sleep_ms(150); /* let the push complete and release its buffers */
+        it_sleep_ms(150);
         faults[push] = minor_faults(e.proc.pid);
     }
     free(text);
@@ -2938,18 +2507,6 @@ static void scenario_a_wave_of_records_reuses_the_last(void)
 static unsigned long long metric_now(int port, const char *name);
 static void               write_lines(const char *log, int n, const char *msg);
 
-/* Checks that a rescan allocates nothing. A rescan reads every directory of the
- * pod log tree: the root, each pod's, each container's. On a node with a
- * hundred containers, that is two hundred directories every input.scan_interval
- * and at every rotation. With opendir(), each would be a block that libc
- * allocates and closedir() frees, and musl's allocator may give it back to the
- * kernel at once. On a production-shaped node, that would be the most frequent
- * page fault. So a scan allocates nothing.
- *
- * The test uses the agent's own count of its allocations over a second of
- * scans. In the static binary that count includes libc's calloc inside
- * opendir(). glibc's shared library keeps its malloc to itself. The limit is
- * one allocation per scan, plus 32 for the scrapes that read the count. */
 static void scenario_a_rescan_allocates_nothing(void)
 {
     enum { PODS = 60 };
@@ -3004,15 +2561,6 @@ static void scenario_a_push_keeps_its_room(void)
 
 static unsigned long long voluntary_switches(pid_t pid);
 
-/* Checks that an idle node costs the agent nothing. No pass of the loop runs on
- * a timer while no group is being joined, no file is rotating and no request is
- * pending. The group below is closed by its own timeout, which is the timer
- * that runs because work is pending. After that, the agent sleeps until the
- * checkpoint or until a write, a scrape or a probe. The checkpoint interval is
- * a minute here because the checkpoint after the group's acknowledgement writes
- * the positions. That write waits on the disk, which costs about six context
- * switches of its own, at a time set by when the agent started rather than by
- * idleness. */
 static void scenario_an_idle_agent_sleeps(void)
 {
     env e;
@@ -3039,15 +2587,11 @@ static void scenario_an_idle_agent_sleeps(void)
         CHECK(has_message(&l, "event\n  detail"));
         it_free_lines(&l);
 
-        /* Wait until the startup checkpoint, the probe that saw the port open,
-         * and the last read-interval check are over. */
         it_sleep_ms(1500);
         unsigned long long before = voluntary_switches(e.proc.pid);
         it_sleep_ms(3000);
         unsigned long long after = voluntary_switches(e.proc.pid);
         CHECK(after >= before);
-        /* A 250 ms timer and a one-second sampler would cause about fifteen
-         * wakeups. */
         if (after - before > 3)
             test_failf(__FILE__, __LINE__, "an idle agent was woken %llu times in 3s",
                        after - before);
@@ -3058,8 +2602,6 @@ static void scenario_an_idle_agent_sleeps(void)
     env_done(&e);
 }
 
-/* Checks that a stack trace split across CRI partial lines gives the same
- * result. The two layers of reassembly must work together. */
 static void scenario_multiline_over_cri_partials(void)
 {
     env e;
@@ -3078,8 +2620,6 @@ static void scenario_multiline_over_cri_partials(void)
                e.out);
     env_start_config(&e);
 
-    /* One entry that arrives as two CRI fragments, followed by a continuation
-     * line. */
     it_append_cri(log, TS, "stdout", "P", "ev");
     it_append_cri(log, TS, "stdout", "F", "ent");
     it_append_cri(log, TS, "stdout", "F", "  detail");
@@ -3101,15 +2641,6 @@ static void scenario_multiline_over_cri_partials(void)
     env_done(&e);
 }
 
-/* Checks that the agent trusts a time parsed from a line only if it is between
- * one day before and five minutes after the runtime's write time. "t": 3 is the
- * third second of 1970 to the parser, and a date four days later cannot be a
- * write time. Both records get the runtime's timestamp instead, the member is
- * put back on them as the field it was, and they are counted. The same happens
- * for twenty-five hours later and for one hour eleven minutes later. The latter
- * is a time zone written wrong, which Loki would refuse as too new. One minute
- * later and twenty-three and a half hours earlier are inside the window, so
- * they become the records' times. */
 static void scenario_json_an_implausible_time_is_not_believed(void)
 {
     env e;
@@ -3175,11 +2706,6 @@ static void scenario_json_an_implausible_time_is_not_believed(void)
     env_done(&e);
 }
 
-/* Checks that a record whose time is not trusted is counted once, however often
- * it is offered. A sink with a full queue refuses a line, the tailer offers it
- * again, and the time is checked again each time. If each check counted, a sink
- * that was slow for a while would multiply the count. Every line here is
- * restamped, so the count must equal the number of JSON lines read. */
 static void scenario_json_a_restamp_is_counted_once(void)
 {
     env e;
@@ -3219,11 +2745,6 @@ static void scenario_json_a_restamp_is_counted_once(void)
     env_done(&e);
 }
 
-/* Checks that edit rules can set the severity: a level for lines that have
- * none, based on the stream they were written to, and a level that replaces the
- * one a status code gave. The routes see the level the rules left. A
- * min_severity route takes the stderr line, but not the 503 that a rule made a
- * warning. */
 static void scenario_edit_rules_set_the_severity(void)
 {
     env e;
@@ -3306,8 +2827,6 @@ static void scenario_json_lifting(void)
                e.out);
     env_start_config(&e);
 
-    /* The CRI timestamp is 09:00:00. The payload has 08:58:12, when the line
-     * was written, and the payload's time wins. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"time\":\"2026-08-21T08:58:12Z\",\"level\":\"error\",\"msg\":\"disk full\","
                   "\"disk\":\"/dev/sda\",\"pct\":97}");
@@ -3334,8 +2853,6 @@ static void scenario_json_lifting(void)
             CHECK(strstr(rec, "\"pct\":\"97\"") != nullptr);
         }
 
-        /* A line that is not JSON keeps its text and its CRI timestamp, and has
-         * no severity at all. Guessing one would be worse than none. */
         const char *plain = find_message(&l, "not json at all");
         CHECK(plain != nullptr);
         if (plain) {
@@ -3354,7 +2871,6 @@ static void scenario_json_lifting(void)
     env_done(&e);
 }
 
-/* Checks that SIGHUP swaps the routing rules without losing file positions. */
 static void scenario_reload_changes_routing(void)
 {
     env e;
@@ -3405,7 +2921,6 @@ static void scenario_reload_changes_routing(void)
     env_done(&e);
 }
 
-/* Returns the value of one "Name:\tvalue" line of /proc/<pid>/status, or -1. */
 static long proc_status_field(pid_t pid, const char *name)
 {
     char path[64];
@@ -3426,16 +2941,8 @@ static long proc_status_field(pid_t pid, const char *name)
     return v;
 }
 
-/* Checks that the relocated tables are read-only in the running agent. A
- * position-independent binary has tables of addresses that are filled in once
- * when it is loaded and never written again. The linker gathers them and names
- * the area PT_GNU_RELRO. Every whole page of that area must be read-only in the
- * kernel's map of the process. A loader does this for the binaries it loads,
- * but a static binary has no loader. */
 static void scenario_relocated_tables_are_read_only(void)
 {
-    /* Where the binary's headers put the area, and where its first byte is
-     * loaded. */
     unsigned long long lo = 0, hi = 0, first = ~0ull;
     int                fd = open(g_binary, O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -3478,7 +2985,6 @@ static void scenario_relocated_tables_are_read_only(void)
     CHECK(realpath(g_binary, real) != nullptr);
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)e.proc.pid);
 
-    /* The binary's lowest mapping is where its first byte was loaded. */
     unsigned long long base = 0;
     bool               have = false;
     FILE              *f    = fopen(path, "re");
@@ -3521,11 +3027,6 @@ static void scenario_relocated_tables_are_read_only(void)
     env_done(&e);
 }
 
-/* Checks the sandbox with the layout a DaemonSet mounts: the logs, the position
- * file and the configuration each in its own directory. What the agent does
- * after startup (read new lines, write positions, reload, report its memory)
- * must keep working with only the policy's paths reachable. The process must
- * have both layers active. */
 static void scenario_sandbox_in_force(void)
 {
     env e;
@@ -3550,9 +3051,7 @@ static void scenario_sandbox_in_force(void)
     env_start_config(&e);
     g_agent_level = level;
 
-    /* The builder this runs in supports both layers. A kernel without Landlock
-     * still gets the seccomp filter. */
-    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+    bool landlock = syscall(444, nullptr, 0, 1u) > 0;
     CHECK(agent_logged(&e, "sandbox: ", 3000));
     char *said = it_read_file(e.errlog);
     CHECK(said && strstr(said, landlock ? "sandbox: landlock:v" : "sandbox: seccomp"));
@@ -3561,8 +3060,6 @@ static void scenario_sandbox_in_force(void)
     CHECK(proc_status_field(e.proc.pid, "NoNewPrivs") == 1);
     CHECK(proc_status_field(e.proc.pid, "Seccomp") == 2);
 
-    /* A scrape shows the layers too, and a layer the kernel lacks shows as
-     * "unavailable". */
     unsigned long long is = 0;
     CHECK(it_metric(e.port, "logagent_sandbox_info{layer=\"seccomp\",state=\"in_force\"}", &is));
     CHECK_U64(is, 1);
@@ -3583,12 +3080,9 @@ static void scenario_sandbox_in_force(void)
     it_append_cri(log, TS, "stdout", "F", "before-reload");
     bool ok = expect_lines(&e, 1, 5000);
 
-    /* Positions are written next to the position file, and only there. */
     it_sleep_ms(500);
     CHECK(it_file_size(e.positions) > 0);
 
-    /* Memory is still reported because the agent keeps the pseudo-files open
-     * and does not reopen them. */
     unsigned long long rss = 0;
     CHECK(it_metric(e.port, "logagent_resident_memory_bytes", &rss));
     CHECK(rss > 0);
@@ -3616,12 +3110,6 @@ static void scenario_sandbox_in_force(void)
 
     env_stop(&e);
 
-    /* Nothing along the way, including the final positions, was refused by the
-     * policy. Only the log after the sandbox became active counts. Before that,
-     * the agent probes the instruction counter, and a container runtime's
-     * default seccomp profile (Docker's, podman's, containerd's RuntimeDefault)
-     * refuses that probe with "Operation not permitted". That refusal comes
-     * from the runtime, not from this policy. */
     said = it_read_file(e.errlog);
     const char *since = said ? strstr(said, landlock ? "sandbox: landlock:v" : "sandbox: seccomp")
                              : nullptr;
@@ -3634,9 +3122,6 @@ static void scenario_sandbox_in_force(void)
     env_done(&e);
 }
 
-/* Checks that a scrape shows a layer turned off in the configuration as "off",
- * which is different from a layer the node cannot provide, and shows the other
- * layer's real state. */
 static void scenario_sandbox_layer_turned_off(void)
 {
     env e;
@@ -3664,13 +3149,6 @@ static void scenario_sandbox_layer_turned_off(void)
     env_done(&e);
 }
 
-/* Checks the startup error when the agent cannot write in the directory of
- * checkpoint.path. The positions are kept there, so such an agent stops before
- * anything else, with one line that names the directory, why it cannot be used,
- * and what it is for. It must not fail later on a write, and the sandbox must
- * not refuse a path that does not exist. Whether the directory exists is a
- * property of the node, not of the configuration, so the config check (-t)
- * still accepts it. */
 static void scenario_no_directory_for_the_positions(void)
 {
     env e;
@@ -3683,8 +3161,6 @@ static void scenario_no_directory_for_the_positions(void)
     it_mkdirs(locked);
     CHECK(chmod(locked, 0o500) == 0);
 
-    /* Root can write in a directory regardless of its mode, so the last case
-     * runs only as non-root. */
     const char *cases[][2] = {
         { "missing", "No such file or directory" },
         { "a-file", "Not a directory" },
@@ -3739,13 +3215,6 @@ static void scenario_no_directory_for_the_positions(void)
     env_done(&e);
 }
 
-/* A broken configuration must never take a running agent down with it. */
-/* Checks that a reload rejects a configuration file emptied in place. This
- * happens with a writer that truncates and then writes, caught in between, or
- * with a file emptied by mistake. A reload must not treat an empty file as the
- * built-in defaults. Otherwise every record would go to standard output with no
- * rules until the next reload, including the lines of a paused file let back in
- * meanwhile. */
 static void scenario_reload_refuses_an_empty_file(void)
 {
     env e;
@@ -3769,14 +3238,12 @@ static void scenario_reload_refuses_an_empty_file(void)
         fclose(f);
     unsigned long long ok = 0;
     CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
-    CHECK_U64(ok, 1); /* set at startup, before any refusal */
+    CHECK_U64(ok, 1);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
     CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"invalid\"}", 1, 5000));
     unsigned long long applied = 0;
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
     CHECK_U64(applied, 0);
-    /* The failed state stays as long as nobody fixes the file, because the
-     * agent does not run the configuration that is on disk. */
     CHECK(it_metric(e.port, "logagent_config_last_reload_successful", &ok));
     CHECK_U64(ok, 0);
 
@@ -3787,9 +3254,6 @@ static void scenario_reload_refuses_an_empty_file(void)
         it_free_lines(&l);
     }
 
-    /* Refused again for another reason. The file now loads, but it changes a
-     * setting that only a start can apply. The cause is now restart_needed, and
-     * the first cause is no longer reported. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -3803,7 +3267,6 @@ static void scenario_reload_refuses_an_empty_file(void)
     CHECK_U64(metric_now(e.port, "logagent_config_reload_refused"), 1);
     CHECK_U64(metric_now(e.port, "logagent_config_last_reload_successful"), 0);
 
-    /* Once the file is fixed, the refusal is over. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -3842,7 +3305,6 @@ static void scenario_reload_rejects_bad_config(void)
     it_append_cri(log, TS, "stdout", "F", "one");
     expect_lines(&e, 1, 5000);
 
-    /* Not valid YAML, and it names a setting that does not exist. */
     env_config(&e, "input:\n\tpods_dir: /nope\nnonsense: true\n");
     it_signal(&e.proc, SIGHUP);
     it_sleep_ms(500);
@@ -3855,7 +3317,6 @@ static void scenario_reload_rejects_bad_config(void)
         it_free_lines(&l);
     }
 
-    /* Changes that a reload cannot apply are refused the same way. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -3880,16 +3341,12 @@ static void scenario_reload_rejects_bad_config(void)
     env_done(&e);
 }
 
-/* Checks that a sink writing to a file inside the log tree does not tail its
- * own output. Without the guard this is not duplicate data but an endless loop.
- * Every record written becomes a line to read, which becomes another record. */
 static void scenario_does_not_tail_its_own_output(void)
 {
     env e;
     env_init(&e);
 
     char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
-    /* The output file is itself a plausible container log inside the tree. */
     char *self = it_make_container_dir(e.root, "prod", "agent", UID_B, "logagent", "0.log");
     snprintf(e.out, sizeof(e.out), "%s", self);
 
@@ -3900,7 +3357,6 @@ static void scenario_does_not_tail_its_own_output(void)
     it_append_cri(log, TS, "stdout", "F", "real-3");
 
     if (expect_lines(&e, 3, 5000)) {
-        /* Give any feedback loop plenty of time to run away. */
         it_wait_settled(e.out, 1000, 5000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 3);
@@ -3914,8 +3370,6 @@ static void scenario_does_not_tail_its_own_output(void)
     env_done(&e);
 }
 
-/* Checks that the agent excludes the output of every sink that writes a file,
- * however many there are, the eighth as well as the first. */
 static void scenario_does_not_tail_the_output_of_its_eighth_sink(void)
 {
     env e;
@@ -3942,7 +3396,6 @@ static void scenario_does_not_tail_the_output_of_its_eighth_sink(void)
 
     append_numbered(log, "real", 1, 3);
     CHECK(it_wait_lines(self, 3, 6000));
-    /* Give any feedback loop plenty of time to run away. */
     it_wait_settled(self, 1000, 5000);
     CHECK_U64(it_count_lines(self), 3);
     CHECK_U64(it_count_lines(e.out), 3);
@@ -3953,8 +3406,6 @@ static void scenario_does_not_tail_the_output_of_its_eighth_sink(void)
     env_done(&e);
 }
 
-/* Checks that -c with a file that does not parse fails loudly at startup rather
- * than running on defaults. */
 static void scenario_bad_config_refuses_to_start(void)
 {
     env e;
@@ -3979,7 +3430,6 @@ static void scenario_bad_config_refuses_to_start(void)
     CHECK(said);
     it_free_lines(&l);
 
-    /* The same file also fails the -t check with a non-zero exit status. */
     char *const check_argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, nullptr };
     it_proc     checker;
     CHECK(it_spawn(&checker, check_argv, e.errlog) == 0);
@@ -3989,11 +3439,6 @@ static void scenario_bad_config_refuses_to_start(void)
     env_done(&e);
 }
 
-
-/* Checks that a filter on a pod label defers the file. The filter cannot be
- * evaluated until the apiserver watch exists, so the file is set aside rather
- * than guessed at. The agent logs this, because a filter that silently collects
- * nothing can cost someone an afternoon. */
 static void scenario_metadata_filter_defers(void)
 {
     env e;
@@ -4017,7 +3462,6 @@ static void scenario_metadata_filter_defers(void)
 
     CHECK_U64(it_count_lines(e.out), 0);
 
-    /* The metric that explains why, and a warning that explains it in words. */
     it_lines l    = it_read_lines(e.errlog);
     bool     said = false;
     for (size_t i = 0; i < l.count; i++)
@@ -4031,8 +3475,6 @@ static void scenario_metadata_filter_defers(void)
     env_done(&e);
 }
 
-/* Checks that -t on a valid configuration reports success and exits with
- * zero. */
 static void scenario_config_check_accepts_good_config(void)
 {
     env e;
@@ -4058,16 +3500,6 @@ static void scenario_config_check_accepts_good_config(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------------------ the Loki sink --
- *
- * These tests run the sink against a stub server rather than a real Loki,
- * because they test what the agent does when the server misbehaves: it
- * responds 503 or 400, or it accepts the request and then goes silent. A real
- * server does not do that on request. The wire format does need a real
- * server, and scripts/loki-check.sh tests it.
- */
-
 static void loki_config(env *e, int stub_port, const char *extra)
 {
     env_config(e,
@@ -4090,13 +3522,6 @@ static void write_lines(const char *log, int n, const char *msg)
         it_append_cri(log, TS, "stdout", "F", msg);
 }
 
-/* Writes `n` copies of a CRI line stamped `ts` in one write. Use it when a load
- * must arrive all at once while the agent is reading. Written line by line, the
- * lines come from this harness, which a sanitizer and the other tests running
- * beside it slow down, and the agent keeps up with the trickle using fewer
- * lanes than the full load would need. Also use it when a test counts the
- * requests its lines cause. Written one by one, a pause in the writer longer
- * than the batch timeout would send them in two requests. */
 static void write_lines_stamped(const char *log, const char *ts, int n, const char *msg)
 {
     int len = snprintf(nullptr, 0, "%s stdout F %s\n", ts, msg);
@@ -4120,7 +3545,6 @@ static void write_lines_at_once(const char *log, int n, const char *msg)
     write_lines_stamped(log, TS, n, msg);
 }
 
-/* Appends a CRI line of any length. it_append_cri() stops at 64 KB. */
 static void append_long_cri(const char *path, const char *msg, size_t len)
 {
     static const char head[] = TS " stdout F ";
@@ -4144,7 +3568,6 @@ static size_t times_in(const char *hay, const char *needle)
     return n;
 }
 
-/* Returns how many lines of the agent's log contain `what`. */
 static size_t lines_saying(const env *e, const char *what)
 {
     it_lines l = it_read_lines(e->errlog);
@@ -4155,8 +3578,6 @@ static size_t lines_saying(const env *e, const char *what)
     return n;
 }
 
-/* Returns the current value of a metric, or 0 if the agent does not export
- * it. */
 static unsigned long long metric_now(int port, const char *name)
 {
     unsigned long long v = 0;
@@ -4164,9 +3585,6 @@ static unsigned long long metric_now(int port, const char *name)
     return v;
 }
 
-/* Starts the agent like env_start(), on `pods` and `positions` that may belong
- * to another env, without waiting for it to respond. An agent that waits for a
- * position file opens its listener only after it holds the file. */
 static void env_spawn_on(env *e, const char *pods, const char *positions)
 {
     e->port = next_port();
@@ -4180,8 +3598,6 @@ static void env_spawn_on(env *e, const char *pods, const char *positions)
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
 }
 
-/* Waits until the agent's log contains `what`, reading only the log. A test of
- * what the agent does when nobody sends it requests must not send any. */
 static bool wait_said(const env *e, const char *what, int timeout_ms)
 {
     for (int waited = 0;; waited += 50) {
@@ -4203,13 +3619,6 @@ static bool agent_said(const env *e, const char *one, const char *other)
     return said;
 }
 
-/* Checks that a second agent waits for the position file. Two agents on one
- * node share its position file when a DaemonSet update with maxSurge starts the
- * new pod before the old one stops. The second agent waits, reading nothing,
- * until the first releases the file. If both ran at once, both would send every
- * line and overwrite each other's positions. After the first agent stops, the
- * second continues from where the first stopped and sends nothing twice. An
- * agent stopped while it waits exits. */
 static void scenario_a_second_agent_waits_for_the_position_file(void)
 {
     env a, b, c;
@@ -4237,7 +3646,6 @@ static void scenario_a_second_agent_waits_for_the_position_file(void)
     CHECK_U64(it_count_lines(b.out), 2);
     CHECK_U64(it_count_lines(a.out), 5);
 
-    /* Stop an agent while it waits. */
     env_spawn_on(&c, a.pods, a.positions);
     CHECK(wait_said(&c, "another agent holds", 5000));
     it_signal(&c.proc, SIGTERM);
@@ -4251,11 +3659,6 @@ static void scenario_a_second_agent_waits_for_the_position_file(void)
     env_done(&c);
 }
 
-/* Writes `n` lines of `len` bytes that do not compress. Each line is a fresh
- * run of a generator over the printable characters, so a push of them is about
- * as large on the wire as decoded. A stub that judges a request by its
- * Content-Length needs that to stand in for a Loki that judges the decoded
- * message. */
 static void write_noisy_lines(const char *log, int n, size_t len)
 {
     static char     line[65536];
@@ -4272,16 +3675,11 @@ static void write_noisy_lines(const char *log, int n, size_t len)
     }
 }
 
-/* Writes a file the way a mounted Secret arrives: written whole, replaced in
- * place. */
 static void write_secret(const char *path, const char *text)
 {
     CHECK(it_write_file(path, text) == 0);
 }
 
-/* Checks the normal path through the real sink: records leave the queue, are
- * batched, encoded and posted, and count as sent only after the server confirms
- * them. */
 static void scenario_loki_delivers(void)
 {
     env e;
@@ -4301,7 +3699,6 @@ static void scenario_loki_delivers(void)
     CHECK(it_stub_requests(&stub) >= 1);
     CHECK(it_stub_body_bytes(&stub) > 0);
 
-    /* The printf|nc diagnostic form that the telemetry server documents. */
     int   status = 0;
     char *resp   = it_http_raw(e.port, "GET /healthz\n\n", 14, &status);
     CHECK_U64(status, 200);
@@ -4317,10 +3714,6 @@ static void scenario_loki_delivers(void)
     env_done(&e);
 }
 
-/* Checks that a refused reload leaves nothing behind. The reload creates the
- * sinks it adds or replaces before the last of them can refuse it. A Loki sink
- * reports its push limits in two gauges labeled only with its name, so they
- * must keep the numbers of the running sink with that name. */
 static void scenario_loki_a_refused_reload_leaves_the_push_ceiling(void)
 {
     env e;
@@ -4340,8 +3733,6 @@ static void scenario_loki_a_refused_reload_leaves_the_push_ceiling(void)
     CHECK(it_metric(e.port, "logagent_loki_configured_push_bytes{sink=\"loki\"}", &configured));
     CHECK_U64(configured, 2u << 20);
 
-    /* A new limit for the sink, and after it in the list a sink whose file
-     * cannot be created. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -4373,15 +3764,6 @@ static void scenario_loki_a_refused_reload_leaves_the_push_ceiling(void)
     env_done(&e);
 }
 
-/* Checks that the agent resends at once when a kept connection was closed. A
- * server closes a kept connection after it has been idle long enough (nginx
- * after 75 s, a cloud load balancer after 60 s). The agent's next request can
- * cross the close on the wire. The request then goes out on a connection the
- * server has already closed, and the connection ends before any response. That
- * is not a server failure. The agent sends the request again at once on a new
- * connection, counts no error and waits no backoff. Counting it as a failure
- * would turn every quiet spell into a false error and delay a push by the first
- * retry's wait. */
 static void scenario_loki_resends_at_once_when_a_kept_connection_was_closed(void)
 {
     env e;
@@ -4416,8 +3798,6 @@ static void scenario_loki_resends_at_once_when_a_kept_connection_was_closed(void
     env_done(&e);
 }
 
-/* Waits until one side has closed the stub's kept connection, or `ms` have
- * passed. */
 static void wait_kept_closed(const it_stub *stub, int ms)
 {
     for (int waited = 0; waited < ms; waited += 50) {
@@ -4427,11 +3807,6 @@ static void wait_kept_closed(const it_stub *stub, int ms)
     }
 }
 
-/* Checks that the agent closes an idle kept connection before the server does.
- * The agent closes a connection unused for the sink's idle_timeout before the
- * server's own idle close can happen, because that close can cross the next
- * request on the wire. If the server closed it, every quiet spell would end in
- * that race. */
 static void scenario_loki_closes_an_idle_connection_before_the_server(void)
 {
     env e;
@@ -4467,11 +3842,6 @@ static void scenario_loki_closes_an_idle_connection_before_the_server(void)
     env_done(&e);
 }
 
-/* Checks that the agent follows a shorter idle time set by the server. If a
- * server's Keep-Alive header states that it keeps idle connections for less
- * than the sink's idle_timeout, the agent closes them before that time. Here
- * the header states two seconds and the agent closes after one, while its own
- * limit is the default thirty. */
 static void scenario_loki_closes_first_inside_what_keep_alive_says(void)
 {
     env e;
@@ -4499,9 +3869,6 @@ static void scenario_loki_closes_first_inside_what_keep_alive_says(void)
     env_done(&e);
 }
 
-/* Returns whether the resolver returns localhost as ::1 and then 127.0.0.1, as
- * glibc and musl do where IPv6 is configured. In that case a server that
- * listens only on IPv4 refuses the first address of the name. */
 static bool localhost_is_v6_first(void)
 {
     struct addrinfo hints = { .ai_family   = AF_UNSPEC,
@@ -4516,14 +3883,6 @@ static bool localhost_is_v6_first(void)
     return yes;
 }
 
-/* Checks that a sink tries every address of a name. If one address refuses the
- * connection, the sink tries the next one in the same attempt. localhost is ::1
- * and then 127.0.0.1, and the stub listens only on IPv4, like any server bound
- * to 0.0.0.0. A sink that tried only the first address would never reach a
- * server at localhost, because the resolver result is cached for a minute and
- * puts ::1 first again on every lookup. Where the resolver returns one address
- * for localhost, there is nothing to move on to, and this test checks only
- * delivery. */
 static void scenario_loki_reaches_a_name_past_an_address_that_refuses(void)
 {
     env e;
@@ -4561,9 +3920,6 @@ static void scenario_loki_reaches_a_name_past_an_address_that_refuses(void)
     env_done(&e);
 }
 
-/* Checks that an interim response is not taken as the response. A middlebox
- * that sends 100 Continue before the real 204 must not turn one delivery into a
- * retry loop or a duplicate. */
 static void scenario_loki_interim_response(void)
 {
     env e;
@@ -4586,7 +3942,7 @@ static void scenario_loki_interim_response(void)
     it_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", &retries);
     CHECK_U64(dropped, 0);
     CHECK_U64(retries, 0);
-    CHECK_U64(it_stub_requests(&stub), 1); /* one push and no repeat */
+    CHECK_U64(it_stub_requests(&stub), 1);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -4594,10 +3950,6 @@ static void scenario_loki_interim_response(void)
     env_done(&e);
 }
 
-/* Checks a server that refuses the upload from its headers alone and never
- * reads the body. Its response still counts. The batch is dropped as a
- * permanent failure rather than retried against a server that will never accept
- * it, and the next batch is sent as soon as the server accepts again. */
 static void scenario_loki_early_rejection(void)
 {
     env e;
@@ -4628,9 +3980,6 @@ static void scenario_loki_early_rejection(void)
     env_done(&e);
 }
 
-/* Checks that a 503, which means "not now", is retried. The batch is kept,
- * retried with backoff and delivered when the server comes back. Nothing is
- * dropped and nothing is counted twice. */
 static void scenario_loki_retries_5xx(void)
 {
     env e;
@@ -4646,14 +3995,6 @@ static void scenario_loki_retries_5xx(void)
 
     write_lines(log, 3, "this has to survive a 503");
 
-    /* Wait for the retry rather than for a fixed time. The point of the test is
-     * that a second attempt happens, and polling for it finishes a second
-     * sooner than a sleep chosen to be safely longer than the backoff. This
-     * test is on the critical path of the whole suite.
-     *
-     * Wait on the stub's request count, not on the retries metric. The metric
-     * is incremented when a retry is scheduled, so waiting on it would let the
-     * checks below run before the retried request has arrived. */
     CHECK(it_stub_wait_requests(&stub, 2, 5000));
 
     unsigned long long sent = 0, dropped = 0, retries = 0;
@@ -4661,10 +4002,10 @@ static void scenario_loki_retries_5xx(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
     it_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", &retries);
 
-    CHECK_U64(sent, 0);    /* nothing may be reported as delivered */
-    CHECK_U64(dropped, 0); /* and nothing may be thrown away */
+    CHECK_U64(sent, 0);
+    CHECK_U64(dropped, 0);
     CHECK(retries >= 1);
-    CHECK(it_stub_requests(&stub) >= 2); /* it really did try again */
+    CHECK(it_stub_requests(&stub) >= 2);
 
     it_stub_respond(&stub, 204);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 15000));
@@ -4678,10 +4019,6 @@ static void scenario_loki_retries_5xx(void)
     env_done(&e);
 }
 
-/* Checks that a 400, which means "never", drops the batch. Retrying would fail
- * the same way forever and block everything behind it. So the batch is dropped
- * and counted, and the agent continues with the next one. It logs this once a
- * minute, however many batches are dropped. */
 static void scenario_loki_drops_4xx(void)
 {
     env e;
@@ -4704,15 +4041,11 @@ static void scenario_loki_drops_4xx(void)
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
     CHECK_U64(sent, 0);
 
-    /* Loki refuses a backlog one push at a time, and the agent logs it once:
-     * one line for the minute, not one per push. */
     write_lines(log, 60, "so is this backlog");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
                          63, 10000));
     CHECK_U64(lines_saying(&e, "Loki refused some or all"), 1);
 
-    /* The agent is still running and reading, and the next batch goes
-     * through. */
     it_stub_respond(&stub, 204);
     write_lines(log, 2, "this one is fine");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
@@ -4723,10 +4056,6 @@ static void scenario_loki_drops_4xx(void)
     env_done(&e);
 }
 
-/* Checks that the log line explains a refusal. Loki's 400 responses name the
- * reason, and the agent's log line explains what to change. "timestamp too new"
- * means a clock that is ahead, or logs with future timestamps. It is not a
- * problem with the batch. */
 static void scenario_loki_says_what_a_refusal_means(void)
 {
     env e;
@@ -4753,13 +4082,6 @@ static void scenario_loki_says_what_a_refusal_means(void)
     env_done(&e);
 }
 
-/* Checks that a deleted file is released once it exceeds
- * input.max_deleted_bytes. While a sink accepts nothing, the agent keeps a file
- * that the kubelet deleted open, and the file's bytes stay on the node's disk.
- * Past input.max_deleted_bytes the agent releases it: the unread bytes are
- * counted, the gauge of held bytes drops back, and the agent logs it. This runs
- * on the checkpoint's timer, without anything reading the metrics, because the
- * outage that fills a disk can take the scraper down too. */
 static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
 {
     env e;
@@ -4810,11 +4132,6 @@ static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
     env_done(&e);
 }
 
-/* Checks backpressure end to end with a sink that accepts the request and then
- * never responds. The queue fills, the pipeline starts refusing, the tailer
- * stops reading, and memory stops growing. The unread bytes stay in the file,
- * which is the one buffer on the node that is already sized and rotated. When a
- * server comes back, everything arrives. */
 static void scenario_loki_backpressure(void)
 {
     env e;
@@ -4834,16 +4151,12 @@ static void scenario_loki_backpressure(void)
 
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1, 8000));
 
-    /* The queue is bounded, so the records in memory are bounded too. They are
-     * far fewer than were written, however many wait on disk. */
     unsigned long long live = 0, dropped = 0;
     CHECK(it_metric(e.port, "logagent_records_live", &live));
     CHECK(live <= 64);
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
-    /* Bring a server back. Stopping the stub resets the connection under the
-     * in-flight request, which is what a restarted Loki looks like. */
     it_stub_stop(&stub);
     it_stub stub2;
     CHECK(it_stub_start(&stub2, port, e.root, 204));
@@ -4858,17 +4171,6 @@ static void scenario_loki_backpressure(void)
     env_done(&e);
 }
 
-
-/* Checks that a batch that can never fill does not wait for its timeout.
- *
- * Only inflight_per_file records per file can be in flight at once, so a
- * batch_entries above that number can never be reached. Waiting for it
- * anyway would mean one push per batch_timeout however much data is queued.
- * So the pipeline tells the sinks when it has stopped reading.
- *
- * The timeout here is twenty seconds, and the test expects delivery within
- * three.
- */
 static void scenario_loki_flushes_when_stalled(void)
 {
     env e;
@@ -4897,21 +4199,12 @@ static void scenario_loki_flushes_when_stalled(void)
 
     write_lines(log, 500, "a batch of five thousand will never happen here");
 
-    /* Six batches of 64 within three seconds. Without the stall signal, the
-     * first batch alone would still be waiting when this times out.
-     *
-     * Not all 500. Once the file is read to its end, nothing refuses anything,
-     * so the last partial batch does wait for its timeout. That is what a batch
-     * timeout is for, and this configuration set it to twenty seconds. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 384, 3000));
 
-    /* This needed several pushes, because only 64 records can be in flight. */
     unsigned long long pushes = 0;
     CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &pushes));
     CHECK(pushes >= 5);
 
-    /* The agent also warned at startup. A batch that one container can never
-     * fill is allowed, but it is not what anybody meant. */
     it_lines said = it_read_lines(e.errlog);
     bool     warned = false;
     for (size_t i = 0; i < said.count; i++)
@@ -4927,30 +4220,14 @@ static void scenario_loki_flushes_when_stalled(void)
     env_done(&e);
 }
 
-
-
-/* --------------------------------------------------------- elasticsearch -- */
-
-/* Starts a stub that responds to every bulk request as a healthy Elasticsearch
- * does. The stub must be told to, because its default reply is a plain-text
- * placeholder, and the sink does not settle records from a bulk response it
- * cannot parse. That is correct behaviour, but it would hang the test. */
 static void es_stub_start(it_stub *s, int port, const env *e, int status)
 {
     CHECK(it_stub_start(s, port, e->root, status));
     it_stub_set_reply(s, "{\"took\":3,\"errors\":false}");
 }
 
-/* A batch cut by its count rather than its timer, for a test that reads several
- * records it wrote one at a time from a single request. With a short timer, a
- * slow runner would read the first record before the rest are written and send
- * it alone. */
 #define BATCH_OF(n) "    batch_entries: " #n "\n    batch_timeout: 30s\n"
 
-/* es_config() takes the index and the batch settings in `extra` rather than
- * fixing them, because a YAML map cannot have the same key twice and the
- * tests below set both differently. ES_DEFAULTS is what a test passes when it
- * does not care. */
 #define ES_DEFAULTS "    index: logs-k8s\n    batch_timeout: 100ms\n"
 
 static void es_config(env *e, int stub_port, const char *extra)
@@ -4968,12 +4245,6 @@ static void es_config(env *e, int stub_port, const char *extra)
                stub_port, extra);
 }
 
-/* Checks gzip on the bulk request.
- *
- * gzip is off by default on this sink (see the note in sink_es_new). The test
- * checks that turning it on changes the wire format and nothing else: the
- * Content-Encoding header is gzip, the body is a real gzip member, and
- * inflating it gives the same NDJSON the uncompressed path would send. */
 static void scenario_es_gzip(void)
 {
     env e;
@@ -4987,10 +4258,6 @@ static void scenario_es_gzip(void)
     es_config(&e, port, ES_DEFAULTS "    compression: gzip\n");
     env_start_config(&e);
 
-    /* Write them in one write, so that one read puts them into one batch.
-     * Written a line at a time, a slow runner could read the first line before
-     * the rest are there, the timer would send it alone, and the last request
-     * would not hold all of them. */
     write_lines_at_once(log, 5, "compress this document");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 10000));
 
@@ -5006,21 +4273,17 @@ static void scenario_es_gzip(void)
     CHECK(n > 0);
     CHECK(n > 2 && (unsigned char)raw[0] == 0x1f && (unsigned char)raw[1] == 0x8b);
 
-    /* Inflate the body with the decoder written from the RFC, then parse it as
-     * NDJSON. The sink is correct only if both steps succeed. */
     buf out = BUF_INIT;
     CHECK(gzip_ref_uncompress(raw, n, &out));
     if (out.len) {
         CHECK(buf_putc(&out, '\0') == 0);
         CHECK(strstr(out.p, "compress this document") != nullptr);
         CHECK(strstr(out.p, "\"create\"") != nullptr);
-        /* One action line and one document per record, so ten newlines. */
         unsigned lines = 0;
         for (size_t i = 0; i + 1 < out.len; i++)
             if (out.p[i] == '\n')
                 lines++;
         CHECK_U64(lines, 10);
-        /* And the body really was smaller than the uncompressed data. */
         CHECK(n < out.len);
     }
     buf_free(&out);
@@ -5034,8 +4297,6 @@ static void scenario_es_gzip(void)
     free(log);
 }
 
-/* Checks the normal path: records leave the queue, become NDJSON, and count as
- * sent only after the response shows which of them were stored. */
 static void scenario_es_delivers(void)
 {
     env e;
@@ -5054,27 +4315,17 @@ static void scenario_es_delivers(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 5000));
     CHECK(it_stub_requests(&stub) >= 1);
 
-    /* The body is NDJSON with the matching Content-Type. Elasticsearch refuses
-     * a bulk body sent as anything else, so this sink must never get this
-     * header wrong. */
     char ctype[64] = "";
     CHECK(it_stub_last_header(&stub, "Content-Type", ctype, sizeof(ctype)));
     CHECK_STR(ctype, "application/x-ndjson");
-    /* No credential is configured, so no Authorization header may be sent. */
     char auth[64] = "";
     CHECK(!it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    /* The action is create, not index, because create is the only action a data
-     * stream accepts. On a plain index with no _id, both do the same. */
     CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\",\"_id\":\"") != nullptr);
-    /* The agent was not given its node's name, but the id still has one, the
-     * host's own name. */
     CHECK(strstr(body, "\"_id\":\"-") == nullptr);
     CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != nullptr);
-    /* The line's own time, to the nanosecond, with the Z and the closing quote,
-     * because it is written straight into the document. */
     CHECK(strstr(body, ",\"@timestamp\":\"" TS "\",") != nullptr);
 
     unsigned long long dropped = 0;
@@ -5087,10 +4338,6 @@ static void scenario_es_delivers(void)
     env_done(&e);
 }
 
-/* Checks that every document carries its cluster name in the ECS field for it,
- * and the static labels under fields.*, where Filebeat writes the values an
- * operator configured for every document. A field of the same name from the
- * line itself stays next to it, under labels.*, like every lifted field. */
 static void scenario_es_carries_the_cluster_and_static_labels(void)
 {
     env e;
@@ -5104,8 +4351,6 @@ static void scenario_es_carries_the_cluster_and_static_labels(void)
     es_config(&e, port,
               ES_DEFAULTS "    cluster: prod-eu\n"
                           "    static_labels: { env: live, site: \"a \\\"b\\\"\" }\n");
-    /* The lines are there when the agent starts, so they are read at once and
-     * sent together. */
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"one\",\"env\":\"the line's own\"}");
     it_append_cri(log, TS, "stdout", "F", "two");
     env_start_config(&e);
@@ -5135,9 +4380,6 @@ static void scenario_es_carries_the_cluster_and_static_labels(void)
     env_done(&e);
 }
 
-/* Checks that the field names follow ECS. ECS is the reason to send to
- * Elasticsearch at all, because Kibana's index templates and dashboards are
- * written against these names and no others. */
 static void scenario_es_ecs_fields(void)
 {
     env e;
@@ -5160,22 +4402,14 @@ static void scenario_es_ecs_fields(void)
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
     CHECK(strstr(body, "\"@timestamp\":\"2026-") != nullptr);
-    /* "warn" is what the application wrote. ECS uses lower case and calls that
-     * level warning. */
     CHECK(strstr(body, "\"log.level\":\"warning\"") != nullptr);
     CHECK(strstr(body, "\"stream\":\"stderr\"") != nullptr);
     CHECK(strstr(body, "\"kubernetes.namespace\":\"prod\"") != nullptr);
     CHECK(strstr(body, "\"kubernetes.pod.name\":\"api-0\"") != nullptr);
     CHECK(strstr(body, "\"kubernetes.container.name\":\"app\"") != nullptr);
-    /* Both names of the container field, because generic dashboards read the
-     * short one and the Kubernetes dashboards read the other. */
     CHECK(strstr(body, "\"container.name\":\"app\"") != nullptr);
     CHECK(strstr(body, "\"message\":\"disk filling up\"") != nullptr);
 
-    /* A lifted field that nobody named goes under labels, as a string. The
-     * first document with a field sets its mapping for the life of the index,
-     * and a number that later arrives as text causes a mapper_parsing_exception
-     * rather than a conversion. */
     CHECK(strstr(body, "\"labels.free_pct\":\"7\"") != nullptr);
 
     env_stop(&e);
@@ -5184,9 +4418,6 @@ static void scenario_es_ecs_fields(void)
     env_done(&e);
 }
 
-/* Checks one request with two indices. The action line carries the index name,
- * so a template that splits by namespace costs nothing on the wire. That is why
- * this sink has no grouping pass and the Loki sink has one. */
 static void scenario_es_index_template(void)
 {
     env e;
@@ -5198,8 +4429,6 @@ static void scenario_es_index_template(void)
 
     char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     char *b = it_make_container_dir(e.root, "demo", "web-0", UID_B, "web", "0.log");
-    /* The batch is sent when it is full and not before, so all four documents
-     * are in one request and the checks below are about one body. */
     es_config(&e, port,
               "    index: \"logs-k8s-%{namespace}\"\n"
               "    batch_entries: 4\n"
@@ -5224,8 +4453,6 @@ static void scenario_es_index_template(void)
     env_done(&e);
 }
 
-/* Checks that label_fields moves a lifted field to the top level, where an
- * index template can give it a type. Everything else stays under labels. */
 static void scenario_es_label_fields(void)
 {
     env e;
@@ -5248,13 +4475,9 @@ static void scenario_es_label_fields(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
     CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
-    /* The field is moved, not copied, so there is one place to query it. */
     CHECK(strstr(body, "\"labels.response_code\"") == nullptr);
     CHECK(strstr(body, "\"labels.note\":\"kept\"") != nullptr);
 
-    /* A field that is not named is not lifted at all by default, so the
-     * document does not have it. On a real access log, that is fifty-three of
-     * eighty-nine fields. */
     CHECK(strstr(body, "\"labels.absent\"") == nullptr);
 
     env_stop(&e);
@@ -5263,12 +4486,6 @@ static void scenario_es_label_fields(void)
     env_done(&e);
 }
 
-/* Checks the main case this sink exists for. _bulk responds 200 and then
- * refuses part of the batch with 429, which means Elasticsearch wants less
- * load, not that it is down. The documents that were stored are settled. The
- * refused one is kept and sent again alone. Retrying the whole batch would
- * duplicate the two that succeeded, and dropping it would lose the deferred
- * document. */
 static void scenario_es_retries_only_the_rejected(void)
 {
     env e;
@@ -5278,8 +4495,6 @@ static void scenario_es_retries_only_the_rejected(void)
     int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
-    /* Items are in request order. The API guarantees this, and it is what lets
-     * a response settle records one at a time. */
     it_stub_set_reply(&stub,
                       "{\"took\":4,\"errors\":true,\"items\":["
                       "{\"create\":{\"status\":201}},"
@@ -5288,8 +4503,6 @@ static void scenario_es_retries_only_the_rejected(void)
                       "{\"create\":{\"status\":201}}]}");
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* Three per batch and a timeout too long to matter, so the first request
-     * holds exactly the three documents that the reply above describes. */
     es_config(&e, port,
               "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
     env_start_config(&e);
@@ -5303,12 +4516,9 @@ static void scenario_es_retries_only_the_rejected(void)
     unsigned long long sent = 0, dropped = 0;
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent));
     CHECK_U64(sent, 2);
-    /* A document refused for load is not lost. That difference is why these are
-     * two separate counters. */
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
-    /* The server accepts again, and the one deferred document is sent again. */
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
 
@@ -5321,10 +4531,6 @@ static void scenario_es_retries_only_the_rejected(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
-    /* Nothing is held any more. Settling a batch one document at a time means
-     * releasing some references and keeping others, in an array that is
-     * compacted in place. A mistake either way releases a record twice or never
-     * releases it, and only the second is silent. */
     CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
 
     env_stop(&e);
@@ -5333,7 +4539,6 @@ static void scenario_es_retries_only_the_rejected(void)
     env_done(&e);
 }
 
-/* Counts the documents in a captured _bulk body that have an id. */
 static size_t es_id_count(const char *body)
 {
     size_t n = 0;
@@ -5342,12 +4547,6 @@ static size_t es_id_count(const char *body)
     return n;
 }
 
-/* Copies into `out` the id of the document whose message is `message`, taken
- * from the action line just before it. The document is found by its record, not
- * by its position in the request, because records of different files arrive in
- * the order the agent read the files. That is the directory order, which
- * differs between filesystems. `out` is empty if there is no such document or
- * it has no id. */
 static void es_id_of(const char *body, const char *message, char out[160])
 {
     out[0] = '\0';
@@ -5373,12 +4572,6 @@ static void es_id_of(const char *body, const char *message, char out[160])
     snprintf(out, 160, "%.*s", (int)(end - id), id);
 }
 
-/* Checks that every document carries its own id, made from where its record is:
- * the node, the file, the offset. So the same record sent again is the same
- * document, not a second copy. This usually happens when a response never
- * arrives. The cluster indexed the request, a proxy responded 504, and the
- * batch is sent again. With ids chosen by the cluster, every document would be
- * stored twice. */
 static void scenario_es_documents_carry_their_own_id(void)
 {
     env e;
@@ -5407,12 +4600,10 @@ static void scenario_es_documents_carry_their_own_id(void)
     CHECK_U64(es_id_count(body), 3);
     for (int i = 0; i < 3; i++)
         es_id_of(body, records[i], first[i]);
-    /* Three records, three ids, and each one contains the node. */
     CHECK(strcmp(first[0], first[1]) != 0 && strcmp(first[0], first[2]) != 0 &&
           strcmp(first[1], first[2]) != 0);
     for (int i = 0; i < 3; i++)
         CHECK(strncmp(first[i], "it-node-", 8) == 0);
-    /* Each id also contains its file's inode, and no other file's inode. */
     struct stat st_log, st_other;
     CHECK(stat(log, &st_log) == 0 && stat(other, &st_other) == 0);
     char of_log[40], of_other[40];
@@ -5421,7 +4612,6 @@ static void scenario_es_documents_carry_their_own_id(void)
     CHECK(strstr(first[0], of_log) != nullptr && strstr(first[1], of_log) != nullptr);
     CHECK(strstr(first[2], of_other) != nullptr && strstr(first[2], of_log) == nullptr);
 
-    /* Sent again, they have the same three ids. */
     unsigned before = it_stub_requests(&stub);
     it_stub_respond(&stub, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
@@ -5441,13 +4631,6 @@ static void scenario_es_documents_carry_their_own_id(void)
     env_done(&e);
 }
 
-/* Checks that a different record is a different document, even if it ends at
- * the same offset of the same file. A file truncated in place while the agent
- * is down, and written again past the old read offset, is read again from its
- * start. Its new lines, as long as the old ones, end where those ended. If the
- * id came only from the file and the offset, each new line would get the id of
- * the old line, Elasticsearch would respond "already there", and the line would
- * be counted as delivered but never indexed. */
 static void scenario_es_a_rewritten_files_documents_are_new_documents(void)
 {
     env e;
@@ -5475,16 +4658,12 @@ static void scenario_es_a_rewritten_files_documents_are_new_documents(void)
         es_id_of(body, before[i], old_ids[i]);
     env_stop(&e);
 
-    /* Truncate the file and write it again later, while no agent is reading. */
     CHECK(it_truncate(log, 0) == 0);
     for (int i = 0; i < 5; i++)
         it_append_cri(log, "2026-08-21T09:00:05.000000000Z", "stdout", "F", after[i]);
     env_start_config(&e);
     unsetenv("NODE_NAME");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 15000));
-    /* The agent sees that this is not the file its position was taken from. It
-     * is not a file shorter than its position, because it is as long as it
-     * was. */
     unsigned long long n = 0;
     CHECK(it_metric(e.port, "logagent_files_reread_total{why=\"another_file\"}", &n));
     CHECK_U64(n, 1);
@@ -5506,8 +4685,6 @@ static void scenario_es_a_rewritten_files_documents_are_new_documents(void)
     env_done(&e);
 }
 
-/* Checks that document_ids: false sends no ids, for a cluster that prefers to
- * choose them. */
 static void scenario_es_document_ids_can_be_turned_off(void)
 {
     env e;
@@ -5536,11 +4713,6 @@ static void scenario_es_document_ids_can_be_turned_off(void)
     env_done(&e);
 }
 
-/* Checks that a document refused with a fault is kept and sent again. A node
- * that left while handling the request responds 500 for the documents it held.
- * They are handled as if the whole request had that status. If they were
- * dropped at once, every rolling restart of the cluster would lose a few
- * documents at each node that went down. */
 static void scenario_es_holds_a_document_refused_by_a_fault(void)
 {
     env e;
@@ -5566,7 +4738,6 @@ static void scenario_es_holds_a_document_refused_by_a_fault(void)
     CHECK_U64(sent, 2);
     CHECK_U64(dropped, 0);
 
-    /* The node is back. */
     it_stub_bulk_rule(&stub, 0, "", "");
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
@@ -5579,14 +4750,6 @@ static void scenario_es_holds_a_document_refused_by_a_fault(void)
     env_done(&e);
 }
 
-/* Checks that one namespace whose index the role does not cover does not block
- * the other namespaces on the node. Its documents are refused one by one, in a
- * request whose other documents are accepted. They are kept, and the other
- * documents, these and the ones that follow, continue to be delivered next to
- * them. If they were kept and resent alone, as a document refused for load is,
- * the sink would do nothing else: nothing new would be taken, the queue would
- * fill, and every file on the node would stop being read. When the role is
- * granted, the kept documents arrive. */
 static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
 {
     env e;
@@ -5608,9 +4771,6 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     it_append_cri(prod, TS, "stdout", "F", "prod two");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
 
-    /* The following lines are delivered, several times over, with the two
-     * documents still kept and nothing lost. They go at their normal pace: one
-     * batch's wait each time, not a doubling backoff. */
     uint64_t began = now_mono_ms();
     for (int round = 0; round < 3; round++) {
         write_lines(prod, 5, "prod and more");
@@ -5621,11 +4781,8 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
     CHECK_U64(dropped, 0);
-    /* The agent logs it with the reason Elasticsearch gave, for however many of
-     * the two documents the first refused request carried. */
     CHECK(agent_said(&e, "for a privilege", "security_exception"));
 
-    /* The role is granted. */
     it_stub_bulk_rule(&stub, 0, "", "");
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 19, 15000));
@@ -5640,15 +4797,6 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     env_done(&e);
 }
 
-/* Checks the same with several batches in flight. A lane that holds documents
- * refused for a privilege, while other documents were accepted next to them, is
- * not a server that refuses batches. The other lanes keep getting batches, and
- * what the holding lane gets goes out next to what it holds. If this counted as
- * retrying, it would stop every lane: no batches would be handed out, the held
- * documents would be resent alone and refused again, and the queue and then
- * every file on the node would wait as long as they were held, which is five
- * minutes until they are given up. When the role is granted, the held documents
- * arrive. */
 static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
 {
     env e;
@@ -5673,8 +4821,6 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
     it_append_cri(prod, TS, "stdout", "F", "prod two");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
 
-    /* The dev namespace keeps logging, so every batch may carry some of it, and
-     * every lane may come to hold some. */
     uint64_t began = now_mono_ms();
     for (int round = 0; round < 6; round++) {
         it_append_cri(dev, TS, "stdout", "F", "dev more");
@@ -5687,7 +4833,6 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
     CHECK_U64(dropped, 0);
 
-    /* The role is granted, and the eight held documents arrive. */
     it_stub_bulk_rule(&stub, 0, "", "");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 40, 20000));
     CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
@@ -5701,12 +4846,6 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
     env_done(&e);
 }
 
-/* Checks that a sink removed by a reload, while a lane holds documents refused
- * for a privilege, is released after shutdown.drain_timeout even with several
- * batches in flight, like a sink with one batch. What it holds cannot be
- * delivered. If it were kept, it would keep its lanes, their connections, the
- * configuration they were built from and the records, and through the records
- * the files they came from, until Elasticsearch's own five minutes were up. */
 static void scenario_es_a_removed_sink_holding_aside_is_let_go(void)
 {
     env e;
@@ -5770,13 +4909,6 @@ static void scenario_es_a_removed_sink_holding_aside_is_let_go(void)
     env_done(&e);
 }
 
-/* Checks that a sink removed by a reload, while it holds a document refused for
- * a privilege and has a backlog that Elasticsearch still accepts, keeps
- * delivering the backlog. shutdown.drain_timeout is how long a server may
- * accept nothing, and this one accepts a batch every few hundred milliseconds.
- * Only the held document is released. A timer started when the hold began would
- * keep running while the other documents are accepted, and would drop
- * everything still queued a drain timeout later as "removed". */
 static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
 {
     enum { BACKLOG = 200 };
@@ -5818,11 +4950,6 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
     CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
 
-    /* A backlog of twenty batches in the sink's queue, with each response
-     * delayed by 300 ms: six seconds of delivery, twice the drain timeout. The
-     * drain timeout is ten responses long, so on a machine that stalls this
-     * process or the stub for a second or two, a late response is still in
-     * time. */
     it_stub_answer_after(&stub, 300);
     write_lines(prod, BACKLOG, "prod backlog");
     CHECK(it_wait_metric(e.port, "logagent_sink_submitted_total{sink=\"es\"}",
@@ -5840,8 +4967,6 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    /* Every document of the backlog arrives. Only the held one is released,
-     * once nothing else is being accepted. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1 + BACKLOG, 30000));
     CHECK(wait_said(&e, "letting go of what it holds", 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"removed\"}", 1,
@@ -5857,10 +4982,6 @@ static void scenario_es_a_removed_sink_holding_aside_delivers_its_backlog(void)
     env_done(&e);
 }
 
-/* Checks the same when the first thing the sink sees is the forbidden namespace
- * alone. Nothing was accepted in that request, so nothing shows yet that the
- * credential works. The attempts that follow carry new documents, and that is
- * how the sink learns that the credential works. */
 static void scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others(void)
 {
     env e;
@@ -5892,12 +5013,6 @@ static void scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others(vo
     env_done(&e);
 }
 
-/* Checks that a request called too large by something on the way is split. It
- * is not the documents' fault. A proxy, an ingress or the cluster's own limit
- * accepts less than this sink sends. The same documents are sent again in
- * requests half the size, and half again, until all of them are accepted.
- * Dropping them as a refused batch would drop every later batch the same
- * way. */
 static void scenario_es_halves_a_request_called_too_large(void)
 {
     env e;
@@ -5907,8 +5022,6 @@ static void scenario_es_halves_a_request_called_too_large(void)
     int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
-    /* Forty documents are about thirty kilobytes, so ten thousand bytes is
-     * about a quarter of them. */
     it_stub_max_body(&stub, 10000, 413);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -5922,8 +5035,6 @@ static void scenario_es_halves_a_request_called_too_large(void)
     CHECK_U64(dropped, 0);
     CHECK(agent_said(&e, "refused as too large", "HTTP 413"));
 
-    /* The sink remembers the smaller size, so the next forty are not refused at
-     * all. */
     size_t refusals = lines_saying(&e, "refused as too large");
     CHECK(refusals >= 1);
     unsigned long long split = 0;
@@ -5941,9 +5052,6 @@ static void scenario_es_halves_a_request_called_too_large(void)
     env_done(&e);
 }
 
-/* Checks that a document too large on its own is dropped. That is the one case
- * where a 413 is the document's fault. The document is dropped and named in the
- * log, and the ones after it are delivered. */
 static void scenario_es_drops_a_document_too_large_alone(void)
 {
     env e;
@@ -5974,7 +5082,6 @@ static void scenario_es_drops_a_document_too_large_alone(void)
     env_done(&e);
 }
 
-/* Gets the last request the ES stub received, inflated if it was gzipped. */
 static bool es_last_ndjson(const it_stub *stub, bool gzipped, buf *out)
 {
     static char raw[2 * 1024 * 1024];
@@ -5987,13 +5094,6 @@ static bool es_last_ndjson(const it_stub *stub, bool gzipped, buf *out)
     return buf_append(out, raw, n) == 0 && buf_putc(out, '\0') == 0;
 }
 
-/* Runs a test that a document past the sink's own limit is cut to fit and
- * marked, gzipped or not. The document is a line of control bytes, which JSON
- * writes as six characters each. The cut document keeps as much of the line as
- * the limit allows, to within a few kilobytes, has log.truncated set, and sits
- * between the documents before and after it in one request. With compression,
- * the document is measured before it goes into the stream, because the stream
- * cannot give back what it has taken. */
 static void es_cuts_a_document_past_its_limit(const char *compression)
 {
     env e;
@@ -6064,8 +5164,6 @@ static void scenario_es_cuts_a_document_past_its_limit_none(void)
     es_cuts_a_document_past_its_limit("none");
 }
 
-/* Checks that a cut document is counted and logged once, when it is settled,
- * however many times a refused request encoded it again. */
 static void scenario_es_counts_a_cut_document_once(void)
 {
     env e;
@@ -6107,9 +5205,6 @@ static void scenario_es_counts_a_cut_document_once(void)
     env_done(&e);
 }
 
-/* Checks a bulk request several times larger than the gzip stream's window,
- * which slides along it. Every document arrives once, in the order it was
- * written. */
 static void scenario_es_gzips_a_large_request(void)
 {
     env e;
@@ -6166,10 +5261,6 @@ static void scenario_es_gzips_a_large_request(void)
     env_done(&e);
 }
 
-/* Checks the other half of a partial success: a document Elasticsearch will
- * never accept. A mapping conflict fails the same way next time, so retrying it
- * would block the sink behind one bad line. The document is dropped, counted
- * and named in the log, and the rest of the batch is delivered. */
 static void scenario_es_drops_a_rejected_document(void)
 {
     env e;
@@ -6202,8 +5293,6 @@ static void scenario_es_drops_a_rejected_document(void)
     CHECK_U64(sent, 2);
     it_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", &rejected);
     CHECK_U64(rejected, 0);
-    /* The batch is finished. Nothing is sent a second time, and nothing is
-     * still held. A dropped document must be released like a delivered one. */
     CHECK_U64(it_stub_requests(&stub), 1);
     CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
 
@@ -6213,8 +5302,6 @@ static void scenario_es_drops_a_rejected_document(void)
     env_done(&e);
 }
 
-/* Checks that a 5xx is retried. It means the server is having a bad day, not
- * that the batch is bad, so the batch waits and is sent again. */
 static void scenario_es_retries_5xx(void)
 {
     env e;
@@ -6238,8 +5325,6 @@ static void scenario_es_retries_5xx(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
-    /* Nothing was dropped while the server failed, and everything arrives once
-     * it recovers. */
     it_stub_respond(&stub, 200);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
@@ -6251,9 +5336,6 @@ static void scenario_es_retries_5xx(void)
     env_done(&e);
 }
 
-/* Checks that a 3xx is held and not dropped. Unlike a 4xx, it is about the url,
- * not the batch. The batch is kept, and the retry log line names where the
- * server pointed. */
 static void scenario_es_holds_a_redirect(void)
 {
     env e;
@@ -6287,16 +5369,6 @@ static void scenario_es_holds_a_redirect(void)
     env_done(&e);
 }
 
-/* Checks that a connection with half a request on it is not used again. This
- * happens when a response arrives while the request is still being sent.
- *
- * Twelve megabytes of bulk go to a server that responds 503 after the headers
- * and then neither reads on nor closes. The batch is kept and retried, as a
- * 503 requests. The second attempt uses a new connection and is accepted. On
- * the connection that still has the first half-request on it, the attempt
- * would fail before a byte moved, because the transport keeps the arguments of
- * the write that blocked and refuses a different one. The batch would then
- * need a third attempt through no fault of the server or the batch. */
 static void scenario_es_half_sent_request_is_not_reused(void)
 {
     env e;
@@ -6341,12 +5413,6 @@ static void scenario_es_half_sent_request_is_not_reused(void)
     env_done(&e);
 }
 
-/* Checks that the request timeout limits the server's silence, not the whole
- * exchange. A batch that takes longer than the timeout to upload, because the
- * link is slow and not the server, keeps going as long as bytes keep moving. If
- * the timeout counted from the start of the request, every attempt would be cut
- * off mid-upload, and a batch too large for the timeout would never be
- * delivered. */
 static void scenario_es_upload_outlasts_the_timeout(void)
 {
     env e;
@@ -6357,9 +5423,6 @@ static void scenario_es_upload_outlasts_the_timeout(void)
     es_stub_start(&stub, port, &e, IT_STUB_SLOW);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* One batch, whole: the file's in-flight limit is set above the record
-     * count, so that the upload is not split into several that each fit inside
-     * the timeout. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -6379,13 +5442,6 @@ static void scenario_es_upload_outlasts_the_timeout(void)
                port);
     env_start_config(&e);
 
-    /* Four hundred lines of sixty kilobytes: twenty-four megabytes, which the
-     * stub takes in about fourteen seconds. The client's kernel accepts the
-     * first few megabytes without blocking, so this is well past that. The
-     * agent's own writes are still going three seconds in, against a two-second
-     * timeout, with never more than ten milliseconds of quiet. Once the last
-     * write lands, what the kernel still holds drains in well under the two
-     * seconds the reply then has to arrive in. */
     static char line[60000];
     memset(line, 'y', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
@@ -6402,10 +5458,6 @@ static void scenario_es_upload_outlasts_the_timeout(void)
     env_done(&e);
 }
 
-/* Checks that a 200 whose body is not a bulk response settles nothing, and that
- * the batch is sent again. The log shows what the body was, because that is the
- * only clue. A proxy that responds instead of Elasticsearch can be recognised
- * from the first line of its response and from nothing else. */
 static void scenario_es_names_an_unreadable_response(void)
 {
     env e;
@@ -6438,9 +5490,6 @@ static void scenario_es_names_an_unreadable_response(void)
     env_done(&e);
 }
 
-/* Checks that a 4xx about the request itself drops the batch. It will fail the
- * same way for as long as the agent runs. The batch is dropped rather than
- * retried for ever, and counted so that the loss is not silent. */
 static void scenario_es_drops_4xx(void)
 {
     env e;
@@ -6468,8 +5517,6 @@ static void scenario_es_drops_4xx(void)
     env_done(&e);
 }
 
-/* Checks basic auth with the password read from a file, because the password
- * belongs in a Secret and not in the ConfigMap next to the routing rules. */
 static void scenario_es_basic_auth(void)
 {
     env e;
@@ -6484,8 +5531,6 @@ static void scenario_es_basic_auth(void)
     FILE *f = fopen(pwfile, "w");
     CHECK(f != nullptr);
     if (f) {
-        /* With the trailing newline that a Secret mounted from YAML often has,
-         * which must not become part of the password. */
         fputs("s3cr3t\n", f);
         fclose(f);
     }
@@ -6504,7 +5549,6 @@ static void scenario_es_basic_auth(void)
 
     char auth[256] = "";
     CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
-    /* base64("elastic:s3cr3t"), which is all that basic auth is. */
     CHECK_STR(auth, "Basic ZWxhc3RpYzpzM2NyM3Q=");
 
     env_stop(&e);
@@ -6513,9 +5557,6 @@ static void scenario_es_basic_auth(void)
     env_done(&e);
 }
 
-/* Checks that an API key is sent as Elastic already encoded it: read from a
- * file and put in a header, with nothing for this agent to get wrong in
- * between. */
 static void scenario_es_api_key(void)
 {
     env e;
@@ -6555,10 +5596,6 @@ static void scenario_es_api_key(void)
     env_done(&e);
 }
 
-/* Checks that an API key file with more than one line (a comment after the key,
- * or a stray second line) gives its first line and nothing else. The HTTP layer
- * refuses a value with a line break as header injection, and the sink would
- * then retry for ever a request it can never start. */
 static void scenario_es_api_key_is_one_line(void)
 {
     env e;
@@ -6598,10 +5635,6 @@ static void scenario_es_api_key_is_one_line(void)
     env_done(&e);
 }
 
-/* Checks that a 200 whose items cannot be matched to the batch settles nothing.
- * The documents are sent again, which can duplicate them under the
- * at-least-once contract, rather than released based on a response the sink
- * could not read. */
 static void scenario_es_unreadable_response_is_not_a_verdict(void)
 {
     env e;
@@ -6635,12 +5668,6 @@ static void scenario_es_unreadable_response_is_not_a_verdict(void)
     env_done(&e);
 }
 
-/* Checks bytes that could break NDJSON framing. NDJSON is newline-delimited, so
- * the framing depends on every byte of every log line. One unescaped newline
- * inside a document makes the server read the rest of it as a new action line.
- * So the test feeds in the bytes that could break it: a raw newline lifted out
- * of a JSON payload, a control character, a quote, a backslash, and a byte that
- * is not UTF-8 at all. */
 static void scenario_es_hostile_bytes(void)
 {
     env e;
@@ -6655,11 +5682,6 @@ static void scenario_es_hostile_bytes(void)
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F", "a quote \" a backslash \\ and a bad \xff byte");
-    /* These are escaped in the log line but real by the time the sink sees
-     * them, because the JSON lifter decodes them. So the message really
-     * contains a newline and a control character. The dotted keys are the other
-     * half of the test, because Elasticsearch reads a dot in a field name as
-     * nesting, not as a character. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"line one\\nline two\",\"a.b\":\"dotted\",\"c\":\"x\\u0001y\","
                   "\"a.bc\":\"4\",\"user.name\":\"9\",\"kube.pod.name.x\":\"15\","
@@ -6671,8 +5693,6 @@ static void scenario_es_hostile_bytes(void)
     size_t      n = it_stub_last_body(&stub, body, sizeof(body));
     CHECK(n > 0);
 
-    /* Two documents, so four lines and no more. This is the check the whole
-     * test exists for. */
     size_t newlines = 0;
     for (size_t i = 0; i < n; i++)
         if (body[i] == '\n')
@@ -6680,19 +5700,11 @@ static void scenario_es_hostile_bytes(void)
     CHECK_U64(newlines, 4);
     CHECK(n > 0 && body[n - 1] == '\n');
 
-    /* The newline was sent as an escape, which is why the count above holds. */
     CHECK(strstr(body, "line one\\nline two") != nullptr);
     CHECK(strstr(body, "\\u0001") != nullptr);
     CHECK(strstr(body, "\\\"") != nullptr);
-    /* A byte that is not UTF-8 becomes the replacement character rather than
-     * passing through. Elasticsearch rejects a document it cannot decode, and
-     * it rejects the whole request with it. */
     CHECK(strstr(body, "\xef\xbf\xbd") != nullptr);
-    /* The dot in the key is gone, so "a" cannot be an object here and a string
-     * elsewhere. */
     CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != nullptr);
-    /* At every length, a dot or a non-ASCII byte anywhere in a name is replaced
-     * with an underscore, and a dash is kept. */
     CHECK(strstr(body, "\"labels.a_bc\":\"4\"") != nullptr);
     CHECK(strstr(body, "\"labels.user_name\":\"9\"") != nullptr);
     CHECK(strstr(body, "\"labels.kube_pod_name_x\":\"15\"") != nullptr);
@@ -6706,9 +5718,6 @@ static void scenario_es_hostile_bytes(void)
     env_done(&e);
 }
 
-/* Checks the request line. filter_path keeps a thousand-document response small
- * enough to read, and pipeline is how a cluster runs its own enrichment on what
- * arrives. Both are query parameters, so the test can check both. */
 static void scenario_es_request_path(void)
 {
     env e;
@@ -6728,11 +5737,7 @@ static void scenario_es_request_path(void)
     char path[512] = "";
     CHECK(it_stub_last_path(&stub, path, sizeof(path)));
     CHECK(strncmp(path, "/_bulk?", 7) == 0);
-    /* Without this, the response carries every field of every item: about a
-     * hundred and fifty bytes per document instead of thirty. */
     CHECK(strstr(path, "filter_path=took,errors,items.*.status,items.*.error.type") != nullptr);
-    /* Escaped, because a pipeline name need not be URL-safe, and a space would
-     * otherwise end the query. */
     CHECK(strstr(path, "pipeline=my%20enrich") != nullptr);
 
     env_stop(&e);
@@ -6741,9 +5746,6 @@ static void scenario_es_request_path(void)
     env_done(&e);
 }
 
-/* Checks a placeholder whose value the agent does not have. Pods without an
- * `app` label are common, and an index name is required, so the name shows that
- * the value is unknown rather than the record being dropped. */
 static void scenario_es_index_placeholder_is_unknown(void)
 {
     env e;
@@ -6754,9 +5756,6 @@ static void scenario_es_index_placeholder_is_unknown(void)
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* Nothing enriches anything here, so the workload labels are absent. Every
-     * record looks like this before the agent has received anything from the
-     * apiserver. */
     es_config(&e, port, "    index: \"logs-%{app}\"\n    batch_timeout: 100ms\n");
     env_start_config(&e);
 
@@ -6777,9 +5776,6 @@ static void scenario_es_index_placeholder_is_unknown(void)
     env_done(&e);
 }
 
-/* Checks an access log in ECS's own fields. These fields make Kibana show the
- * line as a request rather than as text, and they are the only place in the
- * document where values are not strings. */
 static void scenario_es_http_request(void)
 {
     env e;
@@ -6807,31 +5803,21 @@ static void scenario_es_http_request(void)
 
     CHECK(strstr(body, "\"http.request.method\":\"GET\"") != nullptr);
     CHECK(strstr(body, "\"url.original\":\"/healthz\"") != nullptr);
-    /* ECS writes the version without the scheme that an access log writes. */
     CHECK(strstr(body, "\"http.version\":\"1.1\"") != nullptr);
     CHECK(strstr(body, "\"user_agent.original\":\"curl/8.4.0\"") != nullptr);
     CHECK(strstr(body, "\"http.request.referrer\":\"http://example.test/\"") != nullptr);
-    /* The value is an address, so it can go in client.ip. */
     CHECK(strstr(body, "\"client.ip\":\"10.244.2.7\"") != nullptr);
 
-    /* Numbers, not the text of numbers. ECS types these fields, and a query for
-     * all 5xx statuses would miss a status stored as a string. */
     CHECK(strstr(body, "\"http.response.status_code\":503") != nullptr);
     CHECK(strstr(body, "\"http.request.body.bytes\":0") != nullptr);
     CHECK(strstr(body, "\"http.response.body.bytes\":1234") != nullptr);
-    /* ECS measures a duration in nanoseconds. The log line had milliseconds. */
     CHECK(strstr(body, "\"event.duration\":42000000") != nullptr);
 
-    /* Each field appears once. A field that became part of the request is not
-     * also an ordinary label. */
     CHECK(strstr(body, "\"labels.method\"") == nullptr);
     CHECK(strstr(body, "\"labels.user_agent\"") == nullptr);
     CHECK(strstr(body, "\"labels.duration_ms\"") == nullptr);
-    /* Unless label_fields names it, which also puts it at the top level. It
-     * still stays in the request fields. */
     CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
 
-    /* And the message is still the message. */
     CHECK(strstr(body, "\"message\":\"served\"") != nullptr);
 
     env_stop(&e);
@@ -6840,10 +5826,6 @@ static void scenario_es_http_request(void)
     env_done(&e);
 }
 
-/* Checks the request gate from the outside. Much ordinary logging has a
- * duration and a size. Without a method or a status it is not a request, and
- * inventing one would put plain text into fields that Kibana shows as a
- * request. */
 static void scenario_es_http_request_not_invented(void)
 {
     env e;
@@ -6868,7 +5850,6 @@ static void scenario_es_http_request_not_invented(void)
     CHECK(strstr(body, "\"http.") == nullptr);
     CHECK(strstr(body, "\"url.") == nullptr);
     CHECK(strstr(body, "\"event.duration\"") == nullptr);
-    /* They stay ordinary fields, as they were. */
     CHECK(strstr(body, "\"labels.duration\":\"1500\"") != nullptr);
     CHECK(strstr(body, "\"labels.bytes\":\"99\"") != nullptr);
 
@@ -6878,11 +5859,6 @@ static void scenario_es_http_request_not_invented(void)
     env_done(&e);
 }
 
-/* Checks client.ip and client.address. ECS types client.ip as an ip, and
- * Elasticsearch refuses the whole document when a field of that type does not
- * hold one. A value from a log line is often an address with a port, or a
- * hostname, so the sink checks it. A value that fails goes to client.address,
- * which ECS provides for exactly this case. */
 static void scenario_es_client_address(void)
 {
     env e;
@@ -6896,13 +5872,10 @@ static void scenario_es_client_address(void)
     es_config(&e, port, "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
     env_start_config(&e);
 
-    /* An address with a port, which is what a proxy often logs. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"a\",\"status\":\"200\",\"remote_addr\":\"10.0.0.1:53124\"}");
-    /* A name, which nginx logs when it is configured to resolve addresses. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"b\",\"status\":\"200\",\"remote_addr\":\"gateway.internal\"}");
-    /* And one that really is an address, in the harder of the two formats. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"c\",\"status\":\"200\",\"remote_addr\":\"2001:db8::1\"}");
 
@@ -6914,7 +5887,6 @@ static void scenario_es_client_address(void)
     CHECK(strstr(body, "\"client.address\":\"10.0.0.1:53124\"") != nullptr);
     CHECK(strstr(body, "\"client.address\":\"gateway.internal\"") != nullptr);
     CHECK(strstr(body, "\"client.ip\":\"2001:db8::1\"") != nullptr);
-    /* Neither of the first two is sent as an ip address. */
     CHECK(strstr(body, "\"client.ip\":\"10.0.0.1:53124\"") == nullptr);
     CHECK(strstr(body, "\"client.ip\":\"gateway.internal\"") == nullptr);
 
@@ -6924,14 +5896,6 @@ static void scenario_es_client_address(void)
     env_done(&e);
 }
 
-/* Checks that every flag a record has about itself arrives somewhere.
- *
- * Three of those flags describe work the agent did to produce the entry, and
- * they are the easiest to leave out because they are rare: a line cut at the
- * size cap, an entry rebuilt from CRI partial writes, and several physical
- * lines joined into one. The names match the Loki sink's, so a query reads
- * the same against either sink. The joined flag is a count, because people
- * ask "how many lines". */
 static void scenario_es_record_flags(void)
 {
     env e;
@@ -6946,8 +5910,6 @@ static void scenario_es_record_flags(void)
               "    index: logs-k8s\n"
               "    batch_entries: 3\n"
               "    batch_timeout: 30s\n");
-    /* A cap low enough for the line below to reach it, and a java rule so that
-     * the stack trace becomes one entry. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -6969,22 +5931,18 @@ static void scenario_es_record_flags(void)
                port);
     env_start_config(&e);
 
-    /* One: rebuilt from two CRI writes. 'P' means the line continues. */
     it_append_cri(log, TS, "stdout", "P", "the first half of a line ");
     it_append_cri(log, TS, "stdout", "F", "and the second");
 
-    /* Two: longer than the cap, so it arrives cut. */
     char big[2048];
     memset(big, 'x', sizeof(big) - 1);
     big[sizeof(big) - 1] = '\0';
     it_append_cri(log, TS, "stdout", "F", big);
 
-    /* Three: a stack trace, which is four physical lines and one event. */
     it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: boom");
     it_append_cri(log, TS, "stdout", "F", "\tat com.example.Service.handle(Service.java:42)");
     it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:7)");
     it_append_cri(log, TS, "stdout", "F", "Caused by: java.io.IOException: nope");
-    /* A line that is not part of the trace, which closes the group. */
     it_append_cri(log, TS, "stdout", "F", "after the trace");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 10000));
@@ -6994,14 +5952,10 @@ static void scenario_es_record_flags(void)
 
     CHECK(strstr(body, "\"log.reassembled\":\"true\"") != nullptr);
     CHECK(strstr(body, "\"log.truncated\":\"true\"") != nullptr);
-    /* A count, not a flag. */
     CHECK(strstr(body, "\"log.joined_lines\":\"4\"") != nullptr);
     CHECK(strstr(body, "\"labels.joined\"") == nullptr);
-    /* Not under labels, where a log line's own fields go. A name of ours in
-     * that space could collide with an application's name. */
     CHECK(strstr(body, "\"labels.truncated\"") == nullptr);
 
-    /* And the rebuilt entry really contains both halves. */
     CHECK(strstr(body, "the first half of a line and the second") != nullptr);
 
     env_stop(&e);
@@ -7010,14 +5964,6 @@ static void scenario_es_record_flags(void)
     env_done(&e);
 }
 
-/* Checks a log line whose JSON repeats a key, and one whose keys collide once
- * the dots in them are replaced.
- *
- * Both lift as two fields with the same name, and Elasticsearch refuses a
- * document with two fields of the same name: the whole document, not the
- * field. The first value is kept and the repeat is dropped. Every JSON reader
- * does that with an ambiguous object, and it is much better than losing the
- * line. */
 static void scenario_es_duplicate_keys(void)
 {
     env e;
@@ -7031,10 +5977,8 @@ static void scenario_es_duplicate_keys(void)
     es_config(&e, port, "    index: logs-k8s\n    batch_entries: 2\n    batch_timeout: 30s\n");
     env_start_config(&e);
 
-    /* The same key twice. The JSON parser keeps both. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"m\",\"dup\":\"first\",\"dup\":\"second\"}");
-    /* Two keys that differ only until a dot becomes an underscore. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"n\",\"a.b\":\"dotted\",\"a_b\":\"scored\"}");
 
@@ -7044,20 +5988,16 @@ static void scenario_es_duplicate_keys(void)
     size_t      n = it_stub_last_body(&stub, body, sizeof(body));
     CHECK(n > 0);
 
-    /* One of each, and it is the first. */
     CHECK(strstr(body, "\"labels.dup\":\"first\"") != nullptr);
     CHECK(strstr(body, "\"labels.dup\":\"second\"") == nullptr);
     CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != nullptr);
     CHECK(strstr(body, "\"labels.a_b\":\"scored\"") == nullptr);
 
-    /* Count what matters. The name must appear exactly once in the document,
-     * because the repeat is what Elasticsearch refused. */
     unsigned dups = 0;
     for (const char *p = body; (p = strstr(p, "\"labels.a_b\"")) != nullptr; p++)
         dups++;
     CHECK_U64(dups, 1);
 
-    /* Still two documents, both delivered. */
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
@@ -7068,12 +6008,6 @@ static void scenario_es_duplicate_keys(void)
     env_done(&e);
 }
 
-/* Checks where the loop's time went.
- *
- * The phases are sequential (one thread doing one thing at a time), so they
- * add up to the wall clock. That is the property worth checking. A phase that
- * counted twice, or one the loop never switched away from, would break it
- * long before anybody noticed an odd number on a dashboard. */
 static void scenario_phase_accounting(void)
 {
     env e;
@@ -7090,12 +6024,8 @@ static void scenario_phase_accounting(void)
     write_lines(log, 50, "something for every phase to do");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 50, 10000));
 
-    /* The phase counters are gauges sampled once a second, so the records
-     * arriving does not mean the gauges have been sampled yet. */
     CHECK(it_wait_metric(e.port, "logagent_phase_ms_total{phase=\"idle\"}", 1, 5000));
 
-    /* Every phase is exported, whether or not it did anything. A missing series
-     * and a zero are different answers, and only one of them is true. */
     static const char *const PHASES[] = { "idle",    "io",    "timers",   "work",
                                           "watcher", "read",  "sinks",    "metadata",
                                           "scan" };
@@ -7115,21 +6045,13 @@ static void scenario_phase_accounting(void)
             sinks = v;
     }
 
-    /* The sum is the wall clock, so it cannot exceed the agent's uptime, give
-     * or take the second at which the gauges are sampled. */
     unsigned long long uptime = 0;
     CHECK(it_metric(e.port, "logagent_uptime_seconds", &uptime));
     CHECK(total <= (uptime + 2) * 1000);
 
-    /* An agent with fifty lines to send spends nearly all its time waiting.
-     * That number shows that the budget is not being spent. */
     CHECK(idle > 0);
     CHECK(idle * 2 > total);
 
-    /* The two phases that did the work are a small part of the wall clock,
-     * which is the point. The check is not "greater than zero", because the
-     * gauges count whole milliseconds and fifty lines do not take one, so both
-     * can be zero here. The loop above shows that they exist at all. */
     CHECK(watcher + sinks < idle);
 
     env_stop(&e);
@@ -7138,12 +6060,6 @@ static void scenario_phase_accounting(void)
     env_done(&e);
 }
 
-/* Checks that time the process did not run is counted as a stall. Both loop
- * counters exist from the first scrape, so that a rate can start from them.
- * When the process is stopped for two and a half seconds, the loop finds a gap
- * that its wait does not explain, and counts it. The test does not require
- * either counter to be zero before, because a runner with no CPU to spare is a
- * real stall too. */
 static void scenario_loop_stall_is_counted(void)
 {
     env e;
@@ -7170,9 +6086,6 @@ static void scenario_loop_stall_is_counted(void)
     env_done(&e);
 }
 
-/* Reads nr_periods of this process's cgroup, which also contains the agent it
- * starts. Returns false where cgroup v2's cpu.stat cannot be read or has no
- * such line. */
 static bool cgroup_cpu_periods(unsigned long long *periods)
 {
     FILE *f = fopen("/sys/fs/cgroup/cpu.stat", "re");
@@ -7187,11 +6100,6 @@ static bool cgroup_cpu_periods(unsigned long long *periods)
     return found;
 }
 
-/* Checks a node whose workloads' series fill the registry. The agent reports
- * the missing series for as long as they are missing. The number is still there
- * at a second look, with nothing more refused in between. The workloads do not
- * take the registry's last places. A sink that a reload adds then gets its
- * series when it starts, and counts what it receives. */
 static void scenario_a_full_registry_is_said_and_leaves_room_for_a_new_sink(void)
 {
     enum { WORKLOADS = 280 };
@@ -7246,8 +6154,6 @@ static void scenario_a_full_registry_is_said_and_leaves_room_for_a_new_sink(void
     CHECK_U64(l.count, 3);
     it_free_lines(&l);
 
-    /* Still missing. Nothing has left the node, so no series were freed, and
-     * nothing was refused again. */
     CHECK_U64(metric_now(e.port, "logagent_metrics_series_refused"), missing);
 
     env_stop(&e);
@@ -7256,13 +6162,6 @@ static void scenario_a_full_registry_is_said_and_leaves_room_for_a_new_sink(void
     env_done(&e);
 }
 
-/* Checks that the agent's metrics about itself exist from its first scrape and
- * are true: the loop's turns increase as it works, a process that waited gave
- * up the CPU voluntarily and one that ran touched memory, the CPU limit's
- * periods are the cgroup's own, the registry holds the series it shows and
- * refused none, the positions were written and are not behind, the files are
- * watched, and one connection to the server was opened for all the lines. When
- * nothing listens there any more, the attempts fail and the agent logs them. */
 static void scenario_the_agent_says_how_it_runs(void)
 {
     env e;
@@ -7271,8 +6170,6 @@ static void scenario_the_agent_says_how_it_runs(void)
     it_stub stub;
     int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
-    /* The stub keeps a connection open, so that one connection carries however
-     * many requests the lines cause. */
     it_stub_keep_conns(&stub, 60000, false);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -7281,9 +6178,6 @@ static void scenario_the_agent_says_how_it_runs(void)
     bool               limited        = cgroup_cpu_periods(&periods_before);
     env_start_config(&e);
 
-    /* What a start logs at `warn` or above comes from the build and the kernel
-     * (a sanitizer build, a kernel without Landlock), and it is there before
-     * any line is read. */
     static const char  WARNED[] = "logagent_log_messages_total{level=\"warn\"}";
     static const char  ERRED[]  = "logagent_log_messages_total{level=\"error\"}";
     unsigned long long said     = metric_now(e.port, WARNED) + metric_now(e.port, ERRED);
@@ -7310,13 +6204,10 @@ static void scenario_the_agent_says_how_it_runs(void)
     else
         CHECK_U64(periods, 0);
 
-    /* Every series in the scrape is held in the registry. */
     CHECK(metric_now(e.port, "logagent_metrics_series") > 50);
     CHECK(it_metric(e.port, "logagent_metrics_series_refused_total", &v));
     CHECK_U64(v, 0);
 
-    /* The pods directory, the pod's directory, the container's directory and
-     * the file. */
     CHECK_U64(metric_now(e.port, "logagent_inotify_watches"), 4);
     CHECK(it_metric(e.port, "logagent_inotify_overflows_total", &v));
     CHECK_U64(v, 0);
@@ -7327,7 +6218,6 @@ static void scenario_the_agent_says_how_it_runs(void)
     CHECK(it_metric(e.port, "logagent_checkpoint_stale_seconds", &v));
     CHECK_U64(v, 0);
 
-    /* One kept connection for however many requests the lines caused. */
     char opened[128], failed[128], connect[128], tls[128];
     snprintf(opened, sizeof(opened),
              "logagent_connections_total{peer=\"127.0.0.1:%d\",result=\"opened\"}", port);
@@ -7341,10 +6231,8 @@ static void scenario_the_agent_says_how_it_runs(void)
     CHECK(it_metric(e.port, failed, &v));
     CHECK_U64(v, 0);
     CHECK(it_metric(e.port, connect, &v));
-    CHECK(!it_metric(e.port, tls, &v)); /* plain TCP: no handshake to time */
+    CHECK(!it_metric(e.port, tls, &v));
 
-    /* Each of the three bounds has its series from the start. No request to a
-     * stub on this machine took ten seconds, however loaded the machine is. */
     static const char *const OVER[] = { "100ms", "1s", "10s" };
     for (size_t i = 0; i < _Countof(OVER); i++) {
         char slow[128];
@@ -7356,9 +6244,6 @@ static void scenario_the_agent_says_how_it_runs(void)
             CHECK_U64(v, 0);
     }
 
-    /* Every level is there. The agent runs at `warn` here, so nothing below it
-     * is logged or counted, and delivering five lines to a server that accepts
-     * them is nothing to warn about. */
     static const char *const LEVELS[] = { "error", "warn", "info", "debug" };
     for (size_t i = 0; i < _Countof(LEVELS); i++) {
         char level[96];
@@ -7370,7 +6255,6 @@ static void scenario_the_agent_says_how_it_runs(void)
     }
     CHECK_U64(metric_now(e.port, WARNED) + metric_now(e.port, ERRED), said);
 
-    /* The server goes away. Each attempt to reach it fails and is logged. */
     it_stub_stop(&stub);
     write_lines(log, 1, "and nobody is listening");
     CHECK(it_wait_metric(e.port, failed, 1, 8000));
@@ -7382,11 +6266,6 @@ static void scenario_the_agent_says_how_it_runs(void)
     env_done(&e);
 }
 
-/* Checks that the active configuration is identified by a number. Another file
- * gives another number. A refused file keeps the number of the configuration
- * that is still active. The first file again gives the first number again,
- * which makes two agents with the same file report the same number. An agent
- * with no control plane has no documents and reports zero for them. */
 static void scenario_the_configuration_in_force_is_a_number(void)
 {
     static const char FILE_HASH[] = "logagent_config_hash{document=\"file\"}";
@@ -7420,8 +6299,6 @@ static void scenario_the_configuration_in_force_is_a_number(void)
     unsigned long long second = metric_now(e.port, FILE_HASH);
     CHECK(second != 0 && second != first);
 
-    /* This is not a configuration. It is refused and logged as an error, and
-     * the number is still the second file's. */
     unsigned long long errors = metric_now(e.port, "logagent_log_messages_total{level=\"error\"}");
     env_config(&e, "sinks: [ this is not a configuration\n");
     it_signal(&e.proc, SIGHUP);
@@ -7438,15 +6315,8 @@ static void scenario_the_configuration_in_force_is_a_number(void)
     env_done(&e);
 }
 
-/* Checks that each failed attempt is counted under the error kind that tells
- * the operator what to do about it, and under no other kind. Each case is a
- * Loki sink whose destination fails in one way. The series of every kind exist
- * at zero before anything is sent, so that a rate has a starting point. Then
- * only the series of the expected kind grows. */
 typedef struct {
-    /* The stub's response status, or ERROR_KIND_NO_STUB if nothing listens. */
     int         stub;
-    /* The sink URL up to the port, and extra sink settings. */
     const char *at;
     const char *extra;
     const char *kind;
@@ -7458,9 +6328,6 @@ static const char *const ERROR_KINDS[] = { "resolve", "connect",   "tls",    "ti
                                            "connection", "auth",   "throttled", "server",
                                            "rejected", "answer",   "local" };
 
-/* Returns the sum of the sink's error series of every kind except `kind` in one
- * scrape, or -1 if the scrape fails. Stores the value for `kind` in
- * `*of_kind`. */
 static long long errors_of_other_kinds(int port, const char *sink, const char *kind,
                                        unsigned long long *of_kind)
 {
@@ -7540,8 +6407,6 @@ static void error_kind_is_counted(const error_kind_case *c)
     if (!counted || others != 0)
         show_agent_log(&e);
 
-    /* Failed attempts that were sent are also counted as requests that ended.
-     * Attempts that were never sent are not. */
     unsigned long long requests = 0;
     CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
     CHECK(requests >= 1);
@@ -7566,8 +6431,6 @@ static void error_kind_is_counted(const error_kind_case *c)
 ERROR_KIND_CASE(scenario_error_kind_resolve, ERROR_KIND_NO_STUB, "http://no-such-host.invalid",
                 "", "resolve")
 ERROR_KIND_CASE(scenario_error_kind_connect, ERROR_KIND_NO_STUB, HERE, "", "connect")
-/* The stub does not speak TLS and does not respond to a ClientHello. The
- * handshake runs until the request timeout, which counts as a TLS failure. */
 ERROR_KIND_CASE(scenario_error_kind_tls, 204, "https://127.0.0.1",
                 "    insecure: true\n    timeout: 500ms\n", "tls")
 ERROR_KIND_CASE(scenario_error_kind_timeout, IT_STUB_HANG, HERE, "    timeout: 300ms\n",
@@ -7579,9 +6442,6 @@ ERROR_KIND_CASE(scenario_error_kind_server, 503, HERE, "", "server")
 ERROR_KIND_CASE(scenario_error_kind_rejected, 400, HERE, "", "rejected")
 #undef HERE
 
-/* Checks the request time metrics. The destination's response time is the total
- * request time divided by the number of requests. Here there are three pushes,
- * and the stub responds to each one after 300 ms. */
 static void scenario_request_time_is_counted(void)
 {
     env e;
@@ -7606,8 +6466,6 @@ static void scenario_request_time_is_counted(void)
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2 * sent, 10000));
     }
 
-    /* A request is counted when it ends. So once the records of the third push
-     * are counted as sent, its request and its time are counted too. */
     CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
     CHECK(it_metric(e.port, "logagent_sink_request_ms_total{sink=\"loki\"}", &ms));
     CHECK_U64(requests, 3);
@@ -7620,15 +6478,6 @@ static void scenario_request_time_is_counted(void)
     env_done(&e);
 }
 
-/* Checks that the sink keeps sending its credential when the credential file
- * cannot be read.
- *
- * The file is a Secret, and Kubernetes updates a Secret by swapping the
- * `..data` symlink under it. A read during the swap can fail for a moment
- * through no one's fault. The sink re-reads the file after every rejection. If
- * it treated a failed read as "no credential", one badly timed read would make
- * the sink send no Authorization header at all, and the next request would then
- * surely be rejected. */
 static void scenario_es_credential_survives_an_unreadable_file(void)
 {
     env e;
@@ -7663,26 +6512,20 @@ static void scenario_es_credential_survives_an_unreadable_file(void)
     CHECK(it_stub_last_header(&stub, "Authorization", seen, sizeof(seen)));
     CHECK_STR(seen, AUTH);
 
-    /* Remove the file and make the server reject requests. The rejection makes
-     * the sink re-read the file. */
     CHECK(unlink(pwfile) == 0);
     it_stub_respond(&stub, 401);
     write_lines(log, 1, "while the secret is being swapped");
 
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 15000));
 
-    /* The sink still sends the credential it had, not an empty one. */
     seen[0] = '\0';
     CHECK(it_stub_last_header(&stub, "Authorization", seen, sizeof(seen)));
     CHECK_STR(seen, AUTH);
 
-    /* No records were dropped because of it. */
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
-    /* The swap finishes. The sink was never in a state it could not recover
-     * from. */
     f = fopen(pwfile, "w");
     CHECK(f != nullptr);
     if (f) {
@@ -7698,32 +6541,11 @@ static void scenario_es_credential_survives_an_unreadable_file(void)
     env_done(&e);
 }
 
-/* --------------------------------------------- elasticsearch, unreachable -- */
-
-/* The scenarios below test one thing in nine ways: what happens to a node's
- * logs while Elasticsearch is unreachable.
- *
- * The agent always behaves the same way, and this is why the retry loop has no
- * attempt limit. Failed batches are kept and sent again forever. The sink's
- * queue fills, the pipeline starts refusing records, and the tailer stops
- * reading. The kubelet's own log files then act as the buffer. They are already
- * size-limited and rotated, and they do not use the agent's memory. Nothing is
- * dropped, nothing grows without bound, and the checkpoint does not move past a
- * record that no server has acknowledged. So a restart during an outage sends
- * those records again instead of skipping them.
- *
- * So every case here checks the same two numbers, regardless of what it does
- * to the server: dropped stays zero, and everything arrives once the server
- * is back. */
-
-/* Nothing listens at all. The address is right but there is no server, as with
- * an Elasticsearch that is not deployed yet, or a Service with no endpoints. */
 static void scenario_es_connection_refused(void)
 {
     env e;
     env_init(&e);
 
-    /* A port from this case's range that nothing is bound to. */
     int port = next_port();
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -7740,14 +6562,11 @@ static void scenario_es_connection_refused(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
-    /* The agent is otherwise healthy. A sink that cannot reach its server is no
-     * reason to fail a health check, because the records are safe. */
     int   status = 0;
     char *resp   = it_http_raw(e.port, "GET /healthz\n\n", 14, &status);
     CHECK_U64(status, 200);
     free(resp);
 
-    /* Start the server. */
     it_stub stub;
     es_stub_start(&stub, port, &e, 200);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 20000));
@@ -7760,10 +6579,6 @@ static void scenario_es_connection_refused(void)
     env_done(&e);
 }
 
-/* The server accepts a connection and closes it without a response. This
- * happens when a node is evicted during a request, or when something on the
- * network path drops the connection. The request never got a result, so the
- * agent can safely send it again. */
 static void scenario_es_connection_reset(void)
 {
     env e;
@@ -7796,10 +6611,6 @@ static void scenario_es_connection_reset(void)
     env_done(&e);
 }
 
-/* The server accepts the request and never responds. This is an overloaded
- * cluster with a full write queue, the failure that looks least like one. The
- * agent must give up on its own, or the sink stops forever on a socket that no
- * one will ever write to. */
 static void scenario_es_request_timeout(void)
 {
     env e;
@@ -7815,14 +6626,9 @@ static void scenario_es_request_timeout(void)
 
     write_lines(log, 2, "into the void");
 
-    /* The stub holds the connection and never responds. It is a single forked
-     * child, so it does not accept a second connection either. So the proof
-     * that the agent gave up on its own is the retry counter going up, not a
-     * second request arriving. */
     CHECK(it_stub_wait_requests(&stub, 1, 10000));
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
 
-    /* The agent gave up on the request, but not on the records. */
     unsigned long long dropped = 0, sent = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
@@ -7835,16 +6641,12 @@ static void scenario_es_request_timeout(void)
     env_done(&e);
 }
 
-/* The host name does not resolve. The name comes from a ConfigMap, so this is a
- * typo or a Service that does not exist yet. It must be handled like every
- * other outage, and no records may be dropped because of it. */
 static void scenario_es_unresolvable_host(void)
 {
     env e;
     env_init(&e);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* The .invalid domain is reserved so that it never resolves. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -7862,11 +6664,6 @@ static void scenario_es_unresolvable_host(void)
 
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
 
-    /* The attempts that follow within the cache window do not query the
-     * resolver again, because the agent caches the failed lookup. When the
-     * resolver is down, a lookup blocks the whole agent until it times out.
-     * With the cache, such a resolver costs one stall per window instead of one
-     * per reconnect. */
     CHECK(it_wait_metric(e.port, "logagent_dns_lookups_total{result=\"negative\"}", 1, 10000));
 
     unsigned long long dropped = 0, sent = 0;
@@ -7880,9 +6677,6 @@ static void scenario_es_unresolvable_host(void)
     env_done(&e);
 }
 
-/* Elasticsearch restarts under a working sink. Some documents are delivered,
- * then the server goes away completely, and then a different process listens on
- * the same address. Everything written during the gap arrives afterwards. */
 static void scenario_es_server_restarts(void)
 {
     env e;
@@ -7899,8 +6693,6 @@ static void scenario_es_server_restarts(void)
     write_lines(log, 2, "before the restart");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
 
-    /* Stop the server. Killing the stub resets any connection the sink held,
-     * which is how a rolling restart looks from the agent's side. */
     it_stub_stop(&stub);
     write_lines(log, 3, "during the outage");
 
@@ -7921,10 +6713,6 @@ static void scenario_es_server_restarts(void)
     env_done(&e);
 }
 
-/* An outage under load. Three hundred lines are written while the server never
- * responds. The queue fills, the pipeline refuses records, the tailer stops,
- * and the memory in use stays bounded by the queue size, not by how much was
- * written. Then the server comes back and all three hundred lines arrive. */
 static void scenario_es_backpressure(void)
 {
     env e;
@@ -7943,8 +6731,6 @@ static void scenario_es_backpressure(void)
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* The queue is bounded, so the records in memory are bounded too. They are
-     * far fewer than the lines written, however many lines wait on disk. */
     unsigned long long live = 0, dropped = 0;
     CHECK(it_metric(e.port, "logagent_records_live", &live));
     CHECK(live <= 64);
@@ -7965,13 +6751,6 @@ static void scenario_es_backpressure(void)
     env_done(&e);
 }
 
-/* Checks the case the whole design is for: the agent restarts during an outage.
- *
- * Two documents are delivered first, so that there is a real checkpoint that
- * could be wrong. Then the server goes away, three more lines are written that
- * no server acknowledges, and the agent is stopped. The checkpoint must not
- * have moved past those lines. start_position is `end`, so if the checkpoint
- * had moved, the three lines would be lost for good, not only late. */
 static void scenario_es_restart_during_an_outage(void)
 {
     env e;
@@ -8005,26 +6784,18 @@ static void scenario_es_restart_during_an_outage(void)
     it_append_cri(log, TS, "stdout", "F", "stranded three");
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
 
-    /* A clean stop while a batch is still pending. The drain gives up on the
-     * batch, and the agent writes the position at the end of the acknowledged
-     * records, not one byte further. */
     env_stop(&e);
 
     it_stub stub2;
     es_stub_start(&stub2, port, &e, 200);
     env_start_config(&e);
 
-    /* This is a new process, so the counter starts at zero. Three means exactly
-     * the three stranded lines. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub2, body, sizeof(body)) > 0);
     CHECK(strstr(body, "stranded") != nullptr);
 
-    /* The two lines acknowledged before the outage are not sent again. A clean
-     * shutdown saves exact positions. A crash only has to make sure that
-     * nothing is lost. */
     it_sleep_ms(500);
     unsigned long long sent = 0, dropped = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
@@ -8038,15 +6809,12 @@ static void scenario_es_restart_during_an_outage(void)
     env_done(&e);
 }
 
-/* Checks that an unreachable Elasticsearch does not stop the other sink. The
- * sinks have separate queues and separate ticks. Only a queue that fills up
- * causes backpressure, and this test stays below that. */
 static void scenario_es_outage_does_not_stall_another_sink(void)
 {
     env e;
     env_init(&e);
 
-    int   dead = next_port(); /* nothing ever listens here */
+    int   dead = next_port();
     char *log  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
     env_config(&e,
@@ -8067,7 +6835,6 @@ static void scenario_es_outage_does_not_stall_another_sink(void)
 
     write_lines(log, 20, "this still gets written down");
 
-    /* The file sink delivers everything while the network sink is stuck. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 20, 10000));
 
     unsigned long long sent = 0, dropped = 0;
@@ -8081,13 +6848,6 @@ static void scenario_es_outage_does_not_stall_another_sink(void)
     env_done(&e);
 }
 
-/* Checks that the sink picks up a corrected credential.
- *
- * A 401 is not treated as permanent here, because the usual cause is a rotated
- * Secret. The sink re-reads the file on every rejection, not only once, so it
- * picks up the fix without a rollout. If the sink re-read the file once and
- * then waited for a success, it would never see the fix, because no request
- * succeeds. */
 static void scenario_es_credential_is_reread(void)
 {
     env e;
@@ -8119,12 +6879,8 @@ static void scenario_es_credential_is_reread(void)
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 15000));
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
-    /* A 401 does not drop the batch. */
     CHECK_U64(dropped, 0);
 
-    /* Rotate the Secret, and keep rejecting. The sink reloads the file when a
-     * rejection arrives, so the corrected value is sent on the attempt after
-     * the next 401, not on the next attempt. */
     f = fopen(pwfile, "w");
     CHECK(f != nullptr);
     if (f) {
@@ -8132,9 +6888,6 @@ static void scenario_es_credential_is_reread(void)
         fclose(f);
     }
 
-    /* base64("elastic:s3cr3t"). The test polls the header instead of counting
-     * retries, because it checks that the new value reaches the server at all.
-     * Which attempt carries it depends on the backoff. */
     static const char *const ROTATED = "Basic ZWxhc3RpYzpzM2NyM3Q=";
     char                     auth[256] = "";
     bool                     in_use    = false;
@@ -8147,8 +6900,6 @@ static void scenario_es_credential_is_reread(void)
     }
     CHECK(in_use);
 
-    /* With the right credential the batch goes through, and the agent was never
-     * restarted. */
     it_stub_respond(&stub, 200);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 30000));
     CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
@@ -8160,10 +6911,6 @@ static void scenario_es_credential_is_reread(void)
     env_done(&e);
 }
 
-/* The server rejects the request based on its headers alone, as a proxy in
- * front of Elasticsearch does when a request is larger than it allows. That is
- * a property of the request and will be true on the next attempt too. So the
- * batch is dropped and counted, not retried forever. */
 static void scenario_es_early_rejection(void)
 {
     env e;
@@ -8191,12 +6938,6 @@ static void scenario_es_early_rejection(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------ cloud logging -- */
-
-/* Two stubs: one acts as the GCE metadata server, the other as
- * logging.googleapis.com. Together they cover everything that the sink would
- * otherwise need a real Google project for. Unlike a real project, they can be
- * made to fail on demand, which is the more important part. */
 typedef struct {
     it_stub meta;
     it_stub api;
@@ -8247,10 +6988,6 @@ static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
     gcp_config_batch(e, g, "    batch_timeout: 100ms\n", extra);
 }
 
-/* Checks the full shape of one write, including the identity that Cloud Logging
- * needs. The request carries the identity that its entries share, and an entry
- * carries its own identity only where it differs. Here there is one container,
- * so the request carries all of it. */
 static void scenario_gcp_delivers(void)
 {
     env e;
@@ -8266,18 +7003,14 @@ static void scenario_gcp_delivers(void)
     write_lines(log, 4, "hello from the cloud logging sink");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
-    /* The requests that carried the entries are counted as ended. */
     CHECK(metric_now(e.port, "logagent_sink_requests_total{sink=\"gcp\"}") >= 1);
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Checks the request envelope. */
     CHECK(strstr(body, "\"partialSuccess\":true") != nullptr);
     CHECK(strstr(body, "\"entries\":[") != nullptr);
 
-    /* Identity: the project comes from the metadata server, and the rest of the
-     * resource comes from the log file's path. */
     CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stdout\"") != nullptr);
     CHECK(strstr(body, "\"type\":\"k8s_container\"") != nullptr);
     CHECK(strstr(body, "\"project_id\":\"it-project\"") != nullptr);
@@ -8290,16 +7023,12 @@ static void scenario_gcp_delivers(void)
     CHECK(strstr(body, "\"insertId\":") != nullptr);
     CHECK(strstr(body, "\"textPayload\":\"hello from the cloud logging sink\"") != nullptr);
 
-    /* The insertId starts with the node name and the file's inode in hex. This
-     * is how a line that is sent again is recognized. */
     struct stat st;
     CHECK(stat(log, &st) == 0);
     char id_head[96];
     snprintf(id_head, sizeof(id_head), "\"insertId\":\"it-node-%llx-", (unsigned long long)st.st_ino);
     CHECK(strstr(body, id_head) != nullptr);
 
-    /* The sink asked for a token exactly once. It fetches the metadata and the
-     * credential once, not once per batch. */
     CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
 
     unsigned long long dropped = 0;
@@ -8312,12 +7041,6 @@ static void scenario_gcp_delivers(void)
     env_done(&e);
 }
 
-/* Checks that an access log line is sent as a request. The fields that the
- * parsers extract become Cloud Logging's own httpRequest, which the log viewer
- * displays and which can be queried as `httpRequest.status`. Mapped fields are
- * moved out of the payload so that they do not appear twice. Nothing is lost,
- * because the raw line is still the message. Fields that do not map stay in the
- * payload. */
 static void scenario_gcp_http_request(void)
 {
     env e;
@@ -8341,33 +7064,23 @@ static void scenario_gcp_http_request(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* The request, in Cloud Logging's httpRequest format. */
     CHECK(strstr(body, "\"httpRequest\":{") != nullptr);
     CHECK(strstr(body, "\"requestMethod\":\"GET\"") != nullptr);
     CHECK(strstr(body, "\"requestUrl\":\"/boom\"") != nullptr);
     CHECK(strstr(body, "\"protocol\":\"HTTP/1.1\"") != nullptr);
     CHECK(strstr(body, "\"userAgent\":\"curl/8.14.1\"") != nullptr);
-    /* Status is an int32, so it is a bare number. */
     CHECK(strstr(body, "\"status\":503") != nullptr);
-    /* Sizes are int64, which proto3 JSON writes as strings. */
     CHECK(strstr(body, "\"requestSize\":\"12\"") != nullptr);
     CHECK(strstr(body, "\"responseSize\":\"34\"") != nullptr);
-    /* Envoy's duration in milliseconds, converted to the Duration format that
-     * the API expects. */
     CHECK(strstr(body, "\"latency\":\"0.147s\"") != nullptr);
 
-    /* Mapped fields are removed from the payload. Fields with no place in
-     * httpRequest stay, and the message is still the whole line. */
     CHECK(strstr(body, "\"response_code\"") == nullptr);
     CHECK(strstr(body, "\"user_agent\"") == nullptr);
     CHECK(strstr(body, "\"response_flags\":\"UF\"") != nullptr);
     CHECK(strstr(body, "\"message\":\"[2026-08-22T13:21:06.564Z] ") != nullptr);
 
-    /* The node, under the label name that a managed cluster uses for it. */
     CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != nullptr);
 
-    /* A 5xx access log line is an error. That goes into the severity, not the
-     * payload. */
     CHECK(strstr(body, "\"severity\":\"ERROR\"") != nullptr);
 
     env_stop(&e);
@@ -8376,11 +7089,6 @@ static void scenario_gcp_http_request(void)
     env_done(&e);
 }
 
-/* Checks label_fields, which moves an extracted field into the entry's labels.
- * Cloud Logging indexes labels but not jsonPayload. A field can be both a label
- * and part of httpRequest, because indexing response_code and setting
- * httpRequest.status serve different purposes. Either way, the field is removed
- * from the payload so that it does not appear a third time. */
 static void scenario_gcp_label_fields(void)
 {
     env e;
@@ -8402,19 +7110,13 @@ static void scenario_gcp_label_fields(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* The fields are indexed as labels, next to the labels that come from the
-     * file. */
     CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
     CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
     CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != nullptr);
 
-    /* The field still sets the request's status, as a number, and the severity
-     * that follows from it. */
     CHECK(strstr(body, "\"status\":503") != nullptr);
     CHECK(strstr(body, "\"severity\":\"ERROR\"") != nullptr);
 
-    /* Fields not listed in label_fields stay ordinary payload fields, and the
-     * promoted fields are not repeated there. */
     CHECK(strstr(body, "\"note\":\"kept\"") != nullptr);
     CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"served\"") != nullptr);
 
@@ -8424,11 +7126,6 @@ static void scenario_gcp_label_fields(void)
     env_done(&e);
 }
 
-/* Checks that a value that is clearly a number is sent as a number, so that a
- * filter can compare it instead of matching its text. The rules are
- * intentionally narrow. The cases that stay strings are the point of the test:
- * an identifier with a leading zero, a value too long to survive conversion to
- * a double, and any value with a unit. */
 static void scenario_gcp_numeric_payload_fields(void)
 {
     env e;
@@ -8453,7 +7150,6 @@ static void scenario_gcp_numeric_payload_fields(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* These are numbers, so a filter can compare them. */
     CHECK(strstr(body, "\"code\":503") != nullptr);
     CHECK(strstr(body, "\"took\":31.25") != nullptr);
     CHECK(strstr(body, "\"below\":-2") != nullptr);
@@ -8461,26 +7157,16 @@ static void scenario_gcp_numeric_payload_fields(void)
     CHECK(strstr(body, "\"ok\":true") != nullptr);
     CHECK(strstr(body, "\"off\":false") != nullptr);
 
-    /* By default a null is not extracted at all. parse.json.lift_nulls is off,
-     * because a null field costs as much to carry as a field with a value. So
-     * the key is absent, not null and not "null". */
     CHECK(strstr(body, "\"absent\"") == nullptr);
 
-    /* A string that spells "null" stays a string, because the decision is made
-     * at extraction, where the type is still known. */
     CHECK(strstr(body, "\"spelled\":\"null\"") != nullptr);
 
-    /* These stay strings, each for its own reason: a leading zero means an
-     * identifier, twenty digits do not fit in a double, and a value with a unit
-     * is not a number. */
     CHECK(strstr(body, "\"order\":\"007\"") != nullptr);
     CHECK(strstr(body, "\"trace\":\"12345678901234567890\"") != nullptr);
     CHECK(strstr(body, "\"dur\":\"31.2ms\"") != nullptr);
     CHECK(strstr(body, "\"sci\":\"1e5\"") != nullptr);
     CHECK(strstr(body, "\"ver\":\"1.2.3\"") != nullptr);
 
-    /* The server accepted the request. A hand-built JSON number can be wrong in
-     * ways that none of the checks above would notice. */
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
     CHECK_U64(dropped, 0);
@@ -8491,19 +7177,6 @@ static void scenario_gcp_numeric_payload_fields(void)
     env_done(&e);
 }
 
-/* Checks two keys whose bytes differ but whose names become the same once
- * written.
- *
- * A byte that is not valid UTF-8 is written as U+FFFD on both transports. So
- * "caf\xE9" and "caf\xE8" (Latin-1 where UTF-8 was expected, or plain garbage)
- * are two fields to the lifter but one name in the payload. The API responds to
- * such a repeated map key with a 400 for the whole request, so one such line
- * would fail every entry in its batch. The agent keeps the first field, as it
- * does everywhere else.
- *
- * The pairs cover every length that the scan for such a byte handles
- * differently: under four bytes, four to seven, and eight or more with the bad
- * byte in the first word, in a later word and in the last word. */
 static void scenario_gcp_payload_keys_that_sanitise_alike(void)
 {
     env e;
@@ -8528,8 +7201,6 @@ static void scenario_gcp_payload_keys_that_sanitise_alike(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* The key appears once, whichever bytes the line used for it, and it is the
-     * first one. */
     CHECK_U64(count_substr(body, "\"caf\xEF\xBF\xBD\":"), 1);
     CHECK(strstr(body, "\"caf\xEF\xBF\xBD\":1") != nullptr);
     CHECK(strstr(body, "\"keep\":\"x\"") != nullptr);
@@ -8557,17 +7228,6 @@ static void scenario_gcp_payload_keys_that_sanitise_alike(void)
     env_done(&e);
 }
 
-/* Checks a line that has the same key twice.
- *
- * A logged command line is the usual case: `--source=a --source=b` is two valid
- * logfmt pairs with one key. Cloud Logging expects the payload as a protobuf
- * Struct, whose fields are a map. Its parser rejects a repeated key with 400
- * "Repeated map key". That fails the whole request, not only the entry that
- * caused it, and permanently, because a 400 is not retried. So one such line
- * would lose a whole batch.
- *
- * The first field wins, which is the rule the JSON lifter uses too. This test
- * checks that the text parser uses the same rule. */
 static void scenario_gcp_duplicate_payload_keys(void)
 {
     env e;
@@ -8577,10 +7237,6 @@ static void scenario_gcp_duplicate_payload_keys(void)
     gcp_stubs_start(&g, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* This test writes its own configuration instead of using gcp_config,
-     * because it needs a parse section, which gcp_config cannot add. The text
-     * parser is off by default, and logfmt is the format that produces the
-     * repeated key. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -8606,17 +7262,13 @@ static void scenario_gcp_duplicate_payload_keys(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Each key appears once, whatever the line contained. The API rejects a
-     * repeated key in a Struct, so this is the main check of the test. */
     CHECK_U64(count_substr(body, "\"--source\":"), 1);
     CHECK_U64(count_substr(body, "\"trip\":"), 1);
 
-    /* The first value is kept. */
     CHECK(strstr(body, "\"--source\":\"a\"") != nullptr);
     CHECK(strstr(body, "\"--source\":\"b\"") == nullptr);
     CHECK(strstr(body, "\"trip\":1") != nullptr);
 
-    /* The key that was not repeated is unchanged. */
     CHECK(strstr(body, "\"keep\":\"x\"") != nullptr);
 
     unsigned long long dropped = 0;
@@ -8629,20 +7281,6 @@ static void scenario_gcp_duplicate_payload_keys(void)
     env_done(&e);
 }
 
-/* Checks parse.json.lift_nulls when it is on.
- *
- * When it is off (the default, checked in "sends numbers as numbers" above), a
- * null is never extracted. So no sink sees a null, and the nulls that make up
- * about half of an Envoy access log's bytes are not carried at all. When it is
- * on, a null is extracted as the four characters "null", and each sink
- * represents it as well as it can. A Struct can hold a real null, so Cloud
- * Logging gets one.
- *
- * The flag is passed to the sink instead of being worked out there again,
- * because only the extraction step knows whether a value was a null or a string
- * that spells "null". With the flag off, those four bytes can only be a string.
- * That is why the `spelled` field below stays quoted both in the default case
- * and in this one. */
 static void scenario_gcp_lift_nulls(void)
 {
     env e;
@@ -8677,7 +7315,6 @@ static void scenario_gcp_lift_nulls(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* The key is present, and its value is a null, not the text "null". */
     CHECK(strstr(body, "\"absent\":null") != nullptr);
     CHECK(strstr(body, "\"absent\":\"null\"") == nullptr);
     CHECK(strstr(body, "\"kept\":\"x\"") != nullptr);
@@ -8692,9 +7329,6 @@ static void scenario_gcp_lift_nulls(void)
     env_done(&e);
 }
 
-/* Checks that a promoted label is a string even when it looks like a number.
- * Cloud Logging's labels are a map of strings, and a bare number there makes
- * the entry malformed. */
 static void scenario_gcp_labels_stay_strings(void)
 {
     env e;
@@ -8714,9 +7348,9 @@ static void scenario_gcp_labels_stay_strings(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"code\":\"503\"") != nullptr);  /* the label, quoted */
-    CHECK(strstr(body, "\"code\":503") == nullptr);      /* and nowhere bare */
-    CHECK(strstr(body, "\"other\":7") != nullptr);       /* the payload, bare */
+    CHECK(strstr(body, "\"code\":\"503\"") != nullptr);
+    CHECK(strstr(body, "\"code\":503") == nullptr);
+    CHECK(strstr(body, "\"other\":7") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -8724,11 +7358,6 @@ static void scenario_gcp_labels_stay_strings(void)
     env_done(&e);
 }
 
-/* Checks how severities map to Cloud Logging. The severity is the one the
- * record has, but Cloud Logging's names differ from the agent's. It has no
- * TRACE, so a trace line gets the lowest severity it does have. A record
- * without a level gets no severity. Cloud Logging reads a missing severity as
- * DEFAULT, which is correct, while INFO would be made up. */
 static void scenario_gcp_severity_vocabulary(void)
 {
     env e;
@@ -8749,11 +7378,9 @@ static void scenario_gcp_severity_vocabulary(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Cloud Logging has no TRACE, so DEBUG is the lowest severity. */
     CHECK(strstr(body, "\"severity\":\"DEBUG\"") != nullptr);
     CHECK(strstr(body, "\"severity\":\"TRACE\"") == nullptr);
 
-    /* Exactly one entry has a severity. The plain text line has none. */
     const char *at = strstr(body, "\"severity\":");
     CHECK(at != nullptr);
     CHECK(at && strstr(at + 1, "\"severity\":") == nullptr);
@@ -8765,15 +7392,6 @@ static void scenario_gcp_severity_vocabulary(void)
     env_done(&e);
 }
 
-/* Checks that an entry the server would reject for its size is cut to fit,
- * marked as cut, and sent. In this test, escaping makes the entry too large.
- * Each control byte becomes six characters, so a line well under max_line_bytes
- * encodes to more than the API's limit. The cut is measured in encoded bytes,
- * so nearly all of the 256 KB allowed for an entry is used. If the agent cut as
- * many raw bytes as the entry is over, as if a byte were one character, this
- * line would lose all of its content. The rest of the batch is unaffected. One
- * huge line does not stop its neighbours from being delivered, and is not
- * dropped itself. */
 static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
 {
     env e;
@@ -8786,9 +7404,6 @@ static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
     gcp_config_batch(&e, &g, BATCH_OF(3), "");
     env_start_config(&e);
 
-    /* 60 KB of control bytes, six characters each once escaped. That is more
-     * than the 256 KB allowed for an entry, while the raw line is far below the
-     * 256 KB allowed for a line. */
     static char huge[60 * 1024];
     memset(huge, '\a', sizeof(huge) - 1);
     huge[sizeof(huge) - 1] = '\0';
@@ -8809,14 +7424,11 @@ static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
     CHECK(strstr(body, "before the big one") != nullptr);
     CHECK(strstr(body, "after the big one") != nullptr);
 
-    /* The message is under the limit, and within a kilobyte of it. */
     size_t kept = times_in(body, "\\u0007");
     CHECK(kept * 6 <= 256 * 1024);
     CHECK(kept * 6 > 255 * 1024);
-    /* The entry is marked as cut, and it is the only one. */
     CHECK_U64(times_in(body, "\"truncated\":\"true\""), 1);
 
-    /* The agent logged which entry it was. */
     CHECK(agent_said(&e, "sent with", "prod/api-0/app"));
 
     env_stop(&e);
@@ -8825,15 +7437,8 @@ static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
     env_done(&e);
 }
 
-/* Checks that when cutting the message cannot make the entry small enough, the
- * largest extracted field is left out completely. A JSON line whose bulk is one
- * member other than the message arrives with its message, its other members,
- * and the label that marks it as cut. An extracted value is at most a kilobyte
- * unless parse.json.max_field_bytes allows more, which it does here. */
 static void scenario_gcp_leaves_out_a_field_too_large_to_send(void)
 {
-    /* Run once with the field in the payload, and once with the field among the
-     * entry's labels because label_fields names it. */
     for (int as_label = 0; as_label < 2; as_label++) {
         env e;
         env_init(&e);
@@ -8888,13 +7493,6 @@ static void scenario_gcp_leaves_out_a_field_too_large_to_send(void)
     }
 }
 
-/* Checks that each sink counts the fields its destination's limits cut from a
- * record that is still sent. The cuts are: a Loki label value over 127 bytes, a
- * structured metadata name over 127 bytes that is not already a valid label
- * name, an Elasticsearch field value over a kilobyte, and an OTLP attribute
- * value over a kilobyte. The parser keeps fields up to 8 KB here, so the cuts
- * are made by the sinks. Each cut is counted once, although every sink is
- * rejected twice first and encodes the record again for each attempt. */
 static void scenario_sinks_count_the_fields_they_cut(void)
 {
     env e;
@@ -8939,11 +7537,11 @@ static void scenario_sinks_count_the_fields_they_cut(void)
     env_start_config(&e);
 
     char line[4096];
-    char code[201], key[129], blob[2001]; /* an extracted key of 128 bytes */
+    char code[201], key[129], blob[2001];
     memset(code, 'c', sizeof(code) - 1);
     code[sizeof(code) - 1] = '\0';
     memset(key, 'k', sizeof(key) - 1);
-    key[0]                 = '-'; /* invalid label name, so mapped and cut */
+    key[0]                 = '-';
     key[sizeof(key) - 1]   = '\0';
     memset(blob, 'b', sizeof(blob) - 1);
     blob[sizeof(blob) - 1] = '\0';
@@ -8972,8 +7570,6 @@ static void scenario_sinks_count_the_fields_they_cut(void)
     env_done(&e);
 }
 
-/* Writes `n` hex digits that do not repeat, so that no compressor makes them
- * much smaller. Used for a request whose size a case must predict. */
 static void hex_noise(char *out, size_t n, unsigned seed)
 {
     uint32_t x = seed * 2654435761u + 1;
@@ -8986,8 +7582,6 @@ static void hex_noise(char *out, size_t n, unsigned seed)
     out[n] = '\0';
 }
 
-/* Appends both records in one write, so that the agent reads them as one
- * batch. */
 static void append_two_cri(const char *log, const char *a, const char *b)
 {
     static char both[32768];
@@ -8999,9 +7593,6 @@ static void append_two_cri(const char *log, const char *a, const char *b)
         close(fd);
 }
 
-/* Checks that a request rejected as too large is sent again in two halves, each
- * encoded again, and that the cuts of its records are still counted once. They
- * are counted when the request that carried them gets a final response. */
 static void scenario_a_split_request_counts_its_cuts_once(void)
 {
     env e;
@@ -9049,9 +7640,6 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
                lport, eport, oport);
     env_start_config(&e);
 
-    /* Each record alone is under every limit, but the two together are over it.
-     * For Loki, which does not split a push below 4 KB, each half is also over
-     * 4 KB. */
     static char a[8192], b[8192], blob[5001], noise[6001];
     char        code[201], key[129];
     memset(code, 'c', sizeof(code) - 1);
@@ -9070,14 +7658,10 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 15000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
     it_sleep_ms(500);
-    /* Every sink split the request, because the pair was over the limit and
-     * each half was not. */
     CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}") >= 1);
     CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"es\"}") >= 1);
     CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}") >= 1);
     CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total"), 0);
-    /* Loki cuts the label value and the metadata name. The other sinks cut the
-     * blob. */
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 2);
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"otlp\"}"), 1);
@@ -9090,9 +7674,6 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
     env_done(&e);
 }
 
-/* Checks that a record Loki rejects as too large by itself gets a final result,
- * as in the other sinks. It is dropped, and the fields cut to send it are
- * counted. */
 static void scenario_loki_a_record_refused_alone_counts_its_cuts(void)
 {
     env e;
@@ -9141,9 +7722,6 @@ static void scenario_loki_a_record_refused_alone_counts_its_cuts(void)
     env_done(&e);
 }
 
-/* Checks that a document rejected for missing privileges is kept and sent again
- * with every following batch, encoded again each time. Its cut fields are
- * counted once, when the server finally accepts it. */
 static void scenario_es_a_held_document_counts_its_cuts_once(void)
 {
     env e;
@@ -9200,9 +7778,6 @@ static void scenario_es_a_held_document_counts_its_cuts_once(void)
     env_done(&e);
 }
 
-/* Checks that a batch kept whole because of missing privileges is retried, and
- * that the retry includes records that arrived in the meantime. A document
- * first sent in a retry has its cut fields counted like any other. */
 static void scenario_es_a_document_first_sent_in_a_retry_counts_its_cuts(void)
 {
     env e;
@@ -9255,9 +7830,6 @@ static void scenario_es_a_document_first_sent_in_a_retry_counts_its_cuts(void)
     env_done(&e);
 }
 
-/* Checks that an application's labels beyond the 32 an entry can carry, or with
- * a name over 512 bytes, are left out of a Cloud Logging entry and counted.
- * They are counted once, although the write is rejected twice first. */
 static void scenario_gcp_counts_the_labels_it_leaves_out(void)
 {
     env e;
@@ -9289,11 +7861,7 @@ static void scenario_gcp_counts_the_labels_it_leaves_out(void)
     CHECK(strstr(body, "\"l31\"") != nullptr);
     CHECK(strstr(body, "\"l32\"") == nullptr);
 
-    /* Write the line again, next to a filler entry. Each is under the request
-     * limit alone, but together they are over it. The request is rejected as
-     * too large and sent again in halves. The labels the entry left out are
-     * counted once more, not once for each time the entry was encoded. */
-    it_stub_max_body(&g.api, 2600, 413); /* both: 2.9 KB, the filler: 2.2 KB */
+    it_stub_max_body(&g.api, 2600, 413);
     static char noise[2001];
     hex_noise(noise, sizeof(noise) - 1, 3);
     append_two_cri(log, line, noise);
@@ -9308,11 +7876,6 @@ static void scenario_gcp_counts_the_labels_it_leaves_out(void)
     env_done(&e);
 }
 
-/* Checks that an entry that cannot be made to fit is dropped by the agent and
- * logged by name, instead of being sent and rejected by the server for the
- * whole batch. An entry whose request path alone is over the limit is such an
- * entry, because the path belongs to httpRequest and is neither the message nor
- * a payload field. The entry next to it arrives. */
 static void scenario_gcp_drops_what_cannot_be_made_to_fit(void)
 {
     env e;
@@ -9369,10 +7932,6 @@ static void scenario_gcp_drops_what_cannot_be_made_to_fit(void)
     env_done(&e);
 }
 
-/* Checks that an entry rejected by itself is only too large itself, and shows
- * nothing about how large a request the path to the server accepts. The entries
- * after it go in requests as large as before, not in requests cut to half the
- * size of that one entry. */
 static void scenario_gcp_an_entry_refused_alone_teaches_no_ceiling(void)
 {
     env e;
@@ -9406,9 +7965,6 @@ static void scenario_gcp_an_entry_refused_alone_teaches_no_ceiling(void)
     unsigned long long writes = 0;
     CHECK(it_metric(e.port, "logagent_gcp_writes_total{sink=\"gcp\"}", &writes));
 
-    /* Nine entries of about eight hundred bytes each. That fits in one request
-     * the server accepts, and is more than half the size of the rejected
-     * entry. */
     static char part[801];
     memset(part, 'p', sizeof(part) - 1);
     part[sizeof(part) - 1] = '\0';
@@ -9428,8 +7984,6 @@ static void scenario_gcp_an_entry_refused_alone_teaches_no_ceiling(void)
     env_done(&e);
 }
 
-/* Finds one entry of a captured request by its message and copies it out, from
- * the "{\"timestamp\"" that starts it to the one that starts the next entry. */
 static bool gcp_entry_with(const char *entries, const char *msg, char *out, size_t cap)
 {
     const char *at = strstr(entries, msg);
@@ -9449,13 +8003,6 @@ static bool gcp_entry_with(const char *entries, const char *msg, char *out, size
     return true;
 }
 
-/* Checks that one container logging alone fills whole batches. A file may have
- * at most input.inflight_per_file lines unacknowledged, and that is the most of
- * it one request can carry. If that default were below the batch size, a
- * container that makes most of a node's traffic would be sent one ring at a
- * time (256 lines per round trip where the sink could take a thousand), and
- * read no faster than that. Here, three thousand lines from one container take
- * three or four requests. With a ring per request, they would take twelve. */
 static void scenario_gcp_one_container_fills_a_batch(void)
 {
     env e;
@@ -9484,8 +8031,6 @@ static void scenario_gcp_one_container_fills_a_batch(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3000, 10000));
     CHECK(it_stub_requests(&g.api) <= 5);
 
-    /* The agent logged nothing at startup about batches that cannot fill. With
-     * the defaults there is nothing to report. */
     it_lines said = it_read_lines(e.errlog);
     for (size_t i = 0; i < said.count; i++)
         CHECK(strstr(said.line[i], "inflight_per_file") == nullptr);
@@ -9497,9 +8042,6 @@ static void scenario_gcp_one_container_fills_a_batch(void)
     env_done(&e);
 }
 
-/* Starts the Cloud Logging stubs with an API stub that holds several requests
- * at once and counts the entries it receives. Each entry of a REST body starts
- * with its timestamp. */
 static void gcp_stubs_start_parallel(gcp_stubs *g, env *e, int api_status, int answer_after_ms)
 {
     snprintf(g->meta_dir, sizeof(g->meta_dir), "%s/metastub", e->root);
@@ -9533,13 +8075,6 @@ static void gcp_lanes_config(env *e, const gcp_stubs *g, unsigned in_flight, con
                *extra ? extra : "    batch_timeout: 10s\n");
 }
 
-/* Checks several batches in flight. With one request out at a time, a sink
- * behind a destination that takes 150 milliseconds to respond delivers one
- * batch per 150 ms and no more, however fast the lines come. With
- * batches_in_flight: 4 the destination holds four requests at once, even from
- * one container alone, because the amount a file may have in flight follows
- * what the sink can carry. Every line arrives exactly once, in eight requests
- * of a thousand lines. */
 static void scenario_several_batches_in_flight(void)
 {
     env e;
@@ -9558,9 +8093,6 @@ static void scenario_several_batches_in_flight(void)
     CHECK_U64(it_stub_most_at_once(&g.api), 4);
     CHECK_U64(it_stub_requests(&g.api), 8);
     CHECK_U64(it_stub_counted(&g.api), 8000);
-    /* One set of credentials serves all four lanes. The metadata server issued
-     * a token once, and no lane held a batch while waiting for a token of its
-     * own. */
     CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
 
     unsigned long long dropped = 1;
@@ -9568,11 +8100,6 @@ static void scenario_several_batches_in_flight(void)
                     &dropped));
     CHECK_U64(dropped, 0);
 
-    /* The agent logged nothing about inflight_per_file at startup, because that
-     * limit was not set and so follows what the sink can have in flight. The
-     * first batch may be read before the first token arrives, which the agent
-     * logs once. No lane opened later holds a batch while waiting for a token
-     * of its own. */
     it_lines said     = it_read_lines(e.errlog);
     unsigned held_for = 0;
     for (size_t i = 0; i < said.count; i++) {
@@ -9588,13 +8115,6 @@ static void scenario_several_batches_in_flight(void)
     env_done(&e);
 }
 
-/* Checks a batch larger than the destination accepts. Cloud Logging accepts a
- * thousand entries per request, whatever the sink's batch size. A sink with a
- * batch size of five thousand and four batches in flight sends four requests of
- * a thousand at once. It does not hold five thousand in each of four lanes and
- * send them a thousand at a time with a wait in between. Eight thousand lines
- * take eight requests, and they finish well within the second that a delayed
- * tail would wait. */
 static void scenario_batch_larger_than_the_destination_takes(void)
 {
     env e;
@@ -9620,17 +8140,6 @@ static void scenario_batch_larger_than_the_destination_takes(void)
     env_done(&e);
 }
 
-/* Checks that the telemetry listener responds to a probe while all of its slots
- * are taken by connections that send nothing. The listener is open to every pod
- * in the cluster and has sixteen slots. Without this rule, a client that opens
- * sixteen connections and sends nothing would hold all of them for the ten
- * seconds each one is allowed. The probe's connection would find no slot and be
- * closed without a response, and three such failed probes make the kubelet
- * restart a healthy agent. So the connection that has waited longest without
- * sending a request is closed to make room, both for a probe and for the next
- * silent connection. To hold the listener, a client must therefore send
- * requests. A probe that has sent its request is never the one closed, whether
- * or not the agent has read the request yet. */
 static void scenario_silent_connections_do_not_keep_a_probe_out(void)
 {
     enum { SILENT = 24 };
@@ -9646,8 +8155,6 @@ static void scenario_silent_connections_do_not_keep_a_probe_out(void)
         struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)e.port) };
         to.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
         CHECK(connect(fds[i], (struct sockaddr *)&to, sizeof(to)) == 0);
-        /* Half of them send half a request. That is still nothing the agent can
-         * respond to. */
         if (i % 2)
             CHECK(write(fds[i], "GET /hea", 8) == 8);
     }
@@ -9668,16 +8175,6 @@ static void scenario_silent_connections_do_not_keep_a_probe_out(void)
     env_done(&e);
 }
 
-/* Checks how the agent sets its open-file limit. The number of files the agent
- * may tail and the number of descriptors the kernel lets the process open are
- * two different numbers, and a container runtime's default for the second can
- * be the smaller one. If the agent starts with fewer descriptors than
- * input.max_open_files needs and the hard limit allows more, the agent raises
- * its limit. If the hard limit is too low, the agent logs at startup how many
- * files that leaves, instead of failing later at an open() call and not reading
- * that file. */
-/* Returns the soft limit on open descriptors of process `pid`, read from
- * /proc. */
 static unsigned long long soft_nofile(pid_t pid)
 {
     char limits[64];
@@ -9729,16 +8226,12 @@ static void scenario_descriptors_are_asked_for(void)
     }
 }
 
-/* Returns this runner's hard descriptor limit. An agent started by the runner
- * can raise its soft limit up to this value and no further. */
 static unsigned long hard_nofile(void)
 {
     struct rlimit was;
     return getrlimit(RLIMIT_NOFILE, &was) == 0 ? (unsigned long)was.rlim_max : 0;
 }
 
-/* Writes a configuration that routes everything to one file sink, with at most
- * `max` files open. */
 static void allowance_config(env *e, int max)
 {
     env_config(e,
@@ -9753,12 +8246,6 @@ static void allowance_config(env *e, int max)
                max, e->out);
 }
 
-/* Checks that a reload that raises input.max_open_files requests the
- * descriptors it needs, as a start does. If the agent kept the limit from its
- * start, the files beyond it would fail to open, and so would everything else
- * that needs a descriptor, such as a connection or the next write of the
- * positions file. The test has five hundred logs and raises the limit from
- * sixteen to a thousand. Every log is read. */
 static void scenario_reload_asks_for_descriptors(void)
 {
     env e;
@@ -9791,17 +8278,10 @@ static void scenario_reload_asks_for_descriptors(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------ reload churn -- */
-
-/* The resources an agent holds that must be released when it lets go of
- * something, read the way an operator reads them: the agent's own gauges, its
- * descriptors in /proc, and the number of samples in a scrape. Each value is
- * the lowest of a few readings. A connection being opened or a scrape being
- * served holds a little for a moment, and the lasting amount is below that. */
 typedef struct {
     unsigned long long blocks, heap, timers, fds, inotify, series;
-    unsigned long long watched_lo, watched_hi; /* lowest and highest reading */
-    bool               counted;                /* the build publishes its live blocks */
+    unsigned long long watched_lo, watched_hi;
+    bool               counted;
 } holding;
 
 static unsigned long long proc_fd_count(pid_t pid)
@@ -9818,9 +8298,6 @@ static unsigned long long proc_fd_count(pid_t pid)
     return n;
 }
 
-/* Returns the number of inotify watches the process holds. A watch has no
- * descriptor of its own, so nothing above counts them. The kernel lists them in
- * fdinfo. */
 static unsigned long long proc_inotify_watches(pid_t pid)
 {
     char dir[64];
@@ -9870,13 +8347,6 @@ static void least(unsigned long long *at, unsigned long long v)
         *at = v;
 }
 
-/* Takes several readings a moment apart and keeps the lowest of each. A request
- * in flight holds a connection, a timer and buffers only for that moment. The
- * descriptors the loop watches also vary the other way, because the watcher
- * removes its inotify descriptor from the loop for one read interval after a
- * burst of events, and a control plane has a request to the apiserver in flight
- * several times a second. So for those, both the lowest and the highest reading
- * are kept. */
 static holding read_holding_at(int port, pid_t pid)
 {
     holding h = { .blocks     = ULLONG_MAX,
@@ -9905,17 +8375,11 @@ static holding read_holding_at(int port, pid_t pid)
         least(&h.inotify, proc_inotify_watches(pid));
         least(&h.series, scrape_samples(port));
     }
-    /* Where the allocator keeps no account, the metric is not published. Then
-     * the value is 0, which means "no reading". */
     if (h.heap == ULLONG_MAX)
         h.heap = 0;
     return h;
 }
 
-/* A churn's readings of the held resources: after the warm-up, halfway through
- * the remaining cycles, and at the end. LOGAGENT_CHURN_CYCLES runs more cycles,
- * for manual runs. LOGAGENT_CHURN_VERBOSE prints the held resources after every
- * cycle. */
 typedef struct {
     const char *what;
     unsigned    warm, cycles;
@@ -9935,7 +8399,6 @@ static unsigned churn_halfway(const churn *ch)
     return (ch->warm + ch->cycles) / 2;
 }
 
-/* Records the readings after cycle `c`. */
 static void churn_read(churn *ch, unsigned c, int port, pid_t pid)
 {
     int at = c == ch->warm ? 0 : c == churn_halfway(ch) ? 1 : c == ch->cycles ? 2 : -1;
@@ -9950,16 +8413,6 @@ static void churn_read(churn *ch, unsigned c, int port, pid_t pid)
     }
 }
 
-/* Compares the resources held at the end with those held after the warm-up.
- * Every resource counted one by one (timers, open descriptors, inotify watches)
- * must be the same. The watched descriptors must not exceed the highest reading
- * after the warm-up. The series must not increase, and the live blocks must
- * grow by less than one every other cycle, where the build counts them. The
- * heap is checked where the allocator reports it (glibc, but not ASan's
- * allocator or musl's). It must grow by less than 64 bytes per cycle in at
- * least one of the two halves of the cycles. A buffer that keeps its largest
- * size grows once, at a moment that depends on how its input arrives, and then
- * stays there. A leak grows in both halves. */
 static void churn_check(const churn *ch)
 {
     const holding *base = &ch->at[0], *half = &ch->at[1], *last = &ch->at[2];
@@ -9971,14 +8424,9 @@ static void churn_check(const churn *ch)
            base->timers, last->timers, base->watched_lo, base->watched_hi, last->watched_lo,
            last->watched_hi, base->fds, last->fds, base->inotify, last->inotify, base->series,
            last->series);
-    /* Checks that readings were taken at all, because a reading never taken
-     * would compare equal to itself. */
     CHECK(base->timers != ULLONG_MAX && base->watched_hi != 0 && base->fds != 0 &&
           base->series != ULLONG_MAX && base->series != 0);
     CHECK_U64(last->timers, base->timers);
-    /* A descriptor leaked every cycle raises the lowest reading at the end
-     * above the highest reading at the start. A descriptor that is only in
-     * flight at either moment does not. */
     CHECK(last->watched_lo <= base->watched_hi);
     CHECK_U64(last->fds, base->fds);
     CHECK_U64(last->inotify, base->inotify);
@@ -9990,10 +8438,6 @@ static void churn_check(const churn *ch)
               last->heap < half->heap + 64ull * (ch->cycles - halfway));
 }
 
-/* glibc's allocator keeps freed chunks of common sizes in its own caches, and
- * its accounting counts them as in use. They fill a few at a time and keep
- * growing for hundreds of cycles. An agent measured by a churn runs with these
- * caches off, so that the heap value counts only what is really held. */
 static void env_start_measured(env *e)
 {
     setenv("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0", 1);
@@ -10001,18 +8445,13 @@ static void env_start_measured(env *e)
     unsetenv("GLIBC_TUNABLES");
 }
 
-/* Every kind of sink, each with a stub that accepts what it is sent. */
 typedef struct {
     it_stub   loki, es, otlp, grpc;
     gcp_stubs gcp;
-    int       fan; /* the control plane's address, where nothing listens */
-    int       tls; /* nothing listens here either, but the sink still
-                      builds its TLS configuration and trust anchors */
+    int       fan;
+    int       tls;
 } churn_stubs;
 
-/* The configuration both kinds of churn share: settings a reload cannot change,
- * and a control plane that is not running, so that the documents saved by the
- * last run stay active. */
 #define CHURN_KUBERNETES \
     "  kubernetes:\n" \
     "    enabled: true\n" \
@@ -10021,8 +8460,6 @@ typedef struct {
     "    control_plane:\n" \
     "      endpoint: \"127.0.0.1:%d\"\n"
 
-/* Writes a configuration with one stdout sink, a route to it, and nothing
- * else. */
 static void churn_bare(env *e, const churn_stubs *s)
 {
     env_config(e,
@@ -10038,11 +8475,6 @@ static void churn_bare(env *e, const churn_stubs *s)
                s->fan, e->out);
 }
 
-/* Writes a configuration that uses nearly every setting: a filter, workload
- * series, its own checkpoint interval and drain timeout, text and multiline
- * parsing, redaction, an expression, a queue size, every kind of sink, and one
- * TLS sink that never connects. When that sink is removed while it holds
- * records, it releases them. */
 static void churn_full(env *e, const churn_stubs *s)
 {
     env_config(e,
@@ -10111,20 +8543,6 @@ static void churn_full(env *e, const churn_stubs *s)
 
 static const char *const CHURN_NET[] = { "loki", "es", "otlp", "otlp-grpc", "gcp" };
 
-/* Checks that a reload frees what it replaces and keeps nothing of what it
- * removed. Each cycle adds every kind of sink together with the rest of the
- * settings a configuration can have, sends records through each sink, and
- * removes it all again. Overrides and a LogConfig document stay active the
- * whole time, and each reload applies both again under its new configuration.
- * Each cycle ends with three rejected reloads, each failing in its own way: a
- * file that does not parse, a route to a sink that does not exist, and a
- * setting that only a restart can apply. Whatever a rejected reload built
- * before it was rejected is freed. After a few warm-up cycles, what the agent
- * holds when it is back on one sink must equal what it held the first time: its
- * live allocations, the heap they and libc use, the timers and descriptors of
- * its loop, its open descriptors and inotify watches, and the series in a
- * scrape. A leak of one of anything per cycle shows up here as a number that
- * keeps growing. LOGAGENT_CHURN_CYCLES runs more cycles. */
 static void scenario_reloads_give_back_what_they_take(void)
 {
     env e;
@@ -10186,7 +8604,6 @@ static void scenario_reloads_give_back_what_they_take(void)
     env_start_measured(&e);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules", 1, 8000));
-    /* Each active document reports its hash. */
     CHECK(metric_now(e.port, "logagent_config_hash{document=\"overrides\"}") != 0);
     CHECK(metric_now(e.port, "logagent_config_hash{document=\"logconfig\"}") != 0);
 
@@ -10221,8 +8638,6 @@ static void scenario_reloads_give_back_what_they_take(void)
                                   15000);
         CHECK(ok);
 
-        /* Three rejected reloads, each for a different reason. The active file
-         * stays the bare one. */
         for (int r = 0; r < 3 && ok; r++) {
             if (r == 0)
                 env_config(&e, "sinks:\n  - { name: out, type: stdout\n");
@@ -10265,13 +8680,6 @@ static void scenario_reloads_give_back_what_they_take(void)
     env_done(&e);
 }
 
-/* Checks that pods that come and go release what they took. In each cycle a pod
- * appears and logs. Its log is rotated as the kubelet rotates it: renamed, with
- * a new file in its place. Its container restarts and writes to a new log. Then
- * the pod is deleted together with its directory. A new pod appears every
- * cycle, next to one that stays. Once each pod's files are released, the agent
- * holds what it held before: descriptors, inotify watches, its loop's timers
- * and watched descriptors, its allocations and heap, and its series. */
 static void scenario_pods_that_come_and_go(void)
 {
     env e;
@@ -10311,13 +8719,11 @@ static void scenario_pods_that_come_and_go(void)
         write_lines(log, 3, "after the rotation");
         ok = ok && expect_lines(&e, sent += 3, 8000);
 
-        /* The container restarts and writes to a new log next to the first. */
         char restarted[PATH_MAX];
         snprintf(restarted, sizeof(restarted), "%.*s/1.log", (int)(strrchr(log, '/') - log), log);
         write_lines(restarted, 3, "restarted");
         ok = ok && expect_lines(&e, sent += 3, 8000);
 
-        /* The pod is deleted, with all of its files. */
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s/pods/prod_%s_%s", e.root, pod, uid);
         it_rmtree(dir);
@@ -10334,12 +8740,6 @@ static void scenario_pods_that_come_and_go(void)
     env_done(&e);
 }
 
-/* Checks that destinations that fail and recover release what they took. Every
- * kind of sink is tested. Its destination first rejects a push, then closes the
- * connection during one, then accepts it. The records kept through the retries
- * are delivered. After that, the agent holds what it held before, however many
- * connections were opened, cut and opened again, and however many retries it
- * waited for. */
 static void scenario_destinations_that_fail_and_come_back(void)
 {
     env e;
@@ -10403,12 +8803,10 @@ static void scenario_destinations_that_fail_and_come_back(void)
     bool               ok                     = true;
     unsigned long long errors[_Countof(name)] = { 0 };
     for (unsigned c = 1; c <= ch.cycles && ok; c++) {
-        /* First rejected, then disconnected. Each causes a retry, and each
-         * needs a new connection. */
         for (int how = 0; how < 2 && ok; how++) {
             for (size_t k = 0; k < _Countof(http); k++)
                 it_stub_respond(http[k], how == 0 ? 503 : IT_STUB_RESET);
-            it_stub_grpc_reply(&s.grpc, 14 /* UNAVAILABLE */, nullptr, 0);
+            it_stub_grpc_reply(&s.grpc, 14, nullptr, 0);
             if (how == 0)
                 write_lines(log, 3, "held through an outage");
             for (size_t k = 0; k < _Countof(name) && ok; k++) {
@@ -10447,16 +8845,6 @@ static void scenario_destinations_that_fail_and_come_back(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------- rules churn -- */
-
-/* The containers of the rules churn, and what each container's rule does while
- * the rules are on:
- * - alpha-0: no rule.
- * - bravo-0: a route that drops every record, so the file is not read.
- * - charlie-0: a filter, which pauses the file.
- * - delta-0: a route to another sink.
- * - echo-0: a route that drops some of its records, so the file is still
- *   read. */
 static const char *const RULES_PODS[] = { "alpha-0", "bravo-0", "charlie-0", "delta-0",
                                           "echo-0" };
 enum { R_ALPHA, R_BRAVO, R_CHARLIE, R_DELTA, R_ECHO, R_PODS };
@@ -10483,8 +8871,6 @@ static void rules_config(env *e, bool on)
                   : "");
 }
 
-/* Writes two lines for every container in phase `p`, plus two lines that the
- * echo container's rule drops. Each message names its container and phase. */
 static void rules_write(char *const *logs, int p)
 {
     for (int i = 0; i < R_PODS; i++)
@@ -10500,10 +8886,6 @@ static void rules_write(char *const *logs, int p)
     }
 }
 
-/* Waits until the gauges reach the values a scan settles on: files read, files
- * not read because the rules drop all their records, and files paused by the
- * filter. Fails the test and returns false if a gauge does not get there within
- * 8 seconds. */
 static bool rules_settled(const env *e, bool on)
 {
     static const char *const gauge[] = { "logagent_files_open", "logagent_files_unrouted",
@@ -10524,11 +8906,6 @@ static bool rules_settled(const env *e, bool on)
     return true;
 }
 
-/* Waits until the rules have handled their records. Records that the rules send
- * elsewhere or drop do not show up in the sink the scenario waits on. A line
- * still unread when the rules go off is routed by the rules active at that
- * time. So before the rules change, the moved records must have arrived at
- * their new sink, and the dropped ones must have been counted. */
 static bool rules_dealt_with(const env *e, const char *other, size_t moved)
 {
     return it_wait_lines(other, moved, 8000) &&
@@ -10536,16 +8913,6 @@ static bool rules_dealt_with(const env *e, const char *other, size_t moved)
                           8000);
 }
 
-/* Checks that rules that come and go decide exactly which lines are read, also
- * across a crash. When the rules are on, the drop route stops its file. Nothing
- * written while the route is active is ever read, and reading continues from
- * the end of the file when the route is removed. The filter pauses its file,
- * and lines written meanwhile are read when the filter is removed. The route to
- * another sink moves the lines written while it is active. The route that drops
- * some records drops those and still reads the file. The test turns the rules
- * on, off, on again while the agent is killed and lines are written with no
- * agent running, and then off. Every line that should arrive arrives once, at
- * the right sink, and no other line arrives. */
 static void scenario_rules_that_come_and_go(void)
 {
     env e;
@@ -10559,7 +8926,7 @@ static void scenario_rules_that_come_and_go(void)
 
     rules_config(&e, false);
     env_start_config(&e);
-    rules_write(logs, 0); /* this also creates the files */
+    rules_write(logs, 0);
     CHECK(expect_lines(&e, 12, 8000));
     CHECK(rules_settled(&e, false));
 
@@ -10578,9 +8945,6 @@ static void scenario_rules_that_come_and_go(void)
     rules_write(logs, 2);
     CHECK(expect_lines(&e, 16 + 2 + 12, 8000));
 
-    /* Turn the rules on again, and kill the agent once the positions are on
-     * disk. After the restart, the agent follows the decisions it saved, not
-     * the files as they are now. */
     rules_config(&e, true);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 3, 8000));
@@ -10627,9 +8991,6 @@ static void scenario_rules_that_come_and_go(void)
                            on ? 0u : 1u);
         }
     }
-    /* Only the records that the echo rule dropped one by one since the restart
-     * are counted. None of the stopped file's records are, because that file
-     * was not read. */
     unsigned long long dropped = 0;
     CHECK(it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
     CHECK_U64(dropped, 2);
@@ -10642,10 +9003,6 @@ static void scenario_rules_that_come_and_go(void)
     env_done(&e);
 }
 
-/* Checks that an agent with a small inflight_per_file and only a stdout sink
- * logs no batch warning. A sink that writes each record as it receives it has
- * no batch that a file could fail to fill, so there is nothing to warn
- * about. */
 static void scenario_no_batch_warning_for_stdout(void)
 {
     env e;
@@ -10675,10 +9032,6 @@ static void scenario_no_batch_warning_for_stdout(void)
     env_done(&e);
 }
 
-/* Checks that batches_in_flight is a ceiling, and that a node with little load
- * stays far below it. Lines arrive a few hundred at a time, and each lot is
- * acknowledged before the next is written. They go over one connection, one
- * request at a time, although sixteen requests are allowed. */
 static void scenario_batches_in_flight_is_a_ceiling(void)
 {
     env e;
@@ -10706,11 +9059,6 @@ static void scenario_batches_in_flight_is_a_ceiling(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 300, 10000));
-    /* Each lot is written at once, and the next only after the last is
-     * acknowledged, so a batch is never ready while another is in flight. If
-     * lines were written one by one, a writer slower than the batch timeout
-     * would split a lot into two batches. A response delayed as long would then
-     * correctly make the second batch open a new lane. */
     for (int lot = 2; lot <= 5; lot++) {
         write_lines_stamped(log, TS, 300, "another lot");
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}",
@@ -10726,11 +9074,6 @@ static void scenario_batches_in_flight_is_a_ceiling(void)
     env_done(&e);
 }
 
-/* Checks lanes opened after a reload. The agent opens a lane when the load
- * needs it, which may be long after it read its first configuration, and a
- * reload has freed that configuration. Lanes opened after a reload are built
- * from the current configuration. They deliver to the same place, and the agent
- * keeps running. */
 static void scenario_lanes_opened_after_a_reload(void)
 {
     env e;
@@ -10764,11 +9107,6 @@ static void scenario_lanes_opened_after_a_reload(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    /* One file may have four lanes' worth of lines in flight, and reading them
-     * takes about five reads 30 ms apart. With a 150 ms response, the first
-     * lane could be free again before the fourth is needed, on a slow enough
-     * runner. With a one-second response, four lanes are open at once on any
-     * runner. */
     it_stub_answer_after(&g.api, 1000);
     write_lines_at_once(log, 8000, "after the reload");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 8100, 15000));
@@ -10782,9 +9120,6 @@ static void scenario_lanes_opened_after_a_reload(void)
     env_done(&e);
 }
 
-/* Checks the same writing with inflight_per_file set below what the sink can
- * carry. The agent logs at startup what that means, and the destination never
- * holds more requests than that limit lets one container send. */
 static void scenario_batches_in_flight_past_the_allowance(void)
 {
     env e;
@@ -10815,9 +9150,6 @@ static void scenario_batches_in_flight_past_the_allowance(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 6000, 15000));
     CHECK_U64(it_stub_most_at_once(&g.api), 2);
     CHECK_U64(it_stub_counted(&g.api), 6000);
-    /* The requests carry whole batches, although the limit of two thousand is
-     * rounded up to 2048. The extra lines start the next batch, and are not a
-     * request of their own. */
     CHECK_U64(it_stub_requests(&g.api), 6);
 
     it_lines said   = it_read_lines(e.errlog);
@@ -10836,16 +9168,6 @@ static void scenario_batches_in_flight_past_the_allowance(void)
     env_done(&e);
 }
 
-/* Checks an outage with several batches in flight. This case must not cost what
- * the setting allows. The destination starts rejecting while the node is quiet.
- * A thousand lines make a batch, which is rejected, kept and retried. Then
- * eighteen thousand more lines are written. No lane is opened for them and
- * nothing more is sent. The destination never has more than the one request to
- * reject, the queue fills behind it, and the agent stops reading with only the
- * queue and that one batch in memory. This lasts as long as the outage, and the
- * agent reports how far behind that leaves it. When the destination responds
- * again, the lanes open, everything is delivered once, and the agent holds
- * nothing. */
 static void scenario_an_outage_behind_several_batches(void)
 {
     env e;
@@ -10861,11 +9183,6 @@ static void scenario_an_outage_behind_several_batches(void)
         log[i] = it_make_container_dir(e.root, "prod", pod[i], uid[i], "app", "0.log");
     write_lines(log[0], 1000, "while all is well");
 
-    /* Every batch is cut by count, at a thousand lines. If the timeout cut a
-     * batch, the rest of its lines would go on a second lane at the next
-     * timeout. On a slow runner that comes before the first response has been
-     * read, so two batches would correctly be in flight, because the rejection
-     * is not known yet. */
     gcp_lanes_config(&e, &g, 4, "    batch_timeout: 30s\n");
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1000, 10000));
@@ -10879,8 +9196,6 @@ static void scenario_an_outage_behind_several_batches(void)
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* The agent holds the batch being retried, with its thousand lines, and
-     * behind it a queue as deep as a batch: 1023 records in 1024 slots. */
     unsigned long long read_then = 0, read_now = 0, live = 0, queued = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
     CHECK_U64(read_then, 1000 + 1000 + 1023);
@@ -10893,12 +9208,9 @@ static void scenario_an_outage_behind_several_batches(void)
     CHECK_U64(live, read_then - 1000);
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 1000);
-    /* One request at a time, and all of them carry the same batch. */
     CHECK_U64(it_stub_most_at_once(&g.api), 1);
     CHECK_U64(it_stub_counted(&g.api), 1000);
 
-    /* How far behind: nearly sixteen thousand lines of about seventy bytes each
-     * are still in the files, and one batch is in flight. */
     unsigned long long unread = 0, out = 0;
     CHECK(it_metric(e.port, "logagent_unread_bytes", &unread));
     CHECK(unread > 900000 && unread < 1400000);
@@ -10928,18 +9240,6 @@ static void scenario_an_outage_behind_several_batches(void)
     env_done(&e);
 }
 
-/* Runs the same outage through each of the other sinks. Every sink must report
- * when it is retrying a batch, and must stop reporting it when the batch has
- * gone. Otherwise the lanes in front of it either pile batches into an outage
- * or never hand out another one. The destination accepts, then rejects
- * everything, then accepts again. A batch is rejected, twelve thousand lines
- * are written behind it, and the agent sends that one batch over and over and
- * reads no further than its queue. Afterwards, everything is delivered, several
- * requests at a time.
- *
- * Every batch is cut by count, at a thousand lines, as in the case above. If
- * the timeout cut a batch, the rest of its lines would go on a second lane
- * before the rejection was known. */
 static void outage_behind_lanes(const char *type, const char *url_path, const char *extra,
                                 int ok_status, const char *ok_body, const char *retries)
 {
@@ -10989,8 +9289,6 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* The agent holds the batch being retried with its thousand lines, a full
-     * queue of 1023 behind it, and nothing more. */
     unsigned long long read_then = 0, read_now = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
     if (read_then != 1000 + 1000 + 1023)
@@ -11016,8 +9314,6 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
                     &dropped));
     CHECK_U64(dropped, 0);
 
-    /* A batch sent afterwards still goes through. The sink does not still think
-     * a batch is being retried, which would stop it from handing out lanes. */
     write_lines(log[1], 1000, "after it all");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 15000, 5000));
 
@@ -11047,19 +9343,6 @@ static void scenario_otlp_outage_behind_lanes(void)
                         "logagent_otlp_retries_total{sink=\"out\"}");
 }
 
-/* Checks a kill with several batches in flight, the oldest of them without a
- * response.
- *
- * The stub holds the first request for five seconds and responds to the lanes
- * next to it within eighty milliseconds. So three thousand lines read later are
- * acknowledged while the first thousand are not, and the position is written to
- * disk ten times a second the whole time. The file is read no further than
- * inflight_per_file past that first line. That is the other thing this test
- * shows: one slow batch holds back its own file. Then the agent is killed. The
- * position on disk must not be past the first unconfirmed line, and the next
- * agent, starting from that position, delivers every line. No line is missing
- * from what the destination received in the two runs together. Lines received
- * twice are the cost of a kill and are not counted as a failure. */
 static void scenario_killed_with_batches_in_flight(void)
 {
     enum { LINES = 9000 };
@@ -11081,13 +9364,8 @@ static void scenario_killed_with_batches_in_flight(void)
     gcp_lanes_config(&e, &g, 4, "    batch_timeout: 10s\ncheckpoint: { interval: 100ms }\n");
     env_start_config(&e);
 
-    /* The three thousand lines after the first thousand, which are still in
-     * flight. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3000, 4000));
     it_sleep_ms(400);
-    /* An inflight_per_file of 4,000 is rounded up to 4,096. The agent reads
-     * that far and no further, with nine thousand lines in the file and three
-     * lanes with nothing to send. */
     unsigned long long read = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read));
     CHECK_U64(read, 4096);
@@ -11098,15 +9376,12 @@ static void scenario_killed_with_batches_in_flight(void)
     size_t len  = 0;
     char  *kept = it_stub_kept(&g.api, &len);
     CHECK(kept != nullptr);
-    /* The test's premise: the stub had not received the first line. */
     CHECK(kept && strstr(kept, "kill-line-00000") == nullptr);
     CHECK(kept && strstr(kept, "kill-line-03999") != nullptr);
     free(kept);
 
     it_stub_first_takes(&g.api, 0);
     env_start_config(&e);
-    /* The new agent cannot know what the first run delivered, only where it may
-     * start. So wait until it has nothing left to send, not for a count. */
     unsigned long long unread = 1, live = 1;
     for (int tries = 0; tries < 200; tries++) {
         it_sleep_ms(100);
@@ -11135,8 +9410,6 @@ static void scenario_killed_with_batches_in_flight(void)
     for (int i = 0; i < LINES; i++)
         missing += !seen[i];
     CHECK_U64(missing, 0);
-    /* The kill did cause duplicates. Otherwise this test did not cover the case
-     * it claims to cover. */
     CHECK(taken > LINES);
     free(kept);
 
@@ -11145,11 +9418,6 @@ static void scenario_killed_with_batches_in_flight(void)
     env_done(&e);
 }
 
-/* Checks a stop with several batches in flight. Two and a half thousand lines
- * go into a queue deep enough that reading never has to stop. They make two
- * batches in flight at once, plus five hundred lines that would wait ten
- * seconds for more. The stop sends those too, and waits for the response before
- * the agent exits. */
 static void scenario_a_stop_drains_every_lane(void)
 {
     env e;
@@ -11175,7 +9443,6 @@ static void scenario_a_stop_drains_every_lane(void)
     CHECK_U64(it_stub_counted(&g.api), 2500);
     CHECK_U64(it_stub_requests(&g.api), 3);
 
-    /* The agent saved its position: a second start has nothing to send. */
     env_start_config(&e);
     it_sleep_ms(500);
     CHECK_U64(it_stub_counted(&g.api), 2500);
@@ -11186,13 +9453,6 @@ static void scenario_a_stop_drains_every_lane(void)
     env_done(&e);
 }
 
-/* Checks that a stop reads and sends what the containers wrote before it. The
- * agent stops after the workloads it reads, and on a node that does not come
- * back, those lines are on a disk that is lost with it. The same is true on any
- * stop for a deleted file that only the agent still holds open. Two pods write
- * a thousand lines each, through a destination slow enough that the agent is
- * behind on both when the stop comes. One of the pods is deleted before the
- * stop. */
 static void scenario_a_stop_sends_what_was_written_before_it(void)
 {
     env e;
@@ -11214,8 +9474,6 @@ static void scenario_a_stop_sends_what_was_written_before_it(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 100, 10000));
 
-    /* Remove the second pod's directory, as the kubelet does. Only the agent
-     * still holds its file open. */
     char pod[400];
     snprintf(pod, sizeof(pod), "%s", b);
     for (int up = 0; up < 2; up++) {
@@ -11228,7 +9486,6 @@ static void scenario_a_stop_sends_what_was_written_before_it(void)
     env_stop(&e);
     CHECK_U64(it_stub_counted(&g.api), 2000);
 
-    /* The saved positions agree: a second start has nothing to send. */
     env_start_config(&e);
     it_sleep_ms(1000);
     CHECK_U64(it_stub_counted(&g.api), 2000);
@@ -11240,10 +9497,6 @@ static void scenario_a_stop_sends_what_was_written_before_it(void)
     env_done(&e);
 }
 
-/* Checks that a stop sends every batch a sink holds, including the last one
- * that is short of its count, however long its batch_timeout. Two and a half
- * batches wait behind a slow destination when the stop comes, including the
- * half batch. */
 static void scenario_a_stop_sends_the_last_short_batch_too(void)
 {
     env e;
@@ -11261,9 +9514,6 @@ static void scenario_a_stop_sends_the_last_short_batch_too(void)
                      "    queue_records: 1000\n"
                      "shutdown: { drain_timeout: 5s }\n");
     env_start_config(&e);
-    /* Every line has been read, so the half batch is among those held. It waits
-     * for its batch_timeout, half a minute away, whatever the destination does
-     * with the full batches meanwhile. */
     CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 250, 10000));
 
     env_stop(&e);
@@ -11274,11 +9524,6 @@ static void scenario_a_stop_sends_the_last_short_batch_too(void)
     env_done(&e);
 }
 
-/* Checks a deleted file that a stop cannot send because its destination is
- * down, and that is in no compressed copy. Its content is lost with the
- * process, because no next start can find it. The agent logs and counts the
- * unsent data once, and does not count it as something the next start reads
- * again. */
 static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
 {
     env e;
@@ -11293,9 +9538,6 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
 
     char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
     write_lines(b, 500, "deleted while the destination is down");
-    /* A pod that stays, so that the next start finds a tree to check its
-     * positions against, and not an empty tree that it would take for a missing
-     * mount. */
     char *stays = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(stays, 1, "still here");
 
@@ -11331,8 +9573,6 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
     env_stop(&e);
     CHECK_U64(agent_count(&e, "was deleted, and"), 1);
 
-    /* The data was counted at the stop, and its position was removed with the
-     * file, so the next start finds nothing to count again. */
     env_start(&e, "end");
     unsigned long long gone = 1;
     CHECK(it_metric(e.port, "logagent_bytes_gone_undelivered_total", &gone));
@@ -11345,14 +9585,6 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
     env_done(&e);
 }
 
-/* Checks the same for a deleted file that the agent had read to its end before
- * it was deleted, so that the queue held all of its records, and that the agent
- * closed after its linger time. Its position is gone with the file, and its
- * records wait in the queue for a destination that is down. The stop drops them
- * and logs what was lost with the file. If the agent skipped the file here
- * because its descriptor was closed, the records would only be counted as
- * dropped at shutdown, a count that assumes the next start reads them again.
- * But no next start can find the file. */
 static void scenario_a_stop_counts_a_deleted_file_already_closed(void)
 {
     env e;
@@ -11397,8 +9629,6 @@ static void scenario_a_stop_counts_a_deleted_file_already_closed(void)
             *slash = '\0';
     }
     it_rmtree(pod);
-    /* Wait past the linger time and a scan, so that the file is closed and its
-     * position forgotten. */
     it_sleep_ms(3000);
 
     env_stop(&e);
@@ -11409,9 +9639,6 @@ static void scenario_a_stop_counts_a_deleted_file_already_closed(void)
     env_done(&e);
 }
 
-/* Checks that lanes work in other sinks than Cloud Logging. A Loki sink with
- * three pushes in flight delivers everything it receives, through a queue that
- * drains. */
 static void scenario_loki_several_batches_in_flight(void)
 {
     env e;
@@ -11430,9 +9657,6 @@ static void scenario_loki_several_batches_in_flight(void)
     write_lines(a, 2500, "from the first");
     write_lines(b, 2500, "from the second");
 
-    /* Ten batches of five hundred, cut by count. The batch timeout is never
-     * reached, so no batch goes out short while reading waits for the responses
-     * to the three in flight. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -11461,17 +9685,6 @@ static void scenario_loki_several_batches_in_flight(void)
     env_done(&e);
 }
 
-/* Checks that the request carries, once, the fields that its entries share.
- *
- * Three containers write one batch of nine entries. Six entries come from the
- * second container, so its resource goes on the request. Six went to stderr, so
- * that log name goes on the request. The node is the same for every entry, so
- * it is a request label. An entry then carries only what the request does not
- * carry for it: five carry nothing, one carries its log name (the busy
- * container, on stdout), one its resource (another container, on stderr), and
- * two carry both. For each entry, the API stores the entry's own value where it
- * has one and the request's value where it does not. So each of the nine is
- * stored as if it had carried everything itself. */
 static void scenario_gcp_says_once_what_entries_share(void)
 {
     env e;
@@ -11491,8 +9704,6 @@ static void scenario_gcp_says_once_what_entries_share(void)
     it_append_cri(third, TS, "stderr", "F", "third on stderr");
     it_append_cri(third, TS, "stdout", "F", "third on stdout");
 
-    /* One request with all nine entries. The batch closes on its count, and
-     * nothing closes it earlier. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -11518,7 +9729,6 @@ static void scenario_gcp_says_once_what_entries_share(void)
     char *entries = strstr(body, "\"entries\":[");
     CHECK(entries != nullptr);
     if (entries) {
-        /* The request: everything before its entries. */
         *entries = '\0';
         CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != nullptr);
         CHECK(strstr(body, "\"pod_name\":\"web-1\"") != nullptr);
@@ -11527,8 +9737,6 @@ static void scenario_gcp_says_once_what_entries_share(void)
               nullptr);
         CHECK_U64(count_substr(body, "\"resource\":"), 1);
 
-        /* Count in the entries: nothing that the request carries is
-         * repeated. */
         entries++;
         CHECK_U64(count_substr(entries, "\"pod_name\":\"web-1\""), 0);
         CHECK_U64(count_substr(entries, "logs/stderr"), 0);
@@ -11536,13 +9744,10 @@ static void scenario_gcp_says_once_what_entries_share(void)
         CHECK_U64(count_substr(entries, "\"pod_name\":\"db-2\""), 2);
         CHECK_U64(count_substr(entries, "\"resource\":"), 3);
         CHECK_U64(count_substr(entries, "\"logName\":\"projects/it-project/logs/stdout\""), 3);
-        /* Three resources, each with its resource labels, and no entry with
-         * labels of its own. In particular, the node label is not repeated. */
         CHECK_U64(count_substr(entries, "\"labels\":"), 3);
         CHECK_U64(count_substr(entries, "resource_name"), 0);
         CHECK_U64(count_substr(entries, "busy on stderr"), 5);
 
-        /* Check each entry: which entry carries what. */
         CHECK(gcp_entry_with(entries, "busy on stderr", entry, sizeof(entry)));
         CHECK(strstr(entry, "\"logName\"") == nullptr);
         CHECK(strstr(entry, "\"resource\"") == nullptr);
@@ -11572,13 +9777,6 @@ static void scenario_gcp_says_once_what_entries_share(void)
     env_done(&e);
 }
 
-/* Checks that the API's size limit is applied to an entry as the server stores
- * it, which includes the fields the entry left for the request to carry. Two
- * lines come from one container, so the request describes both, and neither
- * writes its log name or resource. The stored size of the first is within the
- * limit. The second is three hundred bytes longer: its written size is within
- * the limit and its stored size is not. The first is sent unchanged. The second
- * is cut to fit and marked as cut, instead of being rejected by the server. */
 static void scenario_gcp_size_limit_counts_what_the_request_says(void)
 {
     env e;
@@ -11591,10 +9789,6 @@ static void scenario_gcp_size_limit_counts_what_the_request_says(void)
     gcp_config_batch(&e, &g, BATCH_OF(4), "");
     env_start_config(&e);
 
-    /* 43,000 control bytes become 258,000 once escaped. The letters that follow
-     * set the entry's size. With 3,589 letters the entry is stored at about
-     * 261,990 bytes, about 150 below the 262,144 allowed. With 3,889 letters it
-     * is written at about 262,000, still below, and stored at about 262,290. */
     static char fits[43000 + 3589 + 1];
     static char over[43000 + 3889 + 1];
     memset(fits, '\a', 43000);
@@ -11617,8 +9811,6 @@ static void scenario_gcp_size_limit_counts_what_the_request_says(void)
                     &dropped));
     CHECK_U64(dropped, 0);
 
-    /* The entry that was cut is the one over the limit, and every 'f' is
-     * there. */
     static char body[1024 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
     CHECK_U64(times_in(body, "f") >= 3589, 1);
@@ -11630,14 +9822,6 @@ static void scenario_gcp_size_limit_counts_what_the_request_says(void)
     env_done(&e);
 }
 
-/* Checks the two numbers in every entry that this sink formats itself, two
- * digits at a time: the nine digits of the fraction of a second in the
- * timestamp, and the record's offset in its file, which ends the insertId. Both
- * are read back and compared with the input. The fractions have zeros at the
- * front, in the middle and nowhere. The offsets have every length from two to
- * seven digits. The offsets come from lines that the route drops, which advance
- * the file without adding to what is sent. The test waits for each kept line
- * before writing the next, so the request that carries it is the last one. */
 static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
 {
     env e;
@@ -11667,19 +9851,15 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
         "2026-08-21T09:00:01.000000000Z", "2026-08-21T09:00:01.123456789Z",
         "2026-08-21T09:00:01.000001000Z", "2026-08-21T09:00:01.909090909Z",
     };
-    /* The minimum offset at which each kept line starts. */
     static const unsigned long long FROM[] = { 0, 60, 100, 1000, 10000, 100000, 1000000, 1000100 };
     static_assert(_Countof(STAMP) == _Countof(FROM));
 
     static char filler[901];
     memset(filler, 'x', sizeof(filler) - 1);
-    /* "<stamp> stdout F " before the message and a newline after it. */
     const size_t       frame = strlen(TS) + strlen(" stdout F ") + 1;
     unsigned long long at    = 0;
     for (size_t i = 0; i < _Countof(STAMP); i++) {
         while (at < FROM[i]) {
-            /* A short filler line when a long one would overshoot by a
-             * digit. */
             const char *pad = FROM[i] - at > 2000 ? filler : "x";
             it_append_cri(log, TS, "stdout", "F", pad);
             at += frame + strlen(pad);
@@ -11691,7 +9871,6 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
         static char body[64 * 1024];
         CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-        /* The newest entry is the last one in the request. */
         const char *ts = nullptr;
         for (const char *q = body; (q = strstr(q, "\"timestamp\":\"")) != nullptr; q++)
             ts = q;
@@ -11706,7 +9885,6 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
         CHECK(end != nullptr);
         if (!end)
             break;
-        /* The offset is everything after the last dash. */
         const char *dash = end;
         while (dash > id && dash[-1] != '-')
             dash--;
@@ -11720,10 +9898,6 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_done(&e);
 }
 
-/* Returns whether the agent uses glibc's own malloc. That is the case when
- * glibc is mapped (the dev build, not the static one) and the agent is not an
- * AddressSanitizer build. ASan replaces the allocator and keeps freed blocks in
- * quarantine instead of reusing them. */
 static bool malloc_is_glibcs(pid_t pid)
 {
     if (ITEST_SANITIZED)
@@ -11740,8 +9914,6 @@ static bool malloc_is_glibcs(pid_t pid)
     return found;
 }
 
-/* Returns the agent's minor page faults so far. Each one is a page the agent
- * touched for the first time since the kernel gave it, or gave it again. */
 static unsigned long long minor_faults(pid_t pid)
 {
     char path[64], text[1024];
@@ -11752,8 +9924,6 @@ static unsigned long long minor_faults(pid_t pid)
     size_t n = fread(text, 1, sizeof(text) - 1, f);
     fclose(f);
     text[n] = '\0';
-    /* After the name in parentheses, which can contain anything, the fields are
-     * state, ppid, pgrp, session, tty, tpgid, flags and then minflt. */
     const char        *p      = strrchr(text, ')');
     unsigned long long faults = 0;
     if (!p || sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %llu", &faults) != 1)
@@ -11761,9 +9931,6 @@ static unsigned long long minor_faults(pid_t pid)
     return faults;
 }
 
-/* Returns how many times a process went to sleep voluntarily, as counted by the
- * kernel. That is every wait the event loop returned from, and every wait in
- * which it was woken and went back to sleep. */
 static unsigned long long voluntary_switches(pid_t pid)
 {
     char path[64], line[256];
@@ -11779,15 +9946,6 @@ static unsigned long long voluntary_switches(pid_t pid)
     return n;
 }
 
-/* Checks input.read_interval end to end. A container that keeps writing is read
- * once per interval instead of once per line. After a few lines that are read
- * at once, four hundred more are written to ten files. While that goes on, the
- * agent reads none of them and, more importantly, is not woken by them either.
- * The kernel counts its sleeps. If the agent left the inotify descriptor in the
- * loop with no events requested, writes it will not read yet would wake it
- * again and again. Then a reload removes the interval. The held lines are read
- * at once, not when the old interval would have ended. Nothing is lost or out
- * of order, and the same writing is read line by line from then on. */
 static void scenario_steady_writing_is_read_at_intervals(void)
 {
     enum { OTHERS = 9, BEATS = 40 };
@@ -11802,13 +9960,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
         snprintf(pod, sizeof(pod), "web-%d", k);
         others[k] = it_make_container_dir(e.root, "prod", pod, UID_B, "app", "0.log");
     }
-    /* Create the file empty before the agent starts. Then each line of the
-     * burst below is one change to a file already watched, and one look. If the
-     * first line's write created the file, the file's creation and the line's
-     * arrival would be two events. An agent fast enough to be woken between
-     * them would look twice for the first line, and so decide one line early
-     * that the writing is steady, with the fourth line still to come and a
-     * second to wait for it. */
     CHECK(it_append(log, "", 0) == 0);
     env_config(&e,
                "input:\n"
@@ -11821,9 +9972,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
                e.out);
     env_start_config(&e);
 
-    /* A burst, with each line seen before the next is written. These lines are
-     * read as they arrive, and the last of them makes the agent decide that the
-     * writing is steady. */
     char msg[160];
     for (int i = 1; i <= 4; i++) {
         snprintf(msg, sizeof(msg), "burst %d", i);
@@ -11831,10 +9979,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
         CHECK(it_wait_metric(e.port, "logagent_lines_read_total", (unsigned long long)i, 800));
     }
 
-    /* Then write to ten containers the way a runtime writes: each file held
-     * open, one write() per line, all ten on one beat, and forty beats 5 ms
-     * apart. That is four hundred changes, none of which the kernel can merge
-     * with the one before it, within a quarter of the interval. */
     fds[0] = open(log, O_WRONLY | O_APPEND);
     CHECK(fds[0] >= 0);
     for (int k = 0; k < OTHERS; k++) {
@@ -11856,7 +10000,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read));
     CHECK_U64(read, 4);
 
-    /* Remove the interval while the lines are held. They are read now. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -11874,8 +10017,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
     it_wait_settled(e.out, 300, 2000);
     it_lines l = it_read_lines(e.out);
     CHECK_U64(l.count, all);
-    /* The first container's lines arrive in the order they were written, mixed
-     * with the other containers' lines. */
     size_t mine = 0, theirs = 0;
     for (size_t i = 0; i < l.count; i++) {
         char *m = it_json_str(l.line[i], "message");
@@ -11895,8 +10036,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
     CHECK_U64(theirs, (uint64_t)BEATS * OTHERS);
     it_free_lines(&l);
 
-    /* With no interval, the same steady writing is read as it arrives. A line
-     * is never still unread 200 ms after it was written. */
     for (int i = 1; i <= 8; i++) {
         snprintf(msg, sizeof(msg), "live %d", i);
         it_append_cri(log, TS, "stdout", "F", msg);
@@ -11910,14 +10049,6 @@ static void scenario_steady_writing_is_read_at_intervals(void)
     env_done(&e);
 }
 
-/* Checks the purpose of the interval by counting wakeups. Ten containers are
- * written on a 5 ms beat for a second, which makes two thousand lines and as
- * many changes for the kernel to report. The agent looks every 50 ms, and it
- * sleeps about once per look. If it listened for every change, it would be
- * woken about two hundred times, once per beat. If it left the descriptor in
- * the loop with no events requested, it would be woken even more, because each
- * look empties the queue and the writes that follow wake the agent to find
- * nothing it may report. The kernel keeps the count. */
 static void scenario_steady_writing_does_not_wake_the_agent(void)
 {
     enum { FILES = 10, BEATS = 200 };
@@ -11947,8 +10078,6 @@ static void scenario_steady_writing_does_not_wake_the_agent(void)
     char               msg[160];
     unsigned long long written = 0, slept = 0;
     for (int beat = 0; beat < 20 + BEATS; beat++) {
-        /* The first twenty beats let the agent see that the writing is steady.
-         * The count starts after them. */
         if (beat == 20)
             slept = voluntary_switches(e.proc.pid);
         for (int k = 0; k < FILES; k++) {
@@ -11959,8 +10088,6 @@ static void scenario_steady_writing_does_not_wake_the_agent(void)
         it_sleep_ms(5);
     }
     slept = voluntary_switches(e.proc.pid) - slept;
-    /* Twenty looks and a few timers come to under thirty. The two wrong ways
-     * come to about two hundred and about five hundred. */
     CHECK(slept < 80);
 
     for (int k = 0; k < FILES; k++)
@@ -11974,11 +10101,6 @@ static void scenario_steady_writing_does_not_wake_the_agent(void)
     env_done(&e);
 }
 
-/* Checks that lines that arrive alternately from two containers are each
- * counted for their own container. This is how lines arrive on a node, and it
- * is the case in which any cached state about "the current file" is wrong for
- * the next line. The series a line is counted in come from its own file's
- * state, and the two files' states never mix. */
 static void scenario_interleaved_files_are_counted_apart(void)
 {
     env e;
@@ -12000,10 +10122,6 @@ static void scenario_interleaved_files_are_counted_apart(void)
                e.out);
     env_start_config(&e);
 
-    /* Seven rounds. Each line is waited for before the other file's line is
-     * written, so every line switches files. The first container logs at info
-     * and, every other round, a second line at error. The second container logs
-     * at warn. */
     unsigned a_lines = 0, a_errors = 0, b_lines = 0;
     for (unsigned round = 0; round < 7; round++) {
         it_append_cri(a, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"from the first\"}");
@@ -12031,7 +10149,6 @@ static void scenario_interleaved_files_are_counted_apart(void)
     CHECK_U64(v, a_errors);
     CHECK(it_metric(e.port, "logagent_records_emitted_total{level=\"warn\",pod=\"web-1\"}", &v));
     CHECK_U64(v, b_lines);
-    /* None of one container's records are counted under the other's name. */
     v = 99;
     it_metric(e.port, "logagent_records_emitted_total{level=\"warn\",pod=\"api-0\"}", &v);
     CHECK(v == 0 || v == 99);
@@ -12047,13 +10164,6 @@ static void scenario_interleaved_files_are_counted_apart(void)
     env_done(&e);
 }
 
-/* Checks a file that gets no new lines for two checkpoint intervals. The file
- * releases its ring and its empty buffers, and the tailer releases its read
- * buffer. The next line allocates them again. Two things must hold across that.
- * Lines that come after the quiet period are read and delivered as before. Half
- * a record that was pending when the quiet period began is still there to be
- * completed, because a CRI partial line is kept in one of those buffers, which
- * is not empty and so is not released. */
 static void scenario_a_quiet_file_is_read_again(void)
 {
     env e;
@@ -12076,7 +10186,6 @@ static void scenario_a_quiet_file_is_read_again(void)
     it_append_cri(log, TS, "stdout", "P", "half a li");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", 3, 5000));
 
-    /* Several checkpoint intervals with no new lines. */
     it_sleep_ms(1500);
 
     it_append_cri(log, TS, "stdout", "F", "ne");
@@ -12096,11 +10205,6 @@ static void scenario_a_quiet_file_is_read_again(void)
     env_done(&e);
 }
 
-/* Checks that a sink keeps a buffer for its next batch and releases it when no
- * next batch comes. After five seconds with nothing to send, the buffers are
- * freed, which the agent logs only at debug level. What comes after matters as
- * much. The next record finds no buffer and must still be delivered, by both of
- * the sinks a node is most likely to run. */
 static void scenario_a_quiet_sink_returns_its_batch_buffers(void)
 {
     env e;
@@ -12156,12 +10260,6 @@ static void scenario_a_quiet_sink_returns_its_batch_buffers(void)
     env_done(&e);
 }
 
-/* Checks that a gauge is published only by a process that can report it
- * correctly. The heap figure comes from the allocator's own accounting, which
- * glibc keeps and musl does not, and neither does a sanitizer's allocator that
- * replaces glibc's. Such a build has no logagent_heap_bytes series at all,
- * instead of four series that read zero, which would mean a heap that holds
- * nothing. */
 static void scenario_the_heap_is_said_where_it_is_known(void)
 {
     env e;
@@ -12181,11 +10279,6 @@ static void scenario_the_heap_is_said_where_it_is_known(void)
     env_done(&e);
 }
 
-/* Checks the length of the metrics page. The page is written directly into the
- * connection that sends it, after a header whose length field is filled in
- * afterwards. A client must be able to rely on three things: the length is the
- * page's length, the length line holds a number and nothing else, and a HEAD
- * request gets the same header with no page. */
 static void scenario_metrics_page_says_how_long_it_is(void)
 {
     env e;
@@ -12211,7 +10304,6 @@ static void scenario_metrics_page_says_how_long_it_is(void)
             len += strlen("Content-Length:");
             char              *end  = nullptr;
             unsigned long long said = strtoull(len, &end, 10);
-            /* Digits, then only spaces to the end of the line. */
             CHECK(end != len);
             while (*end == ' ')
                 end++;
@@ -12232,13 +10324,6 @@ static void scenario_metrics_page_says_how_long_it_is(void)
     env_done(&e);
 }
 
-/* Checks that the insertId stays the same after a restart. insertId exists so
- * that a record delivered twice is stored once, which works only if the second
- * copy has the same identifier as the first. It is built from the node, the
- * file's inode and creation time, the seek generation and the record's end
- * offset. A restart changes none of these, so reading the same file again from
- * the start produces the same identifiers. A counter would not, because it
- * starts again. */
 static void scenario_gcp_insert_id_survives_a_restart(void)
 {
     env e;
@@ -12258,9 +10343,6 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
     CHECK(it_stub_last_body(&g.api, first, sizeof(first)) > 0);
     char *id_at = strstr(first, "\"insertId\":\"");
     CHECK(id_at != nullptr);
-    /* The identifier is also within the API's limit. Cloud Logging rejects an
-     * entry whose insertId is over 128 characters, which this sink treats as a
-     * permanent 4xx. */
     if (id_at) {
         const char *from = id_at + strlen("\"insertId\":\"");
         const char *to   = strchr(from, '"');
@@ -12283,8 +10365,6 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
 
     env_stop(&e);
 
-    /* Delete the positions file, so that the same bytes are read again, as
-     * after a restart that lost its checkpoint. */
     unlink(e.positions);
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
@@ -12301,9 +10381,6 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
     env_done(&e);
 }
 
-/* Checks that a label the record cannot supply is not added. An absent field
- * and an empty field both mean there is nothing to index, and an entry with
- * "tenant":"" costs an index entry for nothing. */
 static void scenario_gcp_label_fields_absent_and_empty(void)
 {
     env e;
@@ -12324,16 +10401,12 @@ static void scenario_gcp_label_fields_absent_and_empty(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Neither entry got a tenant label. The node is the only label, and the
-     * request carries it once, so no entry has labels of its own. */
     CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\"}") !=
           nullptr);
     const char *entries = strstr(body, "\"entries\":[");
     CHECK(entries != nullptr);
     CHECK_U64(count_substr(entries ? entries : "", "\"labels\":"), 0);
 
-    /* The empty field is still in the payload, because the payload records what
-     * the application wrote. Only the index leaves it out. */
     CHECK(strstr(body, "\"tenant\":\"\"") != nullptr);
     CHECK(strstr(body, "no tenant here") != nullptr);
     CHECK(strstr(body, "empty tenant") != nullptr);
@@ -12344,11 +10417,6 @@ static void scenario_gcp_label_fields_absent_and_empty(void)
     env_done(&e);
 }
 
-/* Checks escaping. Log lines are arbitrary bytes and the request is JSON, so
- * everything that would end the string early must be escaped. Bytes that are
- * not valid UTF-8 must be replaced with valid UTF-8, because the API rejects a
- * request it cannot decode. The entry still arrives, and the server still
- * accepts it. */
 static void scenario_gcp_escapes_hostile_bytes(void)
 {
     env e;
@@ -12361,7 +10429,6 @@ static void scenario_gcp_escapes_hostile_bytes(void)
     gcp_config(&e, &g, "");
     env_start_config(&e);
 
-    /* A quote, a backslash, a tab, and a byte that is not valid UTF-8. */
     it_append_cri(log, TS, "stdout", "F", "say \"hi\" \\ here\tand \xC3\x28 there");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
@@ -12370,8 +10437,6 @@ static void scenario_gcp_escapes_hostile_bytes(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     CHECK(strstr(body, "say \\\"hi\\\" \\\\ here\\t") != nullptr);
-    /* The invalid byte became the replacement character, instead of being sent
-     * as is. */
     CHECK(strstr(body, "\xEF\xBF\xBD") != nullptr);
 
     unsigned long long dropped = 0;
@@ -12384,10 +10449,6 @@ static void scenario_gcp_escapes_hostile_bytes(void)
     env_done(&e);
 }
 
-/* Checks that an ordinary application line is not treated as an access log,
- * even if some of its fields look like one. Without a method or a status there
- * is no request to describe, and a duration that is not whole milliseconds is
- * not a latency. Both stay ordinary fields. */
 static void scenario_gcp_http_request_not_invented(void)
 {
     env e;
@@ -12418,18 +10479,6 @@ static void scenario_gcp_http_request_not_invented(void)
     env_done(&e);
 }
 
-/* Checks that rejected entries in a partialSuccess response are counted as
- * dropped. With partialSuccess, a 200 can still mean that some entries were
- * lost.
- *
- * The sink sets partialSuccess, so an entry the server does not accept (too
- * large, or with a timestamp too far in the future) is rejected alone while the
- * rest of the write succeeds. The rejections come back inside the 200, under
- * error.details[].logEntryErrors, keyed by each entry's index.
- *
- * If the sink counted the whole batch as sent, its own metrics would report a
- * delivery that did not happen. "dropped" is the number people look at to
- * decide whether anything was lost. */
 static void scenario_gcp_partial_success_counts_refusals(void)
 {
     env e;
@@ -12438,7 +10487,6 @@ static void scenario_gcp_partial_success_counts_refusals(void)
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
 
-    /* Two of the four entries are rejected, in the format the API uses. */
     it_stub_set_reply(&g.api,
                       "{\"error\":{\"code\":3,\"message\":\"some entries could not be written\","
                       "\"details\":[{\"@type\":\"type.googleapis.com/"
@@ -12452,8 +10500,6 @@ static void scenario_gcp_partial_success_counts_refusals(void)
 
     write_lines_at_once(log, 4, "two of these will be refused");
 
-    /* Two delivered, two lost. The batch is still released, because a rejected
-     * entry would only be rejected again. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 2,
                          5000));
@@ -12468,10 +10514,6 @@ static void scenario_gcp_partial_success_counts_refusals(void)
     env_done(&e);
 }
 
-/* Checks the same report with the status that the API really uses for it. A
- * partial failure comes back with the status of one rejected entry, 400, and
- * the entries not listed were written. That is two delivered and two lost, not
- * four lost. */
 static void scenario_gcp_partial_success_under_a_400(void)
 {
     env e;
@@ -12503,11 +10545,6 @@ static void scenario_gcp_partial_success_under_a_400(void)
     env_done(&e);
 }
 
-/* Checks a partial failure under a 403. A partial failure has the status of one
- * rejected entry, and that need not be 400. Under a 403, every entry not listed
- * was still written. If the sink treated the 403 as a credential to renew, it
- * would send the batch again, have it written again and get the same response
- * again, for as long as the agent ran. */
 static void scenario_gcp_partial_success_under_a_403(void)
 {
     env e;
@@ -12533,7 +10570,7 @@ static void scenario_gcp_partial_success_under_a_403(void)
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 2);
     it_sleep_ms(600);
-    CHECK(it_stub_requests(&g.api) == 1); /* final, not sent again */
+    CHECK(it_stub_requests(&g.api) == 1);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -12541,11 +10578,6 @@ static void scenario_gcp_partial_success_under_a_403(void)
     env_done(&e);
 }
 
-/* Checks a long list of rejected entries. A batch has up to a thousand entries,
- * and each rejected entry is listed with a message. Here 600 of 800 are
- * rejected, in a response of 300 KB, and the 200 that were written are counted
- * as written. If the response were longer than the sink reads, the sink could
- * not count from it. */
 static void scenario_gcp_counts_a_long_list_of_refusals(void)
 {
     enum { SENT = 800, REFUSED = 600, SENTENCE = 440 };
@@ -12569,7 +10601,6 @@ static void scenario_gcp_counts_a_long_list_of_refusals(void)
     CHECK(reply.len > 256 * 1024 && reply.len < 500 * 1024);
     it_stub_set_reply(&g.api, reply.p);
 
-    /* Written before the agent starts, so that they form one batch. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, SENT, "partly refused");
     gcp_config(&e, &g, "    batch_entries: 1000\n");
@@ -12591,9 +10622,6 @@ static void scenario_gcp_counts_a_long_list_of_refusals(void)
     env_done(&e);
 }
 
-/* Checks that 409 and 499 are retried. A call that was cancelled or that
- * conflicted with another call is not a problem with the entries. So the sink
- * keeps the batch and sends it again, as for a 503. */
 static void scenario_gcp_retries_a_409_and_a_499(void)
 {
     static const int STATUS[] = { 409, 499 };
@@ -12627,13 +10655,6 @@ static void scenario_gcp_retries_a_409_and_a_499(void)
     }
 }
 
-/* Checks that a response too long to read is still a response. A 400 whose body
- * is larger than the sink reads gives the batch a final result: rejected, as
- * the status shows, and as the unread list would have shown entry by entry. If
- * the sink treated it as a failed transfer to retry, it would get the same
- * batch, the same 400 and the same body for as long as the agent ran, with
- * everything behind it waiting. The lines written afterwards show that the sink
- * moved on. */
 static void scenario_gcp_settles_an_answer_too_long_to_read(void)
 {
     env e;
@@ -12654,10 +10675,6 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     CHECK(it_stub_requests(&g.api) == 1);
     CHECK(agent_said(&e, "not read in full", "HTTP 400"));
 
-    /* Also a 200 of the same length. The server accepted the request, because
-     * under partialSuccess a rejection comes with a rejected entry's status,
-     * never a 2xx. If the sink sent the batch again, it would be written twice.
-     * It is written once. */
     it_stub_respond(&g.api, 200);
     write_lines_at_once(log, 3, "taken, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
@@ -12681,11 +10698,6 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     env_done(&e);
 }
 
-/* Checks the same response with the other sinks: a status, and a body longer
- * than the sink reads. A rejection is still a rejection. If sent again, the
- * batch would be rejected again forever, and every file behind it would stay
- * unread. A success is still a success, and if sent again the batch would be
- * stored twice. Only the content of the body is lost. */
 static void scenario_loki_settles_an_answer_too_long_to_read(void)
 {
     env e;
@@ -12719,13 +10731,6 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     env_done(&e);
 }
 
-/* Checks that a response cut short after its header is still a response,
- * because its status has arrived. If the sink treated it as no response, it
- * would send the push again. A push the server had accepted would then be
- * stored twice, and one it rejected would be rejected forever. The test cuts
- * the response in each way the client can tell apart: a body shorter than its
- * length, an unfinished chunk, a reset where a close would have ended the body,
- * and a server that stops part way and sends nothing more until the timeout. */
 static void scenario_loki_settles_an_answer_cut_short(void)
 {
     static const it_cut CUTS[] = { IT_CUT_CLOSE, IT_CUT_CHUNKED, IT_CUT_RESET, IT_CUT_HOLD };
@@ -12767,8 +10772,6 @@ static void scenario_loki_settles_an_answer_cut_short(void)
     env_done(&e);
 }
 
-/* Checks the same for Elasticsearch, which reports a rejection by its
- * status. */
 static void scenario_es_settles_a_refusal_cut_short(void)
 {
     env e;
@@ -12821,8 +10824,6 @@ static void scenario_es_settles_a_refusal_too_long_to_read(void)
     env_done(&e);
 }
 
-/* Checks that stderr goes to its own log, and that a JSON line becomes a
- * jsonPayload with the severity spelled the way Cloud Logging spells it. */
 static void scenario_gcp_json_and_severity(void)
 {
     env e;
@@ -12844,11 +10845,8 @@ static void scenario_gcp_json_and_severity(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != nullptr);
-    /* The application wrote "warn", and the API calls it WARNING. */
     CHECK(strstr(body, "\"severity\":\"WARNING\"") != nullptr);
     CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"disk filling up\"") != nullptr);
-    /* A number, not text. The application wrote 7, and a filter for values
-     * below ten must be able to find it. */
     CHECK(strstr(body, "\"free_pct\":7") != nullptr);
     CHECK(strstr(body, "\"textPayload\"") == nullptr);
 
@@ -12858,13 +10856,6 @@ static void scenario_gcp_json_and_severity(void)
     env_done(&e);
 }
 
-/* Checks that the agent's processing of an entry is shown as labels.
- *
- * A stack trace that arrived as four lines, a line cut at the size limit, and
- * an entry joined from two CRI partial writes are facts about the entry, not
- * about the application. In Cloud Logging, facts about the entry go in its
- * labels. The names are the ones that the Loki and Elasticsearch sinks use, so
- * a query looks the same in every destination. */
 static void scenario_gcp_record_markers(void)
 {
     env e;
@@ -12916,10 +10907,7 @@ static void scenario_gcp_record_markers(void)
 
     CHECK(strstr(body, "\"reassembled\":\"true\"") != nullptr);
     CHECK(strstr(body, "\"truncated\":\"true\"") != nullptr);
-    /* The count, not a flag. */
     CHECK(strstr(body, "\"joined_lines\":\"4\"") != nullptr);
-    /* An entry that needed none of this processing has none of these labels,
-     * because every label on an entry is billed volume. */
     CHECK(strstr(body, "\"joined\":") == nullptr);
 
     env_stop(&e);
@@ -12928,10 +10916,6 @@ static void scenario_gcp_record_markers(void)
     env_done(&e);
 }
 
-/* Checks that without credentials the sink writes nothing and drops nothing.
- * The records wait, and they are sent as soon as the metadata server starts
- * responding. This failure matters most, because it happens on every cluster
- * where Workload Identity is not set up yet. */
 static void scenario_gcp_waits_for_credentials(void)
 {
     env e;
@@ -12953,7 +10937,7 @@ static void scenario_gcp_waits_for_credentials(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
     CHECK_U64(sent, 0);
     CHECK_U64(dropped, 0);
-    CHECK_U64(it_stub_requests(&g.api), 0); /* nothing sent without a token */
+    CHECK_U64(it_stub_requests(&g.api), 0);
 
     it_stub_respond(&g.meta, 200);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
@@ -12964,9 +10948,6 @@ static void scenario_gcp_waits_for_credentials(void)
     env_done(&e);
 }
 
-/* Checks that the sink keeps working when its token expires and is refreshed.
- * The refresh happens because the metadata client schedules it, not because a
- * record arrives. */
 static void scenario_gcp_refreshes_token(void)
 {
     env e;
@@ -12974,7 +10955,7 @@ static void scenario_gcp_refreshes_token(void)
 
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
-    it_stub_token_ttl(&g.meta, 1); /* refreshed at 80% of a second */
+    it_stub_token_ttl(&g.meta, 1);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     gcp_config(&e, &g, "");
@@ -12983,16 +10964,10 @@ static void scenario_gcp_refreshes_token(void)
 
     write_lines(log, 1, "first, before any refresh");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
-    /* One token for the first write, plus one refresh for each 800 ms that the
-     * runner took to get here. A token fetched for a write, or fetched more
-     * often than the timer allows, makes the count higher than that. */
     unsigned  issued = it_stub_tokens_issued(&g.meta);
     long long took   = it_now_ms() - started;
     CHECK(issued >= 1 && issued <= 1 + (unsigned)(took / 800));
 
-    /* Nothing is written while the test waits, so the refresh must come from
-     * the sink's own timer, not from traffic. The test polls instead of
-     * sleeping, so that it takes only as long as the refresh does. */
     for (int waited = 0; waited < 8000 && it_stub_tokens_issued(&g.meta) <= issued; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_tokens_issued(&g.meta) > issued);
@@ -13010,13 +10985,6 @@ static void scenario_gcp_refreshes_token(void)
     env_done(&e);
 }
 
-/* Checks that a write that cannot be started leaves the connection to its idle
- * timer. Here the token contains a line break, which no request may carry. The
- * connection that the last write used stays idle, and the agent closes it after
- * the sink's idle_timeout. If the attempt stopped the idle timer before it
- * found the header it cannot send, and every retry failed the same way, the
- * connection would stay open until the server closed it. That is the race the
- * timer exists to avoid. */
 static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(void)
 {
     env e;
@@ -13025,7 +10993,7 @@ static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 204);
     it_stub_keep_conns(&g.api, 60000, false);
-    it_stub_token_ttl(&g.meta, 1); /* refreshed at 80% of a second */
+    it_stub_token_ttl(&g.meta, 1);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     gcp_config(&e, &g, "    idle_timeout: 5s\n");
@@ -13035,10 +11003,6 @@ static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
     CHECK_U64(it_stub_connections(&g.api), 1);
 
-    /* Break the tokens only now, after the write with a good token, however
-     * late the runner got here. They are bad from the second refresh on,
-     * because a refresh between reading the count and setting it still returns
-     * a good one. */
     unsigned bad = it_stub_tokens_issued(&g.meta) + 2;
     it_stub_token_break(&g.meta, bad);
     for (int waited = 0; waited < 5000 && it_stub_tokens_issued(&g.meta) < bad; waited += 50)
@@ -13051,7 +11015,7 @@ static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(
     wait_kept_closed(&g.api, 8000);
     CHECK_U64(it_stub_client_closed(&g.api), 1);
     CHECK_U64(it_stub_server_closed(&g.api), 0);
-    CHECK_U64(it_stub_requests(&g.api), 1); /* none sent with the bad token */
+    CHECK_U64(it_stub_requests(&g.api), 1);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -13059,8 +11023,6 @@ static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(
     env_done(&e);
 }
 
-/* Checks that a 503 means "not now". The batch is kept and sent again until it
- * is delivered. */
 static void scenario_gcp_retries_5xx(void)
 {
     env e;
@@ -13095,9 +11057,6 @@ static void scenario_gcp_retries_5xx(void)
     env_done(&e);
 }
 
-/* Checks that a write that keeps failing is logged, with its reason, at a level
- * an operator sees. Otherwise a Cloud Logging outage would show only as a
- * rising retry counter, with nothing in the log above debug level. */
 static void scenario_gcp_says_why_it_retries(void)
 {
     env e;
@@ -13124,8 +11083,6 @@ static void scenario_gcp_says_why_it_retries(void)
     env_done(&e);
 }
 
-/* Checks that a redirect is handled like an outage, and that the log names the
- * location the server pointed to, as in the other sinks. */
 static void scenario_gcp_holds_a_redirect(void)
 {
     env e;
@@ -13159,9 +11116,6 @@ static void scenario_gcp_holds_a_redirect(void)
     env_done(&e);
 }
 
-/* Checks that a 400 means "never". A retry would fail the same way until the
- * agent restarts, so the batch is dropped, counted and logged with the
- * reason. */
 static void scenario_gcp_drops_4xx(void)
 {
     env e;
@@ -13182,7 +11136,6 @@ static void scenario_gcp_drops_4xx(void)
     it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent);
     CHECK_U64(sent, 0);
 
-    /* Dropped, not retried: one request, not a stream of them. */
     it_sleep_ms(600);
     CHECK(it_stub_requests(&g.api) <= 2);
 
@@ -13192,9 +11145,6 @@ static void scenario_gcp_drops_4xx(void)
     env_done(&e);
 }
 
-/* Checks that a 401 is not permanent the way a 400 is. Tokens expire and
- * bindings get edited, so the batch is kept and sent again instead of being
- * dropped. */
 static void scenario_gcp_retries_401(void)
 {
     env e;
@@ -13223,8 +11173,6 @@ static void scenario_gcp_retries_401(void)
     env_done(&e);
 }
 
-/* Checks that configured identity overrides the metadata server. This makes the
- * sink usable from a cluster that is not GKE. */
 static void scenario_gcp_config_overrides_metadata(void)
 {
     env e;
@@ -13256,11 +11204,6 @@ static void scenario_gcp_config_overrides_metadata(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------------------- parsing -- */
-
-/* Sets up the scenarios below: one container, the stdout sink writing to a
- * file, and the parse settings the scenario tests. Returns the log path. */
 static char *parse_env(env *e, const char *parse_block)
 {
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
@@ -13276,9 +11219,6 @@ static char *parse_env(env *e, const char *parse_block)
     return log;
 }
 
-/* Checks that lift_fields off keeps the derived severity, which is cheap and
- * useful, but stops the payload's own keys from being sent with every
- * record. */
 static void scenario_json_lift_fields_off(void)
 {
     env e;
@@ -13289,17 +11229,12 @@ static void scenario_json_lift_fields_off(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"level\":\"error\",\"msg\":\"boom\",\"request_id\":\"abc\"}");
-    /* A timestamp the agent rejects (here 3, an implausible time) is normally
-     * kept as a field. With lift_fields off there are no fields, so it is not
-     * kept either. */
     it_append_cri(log, TS, "stdout", "F", "{\"t\":3,\"msg\":\"epoch\"}");
 
     if (expect_lines(&e, 2, 5000)) {
         it_lines l = it_read_lines(e.out);
         char    *sev = it_json_str(l.line[0], "severity");
         char    *msg = it_json_str(l.line[0], "message");
-        /* The severity names are Cloud Logging's names everywhere, which are
-         * also close enough to what other destinations expect. */
         CHECK_STR(sev ? sev : "", "ERROR");
         CHECK_STR(msg ? msg : "", "boom");
         CHECK(strstr(l.line[0], "request_id") == nullptr);
@@ -13314,8 +11249,6 @@ static void scenario_json_lift_fields_off(void)
     env_done(&e);
 }
 
-/* Checks configurable key names. Applications do not agree on what the keys are
- * called, so the names are configured instead of guessed. */
 static void scenario_json_custom_keys(void)
 {
     env e;
@@ -13341,10 +11274,6 @@ static void scenario_json_custom_keys(void)
         char    *ts  = it_json_str(l.line[0], "ts");
         CHECK_STR(sev ? sev : "", "WARNING");
         CHECK_STR(msg ? msg : "", "disk filling");
-        /* The payload's own timestamp overrides the runtime's. The application
-         * knows when the event happened, and the runtime knows when it was
-         * written. That holds when the two are within a day of each other, as
-         * these are. */
         CHECK(ts && strncmp(ts, "2026-08-21T03:04:05", 19) == 0);
         free(sev);
         free(msg);
@@ -13357,9 +11286,6 @@ static void scenario_json_custom_keys(void)
     env_done(&e);
 }
 
-/* Checks the JSON field limits. A log line must not bring unbounded structure:
- * without the limits, a payload with a thousand keys would cost a thousand
- * allocations per record. */
 static void scenario_json_field_caps(void)
 {
     env e;
@@ -13378,14 +11304,11 @@ static void scenario_json_field_caps(void)
                   "\"long\":\"0123456789abcdef0123456789abcdef\"}");
 
     if (expect_lines(&e, 1, 5000)) {
-        /* Three fields kept, not six. Which three does not matter. The test
-         * checks only that the limit held. */
         unsigned long long lifted = 0;
         CHECK(it_metric(e.port, "logagent_fields_lifted_total", &lifted));
         CHECK_U64(lifted, 3);
 
         it_lines l = it_read_lines(e.out);
-        /* No value longer than max_field_bytes was kept whole. */
         CHECK(strstr(l.line[0], "0123456789abcdef0123456789abcdef") == nullptr);
         it_free_lines(&l);
     }
@@ -13395,8 +11318,6 @@ static void scenario_json_field_caps(void)
     env_done(&e);
 }
 
-/* Checks that a line that starts with a brace but is not JSON passes through.
- * Such a line is a message, not an error. */
 static void scenario_json_invalid_passes_through(void)
 {
     env e;
@@ -13420,16 +11341,13 @@ static void scenario_json_invalid_passes_through(void)
 
     unsigned long long malformed = 0;
     it_metric(e.port, "logagent_lines_malformed_total", &malformed);
-    CHECK_U64(malformed, 0); /* a non-JSON line is not a malformed CRI line */
+    CHECK_U64(malformed, 0);
 
     env_stop(&e);
     free(log);
     env_done(&e);
 }
 
-/* Checks severity spellings. Severity is written in many ways. The ones that
- * matter are the ones real libraries emit: words, syslog numbers, and Cloud
- * Logging's own scale. */
 static void scenario_json_severity_spellings(void)
 {
     env e;
@@ -13459,14 +11377,13 @@ static void scenario_json_severity_spellings(void)
                 seen++;
             }
             if (m && strcmp(m, "c") == 0) {
-                CHECK_STR(s ? s : "", "ERROR"); /* syslog 3 */
+                CHECK_STR(s ? s : "", "ERROR");
                 seen++;
             }
             if (m && strcmp(m, "d") == 0) {
                 CHECK_STR(s ? s : "", "CRITICAL");
                 seen++;
             }
-            /* An unknown word means "no severity", not "info". */
             if (m && strcmp(m, "e") == 0) {
                 CHECK(s == nullptr);
                 seen++;
@@ -13474,8 +11391,6 @@ static void scenario_json_severity_spellings(void)
             free(m);
             free(s);
         }
-        /* All five cases were found. If messages were no longer extracted, none
-         * of the cases would match, and every check above would be skipped. */
         CHECK_U64(seen, 5);
         it_free_lines(&l);
     }
@@ -13484,8 +11399,6 @@ static void scenario_json_severity_spellings(void)
     free(log);
     env_done(&e);
 }
-
-/* ----------------------------------------------------------- multiline -- */
 
 static char *multiline_env(env *e, const char *ml)
 {
@@ -13552,8 +11465,6 @@ static void scenario_multiline_python(void)
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
         char *m = it_json_str(l.line[0], "message");
-        /* The exception line is not indented but is still part of the
-         * traceback, and it is the line people actually read. */
         CHECK(m && strstr(m, "ValueError: boom"));
         free(m);
         it_free_lines(&l);
@@ -13585,8 +11496,6 @@ static void scenario_multiline_go(void)
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
         char *m = it_json_str(l.line[0], "message");
-        /* The whole dump is in one record: the blank line, the goroutine
-         * header, both halves of the frame, and the exit line that ended it. */
         CHECK(m && strstr(m, "goroutine 1"));
         CHECK(m && strstr(m, "main.main()"));
         CHECK(m && strstr(m, "main.go:12"));
@@ -13649,8 +11558,6 @@ static void scenario_multiline_pattern_mode(void)
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
-        /* Checks where the groups were split, not only how many there are,
-         * because a boundary off by one line also gives two records. */
         CHECK(has_message(&l, "BEGIN first\nmiddle"));
         CHECK(has_message(&l, "BEGIN second\ntail"));
         it_free_lines(&l);
@@ -13661,8 +11568,6 @@ static void scenario_multiline_pattern_mode(void)
     env_done(&e);
 }
 
-/* Checks multiline max_lines. A group that never ends would grow without limit.
- * max_lines is the limit, and each cut is counted so that it can be noticed. */
 static void scenario_multiline_max_lines(void)
 {
     env e;
@@ -13688,7 +11593,6 @@ static void scenario_multiline_max_lines(void)
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
             if (m) {
-                /* Four lines each, never more. */
                 size_t nl = 0;
                 for (const char *p = m; *p; p++)
                     nl += (*p == '\n');
@@ -13704,11 +11608,6 @@ static void scenario_multiline_max_lines(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------------- redaction -- */
-
-/* Writes a configuration with a redact section, one container and a stdout
- * sink. Returns the log path. The section is passed in so that each case reads
- * as its own policy. */
 static char *redact_env(env *e, const char *redact)
 {
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
@@ -13724,8 +11623,6 @@ static char *redact_env(env *e, const char *redact)
     return log;
 }
 
-/* Returns true when `needle` appears anywhere in the output file. This is the
- * leak check, so it searches the raw output on purpose, not a parsed field. */
 static bool output_contains(env *e, const char *needle)
 {
     bool     found = false;
@@ -13758,11 +11655,6 @@ static void scenario_redact_masks_a_pair(void)
     env_done(&e);
 }
 
-/* Checks that a reload that changes the keys changes what is masked, starting
- * with the next line of a file the agent was already reading. The pipeline
- * keeps a file's rule, and the compiled form the scanner uses, between records.
- * Both belong to the configuration they were built from, and are freed with
- * it. */
 static void scenario_redact_follows_a_reload(void)
 {
     env e;
@@ -13776,7 +11668,6 @@ static void scenario_redact_follows_a_reload(void)
         CHECK(!output_contains(&e, "hunter2"));
         CHECK(output_contains(&e, "token=opensesame"));
 
-        /* The same file, the other key. */
         free(redact_env(&e, "redact:\n  keys: [token]\n"));
         it_signal(&e.proc, SIGHUP);
         it_sleep_ms(500);
@@ -13794,8 +11685,6 @@ static void scenario_redact_follows_a_reload(void)
     env_done(&e);
 }
 
-/* ----------------------------------------------------------- edit rules -- */
-
 static void edit_config(env *e, const char *edit)
 {
     env_config(e,
@@ -13812,8 +11701,6 @@ static void edit_config(env *e, const char *edit)
                edit, e->out);
 }
 
-/* Returns whether the record whose message is `msg` was written, with `has` in
- * it and without `lacks`. Either may be nullptr. */
 static bool edited_as(env *e, const char *msg, const char *has, const char *lacks)
 {
     char marker[128];
@@ -13832,11 +11719,6 @@ static bool edited_as(env *e, const char *msg, const char *has, const char *lack
     return ok;
 }
 
-/* Checks that the edit rules change the fields that a record reaches its sinks
- * with, and that a route sees the changed fields. Rules that name no pod form
- * one program for every file. A reload to rules that name a pod gives each file
- * its own program, starting with the next line of files already being read. A
- * reload back returns to one program. */
 static void scenario_edit_rules_change_the_fields(void)
 {
     env e;
@@ -13867,10 +11749,6 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(edited_as(&e, "one", "\"code\":\"503\"", "\"usr\""));
         CHECK(edited_as(&e, "two", "\"user\":\"eve\"", "failed"));
         CHECK(edited_as(&e, "two", "\"keep\":\"me\"", "\"usr\""));
-        /* Record "one" has two fields removed, one renamed and one set. Record
-         * "two" has one renamed. The field set on the healthz record is not
-         * counted, because a route then dropped that record. Only records that
-         * go on to a sink are counted. */
         CHECK(it_wait_metric(e.port, "logagent_fields_edited_total", 5, 3000));
         unsigned long long edits = 0, dropped = 0;
         CHECK(it_metric(e.port, "logagent_fields_edited_total", &edits));
@@ -13878,13 +11756,9 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
                         &dropped));
         CHECK_U64(dropped, 1);
-        /* Four rules, built into one program for the three records of both
-         * files. */
         CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 4);
         CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 1);
 
-        /* Rules for a namespace and for a container: each file gets its own
-         * program. */
         edit_config(&e, "edit:\n"
                         "  - match: { namespace: prod }\n"
                         "    set: { where: prod-only }\n"
@@ -13902,11 +11776,9 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(edited_as(&e, "three", "\"code\":\"1\"", nullptr));
         CHECK(edited_as(&e, "four", "\"usr\":\"eve\"", "\"code\""));
         CHECK(edited_as(&e, "four", nullptr, "prod-only"));
-        /* Two rules now, and a program built for each of the two files. */
         CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 2);
         CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 3);
 
-        /* Rules that name no pod again. */
         edit_config(&e, "edit:\n"
                         "  - set: { all: \"1\" }\n"
                         "  - match: { where: \"code >= 2\" }\n"
@@ -13923,10 +11795,8 @@ static void scenario_edit_rules_change_the_fields(void)
         CHECK(edited_as(&e, "five", "\"code\":\"1\"", "status"));
         CHECK(edited_as(&e, "six", "\"all\":\"1\"", "\"code\""));
         CHECK(edited_as(&e, "six", "\"status\":\"2\"", nullptr));
-        /* One program for both files again. */
         CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 4);
 
-        /* No rules at all: the fields stay as they were written. */
         edit_config(&e, "");
         it_signal(&e.proc, SIGHUP);
         it_sleep_ms(500);
@@ -13934,7 +11804,6 @@ static void scenario_edit_rules_change_the_fields(void)
         if (expect_lines(&e, 7, 8000)) {
             it_wait_settled(e.out, 400, 3000);
             CHECK(edited_as(&e, "seven", "\"code\":\"2\"", "\"all\""));
-            /* With no rules, there is no program to build. */
             CHECK_U64(metric_now(e.port, "logagent_edit_rules"), 0);
             CHECK_U64(metric_now(e.port, "logagent_edit_programs_built_total"), 4);
         }
@@ -13960,12 +11829,6 @@ static void routes_config(env *e, const char *routes)
                e->out, routes);
 }
 
-/* Checks how routing programs are built. A routing table that names no pod is
- * one program for every file. A reload to a table that names a pod gives each
- * file its own program, starting with the next line of files already being
- * read. Conditions on the pod are resolved when the program is built. A reload
- * back returns to one program. Each file's records are handled by the rules
- * that the table applies to them. */
 static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
 {
     env e;
@@ -13994,12 +11857,8 @@ static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
         CHECK(edited_as(&e, "four", nullptr, nullptr));
         CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
                              2, 3000));
-        /* Two files, five records, one program. */
         CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 1);
 
-        /* A rule for a namespace and one for a container: each file gets its
-         * own program, which keeps only the conditions that its pod does not
-         * decide. */
         routes_config(&e, "  - { match: { namespace: prod, field: \"quiet=1\" }, action: drop }\n"
                           "  - { match: { container: web, min_severity: error }, sinks: [out] }\n"
                           "  - { match: { container: web }, action: drop }\n"
@@ -14019,18 +11878,14 @@ static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
         CHECK(edited_as(&e, "eight", nullptr, nullptr));
         CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}",
                              4, 3000));
-        /* A program built for each of the two files. */
         CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 3);
         it_append_cri(api, TS, "stdout", "F", "{\"msg\":\"nine\"}");
         it_append_cri(web, TS, "stdout", "F", "{\"msg\":\"ten\",\"level\":\"fatal\"}");
         ok = expect_lines(&e, 7, 8000);
     }
     if (ok) {
-        /* Built once: more records from the same files build no more
-         * programs. */
         CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 3);
 
-        /* A table that names no pod again. */
         routes_config(&e, "  - { match: { field: \"quiet=1\" }, action: drop }\n"
                           "  - { match: {}, sinks: [out] }\n");
         it_signal(&e.proc, SIGHUP);
@@ -14043,7 +11898,6 @@ static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
             CHECK_U64(it_count_lines(e.out), 9);
             CHECK(edited_as(&e, "eleven", nullptr, nullptr));
             CHECK(edited_as(&e, "thirteen", nullptr, nullptr));
-            /* One program for both files again. */
             CHECK_U64(metric_now(e.port, "logagent_route_programs_built_total"), 4);
         }
     }
@@ -14054,9 +11908,6 @@ static void scenario_a_routing_table_is_one_program_or_a_file_s(void)
     env_done(&e);
 }
 
-/* Checks that a field extracted by the JSON parser is masked. The parser moves
- * api_key out of the object and the sinks write the extracted field, so the
- * field must be masked, not only the message. */
 static void scenario_redact_lifted_field(void)
 {
     env e;
@@ -14103,9 +11954,6 @@ static void scenario_redact_shapes_in_text(void)
     env_done(&e);
 }
 
-/* Checks that an override with empty lists turns redaction off for one
- * workload. The vault container's lines pass unchanged, while the same pair is
- * masked everywhere else. */
 static void scenario_redact_per_workload_optout(void)
 {
     env e;
@@ -14143,10 +11991,6 @@ static void scenario_redact_per_workload_optout(void)
     env_done(&e);
 }
 
-/* Checks severity from an extracted status. A JSON access log has a status and
- * no level. The record's severity comes from the extracted field, with the same
- * mapping the text access log parsers use. An explicit level next to the status
- * still takes precedence. */
 static void scenario_severity_from_lifted_status(void)
 {
     env e;
@@ -14190,9 +12034,6 @@ static void scenario_severity_from_lifted_status(void)
     env_done(&e);
 }
 
-/* Checks that a PEM block that arrives as many lines is masked as one. The
- * joiner joins it into one record, and the masking sees one record, so the
- * whole block becomes one mask. */
 static void scenario_redact_pem_across_join(void)
 {
     env e;
@@ -14224,11 +12065,6 @@ static void scenario_redact_pem_across_join(void)
     env_done(&e);
 }
 
-/* Checks that a rotated file's last group closes when reading reaches the end
- * of the file, not when the flush timeout expires. The next line is in the next
- * file, so there is nothing to wait for and nothing to count as cut. The
- * timeout here is set far beyond the waits below on purpose. If the record
- * arrives at all, the end of the file sent it, not the timer. */
 static void scenario_rotation_closes_the_last_group(void)
 {
     env e;
@@ -14239,7 +12075,6 @@ static void scenario_rotation_closes_the_last_group(void)
 
     it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:00 first");
     it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:01 second");
-    /* "second" closes "first" and stays open, waiting for the next line. */
     if (!expect_lines(&e, 1, 8000))
         goto out;
 
@@ -14248,8 +12083,6 @@ static void scenario_rotation_closes_the_last_group(void)
     CHECK(rename(log, rotated) == 0);
     it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:03 third");
 
-    /* The line after "second" is "third", in the next file. Only reaching the
-     * end of the rotated file can send "second" before the 60 s timer would. */
     if (expect_lines(&e, 2, 8000)) {
         it_wait_settled(e.out, 400, 3000);
         it_lines l = it_read_lines(e.out);
@@ -14267,8 +12100,6 @@ out:
     env_done(&e);
 }
 
-/* Checks per-container multiline rules. Different containers use different
- * languages, so the rule list chooses a rule per file. */
 static void scenario_multiline_per_container_rules(void)
 {
     env e;
@@ -14325,13 +12156,6 @@ static void scenario_multiline_per_container_rules(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------------------- routing -- */
-
-/* Checks that a table with no catch-all route is allowed, and that a record
- * that matches no route is dropped and counted. This is on purpose, because
- * keeping the record silently would mean an unbounded queue that no one asked
- * for. */
 static void scenario_route_no_match_drops(void)
 {
     env e;
@@ -14360,8 +12184,6 @@ static void scenario_route_no_match_drops(void)
     env_done(&e);
 }
 
-/* Checks one record going to two destinations, through two independent queues.
- * The record is released only after both have accepted it. */
 static void scenario_route_fans_out(void)
 {
     env e;
@@ -14399,9 +12221,6 @@ static void scenario_route_fans_out(void)
     env_done(&e);
 }
 
-/* Checks routing on the stream. stderr usually holds the important part of a
- * container's output, so a route can match on the stream directly instead of
- * through a filter. */
 static void scenario_route_by_stream(void)
 {
     env e;
@@ -14436,8 +12255,6 @@ static void scenario_route_by_stream(void)
     env_done(&e);
 }
 
-/* Checks that min_severity is evaluated after JSON lifting. This is the only
- * order that works, because the severity is in the payload, not in the path. */
 static void scenario_route_by_severity(void)
 {
     env e;
@@ -14477,8 +12294,6 @@ static void scenario_route_by_severity(void)
     env_done(&e);
 }
 
-/* Checks that the first matching route wins. So a drop rule above a catch-all
- * excludes records, and a rule below a catch-all never matches. */
 static void scenario_route_first_match_wins(void)
 {
     env e;
@@ -14524,11 +12339,6 @@ static void scenario_route_first_match_wins(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------- sink failures -- */
-
-/* Checks that the Loki sink times out a request that gets no response. A server
- * that accepts the request and then sends nothing is worse than one that
- * refuses it. Without the agent's own timeout the batch would hang. */
 static void scenario_loki_request_timeout(void)
 {
     env e;
@@ -14544,15 +12354,9 @@ static void scenario_loki_request_timeout(void)
 
     write_lines(log, 2, "into the void");
 
-    /* The stub keeps the connection open and sends nothing. It is a single
-     * forked child, so it does not accept a second connection either. So the
-     * test proves that the agent gave up by itself through the retry counter,
-     * not through a second request. */
     CHECK(it_stub_wait_requests(&stub, 1, 10000));
     CHECK(it_wait_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", 1, 10000));
 
-    /* The agent gave up on the request, not on the records. It still holds
-     * them. */
     unsigned long long dropped = 0, sent = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
@@ -14565,9 +12369,6 @@ static void scenario_loki_request_timeout(void)
     env_done(&e);
 }
 
-/* Checks that a batch is sent again on a new connection when the connection
- * dies during the request. A reset connection is not a final result, and the
- * old connection is gone. */
 static void scenario_loki_connection_reset(void)
 {
     env e;
@@ -14597,8 +12398,6 @@ static void scenario_loki_connection_reset(void)
     env_done(&e);
 }
 
-/* Checks that one sink being down does not stop another sink. Each sink has its
- * own queue so that a stalled Loki does not stall everything. */
 static void scenario_one_sink_stalled_other_flows(void)
 {
     env e;
@@ -14641,11 +12440,6 @@ static void scenario_one_sink_stalled_other_flows(void)
     env_done(&e);
 }
 
-
-/* --------------------------------------------------------------- input -- */
-
-/* Checks that a line longer than one read is joined across reads. read_chunk
- * sets the read size for throughput. It does not limit the length of a line. */
 static void scenario_read_chunk_smaller_than_a_line(void)
 {
     env e;
@@ -14683,9 +12477,6 @@ static void scenario_read_chunk_smaller_than_a_line(void)
     env_done(&e);
 }
 
-/* Checks input.max_open_files. File descriptors are a fixed resource on a node
- * with hundreds of containers. So the number of open files has a configured
- * limit, and the agent counts each time it reaches the limit. */
 static void scenario_max_open_files(void)
 {
     env e;
@@ -14722,12 +12513,6 @@ static void scenario_max_open_files(void)
     env_done(&e);
 }
 
-/* Checks that logagent_files_over_limit reports the files left unopened by the
- * limit as a state, in addition to the counter of attempts. The gauge equals
- * the number of files the last scan left unopened, stays the same scan after
- * scan, and drops to zero once a reload raises the limit. The attempt counter
- * does not change between two scans, so an alert on it would clear while the
- * files are still unread. */
 static void scenario_files_past_the_limit_are_a_state(void)
 {
     env e;
@@ -14772,13 +12557,6 @@ static void scenario_files_past_the_limit_are_a_state(void)
     env_done(&e);
 }
 
-/* Checks that start_position: end also applies to files the agent opens later.
- * On a node never collected before, start_position: end skips what is already
- * in the files. That includes files the first scan could not open, because of
- * input.max_open_files or a full descriptor table. Such a file is opened by a
- * later scan. If it were read from byte zero then, the agent would ship the
- * backlog that the setting is meant to skip. So the start offset is decided and
- * saved at the first scan. */
 static void scenario_start_at_end_holds_for_files_opened_later(void)
 {
     env e;
@@ -14801,8 +12579,6 @@ static void scenario_start_at_end_holds_for_files_opened_later(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_file_limit_hits_total", 1, 6000));
 
-    /* The log names the file left out. The test deletes the other file, which
-     * frees its slot. */
     const char *left = nullptr;
     it_lines    log  = it_read_lines(e.errlog);
     for (size_t i = 0; i < log.count && !left; i++)
@@ -14831,11 +12607,6 @@ out:
     env_done(&e);
 }
 
-/* Checks input.max_record_bytes for multiline groups. A joined group is limited
- * by the size of one record, not only by the multiline limits. The line that
- * would take the group past input.max_record_bytes starts the next group. Every
- * line arrives, each record stays within the limit, no line is cut, and each
- * split is counted as a cut join. */
 static void scenario_max_record_bytes(void)
 {
     env e;
@@ -14859,9 +12630,6 @@ static void scenario_max_record_bytes(void)
                e.out);
     env_start_config(&e);
 
-    /* Write enough continuation lines to pass max_record_bytes well before the
-     * multiline limit. The record limit must be the one that applies here.
-     * Otherwise the case tests the multiline limit instead. */
     it_append_cri(log, TS, "stdout", "F", "start of something long");
     for (int i = 0; i < 100; i++)
         it_append_cri(log, TS, "stdout", "F", "  a continuation line of about forty characters");
@@ -14890,8 +12658,6 @@ static void scenario_max_record_bytes(void)
         it_free_lines(&l);
     }
 
-    /* Each split counts as a cut, and so does the timeout that closed the last
-     * group. */
     unsigned long long cut = 0;
     it_metric(e.port, "logagent_multiline_cut_total", &cut);
     CHECK_U64(cut, records);
@@ -14901,16 +12667,11 @@ static void scenario_max_record_bytes(void)
     env_done(&e);
 }
 
-/* Checks input.collect_self: true. The agent skips its own log by default, but
- * it can be configured to collect it. That is safe here only because the sink
- * does not write to the file being read. */
 static void scenario_collect_self_on(void)
 {
     env e;
     env_init(&e);
 
-    /* A container log that looks like the agent's own: the same namespace and
-     * pod as the Downward API values set below. */
     char *mine = it_make_container_dir(e.root, "logagent-ns", "logagent-pod", UID_A, "agent",
                                        "0.log");
     write_lines(mine, 2, "pretending to be my own output");
@@ -14941,8 +12702,6 @@ static void scenario_collect_self_on(void)
     env_done(&e);
 }
 
-/* Checks that with the default setting the agent skips the same file. It
- * matches the file by namespace and pod name before it opens a descriptor. */
 static void scenario_collect_self_off(void)
 {
     env e;
@@ -14984,10 +12743,6 @@ static void scenario_collect_self_off(void)
     env_done(&e);
 }
 
-/* Checks that the agent does not read the output of a file sink placed inside
- * the log tree. This is a worse form of reading its own log, because every
- * record written becomes another line to read, without end. The agent detects
- * the file by device and inode, not from the configuration. */
 static void scenario_file_sink_inside_the_tree(void)
 {
     env e;
@@ -15017,8 +12772,6 @@ static void scenario_file_sink_inside_the_tree(void)
     CHECK(it_wait_lines(sink_path, 3, 6000));
     it_wait_settled(sink_path, 600, 3000);
 
-    /* Three lines in, three lines out. If the agent read the sink's own file,
-     * the file would grow without end. */
     CHECK_U64(it_count_lines(sink_path), 3);
 
     env_stop(&e);
@@ -15026,9 +12779,6 @@ static void scenario_file_sink_inside_the_tree(void)
     env_done(&e);
 }
 
-/* Checks that the agent ignores paths it does not expect. /var/log/pods holds
- * directories that other programs created. The agent reads only
- * <ns>_<pod>_<uid>/<container>/<n>.log. */
 static void scenario_ignores_foreign_paths(void)
 {
     env e;
@@ -15080,11 +12830,6 @@ static void scenario_ignores_foreign_paths(void)
     env_done(&e);
 }
 
-/* ---------------------------------------------------------- checkpoint -- */
-
-/* Returns the offset saved for the first file in the positions file. A file
- * that only exists proves nothing. The agent writes a known file with nothing
- * acknowledged with offset zero, which is correct. */
 static unsigned long long position_offset(const char *path)
 {
     it_lines           l   = it_read_lines(path);
@@ -15098,16 +12843,11 @@ static unsigned long long position_offset(const char *path)
     return off;
 }
 
-/* Returns true if the positions file has an entry that starts with `word`.
- * "skip " finds a skip mark. A skip mark records that the rules discard
- * everything a file produces, so that the next start begins at the file's end
- * instead of reading it again from byte zero. "stop " finds a stop entry that
- * still has records to deliver. */
 static bool positions_have(const char *path, const char *word)
 {
     it_lines l     = it_read_lines(path);
     bool     found = false;
-    for (size_t i = 1; i < l.count; i++) /* line 0 is the magic line */
+    for (size_t i = 1; i < l.count; i++)
         if (strncmp(l.line[i], word, strlen(word)) == 0)
             found = true;
     it_free_lines(&l);
@@ -15134,8 +12874,6 @@ static bool wait_for_mark(const char *path, int timeout_ms)
     return wait_for_entry(path, "skip ", timeout_ms);
 }
 
-/* Checks that positions are written while the agent runs, not only when it
- * stops. So a kill -9 loses at most one checkpoint interval. */
 static void scenario_checkpoint_written_periodically(void)
 {
     env e;
@@ -15157,9 +12895,6 @@ static void scenario_checkpoint_written_periodically(void)
     write_lines(log, 3, "checkpoint me");
     CHECK(expect_lines(&e, 3, 6000));
 
-    /* The file must be written before any shutdown, and it must hold the
-     * position, not only exist. A file with the magic line and offset zero
-     * causes the same replay on restart as no file at all. */
     unsigned long long off = 0;
     for (int waited = 0; waited < 4000 && off == 0; waited += 100) {
         off = position_offset(e.positions);
@@ -15174,8 +12909,6 @@ static void scenario_checkpoint_written_periodically(void)
     env_done(&e);
 }
 
-/* Checks that the agent starts as if there were no positions file when the file
- * cannot be parsed. A corrupt file is not a reason to refuse to start. */
 static void scenario_corrupt_positions_file(void)
 {
     env e;
@@ -15203,9 +12936,6 @@ static void scenario_corrupt_positions_file(void)
     env_done(&e);
 }
 
-/* Checks that a sink that never acknowledges stops the checkpoint from moving.
- * An offset may be saved only after every sink has acknowledged it. Otherwise a
- * restart would skip exactly the records that were lost. */
 static void scenario_checkpoint_waits_for_acknowledgement(void)
 {
     env e;
@@ -15235,7 +12965,6 @@ static void scenario_checkpoint_waits_for_acknowledgement(void)
     CHECK(it_stub_wait_requests(&stub, 1, 8000));
     it_sleep_ms(300);
 
-    /* Nothing is acknowledged, so the saved offset is still zero. */
     CHECK_U64(position_offset(e.positions), 0);
 
     it_stub_respond(&stub, 204);
@@ -15249,8 +12978,6 @@ static void scenario_checkpoint_waits_for_acknowledgement(void)
     free(log);
     env_done(&e);
 }
-
-/* ------------------------------------------------------------ telemetry -- */
 
 static void scenario_health_endpoints(void)
 {
@@ -15280,8 +13007,6 @@ static void scenario_health_endpoints(void)
         CHECK(strstr(readyz, "200") != nullptr);
     free(readyz);
 
-    /* A path that does not exist returns 404. It must not crash the agent or
-     * return 200. */
     char *nope = it_http_get(e.port, "/nope");
     CHECK(nope != nullptr);
     if (nope)
@@ -15293,14 +13018,6 @@ static void scenario_health_endpoints(void)
     env_done(&e);
 }
 
-
-/* Checks that a client that sends bytes but never finishes a request head does
- * not keep its connection slot. Only a complete request head counts as
- * progress. The connection table has a fixed number of slots shared with all
- * real clients. A client that could extend the idle deadline by sending one
- * byte at a time would hold a slot for the whole request timeout without making
- * a request. So the agent closes it at the idle deadline, which is enough time
- * for any real request head. */
 static void scenario_a_dribbling_peer_does_not_hold_its_slot(void)
 {
     env e;
@@ -15320,18 +13037,12 @@ static void scenario_a_dribbling_peer_does_not_hold_its_slot(void)
     int fd = it_dial(e.port);
     CHECK(fd >= 0);
     if (fd >= 0) {
-        /* Send one byte every second. If any byte extended the deadline, this
-         * would keep the connection open until the 30 s request timeout. The
-         * limit here is well below that, so a pass means that the idle deadline
-         * closed the connection. */
         int took = it_dribble_until_closed(fd, 1000, 20000);
         CHECK(took >= 0);
         CHECK(took < 20000);
         close(fd);
     }
 
-    /* The listener must still serve requests after it closed the slow
-     * client. */
     char *healthz = it_http_get(e.port, "/healthz");
     CHECK(healthz && strstr(healthz, "200") != nullptr);
     free(healthz);
@@ -15341,12 +13052,6 @@ static void scenario_a_dribbling_peer_does_not_hold_its_slot(void)
     env_done(&e);
 }
 
-
-/* -------------------------------------------------------------- reload -- */
-
-/* Checks that a reload can add a sink to a running agent. Lines written after
- * the reload go to the new sink as the new routes direct. Lines written before
- * stay where they were sent. The new sink does not receive old lines. */
 static void scenario_reload_adds_a_sink(void)
 {
     env e;
@@ -15396,10 +13101,6 @@ static void scenario_reload_adds_a_sink(void)
     env_done(&e);
 }
 
-/* Checks that a reload that changes a sink's settings creates the sink anew
- * with the new settings. The old sink passes its queue to the new one, finishes
- * the batch it holds (none here), and then closes its connection. The agent
- * closes the connection, not the server. The new sink keeps the same name. */
 static void scenario_reload_remakes_a_changed_sink(void)
 {
     env e;
@@ -15437,10 +13138,6 @@ static void scenario_reload_remakes_a_changed_sink(void)
     env_done(&e);
 }
 
-/* Returns every push body that a Loki stub kept, decompressed and joined in
- * order. The caller frees the result. Each line appears as it was written, once
- * per entry. The protobuf's zero bytes are replaced with spaces so that the
- * result is one searchable string. */
 static char *loki_kept_plain(const it_stub *s)
 {
     buf all = BUF_INIT;
@@ -15464,8 +13161,6 @@ static char *loki_kept_plain(const it_stub *s)
     return all.p;
 }
 
-/* Writes the configuration that both tests start from: a file sink that stays
- * and a Loki sink that a reload removes. */
 static void keep_and_gone_config(env *e, int port, const char *drain)
 {
     env_config(e,
@@ -15480,7 +13175,6 @@ static void keep_and_gone_config(env *e, int port, const char *drain)
                "routes:\n"
                "  - { match: {}, sinks: [keep, gone] }\n"
                "shutdown: { drain_timeout: %s }\n"
-               /* nothing else wakes the loop while a removed sink is pending */
                "checkpoint: { interval: 30s }\n",
                e->out, port, drain);
 }
@@ -15499,10 +13193,6 @@ static void keep_only_config(env *e, const char *drain)
                e->out, drain);
 }
 
-/* Restarts the agent and checks that it reads nothing again. After a restart,
- * any line the agent reads again goes to `keep` once more. So if `keep` has
- * exactly `want` lines after one new line has arrived, every position was saved
- * before the stop. */
 static void check_nothing_read_again(env *e, const char *log, size_t want)
 {
     env_stop(e);
@@ -15513,11 +13203,6 @@ static void check_nothing_read_again(env *e, const char *log, size_t want)
     CHECK_U64(it_count_lines(e->out), want);
 }
 
-/* Checks that a reload does not drop a removed sink with the records it holds.
- * The sink delivers them, here once its destination is back, and only then
- * closes its connection. Meanwhile the sink that stays keeps working, and lines
- * after the reload go only where the new routes direct. What the removed sink
- * delivered is saved, so the next start reads none of it again. */
 static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
 {
     env e;
@@ -15547,7 +13232,6 @@ static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
     append_numbered(log, "after", 1, 3);
     CHECK(expect_lines(&e, 8, 6000));
 
-    /* The destination is back. */
     it_stub_respond(&stub, 204);
     CHECK(wait_said(&e, "sink gone: delivered what it held; closed", 15000));
     wait_kept_closed(&stub, 3000);
@@ -15577,13 +13261,6 @@ static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
     env_done(&e);
 }
 
-/* Checks that a configuration file changed while the agent starts is applied.
- * The agent reads the file first and watches it once it runs. Between the two
- * the agent waits for the positions, for the pod list (here for a
- * startup_grace, because the control plane does not respond), and for its first
- * scan. A ConfigMap updated during that time is missed by both the read and the
- * watch, and would stay unapplied until its next change. So the agent reads the
- * file once more when the watch starts. */
 static void scenario_a_config_changed_while_starting_is_applied(void)
 {
     env e;
@@ -15611,8 +13288,6 @@ static void scenario_a_config_changed_while_starting_is_applied(void)
         (char *)"info",   nullptr,
     };
     CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
-    /* The agent logs this once it has read the file. The wait for the pods
-     * comes next. */
     CHECK(agent_logged(&e, "starting (config:", 10000));
     env_config(&e,
                STARTING_CONFIG "  - { name: two, type: stdout, path: \"%s\" }\n"
@@ -15630,10 +13305,6 @@ static void scenario_a_config_changed_while_starting_is_applied(void)
     env_done(&e);
 }
 
-/* Checks that the agent warns at start about settings that are allowed but will
- * not work as written: a Loki sink whose streams can have more label names than
- * a default Loki accepts, and pod fields on an agent that has no pods to read
- * them from. */
 static void scenario_a_start_says_what_will_not_work(void)
 {
     env e;
@@ -15660,7 +13331,6 @@ static void scenario_a_start_says_what_will_not_work(void)
 
     CHECK(agent_logged(&e, "sink many: a stream can carry 16 label names", 5000));
     CHECK(agent_logged(&e, "Loki takes 15 unless", 1000));
-    /* A default Loki accepts fifteen label names. */
     CHECK(!agent_logged(&e, "sink few: a stream can carry", 300));
     CHECK(agent_logged(&e, "enrich.fields reads the pods' labels and annotations, but", 5000));
 
@@ -15668,11 +13338,6 @@ static void scenario_a_start_says_what_will_not_work(void)
     env_done(&e);
 }
 
-/* Checks that a SIGTERM ends the wait for the first pod metadata. The wait
- * lasts up to enrich.kubernetes.startup_grace, here because the control plane
- * does not respond. The kubelet's grace period starts at the signal. If the
- * agent kept waiting, the rest of the start, the drain and the last checkpoint
- * would get only what is left of the grace period, or nothing. */
 static void scenario_sigterm_ends_the_startup_wait(void)
 {
     env e;
@@ -15703,17 +13368,11 @@ static void scenario_sigterm_ends_the_startup_wait(void)
     it_sleep_ms(1000);
     CHECK(it_signal(&e.proc, SIGTERM) == 0);
     CHECK(it_wait(&e.proc, 6000) == 0);
-    it_kill(&e.proc); /* kills the agent if it did not exit */
+    it_kill(&e.proc);
     unsetenv("NODE_NAME");
     env_done(&e);
 }
 
-/* Checks that the agent responds to the probes while it waits for its first pod
- * metadata: alive, but not ready yet. Here the control plane does not respond,
- * and the startup_grace is 20 s. So the telemetry listener must be bound before
- * the wait. The agent must also enter the sandbox before the wait, because
- * entering it starts the thread that looks up host names. Without that thread,
- * every lookup, including the control plane's, would block the loop. */
 static void scenario_the_probes_are_answered_during_the_startup_wait(void)
 {
     env e;
@@ -15761,13 +13420,6 @@ static void scenario_the_probes_are_answered_during_the_startup_wait(void)
     env_done(&e);
 }
 
-/* Checks that time the agent spends frozen does not count against a removed
- * sink. The sink's destination fails, and the agent is frozen (SIGSTOP, a
- * cgroup freeze) for longer than shutdown.drain_timeout while the destination
- * recovers. The agent tried nothing while it was frozen. If that time counted,
- * the first loop turn after the freeze would drop the sink's records without
- * another try. The time is not counted, so the sink tries again and
- * delivers. */
 static void scenario_a_freeze_does_not_count_against_a_removed_sink(void)
 {
     env e;
@@ -15821,14 +13473,6 @@ static void scenario_a_freeze_does_not_count_against_a_removed_sink(void)
     env_done(&e);
 }
 
-/* Checks that a removed sink whose destination never recovers does not hold the
- * files' positions for ever. Once the sink has delivered nothing for
- * shutdown.drain_timeout, it drops the records it holds, logs this at warn,
- * counts them as dropped with reason "removed", and stops trying. The positions
- * then move on, so the next start reads none of the records again. The sink
- * drops the records when the timeout expires, not when something else next
- * wakes the agent. Here the sink's own retry is 30 s away, as the destination
- * requested, and so is the next checkpoint. */
 static void scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver(void)
 {
     env e;
@@ -15865,8 +13509,6 @@ static void scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver(void)
     env_done(&e);
 }
 
-/* Two Loki destinations, each its own stub: the old one, which refuses
- * everything, and the new one that a reload moves the sink to. */
 typedef struct {
     it_stub old_dest, new_dest;
     int     old_port, new_port;
@@ -15903,8 +13545,6 @@ static void moving_config(env *e, int port, const char *drain)
                port, drain);
 }
 
-/* Waits until the new destination has received `want` entries of line-N.
- * Returns everything it received. The caller frees the result. */
 static char *wait_taken(const moving_stubs *m, size_t want, int timeout_ms)
 {
     char *kept = nullptr;
@@ -15917,11 +13557,6 @@ static char *wait_taken(const moving_stubs *m, size_t want, int timeout_ms)
     }
 }
 
-/* Checks that a reload that changes a sink's url moves all lines to the new
- * sink. The new sink takes the old sink's queue at once. The old sink holds a
- * batch that its destination refuses and never accepts. After drain_timeout the
- * old sink gives up that batch, and it goes to the new sink. Every line reaches
- * the new destination exactly once, and none is counted as dropped. */
 static void scenario_reload_hands_a_changed_sinks_lines_to_the_new_one(void)
 {
     env e;
@@ -15967,11 +13602,6 @@ static void scenario_reload_hands_a_changed_sinks_lines_to_the_new_one(void)
     env_done(&e);
 }
 
-/* Checks that a stop does not drop the batch of a sink replaced by a reload.
- * The agent stops while the old sink still holds a batch that its old
- * destination refuses. A drain only waits, so the stop does not give up the
- * batch. Those lines are not marked as delivered, so the next start reads them
- * again and delivers them to the sink the configuration now names. */
 static void scenario_reload_then_stop_keeps_what_a_replaced_sink_held(void)
 {
     env e;
@@ -15989,8 +13619,6 @@ static void scenario_reload_then_stop_keeps_what_a_replaced_sink_held(void)
     moving_config(&e, m.new_port, "3s");
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
-    /* The queued records moved to the new sink at once. Only the batch the old
-     * sink holds did not. */
     char *kept = wait_taken(&m, 7, 8000);
     CHECK(kept != nullptr && times_in(kept, "line-") >= 7);
     free(kept);
@@ -16017,10 +13645,6 @@ static void scenario_reload_then_stop_keeps_what_a_replaced_sink_held(void)
     env_done(&e);
 }
 
-/* Checks that the batch held by a sink replaced by a reload shows in the gauges
- * for that sink name. While shutdown.drain_timeout runs, the old sink holds a
- * batch that its old destination refuses. The active sink holds nothing, but
- * the gauges still show that the oldest lines are waiting. */
 static void scenario_reload_a_replaced_sinks_batch_is_in_its_gauges(void)
 {
     env e;
@@ -16038,16 +13662,12 @@ static void scenario_reload_a_replaced_sinks_batch_is_in_its_gauges(void)
     moving_config(&e, m.new_port, "6s");
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
-    /* The queued records moved to the new sink at once. Only the batch the old
-     * sink holds did not. */
     char *kept = wait_taken(&m, 7, 8000);
     CHECK(kept != nullptr && times_in(kept, "line-") == 7);
     free(kept);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_delay_seconds{sink=\"loki\"}", 1, 4000));
 
-    /* The old sink gave its batch to the new sink, which delivered it. Nothing
-     * is held now. */
     kept = wait_taken(&m, 9, 12000);
     CHECK(kept != nullptr && times_in(kept, "line-") == 9);
     free(kept);
@@ -16060,8 +13680,6 @@ static void scenario_reload_a_replaced_sinks_batch_is_in_its_gauges(void)
     env_done(&e);
 }
 
-/* Writes a configuration with one file sink, `a`. If `extra` is not empty, it
- * adds that sink line after it. */
 static void a_and_config(env *e, const char *extra)
 {
     env_config(e,
@@ -16075,11 +13693,6 @@ static void a_and_config(env *e, const char *extra)
                e->out, extra);
 }
 
-/* Checks that a reload cannot add a sink that writes to a file the agent reads.
- * That would start the loop that the watcher refuses to start: every line
- * written is read back and written again. Here the file is also a container's
- * own log. The agent rejects the reload, names the sink, and writes nothing to
- * the file. */
 static void scenario_reload_refuses_a_sink_that_writes_what_it_reads(void)
 {
     env e;
@@ -16109,16 +13722,11 @@ static void scenario_reload_refuses_a_sink_that_writes_what_it_reads(void)
     env_done(&e);
 }
 
-/* Checks that a reload cannot add a sink that writes outside the sandbox. The
- * agent builds the sandbox once at startup from the configuration. With
- * Landlock active, the agent rejects such a reload and logs that a restart is
- * needed, instead of applying it and failing at the first write. Without
- * Landlock there is nothing to reject. */
 static void scenario_reload_refuses_a_sink_outside_the_sandbox(void)
 {
     env e;
     env_init(&e);
-    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+    bool landlock = syscall(444, nullptr, 0, 1u) > 0;
 
     char *elsewhere = it_tmpdir();
     CHECK(elsewhere != nullptr);
@@ -16158,8 +13766,6 @@ static void scenario_reload_refuses_a_sink_outside_the_sandbox(void)
     env_done(&e);
 }
 
-/* Writes a configuration with eight Loki sinks at one stub. If `keep` is set,
- * it has instead one file sink, named keep, that writes to the path `keep`. */
 static void eight_or_one_config(env *e, int port, const char *keep)
 {
     char sinks[2048] = "", names[128] = "";
@@ -16189,11 +13795,6 @@ static void eight_or_one_config(env *e, int port, const char *keep)
                sinks, names);
 }
 
-/* Checks that a reload waits for removed sinks to finish. A sink removed by a
- * reload keeps delivering what it holds. There is room for as many such sinks
- * as there can be sinks. While eight are still delivering, a reload that would
- * remove one more is rejected with the reason. Once they have delivered and
- * closed, the same reload is applied. */
 static void scenario_reload_waits_for_retiring_sinks(void)
 {
     env e;
@@ -16229,8 +13830,6 @@ static void scenario_reload_waits_for_retiring_sinks(void)
     CHECK(it_wait_metric(e.port, "logagent_config_reload_refused{cause=\"conflict\"}", 1, 5000));
     CHECK(agent_said(&e, "8 sink(s) are still delivering what they held before an earlier reload",
                      "would retire 1 more"));
-    /* The agent also sees the file change half a second later and rejects it
-     * the same way. */
     it_sleep_ms(1000);
     unsigned long long applied = 0;
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
@@ -16270,10 +13869,6 @@ static void inflight_config(env *e, int port, unsigned inflight)
                inflight, port);
 }
 
-/* Checks that a reload applies input.inflight_per_file to the files already
- * being read and to files found later. A file limited to 64 lines in flight may
- * then have 256, so the destination sees pushes four times as large. A batch of
- * 5000 fills only up to the number of lines a file may have in flight. */
 static void scenario_reload_applies_inflight_per_file(void)
 {
     env e;
@@ -16311,8 +13906,6 @@ static void scenario_reload_applies_inflight_per_file(void)
     env_done(&e);
 }
 
-/* Checks the main use of a reload: the routing table, the filters and the parse
- * settings change in a running agent without losing a file position. */
 static void scenario_reload_changes_parsing(void)
 {
     env e;
@@ -16336,7 +13929,6 @@ static void scenario_reload_changes_parsing(void)
 
     it_lines l = it_read_lines(e.out);
     char    *m = it_json_str(l.line[0], "message");
-    /* The line is not parsed, so the whole payload is the message. */
     CHECK(m && strstr(m, "\"level\""));
     free(m);
     it_free_lines(&l);
@@ -16369,10 +13961,6 @@ static void scenario_reload_changes_parsing(void)
     env_done(&e);
 }
 
-/* Checks that flags override the file and keep doing so across reloads. That is
- * what a person debugging with -d or -l expects. So changing the same setting
- * in the file has no effect. The reload is still applied, because the running
- * configuration did not change. */
 static void scenario_overrides_survive_a_reload(void)
 {
     env e;
@@ -16407,17 +13995,11 @@ static void scenario_overrides_survive_a_reload(void)
                "  - { match: {}, sinks: [a] }\n",
                elsewhere, e.out);
     it_signal(&e.proc, SIGHUP);
-    /* Wait for the reload, do not sleep. If the handler returned without
-     * reading anything, the flag would still win. So a sleep could not tell
-     * "the override was kept" apart from "the reload never happened". */
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
 
-    /* The agent still reads the tree that the flag names, not the one the file
-     * now names. */
     write_lines(log, 1, "after");
     CHECK(it_wait_lines(e.out, 2, 6000));
 
-    /* The reload is not counted as rejected. */
     unsigned long long rejected = 0;
     CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &rejected));
     CHECK_U64(rejected, 0);
@@ -16427,10 +14009,6 @@ static void scenario_overrides_survive_a_reload(void)
     env_done(&e);
 }
 
-/* Checks that a reload that changes a setting fixed for the life of the process
- * is rejected, and that the log names the setting. The read buffer is allocated
- * once and the tailer keeps it. So the agent rejects the change instead of
- * pretending to apply it. */
 static void scenario_reload_refuses_restart_only_setting(void)
 {
     env e;
@@ -16473,10 +14051,6 @@ static void scenario_reload_refuses_restart_only_setting(void)
     env_done(&e);
 }
 
-/* Checks the way Kubernetes updates a ConfigMap. The file is a symlink into a
- * ..data symlink, and the update atomically renames that ..data symlink. A
- * watch on the file itself would miss the update, so the agent watches the
- * directory. */
 static void scenario_reload_on_configmap_swap(void)
 {
     env e;
@@ -16507,8 +14081,6 @@ static void scenario_reload_on_configmap_swap(void)
     snprintf(p1, sizeof(p1), "%.*s/config.yaml", (int)(sizeof(p1) - 32), v1);
     it_append(p1, body, strlen(body));
 
-    /* Version two drops everything instead. That is a routing change, so a
-     * reload can apply it. */
     snprintf(body, sizeof(body),
              "input:\n"
              "  start_position: beginning\n"
@@ -16535,8 +14107,6 @@ static void scenario_reload_on_configmap_swap(void)
     write_lines(log, 1, "version one");
     CHECK(expect_lines(&e, 1, 6000));
 
-    /* The atomic swap that the kubelet does: create a new symlink and rename it
-     * over the old one. */
     CHECK(symlink("..data_2", tmp) == 0);
     CHECK(rename(tmp, data) == 0);
 
@@ -16545,8 +14115,6 @@ static void scenario_reload_on_configmap_swap(void)
     write_lines(log, 1, "version two");
     it_wait_settled(e.out, 600, 3000);
 
-    /* The new configuration drops everything, so the second line never arrives.
-     * The first line, written before the swap, did arrive. */
     it_lines l = it_read_lines(e.out);
     CHECK_U64(l.count, 1);
     CHECK(has_message(&l, "version one"));
@@ -16559,8 +14127,6 @@ static void scenario_reload_on_configmap_swap(void)
     env_done(&e);
 }
 
-/* Writes one ConfigMap version at `dir`/..`ts`/agent/config.yaml. It routes
- * everything to the scenario's file, or drops everything if `drop` is set. */
 static void configmap_version(const env *e, const char *dir, const char *ts, bool drop)
 {
     char path[PATH_MAX];
@@ -16579,9 +14145,6 @@ static void configmap_version(const env *e, const char *dir, const char *ts, boo
     it_append(path, body, strlen(body));
 }
 
-/* Updates a ConfigMap the way the kubelet does: it points a new ..data symlink
- * at the new version's directory, renames it over the old one, and removes the
- * old directory. */
 static void configmap_swap(const char *dir, const char *from, const char *to)
 {
     char link[PATH_MAX], data[PATH_MAX], target[64], old[PATH_MAX];
@@ -16594,14 +14157,6 @@ static void configmap_swap(const char *dir, const char *from, const char *to)
     it_rmtree(old);
 }
 
-/* Checks reloads of a configuration mounted at its own path inside the
- * ConfigMap, as `items: [{ key: config.yaml, path: agent/config.yaml }]` mounts
- * it. The path goes through agent -> ..data/agent, which every update replaces.
- * So the watch and the sandbox rule are on the mount directory, where the swap
- * happens. If they were on the current version's directory, the agent would
- * read the first update from a place the sandbox no longer allows, and would
- * miss the second update completely. The ConfigMap is outside the scenario's
- * root, because the sandbox lets the agent read that root for its positions. */
 static void scenario_reload_on_a_nested_configmap_item(void)
 {
     env e;
@@ -16627,14 +14182,12 @@ static void scenario_reload_on_a_nested_configmap_item(void)
     write_lines(log, 1, "version one");
     CHECK(expect_lines(&e, 1, 6000));
 
-    /* The second version drops everything. */
     configmap_version(&e, cm, "ts2", true);
     configmap_swap(cm, "ts1", "ts2");
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
     write_lines(log, 1, "version two");
     it_wait_settled(e.out, 600, 3000);
 
-    /* The third version sends everything again. */
     configmap_version(&e, cm, "ts3", false);
     configmap_swap(cm, "ts2", "ts3");
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
@@ -16660,10 +14213,6 @@ static void scenario_reload_on_a_nested_configmap_item(void)
 
 #define DEFAULT_CONFIG_DIR "/etc/logagent"
 
-/* Writes the configuration file at the default path, which replaces the
- * built-in defaults. An agent started without -c and without this file runs on
- * the built-in defaults. The scenario owns this path while it runs, uses a lock
- * to keep a second runner out, and needs root to create it. */
 static void defaults_config(const env *e, bool drop)
 {
     char body[PATH_MAX + 512];
@@ -16679,12 +14228,6 @@ static void defaults_config(const env *e, bool drop)
     CHECK(rename(DEFAULT_CONFIG_DIR "/config.yaml.tmp", DEFAULT_CONFIG_DIR "/config.yaml") == 0);
 }
 
-/* Checks that an agent on the built-in defaults watches the directory where the
- * file would be, like an agent started from a file. A file that appears there
- * is read, and so is its next change, without SIGHUP. If the directory did not
- * exist at startup, a file created there later is outside the sandbox. The
- * agent then rejects the reload and logs that a restart is needed, instead of
- * failing on a permission error with no explanation. */
 static void scenario_defaults_watch_for_a_file(void)
 {
     if (geteuid() != 0) {
@@ -16698,9 +14241,8 @@ static void scenario_defaults_watch_for_a_file(void)
             close(lock);
         return;
     }
-    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+    bool landlock = syscall(444, nullptr, 0, 1u) > 0;
 
-    /* The directory exists, the file does not yet. */
     env e;
     env_init(&e);
     it_rmtree(DEFAULT_CONFIG_DIR);
@@ -16727,8 +14269,6 @@ static void scenario_defaults_watch_for_a_file(void)
     free(log);
     env_done(&e);
 
-    /* First no directory at all, then a directory with a file in it, and a
-     * SIGHUP. */
     env_init(&e);
     it_rmtree(DEFAULT_CONFIG_DIR);
     log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -16736,8 +14276,6 @@ static void scenario_defaults_watch_for_a_file(void)
     CHECK(it_mkdirs(DEFAULT_CONFIG_DIR) == 0);
     defaults_config(&e, true);
     it_signal(&e.proc, SIGHUP);
-    /* A sanitizer build leaves reads open (see sandbox.c), so it reads the
-     * file. */
     if (landlock && !ITEST_SANITIZED) {
         CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1,
                              8000));
@@ -16757,13 +14295,6 @@ static void scenario_defaults_watch_for_a_file(void)
     close(lock);
 }
 
-/* Checks that a control plane on the built-in defaults handles reloads like an
- * agent. A SIGHUP with no file means there is nothing to reload. It is not
- * counted as a failed reload of a broken file. A file that appears later, in a
- * directory that did not exist at startup, is outside the sandbox. The reload
- * then logs that a restart is needed, instead of failing on a permission
- * error with no explanation. The control plane's apiserver does not exist, so
- * it stays up and not ready, which is enough for this test. */
 static void scenario_cp_on_the_defaults_reloads_like_an_agent(void)
 {
     if (geteuid() != 0) {
@@ -16777,7 +14308,7 @@ static void scenario_cp_on_the_defaults_reloads_like_an_agent(void)
             close(lock);
         return;
     }
-    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+    bool landlock = syscall(444, nullptr, 0, 1u) > 0;
 
     env e;
     env_init(&e);
@@ -16818,8 +14349,6 @@ static void scenario_cp_on_the_defaults_reloads_like_an_agent(void)
         CHECK(agent_said(&e, "is not where the sandbox let this control plane read",
                          "restart it to read the file"));
     } else {
-        /* The control plane reads the file, and nothing in it applies to a
-         * control plane. */
         said = false;
         for (int i = 0; i < 50 && !said; i++) {
             said = agent_count(&e, "nothing here is reloadable") == 1;
@@ -16846,11 +14375,6 @@ static void scenario_cp_on_the_defaults_reloads_like_an_agent(void)
     close(lock);
 }
 
-/* ----------------------------------------------------------- shutdown -- */
-
-/* Checks that SIGTERM lets a network sink finish the batch it holds. The event
- * loop keeps running during the drain. Otherwise those records would be sent
- * again after the restart. */
 static void scenario_shutdown_drains_a_network_sink(void)
 {
     env e;
@@ -16861,8 +14385,6 @@ static void scenario_shutdown_drains_a_network_sink(void)
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* The batch timeout is long enough that nothing is sent before the stop. So
-     * anything that arrives was sent by the drain. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -16880,7 +14402,7 @@ static void scenario_shutdown_drains_a_network_sink(void)
     it_sleep_ms(700);
     CHECK_U64(it_stub_requests(&stub), 0);
 
-    env_stop(&e); /* checks for a clean exit code */
+    env_stop(&e);
 
     CHECK(it_stub_requests(&stub) >= 1);
     CHECK(position_offset(e.positions) > 0);
@@ -16890,7 +14412,6 @@ static void scenario_shutdown_drains_a_network_sink(void)
     env_done(&e);
 }
 
-/* Checks that SIGINT, as sent from a terminal, also stops the agent cleanly. */
 static void scenario_sigint_stops_cleanly(void)
 {
     env e;
@@ -16919,11 +14440,6 @@ static void scenario_sigint_stops_cleanly(void)
     env_done(&e);
 }
 
-/* ---------------------------------------------------------------- cri -- */
-
-/* Checks that out-of-order timestamps are neither dropped nor reordered. The
- * runtime does not guarantee ordered timestamps, because two writers share one
- * file. */
 static void scenario_cri_unordered_timestamps(void)
 {
     env e;
@@ -16946,8 +14462,6 @@ static void scenario_cri_unordered_timestamps(void)
 
     if (expect_lines(&e, 3, 6000)) {
         it_lines l = it_read_lines(e.out);
-        /* The agent keeps file order. It ships lines in the order it read them
-         * and does not sort by timestamp. */
         char *m0 = it_json_str(l.line[0], "message");
         char *m1 = it_json_str(l.line[1], "message");
         CHECK_STR(m0 ? m0 : "", "later");
@@ -16962,8 +14476,6 @@ static void scenario_cri_unordered_timestamps(void)
     env_done(&e);
 }
 
-/* Checks that the agent does not guess the meaning of a tag that is neither P
- * nor F. */
 static void scenario_cri_unknown_tag(void)
 {
     env e;
@@ -16987,10 +14499,6 @@ static void scenario_cri_unknown_tag(void)
     it_wait_settled(e.out, 400, 2000);
 
     it_lines l = it_read_lines(e.out);
-    /* Two records: the valid line, and the line with the unknown tag shipped as
-     * raw bytes. Reading the tag as F would ship its text as a parsed message.
-     * Dropping it would lose the line. Instead, the record holds the whole
-     * line, including the timestamp and the tag. */
     CHECK_U64(l.count, 2);
     CHECK(has_message(&l, "a normal one"));
     CHECK(!has_message(&l, "a tag nobody defines"));
@@ -17012,37 +14520,20 @@ static void scenario_cri_unknown_tag(void)
     env_done(&e);
 }
 
-
-/* ---------------------------------------------------------- enrichment -- */
-
-/* A pod list with only the pod whose log the scenarios below write to. So the
- * output can be traced to the label and not to chance. */
 #define POD_LIST(app_value)                                                                   \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"              \
     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
     "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"" app_value "\",\"tier\":\"backend\"},"   \
     "\"annotations\":{\"logagent.dev/note\":\"hello\"}}}]}"
 
-/* Writes the projected service-account token to a file the test owns. The
- * configuration binder rejects an empty token setting on purpose, so the test
- * must provide a token. */
 static void write_token(env *e, char *out, size_t cap)
 {
     snprintf(out, cap, "%s/sa-token", e->root);
     it_write_file(out, "test-token\n");
 }
 
-/* Checks that finished files give their slots back. A container's earlier
- * instance writes nothing once a later instance has a file, and an ended pod
- * writes nothing at all. The kubelet keeps their files: a restarted container's
- * previous log, or a finished Job's log for days. If the agent kept them open,
- * they would hold slots of input.max_open_files that long. New containers on
- * the node would get no slot and write past what their rotation keeps. So
- * once these files are read to their end, they are closed, later scans leave
- * them closed, and a restart reads none of them again. */
 static void finished_gives_back(env *e, int lines)
 {
-    /* Closed for good: three more scans neither open the file nor try to. */
     unsigned long long hits  = metric_now(e->port, "logagent_file_limit_hits_total");
     unsigned long long scans = metric_now(e->port, "logagent_scans_total");
     CHECK(it_wait_metric(e->port, "logagent_scans_total", scans + 3, 8000));
@@ -17057,8 +14548,6 @@ static void finished_gives_back(env *e, int lines)
     CHECK_U64(it_count_lines(e->out), (uint64_t)lines);
 }
 
-/* Checks that a container's first instance gives its single slot to the second
- * instance. */
 static void scenario_an_earlier_instance_gives_its_slot_back(void)
 {
     env e;
@@ -17079,7 +14568,6 @@ static void scenario_an_earlier_instance_gives_its_slot_back(void)
     env_start_config(&e);
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The container restarts. Its next instance must get the slot. */
     char *second = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "1.log");
     write_lines(second, 2, "second instance");
     CHECK(expect_lines(&e, 4, 8000));
@@ -17094,10 +14582,6 @@ static void scenario_an_earlier_instance_gives_its_slot_back(void)
 static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
                     const char *cp_extra);
 
-/* Checks that an init container that has finished gives its single slot to the
- * pod's main container. The pod keeps running, and its status shows the init
- * container has terminated. The status comes from the apiserver directly, or
- * through a control plane if `via_cp` is set. */
 static void init_container_gives_its_slot_back(bool via_cp)
 {
     env e;
@@ -17195,16 +14679,6 @@ static void scenario_cp_an_init_container_gives_its_slot_back(void)
     init_container_gives_its_slot_back(true);
 }
 
-/* Checks that a terminated status applies only to the instance it counts. A
- * container exits, and the kubelet restarts it before the agent reads the
- * status that shows it terminated. For a moment the apiserver reports the
- * container as terminated while the next instance, 1.log, already writes.
- * That status belongs to the instance its restartCount names, 0, and not to
- * the next one. So 1.log is not finished. If the agent applied the status by
- * container name, then each time reading caught up with 1.log, it would ship
- * the half line the runtime had written as one record and the rest as
- * another. The status comes from the apiserver directly, or through a control
- * plane if `via_cp` is set. */
 static void a_terminated_status_is_its_instances(bool via_cp)
 {
     env e;
@@ -17304,8 +14778,6 @@ static void scenario_cp_a_terminated_status_is_its_instances(void)
     a_terminated_status_is_its_instances(true);
 }
 
-/* A pod list with one pod on this node whose container `web` has the given
- * status. */
 #define WEB_POD(rv, status)                                                                       \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"" rv "\"},\"items\":[{"            \
     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"web-0\","              \
@@ -17313,7 +14785,6 @@ static void scenario_cp_a_terminated_status_is_its_instances(void)
     "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\","                                  \
     "\"containerStatuses\":[{\"name\":\"web\"," status "}]}}]}"
 
-/* Counts the output lines that are records of how an instance ended. */
 static size_t ends_in(const it_lines *l)
 {
     size_t n = 0;
@@ -17322,17 +14793,6 @@ static size_t ends_in(const it_lines *l)
     return n;
 }
 
-/* Checks input.termination_records. With it, the log of a container instance
- * that has ended is followed by a record of how it ended. The record holds what
- * the pod's status shows about the instance. An exit that is not clean is an
- * error on stderr. The reason, the exit code and the restart count are fields,
- * and the timestamp is when the instance finished. The agent writes such a
- * record for an instance the kubelet has already replaced, which the status
- * shows as the last state. It also writes one for an instance waiting to be
- * restarted, which the status also shows as the last state of the instance its
- * count names. Each record is written once, also across an agent restart. The
- * status comes from the apiserver directly, or through a control plane if
- * `via_cp` is set. */
 static void an_end_follows_its_log(bool via_cp)
 {
     env e;
@@ -17401,9 +14861,6 @@ static void an_end_follows_its_log(bool via_cp)
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The container is killed for using too much memory and restarted. The next
-     * instance writes, and the status counts it and shows how the last one
-     * ended. */
     write_lines(second, 1, "after the restart");
     it_stub_set_pods(&api,
                      WEB_POD("2", "\"restartCount\":1,\"containerID\":\"containerd://c1\","
@@ -17412,9 +14869,6 @@ static void an_end_follows_its_log(bool via_cp)
                                   "\"2026-08-21T08:00:00Z\",\"finishedAt\":"
                                   "\"2026-08-21T09:00:05Z\",\"containerID\":"
                                   "\"containerd://c0\"}}"));
-    /* Do not move to the next status before the agent has read this one. A
-     * status shows how the previous instance ended only until the current
-     * instance also ends. */
     if (!expect_lines(&e, 4, 60000)) {
         test_failf(__FILE__, __LINE__, "no record of how the first instance ended");
         goto out;
@@ -17439,9 +14893,6 @@ static void an_end_follows_its_log(bool via_cp)
     CHECK(find_message(&l, "after the restart") != nullptr);
     it_free_lines(&l);
 
-    /* The second instance also exits and waits to be restarted. The status
-     * still counts it, names its container, and gives how it ended as the last
-     * state. */
     it_stub_set_pods(&api,
                      WEB_POD("3", "\"restartCount\":1,\"containerID\":\"containerd://c1\","
                                   "\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}},"
@@ -17465,7 +14916,6 @@ static void an_end_follows_its_log(bool via_cp)
     CHECK(it_metric(e.port, "logagent_termination_records_unknown_total", &unknown));
     CHECK_U64(unknown, 0);
 
-    /* After a stop and a start, both records are present, each exactly once. */
     env_stop(&e);
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
@@ -17496,14 +14946,6 @@ static void scenario_cp_an_end_follows_its_log(void)
     an_end_follows_its_log(true);
 }
 
-/* Checks that the record of how an instance ended survives an agent kill. The
- * agent is killed after a container's log is read and acknowledged to its end,
- * and the container ends while no agent runs. Such a file is normally not
- * opened again, because it is fully read and nothing more will be written to
- * it. But the positions show that its termination record is still pending. The
- * next agent writes the record and reads no line again, and a later start
- * writes nothing more. If `asked` is false, the setting is off and no record is
- * written at all. */
 static void an_end_outlives_the_agent(bool asked)
 {
     env e;
@@ -17600,21 +15042,12 @@ static void scenario_no_end_is_recorded_unasked(void)
     an_end_outlives_the_agent(false);
 }
 
-/* Checks that at the file limit, a container's files are opened in the order
- * the container wrote them. A container's files are read in that order, so the
- * earliest file with unread data gets the free slot. The order in which a
- * directory lists its files means nothing. If the agent used it, a later
- * instance could be opened while an earlier one has no slot yet, and be read
- * first. */
 static void scenario_the_limit_opens_a_containers_files_in_order(void)
 {
     env e;
     env_init(&e);
     enum { INSTANCES = 8 };
     char *logs[INSTANCES];
-    /* Create the files in neither their order nor its reverse. A directory
-     * lists files in creation order, in reverse, or by a hash of their names,
-     * and none of those may pass for the wanted order. */
     static const int made[INSTANCES] = { 3, 6, 0, 7, 2, 5, 1, 4 };
     for (int k = 0; k < INSTANCES; k++) {
         int  i = made[k];
@@ -17655,8 +15088,6 @@ static void scenario_the_limit_opens_a_containers_files_in_order(void)
     env_done(&e);
 }
 
-/* Checks that a finished Job's pod gives its single slot to a running pod's
- * container. */
 static void scenario_an_ended_pod_gives_its_slot_back(void)
 {
     env e;
@@ -17702,9 +15133,6 @@ static void scenario_an_ended_pod_gives_its_slot_back(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The file is closed once read, and read again if anything more arrives.
-     * Some runtimes write the last of a container's output after the pod's
-     * phase shows it has ended. */
     CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
     write_lines(job, 1, "written late");
     CHECK(expect_lines(&e, 3, 8000));
@@ -17736,10 +15164,6 @@ static void k8s_config_resync(env *e, int port, const char *resync, const char *
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
-               /* With the production grace period, the agent waits two
-                * seconds for a pod list before reading anything. In these
-                * cases the stub either responds at once or never does, so
-                * there is nothing to wait for. */
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
@@ -17752,22 +15176,11 @@ static void k8s_config_resync(env *e, int port, const char *resync, const char *
                port, token, resync, extra, e->out);
 }
 
-/* Same as k8s_config_resync() with a resync every second. The resync brings a
- * change in the stub's list to the agent in cases that wait for one. */
 static void k8s_config_for(env *e, int port, const char *extra)
 {
     k8s_config_resync(e, port, "1s", extra);
 }
 
-/* Returns the most requests that a backoff doubling from 1 s can make in `ms`,
- * counted from the first request. The jitter shortens a wait by at most a
- * quarter. So the second request comes at least 750 ms after the first, the
- * third at least 2250 ms after, and the fourth at least 5250 ms after. Counted
- * from any moment before the first request, the bound is still valid. So a case
- * can compare a count with the time since it started the agent, whenever it
- * checks. A runner that checks late still finds a count within the bound, and
- * an agent that keeps retrying at the shortest interval goes over it within
- * seconds on any runner. */
 static unsigned backoff_allows(long long ms)
 {
     unsigned k = 1;
@@ -17776,9 +15189,6 @@ static unsigned backoff_allows(long long ms)
     return k;
 }
 
-/* Checks the main purpose of Kubernetes enrichment: a record carries the
- * application's name. That name exists only in the apiserver, not in the log
- * file's path. */
 static void scenario_k8s_app_label_on_records(void)
 {
     env e;
@@ -17808,16 +15218,12 @@ static void scenario_k8s_app_label_on_records(void)
         it_free_lines(&l);
     }
 
-    /* The same name is also a label on the counters, next to the container.
-     * There is no separate set of per-application counters. */
     unsigned long long records = 0, bytes = 0;
     CHECK(it_metric(e.port,
                     "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
                     "container=\"app\",app=\"checkout\"}",
                     &records));
     CHECK(records >= 2);
-    /* The read side has the label too. The tailer counts bytes before any
-     * record exists, so it must look up the workload itself. */
     CHECK(it_metric(e.port,
                     "logagent_bytes_read_total{namespace=\"prod\",pod=\"api-0\","
                     "container=\"app\",app=\"checkout\"}",
@@ -17835,7 +15241,6 @@ static void scenario_k8s_app_label_on_records(void)
     env_done(&e);
 }
 
-/* Checks that a route can match on a pod label taken from the apiserver. */
 static void scenario_k8s_routing_on_a_label(void)
 {
     env e;
@@ -17860,10 +15265,6 @@ static void scenario_k8s_routing_on_a_label(void)
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
-               /* With the production grace period, the agent waits two
-                * seconds for a pod list before reading anything. In these
-                * cases the stub either responds at once or never does, so
-                * there is nothing to wait for. */
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
@@ -17880,9 +15281,6 @@ static void scenario_k8s_routing_on_a_label(void)
     write_lines(log, 2, "matched by a label");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The agent creates this series on the first such drop, so its absence
-     * proves that nothing was dropped. Reading it and comparing with zero would
-     * also pass if the family had been renamed. */
     unsigned long long dropped = 0;
     CHECK(!it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
 
@@ -17893,12 +15291,6 @@ static void scenario_k8s_routing_on_a_label(void)
     env_done(&e);
 }
 
-/* Returns a pod list for the node. It holds `ended` pods that have ended, each
- * with a directory in the pod log tree, which the kubelet keeps until the pod
- * is deleted. Then it holds the running pods requested: the agent's own pod
- * (UID_B, if `agent` is set), which holds the address the agent uses to
- * subscribe to a control plane, and UID_A, prod/api-0, labelled app=checkout
- * (if `checkout` is set). */
 static const char *pods_of_the_node(const env *e, int ended, bool agent, bool checkout)
 {
     static char list[8192];
@@ -17936,11 +15328,6 @@ static const char *pods_of_the_node(const env *e, int ended, bool agent, bool ch
     return list;
 }
 
-/* Checks that ended pods do not take the places of live pods. Ended pods stay
- * in the apiserver until someone deletes them, a finished Job's pod for days.
- * If they counted as pods, they would fill enrich.kubernetes.max_pods, and a
- * live pod after them would get no labels. Its lines would then go where the
- * lines of an unlabelled pod go. */
 static void scenario_k8s_ended_pods_leave_room_for_live_ones(void)
 {
     env e;
@@ -17985,7 +15372,6 @@ static void scenario_k8s_ended_pods_leave_room_for_live_ones(void)
     it_wait_settled(e.out, 400, 3000);
     CHECK_U64(it_count_lines(e.out), 2);
     CHECK_U64(it_count_lines(rest), 0);
-    /* The running pod, and seven of the eight ended pods. */
     CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 8);
 
     env_stop(&e);
@@ -17995,14 +15381,6 @@ static void scenario_k8s_ended_pods_leave_room_for_live_ones(void)
     env_done(&e);
 }
 
-/* Checks the same through a control plane. The control plane keeps the ended
- * pods, because an agent that was down while a pod ran and ended has no other
- * way to learn of it. The control plane also reports which pods have ended.
- * An agent without this information would treat them as running pods, and
- * none of them would make room. The agent's cache is full (its own pod and
- * seven ended ones) when the running pod arrives. The agent does not read the
- * pod's file until it has the pod's labels, so the lines arrive only if the
- * agent adds the running pod to the cache. */
 static void scenario_cp_ended_pods_leave_room_for_live_ones(void)
 {
     env e;
@@ -18069,11 +15447,6 @@ static void scenario_cp_ended_pods_leave_room_for_live_ones(void)
     env_done(&e);
 }
 
-/* Checks that a deleted pod's last lines go where the rest of its lines went.
- * The apiserver can forget a pod before the agent has read everything the pod
- * wrote, because the agent was behind or a sink was down. The file is still
- * there to read. Removing the pod from the cache must not change how the rules
- * route those lines. A route chosen by the pod's labels stays chosen. */
 static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
 {
     env e;
@@ -18116,7 +15489,6 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
     write_lines(log, 2, "while it ran");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The pod is deleted. The watch reports it, and every later list agrees. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
                      "\"items\":[]}");
@@ -18127,8 +15499,6 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
                       "\"tier\":\"backend\"}}}}\n");
     CHECK(it_wait_metric_below(e.port, "logagent_k8s_pods", 1, 10000));
 
-    /* The lines the pod wrote that the agent had not read when the pod was
-     * deleted. */
     write_lines(log, 3, "its last words");
     CHECK(expect_lines(&e, 5, 8000));
     it_wait_settled(e.out, 400, 3000);
@@ -18142,13 +15512,6 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
     env_done(&e);
 }
 
-/* Checks the same for a static pod. Its manifest is removed while the agent is
- * behind on its files, so the kubelet stops it and its mirror pod is deleted.
- * Its directory is named with the manifest's hash, not the mirror pod's UID.
- * The files the agent still reads under that directory keep the pod in the
- * cache, so its last lines go where the rest went. If the agent kept the pod by
- * UID alone, it would drop the pod at once, and the last lines would go to the
- * catch-all route. */
 #define STATIC_HASH "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 #define MIRROR_POD(type_open, rv)                                                                  \
     type_open "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"kube-system\","             \
@@ -18220,11 +15583,6 @@ static void scenario_k8s_a_deleted_static_pod_keeps_its_routes(void)
 #undef MIRROR_POD
 #undef STATIC_HASH
 
-/* Checks that an ERROR event ends a watch, even if more lines follow it in the
- * same read. The agent does not apply the lines after it, and the relist that
- * follows gives the true state. If the agent applied them, a pod the apiserver
- * never listed would stay in the cache until the relist removed it, and the
- * event would count as a working watch. */
 static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
 {
     env e;
@@ -18265,20 +15623,10 @@ static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* Every watch the stub serves sends the same two lines. So however many
-     * watches there have been by now, each delivered one event, the ERROR, and
-     * none added a pod to the cache. Wait for three watches. After a watch that
-     * expires as soon as it opens, the relist waits 1 s, and after the next one
-     * 2 s. */
     for (int waited = 0; waited < 20000 && it_stub_watches(&api) < 3; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_watches(&api) >= 3);
 
-    /* The stub's count and the agent's count are read one after the other. Read
-     * them again until the agent has counted the last watch's event and the
-     * stub has served no other watch in between. Then both counts cover the
-     * same watches, and the pods are counted before the next relist could
-     * remove one. */
     unsigned           watches = 0;
     unsigned long long events  = 0;
     unsigned long long pods    = 0;
@@ -18302,10 +15650,6 @@ static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
     env_done(&e);
 }
 
-/* Checks that failures of the pod metadata file kept next to the positions are
- * counted, in the same place as the positions file's own failures, and not only
- * logged. A directory at the file's path makes the file unreadable at startup
- * and unwritable later. */
 static void scenario_k8s_a_pods_file_that_fails_is_counted(void)
 {
     env e;
@@ -18346,8 +15690,6 @@ static void scenario_k8s_a_pods_file_that_fails_is_counted(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
-    /* Two failures: the read at startup, and the write once the pod list has
-     * arrived. */
     CHECK(it_wait_metric(e.port, "logagent_checkpoint_write_failures_total", 2, 8000));
     write_lines(log, 2, "delivered all the same");
     CHECK(expect_lines(&e, 2, 8000));
@@ -18360,8 +15702,6 @@ static void scenario_k8s_a_pods_file_that_fails_is_counted(void)
     env_done(&e);
 }
 
-/* Waits until a file contains `what`. For cases that must not continue before
- * the agent has written something to a file. */
 static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
 {
     for (int waited = 0;; waited += 50) {
@@ -18376,7 +15716,6 @@ static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
     }
 }
 
-/* Waits until the agent responds and has no series `name`. */
 static bool series_gone(int port, const char *name, int timeout_ms)
 {
     for (int waited = 0; waited <= timeout_ms; waited += 50) {
@@ -18388,14 +15727,6 @@ static bool series_gone(int port, const char *name, int timeout_ms)
     return false;
 }
 
-/* Checks the housekeeping that a live agent does once a minute, here every 0.1
- * s (LOGAGENT_TEST_HOUSEKEEPING_MS). The series of a workload whose files are
- * gone, and of a sink removed by a reload, are removed. That happens only after
- * enough passes for a scrape to see their last counts. The position entry of a
- * file that is gone and was never open, because a route dropped all its lines,
- * is removed. (For a file the agent reads, the read that finds the file gone
- * removes the entry.) A file that stays open through every pass keeps its
- * position and its series, and is read on, each line once. */
 static void scenario_housekeeping_in_a_live_agent(void)
 {
     env e;
@@ -18405,7 +15736,6 @@ static void scenario_housekeeping_in_a_live_agent(void)
     char *muted = it_make_container_dir(e.root, "prod", "muted-0", UID_C, "muted", "0.log");
     char  spare[PATH_MAX], gone_dir[PATH_MAX], muted_dir[PATH_MAX];
     snprintf(spare, sizeof(spare), "%s/spare.ndjson", e.root);
-    /* .../pods/<ns>_<pod>_<uid>/<container>/0.log */
     snprintf(gone_dir, sizeof(gone_dir), "%s", gone);
     snprintf(muted_dir, sizeof(muted_dir), "%s", muted);
     for (int up = 0; up < 2; up++) {
@@ -18444,7 +15774,6 @@ static void scenario_housekeeping_in_a_live_agent(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"spare\"}", 4, 5000));
     CHECK(wait_file_holds(e.positions, "muted-0", 5000));
 
-    /* Two pods go away, and a reload removes the spare sink. */
     it_rmtree(gone_dir);
     it_rmtree(muted_dir);
     env_config(&e,
@@ -18467,8 +15796,6 @@ static void scenario_housekeeping_in_a_live_agent(void)
     }
     CHECK(collected);
 
-    /* The file that stays open keeps its position, its series, and its
-     * reading. */
     CHECK(count_lines_saying(e.positions, "stays-0") >= 1);
     unsigned long long read = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total{pod=\"stays-0\"}", &read));
@@ -18491,11 +15818,6 @@ static void scenario_housekeeping_in_a_live_agent(void)
     env_done(&e);
 }
 
-/* Checks that a deleted pod whose files are still on disk is kept for those
- * files, and dropped once they are done. This must happen without another pod
- * being deleted and without a relist. If the agent kept the pod, it would stay
- * in memory, and in the agent's saved pod file, for as long as nothing else
- * happened on the node. */
 static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
 {
     env e;
@@ -18507,8 +15829,6 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
-    /* The stub sends the DELETED event once, as the apiserver does. Each
-     * repeated event would make the agent check the kept pod again. */
     it_stub_watch_by_version(&api);
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
@@ -18542,8 +15862,6 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     snprintf(pods, sizeof(pods), "%s.pods", e.positions);
     CHECK(wait_file_holds(pods, UID_A, 5000));
 
-    /* The pod is deleted, but its log directory is still there, so the agent
-     * keeps the pod. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
                      "\"items\":[]}");
@@ -18555,7 +15873,6 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     it_sleep_ms(1500);
     CHECK(wait_file_holds(pods, UID_A, 0));
 
-    /* The kubelet removes the directory, which is the last trace of the pod. */
     char pod_dir[PATH_MAX];
     snprintf(pod_dir, sizeof(pod_dir), "%s/prod_api-0_" UID_A, e.pods);
     it_rmtree(pod_dir);
@@ -18576,12 +15893,6 @@ static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
     env_done(&e);
 }
 
-/* Checks that the agent retries saving the pod metadata after a failed write.
- * The write can fail because of a full disk or an I/O error. Here a directory
- * is in the way of its temporary file. If the agent marked the cache as saved
- * anyway, it would not try again until a pod changed, which on a quiet node is
- * never. A crash would then lose the labels of every pod deleted while the
- * agent was down. So the agent retries at the checkpoint interval. */
 static void scenario_k8s_pods_written_down_after_a_failed_write(void)
 {
     env e;
@@ -18631,10 +15942,6 @@ static void scenario_k8s_pods_written_down_after_a_failed_write(void)
     env_done(&e);
 }
 
-/* Checks that the agent rejects a saved pods file that is larger than the
- * limit, and logs the reason, not only that it could not read the file. Such a
- * file was not written by this agent. The failure is counted with the volume's
- * failures, like any file that existed at startup and could not be read. */
 static void scenario_k8s_a_pods_file_too_large_says_so(void)
 {
     env e;
@@ -18688,12 +15995,6 @@ static void scenario_k8s_a_pods_file_too_large_says_so(void)
     env_done(&e);
 }
 
-/* Checks the same across a crash. A pod deleted while the agent was down, or
- * before it had read everything the pod wrote and then the agent died, is in no
- * list the restarted agent gets. The agent saves its data about the pod next to
- * the positions, and uses that data for the rest of the pod's files. With that
- * data it decides whether to read a file at all where a filter needs a label,
- * and it routes the lines where the labels sent them before. */
 static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
 {
     env e;
@@ -18738,11 +16039,9 @@ static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
     write_lines(log, 2, "before the crash");
     CHECK(expect_lines(&e, 2, 8000));
-    /* If the agent dies before it saves the pod, it has no record of the pod.
-     * So wait until the pod is saved. */
     CHECK(wait_file_holds(remembered, UID_A, 5000));
 
-    it_kill(&e.proc); /* SIGKILL, so nothing more is written */
+    it_kill(&e.proc);
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
                      "\"items\":[]}");
@@ -18768,11 +16067,6 @@ static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
     env_done(&e);
 }
 
-/* Three pods of one namespace, as the apiserver lists them. prod/api-0 is
- * created by the ReplicaSet of a Deployment `checkout`, whose name is the
- * Deployment's name plus the pod's pod-template-hash. prod/db-0 belongs to a
- * StatefulSet. prod/one-off has no controller: its only owner reference is not
- * a controller. */
 #define OWNED_PODS                                                                                \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":["                \
     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
@@ -18790,13 +16084,6 @@ static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
     "\"ownerReferences\":[{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\","                       \
     "\"name\":\"checkout\",\"uid\":\"" UID_D "\"}]},\"spec\":{\"nodeName\":\"test-node\"}}]}"
 
-/* Checks routing by workload. The Deployment's pod is routed by `owner`, the
- * StatefulSet's pod by an expression that also tests the line, and a pod with
- * no controller falls past both. The agent derives the Deployment from the pod
- * itself, because no ReplicaSet is listed here. Then the agent is killed and
- * the pods are deleted while it is down. What the pods wrote in between is
- * routed by the owners the agent saved. It is not delayed and not sent to the
- * catch-all. */
 static void scenario_k8s_routing_by_owner(void)
 {
     env e;
@@ -18855,7 +16142,7 @@ static void scenario_k8s_routing_by_owner(void)
     CHECK_U64(it_count_lines(db), 2);
     CHECK_U64(it_count_lines(rest), 2);
 
-    it_kill(&e.proc); /* SIGKILL, so nothing more is written */
+    it_kill(&e.proc);
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
                      "\"items\":[]}");
@@ -18873,9 +16160,6 @@ static void scenario_k8s_routing_by_owner(void)
     }
     CHECK(all);
     it_wait_settled(e.out, 400, 3000);
-    /* After the kill, the agent reads again the lines it had read but not yet
-     * saved as read, and sends them where they went before. So each sink is
-     * checked by which lines it holds, not by how many. */
     CHECK_U64(count_lines_saying(e.out, "checkout after"), 3);
     CHECK_U64(count_lines_saying(e.out, "checkout"), it_count_lines(e.out));
     CHECK_U64(count_lines_saying(db, "a slow query after"), 1);
@@ -18892,14 +16176,6 @@ static void scenario_k8s_routing_by_owner(void)
     env_done(&e);
 }
 
-/* Checks that a restart while the apiserver cannot respond does not route the
- * lines written while the agent was down by rules that cannot see their labels.
- * This happens when a cluster comes back from a power cut and every node lists
- * at once. The agent does not read a file whose records only a label route
- * would deliver until the pod list identifies its pod. This applies to a pod
- * the agent had seen before and to a pod started while it was down. If the
- * agent routed them without labels after the grace period, both pods' lines
- * would fall through to the drop rule. */
 static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
 {
     env e;
@@ -18943,8 +16219,6 @@ static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
     CHECK(wait_file_holds(remembered, UID_A, 5000));
     env_stop(&e);
 
-    /* While the agent is down, its pod keeps writing and a second pod
-     * starts. */
     it_stub_refuse_lists(&api, 503);
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":["
@@ -18958,7 +16232,7 @@ static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
     write_lines(log, 3, "while it was down");
     write_lines(other, 3, "a new pod while it was down");
     env_start_config(&e);
-    it_sleep_ms(1500); /* past the grace period and one scan */
+    it_sleep_ms(1500);
 
     it_stub_refuse_lists(&api, 0);
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
@@ -18981,14 +16255,6 @@ static void scenario_k8s_a_restart_routes_by_labels_it_cannot_see_yet(void)
     env_done(&e);
 }
 
-/* Checks the same restart with a catch-all route after the label route, and a
- * pod annotated to ship nowhere. After the grace period, with no list, the
- * agent uses the last run's saved data about a pod. Its lines go where its
- * labels send them, and the lines of a pod annotated never to leave the node
- * stay on the node. If the agent routed them as if they had no labels, the
- * first pod's lines would go to the catch-all, and the second pod's lines would
- * be shipped. The agent has no data about a pod started while it was down, so
- * that pod's lines go where the lines of a pod without labels go. */
 static void scenario_k8s_a_restart_routes_known_pods_by_what_it_knew(void)
 {
     env e;
@@ -19044,7 +16310,6 @@ static void scenario_k8s_a_restart_routes_known_pods_by_what_it_knew(void)
     CHECK(wait_file_holds(remembered, UID_C, 5000));
     env_stop(&e);
 
-    /* No list responds while the agent is down, nor after it starts. */
     it_stub_refuse_lists(&api, 503);
     char *other = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
     write_lines(log, 3, "while it was down");
@@ -19070,7 +16335,6 @@ static void scenario_k8s_a_restart_routes_known_pods_by_what_it_knew(void)
     CHECK_U64(count_lines_saying(rest, "secret"), 0);
     CHECK_U64(count_lines_saying(e.out, "secret"), 0);
 
-    /* The list matches the agent's saved data, so nothing changes. */
     it_stub_refuse_lists(&api, 0);
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
     it_wait_settled(rest, 400, 3000);
@@ -19087,14 +16351,6 @@ static void scenario_k8s_a_restart_routes_known_pods_by_what_it_knew(void)
     env_done(&e);
 }
 
-/* Checks that the pod data saved by the last run never makes a restarted agent
- * discard lines. The agent restarts with a route that drops app=noisy. The pod
- * labelled noisy in the saved data was relabelled while the agent was down, and
- * no list responds. The agent leaves the pod's file unread at its saved
- * position. Once the list identifies the pod, its lines go where the new labels
- * send them. If the agent decided by the last run's data, it would treat the
- * file as one the rules discard and replace its position with a skip mark, and
- * the lines written while the agent was down would never be read. */
 static void scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing(void)
 {
     env e;
@@ -19138,8 +16394,6 @@ static void scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing(void)
     CHECK(wait_file_holds(remembered, UID_A, 5000));
     env_stop(&e);
 
-    /* While the agent is down, the pod is relabelled and a route that drops
-     * noisy is added. */
     it_stub_refuse_lists(&api, 503);
     it_stub_set_pods(&api, POD_LIST("quiet"));
     write_lines(log, 3, "while it was down");
@@ -19147,7 +16401,7 @@ static void scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing(void)
                "  - { match: { label: \"app=noisy\" }, action: drop }\n");
 #undef KNEW_CONFIG
     env_start_config(&e);
-    it_sleep_ms(1500); /* past the grace period and one scan */
+    it_sleep_ms(1500);
     CHECK_U64(count_lines_saying(e.out, "while it was down"), 0);
 
     it_stub_refuse_lists(&api, 0);
@@ -19169,9 +16423,6 @@ static void scenario_k8s_what_a_restart_knew_of_a_pod_discards_nothing(void)
     env_done(&e);
 }
 
-/* Checks that the watch updates a pod's label while the agent runs. Labels
- * change when a deployment is relabelled or a pod is replaced, and the watch
- * shows that without polling. */
 static void scenario_k8s_watch_updates_the_label(void)
 {
     env e;
@@ -19217,10 +16468,6 @@ static void scenario_k8s_watch_updates_the_label(void)
     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
     "\"resourceVersion\":\"" rv "\",\"labels\":{\"app\":\"" app "\"}}}]}"
 
-/* Checks that a rule that names a label applies to a pod's records once the pod
- * is known, not before, and stops when the pod's label changes. A rule with a
- * label does not edit the records of a pod that is not in the cache. A rule
- * that names no label applies to all records all the time. */
 static void scenario_edit_rules_follow_the_pods_labels(void)
 {
     env e;
@@ -19251,7 +16498,6 @@ static void scenario_edit_rules_follow_the_pods_labels(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
 
-    /* Neither pod is known yet. */
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"one\",\"code\":\"500\"}");
     it_append_cri(other, TS, "stdout", "F", "{\"msg\":\"two\",\"code\":\"200\"}");
     bool ok = expect_lines(&e, 2, 8000);
@@ -19261,7 +16507,6 @@ static void scenario_edit_rules_follow_the_pods_labels(void)
         CHECK(edited_as(&e, "two", nullptr, "\"team\""));
         CHECK(edited_as(&e, "two", nullptr, "\"failed\""));
 
-        /* The first pod becomes known, with the label. */
         it_stub_set_pods(&api, EDIT_POD_LIST("2", "checkout"));
         CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 10000));
         it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"three\",\"code\":\"200\"}");
@@ -19273,8 +16518,6 @@ static void scenario_edit_rules_follow_the_pods_labels(void)
         CHECK(edited_as(&e, "three", "\"team\":\"pay\"", "\"failed\""));
         CHECK(edited_as(&e, "four", "\"failed\":\"1\"", "\"team\""));
 
-        /* The pod is relabelled. The list after next shows that at the
-         * latest. */
         unsigned long long lists = 0;
         CHECK(it_metric(e.port, "logagent_k8s_lists_total", &lists));
         it_stub_set_pods(&api, EDIT_POD_LIST("3", "payments"));
@@ -19295,9 +16538,6 @@ static void scenario_edit_rules_follow_the_pods_labels(void)
     env_done(&e);
 }
 
-/* Checks that the agent keeps shipping logs when the apiserver is not
- * reachable. The records go without the label, because enrichment is an
- * optional addition, not a dependency. */
 static void scenario_k8s_unavailable_degrades(void)
 {
     env e;
@@ -19322,7 +16562,7 @@ static void scenario_k8s_unavailable_degrades(void)
     CHECK(l.count > 0);
     if (l.count) {
         char *app = it_json_str(l.line[0], "app");
-        CHECK(app == nullptr); /* not "unknown", not empty, but absent */
+        CHECK(app == nullptr);
         free(app);
     }
     it_free_lines(&l);
@@ -19330,8 +16570,6 @@ static void scenario_k8s_unavailable_degrades(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total{cause=\"server\"}", 1, 8000));
 
-    /* The records are counted under "unknown" rather than not at all. The
-     * container is known from the path even when the pod is not. */
     unsigned long long records = 0;
     it_metric(e.port,
               "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
@@ -19346,13 +16584,6 @@ static void scenario_k8s_unavailable_degrades(void)
     env_done(&e);
 }
 
-/* Checks that the agent reports a 401 as a rejected token. A 401 means the
- * apiserver does not accept the token: the kubelet stopped refreshing a
- * projected token, a ServiceAccount was created again, or token_file points at
- * the wrong file. The agent must log that, not that the service account lacks
- * rights on pods, which would send the operator to the ClusterRole. The agent
- * reads the token again for every request, so it picks up a valid token by
- * itself. */
 static void scenario_k8s_a_refused_token_is_said_to_be_one(void)
 {
     env e;
@@ -19392,9 +16623,6 @@ static void scenario_k8s_a_refused_token_is_said_to_be_one(void)
     env_done(&e);
 }
 
-/* Checks that the agent opens a new watch when the apiserver closes one. The
- * apiserver closes watches on its own schedule, so this is the normal case, not
- * an error path. */
 static void scenario_k8s_rewatches(void)
 {
     env e;
@@ -19407,30 +16635,21 @@ static void scenario_k8s_rewatches(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, POD_LIST("checkout"));
-    it_stub_set_watch(&api, ""); /* accept the watch, then close it */
+    it_stub_set_watch(&api, "");
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     k8s_config_for(&e, port, "");
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* Three watches means that two were opened again after the server closed
-     * the previous one, without counting a failure. They are spaced, not
-     * immediate (see K8S_REWATCH_MIN_MS), so this takes about a second. The
-     * timeout is long enough for a sanitizer build. */
     for (int waited = 0; waited < 25000 && it_stub_watches(&api) < 3; waited += 100)
         it_sleep_ms(100);
     CHECK(it_stub_watches(&api) >= 3);
 
-    /* A watch that ends is not a failure. Requiring zero errors would require
-     * winning a race every time: the stub closes and accepts again, and a
-     * connection that arrives in between is refused. What must hold is that
-     * closing a watch is not itself counted as an error. */
     unsigned long long errors = 0;
     it_metric(e.port, "logagent_k8s_errors_total", &errors);
     CHECK(errors < it_stub_watches(&api));
 
-    /* Enrichment keeps working the whole time. */
     write_lines(log, 1, "still labelled");
     if (expect_lines(&e, 1, 8000)) {
         it_lines l   = it_read_lines(e.out);
@@ -19447,13 +16666,6 @@ static void scenario_k8s_rewatches(void)
     env_done(&e);
 }
 
-/* Checks that a watch the apiserver refuses while it still serves the list
- * backs off. This happens with a role that grants `list` but not `watch`, or
- * with an apiserver shedding its long requests. A successful list is not
- * recovery, and must not reset the next attempt to the shortest delay.
- * Otherwise the agent would make a full list and a refused watch every second
- * for as long as it lasts. Instead the backoff grows across them: 1, 2, 4
- * seconds, so the fourth watch comes 7 seconds after the first. */
 static void scenario_k8s_refused_watch_backs_off(void)
 {
     env e;
@@ -19469,18 +16681,11 @@ static void scenario_k8s_refused_watch_backs_off(void)
     it_stub_refuse_watch(&api, 403);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* No resync during the case. A resync that came due while a watch was still
-     * waiting for its refusal would list and watch again by itself, and the
-     * watches counted here must come from the backoff alone. */
     k8s_config_resync(&e, port, "1h", "");
     setenv("NODE_NAME", "test-node", 1);
     long long started = it_now_ms();
     env_start_config(&e);
 
-    /* Wait for the first watch, then watch for six seconds. Each time, compare
-     * the count with what a doubling backoff allows in the time since the agent
-     * started (see backoff_allows). Three watches is normal. Without backoff
-     * there would be six or more. */
     for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 1; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_watches(&api) >= 1);
@@ -19499,12 +16704,10 @@ static void scenario_k8s_refused_watch_backs_off(void)
         test_failf(__FILE__, __LINE__, "%u watches %lld ms after the agent was started", watches,
                    elapsed);
     test_checks++;
-    /* The agent does keep trying. */
     for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 2; waited += 50)
         it_sleep_ms(50);
     CHECK(it_stub_watches(&api) >= 2);
 
-    /* The list still works, and the agent uses the data it returned. */
     write_lines(log, 1, "still labelled");
     if (expect_lines(&e, 1, 8000)) {
         it_lines l   = it_read_lines(e.out);
@@ -19521,15 +16724,6 @@ static void scenario_k8s_refused_watch_backs_off(void)
     env_done(&e);
 }
 
-/* Checks a watch that the apiserver expires as soon as it opens, after a list
- * that succeeds. The expiry is an HTTP 410, or a 200 whose first event is an
- * ERROR with code 410. Relisting is the documented recovery, and the agent
- * relists at once after a watch that worked for a while before it expired. A
- * watch that never delivered anything counts as a strike, like a refused watch.
- * Relisting at once in that case would mean a full list every few milliseconds,
- * sent to the control plane for as long as the apiserver keeps doing it. So the
- * relists back off (1, 2, 4 seconds), and there are never more than a doubling
- * backoff allows in the time since the agent started (see backoff_allows). */
 static void expiring_watch_case(bool as_event)
 {
     env e;
@@ -19550,8 +16744,6 @@ static void expiring_watch_case(bool as_event)
         it_stub_refuse_watch(&api, 410);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* No resync during the case, because a resync's own list is not spaced by
-     * the backoff. */
     k8s_config_resync(&e, port, "1h", "");
     setenv("NODE_NAME", "test-node", 1);
     long long started = it_now_ms();
@@ -19575,9 +16767,8 @@ static void expiring_watch_case(bool as_event)
         test_failf(__FILE__, __LINE__, "%llu lists %lld ms after the agent was started", lists,
                    elapsed);
     test_checks++;
-    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 2, 15000)); /* it relists */
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 2, 15000));
 
-    /* The agent uses the data from the lists the whole time. */
     write_lines(log, 1, "still labelled");
     if (expect_lines(&e, 1, 8000)) {
         it_lines l   = it_read_lines(e.out);
@@ -19604,11 +16795,6 @@ static void scenario_k8s_a_watch_that_expires_at_once_relists_with_a_backoff(voi
     expiring_watch_case(true);
 }
 
-/* Checks that the agent lists a node of large pods in pages. An agent lists its
- * node's pods in one response from the apiserver's watch cache. That read costs
- * etcd nothing, but it cannot be paged, because it ignores `limit`. When the
- * response exceeds 8 MB, the agent lists the way the control plane does: a page
- * at a time from a consistent read, halving the page size until a page fits. */
 static void scenario_k8s_lists_a_node_of_fat_pods_in_pages(void)
 {
     env e;
@@ -19620,7 +16806,6 @@ static void scenario_k8s_lists_a_node_of_fat_pods_in_pages(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
-    /* 110 of these pods are about 10 MB, and 100 of them are about 9 MB. */
     it_stub_set_fat_pods(&api, 110, 90 * 1024);
 
     k8s_config_for(&e, port, "");
@@ -19635,13 +16820,6 @@ static void scenario_k8s_lists_a_node_of_fat_pods_in_pages(void)
     env_done(&e);
 }
 
-/* Checks that a failed resync keeps the watch. A resync is a list made while a
- * watch works. If it fails, for example because the apiserver fails its lists
- * for a while but not its watches, the resync simply did not happen. The agent
- * resumes the watch where it was and tries the next resync after a backoff.
- * Backing off with no watch at all would keep the cache as it was at the last
- * good list for as long as the lists fail, and every change in that time would
- * be lost. */
 static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
 {
     env e;
@@ -19654,7 +16832,7 @@ static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, POD_LIST("checkout"));
-    it_stub_set_watch(&api, ""); /* accept the watch, then close it */
+    it_stub_set_watch(&api, "");
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     k8s_config_for(&e, port, "");
@@ -19665,12 +16843,10 @@ static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
     for (int waited = 0; waited < 10000 && it_stub_watches(&api) < 1; waited += 50)
         it_sleep_ms(50);
 
-    /* From here on the lists fail. A resync comes within a second. */
     it_stub_refuse_lists(&api, 500);
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total{cause=\"server\"}", 1, 8000));
 
-    /* A change that only the watch can deliver now. */
     it_stub_set_watch(&api, "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
                             "\",\"namespace\":\"prod\",\"name\":\"api-0\","
                             "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"payments\"}}}}\n");
@@ -19692,9 +16868,6 @@ static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
     env_done(&e);
 }
 
-/* Checks enrich.kubernetes.app_label. The label that holds the application name
- * is configurable, because the convention is not universal. The recommended
- * label set uses a different name. */
 static void scenario_k8s_custom_app_label(void)
 {
     env e;
@@ -19725,10 +16898,6 @@ static void scenario_k8s_custom_app_label(void)
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
-               /* With the production grace period, the agent waits two
-                * seconds for a pod list before reading anything. In these
-                * cases the stub either responds at once or never does, so
-                * there is nothing to wait for. */
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
@@ -19758,12 +16927,6 @@ static void scenario_k8s_custom_app_label(void)
     env_done(&e);
 }
 
-
-/* Checks the default list of application labels. The pods have no "app" label
- * and there is no app_label setting, so the agent must look past the first name
- * in the default list and find the label each pod has. A pod that uses the
- * recommended label set must get an application name on its records and its
- * metrics. */
 static void scenario_k8s_app_label_fallback(void)
 {
     env e;
@@ -19775,8 +16938,6 @@ static void scenario_k8s_app_label_fallback(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
-    /* Two pods: one with the recommended labels, one with kube-system's older
-     * convention. Neither has "app", and both must get a name. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                      "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
@@ -19795,8 +16956,6 @@ static void scenario_k8s_app_label_fallback(void)
                "input:\n"
                "  start_position: beginning\n"
                "enrich:\n"
-               /* No app_label on purpose, because this tests the default
-                * list. */
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
@@ -19839,9 +16998,6 @@ static void scenario_k8s_app_label_fallback(void)
     env_done(&e);
 }
 
-/* Checks that "app" still wins when a pod also has it. The other labels are
- * only fallbacks. Changing the order for a cluster that already resolves names
- * would rename every workload in it. */
 static void scenario_k8s_app_label_first_wins(void)
 {
     env e;
@@ -19900,24 +17056,6 @@ static void scenario_k8s_app_label_first_wins(void)
     env_done(&e);
 }
 
-
-/* Static pods. The kubelet names a static pod's log directory after the hash of
- * the manifest it was created from, and the apiserver gives the mirror pod its
- * own UID. The two never match.
- *
- * All pods of a node's control plane are static pods: etcd, the apiserver, the
- * scheduler and the controller manager. A cache that could only be searched by
- * UID would have no data about them: no labels, no annotations, no application
- * name, and nothing for a filter or a route to match. scenario_k8s_static_pod
- * checks this. */
-/* ------------------------------------------------------ control plane -- */
-
-/* The same pod as POD_LIST, plus the two fields the fan-out needs: its node and
- * its address. Both processes here run on the loopback, so the subscribing
- * agent's peer address is 127.0.0.1. The pod with that address tells the
- * control plane which node the subscriber is on. This mechanism is under test
- * as much as the labels are, because an agent cannot choose which node's pods
- * it gets. */
 #define CP_POD_LIST(app_value)                                                                     \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"                  \
     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","               \
@@ -19925,15 +17063,8 @@ static void scenario_k8s_app_label_first_wins(void)
     "\"annotations\":{\"logagent.dev/note\":\"hello\"}},"                                          \
     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}"
 
-/* Lines added under enrich.kubernetes in the control plane's config file, for a
- * control plane that watches more than pods. A case sets this around its
- * cp_start() call. */
 static const char *g_cp_k8s_extra = "";
 
-/* Starts a logagent in --control-plane mode against the stub apiserver, with
- * its fan-out listening on `fan`. Returns `fan`, or -1 on failure. Two control
- * planes started in turn on the same port act as two replicas behind one
- * Service. cp_start() does the same on a new port. */
 static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
                        const char *cp_extra, int fan)
 {
@@ -19948,10 +17079,6 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
     CHECK(f != nullptr);
     if (!f)
         return -1;
-    /* Sinks and routes are not used in this mode, because the control plane
-     * never reads a log. They are still parsed and validated on purpose: one
-     * ConfigMap serves both roles, so a typo must also fail on the
-     * Deployment. */
     fprintf(f,
             "enrich:\n"
             "  kubernetes:\n"
@@ -19971,7 +17098,6 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
             "  - { match: {}, sinks: [out] }\n"
             "shutdown: { drain_timeout: 200ms }\n",
             api_port, token, g_cp_k8s_extra, fan,
-            /* a keepalive of one second unless the scenario sets one */
             strstr(cp_extra, "  keepalive:") ? "" : "  keepalive: 1s\n", cp_extra, e->root);
     fclose(f);
 
@@ -20005,11 +17131,6 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     return cp_start_at(e, proc, api_port, telemetry_port, cp_extra, next_port());
 }
 
-/* Checks that the control plane halves the page size when a page is too large.
- * The pods are large enough that a page of 100 exceeds the 2 MB response limit
- * for the control plane's paged list. The control plane halves the page until
- * it fits and lists the whole cluster. Asking for the same page again would
- * fail the same way for ever. */
 static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
 {
     env e;
@@ -20021,7 +17142,6 @@ static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
-    /* 100 of these pods are about 3 MB, and 50 are about 1.5 MB. */
     it_stub_set_fat_pods(&api, 130, 30 * 1024);
 
     it_proc cp  = { 0 };
@@ -20044,12 +17164,6 @@ static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
     "\"resourceVersion\":\"90\",\"labels\":{\"app\":\"" label "\"}},"                             \
     "\"spec\":{\"nodeName\":\"node-a\"},\"status\":{\"podIP\":\"10.0.0." name "\"}}]}"
 
-/* Checks a resync whose first page arrives and whose second page fails. The
- * first page moved the client's version to the snapshot that page came from.
- * Resuming the watch from there would skip every change between the watch's old
- * version and that snapshot. For the pods on the missing page, nothing would
- * ever deliver those changes. So the control plane resumes the watch from where
- * it was when the resync began, and the change arrives. */
 static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was(void)
 {
     env e;
@@ -20075,13 +17189,10 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
     }
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 8000));
 
-    /* From now on the first page is from a newer snapshot and the second page
-     * fails. */
     it_stub_set_pods(&api, CP_PAGE("110", ",\"continue\":\"t1\"", UID_A, "1", "first"));
     it_stub_refuse_continued_lists(&api, 500);
     CHECK(it_wait_metric(tel, "logagent_k8s_errors_total", 1, 8000));
 
-    /* A change between the two versions, to the pod on the second page. */
     it_stub_set_watch(&api, "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_B
                             "\",\"namespace\":\"prod\",\"name\":\"2\",\"resourceVersion\":\"105\","
                             "\"labels\":{\"app\":\"changed\"}},\"spec\":{\"nodeName\":\"node-a\"},"
@@ -20093,14 +17204,6 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
     env_done(&e);
 }
 
-/* An agent that never talks to the apiserver gets its pod metadata from a
- * control plane that does. The label must arrive this way with the same
- * meaning, because that is the purpose of the split. */
-
-/* ------------------------------------------------------------- overrides -- */
-
-/* Two pods on the node, so that a rule that names one has a pod it does not
- * match. */
 #define CP_TWO_PODS                                                                                \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
@@ -20110,15 +17213,12 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
     "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"noisy\"}},"                                    \
     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}"
 
-/* A stub apiserver and a control plane that reads the override ConfigMap, and
- * the LogConfigs if some are given. */
 typedef struct {
     it_stub api;
     it_proc cp;
     int     api_port;
     int     tel;
     int     fan;
-    /* the apiserver's pods, or CP_TWO_PODS if null */
     const char *pods;
 } cp_env;
 
@@ -20143,9 +17243,6 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
              "    configmap: logagent-overrides\n"
              "    key: overrides.yaml\n"
              "    poll: %s\n"
-             /* The stub's watch ends at once, so a scenario changes the
-              * LogConfigs during the run by changing the LIST response. So
-              * relist often. */
              "%s",
              poll, seed_logconfigs ? "  logconfigs:\n    resync: 1s\n" : "");
 
@@ -20155,7 +17252,6 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
         it_stub_stop(&ce->api);
         return false;
     }
-    /* Ready means that the pod list and both documents have arrived. */
     if (!it_wait_ready(ce->tel, 8000)) {
         test_failf(__FILE__, __LINE__, "the control plane did not become ready");
         return false;
@@ -20175,9 +17271,6 @@ static void cp_env_stop(cp_env *ce)
     unsetenv("POD_NAMESPACE");
 }
 
-/* Subscribes the way the agent at 127.0.0.1 would, and reads up to the
- * keepalive the control plane sends after the snapshot. Returns what was read,
- * in a static buffer, or nullptr if no keepalive came. */
 static char *cp_snapshot(int fan)
 {
     static const char req[] = "GET /v1/subscribe?node=test-node HTTP/1.1\r\n"
@@ -20210,8 +17303,6 @@ static char *cp_snapshot(int fan)
     return ka ? got : nullptr;
 }
 
-/* Returns true if a new subscriber receives the override document with stamp
- * `version` and containing `text` within eight seconds. */
 static bool cp_sends_override(int fan, const char *version, const char *text)
 {
     char stamp[64];
@@ -20227,13 +17318,6 @@ static bool cp_sends_override(int fan, const char *version, const char *text)
     return false;
 }
 
-/* Checks that the control plane uses only the first line of its token file. The
- * file can have more after the first line: a second token, or a comment added
- * by hand. For every apiserver client, the first line is the token. If the
- * override store used the whole file, it would put the line break into its
- * Authorization header. The HTTP client would then refuse every request before
- * sending it, and the control plane would never become ready, with nothing in
- * the log. */
 static void scenario_cp_reads_the_first_line_of_its_token(void)
 {
     env e;
@@ -20253,9 +17337,6 @@ static void scenario_cp_reads_the_first_line_of_its_token(void)
     CHECK_U64(metric_now(ce.tel, "logagent_cp_override_errors_total"), errors);
     CHECK(it_wait_ready(ce.tel, 2000));
 
-    /* A token that cannot be used is logged once per episode, however many
-     * polls it lasts. (Its end is logged too, but at info, which is below this
-     * control plane's log level.) */
     CHECK(it_write_file(token, "\n") == 0);
     CHECK(it_wait_metric(ce.tel, "logagent_cp_override_errors_total", errors + 3, 8000));
     CHECK(it_write_file(token, "test-token\n") == 0);
@@ -20272,8 +17353,6 @@ static void scenario_cp_reads_the_first_line_of_its_token(void)
     env_done(&e);
 }
 
-/* Writes an agent configuration that subscribes with the shared secret in the
- * file `secret` and retries within a second. */
 static void shared_secret_agent_config(env *e, int fan, const char *secret)
 {
     env_config(e,
@@ -20295,14 +17374,6 @@ static void shared_secret_agent_config(env *e, int fan, const char *secret)
                fan, secret, e->out);
 }
 
-/* Checks that the shared secret can be rotated in place, as a Secret is. Each
- * side reads the secret again when it next needs it. A control plane restarted
- * with the new secret accepts the running agent's next subscription, which
- * presents the new secret. An agent restarted with an even newer secret is
- * accepted by the control plane that kept running. If each side read the secret
- * only once, either restart would lock the agents out until the other side
- * restarted too. The secret is outside every other directory either process may
- * read, so only the sandbox rule for the secret lets them read it again. */
 static void scenario_cp_shared_secret_rotates_in_place(void)
 {
     env e;
@@ -20336,7 +17407,6 @@ static void scenario_cp_shared_secret_rotates_in_place(void)
         env_start_config(&e);
         CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
 
-        /* The secret is rotated, and the control plane is restarted with it. */
         CHECK(it_write_file(secret, "second-secret\n") == 0);
         it_kill(&cp);
         up = cp_start_at(&e, &cp, api_port, &tel, extra, fan) >= 0;
@@ -20345,7 +17415,6 @@ static void scenario_cp_shared_secret_rotates_in_place(void)
     if (up) {
         CHECK(it_wait_metric(tel, "logagent_cp_subscribers", 1, 15000));
 
-        /* The secret is rotated again, and the agent is restarted with it. */
         CHECK(it_write_file(secret, "third-secret\n") == 0);
         env_stop(&e);
         env_start_config(&e);
@@ -20362,8 +17431,6 @@ static void scenario_cp_shared_secret_rotates_in_place(void)
     env_done(&e);
 }
 
-/* One pod that is not at the address an agent on this machine connects from,
- * and one pod at that address on a node the agent is not on. */
 #define CP_A_POD_AT_ANOTHER_ADDRESS                                                                \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
@@ -20375,25 +17442,16 @@ static void scenario_cp_shared_secret_rotates_in_place(void)
     "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"web\"}},"                                      \
     "\"spec\":{\"nodeName\":\"gone-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}"
 
-/* Returns true if `family` has a count under `cause`, and every count of
- * `family` so far is under `cause`. */
 static bool counted_only_as(int port, const char *family, const char *cause)
 {
     char series[160];
     snprintf(series, sizeof(series), "%s{cause=\"%s\"}", family, cause);
     if (!it_wait_metric(port, series, 1, 10000))
         return false;
-    /* Read the total first. Then anything counted between the two reads under
-     * another cause shows up as a total larger than the series. */
     unsigned long long all = metric_now(port, family);
     return metric_now(port, series) >= all;
 }
 
-/* Starts a control plane and an agent that it turns away, and checks the
- * counts. `pods` is the apiserver's pod list, `agent_secret` the secret the
- * agent presents, and `cp_extra` more control plane settings. `denied` is the
- * cause the control plane must count, and `failed` the cause of the agent's
- * failure. */
 static void cp_turns_an_agent_away(const char *pods, const char *agent_secret, const char *cp_extra,
                                    const char *denied, const char *failed)
 {
@@ -20425,7 +17483,6 @@ static void cp_turns_an_agent_away(const char *pods, const char *agent_secret, c
         CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
         setenv("NODE_NAME", "test-node", 1);
 
-        /* When the test is about slots, a first agent takes the only slot. */
         env  first;
         bool taken = strstr(cp_extra, "max_subscribers") != nullptr;
         if (taken) {
@@ -20452,11 +17509,6 @@ static void cp_turns_an_agent_away(const char *pods, const char *agent_secret, c
     env_done(&e);
 }
 
-/* Checks that a control plane counts each rejected agent under the reason, and
- * that the agent counts the response it got. An agent is rejected when its
- * secret differs, when the pod cache lacks the agent's pod, when its address is
- * held on a node that is gone, or when all slots are taken. Each has a
- * different fix, so a single count of rejections would not tell them apart. */
 static void scenario_cp_refuses_another_secret(void)
 {
     cp_turns_an_agent_away(CP_TWO_PODS, "another-secret\n", "", "token", "unauthorized");
@@ -20477,10 +17529,6 @@ static void scenario_cp_refuses_past_its_slots(void)
     cp_turns_an_agent_away(CP_TWO_PODS, "the-secret\n", "  max_subscribers: 1\n", "slots", "server");
 }
 
-/* Checks that a control plane raises its descriptor limit to cover every agent
- * that may subscribe, as an agent does for every file it may tail. With a
- * container runtime's default limit, the subscriptions past it would fail to
- * connect. */
 static void scenario_cp_asks_for_descriptors(void)
 {
     env e;
@@ -20506,10 +17554,6 @@ static void scenario_cp_asks_for_descriptors(void)
     env_done(&e);
 }
 
-/* Checks that a control plane logs and counts a reload of a file that does not
- * load, as an agent does. The file it would start from is broken, so its next
- * restart, from a rollout or an eviction, would be a replica that does not come
- * up. */
 static void scenario_cp_reload_of_a_broken_file_is_said(void)
 {
     env e;
@@ -20540,8 +17584,6 @@ static void scenario_cp_reload_of_a_broken_file_is_said(void)
     env_done(&e);
 }
 
-/* Writes the agent configuration for these tests: subscribed to the control
- * plane, two containers, everything to one sink. */
 static void cp_agent_config(env *e, int fan)
 {
     env_config(e,
@@ -20564,8 +17606,6 @@ static void cp_agent_config(env *e, int fan)
                fan, e->out);
 }
 
-/* Checks that a rule that is in the ConfigMap before anything starts reaches
- * the agent with its first snapshot, and routes records from the first line. */
 static void scenario_override_from_the_configmap(void)
 {
     env e;
@@ -20588,7 +17628,6 @@ static void scenario_override_from_the_configmap(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
-    /* The rule arrived with the subscription, before any file was read. */
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(keep, 2, "kept by the configured route");
@@ -20603,8 +17642,6 @@ static void scenario_override_from_the_configmap(void)
         it_free_lines(&l);
     }
 
-    /* The override must show that it matched records, not only that the rule
-     * exists. */
     unsigned long long matched = 0;
     CHECK(it_metric(e.port, "logagent_overlay_matched_total", &matched));
     CHECK(matched >= 2);
@@ -20617,11 +17654,6 @@ static void scenario_override_from_the_configmap(void)
     env_done(&e);
 }
 
-/* Checks that the agent retries saving a pushed document after a failed write.
- * Here a directory is in the way of its temporary file. If the agent waited for
- * the next document to try again, that would be never on a quiet cluster. A
- * restart while the control plane is away would then go back to an older
- * document, or to none. So the agent retries at the checkpoint interval. */
 static void scenario_override_written_down_after_a_failed_write(void)
 {
     env e;
@@ -20667,13 +17699,6 @@ static void scenario_override_written_down_after_a_failed_write(void)
     env_done(&e);
 }
 
-/* Two pods have the agent's address: its own, and one on a node that went down.
- * That pod stays Running in the apiserver until its object is deleted. The
- * address went to it earlier, on a network whose addresses belong to the
- * cluster, not to each node. If that pod were listed after the agent's own and
- * its node were taken for the subscriber's node, the agent would get that
- * node's pods and never its own, for as long as it stayed subscribed. The node
- * the agent names decides which of the two pods is the agent. */
 #define CP_TWO_PODS_AND_ONE_GONE                                                                   \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
@@ -20708,13 +17733,6 @@ static void scenario_cp_a_shared_address_is_settled_by_the_named_node(void)
     env_done(&e);
 }
 
-/* Checks that a replica cut off from the apiserver reports this to its agents.
- * The replica stays ready, because stale data is better than none, and keeps
- * sending what it last read. An agent that holds newer rules would otherwise
- * take five minutes of older documents as history going back, and roll its node
- * back to rules that every other replica has moved on from. So the replica's
- * keepalives report that it cannot read. The agent logs this and waits as long
- * as it lasts. */
 static void scenario_cp_replica_says_it_cannot_read(void)
 {
     env e;
@@ -20728,7 +17746,6 @@ static void scenario_cp_replica_says_it_cannot_read(void)
     }
     cp_agent_config(&e, ce.fan);
     setenv("NODE_NAME", "test-node", 1);
-    /* Run at info, because the agent logs the recovery at info. */
     const char *level = g_agent_level;
     g_agent_level     = "info";
     env_start_config(&e);
@@ -20736,8 +17753,6 @@ static void scenario_cp_replica_says_it_cannot_read(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
     CHECK_U64(agent_count(&e, "cannot read the apiserver"), 0);
 
-    /* The replica is cut off: every request to the apiserver gets no
-     * response. */
     it_stub_respond(&ce.api, IT_STUB_RESET);
     bool said = false;
     for (int i = 0; i < 100 && !said; i++) {
@@ -20746,7 +17761,6 @@ static void scenario_cp_replica_says_it_cannot_read(void)
             it_sleep_ms(100);
     }
     CHECK(said);
-    /* The replica stays ready the whole time. */
     CHECK(it_wait_ready(ce.tel, 1000));
 
     it_stub_respond(&ce.api, 200);
@@ -20765,9 +17779,6 @@ static void scenario_cp_replica_says_it_cannot_read(void)
     env_done(&e);
 }
 
-/* Checks a route that matches on the record's content. Every record whose
- * message matches the glob is dropped, and every other record from the same
- * file is shipped. */
 static void scenario_route_by_message(void)
 {
     env e;
@@ -20815,7 +17826,6 @@ static void scenario_route_by_message(void)
     env_done(&e);
 }
 
-/* Checks that an edit of the ConfigMap reaches the agents already connected. */
 static void scenario_override_edited_in_the_configmap(void)
 {
     env e;
@@ -20834,17 +17844,14 @@ static void scenario_override_edited_in_the_configmap(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
-    /* No overrides yet, so both containers ship. */
     write_lines(keep, 1, "before the change");
     write_lines(drop, 1, "before the change too");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The ConfigMap does not exist yet. This creates it. */
     it_stub_set_configmap(&ce.api, "overrides:\n"
                                    "  - match: {pod: noisy-0}\n"
                                    "    action: drop\n");
 
-    /* Pushed at the next poll, without the agent reconnecting. */
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(keep, 1, "after the change");
@@ -20864,11 +17871,6 @@ static void scenario_override_edited_in_the_configmap(void)
     env_done(&e);
 }
 
-/* Returns the memory the allocator holds: allocated, both inside the heap and
- * in separately mapped blocks. Returns the smallest of several readings a short
- * time apart. This is glibc's accounting. Under musl it is zero, because musl
- * has no such accounting and the agent exports no series for it. Returns
- * ULLONG_MAX if the metrics page could not be read. */
 static unsigned long long heap_held(int port)
 {
     unsigned long long least_seen = ULLONG_MAX;
@@ -20887,11 +17889,6 @@ static unsigned long long heap_held(int port)
     return least_seen;
 }
 
-/* Checks that the agent identifies the override document it runs by a hash
- * number, as it does for its file. The same text gives the same number, and a
- * different text gives a different number. The control plane sends documents
- * but runs none, so it reports only its own file's number and none for the
- * documents. */
 static void scenario_cp_the_document_in_force_is_a_number(void)
 {
     static const char OVERRIDES[] = "logagent_config_hash{document=\"overrides\"}";
@@ -20930,8 +17927,6 @@ static void scenario_cp_the_document_in_force_is_a_number(void)
     CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 8000));
     CHECK_U64(metric_now(e.port, OVERRIDES), first);
 
-    /* The number depends on the bytes, not on the length. A text as long as the
-     * first, for another pod, gives another number. */
     const char *other = "overrides:\n"
                         "  - match: {pod: noisy-7}\n"
                         "    action: drop\n";
@@ -20954,9 +17949,6 @@ static void scenario_cp_the_document_in_force_is_a_number(void)
     env_done(&e);
 }
 
-/* Checks that neither the agent nor the control plane keeps the memory of a
- * large override document after a small one replaces it, beyond the 64 KiB that
- * a stream's buffers keep. */
 static void scenario_cp_a_large_document_is_not_held_on_to(void)
 {
     env e;
@@ -20980,7 +17972,6 @@ static void scenario_cp_a_large_document_is_not_held_on_to(void)
     unsigned long long agent_before = heap_held(e.port);
     unsigned long long cp_before    = heap_held(ce.tel);
 
-    /* Two hundred rules of a thousand bytes each. */
     enum { RULES = 200, GLOB = 1000 };
     size_t cap  = 64 + (size_t)RULES * (GLOB + 64);
     char  *big  = malloc(cap);
@@ -21027,11 +18018,6 @@ static void scenario_cp_a_large_document_is_not_held_on_to(void)
     env_done(&e);
 }
 
-/* Checks that an agent's watch does not keep the memory of a large pod after
- * the pod passes through it. The pod has a 200 KB annotation, as a controller's
- * last-applied-configuration holds the whole manifest. Otherwise the watch's
- * line buffer would keep the capacity of the largest event it ever read for the
- * life of the process. */
 static void scenario_k8s_a_large_pod_is_not_held_on_to(void)
 {
     env e;
@@ -21100,11 +18086,6 @@ static void scenario_k8s_a_large_pod_is_not_held_on_to(void)
     env_done(&e);
 }
 
-/* Checks that the override store follows an etcd restored from a snapshot
- * without --bump-revision, under a running control plane. The override
- * ConfigMap comes back at a lower version than the one the store holds. The
- * store accepts what the apiserver returns, and a new subscriber gets the
- * restored text at the restored version. */
 static void scenario_override_store_follows_a_restored_etcd(void)
 {
     env e;
@@ -21119,7 +18100,6 @@ static void scenario_override_store_follows_a_restored_etcd(void)
     it_stub_set_configmap_version(&ce.api, 500);
     CHECK(cp_sends_override(ce.fan, "500", "ahead-0"));
 
-    /* The restore: older text at an older version. */
     it_stub_set_configmap(&ce.api, "overrides:\n  - match: {pod: restored-0}\n    action: drop\n");
     it_stub_set_configmap_version(&ce.api, 400);
     CHECK(cp_sends_override(ce.fan, "400", "restored-0"));
@@ -21128,8 +18108,6 @@ static void scenario_override_store_follows_a_restored_etcd(void)
     env_done(&e);
 }
 
-/* Checks a request line that ends in a bare LF, followed by CRLF headers. The
- * line ends at its own newline, not at the first carriage return anywhere. */
 static void scenario_listener_frames_mixed_line_endings(void)
 {
     env e;
@@ -21150,10 +18128,6 @@ static void scenario_listener_frames_mixed_line_endings(void)
     env_done(&e);
 }
 
-/* Checks that a node that restarts while the control plane is unreachable keeps
- * the overrides it last received. Going back to the ConfigMap would turn a
- * workload's logs back on without anyone asking for it, and nothing would
- * report it. */
 static void scenario_agent_remembers_overrides_across_a_restart(void)
 {
     env e;
@@ -21177,8 +18151,6 @@ static void scenario_agent_remembers_overrides_across_a_restart(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     env_stop(&e);
 
-    /* The control plane is gone before the agent restarts, so nothing can send
-     * the agent anything. What it does now comes from what it saved. */
     cp_env_stop(&ce);
 
     env_start_config(&e);
@@ -21201,9 +18173,6 @@ static void scenario_agent_remembers_overrides_across_a_restart(void)
     env_done(&e);
 }
 
-/* Checks that an override document saved as text alone, with no version, is
- * still loaded. The agent applies its rules at startup, and the first document
- * from the control plane replaces them. */
 static void scenario_agent_recalls_overrides_remembered_without_a_version(void)
 {
     env e;
@@ -21216,7 +18185,6 @@ static void scenario_agent_recalls_overrides_remembered_without_a_version(void)
                               "    action: drop\n";
     CHECK(it_write_file(path, doc) == 0);
 
-    /* No control plane responds, so the agent runs what it loaded. */
     cp_agent_config(&e, next_port());
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
@@ -21227,15 +18195,8 @@ static void scenario_agent_recalls_overrides_remembered_without_a_version(void)
     env_done(&e);
 }
 
-/* Whether the agent rejected the document it was last given, per document. */
 #define REFUSED_NOW(document) "logagent_pushed_document_refused{document=\"" document "\"}"
 
-/* Checks that the agent keeps its current rules when it cannot apply a new
- * document. Dropping them would start shipping what an operator said not to,
- * because of a message the agent could not read. The agent runs other rules
- * than the ones it was given for as long as that document is current. The error
- * counter counts the rejection only once, so the agent also reports it in a
- * gauge until a document applies. */
 static void scenario_agent_keeps_rules_it_can_still_run(void)
 {
     env e;
@@ -21258,8 +18219,6 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
-    /* A rule that names a sink this agent does not have. Nothing checks the
-     * ConfigMap against the fleet, so the agent must handle it. */
     it_stub_set_configmap(&ce.api,
                           "overrides:\n"
                           "  - match: {pod: api-0}\n"
@@ -21267,9 +18226,6 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
 
     CHECK(it_wait_metric(e.port, "logagent_overlay_errors_total", 1, 8000));
 
-    /* The previous rule is still active, and the agent reports that it rejected
-     * the overrides document. The LogConfig document is fine, so it is not
-     * reported. */
     unsigned long long rules = 0;
     CHECK(it_metric(e.port, "logagent_overlay_rules", &rules));
     CHECK_U64(rules, 1);
@@ -21285,12 +18241,9 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
         CHECK(!has_message(&l, "dropped as before"));
         it_free_lines(&l);
     }
-    /* The rejection was counted once and is still reported. */
     CHECK_U64(metric_now(e.port, "logagent_overlay_errors_total"), 1);
     CHECK_U64(metric_now(e.port, REFUSED_NOW("overrides")), 1);
 
-    /* The ConfigMap is restored. The agent receives the rules it already runs,
-     * and no document is rejected any more. */
     it_stub_set_configmap(&ce.api,
                           "overrides:\n"
                           "  - match: {pod: noisy-0}\n"
@@ -21298,8 +18251,6 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
     CHECK(it_wait_metric_below(e.port, REFUSED_NOW("overrides"), 1, 8000));
     CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
 
-    /* Rejected again, and then given rules the agent can run that differ from
-     * the ones it has. */
     it_stub_set_configmap(&ce.api,
                           "overrides:\n"
                           "  - match: {pod: api-0}\n"
@@ -21324,8 +18275,6 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
     env_done(&e);
 }
 
-/* Checks that clearing the overrides reaches the fleet as reliably as setting
- * them. An empty document clears them. */
 static void scenario_override_can_be_cleared(void)
 {
     env e;
@@ -21348,15 +18297,11 @@ static void scenario_override_can_be_cleared(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(drop, 1, "dropped while the rule stands");
-    /* Wait until the line is dropped before the rule is removed. A record is
-     * routed by the rules active when it is read, so a line written under the
-     * rule but read after the clear would be shipped, and correctly so. */
     CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 1,
                          8000));
 
     it_stub_set_configmap(&ce.api, "");
 
-    /* Back to zero rules, pushed to the agent that is already connected. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
     unsigned long long rules = 1;
     for (int i = 0; i < 80; i++) {
@@ -21382,17 +18327,6 @@ static void scenario_override_can_be_cleared(void)
     env_done(&e);
 }
 
-/* Checks that an override's priority sets where the rule goes in the configured
- * table. The same override rule is tested at two priorities, against a
- * configured table that has a rule in front. Nothing else changes between the
- * runs, so only the rule's position can explain the difference.
- *
- *   configured 100:  pod api-0        -> out
- *   configured 200:  everything       -> out
- *
- * An override that drops namespace `prod` goes either in front of both (0) or
- * between them (150). At 150 the first configured rule still matches api-0, and
- * only the other pod is dropped. This is why a rule's position can be set. */
 static void scenario_override_priority_places_the_rule(void)
 {
     env e;
@@ -21427,7 +18361,6 @@ static void scenario_override_priority_places_the_rule(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
-    /* Between the two configured rules. */
     it_stub_set_configmap(&ce.api, "overrides:\n"
                                    "  - match: {namespace: prod}\n"
                                    "    priority: 150\n"
@@ -21445,9 +18378,6 @@ static void scenario_override_priority_places_the_rule(void)
         it_free_lines(&l);
     }
 
-    /* The same rule in front of everything matches both pods. The second rule
-     * matches nothing. It is there so that the rules gauge going from one to
-     * two shows that the new document is active before anything is written. */
     it_stub_set_configmap(&ce.api, "overrides:\n"
                                    "  - match: {namespace: prod}\n"
                                    "    action: drop\n"
@@ -21471,10 +18401,6 @@ static void scenario_override_priority_places_the_rule(void)
     env_done(&e);
 }
 
-
-/* Checks an expression pushed as an override, decided per record. One
- * expression rule can express something a match block cannot: either of two
- * conditions. */
 static void scenario_override_expression(void)
 {
     env e;
@@ -21492,8 +18418,6 @@ static void scenario_override_expression(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
-    /* Drop anything that is a server error or is marked noisy. Neither half can
-     * be written as a match block on its own. */
     it_stub_set_configmap(&ce.api, "overrides:\n"
                                    "  - match:\n"
                                    "      namespace: prod\n"
@@ -21522,18 +18446,6 @@ static void scenario_override_expression(void)
     env_done(&e);
 }
 
-/* Checks the restart_when_stale setting.
- *
- * /healthz is not /readyz. A replica that is not ready is removed from the
- * Service but keeps running. A replica that is not healthy is killed and
- * replaced by the kubelet. Only one state calls for the second: a control plane
- * whose network namespace can no longer reach the apiserver, while every other
- * pod on the same node still can. This has been seen in practice, and a restart
- * fixes it every time, because the new pod gets a different address.
- *
- * The setting is off by default, which scenario_k8s_staleness_is_visible
- * checks. This test checks that when it is on, /healthz reports the stale
- * state. */
 static void scenario_cp_restarts_when_stale(void)
 {
     env e;
@@ -21549,21 +18461,13 @@ static void scenario_cp_restarts_when_stale(void)
     int     fan = cp_start(&e, &cp, api_port, &tel, "  restart_when_stale: 4s\n");
     CHECK(fan > 0);
 
-    /* The first list must arrive before the apiserver goes away. Otherwise the
-     * test would watch an empty cache go stale. cp_start waits only for the
-     * telemetry port. */
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
 
     CHECK_U64((uint64_t)it_http_status(tel, "/healthz"), 200);
 
-    /* The apiserver goes away. cp_start sets resync: 1s, so the relists start
-     * failing at once and nothing resets the stale time. */
     it_stub_respond(&api, 500);
     CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 5, 20000));
 
-    /* Past the limit, /healthz reports it. That only tells the kubelet to act.
-     * The process keeps running and serving. It only signals that it should be
-     * replaced, and does not stop by itself. */
     bool refused = false;
     for (int waited = 0; waited < 15000 && !refused; waited += 250) {
         refused = it_http_status(tel, "/healthz") == 503;
@@ -21572,15 +18476,10 @@ static void scenario_cp_restarts_when_stale(void)
     }
     CHECK(refused);
 
-    /* The replica still serves /metrics while it reports itself unhealthy.
-     * Until the kubelet replaces it, the fleet still talks to this replica, and
-     * it has a cache to serve. */
     unsigned long long pods = 0;
     CHECK(it_metric(tel, "logagent_cp_pods", &pods));
     CHECK_U64(pods, 1);
 
-    /* The state recovers and does not stick. If the apiserver comes back before
-     * the kubelet acts, the replica is healthy again and is not replaced. */
     it_stub_respond(&api, 200);
     bool recovered = false;
     for (int waited = 0; waited < 20000 && !recovered; waited += 250) {
@@ -21595,19 +18494,6 @@ static void scenario_cp_restarts_when_stale(void)
     env_done(&e);
 }
 
-/* Checks that an apiserver that stops responding stays visible for as long as
- * the outage lasts, not only once at the start.
- *
- * The control plane logs an unreachable apiserver loudly the first time and
- * quietly afterwards, because such an outage usually lasts. So the log alone
- * does not show that the outage continues. Meanwhile the pod cache stays at
- * its last snapshot, agents keep enriching from it, and every pod created in
- * that time gets no labels.
- *
- * logagent_k8s_stale_seconds counts the seconds since the last good list, so
- * it stays high for as long as the problem lasts. cpclient.c has the same kind
- * of gauge for the connection to the control plane. This test checks that the
- * gauge rises, and that /healthz stays 200 without restart_when_stale. */
 static void scenario_k8s_staleness_is_visible(void)
 {
     env e;
@@ -21623,38 +18509,22 @@ static void scenario_k8s_staleness_is_visible(void)
     int     fan = cp_start(&e, &cp, api_port, &tel, "");
     CHECK(fan > 0);
 
-    /* Healthy: the control plane has just listed, so nothing is stale. Wait for
-     * the list here, because cp_start waits only for the telemetry port.
-     * Otherwise the apiserver below could stop responding before it responded
-     * once. */
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
     unsigned long long stale = 999;
     CHECK(it_metric(tel, "logagent_k8s_stale_seconds", &stale));
     CHECK_U64(stale, 0);
 
-    /* The apiserver stops responding. cp_start sets resync: 1s, so the next
-     * relist is a second away, and every one after it fails. */
     it_stub_respond(&api, 500);
 
-    /* The gauge rises and keeps rising. A counter of failed requests cannot
-     * show that. */
     CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 3, 15000));
     CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 6, 15000));
 
-    /* The cache still serves what it last had and has not discarded it. Stale
-     * is not empty. */
     unsigned long long pods = 0;
     CHECK(it_metric(tel, "logagent_cp_pods", &pods));
     CHECK_U64(pods, 1);
 
-    /* /healthz stays 200 the whole time, because restart_when_stale is not set.
-     * Restarting a replica that is only stale is worse than serving stale data.
-     * The new replica has not listed, so it fails /readyz, and a fleet that was
-     * enriching from an old cache would have no control plane to subscribe
-     * to. */
     CHECK_U64((uint64_t)it_http_status(tel, "/healthz"), 200);
 
-    /* Recovery resets the gauge to zero, so an alert on it clears by itself. */
     it_stub_respond(&api, 200);
     CHECK(it_wait_metric_below(tel, "logagent_k8s_stale_seconds", 2, 15000));
 
@@ -21663,20 +18533,6 @@ static void scenario_k8s_staleness_is_visible(void)
     env_done(&e);
 }
 
-/* Checks that the control plane's LIST is paged.
- *
- * A list with resourceVersion=0 is served from the apiserver's watch cache.
- * That path ignores `limit`, returns no continue token, and sends the whole
- * collection. For one node's pods that is what an agent wants. For the whole
- * cluster it is one response with every pod. At about 11 KB of JSON per pod,
- * twelve thousand pods are 133 MB, which is over max_response_bytes and would
- * be rejected.
- *
- * So the control plane requests a consistent read and reads page by page. The
- * stub serves both kinds of list the way an apiserver does, so the test can
- * tell them apart. A control plane that used the cache path would get the
- * one-pod response below, would never request a second page, and would have
- * one pod instead of two. */
 static void scenario_cp_list_paginates(void)
 {
     env e;
@@ -21686,7 +18542,6 @@ static void scenario_cp_list_paginates(void)
     int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
 
-    /* Page one, with a continue token that means there is more. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\","
                      "\"continue\":\"page-two-please\"},\"items\":[{"
@@ -21694,7 +18549,6 @@ static void scenario_cp_list_paginates(void)
                      "\"name\":\"api-0\",\"resourceVersion\":\"9\"},"
                      "\"spec\":{\"nodeName\":\"node-a\"}}]}");
 
-    /* Page two, the last one. */
     it_stub_set_pods_next(&api,
                           "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
                           "\"items\":[{"
@@ -21702,9 +18556,6 @@ static void scenario_cp_list_paginates(void)
                           "\"name\":\"api-1\",\"resourceVersion\":\"9\"},"
                           "\"spec\":{\"nodeName\":\"node-b\"}}]}");
 
-    /* What the watch cache path would return: one pod and no way to request
-     * more. That is the response shape that makes a cluster-wide list
-     * unbounded. */
     it_stub_set_pods_cached(&api,
                             "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
                             "\"items\":[{"
@@ -21717,7 +18568,6 @@ static void scenario_cp_list_paginates(void)
     int     fan = cp_start(&e, &cp, api_port, &tel, "");
     CHECK(fan > 0);
 
-    /* Both pages must have been read. */
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 10000));
 
     it_kill(&cp);
@@ -21725,12 +18575,6 @@ static void scenario_cp_list_paginates(void)
     env_done(&e);
 }
 
-/* Checks that a list walk abandoned partway does not add its counts to the walk
- * that replaces it. The new walk starts again from the first page. The agent
- * compares the pods kept with the pods listed to tell an operator whether the
- * cache rejected any. If the counts of the failed walk were added, the agent
- * would report pods that were never dropped, and blame a max_pods limit that
- * never rejected one. */
 static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
 {
     env e;
@@ -21740,7 +18584,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
     int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
 
-    /* Page one, with a continue token that means there is more. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\","
                      "\"continue\":\"page-two-please\"},\"items\":[{"
@@ -21748,8 +18591,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
                      "\"name\":\"api-0\",\"resourceVersion\":\"9\"},"
                      "\"spec\":{\"nodeName\":\"node-a\"}}]}");
 
-    /* A second page that cannot be parsed, so the walk is abandoned after the
-     * first page was counted. */
     it_stub_set_pods_next(&api, "this is not a PodList");
 
     it_proc cp;
@@ -21759,7 +18600,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
 
     CHECK(agent_logged(&e, "the response was not JSON", 10000));
 
-    /* Now let the next walk finish. */
     it_stub_set_pods_next(&api,
                           "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
                           "\"items\":[{"
@@ -21768,8 +18608,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
                           "\"spec\":{\"nodeName\":\"node-b\"}}]}");
 
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 15000));
-    /* The watch starts after the list has finished. So once a watch has been
-     * served, the log holds everything that list logged. */
     CHECK(it_wait_metric(tel, "logagent_k8s_watches_total", 1, 10000));
 
     it_lines l     = it_read_lines(e.errlog);
@@ -21787,10 +18625,6 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
     env_done(&e);
 }
 
-/* Checks that the agent does not read a container that every rule discards: no
- * descriptor, no parsing, no copying. This saves the whole cost of a chatty
- * sidecar that nobody collects. The agent decides it by proving that the rules
- * cannot deliver anything from the file, without a separate setting. */
 static void scenario_unrouted_container_is_not_read(void)
 {
     env e;
@@ -21819,13 +18653,10 @@ static void scenario_unrouted_container_is_not_read(void)
     CHECK(!has_message(&l, "nobody wants this"));
     it_free_lines(&l);
 
-    /* Counted, separately from the input filter. A file that is not read has
-     * two very different causes, and an operator needs to know which one
-     * applies. */
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
     unsigned long long open = 0, filtered = 0;
     CHECK(it_metric(e.port, "logagent_files_open", &open));
-    CHECK_U64(open, 1); /* the sidecar's file was never opened */
+    CHECK_U64(open, 1);
     it_metric(e.port, "logagent_files_filtered", &filtered);
     CHECK_U64(filtered, 0);
 
@@ -21835,9 +18666,6 @@ static void scenario_unrouted_container_is_not_read(void)
     env_done(&e);
 }
 
-/* Checks that the agent reads a file when a rule discards only some of its
- * records, because the other records still ship. The agent skips a file only
- * when it can prove that nothing would be delivered. */
 static void scenario_partial_drop_still_reads(void)
 {
     env e;
@@ -21868,8 +18696,6 @@ static void scenario_partial_drop_still_reads(void)
     env_done(&e);
 }
 
-/* Checks that a rule change that makes a container's records wanted again
- * brings its file back. Otherwise skipping a file could never be undone. */
 static void scenario_unrouted_container_comes_back(void)
 {
     env e;
@@ -21891,7 +18717,6 @@ static void scenario_unrouted_container_comes_back(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
 
-    /* Remove the rule and reload. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -21903,14 +18728,8 @@ static void scenario_unrouted_container_comes_back(void)
                e.out);
     it_signal(&e.proc, SIGHUP);
 
-    /* Wait until the agent opens the file before writing, so that the test
-     * checks the resume point and does not race with the scan. */
     CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 8000));
 
-    /* The file is read again from its current end, not from where it was when
-     * the rule took effect. The lines written while the rule discarded them
-     * were explicitly not wanted, so lifting the rule must not deliver them as
-     * a backlog. */
     write_lines(log, 2, "after the change");
     CHECK(expect_lines(&e, 2, 8000));
     it_wait_settled(e.out, 500, 3000);
@@ -21929,12 +18748,6 @@ static void scenario_unrouted_container_comes_back(void)
     env_done(&e);
 }
 
-/* Checks the same across a restart, which is the harder case. While the agent
- * runs, it keeps in memory that this file resumes at its end. That memory is
- * lost when the process ends. Without a skip mark in the positions file, a
- * restart would find an inode it has no record of and, with `start_position:
- * beginning`, read it from byte zero. That would deliver the whole backlog that
- * the rule was meant to discard. */
 static void scenario_unrouted_container_survives_a_restart(void)
 {
     env e;
@@ -21958,14 +18771,10 @@ static void scenario_unrouted_container_survives_a_restart(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
 
-    /* The mark is on disk while the agent still runs. The normal checkpoint
-     * interval writes it, so it is already there if the process ends without
-     * warning. */
     CHECK(wait_for_mark(e.positions, 6000));
     env_stop(&e);
     CHECK(positions_have_mark(e.positions));
 
-    /* Lines written while no agent runs are still lines the rule discards. */
     write_lines(log, 3, "while stopped");
 
     env_config(&e,
@@ -21992,7 +18801,6 @@ static void scenario_unrouted_container_survives_a_restart(void)
     CHECK(!has_message(&l, "while stopped"));
     it_free_lines(&l);
 
-    /* Reading the file again replaced the mark with a normal position. */
     CHECK(!positions_have_mark(e.positions));
 
     env_stop(&e);
@@ -22000,10 +18808,6 @@ static void scenario_unrouted_container_survives_a_restart(void)
     env_done(&e);
 }
 
-/* Checks the other way a file gets a skip mark: the file is open and being read
- * when the rules change. So the decision reaches a live source, not a scan.
- * Then SIGKILL simulates the node going away. There is no clean shutdown to
- * write anything, so the mark must already be on disk. */
 static void scenario_retired_container_survives_a_kill(void)
 {
     env e;
@@ -22026,7 +18830,6 @@ static void scenario_retired_container_survives_a_kill(void)
     write_lines(log, 2, "collected");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* Now the rule arrives while the file it applies to is open. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -22044,9 +18847,8 @@ static void scenario_retired_container_survives_a_kill(void)
     CHECK(wait_for_mark(e.positions, 6000));
 
     write_lines(log, 3, "discarded by the rule");
-    it_kill(&e.proc); /* no flush, no final checkpoint */
+    it_kill(&e.proc);
 
-    /* Restart with the rule removed again. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -22062,7 +18864,7 @@ static void scenario_retired_container_survives_a_kill(void)
     CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 8000));
 
     write_lines(log, 2, "after the kill");
-    CHECK(expect_lines(&e, 4, 8000)); /* the two from before, plus these two */
+    CHECK(expect_lines(&e, 4, 8000));
     it_wait_settled(e.out, 500, 3000);
     it_lines l = it_read_lines(e.out);
     CHECK_U64(l.count, 4);
@@ -22076,11 +18878,6 @@ static void scenario_retired_container_survives_a_kill(void)
     env_done(&e);
 }
 
-/* Checks that a rule that discards only some of a file's lines does not mark
- * the file. The file is read, the records are dropped one at a time after
- * parsing, and the positions file holds a normal offset. With no mark, a
- * restart resumes exactly where it stopped. It neither jumps to the end, which
- * would lose the lines written while the agent was down, nor starts over. */
 static void scenario_partial_drop_keeps_its_position(void)
 {
     env e;
@@ -22088,9 +18885,6 @@ static void scenario_partial_drop_keeps_its_position(void)
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
-    /* A message glob depends on each record, so the rule might apply to any
-     * record and can never be proven to drop all of them. A container match, as
-     * above, is decided by the path alone. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -22109,13 +18903,11 @@ static void scenario_partial_drop_keeps_its_position(void)
     write_lines(log, 2, "kept");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The file is open and not counted as unrouted. */
     unsigned long long unrouted = 99;
     CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
     CHECK_U64(unrouted, 0);
     CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 4000));
 
-    /* The position is a normal offset. */
     for (int waited = 0; waited < 4000 && position_offset(e.positions) == 0; waited += 50)
         it_sleep_ms(50);
     CHECK(position_offset(e.positions) > 0);
@@ -22124,8 +18916,6 @@ static void scenario_partial_drop_keeps_its_position(void)
     env_stop(&e);
     CHECK(!positions_have_mark(e.positions));
 
-    /* Lines written while the agent is down are collected after the restart,
-     * because this file kept its resume point. */
     write_lines(log, 1, "noisy while stopped");
     write_lines(log, 2, "kept while stopped");
 
@@ -22147,10 +18937,6 @@ static void scenario_partial_drop_keeps_its_position(void)
     env_done(&e);
 }
 
-/* Checks that a pod whose sink annotation is "none" is not read at all. The
- * file is counted as unrouted and never opened. This is the same check as the
- * test above, reached through the annotation. It saves the most work, because
- * without it such a pod would be read in full and every record discarded. */
 static void scenario_sinks_none_is_not_read(void)
 {
     env e;
@@ -22205,19 +18991,6 @@ static void scenario_sinks_none_is_not_read(void)
     env_done(&e);
 }
 
-
-/* Checks that a rule that delivers only some records is never treated as a
- * rule that never applies. Expressions are the risky case. Severity, stream
- * and fields belong to a record, so evaluating such a rule without a record
- * evaluates it against an empty record.
- *
- *   1. container x, where severity >= error  -> out
- *   2. container x                           -> drop
- *
- * Rule 1 can deliver, so the agent must read the file. If rule 1 were
- * evaluated against a record that does not exist, it would look like it never
- * applies. Rule 2 would then mark the file as unrouted, and the agent would
- * silently drop exactly the errors that rule 1 was meant to deliver. */
 static void scenario_unrouted_respects_record_scope(void)
 {
     env e;
@@ -22257,11 +19030,6 @@ static void scenario_unrouted_respects_record_scope(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------ matching, end to end -- */
-
-/* Checks routing by an expression evaluated per record, using an "or" that a
- * match block cannot express. */
 static void scenario_route_by_expression(void)
 {
     env e;
@@ -22311,9 +19079,6 @@ static void scenario_route_by_expression(void)
     env_done(&e);
 }
 
-/* Checks an expression in an input filter, which is the case that has to wait.
- * Routing never blocks on enrichment, but a filter does, and the expression
- * must keep that difference. */
 static void scenario_filter_by_expression_defers(void)
 {
     env e;
@@ -22324,8 +19089,6 @@ static void scenario_filter_by_expression_defers(void)
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
-    /* The stub never responds, so the pod cache stays empty and no label
-     * condition can be decided. */
     CHECK(it_stub_start_mode(&api, port, dir, IT_STUB_HANG, IT_STUB_APISERVER));
 
     char token[PATH_MAX];
@@ -22355,8 +19118,6 @@ static void scenario_filter_by_expression_defers(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The file is deferred: neither collected nor discarded. The agent keeps
-     * the offset it would have started from, so waiting loses nothing. */
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
     it_wait_settled(e.out, 400, 2000);
     it_lines l = it_read_lines(e.out);
@@ -22374,9 +19135,6 @@ static void scenario_filter_by_expression_defers(void)
     env_done(&e);
 }
 
-/* Checks the same filter once the pod cache has the pod. The label half of the
- * "or" matches, and the file is read from its start position, not from the size
- * it had grown to while it waited. */
 static void scenario_filter_by_expression_admits(void)
 {
     env e;
@@ -22435,8 +19193,6 @@ static void scenario_filter_by_expression_admits(void)
     env_done(&e);
 }
 
-/* Checks that the agent refuses, at load time, a filter expression that uses
- * record fields. Such an expression could never match. */
 static void scenario_filter_refuses_record_scope(void)
 {
     env e;
@@ -22469,9 +19225,6 @@ static void scenario_filter_refuses_record_scope(void)
     env_done(&e);
 }
 
-/* Checks negated conditions and missing fields, through the real parser and the
- * real sink. "Everything except the successful requests" must not drop the
- * lines that are not requests at all. */
 static void scenario_negated_field_includes_absent(void)
 {
     env e;
@@ -22508,9 +19261,6 @@ static void scenario_negated_field_includes_absent(void)
     env_done(&e);
 }
 
-/* Checks routing on an annotation, and that routing never waits. While the pod
- * cache is empty, the metadata rule does not match, and the record goes on to
- * the next rule instead of being delayed. */
 static void scenario_route_on_annotation_never_waits(void)
 {
     env e;
@@ -22557,9 +19307,6 @@ static void scenario_route_on_annotation_never_waits(void)
     env_done(&e);
 }
 
-/* Checks that a rule inserted between two configured rules by a reload takes
- * effect in that order. A control plane rule with a priority lands in the same
- * place. This test inserts the rule in the config file instead. */
 static void scenario_priority_in_a_reload(void)
 {
     env e;
@@ -22584,8 +19331,6 @@ static void scenario_priority_in_a_reload(void)
     write_lines(noisy, 1, "from noisy");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* Insert a rule between them. api-0 still matches the first rule, and
-     * noisy-0 now reaches the drop. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -22616,16 +19361,6 @@ static void scenario_priority_in_a_reload(void)
     env_done(&e);
 }
 
-
-/* A file can be skipped for two different reasons, and it can move from one to
- * the other while the agent runs. A file deferred for metadata must lose
- * nothing. A file that a rule discards must not be read. If the agent gets the
- * change wrong, it either sends a backlog again or loses a window of lines, and
- * nothing reports it at the time.
- *
- * Here the pod cache never responds, so a label filter defers the file. A drop
- * rule for the same container makes the file unrouted anyway. The drop wins,
- * and the file is not read. */
 static void scenario_deferred_then_unroutable(void)
 {
     env e;
@@ -22667,10 +19402,6 @@ static void scenario_deferred_then_unroutable(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The file is counted as unrouted, not deferred. Waiting makes no sense
-     * when the pod's metadata cannot change what happens to the records.
-     * Because pods cannot choose their own sinks here (enrich.sink_annotation
-     * is off), the drop rule applies whatever metadata the pod has. */
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
     unsigned long long deferred = 99, open = 99;
     CHECK(it_metric(e.port, "logagent_files_deferred", &deferred));
@@ -22685,11 +19416,6 @@ static void scenario_deferred_then_unroutable(void)
     env_done(&e);
 }
 
-/* Checks the same file and drop rule while pods can choose their own sinks
- * (enrich.sink_annotation, on by default). The pod's annotation could send its
- * records to a sink that the routing table does not, so the drop rule decides
- * nothing until the pod cache has the pod. The file waits for the pod with its
- * position kept, instead of being stopped with a mark. */
 static void scenario_deferred_while_an_annotation_could_route_it(void)
 {
     env e;
@@ -22731,7 +19457,6 @@ static void scenario_deferred_while_an_annotation_could_route_it(void)
     env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
-    /* Wait two more scans. The file must still be waiting, not decided. */
     it_sleep_ms(700);
     unsigned long long unrouted = 99, deferred = 99, open = 99;
     CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
@@ -22748,9 +19473,6 @@ static void scenario_deferred_while_an_annotation_could_route_it(void)
     env_done(&e);
 }
 
-/* Checks the opposite order. A file is read normally, then a reload makes the
- * rules discard everything from it. The agent must stop reading it, and the
- * metrics must show which of the two reasons stopped it. */
 static void scenario_live_file_becomes_unroutable(void)
 {
     env e;
@@ -22788,8 +19510,6 @@ static void scenario_live_file_becomes_unroutable(void)
     CHECK(it_wait_metric(e.port, "logagent_files_retired_unrouted_total", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
 
-    /* The filter counter did not move. The two counters must distinguish the
-     * two reasons why a file is not read. */
     unsigned long long by_filter = 99;
     CHECK(it_metric(e.port, "logagent_files_retired_by_filter_total", &by_filter));
     CHECK_U64(by_filter, 0);
@@ -22799,9 +19519,6 @@ static void scenario_live_file_becomes_unroutable(void)
     env_done(&e);
 }
 
-/* Checks a file excluded by an input filter and a file dropped by the routes.
- * Neither file is read. The two must be counted separately, because each points
- * to a different mistake in the configuration. */
 static void scenario_filtered_and_unroutable_are_counted_apart(void)
 {
     env e;
@@ -22849,9 +19566,6 @@ static void scenario_filtered_and_unroutable_are_counted_apart(void)
     env_done(&e);
 }
 
-/* Checks that the same match language selects a text parser. The match may only
- * use the path, because the tailer checks it for each line and cannot wait for
- * anything. */
 static void scenario_text_rule_selected_by_match(void)
 {
     env e;
@@ -22882,8 +19596,6 @@ static void scenario_text_rule_selected_by_match(void)
 
     it_lines l = it_read_lines(e.out);
     CHECK_U64(l.count, 2);
-    /* Only the container named by the rule had its fields extracted, so only
-     * its record has a severity taken from the line. */
     bool proxy_has_sev = false, app_has_sev = false;
     for (size_t i = 0; i < l.count; i++) {
         char *ctr = it_json_str(l.line[i], "container");
@@ -22905,9 +19617,6 @@ static void scenario_text_rule_selected_by_match(void)
     env_done(&e);
 }
 
-/* Checks that a multiline rule is stricter still. It may only use path
- * components, because the tailer selects it for each line. Any other match is
- * refused at load time, so that the rule does not silently never match. */
 static void scenario_multiline_rule_refuses_metadata(void)
 {
     env e;
@@ -22940,8 +19649,6 @@ static void scenario_multiline_rule_refuses_metadata(void)
     env_done(&e);
 }
 
-/* Checks routing on a label once the pod cache has the pod. This works only
- * because enrichment runs before the record is routed. */
 static void scenario_route_by_label(void)
 {
     env e;
@@ -23006,10 +19713,6 @@ static void scenario_route_by_label(void)
     env_done(&e);
 }
 
-/* Checks a table with two sinks and three rules, with every branch used at
- * once. This is the shape of a real configuration. An ordering mistake there
- * sends one workload's records to the wrong place instead of causing an
- * error. */
 static void scenario_full_table_fans_correctly(void)
 {
     env e;
@@ -23037,12 +19740,8 @@ static void scenario_full_table_fans_correctly(void)
     (void)e.out;
     env_start_config(&e);
 
-    /* Sidecar: only the 5xx line passes the first rule. Its status code gives
-     * it an error severity, because a 503 without a level is still an error. So
-     * it matches the severity rule and goes to both sinks. */
     it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":200,\"msg\":\"proxy ok\"}");
     it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":503,\"msg\":\"proxy bad\"}");
-    /* Application: an error goes to both sinks, everything else to cheap. */
     it_append_cri(app, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"app broke\"}");
     it_append_cri(app, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"app fine\"}");
 
@@ -23069,14 +19768,6 @@ static void scenario_full_table_fans_correctly(void)
     env_done(&e);
 }
 
-/* The table of metric families has a fixed size. When a family finds it full,
- * the agent logs one error line and never exports that family. This agent
- * defines the most families: a sink of every kind, one of them with several
- * batches in flight, per-workload metrics, and pod metadata from a control
- * plane, whose client has more families than the apiserver watch it replaces.
- * That covers every family an agent has except logagent_instructions_total,
- * which is defined where the processor counts instructions. Any new family is
- * defined here too, so one family too many fails this test. */
 static void scenario_every_metric_family_fits(void)
 {
     env e;
@@ -23152,8 +19843,6 @@ static void scenario_every_metric_family_fits(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
-    /* Every sink has delivered, so every family that a sink defines at its
-     * first request is defined. */
     write_lines(log, 2, "to every kind of sink");
     expect_lines(&e, 2, 8000);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
@@ -23161,8 +19850,6 @@ static void scenario_every_metric_family_fits(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 8000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 8000));
 
-    /* The control plane logs to the same file. env_stop checks the log again,
-     * for families that the agent defines while it shuts down. */
     CHECK_U64(count_lines_saying(e.errlog, "metrics: family table full"), 0);
 
     env_stop(&e);
@@ -23199,8 +19886,6 @@ static void scenario_control_plane_end_to_end(void)
         return;
     }
 
-    /* The control plane serves nothing before its own list from the apiserver
-     * arrives. */
     CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -23223,7 +19908,6 @@ static void scenario_control_plane_end_to_end(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The agent has subscribed and holds a complete snapshot. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
     write_lines(log, 2, "enriched from a control plane");
@@ -23235,9 +19919,6 @@ static void scenario_control_plane_end_to_end(void)
         it_free_lines(&l);
     }
 
-    /* The record counters have the pod's app label too. So the tailer resolved
-     * the pod before the first record was made, which is the same requirement
-     * as for the direct apiserver path. */
     unsigned long long records = 0;
     CHECK(it_metric(e.port,
                     "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
@@ -23245,24 +19926,17 @@ static void scenario_control_plane_end_to_end(void)
                     &records));
     CHECK(records >= 2);
 
-    /* One pod, received from the control plane instead of listed locally. */
     unsigned long long pods = 0;
     it_metric(e.port, "logagent_k8s_pods", &pods);
     CHECK_U64(pods, 1);
 
-    /* The agent never contacted the apiserver. The stub's only client was the
-     * control plane. */
     unsigned long long lists = 0;
     CHECK(!it_metric(e.port, "logagent_k8s_lists_total", &lists));
 
-    /* The control plane counts one subscriber. */
     unsigned long long subs = 0;
     CHECK(it_metric(tel, "logagent_cp_subscribers", &subs));
     CHECK_U64(subs, 1);
 
-    /* The control plane does not export families that only make sense for an
-     * agent. It holds no records and applies no pushed documents, so those
-     * families are missing from its metrics, not stuck at zero. */
     unsigned long long ghost = 0;
     CHECK(!it_metric(tel, "logagent_records_live", &ghost));
     CHECK(!it_metric(tel, "logagent_records_live_bytes", &ghost));
@@ -23279,14 +19953,6 @@ static void scenario_control_plane_end_to_end(void)
     env_done(&e);
 }
 
-/* Checks that a file deferred on a label that the pod cache could not resolve
- * is picked up as soon as the pod arrives, not at the next tree scan.
- *
- * The scan interval here is 30 seconds, far longer than the test waits. So a
- * pass means the watcher was notified, not that it scanned. Without this
- * notification, only the periodic scan would check a deferred file again. A
- * filter on a pod label could then delay a container's logs for a full interval
- * after all the needed metadata was already in memory. */
 static void scenario_metadata_arrival_wakes_deferred_files(void)
 {
     env e;
@@ -23297,16 +19963,11 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
-    /* At first the pod is unknown. The cache lists, and the pod is not in the
-     * list. */
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                            "\"items\":[]}");
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* This does not use k8s_config_for, because this case needs an include rule
-     * and a scan interval long enough for the result to mean something. So the
-     * config is written out in full here. */
     char token[PATH_MAX];
     write_token(&e, token, sizeof(token));
     env_config(&e,
@@ -23333,13 +19994,9 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
 
     it_append_cri(log, TS, "stdout", "F", "held until the label is known");
 
-    /* The file is deferred. The pod is not in the cache, so the include rule
-     * cannot be evaluated, and a guess either way would be wrong. */
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
     CHECK_U64(it_count_lines(e.out), 0);
 
-    /* Now the apiserver has the pod. The next relist fills the cache, and the
-     * file must be picked up long before the 30-second scan. */
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
     CHECK(expect_lines(&e, 1, 10000));
@@ -23352,20 +20009,6 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
     env_done(&e);
 }
 
-/* Checks that a file that shrinks while it is deferred for pod metadata is
- * still read.
- *
- * The agent decides a file's starting offset when it first sees the file, and
- * remembers it, so that deferring costs nothing. A file already on disk still
- * starts at its end, however late the decision comes. Meanwhile the file keeps
- * changing and can be truncated. The remembered offset is then past its end,
- * and starting there would read nothing until the file grew past that offset
- * again.
- *
- * The tailer's own truncation check catches this. It sees that the file is
- * smaller than the read position and seeks back to the start. This test checks
- * that the two mechanisms work together, which neither one's own tests
- * cover. */
 static void scenario_deferred_file_that_shrank_starts_over(void)
 {
     env e;
@@ -23376,15 +20019,12 @@ static void scenario_deferred_file_that_shrank_starts_over(void)
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
-    /* The pod is unknown yet, so the label filter cannot be decided. */
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                            "\"items\":[]}");
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
-    /* The file is already large when the agent first sees it. With
-     * start_position: end, the remembered offset is that size. */
     for (int i = 0; i < 40; i++)
         it_append_cri(log, TS, "stdout", "F", "backlog nobody asked for");
 
@@ -23413,12 +20053,9 @@ static void scenario_deferred_file_that_shrank_starts_over(void)
 
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
 
-    /* Replace the content with something much shorter while the file waits. */
     CHECK(it_truncate(log, 0) == 0);
     it_append_cri(log, TS, "stdout", "F", "the only line that matters");
 
-    /* Now the pod is known, the filter passes, and the agent picks up the
-     * file. */
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
     CHECK(expect_lines(&e, 1, 10000));
@@ -23433,21 +20070,11 @@ static void scenario_deferred_file_that_shrank_starts_over(void)
     env_done(&e);
 }
 
-/* Checks that an agent that has never reached a control plane does not report
- * that it was in contact with one just now.
- *
- * logagent_cp_client_stale_seconds is the gauge to alert on for this setup. The
- * failure it must catch is an agent that serves stale pod metadata forever
- * while it looks healthy: records keep shipping, no error is counted, and the
- * labels are silently wrong. If the gauge counted from the first frame
- * received, the worst case, no frame at all, would read 0 seconds, the same as
- * a healthy agent. So it counts from startup. */
 static void scenario_cp_client_staleness_counts_from_startup(void)
 {
     env e;
     env_init(&e);
 
-    /* Nothing listens on this port, so the subscription never succeeds. */
     int dead = next_port();
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -23471,11 +20098,9 @@ static void scenario_cp_client_staleness_counts_from_startup(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* Records still ship, because enrichment is optional. */
     write_lines(log, 2, "shipped without a control plane");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The agent reports how long it has been out of contact. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_stale_seconds", 2, 8000));
 
     unsigned long long synced = 1;
@@ -23488,15 +20113,6 @@ static void scenario_cp_client_staleness_counts_from_startup(void)
     env_done(&e);
 }
 
-/* Checks that control_plane.subscriber_buffer limits the data that has not been
- * written to the socket yet, not the data sent in total. So a node whose whole
- * slice is several times the buffer size subscribes without trouble.
- *
- * This is worth testing because the opposite reading is the intuitive one.
- * Acting on it would mean sizing the buffer for the largest node in the cluster
- * and multiplying that by max_subscribers. The control plane writes each frame
- * to the socket at once and buffers only the part the kernel does not accept.
- * So the limit is reached only when a subscriber stops reading. */
 static void scenario_cp_snapshot_larger_than_the_buffer(void)
 {
     env e;
@@ -23509,8 +20125,6 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
 
-    /* Sixty pods on the node, each padded so that the slice is well above the
-     * smallest buffer size the configuration accepts. */
     static char pods[200 * 1024];
     static char pad[2000];
     memset(pad, 'x', sizeof(pad) - 1);
@@ -23561,7 +20175,6 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* Sixty pods and about 130 KB of frames, through a 64 KB buffer. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
 
     unsigned long long pods_seen = 0, drops = 0;
@@ -23578,14 +20191,6 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     env_done(&e);
 }
 
-/* Checks that a document larger than a subscriber's whole buffer is not sent,
- * and that the control plane keeps the subscription. The two sizes are set in
- * different places. The buffer can be as small as 64 KB, and an override
- * document can be up to four times that. The control plane logs the problem and
- * names the setting. It does not close the subscription, because the document
- * is the first thing every subscription is sent. If it closed it there, no
- * agent would ever reach its snapshot, and the whole fleet would have no pod
- * metadata because of a document that none of them could receive. */
 static void scenario_cp_document_larger_than_the_buffer(void)
 {
     env e;
@@ -23599,8 +20204,6 @@ static void scenario_cp_document_larger_than_the_buffer(void)
     CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, CP_TWO_PODS);
 
-    /* One rule and 90 KB of comments: a valid document that is larger than the
-     * smallest buffer the configuration accepts. */
     static char doc[100 * 1024];
     size_t      at = (size_t)snprintf(doc, sizeof(doc),
                                       "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n");
@@ -23634,7 +20237,6 @@ static void scenario_cp_document_larger_than_the_buffer(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The snapshot arrives, with or without the document. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
     unsigned long long drops = 99;
     CHECK(it_metric(tel, "logagent_cp_subscriber_drops_total", &drops));
@@ -23648,13 +20250,6 @@ static void scenario_cp_document_larger_than_the_buffer(void)
     env_done(&e);
 }
 
-/* Checks that the control plane also does not send a frame longer than an agent
- * reads, however much room the subscriber's buffer has. An agent ends a
- * subscription on a frame over 1 MB. With a buffer raised above that, every
- * agent would refuse the override document, and with it every subscription on
- * every attempt, because the document is the first thing each subscription is
- * sent. The document here has 200 KB of control characters in a comment. Each
- * one is escaped to six bytes in a frame. */
 static void scenario_cp_document_longer_than_an_agent_reads(void)
 {
     env e;
@@ -23701,9 +20296,6 @@ static void scenario_cp_document_longer_than_an_agent_reads(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The snapshot arrives, after the control plane has refused subscriptions
-     * while it was still reading its sources. The subscription that delivered
-     * the snapshot stays open. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
     unsigned long long failures = metric_now(e.port, "logagent_cp_client_failures_total");
     unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
@@ -23721,12 +20313,6 @@ static void scenario_cp_document_longer_than_an_agent_reads(void)
     env_done(&e);
 }
 
-/* Checks that a subscription that the control plane accepts and then ends
- * before SYNCED is counted as a failure, not as a clean close. If it were
- * treated as clean, the agent would resubscribe at the minimum delay forever,
- * with nothing counted and nothing logged above debug. A plain HTTP stub acts
- * as such a control plane. It responds with 200 and a body that is not a
- * snapshot, then closes. */
 static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
 {
     env e;
@@ -23770,10 +20356,6 @@ static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
     env_done(&e);
 }
 
-/* Checks one LogConfig through three parts: the control plane compiles it, the
- * fan-out delivers it, and the agent routes by it. Records from the selected
- * pod go to the sink that the LogConfig names. All other records take the
- * configured routes. */
 #define LC_LIST_APP(sink)                                                                          \
     "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"60\"},\"items\":["            \
     "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","                 \
@@ -23781,10 +20363,6 @@ static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
     "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"                             \
     "\"routes\":[{\"sinks\":[\"" sink "\"]}]}}]}"
 
-/* Writes the agent's configuration for these cases. It has two sinks. The one
- * under test writes to e->out so that the existing line helpers read it, and
- * the configured catch-all route goes to the other one. So a record in e->out
- * shows that a LogConfig rule routed it. */
 static void lc_agent_config(env *e, int fan, const char *other)
 {
     env_config(e,
@@ -23813,17 +20391,6 @@ static void lc_agent_config(env *e, int fan, const char *other)
     "\"resourceVersion\":\"61\",\"generation\":1},"                                                \
     "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},\"routes\":[" routes "]}}"
 
-/* Checks that the control plane frees what it allocates, and so does an agent
- * that keeps receiving documents from it. In every cycle:
- * - a second agent connects, receives its snapshot and goes away. It is killed,
- *   as when a node vanishes, or stopped, as when a node drains.
- * - the override ConfigMap is set to a rule and then to none.
- * - a LogConfig is created and then deleted.
- *
- * Each document is active on the agent that stays before the next one is
- * made. After the second agent has gone, the control plane has the same
- * subscribers, connections, timers, allocations, heap and series as before,
- * and so does the agent that stayed. */
 static void scenario_control_plane_churn(void)
 {
     env e;
@@ -23847,7 +20414,7 @@ static void scenario_control_plane_churn(void)
     churn on_cp, on_agent;
     churn_init(&on_cp, "control plane", 3, 8);
     churn_init(&on_agent, "agent", 3, on_cp.cycles);
-    int  visits = next_port(); /* one second agent at a time, so one port */
+    int  visits = next_port();
     bool ok     = true;
     for (unsigned c = 1; c <= on_cp.cycles && ok; c++) {
         env  v;
@@ -23916,8 +20483,6 @@ static void scenario_control_plane_churn(void)
     env_done(&e);
 }
 
-/* Starts an apiserver stub for one control-plane replica. It serves the pods,
- * the override ConfigMap and the LogConfigs, at the given versions. */
 static void replica_api(env *e, it_stub *api, int port, const char *name, const char *overrides,
                         unsigned long cm_version, const char *logconfigs)
 {
@@ -23939,22 +20504,10 @@ static void replica_api(env *e, it_stub *api, int port, const char *name, const 
     "  logconfigs:\n"                                                                              \
     "    resync: 1s\n"
 
-/* Checks that a file keeps its position when the active rules would discard it
- * but are not confirmed yet. A pushed LogConfig routes the namespace's
- * containers, which the configured `routes` send nowhere. The agent stops and
- * saves the document next to its positions. While the agent is down, the
- * container writes five lines, the saved document is made unreadable, and the
- * control plane stops. When the agent comes back, the configured routes alone
- * deliver nothing from the file. The file must wait. It must not be read with
- * every record dropped, and it must not get a mark in place of its position.
- * Once the control plane sends the document again, the agent reads the five
- * lines from where it stopped. */
 static void cp_rules_wait(const char *routes)
 {
     env e, ce;
     env_init(&e);
-    /* The control plane gets its own env, so that its log and the agent's log
-     * are each complete when a failure prints them. */
     env_init(&ce);
     it_stub api;
     int     api_port = next_port();
@@ -24027,16 +20580,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks that a marked file stays marked while a restart waits for the control
- * plane's rules. A file is marked when the last run's rules discarded
- * everything from it. While the restarted agent waits, it removes no mark. The
- * mark stays where it was written, so a crash at that point leaves the mark,
- * not a position that would read the records the rules were discarding. The
- * agent also does not log that the file is read again. When the rules arrive
- * and still discard the file, it stays marked, and nothing is logged. If the
- * agent treated waiting as removing the mark, it would log "reading again: the
- * rules can deliver from it now" for a file it did not read, and replace the
- * mark with a position. */
 static void scenario_cp_a_marked_file_waits_marked(void)
 {
     env e, ce;
@@ -24088,7 +20631,7 @@ static void scenario_cp_a_marked_file_waits_marked(void)
     env_start_config(&e);
     g_agent_level = level;
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
-    it_sleep_ms(1000); /* five flushes */
+    it_sleep_ms(1000);
     CHECK(!wait_said(&e, "again: the rules can deliver", 100));
     char *held = it_read_file(e.positions);
     CHECK(held && strstr(held, "skip ") != nullptr);
@@ -24119,30 +20662,17 @@ out:
     env_done(&ce);
 }
 
-/* No configured rule matches the file. If it were read, every record would be
- * dropped as unrouted. */
 static void scenario_cp_a_file_waits_for_the_control_planes_rules(void)
 {
     cp_rules_wait("  - { match: {namespace: kube-system}, sinks: [out] }\n");
 }
 
-/* A configured rule after the LogConfig's rule drops the file. With only the
- * configured rules, the file would be marked. */
 static void scenario_cp_a_file_the_configured_rules_drop_waits(void)
 {
     cp_rules_wait("  - { match: {namespace: kube-system}, sinks: [out] }\n"
                   "  - { match: {namespace: prod}, action: drop }\n");
 }
 
-/* Checks that a replica with older documents than the agent does not confirm
- * the agent's rules. The agent ignores what such a replica sends as older and
- * keeps waiting for its own documents to be confirmed. Here the agent last
- * received documents at version 100, which route the namespace nowhere. It
- * comes back to a replica at version 50 while the cluster is at 200, which
- * routes the namespace. If the agent took the older documents as confirmation,
- * it would activate the saved rules. It would then read the file and drop every
- * line written while it was down as unrouted, before it ever reached the
- * replica that has version 200. */
 static void scenario_cp_a_replica_behind_does_not_confirm_the_rules(void)
 {
     env e, ce;
@@ -24220,16 +20750,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks that a new version of unchanged override text reaches an agent. The
- * override ConfigMap's version changes while its text stays the same, for
- * example when someone adds a label or an annotation or edits another key. A
- * replica that read the object before the change sends the text at the version
- * it read. An agent that holds the text at the newer version ignores it, and a
- * restarted agent's files that its rules do not deliver from wait for
- * confirmation. When the replica reads the change, it sends the same text at
- * the new version, and the agent accepts it at once. If the replica sent only
- * changed text, it would never send it. The agent would then wait five minutes
- * and activate the same text, with a warning that etcd had been restored. */
 static void scenario_cp_a_moved_stamp_reaches_an_agent(void)
 {
     env e, ce;
@@ -24274,9 +20794,6 @@ static void scenario_cp_a_moved_stamp_reaches_an_agent(void)
     env_stop(&e);
     it_kill(&cp);
 
-    /* A container that the saved rules deliver nothing from, created while the
-     * agent was down. The agent comes back on the replica that read the
-     * ConfigMap before the change. */
     log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 3, "while the agent was down");
     if (cp_start_at(&ce, &cp, p_behind, &tel, REPLICA_CONFIG, fan) < 0)
@@ -24310,14 +20827,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks that an older document does not roll an agent back. Two replicas of
- * the control plane can be at different points in what the apiserver has sent
- * them, and an agent reconnects to whichever replica the Service picks. Here
- * the agent moves from a replica that has read the override ConfigMap and the
- * LogConfigs at version 70 to one that is still at 50, without the override or
- * the LogConfig rule. Each document carries its version. The agent does not
- * apply a document older than the one it applied, and keeps its rules. It does
- * apply a newer one when the lagging replica catches up. */
 static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
 {
     env e;
@@ -24347,7 +20856,6 @@ static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
 
-    /* The Service sends the agent to the replica that is behind. */
     it_kill(&cp);
     if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
         goto out;
@@ -24356,19 +20864,12 @@ static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
     CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
     CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
 
-    /* The replica catches up past the agent's version. There are two rules now,
-     * and the agent applies them. */
     it_stub_set_logconfigs(&behind, LC_LIST_AT("80", LC_APP_ROUTES(
                                                          "{\"match\":{\"container\":\"sidecar\"},"
                                                          "\"action\":\"drop\"},"
                                                          "{\"sinks\":[\"alt\"]}")));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 10000));
 
-    /* Then the CRD is uninstalled. The replica treats it as gone once its 404
-     * has lasted a minute. The empty document that reports this is stamped with
-     * the version of the last list, which is the version the agent holds. The
-     * agent applies a document with an equal version, because it is the same
-     * point in the apiserver's history, seen by the same replica. */
     it_stub_set_logconfigs(&behind, "");
     bool emptied = false;
     for (int i = 0; i < 900 && !emptied; i++) {
@@ -24388,18 +20889,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a replica whose LogConfig requests fail while its override reads work,
- * for example because its role lost its rights on the LogConfig resource. The
- * replica keeps sending the last LogConfig document it read. Its keepalives
- * report that the LogConfig resources cannot be read, and the agent logs this
- * separately from apiserver outages. If the keepalives reported only the
- * override reads, an agent holding a newer document would take the old one for
- * a rollback of the cluster's history and wait five minutes. A keepalive that
- * reports the whole apiserver unreadable carries no separate information about
- * the LogConfig resources. So the end of an apiserver outage that started after
- * the LogConfig failure is not their recovery, and the agent does not log the
- * LogConfig failure again when the apiserver comes back with them still
- * refused. */
 static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
 {
     env e;
@@ -24448,7 +20937,7 @@ static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
             it_sleep_ms(100);
     }
     CHECK(said);
-    it_sleep_ms(2500); /* keepalives while LogConfigs are still refused */
+    it_sleep_ms(2500);
     CHECK_U64(agent_count(&e, "this replica cannot read the LogConfig resources"), 1);
     CHECK_U64(agent_count(&e, "this replica reads the LogConfig resources again"), 0);
 
@@ -24468,10 +20957,6 @@ static void scenario_cp_replica_says_it_cannot_read_logconfigs(void)
     env_done(&e);
 }
 
-/* Subscribes and returns the resourceVersion of the LogConfig document that a
- * new subscriber receives, or 0 if none arrived. Sets *confirmed when the
- * keepalive after it reports neither that the LogConfig resources cannot be
- * read nor that the document is not current. */
 static unsigned long cp_probe_subscription(int fan, bool *confirmed)
 {
     *confirmed = false;
@@ -24489,17 +20974,6 @@ static unsigned long cp_probe_subscription(int fan, bool *confirmed)
     return at ? strtoul(at + sizeof(doc) - 1, nullptr, 10) : 0;
 }
 
-/* Checks that a replica does not confirm its LogConfig document too early after
- * an outage. The replica compiles a LogConfig list a moment after the list
- * arrives. Until then it sends the document from before the outage, which lacks
- * any LogConfig changed in the meantime. A subscriber that connects in that
- * moment receives that document, and the keepalive with it reports that the
- * LogConfig resources cannot be read yet. If the keepalive confirmed the old
- * document, an agent restarted during the outage would apply the old rules as
- * current. A file those rules drop would be marked, and then read from its end
- * once the new rules, which collect it, arrived. The window is only as long as
- * a compile, so the test subscribes as soon as the list is counted. It tries
- * again when it subscribed too late to see the old document. */
 static void scenario_cp_a_relist_after_an_outage_is_not_confirmed_early(void)
 {
     env e;
@@ -24539,13 +21013,10 @@ static void scenario_cp_a_relist_after_an_outage_is_not_confirmed_early(void)
         unsigned long sent      = cp_probe_subscription(ce.fan, &confirmed);
         CHECK(sent != 0);
         if (sent != 0 && sent < rv) {
-            /* Inside the window: the old document, and no confirmation that it
-             * is current. */
             seen_old = true;
             CHECK_U64(sent, prev);
             CHECK(!confirmed);
         }
-        /* The new document is compiled, and then confirmed. */
         bool caught_up = false;
         for (int i = 0; i < 50 && !caught_up; i++) {
             sent      = cp_probe_subscription(ce.fan, &confirmed);
@@ -24561,15 +21032,6 @@ static void scenario_cp_a_relist_after_an_outage_is_not_confirmed_early(void)
     env_done(&e);
 }
 
-/* Checks that a replica that is behind catches an agent up. Two replicas stamp
- * the same LogConfig document with the version that their own watch has
- * reached. The replica an agent moves to can be behind the other one. Here the
- * agent holds the text at version 80 and receives it at 70. The agent sent the
- * version it holds when it subscribed. Once this replica's watch passes 80,
- * through a relist or a bookmark with nothing changed, the replica sends the
- * document again at the new version, and the agent accepts it. Without this,
- * the agent would wait out the five-minute patience period and then log that
- * etcd was restored. */
 static void scenario_cp_a_replica_behind_catches_an_agent_up(void)
 {
     env e;
@@ -24629,20 +21091,6 @@ out:
     env_done(&e);
 }
 
-/* Checks the same catch-up for an agent that restarted onto the replica that is
- * behind. The agent defers its files until the control plane confirms the
- * rules, and the keepalive after the LogConfig document is that confirmation.
- * The replica sends the caught-up document first and the keepalive right after
- * it, and the agent decides the deferred file then. If the document were sent
- * after the keepalive, the agent would decide only at the next keepalive, 20
- * seconds later with the control plane's default settings.
- *
- * A bookmark on the replica's watch moves the replica forward, and the replica
- * lists its LogConfigs only once. A compile follows each list a moment later,
- * and a replica with a compile pending keeps its current version until the next
- * keepalive. If the replica listed every second, a compile would be pending at
- * a keepalive often enough, on a runner short of CPUs, to make the catch-up two
- * or three keepalives late. */
 static void scenario_cp_a_caught_up_logconfig_is_heard_at_once(void)
 {
     env e, ce;
@@ -24733,10 +21181,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks that a replica logs only once that it cannot send a document, while an
- * agent waits to be caught up. The document has grown past what a subscriber's
- * buffer holds. The replica logs this once, when it compiles the document, and
- * not again at every keepalive that finds the agent still waiting for it. */
 static void scenario_cp_an_unsendable_catch_up_is_said_once(void)
 {
     env e, ce;
@@ -24776,7 +21220,6 @@ static void scenario_cp_an_unsendable_catch_up_is_said_once(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
     CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", ignored + 1, 8000));
 
-    /* Five hundred routes with long container names: about 120 KB compiled. */
     size_t cap = 256u * 1024u, at = 0;
     big = malloc(cap);
     CHECK(big != nullptr);
@@ -24803,10 +21246,8 @@ static void scenario_cp_an_unsendable_catch_up_is_said_once(void)
             it_sleep_ms(100);
     }
     CHECK(once);
-    /* Five keepalives. */
     it_sleep_ms(5500);
     CHECK_U64(agent_count(&ce, said), 1);
-    /* The agent keeps the rules it has. */
     CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
 
 out:
@@ -24821,12 +21262,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks a replica started without $POD_NAMESPACE, for example from a
- * hand-written manifest or during the rollout of one. It cannot read the
- * overrides and cannot distinguish LogConfig tiers. An agent connected to it
- * keeps the override and the LogConfig rule it has. The replica has no
- * information about them, and that is not the same as information that there
- * are none. */
 static void scenario_cp_a_replica_without_its_namespace_lifts_no_rule(void)
 {
     env e;
@@ -24874,12 +21309,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that an override document the agent refuses, because it names a sink
- * the agent does not have, is not active and does not count as the active
- * document. A replica that has not seen it yet sends a document with a version
- * between the two, newer than the active one. The agent activates that document
- * at once, instead of delaying it as "older" for the five minutes given to a
- * rollback of the cluster's history. */
 static void scenario_cp_a_refused_document_holds_nothing_back(void)
 {
     env e;
@@ -24934,12 +21363,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a deleted override ConfigMap stays deleted. The replica that
- * reads the deletion reports it in a document stamped one past the last version
- * it read. A replica that has not read the deletion yet still sends the rules
- * at that version, so it is behind. An agent connected to it keeps the
- * deletion, and so does an agent that restarts there, from the version it
- * saved. */
 static void scenario_cp_a_deleted_override_stays_deleted(void)
 {
     env e;
@@ -24971,8 +21394,6 @@ static void scenario_cp_a_deleted_override_stays_deleted(void)
     unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
     unsigned long long ignored  = metric_now(e.port, "logagent_cp_client_documents_ignored_total");
 
-    /* The Service sends the agent to the replica that has not read the
-     * deletion. */
     it_kill(&cp);
     if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
         goto out;
@@ -24980,7 +21401,6 @@ static void scenario_cp_a_deleted_override_stays_deleted(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", ignored + 1, 8000));
     CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 0);
 
-    /* Then the agent restarts there. */
     env_stop(&e);
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 1, 15000));
@@ -24996,11 +21416,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a control plane counts its two ConfigMaps, the overrides and the
- * agents' configuration, separately. If both were counted in one series, the
- * override reads and errors would include the agents' ConfigMap, and the
- * generation would be that of whichever changed last. The stub serves one
- * ConfigMap for both, so each is read once here and has changed once. */
 static void scenario_cp_counts_each_configmap_as_itself(void)
 {
     env e;
@@ -25039,8 +21454,6 @@ static void scenario_cp_counts_each_configmap_as_itself(void)
     CHECK_U64(metric_now(tel, "logagent_cp_override_reads_total"), 1);
     CHECK_U64(metric_now(tel, "logagent_cp_override_generation"), 1);
     CHECK_U64(metric_now(tel, "logagent_cp_agent_config_generation"), 1);
-    /* Nothing writes the agents' ConfigMap, so the writes counter does not
-     * exist. */
     unsigned long long none = 0;
     CHECK(!it_metric(tel, "logagent_cp_agent_config_writes_total", &none));
 
@@ -25049,11 +21462,6 @@ static void scenario_cp_counts_each_configmap_as_itself(void)
     env_done(&e);
 }
 
-/* Writes the agent configuration for the two tests below. "alt" is the sink
- * that a control plane rule sends a pod's lines to, and "out" is where the
- * configured catch-all route sends the rest. "front", if given, is a sink that
- * no route uses. It comes first in the list so that the other sinks move down
- * one place. With alt false, "alt" is left out. */
 static void moved_sinks_config(env *e, int fan, const char *other, const char *front, bool alt)
 {
     char   sinks[1024] = "";
@@ -25084,12 +21492,6 @@ static void moved_sinks_config(env *e, int fan, const char *other, const char *f
                fan, sinks);
 }
 
-/* Checks that a reload that moves the sinks binds the active override again by
- * sink name. An override that sends a pod's lines to "alt" still sends them
- * there after a sink is added in front of it, not to the sink that now has its
- * old position. A reload that would remove "alt" is refused while an override
- * names it, because the override belongs to the operators and must not silently
- * stop applying. */
 static void scenario_reload_keeps_an_override_on_its_sink(void)
 {
     env e;
@@ -25140,12 +21542,6 @@ static void scenario_reload_keeps_an_override_on_its_sink(void)
     env_done(&e);
 }
 
-/* Checks the same for a LogConfig rule, with one difference. A LogConfig
- * resource that names a sink this agent does not have is left out. The agent
- * logs this at warn and reports it in a gauge, and the rest of the document
- * stays active, as it would if the agent had started with that configuration.
- * So a reload that removes "alt" is applied, and the pod's lines go where the
- * remaining routes send them. */
 static void scenario_reload_keeps_a_logconfig_rule_on_its_sink(void)
 {
     env e;
@@ -25202,13 +21598,6 @@ static void scenario_reload_keeps_a_logconfig_rule_on_its_sink(void)
     env_done(&e);
 }
 
-/* Checks that an agent saves its documents with the version it received them
- * at. The agent stops while one replica has sent it the override and the
- * LogConfig rule at version 70. When it starts again, the Service sends it to a
- * replica that is still at 50, without either. The saved documents are the
- * active ones, and the replica's documents are older. So the agent keeps its
- * rules, as an agent that had only reconnected would. When the replica catches
- * up, the agent applies its documents. */
 static void scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules(void)
 {
     env e;
@@ -25238,8 +21627,6 @@ static void scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
     env_stop(&e);
 
-    /* After the restart, the Service sends the agent to the replica that is
-     * behind. */
     it_kill(&cp);
     if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
         goto out;
@@ -25249,8 +21636,6 @@ static void scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules(void)
     CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
     CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
 
-    /* The replica catches up past the agent's version. There are two rules now,
-     * and the agent applies them. */
     it_stub_set_logconfigs(&behind, LC_LIST_AT("80", LC_APP_ROUTES(
                                                          "{\"match\":{\"container\":\"sidecar\"},"
                                                          "\"action\":\"drop\"},"
@@ -25285,7 +21670,6 @@ static void scenario_logconfig_routes_by_label(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* The document arrived with the first frames, and the routes are active. */
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
 
     write_lines(log, 2, "steered by a LogConfig");
@@ -25294,7 +21678,6 @@ static void scenario_logconfig_routes_by_label(void)
         CHECK(has_message(&l, "steered by a LogConfig"));
         it_free_lines(&l);
     }
-    /* The LogConfig's rule routed them, not the configured table. */
     unsigned long long matched = 0;
     CHECK(it_metric(e.port, "logagent_logconfig_matched_total", &matched));
     CHECK(matched >= 2);
@@ -25307,12 +21690,6 @@ static void scenario_logconfig_routes_by_label(void)
     env_done(&e);
 }
 
-/* Checks edit rules from LogConfigs through the control plane. Each tier's
- * resource applies only to its own records. Every matching rule is applied in
- * this order: the ConfigMap's rules first, then the cluster tier's, the
- * namespace's and the application's. Here each rule sets one field, and the
- * most specific rule is applied last. The application's rules apply only to its
- * own pods. */
 static void scenario_logconfig_edit_rules(void)
 {
     env e;
@@ -25380,8 +21757,6 @@ static void scenario_logconfig_edit_rules(void)
         CHECK(edited_as(&e, "a slow call", "\"ns_seen\":\"1\"", nullptr));
         CHECK(edited_as(&e, "a quick call", "\"tier\":\"namespace\"", "\"usr\""));
         CHECK(edited_as(&e, "plain on stderr", "\"tier\":\"namespace\"", nullptr));
-        /* The application's rules do not apply, because they are only for its
-         * pods. */
         CHECK(edited_as(&e, "a noisy slow call", "\"tier\":\"namespace\"", "\"user\""));
         CHECK(edited_as(&e, "a noisy slow call", "\"debug_sql\"", nullptr));
 
@@ -25416,11 +21791,6 @@ static void scenario_logconfig_edit_rules(void)
     env_done(&e);
 }
 
-/* Checks a LogConfig for a workload, with `selector.owner` and a route's
- * `where`. The control plane derives each pod's owner, the Deployment, through
- * the ReplicaSet named after it and the pod's hash, and sends the owner with
- * the pod. The agent routes the Deployment's slow lines by the LogConfig, and
- * its other lines and another Deployment's lines by its own table. */
 static void scenario_logconfig_selects_a_workload(void)
 {
     env e;
@@ -25483,9 +21853,6 @@ static void scenario_logconfig_selects_a_workload(void)
     env_done(&e);
 }
 
-/* Checks that, at the same priority, the operators' override wins over a
- * LogConfig. So the emergency override always works, whatever a team
- * deploys. */
 static void scenario_override_beats_logconfig(void)
 {
     env e;
@@ -25512,8 +21879,6 @@ static void scenario_override_beats_logconfig(void)
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
-    /* The LogConfig routes to "out" (the other file), and the override routes
-     * to "alt" (e.out). Both have priority 40 for the same records. */
     write_lines(log, 2, "the override wins the tie");
     if (expect_lines(&e, 2, 8000)) {
         it_lines l = it_read_lines(e.out);
@@ -25535,12 +21900,6 @@ static void scenario_override_beats_logconfig(void)
     env_done(&e);
 }
 
-/* Checks that an agent that restarts while the control plane is down applies
- * the rules it last received, not only the ConfigMap's rules. The LogConfig is
- * a namespace default and not a selector on purpose. The pod cache is empty
- * until the control plane returns, so a label rule cannot be decided, and
- * routing never waits. So only a rule decided by the path shows that the saved
- * document works. */
 #define LC_LIST_NS(sink)                                                                           \
     "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"60\"},\"items\":["            \
     "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\",\"name\":\"default\","              \
@@ -25567,7 +21926,6 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
     env_stop(&e);
 
-    /* Now nothing can send the agent anything. */
     cp_env_stop(&ce);
 
     env_start_config(&e);
@@ -25586,8 +21944,6 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
     env_done(&e);
 }
 
-/* The application's own LogConfig, at version `app_rv` and routing to
- * `app_sink`, plus the namespace's default. */
 #define LC_LIST_APP_AND_NS(rv, app_rv, app_sink)                                                   \
     LC_LIST_AT(rv, "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","  \
                    "\"resourceVersion\":\"" app_rv "\",\"generation\":" app_rv "},"                  \
@@ -25597,13 +21953,6 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
                    "\"resourceVersion\":\"62\",\"generation\":1},"                                 \
                    "\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}")
 
-/* Checks that a LogConfig document the agent could not apply stays inactive
- * until another one is applied, and that the agent reports the refusal for as
- * long. The document saved by the previous run is not one this agent can read,
- * and no control plane responds. The agent refuses it at startup, counts it
- * before anything has scraped the metrics, and still reports it a while later.
- * When the control plane comes back with its document, that document applies,
- * and nothing is refused any more. */
 static void scenario_agent_says_a_logconfig_document_is_refused_until_one_applies(void)
 {
     env e, ce;
@@ -25650,15 +21999,6 @@ out:
     env_done(&ce);
 }
 
-/* Checks that a LogConfig naming a sink this agent does not have, such as a
- * typo with a control plane that has no agent_config to check the name, is left
- * out on the agent. Only that resource is left out, and every other resource in
- * the document stays active. If the whole document were refused, every team's
- * LogConfigs would be frozen on every node, and a freshly started node would
- * run without any of them. Here the application's own rule is left out, and its
- * records fall through to the namespace's default, as they would if the control
- * plane had rejected the resource itself. When the typo is fixed, the resource
- * is active again. */
 static void scenario_logconfig_unknown_sink_left_out(void)
 {
     env e;
@@ -25685,7 +22025,6 @@ static void scenario_logconfig_unknown_sink_left_out(void)
     CHECK(agent_said(&e, "LogConfig prod/api names sink", "nowhere"));
     CHECK(agent_said(&e, "LogConfig prod/api names sink", "left out"));
 
-    /* The namespace's default routes the application's records. */
     write_lines(log, 2, "by the namespace default");
     if (expect_lines(&e, 2, 8000)) {
         it_lines l = it_read_lines(e.out);
@@ -25694,7 +22033,6 @@ static void scenario_logconfig_unknown_sink_left_out(void)
     }
     CHECK_U64(it_count_lines(other), 0);
 
-    /* Fixed: both resources are active, and nothing is left out. */
     it_stub_set_logconfigs(&ce.api, LC_LIST_APP_AND_NS("70", "71", "alt"));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 8000));
     CHECK(it_wait_metric_below(e.port, "logagent_logconfig_resources_left_out", 1, 2000));
@@ -25706,9 +22044,6 @@ static void scenario_logconfig_unknown_sink_left_out(void)
     env_done(&e);
 }
 
-/* Checks that deleting the resources pushes the empty document, and that the
- * empty document reverts everything. Routing falls back to the configured table
- * without any restart. */
 static void scenario_logconfig_cleared_reverts(void)
 {
     env e;
@@ -25728,13 +22063,10 @@ static void scenario_logconfig_cleared_reverts(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
 
-    /* The resource is deleted. The next relist finds nothing, and the control
-     * plane compiles the empty document and pushes it. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"70\"},\"items\":[]}");
 
-    /* The agent drops the rules, and the gauge falls to zero. */
     bool cleared = false;
     for (int i = 0; i < 100 && !cleared; i++) {
         unsigned long long rules = 99;
@@ -25745,7 +22077,6 @@ static void scenario_logconfig_cleared_reverts(void)
     }
     CHECK(cleared);
 
-    /* Records take the configured routes again. */
     write_lines(log, 2, "back on the configured table");
     CHECK(it_wait_lines(other, 2, 8000));
 
@@ -25756,18 +22087,12 @@ static void scenario_logconfig_cleared_reverts(void)
     env_done(&e);
 }
 
-/* Checks that collect: false stops a live file while it is read and discards
- * its position, and that a cleared document restarts the file at its end. The
- * lines written in between were explicitly not wanted, so removing the rule
- * must not send them again. */
 static void scenario_logconfig_collect_off_stops_reading(void)
 {
     env e;
     env_init(&e);
 
     cp_env ce = { 0 };
-    /* The LogConfig list exists but is empty, so that the collect rule can
-     * arrive while the agent runs. */
     if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[]}")) {
@@ -25783,9 +22108,6 @@ static void scenario_logconfig_collect_off_stops_reading(void)
     write_lines(log, 2, "before the rule");
     CHECK(expect_lines(&e, 2, 8000));
 
-    /* The resource appears: a namespace default that turns the app container
-     * off. The watch delivers it, the control plane compiles and pushes it, and
-     * the agent's scan request retires the live file. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"51\"},\"items\":["
@@ -25801,13 +22123,10 @@ static void scenario_logconfig_collect_off_stops_reading(void)
     CHECK(it_wait_metric_below(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1,
                                8000));
 
-    /* Written while collection is off, so these lines are explicitly
-     * unwanted. */
     write_lines(log, 2, "while turned off");
     it_wait_settled(e.out, 400, 3000);
     CHECK_U64(it_count_lines(e.out), 2);
 
-    /* The resource is deleted, and the file comes back at its end. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
@@ -25837,10 +22156,6 @@ static void scenario_logconfig_collect_off_stops_reading(void)
     env_done(&e);
 }
 
-/* Writes the agent configuration for collect_off_keeps_what_was_in_flight. The
- * agent subscribes to the control plane, sends everything to one Loki sink at
- * `port`, and writes positions once a minute. So at a kill, only a decision
- * that is written immediately is on disk. */
 static void collect_off_loki_config(env *e, int fan, int port)
 {
     env_config(e,
@@ -25867,26 +22182,6 @@ static void collect_off_loki_config(env *e, int fan, int port)
                fan, port);
 }
 
-/* Checks that switching collection off keeps the lines already read. The lines
- * of a container are still on their way to a destination that is down when
- * collection is switched off for it, and the agent is killed before the
- * destination is back. The next start sends those lines, because switching
- * collection off stops the file, not the lines already read from it. It sends
- * nothing of what the container wrote while collection was off. The agent
- * writes the stop to disk as soon as it decides it, because the next checkpoint
- * is a minute away.
- *
- * With `compressed`, the file is also rotated twice before the agent comes
- * back, so that the undelivered lines are only in the kubelet's compressed
- * copy. The stop was written before any position of the file, so it must carry
- * what identifies the copy. Some of the file was delivered before the
- * destination went away. The stop keeps the offset from there, and the copy is
- * read from there.
- *
- * With `lifted`, collection is switched on again before the kill, while the
- * lines the stop keeps are still not delivered. The stop records where reading
- * continues. The copy is read for the undelivered lines and from that point,
- * without the lines written while collection was off. */
 static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
 {
     env e;
@@ -25928,10 +22223,6 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
     append_numbered_now(log, "line", 1, 4);
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 8000));
 
-    /* The list carries the version of the event it follows, as an apiserver's
-     * list does. A list older than an event already delivered would move the
-     * control plane's version back below the one the agent holds, and the agent
-     * would wait for a replica that never catches up. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"52\"},\"items\":["
@@ -25946,7 +22237,7 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
     CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
     CHECK(wait_for_entry(e.positions, "stop ", 3000));
     append_numbered_now(log, "off", 1, 3);
-    it_sleep_ms(700); /* two scans, and nothing reads these lines */
+    it_sleep_ms(700);
     if (lifted) {
         it_stub_set_logconfigs(&ce.api,
                                "{\"kind\":\"LogConfigList\","
@@ -25978,8 +22269,6 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
         CHECK(compress_like_the_kubelet(rotated));
     }
 
-    /* The agent comes back, collection is still off for the container, and the
-     * destination is up. */
     collect_off_loki_config(&e, ce.fan, m.new_port);
     env_start_config(&e);
     char *kept = wait_taken(&m, 4, 12000);
@@ -25993,9 +22282,6 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
         free(kept);
     }
 
-    /* Then the file is stopped as before. It has a mark, and nothing written
-     * while collection was off or since then is sent. With `lifted`, collection
-     * is on again, and the file is read from the point the stop recorded. */
     CHECK(wait_for_mark(e.positions, 6000));
     append_numbered_now(log, "later", 1, 2);
     size_t on = lifted ? 2 : 0;
@@ -26016,14 +22302,11 @@ static void collect_off_keeps_what_was_in_flight(bool compressed, bool lifted)
         CHECK_U64(times_in(kept, "next-"), on);
         CHECK_U64(times_in(kept, "after-"), on);
         CHECK_U64(times_in(kept, "line-"), 4);
-        /* Lines delivered before the stop are not part of what the stop
-         * keeps. */
         CHECK_U64(times_in(kept, "sent-"), compressed ? 2 : 0);
         free(kept);
     }
 
     env_stop(&e);
-    /* The copy has nothing undelivered now, and no later start reads it. */
     if (compressed)
         CHECK(on_record(&e, copy) == 'm');
     unsetenv("NODE_NAME");
@@ -26049,8 +22332,6 @@ static void scenario_a_lifted_stop_goes_on_in_its_compressed_copy(void)
     collect_off_keeps_what_was_in_flight(true, true);
 }
 
-/* Checks that `collect: true` from a resource includes a container that the
- * ConfigMap excludes. An exclude list cannot express this. */
 static void scenario_logconfig_collect_on_reincludes(void)
 {
     env e;
@@ -26088,7 +22369,6 @@ static void scenario_logconfig_collect_on_reincludes(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    /* Without the resource, this file would never be opened. */
     write_lines(log, 2, "re-included by the resource");
     CHECK(expect_lines(&e, 2, 8000));
 
@@ -26098,10 +22378,6 @@ static void scenario_logconfig_collect_on_reincludes(void)
     cp_env_stop(&ce);
     env_done(&e);
 }
-
-/* Checks that a collect rule with a label selector defers the file of a pod
- * that is not in the pod cache, without losing lines, until the metadata
- * arrives and the rule can be decided. */
 
 static void scenario_logconfig_collect_defers_on_labels(void)
 {
@@ -26120,11 +22396,6 @@ static void scenario_logconfig_collect_defers_on_labels(void)
         return;
     }
 
-    /* ghost-0 is not in the pod list, so the collect rule's selector cannot be
-     * decided for it, and its file must wait instead of guessing. api-0 is in
-     * the list because the control plane finds an agent's node from the
-     * connection's peer address, and api-0's pod IP, 127.0.0.1, is that
-     * address. */
     char *log = it_make_container_dir(e.root, "prod", "ghost-0", UID_C, "app", "0.log");
     cp_agent_config(&e, ce.fan);
     setenv("NODE_NAME", "test-node", 1);
@@ -26135,9 +22406,6 @@ static void scenario_logconfig_collect_defers_on_labels(void)
     it_wait_settled(e.out, 400, 2000);
     CHECK_U64(it_count_lines(e.out), 0);
 
-    /* The pod appears with a label that the selector does not match. The rule
-     * does not apply, the configured filter accepts the file, and the file is
-     * read from where it was first seen. Nothing is lost by the wait. */
     it_stub_set_pods(&ce.api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},\"items\":["
                      "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
@@ -26161,14 +22429,6 @@ static void scenario_logconfig_collect_defers_on_labels(void)
     env_done(&e);
 }
 
-/* Checks that a pushed `collect: true` overrides the configured filters and
- * nothing else. Which rule joins and parses the container is a separate
- * question, and a label can decide it. Here a namespace default wants
- * everything read, and a second resource joins traces for the pods its selector
- * names. For a pod that is not in the cache yet, that question cannot be
- * decided, and the file waits like any accepted file. If it were read at once,
- * its first records would be joined by the wrong rule, and that is the one
- * mistake about a file that cannot be undone. */
 static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
 {
     env e;
@@ -26189,8 +22449,6 @@ static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
         return;
     }
 
-    /* ghost-0 is not in the pod list, so it is not yet known whether the
-     * selector names it. */
     char *log = it_make_container_dir(e.root, "prod", "ghost-0", UID_C, "app", "0.log");
     cp_agent_config(&e, ce.fan);
     setenv("NODE_NAME", "test-node", 1);
@@ -26202,9 +22460,6 @@ static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
     it_wait_settled(e.out, 400, 2000);
     CHECK_U64(it_count_lines(e.out), 0);
 
-    /* The pod appears with a label that the selector does not match. No joining
-     * rule applies to it, the collect rule still wants it, and it is read from
-     * where it was first seen. */
     it_stub_set_pods(&ce.api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},\"items\":["
                      "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
@@ -26228,9 +22483,6 @@ static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
     env_done(&e);
 }
 
-/* Checks that a multiline rule selected by label joins a trace for exactly the
- * pods the selector names, and that clearing the resource removes the joining
- * again. This gives per-app parsing, resolved where the pod cache is. */
 static void scenario_logconfig_multiline_by_label(void)
 {
     env e;
@@ -26266,8 +22518,6 @@ static void scenario_logconfig_multiline_by_label(void)
         it_free_lines(&l);
     }
 
-    /* The resource is deleted. The next trace arrives line by line, because the
-     * join rule went away with the document. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
@@ -26304,8 +22554,6 @@ static void scenario_logconfig_multiline_by_label(void)
     env_done(&e);
 }
 
-/* Checks a parser choice from a resource. logfmt lines become fields for the
- * container that the rule names, and only there. */
 static void scenario_logconfig_text_by_match(void)
 {
     env e;
@@ -26332,8 +22580,6 @@ static void scenario_logconfig_text_by_match(void)
     write_lines(log, 2, "level=warn path=/checkout status=503");
     CHECK(expect_lines(&e, 2, 8000));
     CHECK(it_wait_metric(e.port, "logagent_text_parsed_total", 2, 8000));
-    /* The parsed severity is a metric label. These two records are warn records
-     * and can be summed as such. */
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"warn\"}", 2, 8000));
     unsigned long long other = 0;
     it_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", &other);
@@ -26346,10 +22592,6 @@ static void scenario_logconfig_text_by_match(void)
     env_done(&e);
 }
 
-/* Checks auto detection when no format is named anywhere. One cluster-default
- * resource sets "auto" for parsing and joining, and a Spring-style file gets
- * its severity read and its trace joined. The probe locks the parser and the
- * timestamp lock enables the joiner, both per file. */
 static void scenario_logconfig_auto_detects_formats(void)
 {
     env e;
@@ -26386,12 +22628,10 @@ static void scenario_logconfig_auto_detects_formats(void)
     if (expect_lines(&e, 3, 8000)) {
         it_wait_settled(e.out, 600, 4000);
         it_lines l = it_read_lines(e.out);
-        /* The trace is joined after the message that raised it. */
         CHECK(has_message(&l, "boom\njava.lang.RuntimeException: no\n"
                               "\tat d.l.Noise.go(Noise.java:9)"));
         it_free_lines(&l);
     }
-    /* The severities were read without any format being named. */
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"warn\"}", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", 1, 8000));
 
@@ -26402,11 +22642,6 @@ static void scenario_logconfig_auto_detects_formats(void)
     env_done(&e);
 }
 
-/* Checks that the auto lock is per stream. One container writes two kinds of
- * lines: nginx puts a date at the start of its error log lines (stderr) and the
- * client address at the start of its access log lines (stdout). The ML_AUTO
- * lock is per stream because of exactly this file. A lock taken from stderr
- * must not join stdout's undated access lines into 1-second groups. */
 static void scenario_auto_locks_streams_apart(void)
 {
     env e;
@@ -26430,11 +22665,8 @@ static void scenario_auto_locks_streams_apart(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
 
-    /* stderr locks timestamp joining for itself. */
     it_append_cri(log, TS, "stderr", "F",
                   "2026/08/24 10:49:01 [error] 44#44: *8 open() \"/x\" failed, client: 10.0.0.9");
-    /* stdout's access lines arrive back to back, and each must stay its own
-     * record instead of continuing the previous one. */
     it_append_cri(log, TS, "stdout", "F",
                   "10.0.0.9 - - [24/Aug/2026:10:49:01 +0000] \"GET /a HTTP/1.1\" 200 5 \"-\" \"x\"");
     it_append_cri(log, TS, "stdout", "F",
@@ -26456,8 +22688,6 @@ static void scenario_auto_locks_streams_apart(void)
         CHECK_U64(glued, 0);
         it_free_lines(&l);
     }
-    /* Both parsers found their formats without nginx being named anywhere. The
-     * 404 access line is a warning, and the error log line is an error. */
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"warn\"}", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", 1, 8000));
 
@@ -26468,9 +22698,6 @@ static void scenario_auto_locks_streams_apart(void)
     env_done(&e);
 }
 
-/* Checks a Node console under auto. No line starts with a timestamp, so the
- * joiner's second lock, on Error lines and V8 frames, keeps a stack in one
- * record. The app's plain text on stdout never locks and ships line by line. */
 static void scenario_auto_joins_node_stacks(void)
 {
     env e;
@@ -26513,7 +22740,6 @@ static void scenario_auto_joins_node_stacks(void)
         CHECK(has_message(&l, "handled hello 2 for customer cust-2"));
         it_free_lines(&l);
     }
-    /* The joined stack gets error severity, matching its text. */
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", 1, 8000));
 
     env_stop(&e);
@@ -26523,10 +22749,6 @@ static void scenario_auto_joins_node_stacks(void)
     env_done(&e);
 }
 
-/* Checks a container that changes its format in the middle of the stream: Go's
- * standard logger, then Envoy access lines, then the standard logger again. The
- * remembered format is only a hint. Every line is parsed by its own format,
- * whatever the line before it was. */
 static void scenario_auto_re_detects_a_changed_voice(void)
 {
     env e;
@@ -26580,10 +22802,6 @@ static void scenario_auto_re_detects_a_changed_voice(void)
     env_done(&e);
 }
 
-/* Checks that plain text does not change the parser state. A line that matches
- * no format ships as a message and changes nothing. So the logfmt line after "
- * Hello!" is parsed as logfmt exactly as it would be without the interruption,
- * in both orders and as often as it happens. */
 static void scenario_prose_between_voices_changes_nothing(void)
 {
     env e;
@@ -26603,7 +22821,6 @@ static void scenario_prose_between_voices_changes_nothing(void)
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
             char *s = it_json_str(l.line[i], "severity");
-            /* The plain text line keeps its bytes and gets no severity. */
             if (m && strcmp(m, "   Hello!") == 0) {
                 CHECK(s == nullptr);
                 seen++;
@@ -26612,7 +22829,6 @@ static void scenario_prose_between_voices_changes_nothing(void)
                 CHECK(s == nullptr);
                 seen++;
             }
-            /* The structured lines around it stay structured. */
             if (m && strcmp(m, "first structured") == 0) {
                 CHECK_STR(s ? s : "", "INFO");
                 seen++;
@@ -26624,9 +22840,6 @@ static void scenario_prose_between_voices_changes_nothing(void)
             free(m);
             free(s);
         }
-        /* Check that every branch above matched. Without this, the case passes
-         * when no message matched. A parser that put the whole raw line in
-         * `message` would skip all four branches and pass. */
         CHECK_U64(seen, 4);
         it_free_lines(&l);
     }
@@ -26636,12 +22849,6 @@ static void scenario_prose_between_voices_changes_nothing(void)
     env_done(&e);
 }
 
-/* Checks the start of an istio sidecar's log. A new file begins with one line
- * from Go's standard logger on stderr, before Envoy's access log writes
- * anything on stdout. This first line must not decide the format of the file.
- * The access lines get the severity their status code implies from the very
- * first one. Without this, a sidecar's access logs can ship with no severity at
- * all. */
 static void scenario_sidecar_banner_does_not_capture_the_file(void)
 {
     env e;
@@ -26680,8 +22887,6 @@ static void scenario_sidecar_banner_does_not_capture_the_file(void)
                 err++;
             free(s);
         }
-        /* Every record has a severity. If the first line decided the format,
-         * all four records would ship without one. */
         CHECK_U64((uint64_t)with, 4);
         CHECK_U64((uint64_t)err, 1);
         it_free_lines(&l);
@@ -26692,9 +22897,6 @@ static void scenario_sidecar_banner_does_not_capture_the_file(void)
     env_done(&e);
 }
 
-/* Checks a Go runtime dump under auto. The panic line locks Go joining, the
- * dump arrives as one record, and the record has fatal severity, matching the
- * dump. */
 static void scenario_go_panic_is_one_fatal_record(void)
 {
     env e;
@@ -26733,11 +22935,6 @@ static void scenario_go_panic_is_one_fatal_record(void)
     env_done(&e);
 }
 
-/* Checks the same crash from a program that puts a date on its lines. auto
- * locks timestamp joining on the first line, and the dump is joined to the last
- * line written before it. The record is still the crash and still fatal. If it
- * got the level of the line before it, a min_severity filter or an alert on
- * fatal would miss it. */
 static void scenario_go_panic_after_a_dated_line_is_fatal(void)
 {
     env e;
@@ -26770,7 +22967,6 @@ static void scenario_go_panic_after_a_dated_line_is_fatal(void)
     }
     CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"fatal\"}", 1, 8000));
 
-    /* A line that only mentions a panic, joined or not, is not a crash. */
     it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:02 recovered");
     it_append_cri(log, TS, "stderr", "F", "panic: handled, carrying on");
     it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:03 done");
@@ -26782,9 +22978,6 @@ static void scenario_go_panic_after_a_dated_line_is_fatal(void)
     env_done(&e);
 }
 
-/* Checks a cluster without the LogConfig CRD, where the LIST returns 404. That
- * is a working cluster. The control plane becomes ready, serves pods and
- * reports the missing CRD in a gauge, instead of backing off with errors. */
 static void scenario_logconfig_crd_absent(void)
 {
     env    e;
@@ -26795,8 +22988,6 @@ static void scenario_logconfig_crd_absent(void)
         return;
     }
 
-    /* Readiness includes the LogConfig document, and a CRD known to be absent
-     * counts. "The cluster has no such API" is a valid result. */
     bool ready = false;
     for (int i = 0; i < 80 && !ready; i++) {
         char *r = it_http_get(ce.tel, "/readyz");
@@ -26813,7 +23004,6 @@ static void scenario_logconfig_crd_absent(void)
     v = 99;
     CHECK(it_metric(ce.tel, "logagent_cp_logconfigs", &v));
     CHECK_U64(v, 0);
-    /* None of this is counted as an apiserver failure. */
     v = 99;
     it_metric(ce.tel, "logagent_cp_logconfig_errors_total", &v);
     CHECK_U64(v, 0);
@@ -26828,9 +23018,6 @@ static void scenario_logconfig_crd_absent(void)
     "\"resourceVersion\":\"51\",\"generation\":1},"                                                \
     "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},\"sinks\":[\"loki\"]}]}}]}"
 
-/* Starts a control plane that holds one LogConfig, for the cases about what
- * happens to it when the apiserver's responses change. Returns the telemetry
- * port, or 0. */
 static int cp_holding_one_logconfig(env *e, it_stub *api, it_proc *cp)
 {
     int  api_port = next_port();
@@ -26841,12 +23028,8 @@ static int cp_holding_one_logconfig(env *e, it_stub *api, it_proc *cp)
     it_stub_set_pods(api, CP_TWO_PODS);
     it_stub_set_logconfigs(api, LC_LIST_ONE);
 
-    /* The control plane's own namespace is the cluster tier's namespace.
-     * Without one, the control plane does not watch LogConfigs at all. */
     setenv("POD_NAMESPACE", "logagent-ns", 1);
     int tel = 0;
-    /* Relist every second, so that the control plane receives the apiserver's
-     * next response within a second. */
     int fan = cp_start(e, cp, api_port, &tel, "  logconfigs:\n    resync: 1s\n");
     unsetenv("POD_NAMESPACE");
     if (fan < 0)
@@ -26855,13 +23038,6 @@ static int cp_holding_one_logconfig(env *e, it_stub *api, it_proc *cp)
     return tel;
 }
 
-/* Checks a LogConfig list refused with 403 after it was served, for example
- * because a role lost the verb in a rollout or an authorization webhook failed
- * for a moment. The control plane keeps the last set it received, so every
- * agent's parsers and routes stay as they were. The staleness gauge rises and
- * shows that something is wrong. Adopting the empty set instead would remove
- * every application's configuration for as long as the refusal lasts, based on
- * a response that gives no information about which resources exist. */
 static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
 {
     env e;
@@ -26879,7 +23055,7 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
     it_stub_refuse_logconfig_list(&api, 403);
     for (int waited = 0; waited < 15000 && it_stub_logconfig_lists(&api) < before + 3; waited += 50)
         it_sleep_ms(50);
-    CHECK(it_stub_logconfig_lists(&api) >= before + 3); /* refused, and retried */
+    CHECK(it_stub_logconfig_lists(&api) >= before + 3);
 
     CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
@@ -26889,7 +23065,6 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total{cause=\"forbidden\"}"),
               metric_now(tel, "logagent_cp_logconfig_errors_total"));
 
-    /* Once the list is served again, the control plane uses it again. */
     it_stub_refuse_logconfig_list(&api, 0);
     bool fresh = false;
     for (int i = 0; i < 100 && !fresh; i++) {
@@ -26905,20 +23080,6 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
     env_done(&e);
 }
 
-/* Checks a control plane that starts while the apiserver refuses the LogConfig
- * list for a moment and serves it a few seconds later. Examples are a 404 while
- * the apiserver registers its CRDs again after its own restart, or a 403 while
- * an authorization webhook starts. The control plane retries the list before it
- * believes the refusal, and it is not ready meanwhile. If it believed the first
- * refusal, it would be ready at once with a document that holds none of the
- * cluster's LogConfigs, send that document to every agent that subscribed, and
- * check again only five minutes later.
- *
- * The stub refuses the first two lists and serves the third on its own. It
- * holds the second list without a response while the test checks the control
- * plane. Otherwise the test would have to lift the refusal in the short moment
- * between the second list and the third, and check the control plane before
- * that. */
 static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
 {
     static const int refusals[] = { 404, 403 };
@@ -26947,9 +23108,6 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
             return;
         }
 
-        /* Refused once, and retrying. The control plane stays in the state
-         * after the first refusal for as long as the stub holds the second
-         * list. It is not ready, and nothing is counted as an error. */
         for (int waited = 0; waited < 15000 && it_stub_logconfig_lists(&api) < 2; waited += 20)
             it_sleep_ms(20);
         CHECK(it_stub_logconfig_lists(&api) >= 2);
@@ -26959,8 +23117,6 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
         CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total"), 0);
         it_stub_hold_logconfig_list(&api, 0);
 
-        /* Refused a second time, served the third time, and the LogConfig is
-         * there. */
         CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 15000));
         CHECK(it_stub_logconfig_lists(&api) >= 3);
         CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
@@ -26972,17 +23128,6 @@ static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
     }
 }
 
-/* Checks the same list responded to with 404 after it was served with
- * resources. An apiserver responds this way for a while as it restarts, until
- * it has registered its CRDs again. A CRD uninstalled while no watch was
- * running looks the same. A CRD uninstalled while the watch runs removes its
- * resources first, and the watch sees each one go. The first case must not be
- * believed, and the second need not be believed quickly. So the control plane
- * believes a 404 for a set it holds once the 404 has lasted a minute. After ten
- * seconds and more than three responses, the set is still held. Then the
- * control plane adopts the empty set, as if the CRD had never been there. It
- * checks again after a second, then at doubling intervals up to five minutes.
- * So resources that are put back soon are held again within seconds. */
 static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
 {
     env e;
@@ -26997,19 +23142,14 @@ static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
     }
 
     unsigned before = it_stub_logconfig_lists(&api);
-    it_stub_set_logconfigs(&api, ""); /* an empty stub list returns 404 */
+    it_stub_set_logconfigs(&api, "");
     for (int waited = 0; waited < 10000 && it_stub_logconfig_lists(&api) < before + 1; waited += 20)
         it_sleep_ms(20);
     CHECK(it_stub_logconfig_lists(&api) >= before + 1);
-    /* The first 404 has arrived and changes nothing. This is checked after the
-     * store's debounce and before a third 404 could arrive. The retries are one
-     * and two seconds apart, plus or minus a quarter. */
     it_sleep_ms(700);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
 
-    /* Ten seconds of 404s and more than three responses, and the set is still
-     * held. */
     bool held = true;
     for (int i = 0; i < 100 && held; i++) {
         held = metric_now(tel, "logagent_cp_logconfigs") == 1;
@@ -27028,11 +23168,6 @@ static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
     CHECK(gone);
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 0);
 
-    /* Put back: the next check holds the set again. After an absence the
-     * checks are 1, 2, 4, 8, 16 and 32 seconds apart, plus or minus a
-     * quarter. So the wait depends on how soon this test noticed the
-     * absence. On a busy machine that can be late, and the next check can
-     * then be up to 40 seconds away. */
     it_stub_set_logconfigs(&api, LC_LIST_ONE);
     CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 45000));
     CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
@@ -27042,14 +23177,6 @@ static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
     env_done(&e);
 }
 
-/* Checks that the agents' LogConfig rules stay active while an apiserver
- * restarts. During the restart, the apiserver responds to the LogConfig list
- * with 404 for a few seconds, until it has registered its CRDs again. The
- * watch, cut by the restart, relists during that time. If the control plane
- * took this for an uninstalled CRD, it would send the empty document to every
- * agent. Every team's routes, parsers and collect rules would then be gone for
- * five minutes, until the control plane checked again. The records of the
- * workloads they route would be dropped, or their files skipped to the end. */
 static void scenario_cp_a_logconfig_404_spell_keeps_the_agents_rules(void)
 {
     env e;
@@ -27069,7 +23196,7 @@ static void scenario_cp_a_logconfig_404_spell_keeps_the_agents_rules(void)
     write_lines(log, 2, "before the restart");
 
     unsigned before = it_stub_logconfig_lists(&ce.api);
-    it_stub_set_logconfigs(&ce.api, ""); /* an empty stub list returns 404 */
+    it_stub_set_logconfigs(&ce.api, "");
     bool held = true;
     for (int i = 0; i < 60 && held; i++) {
         held = metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}") == 1 &&
@@ -27107,10 +23234,6 @@ static void scenario_cp_a_logconfig_404_spell_keeps_the_agents_rules(void)
     env_done(&e);
 }
 
-/* Checks two resources, one of them broken. The broken one is skipped and its
- * reason is written to its status, the valid one compiles, and the metrics show
- * which is which. Handling failures per resource is what makes LogConfigs
- * safe. */
 #define LC_LIST_TWO                                                                                \
     "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["            \
     "{\"metadata\":{\"uid\":\"lc-good\",\"namespace\":\"prod\",\"name\":\"default\","            \
@@ -27151,7 +23274,6 @@ static void scenario_logconfig_compiles_and_writes_status(void)
     CHECK(it_wait_metric(tel, "logagent_cp_logconfig_available", 1, 8000));
     CHECK(it_wait_metric(tel, "logagent_cp_logconfig_generation", 1, 8000));
 
-    /* Both resources get their status written. Accepted is a status too. */
     bool wrote = false;
     for (int i = 0; i < 80 && !wrote; i++) {
         wrote = it_stub_logconfig_statuses(&api) >= 2;
@@ -27172,10 +23294,6 @@ static void scenario_logconfig_compiles_and_writes_status(void)
     env_done(&e);
 }
 
-/* Checks that a refused status write, for example by a role without patch on
- * logconfigs/status, is logged with the permission it needs. The status is how
- * a team learns why its resource is not active, so a control plane that cannot
- * write it must log that above debug level. */
 static void scenario_logconfig_a_status_write_refused_is_said(void)
 {
     env e;
@@ -27210,12 +23328,6 @@ static void scenario_logconfig_a_status_write_refused_is_said(void)
     env_done(&e);
 }
 
-/* Checks that SIGHUP does not kill a control plane. Both roles handle the
- * signal, but a reload reconfigures parts that a control plane never builds,
- * starting with the pipeline, which is nullptr there. If one signal killed
- * the process, a container that dies on a signal sent by hand, or by a
- * config-reloader sidecar on a schedule, would take every subscription in
- * the cluster with it. */
 static void scenario_cp_survives_sighup(void)
 {
     env e;
@@ -27242,12 +23354,10 @@ static void scenario_cp_survives_sighup(void)
     it_signal(&cp, SIGHUP);
     it_sleep_ms(400);
 
-    /* The control plane is still running and still holds the cluster's pods. */
     unsigned long long pods = 0;
     CHECK(it_metric(tel, "logagent_cp_pods", &pods));
     CHECK_U64(pods, 1);
 
-    /* It exits on SIGTERM, which does mean shut down. */
     it_signal(&cp, SIGTERM);
     int rc = it_wait(&cp, 10000);
     CHECK_U64(rc, 0);
@@ -27269,9 +23379,6 @@ static void scenario_k8s_static_pod(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
 
-    /* The apiserver reports the mirror pod's UID. The log directory below is
-     * named with the manifest hash instead: 32 hex characters and no dashes,
-     * which is what a kubelet writes for a static pod. */
     it_stub_set_pods(&api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                      "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
@@ -27308,12 +23415,9 @@ static void scenario_k8s_static_pod(void)
 
     if (expect_lines(&e, 1, 8000)) {
         it_lines l   = it_read_lines(e.out);
-        /* "component" is the last fallback in the app label list, and for a
-         * control plane pod it is the only name there is. */
         char *app = it_json_str(l.line[0], "app");
         CHECK_STR(app ? app : "", "etcd");
         free(app);
-        /* The same lookup fills the component label. */
         char *comp = it_json_str(l.line[0], "component");
         CHECK_STR(comp ? comp : "", "etcd");
         free(comp);
@@ -27327,10 +23431,6 @@ static void scenario_k8s_static_pod(void)
     env_done(&e);
 }
 
-/* Checks the release and component labels next to the application, taken from
- * the labels Kubernetes recommends for exactly this. One name cannot show that
- * a cluster runs two Prometheus instances and that this line came from the
- * alert manager of the second one. */
 static void scenario_k8s_workload_dimensions(void)
 {
     env e;
@@ -27399,15 +23499,6 @@ static void scenario_k8s_workload_dimensions(void)
     env_done(&e);
 }
 
-
-/* ------------------------------------------------- routing on content -- */
-
-/* Checks the use case this feature exists for, written as an operator would
- * write it. A high-volume sidecar sends all its logs to the cheap destination,
- * except the interesting ones, which go to both.
- *
- * "loki" and "gcp" here are two files, because the test checks the routing
- * decision, not the wire format of either sink. */
 static void scenario_route_istio_by_response_code(void)
 {
     env e;
@@ -27445,8 +23536,6 @@ static void scenario_route_istio_by_response_code(void)
                   "{\"msg\":\"bad-1\",\"response_code\":503,\"path\":\"/api\"}");
     it_append_cri(proxy, TS, "stdout", "F",
                   "{\"msg\":\"bad-2\",\"response_code\":404,\"path\":\"/missing\"}");
-    /* A proxy line with no response code at all is not a 2xx, so it counts as
-     * interesting instead of being silently dropped. */
     it_append_cri(proxy, TS, "stdout", "F", "{\"msg\":\"no-code\",\"event\":\"shutdown\"}");
     it_append_cri(app, TS, "stdout", "F", "{\"msg\":\"from-the-app\"}");
 
@@ -27457,10 +23546,8 @@ static void scenario_route_istio_by_response_code(void)
     it_lines all = it_read_lines(e.out);
     it_lines few = it_read_lines(gcp);
 
-    /* Everything reached the cheap destination. */
     CHECK_U64(all.count, 6);
 
-    /* Only the interesting records reached the expensive one. */
     CHECK_U64(few.count, 4);
     CHECK(has_message(&few, "bad-1"));
     CHECK(has_message(&few, "bad-2"));
@@ -27478,7 +23565,6 @@ static void scenario_route_istio_by_response_code(void)
     env_done(&e);
 }
 
-/* Checks the positive form of the same condition. */
 static void scenario_route_by_field_value(void)
 {
     env e;
@@ -27517,8 +23603,6 @@ static void scenario_route_by_field_value(void)
     env_done(&e);
 }
 
-/* Checks that a pod can name its own sinks. The routing table is cluster-wide,
- * but what a workload's logs are worth is known per workload. */
 static void scenario_pod_annotation_overrides_sinks(void)
 {
     env e;
@@ -27551,10 +23635,6 @@ static void scenario_pod_annotation_overrides_sinks(void)
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
-               /* The production grace period waits two seconds for a pod list
-                * before the agent reads anything. These cases have a stub that
-                * responds at once or one that never responds, so there is
-                * nothing to wait for. */
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
@@ -27573,7 +23653,6 @@ static void scenario_pod_annotation_overrides_sinks(void)
     CHECK(expect_lines(&e, 3, 8000));
     it_wait_settled(e.out, 600, 3000);
 
-    /* The route sends to both sinks, and the pod's annotation names one. */
     CHECK_U64(it_count_lines(expensive), 0);
 
     env_stop(&e);
@@ -27583,10 +23662,6 @@ static void scenario_pod_annotation_overrides_sinks(void)
     env_done(&e);
 }
 
-/* Checks that a typo in the annotation is treated as a typo, not as a request
- * to ship nowhere. A value that names only sinks that do not exist leaves the
- * routing table in charge. The agent logs this, because a workload whose logs
- * silently stop is the failure this feature exists to prevent. */
 static void scenario_pod_annotation_typo_routes_by_the_table(void)
 {
     env e;
@@ -27634,7 +23709,6 @@ static void scenario_pod_annotation_typo_routes_by_the_table(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
     write_lines(log, 3, "where the table says");
 
-    /* The records follow the table's routes instead of being dropped. */
     CHECK(expect_lines(&e, 3, 8000));
     it_wait_settled(e.out, 600, 3000);
     CHECK_U64(it_count_lines(expensive), 0);
@@ -27647,10 +23721,6 @@ static void scenario_pod_annotation_typo_routes_by_the_table(void)
     env_done(&e);
 }
 
-/* Checks that the annotation replaces the table's whole decision, including a
- * drop rule. If the agent checked the table first and let its drop win,
- * "override whatever the table decided" would be true only for rules that
- * deliver. */
 static void scenario_pod_annotation_beats_a_drop_rule(void)
 {
     env e;
@@ -27710,12 +23780,6 @@ static void scenario_pod_annotation_beats_a_drop_rule(void)
     env_done(&e);
 }
 
-/* Checks that setting enrich.sink_annotation to the empty string, the
- * documented way to turn the feature off, reaches files that are already open.
- * A reload does not refuse this setting, so it must take effect. Otherwise a
- * source that resolved an override before the reload would keep routing by it
- * for the life of the file. The reference documents that a setting is never
- * accepted and then ignored. */
 static void scenario_reload_disables_pod_annotation(void)
 {
     env e;
@@ -27766,24 +23830,17 @@ static void scenario_reload_disables_pod_annotation(void)
     it_append_cri(log, TS, "stdout", "F", "while the annotation is honoured");
     CHECK(expect_lines(&e, 1, 8000));
     it_wait_settled(e.out, 600, 3000);
-    CHECK_U64(it_count_lines(expensive), 0); /* annotated: cheap only */
+    CHECK_U64(it_count_lines(expensive), 0);
 
-    /* Turn the feature off, for a file that is already open and has already
-     * resolved its override. */
     env_config(&e, ANN_CONFIG("  sink_annotation: \"\"\n"), port, token, e.out, expensive);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
 
     it_append_cri(log, TS, "stdout", "F", "after the mechanism is off");
     CHECK(expect_lines(&e, 2, 8000));
-    /* Wait for the expensive sink itself. The two sinks flush independently, so
-     * a line in cheap does not mean that expensive has it. Waiting for a file
-     * that does not exist yet to settle returns at once with nothing. */
     CHECK(it_wait_lines(expensive, 1, 8000));
     it_wait_settled(expensive, 600, 3000);
 
-    /* The routing table sends to both sinks, and nothing overrides it any
-     * more. */
     it_lines l = it_read_lines(expensive);
     CHECK(has_message(&l, "after the mechanism is off"));
     CHECK(!has_message(&l, "while the annotation is honoured"));
@@ -27798,31 +23855,16 @@ static void scenario_reload_disables_pod_annotation(void)
     env_done(&e);
 }
 
-/* Checks that a reload that renames the sink annotation key stores the pods
- * again. When a pod has more annotations than the agent keeps, the agent keeps
- * the sink annotation before any other, and it decides what to keep when it
- * stores the pod. A reload can rename that key, so the agent stores the pods it
- * holds again. Otherwise a pod that names its sinks by the new key, which was
- * cut, would be routed as if it named none. Here that would send its records to
- * the sink that its annotation excludes. Four short annotations come before the
- * new key, and there is room for four. */
 #define KEEP_ANNOTATIONS                                                                           \
     "\"annotations\":{\"a.example/1\":\"x\",\"a.example/2\":\"x\",\"a.example/3\":\"x\","         \
     "\"a.example/4\":\"x\",\"example.com/route\":\"cheap\"}"
 
-/* Checks that the pod is stored again with the new key kept, and that the next
- * record goes where the pod's annotation sends it. Before the rename, the pod
- * names no sinks by the active key, so the first record went to both sinks. */
 static void keep_renamed_check(env *e, char *log, const char *expensive)
 {
-    /* The pod is stored again and keeps a different annotation, so the cut
-     * moved. */
     CHECK(it_wait_metric(e->port, "logagent_k8s_metadata_cut_total", 2, 8000));
 
     it_append_cri(log, TS, "stdout", "F", "after the key is renamed");
     CHECK(expect_lines(e, 2, 8000));
-    /* The agent hands a record to all its sinks at once. So once the record is
-     * in the cheap sink's file, the expensive sink's count is final. */
     unsigned long long cheap = 0, dear = 0;
     CHECK(it_metric(e->port, "logagent_sink_submitted_total{sink=\"cheap\"}", &cheap));
     CHECK(it_metric(e->port, "logagent_sink_submitted_total{sink=\"expensive\"}", &dear));
@@ -27888,7 +23930,6 @@ static void scenario_reload_keeps_a_renamed_sink_annotation(void)
                expensive);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
-    /* The agent lists again at once, not at the next resync. */
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 2, 8000));
     keep_renamed_check(&e, log, expensive);
 
@@ -27901,10 +23942,6 @@ static void scenario_reload_keeps_a_renamed_sink_annotation(void)
     env_done(&e);
 }
 
-/* Checks the same under a control plane. The control plane sends what it keeps
- * of each pod, and it keeps more than this agent does. The agent stores what it
- * receives. So a renamed key makes the agent subscribe again, and every pod is
- * sent and stored again with that key kept. */
 static void scenario_cp_reload_keeps_a_renamed_sink_annotation(void)
 {
     env e;
@@ -27970,7 +24007,6 @@ static void scenario_cp_reload_keeps_a_renamed_sink_annotation(void)
                expensive);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
-    /* The agent subscribes again at once. */
     CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 8000));
     keep_renamed_check(&e, log, expensive);
 
@@ -27984,12 +24020,6 @@ static void scenario_cp_reload_keeps_a_renamed_sink_annotation(void)
     env_done(&e);
 }
 
-/* Checks that the control plane keeps the agents' sink annotation first. An
- * agent has only the pod data that its control plane kept. So when a pod has
- * more annotations than fit, the control plane must keep the one that the
- * agents name their sinks by. It reads that key from the agents' ConfigMap, and
- * its own config file names the default. Thirty-six short annotations come
- * before the agents' key, and the control plane keeps thirty-two. */
 static void scenario_cp_keeps_the_agents_sink_annotation(void)
 {
     env e;
@@ -28024,8 +24054,6 @@ static void scenario_cp_keeps_the_agents_sink_annotation(void)
         env_done(&e);
         return;
     }
-    /* The agents' ConfigMap has arrived, and with it the key. The pod arrives
-     * after it, so whichever list stores the pod stores it by that key. */
     CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
     char   annotations[2048];
     size_t at = 0;
@@ -28040,7 +24068,6 @@ static void scenario_cp_keeps_the_agents_sink_annotation(void)
              "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}",
              annotations);
     it_stub_set_pods(&api, pods);
-    /* The pod is stored, with five annotations left out. */
     CHECK(it_wait_metric(tel, "logagent_k8s_metadata_cut_total", 5, 8000));
 
     char expensive[PATH_MAX];
@@ -28070,8 +24097,6 @@ static void scenario_cp_keeps_the_agents_sink_annotation(void)
 
     it_append_cri(log, TS, "stdout", "F", "where the pod asks");
     CHECK(expect_lines(&e, 1, 8000));
-    /* The agent hands a record to all its sinks at once, so the count is final
-     * once the record is delivered. */
     unsigned long long dear = 0;
     CHECK(it_metric(e.port, "logagent_sink_submitted_total{sink=\"expensive\"}", &dear));
     CHECK_U64(dear, 0);
@@ -28084,9 +24109,6 @@ static void scenario_cp_keeps_the_agents_sink_annotation(void)
     env_done(&e);
 }
 
-/* Checks that a pod can name no sinks at all, with the annotation "none". This
- * is how a workload opts out without anyone editing the cluster's routing
- * table. */
 static void scenario_pod_annotation_none_drops(void)
 {
     env e;
@@ -28118,10 +24140,6 @@ static void scenario_pod_annotation_none_drops(void)
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
-               /* The production grace period waits two seconds for a pod list
-                * before the agent reads anything. These cases have a stub that
-                * responds at once or one that never responds, so there is
-                * nothing to wait for. */
                "    startup_grace: 200ms\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
                "    token_file: \"%s\"\n"
@@ -28136,8 +24154,6 @@ static void scenario_pod_annotation_none_drops(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
     write_lines(log, 3, "nowhere at all");
 
-    /* No workload labels, because this configuration did not enable workload
-     * metrics. */
     CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 3,
                          8000));
     CHECK_U64(it_count_lines(e.out), 0);
@@ -28149,10 +24165,6 @@ static void scenario_pod_annotation_none_drops(void)
     env_done(&e);
 }
 
-
-/* Checks the same split as scenario_route_istio_by_response_code, with Envoy's
- * own text access log format instead of JSON. A mesh writes this format unless
- * someone reconfigures it for the log agent. */
 static void scenario_route_istio_text_access_log(void)
 {
     env e;
@@ -28192,7 +24204,6 @@ static void scenario_route_istio_text_access_log(void)
                   "\"-\" 0 5 0 0 \"-\" \"curl/8.14.1\" \"id-2\" \"logdemo:8080\" "
                   "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:1 10.244.0.26:8080 "
                   "10.244.0.27:2 - default");
-    /* Also one of the sidecar's own lines, in yet another format. */
     it_append_cri(proxy, TS, "stdout", "F",
                   "2026-08-22T13:20:12.346879Z\twarn\tads\tsomething odd");
 
@@ -28203,7 +24214,6 @@ static void scenario_route_istio_text_access_log(void)
     it_lines few = it_read_lines(gcp);
     CHECK_U64(few.count, 2);
 
-    /* The 500 went to both sinks, with the severity its status code implies. */
     bool saw_error = false, saw_warn = false;
     for (size_t i = 0; i < few.count; i++) {
         char *sev = it_json_str(few.line[i], "severity");
@@ -28213,8 +24223,8 @@ static void scenario_route_istio_text_access_log(void)
             saw_warn = true;
         free(sev);
     }
-    CHECK(saw_error); /* the 500 access log line */
-    CHECK(saw_warn);  /* the sidecar's own warn line, which has no status code */
+    CHECK(saw_error);
+    CHECK(saw_warn);
     it_free_lines(&few);
 
     env_stop(&e);
@@ -28222,10 +24232,6 @@ static void scenario_route_istio_text_access_log(void)
     env_done(&e);
 }
 
-
-/* Checks that a line still ships, whatever the parsers make of it. Every parser
- * may decline, which is what "not JSON" and "not logfmt" mean. What is left is
- * a log line, and it becomes the message. */
 static void scenario_unparseable_lines_still_ship(void)
 {
     env e;
@@ -28245,7 +24251,6 @@ static void scenario_unparseable_lines_still_ship(void)
                e.out);
     env_start_config(&e);
 
-    /* Neither JSON nor logfmt nor any other named format. */
     it_append_cri(log, TS, "stdout", "F", "a plain sentence with no structure at all");
     it_append_cri(log, TS, "stdout", "F", "{not quite json");
     it_append_cri(log, TS, "stdout", "F", "===============");
@@ -28260,9 +24265,6 @@ static void scenario_unparseable_lines_still_ship(void)
         it_free_lines(&l);
     }
 
-    /* The series is created on the first such drop, so its absence proves that
-     * there was none. Reading it and comparing it to zero would also pass if
-     * the family had been renamed. */
     unsigned long long dropped = 0;
     CHECK(!it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
 
@@ -28271,15 +24273,6 @@ static void scenario_unparseable_lines_still_ship(void)
     env_done(&e);
 }
 
-
-/* Checks two overlapping intentions in one ordered table:
- * - every sidecar in the cluster: 5xx to both destinations, everything else to
- *   the cheap one only.
- * - the ingress sidecars: everything to both, whatever the status.
- *
- * The first match wins, so the exception goes above the rule it is an exception
- * to. If the general rule came first, the specific rule would never match. That
- * is the known risk of ordered rules. */
 static void scenario_route_istio_ingress_exception(void)
 {
     env e;
@@ -28315,8 +24308,6 @@ static void scenario_route_istio_ingress_exception(void)
                e.out, gcp);
     env_start_config(&e);
 
-    /* Envoy's own text format, as a mesh writes it without reconfiguration. The
-     * checks below find each line by its path. */
 #define ACCESS(path_, code_)                                                                  \
     "[2026-08-22T13:21:06.558Z] \"GET " path_ " HTTP/1.1\" " code_ " - via_upstream - "        \
     "\"-\" 0 3 0 0 \"-\" \"curl/8.14.1\" \"id\" \"logdemo:8080\" \"10.244.0.26:8080\" "         \
@@ -28336,11 +24327,8 @@ static void scenario_route_istio_ingress_exception(void)
     it_lines all = it_read_lines(e.out);
     it_lines few = it_read_lines(gcp);
 
-    /* Everything is in Loki, 5xx included. */
     CHECK_U64(all.count, 5);
 
-    /* Cloud Logging has the mesh's 5xx and both of the gateway's lines, but not
-     * the mesh's 200 or its 404. */
     CHECK_U64(few.count, 3);
     CHECK(count_containing(&few, "/mesh-503") == 1);
     CHECK(count_containing(&few, "/gw-200") == 1);
@@ -28348,7 +24336,6 @@ static void scenario_route_istio_ingress_exception(void)
     CHECK(count_containing(&few, "/mesh-200") == 0);
     CHECK(count_containing(&few, "/mesh-404") == 0);
 
-    /* The severity that each status code implies came through with them. */
     CHECK(count_containing(&few, "\"severity\":\"ERROR\"") == 2);
 
     it_free_lines(&all);
@@ -28360,15 +24347,6 @@ static void scenario_route_istio_ingress_exception(void)
     env_done(&e);
 }
 
-
-/* Checks a container's last bytes with no newline after them.
- *
- * The newline will never come, because the file has been rotated away and the
- * writer has gone. Those bytes are still a log line and must ship. Less
- * obviously, the source must be closable with them in its buffer. If closing
- * required an empty line buffer, a file that ended in the middle of a line
- * would keep its descriptor, its inotify watch and its slot in the source table
- * for the life of the process. */
 static void scenario_rotation_without_a_final_newline(void)
 {
     env e;
@@ -28380,7 +24358,6 @@ static void scenario_rotation_without_a_final_newline(void)
     if (!expect_lines(&e, 1, 8000))
         goto out;
 
-    /* No trailing newline: a CRI record that stops halfway. */
     char partial[256];
     int  n = snprintf(partial, sizeof(partial), "%s stdout F truncated-tail", TS);
     CHECK(it_append(p, partial, (size_t)n) == 0);
@@ -28389,15 +24366,12 @@ static void scenario_rotation_without_a_final_newline(void)
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
     CHECK(rename(p, rotated) == 0);
 
-    /* The scan finds the file gone, the linger time expires, and the remaining
-     * bytes are emitted instead of held. */
     if (expect_lines(&e, 2, 15000)) {
         it_lines l = it_read_lines(e.out);
         CHECK(has_message(&l, "truncated-tail"));
         it_free_lines(&l);
     }
 
-    /* The file is really released. This is the part that leaked. */
     CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
 
 out:
@@ -28406,12 +24380,6 @@ out:
     env_done(&e);
 }
 
-/* Checks the same when the last line is longer than max_line_bytes. Its head
- * becomes a record, and the agent discards the rest as it reads it, until the
- * line's newline ends it. A file rotated away never gets that newline. So the
- * line must be finished when the file goes. Otherwise the position stays at the
- * cut, and the rotated file would seem to have those bytes pending at every
- * scan: picked up, read, released, and picked up again. */
 static void scenario_rotation_ending_inside_a_cut_line(void)
 {
     env e;
@@ -28444,14 +24412,12 @@ static void scenario_rotation_ending_inside_a_cut_line(void)
     CHECK(rename(p, rotated) == 0);
     CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
 
-    /* The file is released, and not picked up again at every scan. */
     unsigned long long found = 0, later = 0;
     CHECK(it_metric(e.port, "logagent_files_discovered_total", &found));
     it_sleep_ms(1500);
     CHECK(it_metric(e.port, "logagent_files_discovered_total", &later));
     CHECK_U64(later, found);
 
-    /* Nor after a restart, because the file has nothing pending. */
     env_stop(&e);
     env_start_config(&e);
     it_sleep_ms(1000);
@@ -28465,15 +24431,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a record whose stream labels do not fit is dropped once, and that
- * the sink keeps working.
- *
- * "The stream table is full" and "these labels are too long" must be handled
- * differently. The first clears when the batch is sent. The second never
- * clears. If loki_tick() retried both, the record would stay at the head of the
- * queue forever. The queue would fill and the tailer would stop. Because the
- * record was never acknowledged, the checkpoint would never advance, so a
- * restart would read the same line and get stuck again. */
 static void scenario_loki_label_set_too_long(void)
 {
     env e;
@@ -28490,8 +24447,6 @@ static void scenario_loki_label_set_too_long(void)
                 "  json: { enabled: true }\n");
     env_start_config(&e);
 
-    /* Four fields, each capped at 127 bytes of value in build_labels, exceed
-     * the 512-byte label limit however short the keys are. */
     char big[128];
     memset(big, 'x', sizeof(big) - 1);
     big[sizeof(big) - 1] = '\0';
@@ -28505,12 +24460,9 @@ static void scenario_loki_label_set_too_long(void)
     it_append_cri(log, TS, "stdout", "F", line);
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"after\"}");
 
-    /* The two records that can be labelled arrive. The one that cannot is
-     * counted as dropped instead of blocking the two behind it. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 1, 8000));
 
-    /* The sink still works afterwards. */
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"later\"}");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 8000));
 
@@ -28520,13 +24472,6 @@ static void scenario_loki_label_set_too_long(void)
     env_done(&e);
 }
 
-/* Checks that an exclusion that arrives while a container is logging stops the
- * file.
- *
- * A file that starts failing the filter is retired, and the read gate must
- * check why it was retired. Otherwise the agent would keep reading the file,
- * and a busy container would keep shipping as if the exclusion did not
- * exist. */
 static void scenario_filter_stops_a_live_file(void)
 {
     env e;
@@ -28564,7 +24509,6 @@ static void scenario_filter_stops_a_live_file(void)
     CHECK(it_wait_metric(e.port, "logagent_files_retired_by_filter_total", 1, 8000));
     CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
 
-    /* The container keeps logging. None of these lines may ship. */
     append_numbered(log, "excluded", 1, 4);
     it_wait_settled(e.out, 400, 3000);
 
@@ -28582,8 +24526,6 @@ out:
     env_done(&e);
 }
 
-/* One format string, used four times, because env_config() takes a printf
- * format and -Wformat=2 requires a literal at every call site. */
 #define RELOAD_CFG \
     "input:\n" \
     "  start_position: beginning\n" \
@@ -28613,19 +24555,6 @@ out:
     "  - { match: {}, sinks: [loki, out] }\n" \
     "telemetry: { log_level: %s }\n"
 
-/* Checks that components do not keep pointers into a freed configuration. A
- * reload frees the whole old configuration: the struct and the arena that holds
- * every string in it. Three long-lived components use pointers into them: the
- * watcher's pods_dir, the tailer's enrich.workload list, and the Loki sink's
- * label_fields. If one of them kept an old pointer, nothing would notice at
- * first, because freed memory still reads correctly until the allocator hands
- * it out again.
- *
- * So this test keeps tailing across two reloads with all three in use. It also
- * picks up a container that appears after the reload. Its workload has never
- * been resolved, so the tailer walks the list instead of taking the generation
- * shortcut. The test passes either way on a normal build. Under ASan it is the
- * whole test. */
 static void scenario_reload_keeps_borrowed_config_alive(void)
 {
     env e;
@@ -28663,21 +24592,15 @@ static void scenario_reload_keeps_borrowed_config_alive(void)
     if (!expect_lines(&e, 1, 8000))
         goto out;
 
-    /* Same settings with a different log level: the reload is accepted, and the
-     * old arena is freed. */
     env_config(&e, RELOAD_CFG, api_port, token, loki_port, e.out, "info");
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    /* A container that did not exist when the configuration was loaded. Its
-     * workload has never been resolved, so the tailer reads enrich.workload for
-     * it, which is the label names in the arena that was just freed. */
     char *side = it_make_container_dir(e.root, "prod", "api-0", UID_A, "sidecar", "0.log");
     it_append_cri(side, TS, "stdout", "F", "{\"msg\":\"after\",\"tier\":\"web\"}");
     if (!expect_lines(&e, 2, 10000))
         goto out2;
 
-    /* The workload resolved to the right value, not only without crashing. */
     {
         it_lines l   = it_read_lines(e.out);
         char    *app = it_json_str(l.line[1], "app");
@@ -28692,8 +24615,6 @@ static void scenario_reload_keeps_borrowed_config_alive(void)
         it_free_lines(&l);
     }
 
-    /* A second reload, so that the arena that was live at the first reload is
-     * freed too. The watcher keeps scanning pods_dir across both. */
     env_config(&e, RELOAD_CFG, api_port, token, loki_port, e.out, "warn");
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 5000));
@@ -28701,8 +24622,6 @@ static void scenario_reload_keeps_borrowed_config_alive(void)
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"later\",\"tier\":\"web\"}");
     CHECK(expect_lines(&e, 3, 10000));
 
-    /* The Loki sink built a stream label from label_fields for each of these
-     * records, which is the third borrowed pointer. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 8000));
 
 out2:
@@ -28715,16 +24634,6 @@ out:
     env_done(&e);
 }
 
-
-/* ------------------------------------------------- round-2 regressions -- */
-
-/* Checks that a line the text parser recognized is not counted as parsed JSON.
- *
- * parsed_line.matched is a single flag that both parsers set. If the JSON
- * counter read it after the text parser ran, every logfmt line, every Istio
- * line and every Envoy access log line would be counted as a JSON object. An
- * istio-proxy sidecar that writes no JSON at all would then show a steady rate
- * on the "lines lifted as JSON" panel. */
 static void scenario_text_parsed_is_not_json_parsed(void)
 {
     env e;
@@ -28751,9 +24660,6 @@ static void scenario_text_parsed_is_not_json_parsed(void)
     env_start_config(&e);
 
     it_append_cri(json_log, TS, "stdout", "F", "{\"msg\":\"a real json object\"}");
-    /* request_id comes last because time, level and msg become the timestamp,
-     * the severity and the message. Without a fourth pair, the field counter
-     * has nothing to count. */
     it_append_cri(text_log, TS, "stdout", "F",
                   "time=2026-08-21T09:00:00Z level=info msg=\"not json at all\" "
                   "request_id=abc123");
@@ -28768,12 +24674,9 @@ static void scenario_text_parsed_is_not_json_parsed(void)
     "logagent_text_parsed_total{namespace=\"prod\",pod=\"api-0\",container=\"" ctr     \
     "\",app=\"unknown\"}"
 
-    /* Each container is counted once, under the parser that read it. */
     CHECK(it_wait_metric(e.port, JSON_OF("app"), 1, 8000));
     CHECK(it_wait_metric(e.port, TEXT_OF("istio-proxy"), 1, 8000));
 
-    /* It is not counted under the other parser. A series that does not exist at
-     * all is the best result here. */
     unsigned long long v = 0;
     if (it_metric(e.port, JSON_OF("istio-proxy"), &v))
         CHECK_U64(v, 0);
@@ -28781,8 +24684,6 @@ static void scenario_text_parsed_is_not_json_parsed(void)
     if (it_metric(e.port, TEXT_OF("app"), &v))
         CHECK_U64(v, 0);
 
-    /* Fields are fields whichever parser extracted them, so that counter counts
-     * both. */
     CHECK(it_wait_metric(e.port,
                          "logagent_fields_lifted_total{namespace=\"prod\",pod=\"api-0\","
                          "container=\"istio-proxy\",app=\"unknown\"}",
@@ -28797,17 +24698,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a line whose newline has not arrived yet is not a record.
- *
- * tailer_flush() emits whatever is left in `pending` as a truncated record.
- * That is right for a file that has been rotated away, because the newline will
- * never come, and holding the bytes would keep the descriptor, the inotify
- * watch and the source for the life of the process. But watcher_flush() calls
- * it for every source at shutdown, live ones included, where the newline is
- * only late. If it emitted the bytes there, a container writing at the moment
- * SIGTERM arrived would have one log line arrive as two: the first half now and
- * the rest after the restart. If the bytes are left alone, they are read again
- * from the checkpoint. */
 static void scenario_shutdown_keeps_a_half_written_line(void)
 {
     env e;
@@ -28819,18 +24709,15 @@ static void scenario_shutdown_keeps_a_half_written_line(void)
     if (!expect_lines(&e, 1, 8000))
         goto out;
 
-    /* Half a CRI record, and the file is still live. */
     char partial[256];
     int  n = snprintf(partial, sizeof(partial), "%s stdout F second-line-first", TS);
     CHECK(it_append(p, partial, (size_t)n) == 0);
     it_wait_settled(e.out, 500, 4000);
 
-    env_stop(&e); /* graceful stop: flush, drain, write positions */
+    env_stop(&e);
 
-    /* Still one record. The half line was not emitted. */
     CHECK_U64(it_count_lines(e.out), 1);
 
-    /* The writer finishes its line while the agent is down. */
     CHECK(it_append(p, "-and-second-half\n", 17) == 0);
 
     env_start(&e, "beginning");
@@ -28838,7 +24725,6 @@ static void scenario_shutdown_keeps_a_half_written_line(void)
         it_wait_settled(e.out, 400, 4000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
-        /* The line arrives whole and once, not as two halves. */
         CHECK_U64(count_message(&l, "second-line-first-and-second-half"), 1);
         CHECK(!has_message(&l, "second-line-first"));
         it_free_lines(&l);
@@ -28850,18 +24736,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that backpressure does not inflate the counters.
- *
- * A refused entry is offered again, byte for byte, until it is accepted. If the
- * per-line counters were incremented on the way in, a sink that was full for a
- * moment would turn one log line into as many "lines read" as there were
- * retries. That number would depend on how fast the machine is, which makes it
- * the worst kind of wrong number.
- *
- * The check is an equality, not a threshold, so it does not depend on timing.
- * With one physical line per record, every line the tailer counts as read is a
- * record that the pipeline emitted. A retry that counted itself would break the
- * equality, and nothing else does. */
 static void scenario_backpressure_does_not_recount(void)
 {
     env e;
@@ -28869,8 +24743,6 @@ static void scenario_backpressure_does_not_recount(void)
 
     it_stub stub;
     int     port = next_port();
-    /* The stub reads the request and never responds, so the queue fills and
-     * stays full while the tailer is refused again and again. */
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -28895,13 +24767,6 @@ static void scenario_backpressure_does_not_recount(void)
 
     append_numbered(log, "bp", 1, 40);
 
-    /* Each append wakes the watcher, which offers the same stuck line again. A
-     * retry that counted itself would add another "line read" each time.
-     *
-     * The test writes first and waits afterwards, because the agent retries a
-     * refused source when something happens to its file, not on a timer.
-     * Waiting for refusals before giving the agent a reason to retry would wait
-     * for writes that only come later. */
     for (int i = 0; i < 60; i++) {
         char msg[64];
         snprintf(msg, sizeof(msg), "more-%d", i);
@@ -28909,8 +24774,6 @@ static void scenario_backpressure_does_not_recount(void)
         it_sleep_ms(20);
     }
 
-    /* Now the agent is stuck, and it has been refused many more times than the
-     * number of records it could have accepted. */
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"," WL "}",
                          5, 15000));
     it_sleep_ms(1000);
@@ -28921,8 +24784,6 @@ static void scenario_backpressure_does_not_recount(void)
     CHECK(lines > 0);
     CHECK_U64(lines, emitted);
 
-    /* And never more lines than were written. This is the number the panel
-     * would show wrong. */
     CHECK(lines <= 100);
 #undef WL
 
@@ -28932,24 +24793,12 @@ static void scenario_backpressure_does_not_recount(void)
     env_done(&e);
 }
 
-/* Checks many lines in one read, which is the loop the agent spends most of its
- * time in.
- *
- * process_pending() reads with a cursor and compacts the buffer once. If it
- * consumed each line from the front, buf_consume would memmove everything
- * behind it, and one 64 KiB read of short lines would do hundreds of memmoves
- * of half the chunk each. With the cursor, the offsets it passes to the
- * checkpoint are computed differently. This test checks that the arithmetic
- * still lands on the right byte: every line, once, in order, and a checkpoint
- * that resumes exactly. */
 static void scenario_one_read_many_lines(void)
 {
     env e;
     env_init(&e);
     char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
 
-    /* Written before the agent starts, so that the first reads are as full as
-     * the chunk size allows, not one line per inotify wakeup. */
     const int FIRST = 4000;
     append_numbered(p, "bulk", 1, FIRST);
 
@@ -28965,8 +24814,6 @@ static void scenario_one_read_many_lines(void)
         CHECK_U64(count_message(&l, "bulk-2000"), 1);
         CHECK_U64(count_message(&l, "bulk-4000"), 1);
 
-        /* The order is the file's order. The cursor arithmetic must keep it so
-         * that the checkpoint only moves forward. */
         char *a = it_json_str(l.line[0], "message");
         char *z = it_json_str(l.line[l.count - 1], "message");
         CHECK_STR(a ? a : "", "bulk-1");
@@ -28978,8 +24825,6 @@ static void scenario_one_read_many_lines(void)
 
     env_stop(&e);
 
-    /* The saved offset is the end of the last line, not a point inside it. The
-     * restart sends nothing twice and skips nothing. */
     append_numbered(p, "after", 1, 5);
     env_start(&e, "beginning");
     if (expect_lines(&e, (size_t)FIRST + 5, 15000)) {
@@ -28998,16 +24843,6 @@ out:
     env_done(&e);
 }
 
-/* Appends every structured metadata key of every Loki push to `keys`, one per
- * line, decoded from the compressed request body. Returns false if the body
- * cannot be decoded.
- *
- * Loki validates these keys as label names and refuses the whole push if one is
- * malformed. So a key that reaches Loki unfolded does not lose one record. It
- * blocks a batch that fails the same way for as long as it is retried. A key
- * that is already a valid label name is sent from the record's own bytes, and
- * one that is not is folded into a copy. The two paths must agree about which
- * key is which, and this function lets the tests check that. */
 static bool loki_metadata_keys(const char *body, size_t len, buf *keys)
 {
     buf plain = BUF_INIT;
@@ -29016,8 +24851,6 @@ static bool loki_metadata_keys(const char *body, size_t len, buf *keys)
         return false;
     }
 
-    /* PushRequest{streams=1} / StreamAdapter{entries=2} /
-     * EntryAdapter{structuredMetadata=3} / LabelPairAdapter{name=1}. */
     pb_reader top;
     pb_read_init(&top, plain.p, plain.len);
     pb_field f;
@@ -29063,8 +24896,6 @@ bad:
     return false;
 }
 
-/* Returns true if `keys`, newline-separated as loki_metadata_keys writes them,
- * has `want` as a whole line. */
 static bool has_key(const buf *keys, const char *want)
 {
     size_t wl = strlen(want);
@@ -29079,9 +24910,6 @@ static bool has_key(const buf *keys, const char *want)
     return false;
 }
 
-/* Appends the label set of every stream in a Loki push to `labels`, one per
- * line, decoded from the request body: PushRequest{streams=1} /
- * StreamAdapter{labels=1}. Returns false if the body cannot be decoded. */
 static bool loki_stream_labels(const char *body, size_t len, buf *labels)
 {
     buf plain = BUF_INIT;
@@ -29113,8 +24941,6 @@ static bool loki_stream_labels(const char *body, size_t len, buf *labels)
     return ok;
 }
 
-/* Writes every entry of a push to `out` as "labels<TAB>line<NEWLINE>",
- * NUL-terminated. Returns false if the body cannot be decoded. */
 static bool loki_lines_by_stream(const char *body, size_t len, buf *out)
 {
     buf plain = BUF_INIT;
@@ -29160,11 +24986,6 @@ static bool loki_lines_by_stream(const char *body, size_t len, buf *out)
     return ok;
 }
 
-/* Checks one stream much larger than the piece the sink encodes a stream in
- * (LOKI_PIECE, 16 KB). It goes as several StreamAdapters with the same labels,
- * in one push, with every entry in the order it was written. The sink writes
- * the push into the compressor as it encodes it, and never holds a whole
- * stream. */
 static void scenario_loki_a_large_stream_goes_in_pieces(void)
 {
     env e;
@@ -29236,15 +25057,8 @@ static void scenario_loki_a_large_stream_goes_in_pieces(void)
     env_done(&e);
 }
 
-/* One day before TS: lines that an earlier instance of a container wrote before
- * its node went down. */
 #define TS_EARLIER "2026-08-20T09:00:00.000000000Z"
 
-/* Decodes every body a Loki stub kept, in the order it received them. Counts
- * the lines that contain `old` in *olds and those that contain `fresh` in
- * *news. Returns how many `old` lines came after the first `fresh` one. Loki
- * refuses each of those as too old once the two are further apart than its
- * out-of-order window. */
 static unsigned loki_old_after_new(const it_stub *stub, const char *old, const char *fresh,
                                    unsigned *olds, unsigned *news)
 {
@@ -29258,7 +25072,6 @@ static unsigned loki_old_after_new(const it_stub *stub, const char *old, const c
             break;
         buf by = BUF_INIT;
         CHECK(loki_lines_by_stream(body, len, &by));
-        /* "labels<TAB>line<NEWLINE>", one per entry. */
         for (const char *at = by.p; at && *at;) {
             const char *tab = strchr(at, '\t');
             const char *nl  = tab ? strchr(tab, '\n') : nullptr;
@@ -29280,9 +25093,6 @@ static unsigned loki_old_after_new(const it_stub *stub, const char *old, const c
     return late;
 }
 
-/* Returns the path of the container's next instance's file: 1.log next to
- * `first`, which is 0.log. These are the names the kubelet gives them. The
- * caller frees the result. */
 static char *next_instance(const char *first)
 {
     size_t len = strlen(first);
@@ -29294,21 +25104,6 @@ static char *next_instance(const char *first)
     return next;
 }
 
-/* Checks that a container's earlier instance is delivered before its next one.
- * The next instance writes its own file, 1.log next to 0.log, and both go to
- * one Loki stream. The lines the earlier instance still had pending when the
- * agent last stopped, for example because the node was down, are older than
- * anything in the new file by however long that lasted. Loki permanently
- * refuses an entry that is further behind the newest entry of its stream than
- * its out-of-order window. If both files were read side by side, the backlog
- * would arrive after the new instance's first lines, and Loki would refuse
- * every line of it. So a container's files are sent in the order they were
- * written. The earlier one is read to its end and delivered before the next one
- * is read at all.
- *
- * The earlier file ends in a partial batch. A file waiting for that batch is a
- * stop like a full queue. The sinks are notified, and the batch is sent at once
- * instead of after its batch_timeout. */
 static void scenario_loki_a_containers_earlier_instance_goes_first(void)
 {
     env e;
@@ -29325,9 +25120,6 @@ static void scenario_loki_a_containers_earlier_instance_goes_first(void)
     write_lines_stamped(before, TS_EARLIER, OLD, "old: written by the instance before");
     write_lines_stamped(after, TS, NEW, "new: written by the instance after");
 
-    /* A small read size, so that the two files are read in many slices. Read
-     * side by side, they would interleave whichever one the directory lists
-     * first. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -29358,16 +25150,6 @@ static void scenario_loki_a_containers_earlier_instance_goes_first(void)
     env_done(&e);
 }
 
-/* Checks the same with four batches in flight and a destination that is slow to
- * respond to the first of them. Reading in order is not enough when the
- * responses can come out of order. The next file waits until the earlier file's
- * last record is acknowledged, not only read.
- *
- * The in-flight ring is sized to hold the whole earlier file, so that the file
- * is read to its end while its first batch is still in flight. The ring the
- * sinks would size holds less, and a full ring stops reading behind that batch.
- * That would keep the order here whether the agent waits for the records or
- * only for the reading. */
 static void scenario_loki_an_earlier_instance_is_delivered_before_the_next_is_read(void)
 {
     env e;
@@ -29420,11 +25202,6 @@ static void scenario_loki_an_earlier_instance_is_delivered_before_the_next_is_re
     env_done(&e);
 }
 
-/* Checks a field that is a label, in a file where most lines do not have it. A
- * line goes to the stream of the line before it only while neither line has the
- * field. A line that has it goes to the stream its value names, the next line
- * without it goes back, and two values are two streams, even with a run of
- * plain lines between them. */
 static void scenario_loki_a_label_field_among_lines_that_have_none(void)
 {
     env e;
@@ -29445,7 +25222,6 @@ static void scenario_loki_a_label_field_among_lines_that_have_none(void)
         "{\"msg\":\"plain four\"}",         "{\"msg\":\"nobody\",\"who\":null}",
         "{\"msg\":\"plain five\"}",
     };
-    /* Written in one write, so that they are one read and one push. */
     static char all[4096];
     size_t      alen = 0;
     for (size_t i = 0; i < _Countof(lines); i++)
@@ -29469,7 +25245,6 @@ static void scenario_loki_a_label_field_among_lines_that_have_none(void)
         { nullptr, "plain four" }, { nullptr, "nobody" },    { nullptr, "plain five" },
     };
     for (size_t i = 0; i < _Countof(want) && by.p; i++) {
-        /* The entry's line, and the labels of the stream it is in. */
         char needle[64];
         snprintf(needle, sizeof(needle), "\t%s\n", want[i].line);
         const char *at = strstr(by.p, needle);
@@ -29496,13 +25271,6 @@ static void scenario_loki_a_label_field_among_lines_that_have_none(void)
     env_done(&e);
 }
 
-/* Checks a label value that contains U+FFFD. It is valid UTF-8, but the parser
- * Loki uses for stream labels still refuses it. It decodes one rune at a time
- * and treats that rune as a decoding failure wherever it finds it. That means a
- * 400 for the push and a dropped batch because of one value. The JSON parser
- * writes exactly that rune for a lone surrogate, such as a string cut in the
- * middle of an emoji. So the sink folds it to '_', together with bytes that do
- * not decode at all. */
 static void scenario_loki_label_value_with_a_replacement_character(void)
 {
     env e;
@@ -29535,11 +25303,6 @@ static void scenario_loki_label_value_with_a_replacement_character(void)
     env_done(&e);
 }
 
-/* Checks that the cluster name and the static labels are part of every stream a
- * Loki sink sends, whichever container the record is from. They distinguish the
- * records of two clusters that share one Loki. A value is sent like any label
- * value, with its quotes escaped. They are only labels, and none of them is
- * repeated in an entry's metadata. */
 static void scenario_loki_carries_the_cluster_and_static_labels(void)
 {
     env e;
@@ -29556,7 +25319,6 @@ static void scenario_loki_carries_the_cluster_and_static_labels(void)
                 "    static_labels: { env: live, site: \"a \\\"b\\\"\" }\n");
     env_start_config(&e);
 
-    /* One container and then the other, each in its own push. */
 #define FIXED "{cluster=\"prod-eu\",env=\"live\",site=\"a \\\"b\\\"\","
     char   body[65536];
     size_t blen   = 0;
@@ -29591,13 +25353,6 @@ static void scenario_loki_carries_the_cluster_and_static_labels(void)
     env_done(&e);
 }
 
-/* Checks that Loki is never sent a name without a letter or a digit. Such a
- * name is valid in the label alphabet, as "_" is, but Loki refuses the whole
- * push that contains one with a 500, every time it is sent. Every file on the
- * node would then stay unread behind one line. A JSON member called "_" is such
- * a name. So is a key of punctuation, which folds to underscores, and a key
- * that is a single digit, which may not start a name. The record arrives with
- * those of its names that are valid. */
 static void scenario_loki_is_sent_no_name_without_a_letter_or_digit(void)
 {
     env e;
@@ -29628,7 +25383,6 @@ static void scenario_loki_is_sent_no_name_without_a_letter_or_digit(void)
     CHECK(has_key(&keys, "_9"));
     CHECK(!has_key(&keys, "_"));
     CHECK(!has_key(&keys, "__"));
-    /* And no name made only of underscores, whatever it was folded from. */
     int bare = 0;
     for (size_t i = 0; i < keys.len;) {
         size_t j = i;
@@ -29647,12 +25401,6 @@ static void scenario_loki_is_sent_no_name_without_a_letter_or_digit(void)
     env_done(&e);
 }
 
-/* Checks that a push Loki calls invalid is not retried forever. Loki responds
- * to such a push with a 500 and an error sentence, and would respond the same
- * way every time. If the agent treated it as an outage, it would keep the push,
- * and everything read after it would wait behind it. Instead the agent drops it
- * as refused and logs Loki's sentence, which otherwise appears only in Loki's
- * own log. Lines written afterwards arrive. */
 static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
 {
     env e;
@@ -29685,10 +25433,6 @@ static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
     env_done(&e);
 }
 
-/* Checks that the log for a failed attempt includes the server's response text,
- * not only its status. "HTTP 500" is an outage, but "HTTP 500: <a sentence>"
- * may be a request that will never be accepted, and only the sentence
- * distinguishes them. */
 static void scenario_loki_a_failed_attempt_says_what_the_server_said(void)
 {
     env e;
@@ -29730,12 +25474,6 @@ static void scenario_loki_structured_metadata_keys(void)
     loki_config(&e, port, "");
     env_start_config(&e);
 
-    /* One line with every shape a parsed key can have: already a valid label
-     * name, punctuation in the middle, a leading digit (valid elsewhere in a
-     * name but not at the start), and the two lengths on either side of the
-     * folding buffer: 127 bytes fits whole and 128 loses its last byte. "level"
-     * and "msg" are left out on purpose, because they become the severity and
-     * the message and never become metadata. */
     char k127[128], k128[129];
     memset(k127, 'k', 127);
     k127[127] = '\0';
@@ -29762,21 +25500,14 @@ static void scenario_loki_structured_metadata_keys(void)
     buf keys = BUF_INIT;
     CHECK(loki_metadata_keys(body, blen, &keys));
 
-    /* Unchanged, so they are written directly from the record's own bytes. */
     CHECK(has_key(&keys, "response_code"));
-    CHECK(has_key(&keys, "severity")); /* the agent's own key, never folded */
+    CHECK(has_key(&keys, "severity"));
 
-    /* Folded: the hyphen and the space become underscores. A leading digit does
-     * too, because a label name may not start with one. */
     CHECK(has_key(&keys, "resp_code"));
     CHECK(has_key(&keys, "_lives"));
     CHECK(has_key(&keys, "a_b"));
     CHECK(!has_key(&keys, "resp-code"));
     CHECK(!has_key(&keys, "9lives"));
-    /* After the first byte, a name of eight bytes or more is checked one 8-byte
-     * word at a time, and the last word overlaps the one before it. A byte to
-     * fold at either end of a word, or only in the last word, is found, and so
-     * is one in a remainder shorter than a word. */
     CHECK(has_key(&keys, "abcd_"));
     CHECK(has_key(&keys, "user_name_x"));
     CHECK(has_key(&keys, "q234567890123456_"));
@@ -29785,15 +25516,8 @@ static void scenario_loki_structured_metadata_keys(void)
     CHECK(!has_key(&keys, "abcd-"));
     CHECK(!has_key(&keys, "user.name.x"));
 
-    /* A null value is left out instead of sent as the text "null". Structured
-     * metadata is a string map, so "null" there would be a real value that can
-     * be queried. For the same reason, this sink leaves an unknown label out
-     * instead of sending it empty. */
     CHECK(!has_key(&keys, "absent"));
 
-    /* 127 bytes is the longest key that is kept whole. A 128-byte key comes out
-     * one byte shorter. Every one of its bytes is valid, so only its length
-     * sends it through the folding path. */
     char want128[128];
     memset(want128, 'j', 127);
     want128[127] = '\0';
@@ -29801,7 +25525,6 @@ static void scenario_loki_structured_metadata_keys(void)
     CHECK(has_key(&keys, want128));
     CHECK(!has_key(&keys, k128));
 
-    /* Nothing malformed got through: every key is a valid label name. */
     for (size_t i = 0; i < keys.len; i++) {
         char c = keys.p[i];
         if (c == '\n')
@@ -29818,13 +25541,6 @@ static void scenario_loki_structured_metadata_keys(void)
     env_done(&e);
 }
 
-/* Checks that a record whose configured labels all resolve to nothing is
- * dropped, not pushed as the stream "{}".
- *
- * Loki refuses an empty label set with a 4xx. The sink treats a 4xx as
- * permanent and drops the whole batch, including every correctly labelled
- * record in it. One record that cannot be labelled should cost one record.
- * Here the sink indexes only `app`, and the agent has no application name. */
 static void scenario_loki_unlabellable_record(void)
 {
     env e;
@@ -29851,7 +25567,6 @@ static void scenario_loki_unlabellable_record(void)
 
     write_lines(log, 3, "nobody knows what app this is");
 
-    /* Each record is counted and dropped on its own. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 10000));
     CHECK(it_wait_metric(e.port,
                          "logagent_sink_dropped_total{sink=\"loki\",reason=\"labels_too_long\"}", 3,
@@ -29861,14 +25576,10 @@ static void scenario_loki_unlabellable_record(void)
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
     CHECK_U64(sent, 0);
 
-    /* The sink is not stuck. None of these records stayed at the head of the
-     * queue waiting for a stream slot that would never become free. */
     unsigned long long depth = 1;
     CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"loki\"}", &depth));
     CHECK_U64(depth, 0);
 
-    /* Nothing was posted at all. An empty label set never reached the server,
-     * so the server never refused it. */
     CHECK_U64(it_stub_requests(&stub), 0);
 
     env_stop(&e);
@@ -29877,12 +25588,6 @@ static void scenario_loki_unlabellable_record(void)
     env_done(&e);
 }
 
-/* Checks that the sink closes a batch before a push reaches Loki's gRPC message
- * limit, 4 MiB by default. Loki refuses a larger push on every attempt, and a
- * batch is never split on retry. So the sink stops adding records before a push
- * could reach that size, whatever batch_bytes is set to. Five megabytes of
- * records under an eight-megabyte batch_bytes go as several pushes, not as one
- * that would never be accepted. */
 static void scenario_loki_batch_closes_at_the_push_ceiling(void)
 {
     env e;
@@ -29893,10 +25598,6 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* The per-file ring is raised above the record count, so that only the
-     * ceiling can split the batch. At its default of 256, the tailer would stop
-     * at 256 unacknowledged records, and the pushes would have that size
-     * whatever the sink did. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -29913,8 +25614,6 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
                port);
     env_start_config(&e);
 
-    /* Twelve hundred lines of 4 KB: under batch_bytes, under batch_entries, and
-     * more than one push may carry. */
     static char line[4096];
     memset(line, 'x', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
@@ -29926,9 +25625,6 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
-    /* Three pushes: the ceiling closed two of them, and the timeout closed the
-     * last. Without the ceiling, there would be one push of everything, or two
-     * if the timeout happened to fire during the read. */
     CHECK(it_stub_requests(&stub) >= 3);
 
     env_stop(&e);
@@ -29937,10 +25633,6 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
     env_done(&e);
 }
 
-/* Checks that the ceiling follows Loki's own limit, which is configurable in
- * Loki too. With the ceiling raised to match a Loki that accepts larger
- * messages, the same records go as the one push that batch_bytes and
- * batch_entries would make of them. */
 static void scenario_loki_push_ceiling_is_configurable(void)
 {
     env e;
@@ -29968,8 +25660,6 @@ static void scenario_loki_push_ceiling_is_configurable(void)
                port);
     env_start_config(&e);
 
-    /* The same 1200 lines of 4 KB that the default ceiling splits into three
-     * pushes. */
     static char line[4096];
     memset(line, 'x', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
@@ -29984,10 +25674,6 @@ static void scenario_loki_push_ceiling_is_configurable(void)
     env_done(&e);
 }
 
-/* Checks that the sink reads the limit from Loki's refusal of a push that is
- * over its message limit. The sink lowers the ceiling to that limit, splits the
- * current batch into pushes that fit, and every record arrives. The configured
- * ceiling is where the sink starts, not a fixed value. */
 static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
 {
     env e;
@@ -29996,8 +25682,6 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     it_stub stub;
     int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
-    /* This Loki accepts 1.5 MB. The push the agent is about to send is three
-     * times that. */
     it_stub_max_body(&stub, 1536 * 1024, 500);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -30029,12 +25713,9 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     CHECK_U64(dropped, 0);
     CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
     CHECK_U64(ceiling, 1179648);
-    /* The configured value stays as it was, so that a dashboard can show the
-     * gap without knowing the number. */
     unsigned long long configured = 0;
     CHECK(it_metric(e.port, "logagent_loki_configured_push_bytes{sink=\"loki\"}", &configured));
     CHECK_U64(configured, 8388608);
-    /* One refusal, then at least four pushes under the new ceiling. */
     CHECK(it_stub_requests(&stub) >= 5);
     unsigned long long split = 0;
     CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}", &split));
@@ -30046,10 +25727,6 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     env_done(&e);
 }
 
-/* Checks that a 413 halves the ceiling. A 413 means that a push was too large,
- * but it does not give the allowed size. So the ceiling halves, starting from
- * the push's own size, until a push fits. There are two refusals here, and
- * still nothing is lost. */
 static void scenario_loki_halves_a_push_a_413_does_not_size(void)
 {
     env e;
@@ -30088,7 +25765,6 @@ static void scenario_loki_halves_a_push_a_413_does_not_size(void)
     CHECK_U64(dropped, 0);
     CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
     CHECK(ceiling < 1536 * 1024);
-    /* Two refusals, at 4 MB and then at 2 MB, and then the pushes that fit. */
     CHECK(it_stub_requests(&stub) >= 6);
     unsigned long long split = 0;
     CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}", &split));
@@ -30101,11 +25777,6 @@ static void scenario_loki_halves_a_push_a_413_does_not_size(void)
     env_done(&e);
 }
 
-/* Checks that the ceiling climbs back after a proxy stops sending 413s. The
- * ceiling that the 413 lowered doubles every few seconds of accepted pushes,
- * until it is back at the configured value. If it stayed where the refusals put
- * it, every record larger than that would be dropped without ever being
- * tried. */
 static void scenario_loki_ceiling_climbs_back_after_a_413(void)
 {
     env e;
@@ -30141,8 +25812,6 @@ static void scenario_loki_ceiling_climbs_back_after_a_413(void)
     CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
     CHECK(ceiling < 1536 * 1024);
 
-    /* The proxy is fixed. Pushes keep being accepted, and the ceiling is back
-     * at the configured value within a few steps. */
     it_stub_max_body(&stub, 64u << 20, 413);
     unsigned long long sent = 0;
     for (int i = 0; i < 40 && ceiling < (8u << 20); i++) {
@@ -30164,11 +25833,6 @@ static void scenario_loki_ceiling_climbs_back_after_a_413(void)
     env_done(&e);
 }
 
-/* Checks that a response whose headers are longer than the agent reads is still
- * a response, because its status line has arrived. If the agent treated it as
- * no response, it would send the same push again for as long as the server
- * responded that way: a push the server accepted, again and again, and a push
- * it refused, forever. */
 static void scenario_loki_an_answer_with_headers_too_long(void)
 {
     env e;
@@ -30201,14 +25865,6 @@ static void scenario_loki_an_answer_with_headers_too_long(void)
     env_done(&e);
 }
 
-/* Checks that the rest of a rotated file's lines are not delayed by
- * batch_timeout. A file is not read while the file its container wrote before
- * it has lines that a sink has not confirmed, and the agent triggers the sinks
- * to send what they hold of the earlier file. A sink sends one push per
- * trigger, and here it holds more than one push carries: 97 lines against a 64
- * KB push. The sink also sends what the first pushes leave behind, so that the
- * rest does not wait out batch_timeout (a minute here) while the new file waits
- * behind it. */
 static void scenario_loki_what_a_push_left_of_a_rotated_file_does_not_wait(void)
 {
     env e;
@@ -30236,21 +25892,15 @@ static void scenario_loki_what_a_push_left_of_a_rotated_file_does_not_wait(void)
                port);
     env_start_config(&e);
 
-    /* Ninety-seven lines at once, then a rotation. The agent reads them in one
-     * pass through the descriptor it holds, and reads the new file after
-     * them. */
     write_lines_at_once(log, 97, "before the rotation");
     CHECK(rename(log, rotated) == 0);
     write_lines_at_once(log, 5, "after it");
 
-    /* All of the rotated file arrives long before the minute is over, and the
-     * new file is read after it. Its five lines are a batch of their own that
-     * nothing waits for, so they are sent when the agent stops. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 97, 20000));
     CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 102, 20000));
     unsigned long long requests = 0;
     CHECK(it_metric(e.port, "logagent_sink_requests_total{sink=\"loki\"}", &requests));
-    CHECK(requests >= 2); /* else one 64 KB push held all the lines */
+    CHECK(requests >= 2);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -30258,10 +25908,6 @@ static void scenario_loki_what_a_push_left_of_a_rotated_file_does_not_wait(void)
     env_done(&e);
 }
 
-/* Checks that a record larger than max_push_bytes goes in a push of its own.
- * The setting is where the ceiling starts. A low value means smaller pushes and
- * nothing more. Loki decides whether to refuse a record over it, and this Loki
- * accepts 100 KB. */
 static void scenario_loki_sends_a_record_past_the_setting_alone(void)
 {
     env e;
@@ -30275,7 +25921,6 @@ static void scenario_loki_sends_a_record_past_the_setting_alone(void)
     loki_config(&e, port, "    max_push_bytes: 64KB\n");
     env_start_config(&e);
 
-    /* Random bytes, so that the record stays as large after compression. */
     enum { BIG = 100000 };
     char *big = malloc(BIG);
     CHECK(big != nullptr);
@@ -30303,9 +25948,6 @@ static void scenario_loki_sends_a_record_past_the_setting_alone(void)
     env_done(&e);
 }
 
-/* Checks that a record that Loki will not accept even on its own is dropped and
- * counted, instead of blocking everything behind it. Splitting the batch cannot
- * help this one record. */
 static void scenario_loki_drops_a_record_too_large_alone(void)
 {
     env e;
@@ -30330,8 +25972,6 @@ static void scenario_loki_drops_a_record_too_large_alone(void)
                port);
     env_start_config(&e);
 
-    /* Sixty kilobytes that no push under 8 KiB can carry, then three lines that
-     * any push can carry. */
     write_noisy_lines(log, 1, 60000);
     write_lines(log, 3, "small enough");
 
@@ -30351,10 +25991,6 @@ static void scenario_loki_drops_a_record_too_large_alone(void)
     env_done(&e);
 }
 
-/* Checks that a batch refused with a 401 is kept, not dropped. Loki itself has
- * no credentials to refuse. A 401 means a missing tenant header, or a proxy in
- * front of Loki that refuses the request. Both are fixed by a configuration
- * change, and the records must still be there after that. */
 static void scenario_loki_holds_a_401(void)
 {
     env e;
@@ -30399,10 +26035,6 @@ static void scenario_loki_holds_a_401(void)
     env_done(&e);
 }
 
-/* Checks that a redirect is treated as a problem with the url, not with the
- * batch. The batch is kept as in an outage, and the log names the address the
- * server redirected to. That address is what the url in the configuration
- * should be, and it is all an operator needs to know. */
 static void scenario_loki_holds_a_redirect(void)
 {
     env e;
@@ -30446,12 +26078,6 @@ static void scenario_loki_holds_a_redirect(void)
     env_done(&e);
 }
 
-/* Checks that output that cannot be written is not reported as delivered.
- *
- * fwrite only fills stdio's buffer. fflush does the actual write, so the sink
- * must check its result, or a full disk or a closed pipe would count every
- * record as sent. /dev/full reproduces this on demand. It accepts the open and
- * the bytes, and fails every flush with ENOSPC. */
 static void scenario_stdout_sink_flush_failure(void)
 {
     env e;
@@ -30469,8 +26095,6 @@ static void scenario_stdout_sink_flush_failure(void)
 
     write_lines(log, 5, "this is never going to land");
 
-    /* The records are counted as dropped, and the "sent" count is taken back so
-     * that it does not claim the opposite. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"out\"}", 5, 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"out\",reason=\"unwritable\"}", 5,
                          5000));
@@ -30483,9 +26107,6 @@ static void scenario_stdout_sink_flush_failure(void)
     CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"out\"}", &errors));
     CHECK(errors > 0);
 
-    /* The records are still released, so that the file is not stuck behind an
-     * output that will not recover. Reading continues to the end of the
-     * file. */
     CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 5, 8000));
     unsigned long long depth = 1;
     CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"out\"}", &depth));
@@ -30496,15 +26117,6 @@ static void scenario_stdout_sink_flush_failure(void)
     env_done(&e);
 }
 
-/* Checks that turning multiline off in a reload flushes the open group.
- *
- * Every other way out of the join path flushes the group first. If a reload
- * that turns the rule off did not, the next line would be sent alone and the
- * lines already in `joined` would be lost. That next line has a higher offset,
- * and the checkpoint only refuses to move backwards, so the checkpoint would
- * then move past lines that were never sent. Only a file in the middle of a
- * stack trace at the time of the reload would lose lines, and without any
- * sign. */
 static void scenario_reload_off_flushes_an_open_group(void)
 {
     env e;
@@ -30527,27 +26139,22 @@ static void scenario_reload_off_flushes_an_open_group(void)
     env_config(&e, ML_CFG, "indented", e.out);
     env_start_config(&e);
 
-    /* Opens a group. The first line starts it and the indented lines join it.
-     * With a 30s flush timeout, nothing closes it by itself. */
     it_append_cri(log, TS, "stdout", "F", "event one");
     it_append_cri(log, TS, "stdout", "F", "  detail a");
     it_append_cri(log, TS, "stdout", "F", "  detail b");
     it_wait_settled(e.out, 600, 4000);
-    CHECK_U64(it_count_lines(e.out), 0); /* the group is still being joined */
+    CHECK_U64(it_count_lines(e.out), 0);
 
-    /* The reload turns joining off while that group is open. */
     env_config(&e, ML_CFG, "none", e.out);
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
 
-    /* This line is the first one that reaches the now inactive rule. */
     it_append_cri(log, TS, "stdout", "F", "event two");
 
     if (expect_lines(&e, 2, 10000)) {
         it_wait_settled(e.out, 500, 4000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
-        /* The group is sent whole instead of being lost. */
         char *first = it_json_str(l.line[0], "message");
         CHECK(first && strstr(first, "event one") != nullptr);
         CHECK(first && strstr(first, "detail a") != nullptr);
@@ -30563,23 +26170,6 @@ static void scenario_reload_off_flushes_an_open_group(void)
     env_done(&e);
 }
 
-
-/* --------------------------------------------- Cloud Logging over gRPC -- */
-
-
-/* The same sink and the same entries over the other transport.
- *
- * The REST scenarios above check the JSON text that the stub captured. These
- * check the protobuf it captured, with the reader that the sink itself uses
- * for Google's error details. The helpers below are small on purpose. A field
- * number and a wire type are all a check needs, and anything more would be a
- * second decoder to maintain.
- */
-
-/* Finds the first field with this number at the top level of a message. If
- * there is none, `out` is set to an empty field instead of being left with
- * stack garbage. A scenario whose CHECK on the result has just failed still
- * reads `out`, and must then read nothing. */
 static bool pb_first(const void *data, size_t len, uint32_t field, pb_field *out)
 {
     pb_reader r;
@@ -30598,8 +26188,6 @@ static bool pb_first(const void *data, size_t len, uint32_t field, pb_field *out
 }
 
 #if LOGAGENT_HAVE_H2
-/* Finds the entry of a map<string, X> with this key. `out` is set to the value
- * field. */
 static bool pb_map_find(const void *data, size_t len, uint32_t field, const char *key,
                         pb_field *out)
 {
@@ -30621,8 +26209,6 @@ static bool pb_map_find(const void *data, size_t len, uint32_t field, const char
             *out = v;
             return true;
         }
-        /* proto3 leaves out a map value that equals the type's default, so an
-         * absent value is an empty one. */
         memset(out, 0, sizeof(*out));
         out->wire = PB_WIRE_LEN;
         out->data = "";
@@ -30639,9 +26225,6 @@ static bool pb_str_is(const pb_field *f, const char *want)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Compares bit for bit, on purpose. Every value compared here is exactly
- * representable as a double. A tolerance would hide the failure this looks for:
- * a number that arrived with the wrong wire type, or not at all. */
 static bool pb_double_is(const pb_field *f, double want)
 {
     double got = 0;
@@ -30650,9 +26233,6 @@ static bool pb_double_is(const pb_field *f, double want)
 }
 #endif
 
-/* The request the stub captured last. Requests are up to nine megabytes in
- * production. The buffer is static because a scenario's stack is too small for
- * it. */
 static char  g_pb_body[512 * 1024];
 static size_t g_pb_len;
 
@@ -30663,7 +26243,6 @@ static bool grpc_last_request(const it_stub *api)
     return g_pb_len > 0;
 }
 
-/* Finds entry `n` of the captured WriteLogEntriesRequest. */
 static bool grpc_entry(unsigned n, pb_field *out)
 {
     pb_reader r;
@@ -30684,12 +26263,6 @@ static bool grpc_entry(unsigned n, pb_field *out)
     return false;
 }
 
-/* These read an entry's field as the API stores it. The request has a log name,
- * a resource and labels next to its entries. An entry that has no value of its
- * own gets the request's value, label by label. These functions read an entry
- * the way the server does, so that a scenario checks the entry's value and not
- * where the sink wrote it. The scenarios that care about where it is written
- * read the fields themselves. */
 static bool grpc_entry_log_name(const pb_field *entry, pb_field *out)
 {
     return pb_first(entry->data, entry->len, 12, out) || pb_first(g_pb_body, g_pb_len, 1, out);
@@ -30707,7 +26280,7 @@ static bool grpc_entry_label(const pb_field *entry, const char *key, pb_field *o
 }
 
 typedef struct {
-    gcp_stubs g;   /* only .meta is used, the API stub speaks gRPC */
+    gcp_stubs g;
     it_stub   api;
     char      api_dir[512];
     int       api_port;
@@ -30758,26 +26331,13 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
     grpc_gcp_config_batch(e, gg, "    batch_timeout: 100ms\n", extra);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
 static const char FORTY_TOO_LARGE[] =
     "a line that is one of forty in a request something calls too large";
 
-/* Checks that a request that a proxy refuses as too large is split. The entries
- * are not at fault, because an egress proxy may allow one megabyte in front of
- * an API that allows ten. The agent sends the same entries again in requests of
- * half the size, and halves again, until all of them are accepted over either
- * transport. It remembers the size, so that the next batch is not refused
- * again. Without this, REST dropped the batch as refused, and gRPC read the
- * proxy's 413 as UNKNOWN and sent the same request for as long as the agent
- * ran, so nothing after it was sent. */
 static void gcp_halves_a_request_called_too_large(env *e, it_stub *api, unsigned long long limit)
 {
-    /* Forty entries are about 7.7 KB of JSON and 5 KB of protobuf, about 125
-     * bytes per entry. Each limit is far from the sizes the halving goes
-     * through (twenty entries refused, ten accepted), so that every run sees
-     * exactly two refusals. The digits of an insertId, an inode or an offset
-     * change an entry's size by a few bytes. */
     it_stub_max_body(api, limit, 413);
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
@@ -30792,10 +26352,6 @@ static void gcp_halves_a_request_called_too_large(env *e, it_stub *api, unsigned
     CHECK(it_metric(e->port, "logagent_sink_requests_split_total{sink=\"gcp\"}", &split));
     CHECK_U64(split, refusals);
 
-    /* The next forty go in requests that fit. If the agent forgot the size, it
-     * would need as many refusals as the first forty did. Because it remembers,
-     * there are none, or one on a runner slow enough that the ceiling has
-     * started to rise again (see the next scenario). */
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
     CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 80, 20000));
     CHECK(lines_saying(e, "refused as too large") <= refusals + 1);
@@ -30805,9 +26361,6 @@ static void gcp_halves_a_request_called_too_large(env *e, it_stub *api, unsigned
     free(log);
 }
 
-/* Checks that an entry refused as too large when sent alone is too large
- * itself. It is dropped and counted as too large, and the entries around it are
- * written. */
 static void gcp_drops_an_entry_too_large_alone(env *e, it_stub *api)
 {
     it_stub_max_body(api, 2500, 413);
@@ -30833,11 +26386,6 @@ static void gcp_drops_an_entry_too_large_alone(env *e, it_stub *api)
     free(log);
 }
 
-/* Checks that a 413 response that is cut short is still a 413, and the request
- * is sent again in halves. If the agent treated it as no response, it would
- * send the same request again forever. The stub cuts every response short,
- * including the 200s that accept the halves, and the halves are still written
- * only once. */
 static void scenario_gcp_halves_a_request_cut_short(void)
 {
     env e;
@@ -30902,12 +26450,6 @@ static void scenario_grpc_gcp_drops_an_entry_too_large_alone(void)
 }
 #endif
 
-/* Checks that after a proxy stops sending 413s, the ceiling it lowered rises
- * again. It doubles every few seconds of accepted requests until it is back
- * where it started. Without this, every batch after a short burst of refusals
- * would go in requests of a few records for the life of the process. `api`
- * stands in for the proxy and accepts `limit` bytes. The agent must be
- * configured with one sink named `sink` and not yet started. */
 static void ceiling_climbs_back_after_a_413(env *e, it_stub *api, const char *sink,
                                             unsigned long long limit)
 {
@@ -30918,22 +26460,18 @@ static void ceiling_climbs_back_after_a_413(env *e, it_stub *api, const char *si
     it_stub_max_body(api, limit, 413);
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
-    /* The agent logs the rise at info level. */
     g_agent_level = "info";
     env_start_config(e);
     g_agent_level = "warn";
     CHECK(it_wait_metric(e->port, sent_name, 40, 20000));
     CHECK(lines_saying(e, "refused as too large") >= 2);
 
-    /* Counts the requests that forty lines take while the ceiling is low. */
     unsigned before = it_stub_requests(api);
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
     CHECK(it_wait_metric(e->port, sent_name, 80, 20000));
     unsigned low = it_stub_requests(api) - before;
     CHECK(low >= 3);
 
-    /* The proxy is fixed. Requests keep being accepted, and the ceiling doubles
-     * twice in about ten seconds. */
     it_stub_max_body(api, 0, 413);
     unsigned long long sent  = 80;
     bool               taken = true;
@@ -30946,7 +26484,6 @@ static void ceiling_climbs_back_after_a_413(env *e, it_stub *api, const char *si
     CHECK(taken);
     CHECK(lines_saying(e, "back up to") >= 2);
 
-    /* Forty lines now take fewer requests than before. */
     before = it_stub_requests(api);
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
     sent += 40;
@@ -30973,13 +26510,6 @@ static void scenario_gcp_ceiling_climbs_back_after_a_413(void)
     env_done(&e);
 }
 
-/* The members that Google documents for structured logging, written by an
- * application made for Cloud Logging's own agent: the trace, the span, whether
- * the trace is sampled, the source location of the line, the operation the line
- * belongs to, and the labels the application wants. Each member becomes the
- * entry's own field and is removed from the payload. The application's labels
- * are added to the agent's labels, but do not replace a label the agent already
- * set. */
 #define SPECIAL_LINE                                                                      \
     "{\"message\":\"paid\","                                                              \
     "\"logging.googleapis.com/trace\":\"0af7651916cd43dd8448eb211c80319c\","              \
@@ -30993,16 +26523,6 @@ static void scenario_gcp_ceiling_climbs_back_after_a_413(void)
     "{\"tenant\":\"acme\",\"tier\":\"gold\",\"tenant\":\"twice\"},"                       \
     "\"tier\":\"from-the-field\",\"order\":\"A-1234\"}"
 
-/* Checks application labels whose keys differ in bytes but are equal once
- * sanitized. A byte that is not valid UTF-8 is sent as U+FFFD, so "k\xE9" and
- * "k\xE8" become the same key in the entry's labels. So does a key that
- * contains U+FFFD itself. The API rejects a repeated map key with a 400 for the
- * whole request. The agent keeps the first key, as it does for two keys spelled
- * the same.
- *
- * When the member is an object, the agent copies it as re-encoded JSON, with
- * the bytes already replaced. When the member is a string that holds the object
- * (a logger that encodes twice), its text is the line's raw bytes. */
 static void scenario_gcp_application_labels_that_sanitise_alike(void)
 {
     env e;
@@ -31022,8 +26542,6 @@ static void scenario_gcp_application_labels_that_sanitise_alike(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
-    /* Finds the entry's own labels object, the one that holds the last
-     * label. */
     char *other  = strstr(body, "\"other\":\"kept\"");
     char *labels = nullptr;
     for (char *p = body; other && (p = strstr(p, "\"labels\":{")) != nullptr && p < other; p++)
@@ -31064,8 +26582,6 @@ static void scenario_gcp_lifts_structured_logging_members(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* A bare trace id is not enough. The agent writes it in the full form the
-     * API uses. */
     CHECK(strstr(body, "\"trace\":\"projects/it-project/traces/"
                        "0af7651916cd43dd8448eb211c80319c\"") != nullptr);
     CHECK(strstr(body, "\"spanId\":\"b7ad6b7169203331\"") != nullptr);
@@ -31074,19 +26590,14 @@ static void scenario_gcp_lifts_structured_logging_members(void)
                        "\"function\":\"pay.Charge\"}") != nullptr);
     CHECK(strstr(body, "\"operation\":{\"id\":\"op-7\",\"producer\":\"checkout\","
                        "\"first\":true}") != nullptr);
-    /* The application's labels are added to the agent's: the first of a
-     * repeated key, and not the label that label_fields already set. */
     CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
     CHECK_U64(count_substr(body, "\"tenant\":"), 1);
     CHECK(strstr(body, "\"tier\":\"from-the-field\"") != nullptr);
     CHECK_U64(count_substr(body, "\"tier\":"), 1);
-    /* None of the members stays in the payload under its long name. */
     CHECK(strstr(body, "logging.googleapis.com/") == nullptr);
     CHECK(strstr(body, "\"order\":\"A-1234\"") != nullptr);
     CHECK(strstr(body, "\"message\":\"paid\"") != nullptr);
 
-    /* A member that does not have the type its name implies stays a payload
-     * field. A trace that is already written in full is kept as written. */
     it_append_cri(log, TS, "stdout", "F",
                   "{\"message\":\"odd\","
                   "\"logging.googleapis.com/trace\":\"projects/other/traces/abc\","
@@ -31107,8 +26618,6 @@ static void scenario_gcp_lifts_structured_logging_members(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Same as above over gRPC, where each member is a LogEntry field by number:
- * operation 15, trace 22, source_location 23, span_id 27, trace_sampled 30. */
 static void scenario_gcp_grpc_lifts_structured_logging_members(void)
 {
     env e;
@@ -31144,7 +26653,6 @@ static void scenario_gcp_grpc_lifts_structured_logging_members(void)
     CHECK(grpc_entry_label(&entry, "tenant", &f) && pb_str_is(&f, "acme"));
     CHECK(grpc_entry_label(&entry, "tier", &f) && pb_str_is(&f, "from-the-field"));
 
-    /* The payload keeps the other fields and none of the members. */
     CHECK(pb_first(entry.data, entry.len, 6, &f));
     CHECK(memmem(f.data, f.len, "logging.googleapis.com/", 23) == nullptr);
     CHECK(memmem(f.data, f.len, "A-1234", 6) != nullptr);
@@ -31155,17 +26663,8 @@ static void scenario_gcp_grpc_lifts_structured_logging_members(void)
     env_done(&e);
 }
 
-/* Checks that a line of the maximum line length is cut to fit an entry. Both
- * limits are the same number, and the entry also has an envelope, so the entry
- * is too long. It arrives shortened by the excess, with a label that marks it
- * as cut. This test uses gRPC, where the message is a field of the entry and
- * the label is an entry of its map. The line is under max_line_bytes, so
- * nothing before the sink marked it, and the label comes from the sink. */
 static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
 {
-    /* Runs once with a text line and once with a JSON line whose message is
-     * nearly all of it. In the JSON case the message is a member of the
-     * payload's struct, next to the other members. */
     for (int as_json = 0; as_json < 2; as_json++) {
         env e;
         env_init(&e);
@@ -31198,9 +26697,6 @@ static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
         pb_field entry, payload, mark;
         CHECK(grpc_entry(0, &entry));
         CHECK(entry.len <= 256 * 1024);
-        /* text_payload is field 3 and json_payload field 6. Either way the
-         * payload is nearly all of the entry, and nearly as large as an entry
-         * may be. */
         CHECK(pb_first(entry.data, entry.len, as_json ? 6 : 3, &payload));
         CHECK(payload.len < LONG && payload.len > 255 * 1024);
         CHECK(grpc_entry_label(&entry, "truncated", &mark) && pb_str_is(&mark, "true"));
@@ -31212,13 +26708,8 @@ static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
     }
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* ------------------------------------------------------------ otlp sink -- */
-
-/* Field numbers of an ExportLogsServiceRequest, as far as the checks need them.
- * They repeat the numbers in otlpwire.h instead of including it, because a test
- * that reads the same constants the encoder used would test neither. */
 #define OT_RESOURCE_LOGS 1
 #define OT_RESOURCE      1
 #define OT_SCOPE_LOGS    2
@@ -31236,7 +26727,6 @@ static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
 #define OT_VALUE         2
 #define OT_STRING_VALUE  1
 
-/* Finds a string attribute by key in a run of KeyValue fields. */
 static bool ot_attr(const void *data, size_t len, uint32_t field, const char *key,
                     pb_field *out)
 {
@@ -31259,7 +26749,6 @@ static bool ot_attr(const void *data, size_t len, uint32_t field, const char *ke
     return false;
 }
 
-/* Finds group `n` of the captured request, with its Resource and ScopeLogs. */
 static bool ot_group(unsigned n, pb_field *resource, pb_field *scope_logs)
 {
     pb_reader r;
@@ -31318,9 +26807,6 @@ static unsigned ot_record_count(const pb_field *scope_logs)
     return n;
 }
 
-/* Loads the captured request and gunzips it if the sink gzipped it. Every
- * scenario reads the request through this function, so that the bytes on the
- * wire and their decoded meaning are checked together. */
 static bool ot_last_request(const it_stub *api, bool expect_gzip)
 {
     static char raw[256 * 1024];
@@ -31356,8 +26842,6 @@ static bool ot_last_request(const it_stub *api, bool expect_gzip)
     return true;
 }
 
-/* Loads the captured request and decodes its LZ4 frame with the reference
- * decoder. */
 static bool ot_last_request_lz4(const it_stub *api)
 {
     static char raw[256 * 1024];
@@ -31379,10 +26863,6 @@ static bool ot_last_request_lz4(const it_stub *api)
     return fits;
 }
 
-/* The batch settings go in `extra` and not here, for the reason given at
- * es_config. A YAML map cannot have the same key twice, and the cases below
- * need different batch timeouts. OTLP_DEFAULTS is for a case that does not
- * care. */
 #define OTLP_DEFAULTS "    batch_timeout: 100ms\n"
 
 static void otlp_config(env *e, int stub_port, const char *extra)
@@ -31400,9 +26880,6 @@ static void otlp_config(env *e, int stub_port, const char *extra)
                stub_port, extra);
 }
 
-/* Checks that every sink logs refused pushes at most once a minute, however
- * many records it drops. The destination refuses a backlog push by push. Each
- * sink logs its message once and counts the rest. */
 typedef enum { REFUSAL_ES, REFUSAL_OTLP, REFUSAL_GCP } refusal_sink;
 
 static void refusal_case(refusal_sink which)
@@ -31453,15 +26930,9 @@ static void refusal_case(refusal_sink which)
     env_done(&e);
 }
 
-/* Checks that each kind of sink counts its waiting time under the right cause.
- * Each sink reports its own cause, and the dashboards and alerts that filter on
- * a cause read it. When a destination keeps failing in one way, the sink's time
- * is counted under that cause and under no other. */
 typedef enum {
     WAITS_LOKI,
     WAITS_ES,
-    /* Elasticsearch accepts the request and returns a status for each document.
-     * Every document gets this status. */
     WAITS_ES_EACH_DOCUMENT,
     WAITS_OTLP,
     WAITS_GCP_NO_TOKEN,
@@ -31472,7 +26943,7 @@ typedef struct {
     waits_sink  which;
     int         status;
     const char *cause;
-    const char *other; /* a cause this case must not count */
+    const char *other;
 } waits_case;
 
 static void wait_is_counted_under(const waits_case *c)
@@ -31514,8 +26985,6 @@ static void wait_is_counted_under(const waits_case *c)
         name = "otlp";
         break;
     case WAITS_GCP_NO_TOKEN:
-        /* The API is up and the metadata server is not, so there is no
-         * token. */
         g.api_port  = port;
         g.meta_port = next_port();
         CHECK(it_stub_start(&stub, port, dir, c->status));
@@ -31557,19 +27026,12 @@ static void wait_is_counted_under(const waits_case *c)
 WAITS_CASE(scenario_wait_loki_throttled, WAITS_LOKI, 429, "throttled", "server")
 WAITS_CASE(scenario_wait_loki_nobody_listening, WAITS_NOBODY_LISTENING, 0, "connect", "server")
 WAITS_CASE(scenario_wait_es_server, WAITS_ES, 503, "server", "throttled")
-/* No request fails here. Elasticsearch accepts the bulk request and refuses its
- * documents. */
 WAITS_CASE(scenario_wait_es_documents_asked_for_again, WAITS_ES_EACH_DOCUMENT, 429, "throttled",
            "resolve")
 WAITS_CASE(scenario_wait_otlp_auth, WAITS_OTLP, 401, "auth", "server")
 WAITS_CASE(scenario_wait_gcp_no_token, WAITS_GCP_NO_TOKEN, 200, "token", "auth")
 #undef WAITS_CASE
 
-/* Checks a batch refused for its credentials when no new token is available.
- * After its backoff, only a new token lets the agent send the batch again. From
- * then on the wait is counted under "token", because the metadata server gives
- * none, and no longer under "auth". The agent logs this wait the same way as
- * other waits for a token. */
 static void scenario_gcp_a_refused_batch_waits_for_a_new_token(void)
 {
     env e;
@@ -31580,8 +27042,6 @@ static void scenario_gcp_a_refused_batch_waits_for_a_new_token(void)
     gcp_config(&e, &g, "    project: p\n");
     env_start_config(&e);
 
-    /* The agent gets a token first, then the metadata server stops giving
-     * one. */
     CHECK(it_stub_wait_requests(&g.meta, 1, 10000));
     it_sleep_ms(300);
     it_stub_respond(&g.meta, 500);
@@ -31599,7 +27059,7 @@ static void scenario_gcp_a_refused_batch_waits_for_a_new_token(void)
                     &auth_now));
     CHECK_U64(auth_now, auth_then);
     CHECK(agent_logged(&e, "until there is an access token", 2000));
-    CHECK_U64(it_stub_requests(&g.api), 1); /* no request without a token */
+    CHECK_U64(it_stub_requests(&g.api), 1);
     if (!counted)
         show_agent_log(&e);
 
@@ -31609,11 +27069,6 @@ static void scenario_gcp_a_refused_batch_waits_for_a_new_token(void)
     env_done(&e);
 }
 
-/* Checks documents that Elasticsearch refuses for a missing privilege while it
- * accepts others. The sink keeps them and sends them again together with later
- * records. No attempt fails, and the sink waits out no backoff. The documents
- * wait for a role, and the sink's time is counted under "auth" for as long as
- * it keeps them. */
 static void scenario_wait_es_documents_held_for_a_privilege(void)
 {
     env e;
@@ -31627,19 +27082,11 @@ static void scenario_wait_es_documents_held_for_a_privilege(void)
     es_config(&e, port, ES_DEFAULTS);
     env_start_config(&e);
 
-    /* All are refused and nothing is accepted yet, so the sink waits as in an
-     * outage. */
     write_lines(log, 20, "held");
     CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 20, 15000));
-    /* Other records are accepted at the same time. The credentials work, and
-     * the twenty refused documents are set aside from now on. */
     write_lines(log, 5, "taken");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 20000));
 
-    /* Records keep being accepted for two and a half seconds. Every response
-     * accepts some and refuses the twenty, so no attempt fails and the sink
-     * never waits to retry. All of that time is counted for the twenty, which
-     * wait for a role. */
     static const char AUTH[] = "logagent_sink_wait_ms_total{sink=\"es\",cause=\"auth\"}";
     unsigned long long then = 0, after = 0, resolve = 1;
     CHECK(it_metric(e.port, AUTH, &then));
@@ -31661,12 +27108,6 @@ static void scenario_wait_es_documents_held_for_a_privilege(void)
     env_done(&e);
 }
 
-/* Checks a destination that accepts a request and never responds, behind a sink
- * with two lanes and a queue of sixteen. The time is counted under "request"
- * once, however many requests are in flight, and never exceeds the time that
- * has passed. The queue that filled behind them is counted as full for the same
- * time. When the destination responds, the lines are delivered and the counting
- * stops. */
 static void scenario_wait_for_an_answer_is_counted_once(void)
 {
     env e;
@@ -31698,7 +27139,6 @@ static void scenario_wait_for_an_answer_is_counted_once(void)
                     &failed));
     CHECK_U64(failed, 0);
 
-    /* From here on the stub responds. Everything is sent and nothing waits. */
     it_stub_answer_after(&stub, 0);
     it_stub_stop(&stub);
     CHECK(it_stub_start(&stub, port, e.root, 204));
@@ -31730,10 +27170,6 @@ static void scenario_refusals_gcp(void)
     refusal_case(REFUSAL_GCP);
 }
 
-/* Checks logagent_sink_delay_seconds through an outage for each sink, because
- * each sink keeps and resends its batch in its own way. The gauge rises while
- * the destination refuses, and drops to zero once the destination accepts what
- * was sent. */
 typedef enum { DELAY_LOKI, DELAY_ES, DELAY_OTLP, DELAY_GCP, DELAY_LANES } delay_sink;
 
 static void delay_case(delay_sink which)
@@ -31785,7 +27221,6 @@ static void delay_case(delay_sink which)
     char gauge[96];
     snprintf(gauge, sizeof(gauge), "logagent_sink_delay_seconds{sink=\"%s\"}", name);
     CHECK(it_wait_metric(e.port, gauge, 3, 15000));
-    /* Seconds since these five lines were read, not since the clock's epoch. */
     unsigned long long waited = 0;
     CHECK(it_metric(e.port, gauge, &waited) && waited < 60);
     it_stub_respond(dest, ok);
@@ -31824,8 +27259,6 @@ static void scenario_delay_gcp(void)
     delay_case(DELAY_GCP);
 }
 
-/* Checks the normal path over OTLP/HTTP and the message layout: one group for
- * one file, the semantic-convention names in the right places, and the body. */
 static void scenario_otlp_delivers(void)
 {
     env e;
@@ -31841,10 +27274,6 @@ static void scenario_otlp_delivers(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
     env_start_config(&e);
 
-    /* Written at once, so that one read puts them into one batch. Written one
-     * at a time, a slow runner could read the first line before the others
-     * arrive, the timer would send it alone, and the last request would not
-     * hold all of them. */
     write_lines_at_once(log, 3, "hello otlp");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
 
@@ -31865,8 +27294,6 @@ static void scenario_otlp_delivers(void)
     CHECK(ot_group(0, &resource, &scope_logs));
     CHECK_U64(ot_record_count(&scope_logs), 3);
 
-    /* The resource holds what is true of the whole file, written once for all
-     * three records. */
     CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.namespace.name", &f));
     CHECK(pb_str_is(&f, "prod"));
     CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f));
@@ -31875,12 +27302,9 @@ static void scenario_otlp_delivers(void)
     CHECK(pb_str_is(&f, UID_A));
     CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.container.name", &f));
     CHECK(pb_str_is(&f, "app"));
-    /* service.name falls back to the container name when no app label was
-     * found, because a record without it is shown under "unknown_service". */
     CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "service.name", &f));
     CHECK(pb_str_is(&f, "app"));
 
-    /* The scope names the agent that produced the records. */
     pb_field scope;
     CHECK(pb_first(scope_logs.data, scope_logs.len, OT_SCOPE, &scope));
     CHECK(pb_first(scope.data, scope.len, 1, &f));
@@ -31893,20 +27317,15 @@ static void scenario_otlp_delivers(void)
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
     CHECK(pb_str_is(&sv, "hello otlp"));
 
-    /* log.iostream and log.file.path are record attributes, not resource
-     * attributes, because two streams of one container share a Resource. */
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.iostream", &f));
     CHECK(pb_str_is(&f, "stdout"));
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.file.path", &f));
     CHECK(!ot_attr(resource.data, resource.len, OT_RES_ATTRS, "log.iostream", &f));
 
-    /* A timestamp is a fixed64 of nanoseconds, not a string. */
     CHECK(pb_first(rec.data, rec.len, OT_TIME, &f));
     CHECK(f.wire == PB_WIRE_I64);
     CHECK(f.varint > 0);
 
-    /* An unparsed line has no severity. OTLP expresses that with UNSPECIFIED,
-     * not with a level nobody chose, so the field is absent. */
     CHECK(!pb_first(rec.data, rec.len, OT_SEVNUM, &f));
     CHECK(!pb_first(rec.data, rec.len, OT_SEVTEXT, &f));
 
@@ -31915,9 +27334,6 @@ static void scenario_otlp_delivers(void)
     free(log);
 }
 
-/* Checks that two files in one batch become two ResourceLogs, not two copies of
- * everything. This grouping is the reason this sink keeps a linked list per
- * group. */
 static void scenario_otlp_groups_by_source(void)
 {
     env e;
@@ -31939,8 +27355,6 @@ static void scenario_otlp_groups_by_source(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 10000));
 
     CHECK(ot_last_request(&stub, false));
-    /* Both files in one request give two groups. Four groups would mean that
-     * the records were interleaved and each started its own group. */
     CHECK_U64(ot_group_count(), 2);
 
     unsigned total = 0;
@@ -31957,7 +27371,6 @@ static void scenario_otlp_groups_by_source(void)
     free(b);
 }
 
-/* Gets the text of a record's body. Returns false if there is none. */
 static bool ot_body(const pb_field *rec, pb_field *text)
 {
     pb_field any;
@@ -31965,9 +27378,6 @@ static bool ot_body(const pb_field *rec, pb_field *text)
            pb_first(any.data, any.len, OT_STRING_VALUE, text);
 }
 
-/* Checks that every record carries its own stream and file path. Both are the
- * same bytes for a run of records and are encoded once per run. So the encoder
- * must notice where a run ends, at a change of stream or at the next file. */
 static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
 {
     env e;
@@ -31988,8 +27398,6 @@ static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
         int         file;
         const char *stream, *msg;
     } lines[] = {
-        /* Each file starts and ends on stdout. So whichever file is read first,
-         * the run that ends with it ends only because the file changes. */
         { 0, "stdout", "api one" }, { 0, "stderr", "api two" },  { 0, "stdout", "api three" },
         { 1, "stdout", "web one" }, { 1, "stderr", "web two" },  { 1, "stderr", "web three" },
         { 1, "stdout", "web four" },
@@ -32018,8 +27426,6 @@ static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
                 CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.file.path", &f));
                 const char *want = lines[i].file ? b : a;
                 size_t      wlen = strlen(want);
-                /* The agent's path for the file ends the same way as the test's
-                 * path. */
                 const char *tail = lines[i].file ? "/web/0.log" : "/app/0.log";
                 size_t      tlen = strlen(tail);
                 CHECK(wlen >= tlen && memcmp(want + wlen - tlen, tail, tlen) == 0);
@@ -32035,10 +27441,6 @@ static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
     free(b);
 }
 
-/* Checks that text that is not UTF-8 is repaired wherever the bad byte is. The
- * check reads eight bytes at a time where it can, so it must find a bad byte in
- * each of the eight positions. It must also find one after multi-byte
- * characters, where it falls back to reading a byte at a time. */
 static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
 {
     env e;
@@ -32054,10 +27456,6 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     otlp_config(&e, port, BATCH_OF(73) "    compression: none\n");
     env_start_config(&e);
 
-    /* Puts a bad byte at every position. The check reads whole words, then the
-     * last eight bytes once. A line shorter than eight bytes is read as two
-     * overlapping parts. Each of these is a place where a bad byte could be
-     * missed. */
     enum { PLACES = 26, SHORT = 9, SHORTS = SHORT * (SHORT + 1) / 2 };
     static const char base[] = "Abcdefgh Ijklmnop Qrstuvwx";
     static_assert(sizeof(base) - 1 == PLACES, "a bad byte at every place of the line");
@@ -32069,7 +27467,6 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     }
     CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, twelve more \xff!") == 0);
     CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, and nothing wrong") == 0);
-    /* Also lines of one to nine bytes, with the bad byte at each position. */
     for (int n = 1; n <= SHORT; n++) {
         for (int at = 0; at < n; at++) {
             char msg[SHORT + 1];
@@ -32098,8 +27495,6 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
         memcpy(want + n, base + at + 1, sizeof(base) - 1 - at - 1);
         n += sizeof(base) - 1 - at - 1;
         want[n] = '\0';
-        /* The message does not print the body, because a body that was not
-         * repaired is not valid text. */
         if (!pb_str_is(&text, want))
             test_failf(__FILE__, __LINE__, "a bad byte at %u: a body of %zu byte(s), want %zu", at,
                        (size_t)text.len, n);
@@ -32135,7 +27530,6 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     free(log);
 }
 
-/* Checks gzip on the wire, with the same message inside. */
 static void scenario_otlp_gzip(void)
 {
     env e;
@@ -32148,13 +27542,9 @@ static void scenario_otlp_gzip(void)
     CHECK(it_stub_start(&stub, port, dir, 200));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    otlp_config(&e, port, OTLP_DEFAULTS); /* gzip is the default */
+    otlp_config(&e, port, OTLP_DEFAULTS);
     env_start_config(&e);
 
-    /* Written at once, so that one read puts them into one batch. Written one
-     * at a time, a slow runner could read the first line before the others
-     * arrive, the timer would send it alone, and the last request would not
-     * hold all of them. */
     write_lines_at_once(log, 5, "compress me");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
 
@@ -32162,8 +27552,6 @@ static void scenario_otlp_gzip(void)
     CHECK(it_stub_last_header(&stub, "Content-Encoding", enc, sizeof(enc)));
     CHECK_STR(enc, "gzip");
 
-    /* Inflates with the reference decoder, then reads the result as protobuf.
-     * The sink is correct only if both steps are. */
     CHECK(ot_last_request(&stub, true));
     pb_field resource, scope_logs, f;
     CHECK(ot_group(0, &resource, &scope_logs));
@@ -32176,8 +27564,6 @@ static void scenario_otlp_gzip(void)
     free(log);
 }
 
-/* Checks lz4 when configured: the header names it, and the message inside is
- * the same. */
 static void scenario_otlp_lz4(void)
 {
     env e;
@@ -32193,10 +27579,6 @@ static void scenario_otlp_lz4(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    compression: lz4\n");
     env_start_config(&e);
 
-    /* Written at once, so that one read puts them into one batch. Written one
-     * at a time, a slow runner could read the first line before the others
-     * arrive, the timer would send it alone, and the last request would not
-     * hold all of them. */
     write_lines_at_once(log, 5, "compress me faster");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
 
@@ -32216,11 +27598,6 @@ static void scenario_otlp_lz4(void)
     free(log);
 }
 
-/* Checks one pod's batch that is far larger than the piece in which the sink
- * encodes a group (OTLP_PIECE_*, 24 to 48 KB). The batch is sent in one request
- * as several ResourceLogs, with gzip, lz4 or no compression. Each has the pod's
- * Resource and the records in the order they were written. The request is
- * compressed while it is encoded, and a whole group is never kept in memory. */
 static void otlp_big_group(const char *compression)
 {
     env e;
@@ -32257,8 +27634,6 @@ static void otlp_big_group(const char *compression)
     CHECK(read);
     if (read) {
         unsigned groups = ot_group_count(), seen = 0, out_of_order = 0, foreign = 0;
-        /* A quarter of a megabyte of records makes several pieces at any
-         * codec's piece size. */
         CHECK(groups >= 4);
         for (unsigned g = 0; g < groups; g++) {
             pb_field resource, scope_logs, f, rec, text;
@@ -32301,11 +27676,6 @@ static void scenario_otlp_big_group_none(void)
     otlp_big_group("none");
 }
 
-/* Checks three sinks in one agent: Loki, Elasticsearch with gzip and OTLP with
- * lz4. Every request of each sink is written into the process's single stream
- * window (stream_window()) and is several times that window's size. Each
- * request is encoded and compressed in one go, so the sinks take turns with the
- * window. Each request must still contain every line, once, in order. */
 static void scenario_sinks_share_one_stream_window(void)
 {
     env e;
@@ -32370,7 +27740,6 @@ static void scenario_sinks_share_one_stream_window(void)
     CHECK(it_metric(e.port, "logagent_otlp_exports_total{sink=\"otlp\"}", &n));
     CHECK_U64(n, 1);
 
-    /* Every line appears once, in order, in what each sink sent. */
     buf texts[3] = { BUF_INIT, BUF_INIT, BUF_INIT };
     static char body[1024 * 1024];
     size_t      blen = it_stub_last_body(&stubs[0], body, sizeof(body));
@@ -32416,9 +27785,6 @@ static void scenario_sinks_share_one_stream_window(void)
     env_done(&e);
 }
 
-/* Checks that a trace id taken from the line goes into the typed field. That
- * field lets a trace link to its log lines. A value that is not a valid trace
- * id stays an attribute. */
 static void scenario_otlp_trace_ids(void)
 {
     env e;
@@ -32464,10 +27830,7 @@ static void scenario_otlp_trace_ids(void)
 
     CHECK_U64(ot_record_count(&scope_logs), 4);
 
-    /* The valid ids: sixteen bytes and eight bytes in the typed fields, and
-     * removed from the attributes. */
     CHECK(ot_record(&scope_logs, 0, &rec));
-    /* These lines have no level, so the record still has no severity. */
     CHECK(!pb_first(rec.data, rec.len, OT_SEVNUM, &f));
     CHECK(pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
     CHECK_U64(f.len, 16);
@@ -32476,20 +27839,15 @@ static void scenario_otlp_trace_ids(void)
     CHECK_U64(f.len, 8);
     CHECK(!ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
 
-    /* Too short to be an id, so it is kept as an attribute instead of being
-     * dropped or sent as a broken link. */
     CHECK(ot_record(&scope_logs, 1, &rec));
     CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
     CHECK(pb_str_is(&f, "4bf92f"));
 
-    /* All zeroes means "unset" in OTLP, so this is not an id either. */
     CHECK(ot_record(&scope_logs, 2, &rec));
     CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
 
-    /* Values that look like ids, under names as long as trace_id and span_id
-     * (trade_id and spam_id), stay attributes. */
     CHECK(ot_record(&scope_logs, 3, &rec));
     CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
     CHECK(!pb_first(rec.data, rec.len, OT_SPAN_ID, &f));
@@ -32502,13 +27860,6 @@ static void scenario_otlp_trace_ids(void)
     free(log);
 }
 
-/* Checks that the termination record still follows a log that was deleted. When
- * a pod is deleted, its logs are removed before the agent receives the status
- * that records how its containers ended. The agent reads the log to its end
- * through the open descriptor, and the termination record follows. With a sink
- * that sends the message instead of the line (body: message), the record's text
- * is its message. The record has fields next to it, but none of them were taken
- * from that text. */
 static void scenario_an_end_follows_a_deleted_log(void)
 {
     env e;
@@ -32559,8 +27910,6 @@ static void scenario_an_end_follows_a_deleted_log(void)
     CHECK(expect_lines(&e, 2, 8000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 10000));
 
-    /* The kubelet removes the container and its log before the agent reads the
-     * status that shows it terminated. The pod is removed a moment later. */
     CHECK(unlink(log) == 0);
     it_sleep_ms(600);
     it_stub_set_pods(&api, WEB_POD("2", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
@@ -32603,10 +27952,6 @@ static void scenario_an_end_follows_a_deleted_log(void)
     env_done(&e);
 }
 
-/* Checks that body: message sends the text only when a parser found a message
- * field, so that a line fully parsed into fields is not sent twice. This
- * applies only when the fields hold the whole line. A line whose fields hold
- * less than the line keeps its text. */
 static void scenario_otlp_body_message(void)
 {
     env e;
@@ -32640,33 +27985,23 @@ static void scenario_otlp_body_message(void)
         return;
     }
 
-    /* All four records must be in one request, or the indices below are
-     * wrong. */
     CHECK_U64(ot_record_count(&scope_logs), 4);
 
-    /* A parser found a message field in this one. */
     CHECK(ot_record(&scope_logs, 0, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
     CHECK(pb_str_is(&sv, "named"));
 
-    /* This one was parsed into fields and has no message field, so the body is
-     * left out instead of repeating the fields. */
     CHECK(ot_record(&scope_logs, 1, &rec));
     CHECK(!pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "status", &f));
     CHECK(pb_str_is(&f, "200"));
 
-    /* Nothing parsed this one, so its text is all it has, and it is still sent.
-     * Dropping it here would turn "send less" into "lose the record". That is
-     * the difference between this and body: none. */
     CHECK(ot_record(&scope_logs, 2, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
     CHECK(pb_str_is(&sv, "not json at all"));
 
-    /* Parsed, with no message field, but the fields do not hold the whole line.
-     * The second status is in no attribute, so the body keeps the line. */
     CHECK(ot_record(&scope_logs, 3, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
@@ -32678,12 +28013,6 @@ static void scenario_otlp_body_message(void)
     env_done(&e);
 }
 
-/* Same as above, with a rule that adds a field to every record. A line that
- * nothing parsed has its text and nothing else. The field the rule added is not
- * that text in another form, so the body stays. A line fully parsed into fields
- * is still those fields, including the rule's field. A line from which a rule
- * removed a field is sent as the remaining fields, because its text would still
- * contain what the rule removed. */
 static void scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field(void)
 {
     env e;
@@ -32745,10 +28074,6 @@ static void scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field(void)
     env_done(&e);
 }
 
-/* Checks responses too long to read in full, over HTTP and gRPC. A refusal is
- * still final: the records are dropped as rejected and the request is not sent
- * again. An accepted request is delivered once and counted as sent without a
- * verified result, not as a failed attempt. */
 static void scenario_otlp_settles_an_answer_too_long_to_read(void)
 {
     for (int grpc = 0; grpc < 2; grpc++) {
@@ -32761,7 +28086,7 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         CHECK(it_mkdirs(dir) == 0);
         if (grpc) {
             CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
-            it_stub_grpc_reply(&stub, 3, nullptr, 0); /* INVALID_ARGUMENT */
+            it_stub_grpc_reply(&stub, 3, nullptr, 0);
         } else {
             CHECK(it_stub_start(&stub, port, dir, 400));
         }
@@ -32778,8 +28103,6 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         CHECK_U64(it_stub_requests(&stub), 1);
         uint64_t errors = metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}");
 
-        /* Accepted. Whatever the receiver wrote in all those bytes, perhaps a
-         * partial success, the batch is delivered and is not sent twice. */
         if (grpc)
             it_stub_grpc_reply(&stub, 0, nullptr, 0);
         else
@@ -32789,15 +28112,9 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         it_sleep_ms(600);
         CHECK_U64(it_stub_requests(&stub), 2);
         CHECK(agent_said(&e, "not read in full", "2 record"));
-        /* Counted as a delivery whose result was not seen, not as a failed
-         * attempt. */
         CHECK_U64(metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}"), errors);
         CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}"), 2);
 
-        /* A response read in full that is not a valid response, such as a
-         * proxy's "OK", is handled the same way. The batch is accepted, its
-         * result is unseen, no attempt fails, and the agent logs this once
-         * instead of for every batch. */
         if (!grpc) {
             it_stub_reply_bytes(&stub, 0);
             it_stub_set_reply(&stub, "OK, not protobuf");
@@ -32820,13 +28137,6 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Checks a server that responds to a call before it has received all of it, and
- * closes the stream without reading the rest. Its response is complete and is
- * the result. If the agent took this for no response, because the stream stays
- * half open while the request is still being sent, it would send the call
- * again. An accepted batch would arrive twice, and a refused one would be sent
- * forever. Sixty lines of 2 KB that do not compress are more than the 64 KB the
- * stub lets the agent send before it responds. */
 static void scenario_otlp_grpc_takes_an_answer_given_early(void)
 {
     env e;
@@ -32844,7 +28154,7 @@ static void scenario_otlp_grpc_takes_an_answer_given_early(void)
     it_sleep_ms(600);
     CHECK_U64(it_stub_requests(&stub), 1);
 
-    it_stub_grpc_reply(&stub, 3, nullptr, 0); /* INVALID_ARGUMENT */
+    it_stub_grpc_reply(&stub, 3, nullptr, 0);
     write_noisy_lines(log, 60, 2048);
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}",
                          60, 15000));
@@ -32861,10 +28171,6 @@ static void scenario_otlp_grpc_takes_an_answer_given_early(void)
 #endif
 
 #if LOGAGENT_HAVE_H2
-/* Checks that the agent ends an HTTP/2 session that has had no call for the
- * sink's idle_timeout, as it does with a kept-alive HTTP/1.1 connection. The
- * next call uses a new session. The stub accepts one connection at a time, so
- * if the agent kept the session, the second call would use it too. */
 static void scenario_otlp_grpc_ends_an_idle_session(void)
 {
     env e;
@@ -32895,9 +28201,6 @@ static void scenario_otlp_grpc_ends_an_idle_session(void)
 }
 #endif
 
-/* Checks a response cut short for the OTLP sink, as for the other sinks. A 2xx
- * that is cut short means the batch was accepted, and it is delivered once. A
- * 4xx that is cut short means it was refused. */
 static void scenario_otlp_settles_an_answer_cut_short(void)
 {
     env e;
@@ -32929,8 +28232,6 @@ static void scenario_otlp_settles_an_answer_cut_short(void)
     env_done(&e);
 }
 
-/* Checks that a partial success is final. The refused records are counted as
- * dropped and the request is not sent again. */
 static void scenario_otlp_partial_success(void)
 {
     env e;
@@ -32942,8 +28243,6 @@ static void scenario_otlp_partial_success(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start(&stub, port, dir, 200));
 
-    /* ExportLogsServiceResponse{ partial_success{ rejected=2, msg } }, encoded
-     * by hand: 0a LEN 08 02 12 LEN "..." */
     static const char MSG[] = "two were refused";
     char              reply[64];
     size_t            n     = 0;
@@ -32955,7 +28254,7 @@ static void scenario_otlp_partial_success(void)
     reply[n++]              = (char)(sizeof(MSG) - 1);
     memcpy(reply + n, MSG, sizeof(MSG) - 1);
     n += sizeof(MSG) - 1;
-    reply[n] = '\0'; /* the bytes above contain no NUL, so this is a string */
+    reply[n] = '\0';
     it_stub_set_reply(&stub, reply);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -32964,8 +28263,6 @@ static void scenario_otlp_partial_success(void)
 
     write_lines_at_once(log, 5, "partly refused");
 
-    /* Three of five delivered, two dropped, and no second attempt, because the
-     * specification says that a partial success must not be retried. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}", 2,
                          5000));
@@ -32983,9 +28280,6 @@ static void scenario_otlp_partial_success(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Same as above over gRPC, where the partial success is the response message.
- * It arrives between the headers and the trailers with status OK. Reading it is
- * the only way to count the refused records as dropped instead of sent. */
 static void scenario_otlp_grpc_partial_success(void)
 {
     env e;
@@ -32997,7 +28291,6 @@ static void scenario_otlp_grpc_partial_success(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
 
-    /* ExportLogsServiceResponse{ partial_success{ rejected=2, msg } }. */
     static const char MSG[] = "two were refused";
     char              reply[64];
     size_t            n     = 0;
@@ -33034,11 +28327,6 @@ static void scenario_otlp_grpc_partial_success(void)
     env_done(&e);
 }
 
-/* Checks that a key is sent as never-indexed, whatever its name and spelling.
- * HPACK's never-indexed flag keeps a credential out of the compression table
- * that the connection shares with every later request. A vendor's key may be in
- * a header the vendor named, in `Authorization` capitalized as the vendor's
- * documentation writes it, or in a header of its own. */
 static void scenario_otlp_grpc_sends_keys_never_indexed(void)
 {
     env e;
@@ -33071,7 +28359,6 @@ static void scenario_otlp_grpc_sends_keys_never_indexed(void)
     CHECK(it_stub_last_never_indexed(&stub, "authorization"));
     CHECK(it_stub_last_never_indexed(&stub, "dd-api-key"));
     CHECK(it_stub_last_never_indexed(&stub, "x-honeycomb-team"));
-    /* The protocol's own headers are not keys. */
     CHECK(!it_stub_last_never_indexed(&stub, "content-type"));
     CHECK(!it_stub_last_never_indexed(&stub, "te"));
 
@@ -33081,9 +28368,6 @@ static void scenario_otlp_grpc_sends_keys_never_indexed(void)
     env_done(&e);
 }
 
-/* Checks that a gRPC error is counted by its code under the same kinds as an
- * HTTP error by its status, so that a sink reports the same way over either
- * transport. */
 static void grpc_error_kind_is_counted(int code, const char *kind)
 {
     env e;
@@ -33122,31 +28406,24 @@ static void grpc_error_kind_is_counted(int code, const char *kind)
 
 static void scenario_error_kind_grpc_auth(void)
 {
-    grpc_error_kind_is_counted(16 /* UNAUTHENTICATED */, "auth");
+    grpc_error_kind_is_counted(16, "auth");
 }
 
 static void scenario_error_kind_grpc_throttled(void)
 {
-    grpc_error_kind_is_counted(8 /* RESOURCE_EXHAUSTED */, "throttled");
+    grpc_error_kind_is_counted(8, "throttled");
 }
 
 static void scenario_error_kind_grpc_server(void)
 {
-    grpc_error_kind_is_counted(14 /* UNAVAILABLE */, "server");
+    grpc_error_kind_is_counted(14, "server");
 }
 
 static void scenario_error_kind_grpc_rejected(void)
 {
-    grpc_error_kind_is_counted(3 /* INVALID_ARGUMENT */, "rejected");
+    grpc_error_kind_is_counted(3, "rejected");
 }
 
-/* Checks a server that receives the whole call and never responds, but sends
- * PINGs. `timeout` is how long the server may stay silent after the last byte
- * of the call. A PING does not respond to anything, and the client's
- * acknowledgement is the client's own write, not progress of the call. If the
- * agent counted it as progress, the call and the sink's one lane would wait
- * for as long as the server kept pinging, while the queue filled and reading
- * stopped. */
 static void scenario_otlp_grpc_pings_are_not_an_answer(void)
 {
     env e;
@@ -33173,11 +28450,8 @@ static void scenario_otlp_grpc_pings_are_not_an_answer(void)
     free(log);
     env_done(&e);
 }
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* Checks the OTLP status policy. The specification lists four retryable codes
- * and makes the rest permanent, in particular 400, because the request will not
- * become parseable. */
 static void scenario_otlp_status_policy(void)
 {
     env e;
@@ -33199,10 +28473,6 @@ static void scenario_otlp_status_policy(void)
     CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
     CHECK_U64(retries, 0);
 
-    /* 503 is one of the four, so the same records are sent again and arrive.
-     * The test waits on the stub's request count, not on the retry counter,
-     * because the number of attempts before the status changes depends on
-     * timing. What matters is that the records are not lost. */
     unsigned before = it_stub_requests(&stub);
     it_stub_respond(&stub, 503);
     write_lines(log, 2, "later");
@@ -33211,10 +28481,6 @@ static void scenario_otlp_status_policy(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 5000));
 
-    /* 408 is not one of the four, and no receiver sends it. A proxy in front of
-     * the receiver sends it when the request arrived too slowly to be read, and
-     * none of it reached the receiver. The agent retries it, as every other
-     * sink does. */
     before = it_stub_requests(&stub);
     it_stub_respond(&stub, 408);
     write_lines(log, 2, "timed out on the way");
@@ -33230,12 +28496,6 @@ static void scenario_otlp_status_policy(void)
     free(log);
 }
 
-/* Checks that a batch refused for its credentials is kept, whichever setting
- * the headers come from. With `headers` in the ConfigMap there is no file to
- * re-read. If the agent then trusted the specification that 401 is permanent
- * and dropped the batch, a short outage of a vendor's auth service would lose
- * every batch for as long as it lasted. The batch is fine, only the header is
- * not. */
 static void scenario_otlp_holds_a_401_with_literal_headers(void)
 {
     env e;
@@ -33272,11 +28532,6 @@ static void scenario_otlp_holds_a_401_with_literal_headers(void)
     free(log);
 }
 
-/* Checks that a redirect keeps the batch. A redirect is not on the
- * specification's list and is not about the batch. An ingress that redirects
- * http to https means the url is wrong, so the sink keeps the batch until the
- * url is fixed instead of dropping it. The log names the address the receiver
- * redirected to. */
 static void scenario_otlp_holds_a_redirect(void)
 {
     env e;
@@ -33311,8 +28566,6 @@ static void scenario_otlp_holds_a_redirect(void)
     free(log);
 }
 
-/* Checks that headers from the ConfigMap and from a Secret both reach the wire,
- * and that the Secret is re-read when the receiver refuses the credential. */
 static void scenario_otlp_headers(void)
 {
     env e;
@@ -33348,9 +28601,6 @@ static void scenario_otlp_headers(void)
     CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
     CHECK_STR(v, "hcaik_first");
 
-    /* Rotates the Secret and refuses once. The sink re-reads the Secret instead
-     * of dropping the batch, because the credential on disk is already the new
-     * one. */
     write_secret(secret, "x-honeycomb-team: hcaik_second\n");
     unsigned before = it_stub_requests(&stub);
     it_stub_respond(&stub, 401);
@@ -33369,12 +28619,6 @@ static void scenario_otlp_headers(void)
     free(log);
 }
 
-/* Checks a header line as long as a real credential. A bearer token from an
- * identity provider can be kilobytes long, and the file is read a line at a
- * time. If the line were read in pieces, the header would be sent cut short,
- * and the rest of the token would be read as a second line that is not "Name:
- * value". That would cause a 401 on every push, and an error about a malformed
- * line that the file does not contain. */
 static void scenario_otlp_header_longer_than_a_buffer(void)
 {
     env e;
@@ -33386,8 +28630,6 @@ static void scenario_otlp_header_longer_than_a_buffer(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start(&stub, port, dir, 200));
 
-    /* Two and a half kilobytes of token, then a short header that must arrive
-     * unchanged. */
     static char token[2501];
     for (size_t i = 0; i < sizeof(token) - 1; i++)
         token[i] = (char)('a' + (int)(i % 26));
@@ -33420,14 +28662,6 @@ static void scenario_otlp_header_longer_than_a_buffer(void)
     env_done(&e);
 }
 
-/* Checks that a request that the receiver, or a proxy in front of it, refuses
- * as too large is split. The records are not at fault, because an ingress that
- * allows one megabyte may be in front of a collector that allows four. The
- * agent sends the same records again in requests of half the size, and halves
- * again, until all of them are accepted over both transports. It remembers the
- * size, so that the next batch is not refused at all. If the agent dropped the
- * batch as refused instead, it would drop every later batch of that size the
- * same way. */
 static void scenario_otlp_halves_a_request_called_too_large(void)
 {
     for (int grpc = 0; grpc < 2; grpc++) {
@@ -33445,7 +28679,6 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
         CHECK(it_stub_start_mode(&stub, port, dir, 200, grpc ? IT_STUB_GRPC : IT_STUB_HTTP));
         if (grpc)
             it_stub_grpc_reply(&stub, 0, nullptr, 0);
-        /* Forty records are about six kilobytes on the wire. */
         it_stub_max_body(&stub, 2500, 413);
 
         char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -33477,11 +28710,6 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
     }
 }
 
-/* Checks that an access token longer than the Authorization header allows is
- * reported as too long and not sent. If the agent cut it to fit and sent it,
- * the API would refuse it as UNAUTHENTICATED, the agent would fetch a new one
- * and cut it the same way, for as long as the agent ran. The log would also
- * point to Workload Identity, which is the right place to look. */
 static void gcp_says_a_token_too_long(env *e, it_stub *meta, it_stub *api)
 {
     it_stub_token_pad(meta, 3000);
@@ -33494,7 +28722,6 @@ static void gcp_says_a_token_too_long(env *e, it_stub *meta, it_stub *api)
     unsigned long long sent = 1;
     CHECK(it_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 0);
-    /* A request that was never sent is not counted as a request either. */
     unsigned long long requests = 1;
     CHECK(it_metric(e->port, "logagent_sink_requests_total{sink=\"gcp\"}", &requests));
     CHECK_U64(requests, 0);
@@ -33528,10 +28755,6 @@ static void scenario_grpc_gcp_says_a_token_too_long(void)
 }
 #endif
 
-/* Checks the same rise of the ceiling for Elasticsearch and OTLP. Without it,
- * after one halved request, every later request would stay at half the size for
- * the life of the process. Forty documents are about thirty kilobytes, and
- * forty OTLP records about six. */
 static void scenario_es_ceiling_climbs_back_after_a_413(void)
 {
     env e;
@@ -33561,14 +28784,6 @@ static void scenario_otlp_ceiling_climbs_back_after_a_413(void)
     env_done(&e);
 }
 
-/* Checks that records set aside after a request was refused as too large are
- * not acknowledged at a stop. The agent stops while part of the batch waits and
- * another part has no response yet. It has delivered none of it, so the next
- * agent must read all of it again. Two files of twenty lines each are used so
- * that one file is entirely among the waiting records. If the stop released
- * them, that file's records would be acknowledged and its position written to
- * its end without any record being delivered, and the next agent would not read
- * it. */
 static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
 {
     env e;
@@ -33578,8 +28793,6 @@ static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
-    /* The stub refuses a request over the limit as too large, and never
-     * responds to a request within it. */
     CHECK(it_stub_start(&stub, port, dir, IT_STUB_HANG));
     it_stub_max_body(&stub, 2500, 413);
 
@@ -33589,8 +28802,6 @@ static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
     write_lines(two, 20, "a line that is one of forty in a request something calls too large");
     otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n    timeout: 2s\n");
 
-    /* Forty are refused, then twenty. Ten are sent and get no response, with
-     * thirty waiting behind them. */
     env_start_config(&e);
     CHECK(it_stub_wait_requests(&stub, 3, 10000));
     it_sleep_ms(200);
@@ -33601,7 +28812,6 @@ static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
     it_signal(&e.proc, SIGTERM);
     CHECK(it_wait(&e.proc, 15000) == 0);
 
-    /* The next agent, with a receiver that responds, sends all forty. */
     it_stub_stop(&stub);
     CHECK(it_stub_start(&stub, port, dir, 200));
     it_stub_max_body(&stub, 0, 413);
@@ -33615,12 +28825,6 @@ static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
     env_done(&e);
 }
 
-/* Checks that records that waited are sent before records read after them.
- * Eighty numbered lines from one container with a batch of forty. The first
- * forty are refused for their size and wait, with the next forty already in the
- * queue behind them. They must arrive in the order they were written. The part
- * of a refused batch that was set aside is not overtaken by lines read after
- * it. */
 static void scenario_otlp_what_waited_goes_first(void)
 {
     enum { LINES = 80 };
@@ -33674,9 +28878,6 @@ static void scenario_otlp_what_waited_goes_first(void)
     env_done(&e);
 }
 
-/* Checks that a record too large on its own is dropped and named. That is the
- * only case where a "too large" response is the record's fault. The records
- * sent with it are delivered. */
 static void scenario_otlp_drops_a_record_too_large_alone(void)
 {
     env e;
@@ -33710,11 +28911,6 @@ static void scenario_otlp_drops_a_record_too_large_alone(void)
     env_done(&e);
 }
 
-/* Checks that a record larger than a batch, but smaller than a request, is sent
- * whole. A record larger than a request may be is cut to fit and marked as cut.
- * Two such records are used: a long line of text, and a line of bytes that are
- * not UTF-8, which the repair turns into three bytes each. Neither is dropped.
- * Lines this long need the input's limits raised above their defaults. */
 static void scenario_otlp_sends_a_record_heavier_than_a_batch(void)
 {
     enum { MIB = 1024 * 1024 };
@@ -33776,10 +28972,6 @@ static void scenario_otlp_sends_a_record_heavier_than_a_batch(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Checks the same message over OTLP/gRPC with gzip. gRPC declares gzip in its
- * own frame and not in a Content-Encoding header. Both parts are checked: the
- * header the server routes on, and the flag byte in the five-byte prefix that
- * marks the message as compressed. */
 static void scenario_otlp_grpc_gzip(void)
 {
     env e;
@@ -33796,10 +28988,6 @@ static void scenario_otlp_grpc_gzip(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
     env_start_config(&e);
 
-    /* Written at once, so that one read puts them into one batch. Written one
-     * at a time, a slow runner could read the first line before the others
-     * arrive, the timer would send it alone, and the last request would not
-     * hold all of them. */
     write_lines_at_once(log, 4, "over grpc");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 15000));
 
@@ -33810,8 +28998,6 @@ static void scenario_otlp_grpc_gzip(void)
     CHECK_STR(v, "/opentelemetry.proto.collector.logs.v1.LogsService/Export");
     CHECK(it_stub_last_header(&stub, "content-type", v, sizeof(v)));
     CHECK_STR(v, "application/grpc");
-    /* The frame's flag byte must match the header, or a receiver reads a gzip
-     * member as protobuf. */
     CHECK(it_stub_last_header(&stub, "x-grpc-compressed-flag", v, sizeof(v)));
     CHECK_STR(v, "1");
 
@@ -33827,8 +29013,6 @@ static void scenario_otlp_grpc_gzip(void)
     free(log);
 }
 
-/* Checks uncompressed gRPC, to show that the flag and the header follow the
- * setting and are not always on. */
 static void scenario_otlp_grpc_plain(void)
 {
     env e;
@@ -33845,10 +29029,6 @@ static void scenario_otlp_grpc_plain(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
     env_start_config(&e);
 
-    /* Written at once, so that one read puts them into one batch. Written one
-     * at a time, a slow runner could read the first line before the others
-     * arrive, the timer would send it alone, and the last request would not
-     * hold all of them. */
     write_lines_at_once(log, 2, "plain grpc");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
 
@@ -33867,11 +29047,6 @@ static void scenario_otlp_grpc_plain(void)
     free(log);
 }
 
-/* Checks that headers reach the wire over gRPC too.
- *
- * gRPC metadata is just HTTP/2 headers. A sink that sent them on one transport
- * and not the other would give a vendor no credentials at all, from a
- * configuration that looks correct and with a 401 that names nothing. */
 static void scenario_otlp_grpc_headers(void)
 {
     env e;
@@ -33908,11 +29083,9 @@ static void scenario_otlp_grpc_headers(void)
     CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
     CHECK_STR(v, "hcaik_grpc_first");
 
-    /* A rotated Secret reaches the next call. The client uses the header list
-     * instead of copying it, so re-reading the Secret is enough. */
     write_secret(secret, "x-honeycomb-team: hcaik_grpc_second\n");
     unsigned before = it_stub_requests(&stub);
-    it_stub_grpc_reply(&stub, 16, nullptr, 0); /* UNAUTHENTICATED */
+    it_stub_grpc_reply(&stub, 16, nullptr, 0);
     write_lines(log, 1, "after rotation");
     CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
     it_stub_grpc_reply(&stub, 0, nullptr, 0);
@@ -33929,9 +29102,6 @@ static void scenario_otlp_grpc_headers(void)
     free(log);
 }
 
-/* Checks that a gRPC status the specification does not list is permanent, and a
- * listed one is retried. This is the set that otlp_grpc_retryable() returns,
- * checked where it changes the agent's behavior. */
 static void scenario_otlp_grpc_status_policy(void)
 {
     env e;
@@ -33943,7 +29113,6 @@ static void scenario_otlp_grpc_status_policy(void)
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
 
-    /* INVALID_ARGUMENT is not on OTLP's list, so the batch is dropped. */
     it_stub_grpc_reply(&stub, 3, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -33956,7 +29125,6 @@ static void scenario_otlp_grpc_status_policy(void)
     CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
     CHECK_U64(retries, 0);
 
-    /* UNAVAILABLE is on the list, so the same records are sent again. */
     unsigned before = it_stub_requests(&stub);
     it_stub_grpc_reply(&stub, 14, nullptr, 0);
     write_lines(log, 2, "later");
@@ -33969,10 +29137,6 @@ static void scenario_otlp_grpc_status_policy(void)
     free(log);
 }
 
-/* Checks that a stream that ends without grpc-status is not a response. The
- * receiver did not reject the batch. Something between the agent and the
- * receiver ended the call. The batch is kept and sent again. It is not on
- * OTLP's list of statuses to drop for, because it is not a status. */
 static void scenario_otlp_grpc_holds_a_batch_that_got_no_status(void)
 {
     for (int trailers_only = 0; trailers_only < 2; trailers_only++) {
@@ -34007,8 +29171,6 @@ static void scenario_otlp_grpc_holds_a_batch_that_got_no_status(void)
     }
 }
 
-/* Checks that UNAUTHENTICATED with literal headers keeps and retries the batch,
- * as over HTTP, even though there is no Secret to re-read. */
 static void scenario_otlp_grpc_holds_unauthenticated_with_literal_headers(void)
 {
     env e;
@@ -34045,13 +29207,9 @@ static void scenario_otlp_grpc_holds_unauthenticated_with_literal_headers(void)
     it_stub_stop(&stub);
     free(log);
 }
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
 #if LOGAGENT_HAVE_H2
-/* Checks the whole layout of one write in protobuf. The request sets
- * partial_success, and every entry carries the identity Cloud Logging needs to
- * store it. This is the same list that the REST scenario checks, in a different
- * encoding. */
 static void scenario_grpc_gcp_delivers(void)
 {
     env e;
@@ -34084,7 +29242,6 @@ static void scenario_grpc_gcp_delivers(void)
     CHECK(pb_first(resource.data, resource.len, 1, &f));
     CHECK(pb_str_is(&f, "k8s_container"));
 
-    /* All six resource labels, from the metadata stub and the file's path. */
     CHECK(pb_map_find(resource.data, resource.len, 2, "project_id", &f));
     CHECK(pb_str_is(&f, "it-project"));
     CHECK(pb_map_find(resource.data, resource.len, 2, "cluster_name", &f));
@@ -34098,19 +29255,17 @@ static void scenario_grpc_gcp_delivers(void)
     CHECK(pb_map_find(resource.data, resource.len, 2, "container_name", &f));
     CHECK(pb_str_is(&f, "app"));
 
-    /* A timestamp with seconds, an insertId, and the line as text. */
     pb_field ts;
     CHECK(pb_first(entry.data, entry.len, 9, &ts));
     CHECK(pb_first(ts.data, ts.len, 1, &f));
-    CHECK(f.varint > 1700000000ull); /* a real epoch second, not zero */
+    CHECK(f.varint > 1700000000ull);
 
-    CHECK(pb_first(entry.data, entry.len, 4, &f)); /* insert_id */
+    CHECK(pb_first(entry.data, entry.len, 4, &f));
     CHECK(f.len > 0);
 
-    CHECK(pb_first(entry.data, entry.len, 3, &f)); /* text_payload */
+    CHECK(pb_first(entry.data, entry.len, 3, &f));
     CHECK(pb_str_is(&f, "over grpc"));
 
-    /* The node, under the label name that GKE's own agent uses. */
     CHECK(grpc_entry_label(&entry, "compute.googleapis.com/resource_name", &f));
     CHECK(pb_str_is(&f, "it-node"));
 
@@ -34118,7 +29273,6 @@ static void scenario_grpc_gcp_delivers(void)
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
     CHECK_U64(dropped, 0);
 
-    /* One token, fetched once and not per batch. */
     CHECK_U64(it_stub_tokens_issued(&gg.g.meta), 1);
 
     env_stop(&e);
@@ -34127,11 +29281,6 @@ static void scenario_grpc_gcp_delivers(void)
     env_done(&e);
 }
 
-/* Checks that a sink that may have several batches in flight works the same
- * over gRPC. Records go out over gRPC when the batch timeout expires and when
- * the batch is full, and a stop sends what is left. The sink uses one lane,
- * because this load never needs a second. The stub accepts one connection at a
- * time, so a second lane would be caused by the test itself. */
 static void scenario_grpc_gcp_behind_lanes(void)
 {
     env e;
@@ -34162,16 +29311,10 @@ static void scenario_grpc_gcp_behind_lanes(void)
 
     unsigned before = it_stub_requests(&gg.api);
     write_lines(log, 7, "left when it stops");
-    /* Waits until the lines are read, because a stop does not read and sends
-     * only what was already read. They come after a thousand lines written at
-     * once, so they are read at the next interval and not as soon as they are
-     * written. */
     CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1047, 5000));
     env_stop(&e);
     CHECK(it_stub_requests(&gg.api) > before);
 
-    /* The stop left nothing unsent. Otherwise the agent that starts now would
-     * send these seven. */
     env_start_config(&e);
     it_sleep_ms(500);
     unsigned long long again = 9;
@@ -34184,9 +29327,6 @@ static void scenario_grpc_gcp_behind_lanes(void)
     env_done(&e);
 }
 
-/* Checks the same batch as "cloud logging says once what its entries share",
- * over gRPC. The request's own log_name, resource and labels are fields 1, 2
- * and 3. An entry's are fields 12, 8 and 11. */
 static void scenario_grpc_gcp_says_once_what_entries_share(void)
 {
     env e;
@@ -34224,7 +29364,6 @@ static void scenario_grpc_gcp_says_once_what_entries_share(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 9, 10000));
     CHECK(grpc_last_request(&gg.api));
 
-    /* The request's own fields. */
     pb_field f, resource;
     CHECK(pb_first(g_pb_body, g_pb_len, 1, &f));
     CHECK(pb_str_is(&f, "projects/it-project/logs/stderr"));
@@ -34236,8 +29375,6 @@ static void scenario_grpc_gcp_says_once_what_entries_share(void)
     CHECK(pb_map_find(g_pb_body, g_pb_len, 3, "compute.googleapis.com/resource_name", &f));
     CHECK(pb_str_is(&f, "it-node"));
 
-    /* The entries. For each one: whether it has its own log name and its own
-     * resource, and its values after the request's values are filled in. */
     static const struct {
         const char *text, *pod, *log;
         bool        own_name, own_resource;
@@ -34286,9 +29423,6 @@ static void scenario_grpc_gcp_says_once_what_entries_share(void)
     env_done(&e);
 }
 
-/* Checks that severity is an enum on the wire over gRPC, not the word used over
- * REST. The numbers are a hundred apart, and a wrong one would store an error
- * as info. */
 static void scenario_grpc_gcp_severity(void)
 {
     env e;
@@ -34306,8 +29440,8 @@ static void scenario_grpc_gcp_severity(void)
     CHECK(grpc_last_request(&gg.api));
     pb_field entry, f;
     CHECK(grpc_entry(0, &entry));
-    CHECK(pb_first(entry.data, entry.len, 10, &f)); /* severity */
-    CHECK_U64(f.varint, 500);                       /* ERROR */
+    CHECK(pb_first(entry.data, entry.len, 10, &f));
+    CHECK_U64(f.varint, 500);
 
     env_stop(&e);
     grpc_gcp_stop(&gg);
@@ -34315,11 +29449,6 @@ static void scenario_grpc_gcp_severity(void)
     env_done(&e);
 }
 
-/* Checks that a number stays a number, as an IEEE 754 double because that is
- * what a google.protobuf.Value holds, and that the counterexamples stay
- * strings. The REST path uses the same rule. The difference is that here the
- * rule chooses between two wire types instead of between quoted and unquoted
- * text. */
 static void scenario_grpc_gcp_numbers(void)
 {
     env e;
@@ -34339,13 +29468,11 @@ static void scenario_grpc_gcp_numbers(void)
     CHECK(grpc_last_request(&gg.api));
     pb_field entry, payload, v;
     CHECK(grpc_entry(0, &entry));
-    CHECK(pb_first(entry.data, entry.len, 6, &payload)); /* json_payload, a Struct */
+    CHECK(pb_first(entry.data, entry.len, 6, &payload));
 
-    /* Struct.fields is a map<string, Value>. A Value is a oneof, so the check
-     * is which field number is set. */
     CHECK(pb_map_find(payload.data, payload.len, 1, "free_pct", &v));
     pb_field kind;
-    CHECK(pb_first(v.data, v.len, 2, &kind)); /* number_value */
+    CHECK(pb_first(v.data, v.len, 2, &kind));
     CHECK(pb_double_is(&kind, 7.0));
 
     CHECK(pb_map_find(payload.data, payload.len, 1, "ratio", &v));
@@ -34353,19 +29480,15 @@ static void scenario_grpc_gcp_numbers(void)
     CHECK(pb_double_is(&kind, 0.25));
 
     CHECK(pb_map_find(payload.data, payload.len, 1, "healthy", &v));
-    CHECK(pb_first(v.data, v.len, 4, &kind)); /* bool_value */
+    CHECK(pb_first(v.data, v.len, 4, &kind));
     CHECK_U64(kind.varint, 1);
 
-    /* Not taken into the payload at all, because parse.json.lift_nulls is off
-     * by default. */
     CHECK(!pb_map_find(payload.data, payload.len, 1, "absent", &v));
 
-    /* A value with a leading zero is an identifier, not a number. */
     CHECK(pb_map_find(payload.data, payload.len, 1, "node_id", &v));
-    CHECK(pb_first(v.data, v.len, 3, &kind)); /* string_value */
+    CHECK(pb_first(v.data, v.len, 3, &kind));
     CHECK(pb_str_is(&kind, "007"));
 
-    /* The message is a field of the payload, not a second copy. */
     CHECK(pb_map_find(payload.data, payload.len, 1, "message", &v));
     CHECK(pb_first(v.data, v.len, 3, &kind));
     CHECK(pb_str_is(&kind, "m"));
@@ -34376,9 +29499,6 @@ static void scenario_grpc_gcp_numbers(void)
     env_done(&e);
 }
 
-/* Checks that an access log becomes an HttpRequest, where the sizes are real
- * int64 values and the latency is a Duration. The REST path must write both as
- * text, because proto3's JSON mapping does so. */
 static void scenario_grpc_gcp_http_request(void)
 {
     env e;
@@ -34399,7 +29519,7 @@ static void scenario_grpc_gcp_http_request(void)
     CHECK(grpc_last_request(&gg.api));
     pb_field entry, hr, f;
     CHECK(grpc_entry(0, &entry));
-    CHECK(pb_first(entry.data, entry.len, 7, &hr)); /* http_request */
+    CHECK(pb_first(entry.data, entry.len, 7, &hr));
 
     CHECK(pb_first(hr.data, hr.len, 1, &f));
     CHECK(pb_str_is(&f, "GET"));
@@ -34408,14 +29528,11 @@ static void scenario_grpc_gcp_http_request(void)
     CHECK(pb_first(hr.data, hr.len, 15, &f));
     CHECK(pb_str_is(&f, "HTTP/1.1"));
 
-    /* status is an int32 and response_size an int64, so both are numbers, not
-     * text. */
     CHECK(pb_first(hr.data, hr.len, 4, &f));
     CHECK_U64(f.varint, 404);
     CHECK(pb_first(hr.data, hr.len, 5, &f));
     CHECK_U64(f.varint, 321);
 
-    /* 1500ms is one second plus half a billion nanoseconds. */
     pb_field latency;
     CHECK(pb_first(hr.data, hr.len, 14, &latency));
     CHECK(pb_first(latency.data, latency.len, 1, &f));
@@ -34429,9 +29546,6 @@ static void scenario_grpc_gcp_http_request(void)
     env_done(&e);
 }
 
-/* Checks that label_fields still moves a field into the labels, and that labels
- * are still a map of strings there. A number moved into a label keeps its text,
- * because a label value is a string. */
 static void scenario_grpc_gcp_label_fields(void)
 {
     env e;
@@ -34452,7 +29566,6 @@ static void scenario_grpc_gcp_label_fields(void)
     CHECK(pb_map_find(entry.data, entry.len, 11, "tenant", &f));
     CHECK(pb_str_is(&f, "acme"));
 
-    /* The field is moved out of the payload, not copied into both. */
     pb_field payload, v;
     CHECK(pb_first(entry.data, entry.len, 6, &payload));
     CHECK(!pb_map_find(payload.data, payload.len, 1, "tenant", &v));
@@ -34464,10 +29577,6 @@ static void scenario_grpc_gcp_label_fields(void)
     env_done(&e);
 }
 
-/* Checks the same three markers over gRPC, which encodes them differently.
- *
- * Both encoders read one list, so that they never disagree about what an entry
- * contains. This test would notice if only one of them changed. */
 static void scenario_grpc_gcp_record_markers(void)
 {
     env e;
@@ -34515,9 +29624,6 @@ static void scenario_grpc_gcp_record_markers(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
     CHECK(grpc_last_request(&gg.api));
 
-    /* Entry 0 was joined from two CRI writes, entry 1 was cut at the limit, and
-     * entry 2 is four lines of stack trace. The markers are read by name from
-     * the labels map, which is field 11 of a LogEntry. */
     pb_field entry, f;
     CHECK(grpc_entry(0, &entry));
     CHECK(pb_map_find(entry.data, entry.len, 11, "reassembled", &f));
@@ -34530,7 +29636,6 @@ static void scenario_grpc_gcp_record_markers(void)
     CHECK(grpc_entry(2, &entry));
     CHECK(pb_map_find(entry.data, entry.len, 11, "joined_lines", &f));
     CHECK(pb_str_is(&f, "4"));
-    /* No marker that an entry does not need. */
     CHECK(!pb_map_find(entry.data, entry.len, 11, "truncated", &f));
 
     env_stop(&e);
@@ -34539,9 +29644,6 @@ static void scenario_grpc_gcp_record_markers(void)
     env_done(&e);
 }
 
-/* Checks partialSuccess over gRPC. The call returns INVALID_ARGUMENT with the
- * refused entries in the status details, and all other entries were written. A
- * client that read only the status would drop the whole batch. */
 static void scenario_grpc_gcp_partial_success(void)
 {
     env e;
@@ -34568,9 +29670,6 @@ static void scenario_grpc_gcp_partial_success(void)
     pb_end(&detail, any);
     it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
 
-    /* The refusals name entries by their index in the request, so the four must
-     * go in one request: the batch is cut by count, and the lines are written
-     * at once. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     grpc_gcp_config_batch(&e, &gg, BATCH_OF(4), "");
     env_start_config(&e);
@@ -34589,8 +29688,6 @@ static void scenario_grpc_gcp_partial_success(void)
     env_done(&e);
 }
 
-/* Checks that UNAUTHENTICATED is not permanent. The agent drops the token,
- * fetches a new one and sends the batch again. Nothing is lost meanwhile. */
 static void scenario_grpc_gcp_refreshes_token(void)
 {
     env e;
@@ -34607,13 +29704,9 @@ static void scenario_grpc_gcp_refreshes_token(void)
     write_lines(log, 2, "needs a token");
     CHECK(it_stub_wait_requests(&gg.api, 2, 10000));
 
-    /* Refused, retried, and nothing dropped. */
     unsigned long long dropped = 99;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
     CHECK_U64(dropped, 0);
-    /* A second token was requested, which is why the token is invalidated.
-     * Without that, every retry would send the token the server just
-     * refused. */
     CHECK(it_stub_tokens_issued(&gg.g.meta) >= 2);
 
     it_stub_grpc_reply(&gg.api, 0, nullptr, 0);
@@ -34625,9 +29718,6 @@ static void scenario_grpc_gcp_refreshes_token(void)
     env_done(&e);
 }
 
-/* Checks that a code that cannot recover ends the batch, and a code that can
- * recover is retried. These two cases make up the delivery policy. Getting them
- * the wrong way round causes either an endless loop or a silent loss. */
 static void scenario_grpc_gcp_drops_and_retries(void)
 {
     env e;
@@ -34635,7 +29725,6 @@ static void scenario_grpc_gcp_drops_and_retries(void)
     grpc_gcp gg;
     grpc_gcp_start(&gg, &e);
 
-    /* NOT_FOUND means the project does not exist, and resending cannot help. */
     it_stub_grpc_reply(&gg.api, GRPC_NOT_FOUND, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -34645,10 +29734,8 @@ static void scenario_grpc_gcp_drops_and_retries(void)
     write_lines(log, 2, "nowhere to put it");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
     it_sleep_ms(600);
-    CHECK(it_stub_requests(&gg.api) <= 2); /* dropped, not retried in a loop */
+    CHECK(it_stub_requests(&gg.api) <= 2);
 
-    /* UNAVAILABLE is the other case: the batch is kept, retried, and delivered
-     * when the server is back. */
     it_stub_grpc_reply(&gg.api, GRPC_UNAVAILABLE, nullptr, 0);
     write_lines(log, 2, "come back later");
     CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 10000));
@@ -34662,12 +29749,9 @@ static void scenario_grpc_gcp_drops_and_retries(void)
     env_done(&e);
 }
 
-/* Checks that CANCELLED and ABORTED keep the batch and send it again. These
- * codes are about the call, not the entries, for example a proxy that dropped
- * the stream or a backend that went down during the call. */
 static void scenario_grpc_gcp_holds_what_was_cut_short(void)
 {
-    static const int CODE[] = { 1 /* CANCELLED */, 10 /* ABORTED */ };
+    static const int CODE[] = { 1, 10 };
     for (size_t i = 0; i < _Countof(CODE); i++) {
         env e;
         env_init(&e);
@@ -34695,11 +29779,6 @@ static void scenario_grpc_gcp_holds_what_was_cut_short(void)
     }
 }
 
-/* Checks a long list of refused entries. A batch has up to a thousand entries,
- * and each refused one is named. Here 600 of 800 are refused, about thirty
- * kilobytes of status details, and the 200 that were written are counted as
- * written. If the agent had room for only eight kilobytes of details, it could
- * not read the list and would count a partly refused batch as refused whole. */
 static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
 {
     enum { SENT = 800, REFUSED = 600 };
@@ -34731,7 +29810,6 @@ static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
     CHECK(detail.len > 24 * 1024 && detail.len < 47 * 1024);
     it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
 
-    /* Written before the agent starts, so that they form one batch. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, SENT, "partly refused");
     grpc_gcp_config(&e, &gg, "    batch_entries: 1000\n");
@@ -34753,15 +29831,6 @@ static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
     env_done(&e);
 }
 
-/* Checks a thousand refusals, each with a message as long as one that quotes
- * what it refused. That is about two hundred kilobytes of status details: one
- * trailer field three times the 64 KiB an HTTP/2 decoder accepts by default,
- * sent in more CONTINUATION frames than it accepts by default. The agent reads
- * the response. It counts the refused entries as refused and the rest as
- * written, sends the batch once, and sends what comes after it. A response that
- * cannot be read is not a result. The batch would then be sent again, refused
- * again with the same messages, and would block everything behind it for as
- * long as the agent ran. */
 static void scenario_grpc_gcp_reads_refusals_longer_than_a_header_field(void)
 {
     enum { SENT = 1000, REFUSED = 950 };
@@ -34797,7 +29866,6 @@ static void scenario_grpc_gcp_reads_refusals_longer_than_a_header_field(void)
     CHECK(detail.len > 192 * 1024 && detail.len < 256 * 1024);
     it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
 
-    /* Written before the agent starts, so that they form one batch. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, SENT, "partly refused");
     grpc_gcp_config(&e, &gg, "    batch_entries: 1000\n");
@@ -34824,11 +29892,6 @@ static void scenario_grpc_gcp_reads_refusals_longer_than_a_header_field(void)
     env_done(&e);
 }
 
-/* Checks that a header longer than the agent decodes is reported as a response
- * the agent cannot read. The log must not report that the connection was
- * closed. The server does close it after the agent refuses its headers, but
- * that message would send an operator looking for a network fault. The batch is
- * kept, not counted, and is sent once responses can be read. */
 static void scenario_grpc_gcp_says_when_headers_are_too_long_to_read(void)
 {
     env e;
@@ -34861,12 +29924,6 @@ static void scenario_grpc_gcp_says_when_headers_are_too_long_to_read(void)
     env_done(&e);
 }
 
-/* Checks bytes that are not valid UTF-8, which a log line may contain. Over
- * REST they are escaped. Here they would make a proto3 string that is not valid
- * UTF-8, and Cloud Logging refuses such a request whole. It does so at the
- * parse stage, before partial_success applies, so one bad byte would drop every
- * entry in the same batch. The agent replaces them with U+FFFD, as the JSON
- * path does. */
 static void scenario_grpc_gcp_hostile_bytes(void)
 {
     env e;
@@ -34878,8 +29935,6 @@ static void scenario_grpc_gcp_hostile_bytes(void)
     grpc_gcp_config_batch(&e, &gg, BATCH_OF(2), "");
     env_start_config(&e);
 
-    /* Bad bytes in the message, and in a parsed field's key and value. All
-     * three are proto3 strings, and all three come from the line. */
     it_append_cri(log, TS, "stdout", "F", "plain \xC3\x28 text");
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"fields \xE0\x80 here\",\"ke\xF5y\":\"va\xC3\x28lue\"}");
@@ -34891,13 +29946,11 @@ static void scenario_grpc_gcp_hostile_bytes(void)
 
     CHECK(grpc_last_request(&gg.api));
 
-    /* The first entry's payload is the line with the bad byte replaced. */
     pb_field entry, f;
     CHECK(grpc_entry(0, &entry));
-    CHECK(pb_first(entry.data, entry.len, 3, &f)); /* text_payload */
+    CHECK(pb_first(entry.data, entry.len, 3, &f));
     CHECK(pb_str_is(&f, "plain \xEF\xBF\xBD( text"));
 
-    /* The second entry's key and value in the Struct. */
     pb_field payload, v, kind;
     CHECK(grpc_entry(1, &entry));
     CHECK(pb_first(entry.data, entry.len, 6, &payload));
@@ -34914,43 +29967,12 @@ static void scenario_grpc_gcp_hostile_bytes(void)
     env_done(&e);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* Measures what the two transports cost.
- *
- * The gRPC path exists because it is the API's native format, not because
- * anybody measured it, so this test measures it. Four runs read the *same*
- * twenty thousand lines, written to disk before the agent starts so that the
- * generator is not part of what is timed: one with no sink, one delivering to
- * a file, one over REST and one over gRPC. Everything before the sink (the
- * tailing, the parsing, the routing) is identical in all runs, so the
- * difference from the baseline is the transport alone.
- *
- * TLS is off in all runs, because both stubs are plaintext. This compares
- * encoding and framing, not encryption, which costs the same either way.
- *
- * The test checks only what would be a defect: protobuf must not be larger
- * than the JSON it replaces. It prints the rest, because a number that varies
- * with the machine is a measurement, not a test. At this size the REST sink's
- * own cost is below the noise, and the sink-only line is not printed. Raise
- * CMP_LINES to see it.
- *
- * One number depends on the stub, not on Google. The wakeup count depends on
- * the peer's flow-control window, and the stub advertises nghttp2's default of
- * 64 KB. A server that offers a larger window needs fewer round trips for the
- * same batch.
- */
 #if LOGAGENT_HAVE_H2
 
 #define CMP_LINES 20000
 
-/* Stops the agent and returns its CPU time in microseconds, measured exactly.
- *
- * /proc/<pid>/stat counts in clock ticks (ten milliseconds here). That is
- * coarser than what is measured, so a real difference could hide inside one
- * tick. wait4() returns the child's rusage with microsecond resolution, so this
- * function stops and reaps the agent instead of env_stop(). It clears the pid
- * so that nothing waits for the process twice. */
 static uint64_t g_last_switches;
 
 static uint64_t stop_and_measure_cpu_us(env *e)
@@ -34963,8 +29985,6 @@ static uint64_t stop_and_measure_cpu_us(env *e)
     int           st;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
-    /* Polls instead of blocking, so that an agent that ignores the signal fails
-     * the suite instead of hanging it. */
     pid_t got = 0;
     for (int waited = 0; waited < 10000; waited += 20) {
         got = wait4(e->proc.pid, &st, WNOHANG, &ru);
@@ -34979,9 +29999,6 @@ static uint64_t stop_and_measure_cpu_us(env *e)
     if (got < 0)
         return 0;
     e->proc.pid = 0;
-    /* The count adds voluntary and involuntary switches. Voluntary switches are
-     * the loop blocking in epoll_wait and being woken, so they count round
-     * trips. That tells a per-byte cost apart from a per-wakeup cost. */
     g_last_switches = (uint64_t)ru.ru_nvcsw + (uint64_t)ru.ru_nivcsw;
 
     return (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec +
@@ -34996,7 +30013,6 @@ typedef struct {
     uint64_t switches;
 } cmp_result;
 
-/* Runs the agent once over the same lines with one sink configuration. */
 static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
                     const grpc_gcp *gg, const gcp_stubs *rest)
 {
@@ -35005,8 +30021,6 @@ static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
-    /* Written before the agent starts, so that the whole file is backlog and
-     * the run measures the work under test rather than a generator. */
     for (int i = 0; i < CMP_LINES; i++) {
         char msg[256];
         snprintf(msg, sizeof(msg),
@@ -35018,17 +30032,10 @@ static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
         it_append_cri(log, TS, "stdout", "F", msg);
     }
 
-    /* A configuration without any sink is not valid, because a route must name
-     * one. So the case without a sink uses a drop rule instead. The pipeline
-     * does everything up to delivery and then does not deliver. */
     if (sink_yaml[0] == '\0')
         env_config(&e,
                    "input:\n"
                    "  start_position: beginning\n"
-                   /* Without this the file is never opened, because the watcher
-                    * skips a file whose rules discard everything. That is
-                    * correct behavior, but it measures nothing. Here the point
-                    * is to read and discard. */
                    "  skip_unrouted: false\n"
                    "sinks:\n"
                    "  - { name: out, type: stdout, path: \"/dev/null\" }\n"
@@ -35060,7 +30067,6 @@ static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
     if (it_metric(e.port, "logagent_gcp_writes_total{sink=\"out\"}", &v))
         out->writes = v;
     out->entries = CMP_LINES;
-    /* Measured last, because it ends the process that is measured. */
     out->cpu_us   = stop_and_measure_cpu_us(&e);
     out->switches = g_last_switches;
 
@@ -35109,10 +30115,6 @@ static void scenario_transport_comparison(void)
              gg.api_port, gg.g.meta_port);
 
     cmp_result none = { 0 }, base = { 0 }, r = { 0 }, g = { 0 };
-    /* Everything except a sink: the pipeline's own cost, which the three runs
-     * below are compared with. Subtracting the file sink instead would subtract
-     * a second JSON encoder and a write syscall, and report the difference
-     * between two sinks as the cost of one. */
     cmp_run("", "logagent_records_dropped_total", &none, &gg, &rest);
     cmp_run(base_yaml, "logagent_sink_sent_total{sink=\"out\"}", &base, &gg, &rest);
     cmp_run(rest_yaml, "logagent_sink_sent_total{sink=\"out\"}", &r, &gg, &rest);
@@ -35145,7 +30147,6 @@ static void scenario_transport_comparison(void)
                 (double)(r.cpu_us - none.cpu_us) / CMP_LINES,
                 (double)(g.cpu_us - none.cpu_us) / CMP_LINES);
 
-    /* The only result that would be a defect rather than a measurement. */
     CHECK(g.wire_bytes > 0 && r.wire_bytes > 0);
     CHECK(g.wire_bytes <= r.wire_bytes);
 
@@ -35155,14 +30156,8 @@ static void scenario_transport_comparison(void)
     env_done(&holder);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* Checks timestamps across seconds. The agent formats the timestamp once a
- * second and fills in the fraction per record. That saves about three percent
- * of the agent's CPU, but it is wrong if a record ever gets another record's
- * second. Four records: two inside one second, one in the next second, and a
- * fourth back in the first second, because a cache that only moves forward is
- * not tested by forward times alone. */
 static void scenario_gcp_timestamps_across_seconds(void)
 {
     env e;
@@ -35173,8 +30168,6 @@ static void scenario_gcp_timestamps_across_seconds(void)
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
-    /* Written before the agent starts, so that all four are read together and
-     * the one body the stub keeps contains all of them. */
     it_append_cri(log, "2026-08-21T09:00:00.000000001Z", "stdout", "F", "one");
     it_append_cri(log, "2026-08-21T09:00:00.999999999Z", "stdout", "F", "two");
     it_append_cri(log, "2026-08-21T09:00:01.500000000Z", "stdout", "F", "three");
@@ -35188,8 +30181,6 @@ static void scenario_gcp_timestamps_across_seconds(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Each timestamp must be exact, including the nine digits. Writing a
-     * fraction into a cached second is the subtle error this test looks for. */
     CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.000000001Z\"") != nullptr);
     CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.999999999Z\"") != nullptr);
     CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:01.500000000Z\"") != nullptr);
@@ -35201,18 +30192,7 @@ static void scenario_gcp_timestamps_across_seconds(void)
     env_done(&e);
 }
 
-/* ------------------------------------------------------------------ gRPC -- */
-
 #if LOGAGENT_HAVE_H2
-
-/* Tests that drive the gRPC client directly, without an agent.
- *
- * Every other test in this file starts the binary and checks its output.
- * That suits behavior, but not a transport. A batch that arrives shows that
- * the framing worked, but a batch that does not arrive does not show which of
- * five layers dropped it. These tests run the client in this process against
- * the stub, so a failure names the layer.
- */
 
 typedef struct {
     bool     fired;
@@ -35238,7 +30218,6 @@ static void grpc_capture(void *ud, const grpc_response *r)
     snprintf(out->error, sizeof(out->error), "%s", r->error ? r->error : "");
 }
 
-/* Runs the loop until the call completes or the timeout passes. */
 static bool grpc_pump(evloop *l, grpc_client *gc, grpc_result *res, int timeout_ms)
 {
     for (int waited = 0; waited < timeout_ms && !res->fired; waited += 20) {
@@ -35248,8 +30227,6 @@ static bool grpc_pump(evloop *l, grpc_client *gc, grpc_result *res, int timeout_
     return res->fired;
 }
 
-/* Encodes one request message, so that the stub captures something
- * recognizable. Field 1 is a string, as in every message used here. */
 static size_t grpc_test_message(char *out, size_t cap, const char *text)
 {
     buf b = BUF_INIT;
@@ -35302,8 +30279,6 @@ static void grpc_env_stop(grpc_env *g)
     it_stub_stop(&g->stub);
 }
 
-/* Checks the whole round trip: a request with a body, a response with a message
- * and trailers, and OK read from the trailer, not from :status. */
 static void scenario_grpc_round_trip(void)
 {
     env e;
@@ -35323,12 +30298,8 @@ static void scenario_grpc_round_trip(void)
 
     CHECK(res.ok);
     CHECK_U64(res.code, GRPC_OK);
-    /* The stub responds with an empty WriteLogEntriesResponse: a five-byte
-     * frame header and no message. So the body the client returns is empty, and
-     * the framing shows that the response arrived. */
     CHECK_U64(res.body_len, 0);
 
-    /* The stub received the message with the five-byte prefix removed. */
     static char got[256];
     size_t      got_len = it_stub_last_body(&g.stub, got, sizeof(got));
     CHECK_U64(got_len, n);
@@ -35340,8 +30311,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a status that is not OK, arriving after the body, with details
- * attached. Cloud Logging uses this form to report which entries it refused. */
 static void scenario_grpc_status_with_details(void)
 {
     env e;
@@ -35350,8 +30319,6 @@ static void scenario_grpc_status_with_details(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    /* A google.rpc.Status that holds a WriteLogEntriesPartialErrors with two
-     * entries, built the way the server builds it. */
     buf detail = BUF_INIT;
     pb_int32(&detail, 1, 3);
     pb_string(&detail, 2, "some entries could not be written");
@@ -35378,7 +30345,6 @@ static void scenario_grpc_status_with_details(void)
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
 
-    /* A refused call still has a result. `ok` is about the transport. */
     CHECK(res.ok);
     CHECK_U64(res.code, GRPC_INVALID_ARGUMENT);
     CHECK_STR(res.message, "the stub said so");
@@ -35390,9 +30356,6 @@ out:
     env_done(&e);
 }
 
-/* Checks Trailers-Only: one HEADERS frame with the status and no body. A server
- * sends this when it refuses the call outright. A client that only looked for
- * trailers after a body would wait forever. */
 static void scenario_grpc_trailers_only(void)
 {
     env e;
@@ -35421,10 +30384,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that an HTTP status other than 200 is translated. Such a status means
- * the call never reached the service, because a proxy or a load balancer
- * responded. There is no gRPC status to read, so the client must choose one,
- * and that choice decides whether the batch is retried or dropped. */
 static void scenario_grpc_http_status_is_translated(void)
 {
     env e;
@@ -35459,10 +30418,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a connection that fails during a call gives no result. This is
- * the whole contract: `ok` false means that the request may be sent again. A
- * client that reported this as a failed RPC would make the sink drop the
- * batch. */
 static void scenario_grpc_reset_is_not_a_verdict(void)
 {
     env e;
@@ -35482,7 +30437,6 @@ static void scenario_grpc_reset_is_not_a_verdict(void)
     CHECK(!res.ok);
     CHECK(res.error[0] != '\0');
 
-    /* The client recovers, and the next call opens a new connection. */
     it_stub_respond(&g.stub, 200);
     it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
     grpc_result again = { 0 };
@@ -35496,10 +30450,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that RESOURCE_EXHAUSTED with google.rpc.RetryInfo is a delay. The
- * server sets when to try again, and for OTLP this decides whether a batch is
- * retried or dropped for good. The client reports it as retry_after_ms, as it
- * does for a pushback trailer. */
 static void scenario_grpc_retry_info_is_a_delay(void)
 {
     env e;
@@ -35508,7 +30458,6 @@ static void scenario_grpc_retry_info_is_a_delay(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    /* Status{code, message, details: [Any{RetryInfo{retry_delay: 5.5s}}]} */
     buf detail = BUF_INIT;
     pb_int32(&detail, 1, GRPC_RESOURCE_EXHAUSTED);
     pb_string(&detail, 2, "slow down");
@@ -35519,8 +30468,8 @@ static void scenario_grpc_retry_info_is_a_delay(void)
     pb_begin(&detail, 2, &val);
     size_t dur;
     pb_begin(&detail, 1, &dur);
-    pb_int32(&detail, 1, 5);         /* seconds */
-    pb_int32(&detail, 2, 500000000); /* nanos */
+    pb_int32(&detail, 1, 5);
+    pb_int32(&detail, 2, 500000000);
     pb_end(&detail, dur);
     pb_end(&detail, val);
     pb_end(&detail, any);
@@ -35535,7 +30484,6 @@ static void scenario_grpc_retry_info_is_a_delay(void)
     CHECK_U64(res.code, GRPC_RESOURCE_EXHAUSTED);
     CHECK_U64(res.retry_after_ms, 5500);
 
-    /* Without RetryInfo, the same status sets no delay. */
     it_stub_grpc_reply(&g.stub, GRPC_RESOURCE_EXHAUSTED, nullptr, 0);
     grpc_result bare = { 0 };
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &bare));
@@ -35549,10 +30497,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that grpc-retry-pushback-ms is used as sent up to one hour, the same
- * limit as for Retry-After. A larger value is not meant seriously, and a value
- * near 2^64 would overflow the sinks' deadline arithmetic into an immediate
- * retry. */
 static void scenario_grpc_pushback_is_capped(void)
 {
     env e;
@@ -35573,7 +30517,7 @@ static void scenario_grpc_pushback_is_capped(void)
     CHECK_U64(res.code, GRPC_UNAVAILABLE);
     CHECK_U64(res.retry_after_ms, 250);
 
-    it_stub_grpc_pushback(&g.stub, "10000000000000"); /* three centuries */
+    it_stub_grpc_pushback(&g.stub, "10000000000000");
     grpc_result far = { 0 };
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &far));
     CHECK(grpc_pump(g.loop, g.gc, &far, 8000));
@@ -35585,9 +30529,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that a stream the server ends with NO_ERROR before it responded gives
- * no result, as for a refused stream. If the client treated it as a response,
- * it would read it as "HTTP 0", which an OTLP sink drops as permanent. */
 static void scenario_grpc_a_stream_ended_unanswered_is_no_verdict(void)
 {
     env e;
@@ -35619,10 +30560,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a stream the server refuses with RST_STREAM. The stream ends inside
- * the client's own receive callback, without a result. The client reports "no
- * result", drops the connection, and the next call succeeds on a new
- * connection. */
 static void scenario_grpc_refused_stream_is_survived(void)
 {
     env e;
@@ -35654,10 +30591,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a server that breaks the protocol during a call. The client ends the
- * session with its own GOAWAY, and after that the session reads and writes
- * nothing. The call fails at once and reports what the server did. It does not
- * fail seconds later at its deadline with the connection still open. */
 static void scenario_grpc_a_session_ended_under_a_call_fails_it(void)
 {
     env e;
@@ -35671,7 +30604,6 @@ static void scenario_grpc_a_session_ended_under_a_call_fails_it(void)
     size_t      n   = grpc_test_message(msg, sizeof(msg), "broken under");
     grpc_result res = { 0 };
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
-    /* Well before the six-second deadline. */
     CHECK(grpc_pump(g.loop, g.gc, &res, 2000));
     CHECK(!res.ok);
     CHECK(strstr(res.error, "PROTOCOL_ERROR") != nullptr);
@@ -35689,8 +30621,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a server that reads the request and never responds. Only the request
- * deadline ends the call, and grpc_tick enforces it. */
 static void scenario_grpc_times_out(void)
 {
     env e;
@@ -35701,7 +30631,6 @@ static void scenario_grpc_times_out(void)
 
     it_stub_respond(&g.stub, IT_STUB_HANG);
 
-    /* Uses a shorter deadline, so that the case does not take six seconds. */
     grpc_free(g.gc);
     const grpc_config cfg = {
         .host               = "127.0.0.1",
@@ -35728,11 +30657,6 @@ out:
     env_done(&e);
 }
 
-/* Checks a body larger than one HTTP/2 frame and larger than the connection's
- * initial flow-control window. nghttp2 must handle this correctly, and the
- * client must drive it correctly. The DATA frames go out only as the peer's
- * WINDOW_UPDATEs allow, and the sender must not serialize again what it already
- * passed to a write that blocked. */
 static void scenario_grpc_large_body(void)
 {
     env e;
@@ -35743,9 +30667,6 @@ static void scenario_grpc_large_body(void)
 
     it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
 
-    /* Several times larger than the 16 KB default frame size and the 64 KB
-     * default connection window, so that flow control and the pinned-write rule
-     * are actually exercised. */
     buf big = BUF_INIT;
     while (big.len < 300u * 1024u)
         pb_string(&big, 1, "a hundred bytes of padding to make this message worth framing, "
@@ -35758,8 +30679,6 @@ static void scenario_grpc_large_body(void)
     CHECK(res.ok);
     CHECK_U64(res.code, GRPC_OK);
 
-    /* The stub counts the bytes it received. That checks that everything
-     * arrived without keeping 300 KB to compare against. */
     CHECK_U64(it_stub_body_bytes(&g.stub), big.len);
 
     buf_free(&big);
@@ -35768,12 +30687,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that the grpc-status result survives a full header block. A proxy in
- * front of the receiver adds its own response headers, and the trailers with
- * grpc-status arrive after all of them. A client whose header table fills up
- * first loses the result and reports INTERNAL. The OTLP sink reads INTERNAL as
- * permanent, so a batch the server accepted would be dropped because of a
- * header count. The result takes the last slot instead. */
 static void scenario_grpc_verdict_survives_a_crowded_header_block(void)
 {
     env e;
@@ -35783,7 +30696,7 @@ static void scenario_grpc_verdict_survives_a_crowded_header_block(void)
         goto out;
 
     it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
-    it_stub_grpc_header_pad(&g.stub, 90); /* more than any fixed table holds */
+    it_stub_grpc_header_pad(&g.stub, 90);
 
     char        msg[64];
     size_t      n   = grpc_test_message(msg, sizeof(msg), "crowded");
@@ -35793,8 +30706,7 @@ static void scenario_grpc_verdict_survives_a_crowded_header_block(void)
     CHECK(res.ok);
     CHECK_U64(res.code, GRPC_OK);
 
-    /* A refusal is still read as that refusal, not as INTERNAL. */
-    it_stub_grpc_reply(&g.stub, 8 /* RESOURCE_EXHAUSTED */, nullptr, 0);
+    it_stub_grpc_reply(&g.stub, 8, nullptr, 0);
     grpc_result res2 = { 0 };
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res2));
     CHECK(grpc_pump(g.loop, g.gc, &res2, 8000));
@@ -35807,9 +30719,6 @@ out:
     env_done(&e);
 }
 
-/* Checks that the connection is kept and reused: three calls, one connection.
- * HTTP/2 has no reason to reconnect. A client that did would pay for a
- * handshake per batch to an endpoint that receives writes all the time. */
 static void scenario_grpc_reuses_the_connection(void)
 {
     env e;
@@ -35831,9 +30740,6 @@ static void scenario_grpc_reuses_the_connection(void)
         CHECK_U64(res.code, GRPC_OK);
     }
     CHECK_U64(it_stub_requests(&g.stub), 3);
-    /* On one connection. Counting completed calls cannot show this, because a
-     * client that opened a new connection for each call also completes
-     * three. */
     CHECK_U64(it_stub_connections(&g.stub), 1);
 
     grpc_env_stop(&g);
@@ -35841,16 +30747,8 @@ out:
     env_done(&e);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* The binary under test is copied into its own directory under /tmp and run
- * from there. Executing a file on a FUSE mount, such as the repository shared
- * into the dev builder over virtiofs, drops the pages that every running copy
- * has mapped. Since cases start agents all the time, every running agent would
- * keep faulting its own code back in. That causes delays that no deadline here
- * allows for, and page faults that the cases that count them would blame on the
- * agent. A node runs the binary from a local filesystem anyway, from an image
- * layer. If the copy fails, the binary runs where it is. */
 static char g_copy_dir[64];
 static char g_copy[96];
 
@@ -35898,11 +30796,6 @@ static void remove_copy(void)
     rmdir(g_copy_dir);
 }
 
-/* --------------------------------------------------------- pod fields -- */
-
-/* Writes a list with one pod, api-0, as the apiserver lists it. The pod has the
- * application and its version as labels. It has `ahead` short annotations that
- * sort before the commit it was built from and the team that owns it. */
 static void fields_pod_list(char *out, size_t cap, unsigned rv, const char *version, int ahead)
 {
     char   ann[2048];
@@ -35920,9 +30813,6 @@ static void fields_pod_list(char *out, size_t cap, unsigned rv, const char *vers
              rv, rv, version, ann);
 }
 
-/* Waits until a list that started after this call has been stored. The list in
- * progress at the time of the call may have been requested earlier. The list
- * after it was not. */
 static bool listed_again(const env *e)
 {
     unsigned long long lists = 0;
@@ -35930,7 +30820,6 @@ static bool listed_again(const env *e)
            it_wait_metric(e->port, "logagent_k8s_lists_total", lists + 2, 10000);
 }
 
-/* Reads member `key` of line `n` of the stdout sink's file, or "(none)". */
 static void out_member(const env *e, size_t n, const char *key, char *out, size_t cap)
 {
     it_lines l = it_read_lines(e->out);
@@ -35945,14 +30834,6 @@ static void out_member(const env *e, size_t n, const char *key, char *out, size_
     "    version: [app.kubernetes.io/version, version]\n"                                          \
     "    commit: { annotations: [example.com/git-commit] }\n"
 
-/* Checks that pod fields reach every record of the pod's containers. The fields
- * describe the pod beside its application, such as the version it runs and the
- * commit it was built from. Each field has the name the configuration gives it,
- * and comes from a label or an annotation. An annotation named by a field is
- * kept even when the pod has more annotations than the agent keeps. A reload
- * that names another field applies to files that are already open. When a pod
- * changes, its records change from then on. A reload that names no fields
- * removes them. */
 static void scenario_pod_fields_reach_records(void)
 {
     env e;
@@ -35964,7 +30845,6 @@ static void scenario_pod_fields_reach_records(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
-    /* Six annotations sort before the two, and four are kept. */
     char pods[4096];
     fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 6);
     it_stub_set_pods(&api, pods);
@@ -35988,8 +30868,6 @@ static void scenario_pod_fields_reach_records(void)
         CHECK_STR(got, "checkout");
     }
 
-    /* A third field, from an annotation that was not kept. The agent lists the
-     * pods again to keep it. */
     k8s_config_for(&e, port,
                    "    max_labels_per_pod: 4\n" FIELDS_VERSION_COMMIT
                    "    team: { labels: [team], annotations: [example.com/team] }\n");
@@ -36004,7 +30882,6 @@ static void scenario_pod_fields_reach_records(void)
         CHECK_STR(got, "9f3c2ab");
     }
 
-    /* The pod is rolled out with another version. */
     fields_pod_list(pods, sizeof(pods), 2, "1.5.0", 6);
     it_stub_set_pods(&api, pods);
     CHECK(listed_again(&e));
@@ -36016,7 +30893,6 @@ static void scenario_pod_fields_reach_records(void)
         CHECK_STR(got, "payments");
     }
 
-    /* With no fields configured, a file that had fields gets none. */
     k8s_config_for(&e, port, "    max_labels_per_pod: 4\n");
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
@@ -36037,11 +30913,6 @@ static void scenario_pod_fields_reach_records(void)
     env_done(&e);
 }
 
-/* Returns whether some entry of a Loki push has `name` in its structured
- * metadata with this value, or, with a null value, has it at all. The layout is
- * PushRequest{streams=1} / StreamAdapter{entries=2} /
- * EntryAdapter{structuredMetadata=3} / LabelPairAdapter{name=1,value=2}. Loki
- * keeps the last pair with a name, so that is the pair this checks. */
 static bool loki_metadata_is(const char *body, size_t len, const char *name, const char *value)
 {
     buf plain = BUF_INIT;
@@ -36081,13 +30952,6 @@ static bool loki_metadata_is(const char *body, size_t len, const char *name, con
     return found;
 }
 
-/* Checks where each sink writes pod fields. Loki writes them as a line's
- * structured metadata, or as a stream label when label_fields names one.
- * Elasticsearch writes them where a pod's labels go in a document. OTLP writes
- * them on the Resource, under the conventions' name for a pod label. Cloud
- * Logging writes them among the entry's labels. A line that contains a field of
- * the same name changes none of this, and when a pod changes, every sink
- * encodes the new value. */
 static void scenario_pod_fields_on_every_sink(void)
 {
     env e;
@@ -36177,10 +31041,6 @@ static void scenario_pod_fields_on_every_sink(void)
     static char              body[256 * 1024];
     buf                      labels = BUF_INIT;
 
-    /* One line at a time, and each sink's request for it is read before the
-     * next line is written. The first line has no fields of its own. The second
-     * has its own version in every way a line can. The third is written after
-     * the pod was rolled out. */
     static const char *const LINES[] = {
         "said by 1.4.2",
         "{\"message\":\"and a line with a version of its own\",\"version\":\"the line's\","
@@ -36203,8 +31063,6 @@ static void scenario_pod_fields_on_every_sink(void)
             CHECK(it_wait_metric(e.port, metric, n + 1, 10000));
         }
 
-        /* Loki by default: the field is next to the line, not a stream
-         * label. */
         size_t blen = it_stub_last_body(&loki, body, sizeof(body));
         CHECK(blen > 0 && loki_metadata_is(body, blen, "version", version));
         CHECK(loki_metadata_is(body, blen, "commit", "9f3c2ab"));
@@ -36212,8 +31070,6 @@ static void scenario_pod_fields_on_every_sink(void)
         CHECK(loki_stream_labels(body, blen, &labels));
         CHECK(labels.p && !strstr(labels.p, "version=") && !strstr(labels.p, "commit="));
 
-        /* Loki with version in label_fields: a stream label with the pod's
-         * value, whatever value the line has, and only once. */
         blen = it_stub_last_body(&lokil, body, sizeof(body));
         buf_reset(&labels);
         CHECK(blen > 0 && loki_stream_labels(body, blen, &labels));
@@ -36224,8 +31080,6 @@ static void scenario_pod_fields_on_every_sink(void)
         if (n != 1)
             CHECK(!loki_metadata_is(body, blen, "version", nullptr));
 
-        /* Elasticsearch: a pod's labels have one place, and a line's fields
-         * another. */
         CHECK(it_stub_last_body(&es, body, sizeof(body)) > 0);
         snprintf(want, sizeof(want), "\"kubernetes.labels.version\":\"%s\"", version);
         CHECK(strstr(body, want) != nullptr);
@@ -36233,7 +31087,6 @@ static void scenario_pod_fields_on_every_sink(void)
         if (n == 1)
             CHECK(strstr(body, "\"labels.version\":\"the line's\"") != nullptr);
 
-        /* OTLP: on the Resource. */
         pb_field resource, scope_logs, f;
         CHECK(ot_last_request(&otlp, false));
         CHECK(ot_group(0, &resource, &scope_logs));
@@ -36242,8 +31095,6 @@ static void scenario_pod_fields_on_every_sink(void)
         CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.label.commit", &f));
         CHECK(pb_str_is(&f, "9f3c2ab"));
 
-        /* Cloud Logging: among the entry's labels, next to the workload's
-         * labels, and not replaced by the application's own labels. */
         CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
         snprintf(want, sizeof(want), "\"app\":\"checkout\",\"version\":\"%s\",\"commit\":\"9f3c2ab\"",
                  version);
@@ -36274,8 +31125,6 @@ static void scenario_pod_fields_on_every_sink(void)
 }
 
 #if LOGAGENT_HAVE_H2
-/* Same as above over gRPC, where an entry's labels are map entries and not the
- * members of an object. */
 static void scenario_pod_fields_gcp_grpc(void)
 {
     env e;
@@ -36346,13 +31195,8 @@ static void scenario_pod_fields_gcp_grpc(void)
     free(log);
     env_done(&e);
 }
-#endif /* LOGAGENT_HAVE_H2 */
+#endif
 
-/* Checks that the control plane keeps the annotations that agents' fields read.
- * An agent has only the pod data that its control plane kept. The control plane
- * keeps these annotations as it keeps the annotation that names a pod's sinks.
- * It learns both from the agents' ConfigMap. Thirty-six short annotations sort
- * before the commit, and thirty-two are kept. */
 static void scenario_cp_keeps_the_annotations_fields_read(void)
 {
     env e;
@@ -36385,13 +31229,10 @@ static void scenario_cp_keeps_the_annotations_fields_read(void)
         env_done(&e);
         return;
     }
-    /* The agents' ConfigMap is loaded, and with it the fields they read. The
-     * pod arrives after that, so whichever list stores it uses those fields. */
     CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
     char pods[4096];
     fields_pod_list(pods, sizeof(pods), 2, "1.4.2", 36);
     it_stub_set_pods(&api, pods);
-    /* Stored, with six of the thirty-eight annotations left out. */
     CHECK(it_wait_metric(tel, "logagent_k8s_metadata_cut_total", 6, 8000));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -36432,14 +31273,6 @@ static void scenario_cp_keeps_the_annotations_fields_read(void)
     env_done(&e);
 }
 
-/* Checks that a starting control plane has the agents' field list before it
- * lists any pod. If it listed first by its own configuration and again after
- * loading the agents' ConfigMap, it would read every pod in the cluster twice
- * at every start. Between the two lists, agents would receive pods with the
- * wrong thirty-two annotations kept. A pod that names its sinks by an
- * annotation the agents chose would be sent as a pod that names none. The pod
- * is stored once, by the agents' names, and what was left out of it is counted
- * once over the following lists. */
 static void scenario_cp_lists_by_what_the_agents_read(void)
 {
     env e;
@@ -36451,8 +31284,6 @@ static void scenario_cp_lists_by_what_the_agents_read(void)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
-    /* Both are there from the start: thirty-six short annotations before the
-     * commit, and the ConfigMap that reads it. */
     char pods[4096];
     fields_pod_list(pods, sizeof(pods), 2, "1.4.2", 36);
     it_stub_set_pods(&api, pods);
@@ -36476,8 +31307,6 @@ static void scenario_cp_lists_by_what_the_agents_read(void)
         return;
     }
     CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
-    /* The first list and several more, because the control plane lists again
-     * every second. */
     CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 4, 15000));
     unsigned long long cut = 0;
     CHECK(it_metric(tel, "logagent_k8s_metadata_cut_total", &cut));
@@ -36488,12 +31317,6 @@ static void scenario_cp_lists_by_what_the_agents_read(void)
     env_done(&e);
 }
 
-/* Checks that the control plane logs when agents need namespace labels it does
- * not watch. An agent that gets its pods from a control plane gets a
- * namespace's labels only from it. If the agents' configuration uses them and
- * the control plane watches no namespaces, the agents never read any file that
- * such a rule decides, and neither process would log why. The control plane
- * reads the agents' ConfigMap and logs it. */
 static void scenario_cp_says_the_agents_ask_about_namespaces(void)
 {
     env e;
@@ -36542,13 +31365,6 @@ static void scenario_cp_says_the_agents_ask_about_namespaces(void)
     env_done(&e);
 }
 
-/* Checks that a label appears once in an entry's map across a reload. A reload
- * can move a name from enrich.fields to a Cloud Logging sink's label_fields.
- * Records read before the reload stay in the sink's queue, and their file,
- * which has written nothing since, still has the field. The pod's value and the
- * line's value would then both become the entry's `version`. Cloud Logging
- * refuses a whole request that has a key twice. The label must appear once, so
- * that the API accepts the request. */
 static void scenario_gcp_label_once_across_a_reload(void)
 {
     env e;
@@ -36564,7 +31380,6 @@ static void scenario_gcp_label_once_across_a_reload(void)
     fields_pod_list(pods, sizeof(pods), 1, "1.4.2", 0);
     it_stub_set_pods(&api, pods);
 
-    /* Cloud Logging is down, so what is read stays in the sink. */
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 503);
 
@@ -36596,8 +31411,6 @@ static void scenario_gcp_label_once_across_a_reload(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"message\":\"a line with a version of its own\",\"version\":\"the line's\"}");
-    /* The line is read and refused at least once. The sink must now send it
-     * again. */
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"gcp\",kind=\"server\"}", 1,
                          10000));
 
@@ -36612,8 +31425,6 @@ static void scenario_gcp_label_once_across_a_reload(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
-    /* Every labels map in the request has `version` at most once, and one of
-     * them has it. */
     unsigned maps = 0, said = 0;
     for (const char *p = body; (p = strstr(p, "\"labels\":{")) != nullptr; p++) {
         const char *end = strchr(p, '}');
@@ -36635,9 +31446,6 @@ static void scenario_gcp_label_once_across_a_reload(void)
     env_done(&e);
 }
 
-/* ---------------------------------------------------- namespace labels -- */
-
-/* prod/api-0 and dev/api-1, on this node. */
 #define NS_TWO_PODS                                                                                \
     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":["                   \
     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","              \
@@ -36647,9 +31455,6 @@ static void scenario_gcp_label_once_across_a_reload(void)
     "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"checkout\"}},"                                \
     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}"
 
-/* Writes the namespaces as the apiserver lists them: prod with the labels in
- * `prod`, and dev with the labels in `dev`. If `dev` is null, the list does not
- * have dev. */
 static void ns_list(char *out, size_t cap, unsigned rv, const char *prod, const char *dev)
 {
     int n = snprintf(out, cap,
@@ -36666,7 +31471,6 @@ static void ns_list(char *out, size_t cap, unsigned rv, const char *prod, const 
         snprintf(out + n, cap - (size_t)n, "]}");
 }
 
-/* Waits until a namespace list that started after this call has been stored. */
 static bool namespaces_listed_again(int port)
 {
     unsigned long long lists = 0;
@@ -36674,7 +31478,6 @@ static bool namespaces_listed_again(int port)
            it_wait_metric(port, "logagent_k8s_namespace_lists_total", lists + 2, 10000);
 }
 
-/* Reads member `key` of line `n` of an ndjson file, or "(none)". */
 static void file_member(const char *path, size_t n, const char *key, char *out, size_t cap)
 {
     it_lines l = it_read_lines(path);
@@ -36684,13 +31487,6 @@ static void file_member(const char *path, size_t n, const char *key, char *out, 
     it_free_lines(&l);
 }
 
-/* Checks that a namespace's labels apply to everything in the namespace. A
- * filter on a namespace label collects the pods of a namespace that has the
- * label, and skips those of a namespace that has another value. It keeps the
- * file of a pod whose namespace is not known yet unread from its start until
- * the namespace is known. A route can match on the same labels, and a record
- * field can be read from them. When a namespace is relabelled, all three change
- * for the pods already in it. */
 static void scenario_namespace_labels_reach_rules_and_records(void)
 {
     env e;
@@ -36744,8 +31540,6 @@ static void scenario_namespace_labels_reach_rules_and_records(void)
     CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
     CHECK(it_wait_metric(e.port, "logagent_k8s_namespace_lists_total", 1, 8000));
 
-    /* prod is collected, routed by its namespace's team, and carries the team.
-     * dev waits, because its pod is known and its namespace is not. */
     char got[128];
     if (expect_lines(&e, 1, 8000)) {
         out_member(&e, 0, "message", got, sizeof(got));
@@ -36756,8 +31550,6 @@ static void scenario_namespace_labels_reach_rules_and_records(void)
     CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
     CHECK_U64(it_count_lines(other), 0);
 
-    /* dev's namespace is listed, with the label and another team. Its file is
-     * read from the start and goes where the other teams' records go. */
     ns_list(nss, sizeof(nss), 2, "{\"logging\":\"on\",\"team\":\"payments\"}",
             "{\"logging\":\"on\",\"team\":\"search\"}");
     it_stub_set_namespaces(&api, nss);
@@ -36771,7 +31563,6 @@ static void scenario_namespace_labels_reach_rules_and_records(void)
     }
     CHECK(it_wait_metric_below(e.port, "logagent_files_deferred", 1, 8000));
 
-    /* prod's team changes, and the existing pods change with it. */
     ns_list(nss, sizeof(nss), 3, "{\"logging\":\"on\",\"team\":\"checkout\"}",
             "{\"logging\":\"on\",\"team\":\"search\"}");
     it_stub_set_namespaces(&api, nss);
@@ -36787,8 +31578,6 @@ static void scenario_namespace_labels_reach_rules_and_records(void)
     }
     CHECK_U64(it_count_lines(e.out), 1);
 
-    /* dev no longer has the label. Its file is left where it is, and prod's
-     * file is still read. */
     ns_list(nss, sizeof(nss), 4, "{\"logging\":\"on\",\"team\":\"checkout\"}",
             "{\"logging\":\"off\",\"team\":\"search\"}");
     it_stub_set_namespaces(&api, nss);
@@ -36812,10 +31601,6 @@ static void scenario_namespace_labels_reach_rules_and_records(void)
     env_done(&e);
 }
 
-/* Checks that an agent behind a control plane gets its pods' namespace labels
- * from it. The control plane watches the namespaces, serves no agent before it
- * has listed them, sends each pod with its namespace's labels, and sends a
- * namespace's pods again when the namespace is relabelled. */
 static void scenario_cp_sends_namespace_labels(void)
 {
     env e;
@@ -36831,7 +31616,6 @@ static void scenario_cp_sends_namespace_labels(void)
     char nss[2048];
     ns_list(nss, sizeof(nss), 1, "{\"team\":\"payments\"}", "{\"team\":\"search\"}");
     it_stub_set_namespaces(&api, nss);
-    /* The role does not grant access to namespaces yet. */
     it_stub_refuse_namespaces(&api, 403);
 
     it_proc cp  = { 0 };
@@ -36844,8 +31628,6 @@ static void scenario_cp_sends_namespace_labels(void)
         env_done(&e);
         return;
     }
-    /* The pods are listed and the namespaces are not, so the control plane is
-     * not ready and refuses an agent that connects. */
     CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
     CHECK(it_wait_metric(tel, "logagent_k8s_namespace_errors_total", 1, 8000));
     CHECK(it_wait_metric(tel, "logagent_k8s_namespace_errors_total{cause=\"forbidden\"}", 1, 8000));
@@ -36884,11 +31666,8 @@ static void scenario_cp_sends_namespace_labels(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_failures_total{cause=\"server\"}", 1, 8000));
     CHECK_U64(it_count_lines(e.out), 0);
 
-    /* The role is granted. The control plane lists the namespaces, becomes
-     * ready, and serves the agent every pod with its namespace's labels. */
     it_stub_refuse_namespaces(&api, 0);
     CHECK(it_wait_metric(tel, "logagent_k8s_namespace_lists_total", 1, 15000));
-    /* The namespaces were requested from the apiserver, which responded. */
     CHECK(it_stub_namespace_lists(&api) >= 1);
     CHECK(it_wait_ready(tel, 8000));
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 15000));
@@ -36898,8 +31677,6 @@ static void scenario_cp_sends_namespace_labels(void)
         CHECK_STR(got, "payments");
     }
 
-    /* Relabelled: the pod is sent again, and its records follow from the first
-     * line the agent reads after that. */
     ns_list(nss, sizeof(nss), 2, "{\"team\":\"checkout\"}", "{\"team\":\"search\"}");
     it_stub_set_namespaces(&api, nss);
     CHECK(namespaces_listed_again(tel));
@@ -36923,11 +31700,6 @@ static void scenario_cp_sends_namespace_labels(void)
     env_done(&e);
 }
 
-/* ----------------------------------------------------- loki tenants -- */
-
-/* Writes every entry of every push the stub kept as
- * "tenant<TAB>labels<TAB>line<NEWLINE>", NUL-terminated. The tenant is the
- * X-Scope-OrgID of the push, or "(none)" for a push without one. */
 static void tenant_entries(const it_stub *s, buf *out)
 {
     for (unsigned n = 0;; n++) {
@@ -36960,7 +31732,6 @@ static unsigned occurrences(const char *hay, const char *needle)
     return n;
 }
 
-/* Waits until the pushes the stub kept hold `want` entries in total. */
 static bool wait_tenant_entries(const it_stub *s, unsigned want, int timeout_ms, buf *out)
 {
     for (int waited = 0;; waited += 50) {
@@ -36974,10 +31745,6 @@ static bool wait_tenant_entries(const it_stub *s, unsigned want, int timeout_ms,
     }
 }
 
-/* Checks that a Loki with several tenants gets each namespace's lines under
- * that namespace's tenant (tenant_from: namespace). Lines of two namespaces
- * that arrive together under one label set are sent as one push per tenant,
- * each line once and in its file's order. */
 static void loki_tenant_per_namespace(const char *lanes)
 {
     env e;
@@ -37019,14 +31786,11 @@ static void loki_tenant_per_namespace(const char *lanes)
     }
     CHECK_U64(occurrences(got.p, "\n"), 6);
     CHECK_U64(occurrences(got.p, "unsorted\t"), 0);
-    /* In each file's order. */
     const char *a1 = strstr(got.p, "from team-a: 1"), *a3 = strstr(got.p, "from team-a: 3");
     const char *b1 = strstr(got.p, "from team-b: 1"), *b3 = strstr(got.p, "from team-b: 3");
     CHECK(a1 && a3 && a1 < a3);
     CHECK(b1 && b3 && b1 < b3);
 
-    /* A single line written later is sent as a push of one, still under its own
-     * tenant. */
     it_append_cri(b, TS, "stdout", "F", "from team-b: 4");
     CHECK(wait_tenant_entries(&stub, 7, 10000, &got));
     CHECK_U64(occurrences(got.p, "team-b\t{container=\"app\"}\tfrom team-b: 4\n"), 1);
@@ -37045,17 +31809,11 @@ static void scenario_loki_tenant_per_namespace(void)
     loki_tenant_per_namespace("");
 }
 
-/* Same with several batches in flight. Each batch is one tenant's push at a
- * time, and a file's lines stay in order. */
 static void scenario_loki_tenant_per_namespace_in_flight(void)
 {
     loki_tenant_per_namespace("    batches_in_flight: 4\n");
 }
 
-/* Checks that the tenant can come from the pod: tenant_from names a field that
- * enrich.fields reads. The lines of a pod without that field, or with a value
- * Loki does not accept as a tenant, go under the sink's own tenant. When a pod
- * changes the value, its lines go to the new tenant from then on. */
 static void scenario_loki_tenant_from_a_pod_field(void)
 {
     env e;
@@ -37128,10 +31886,8 @@ static void scenario_loki_tenant_from_a_pod_field(void)
     CHECK_U64(occurrences(got.p, "unsorted\t{pod=\"api-1\"}\tapi-1 says what is no tenant\n"), 1);
     CHECK_U64(occurrences(got.p, "unsorted\t{pod=\"api-2\"}\tapi-2 says nothing\n"), 1);
     CHECK_U64(occurrences(got.p, "\n"), 3);
-    /* Logged once, with the value that was refused. */
     CHECK(agent_said(&e, "is not a tenant id Loki takes", "Acme Corp / EU"));
 
-    /* api-0 now belongs to another organization. */
     it_stub_set_pods(&api, ORG_PODS("2", "globex"));
     CHECK(listed_again(&e));
     it_append_cri(p0, TS, "stdout", "F", "api-0 says globex");
@@ -37167,22 +31923,6 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* These cases spend almost all their time waiting: for an agent to start,
-     * for a batch timeout, for a file to settle. Running them one at a time
-     * would leave the machine idle for minutes. Each case gets its own process
-     * and port range. The temporary directories were always separate.
-     *
-     * The job count is far above the processor count on purpose. These
-     * processes sleep and do not compute, and the wall-clock time keeps falling
-     * until only the longest single case is left.
-     *
-     * It is capped at ITEST_JOBS_PER_CPU per processor and at ITEST_JOBS_MAX.
-     * Above that the machine is so busy that cases with real deadlines
-     * (rotation, batch timeouts) fail on timing rather than on behavior. A
-     * suite that is fast and sometimes wrong is worse than one that is slower
-     * and right. The processors are the ones available to this process
-     * (test_cpus()), so a CI runner with four gets fewer jobs than a
-     * workstation. LOGAGENT_ITEST_JOBS overrides the count. */
     constexpr unsigned ITEST_JOBS_PER_CPU = 8;
     constexpr unsigned ITEST_JOBS_MAX     = 48;
     unsigned           jobs               = test_cpus() * ITEST_JOBS_PER_CPU;

@@ -1,9 +1,3 @@
-# Values for scripts/chart-smoke.sh (CI's kind install) and
-# scripts/chart-lint.sh. The agents get pod metadata from the control plane
-# (two replicas) and have no RBAC. There is no NetworkPolicy, because on kind
-# in a Podman machine VM it cuts the control plane's own connections (see
-# deploy/dev/controlplane-networkpolicy.yaml). The agents read only the smoke
-# test's namespace, which the script sets to the namespace it creates.
 config:
   input:
     start_position: beginning

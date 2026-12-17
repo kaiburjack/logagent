@@ -1,38 +1,3 @@
-/* expr.c -- the match expression language.
- *
- * A match block is an AND of fixed conditions and cannot say "either of
- * these". `where` can:
- *
- *     where: "severity >= warn && response_code >= 500 || label.tier = debug"
- *
- * It sits beside the match block and both must hold, so simple rules need no
- * expression.
- *
- * Evaluation is three-valued. A pod label test cannot be decided until the
- * pod cache knows the pod, so `unknown` is a normal result and follows
- * Kleene logic:
- *
- *     unknown && no   = no        unknown || yes = yes
- *     unknown && yes  = unknown   unknown || no  = unknown
- *
- * Treating unknown as false would make an opt-in filter collect nothing for
- * ever; treating it as true would collect what was excluded. Routing turns
- * unknown into "does not match" at the end, as for a plain match block,
- * because routing cannot wait for enrichment.
- *
- * The grammar, in precedence order:
- *
- *     or      := and ( "||" and )*
- *     and     := not ( "&&" not )*
- *     not     := "!" not | primary
- *     primary := "(" or ")" | accessor [ op literal ]
- *     op      := "=" | "==" | "!=" | "<" | "<=" | ">" | ">="
- *
- * An accessor with no operator is a presence test. `=` is a glob match, like
- * every other pattern in the configuration. Ordering is numeric when both
- * sides are numbers and bytewise otherwise, so `response_code >= 500` works
- * as expected; severities compare by severity order, not by spelling.
- */
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -44,14 +9,9 @@
 #include "route.h"
 #include "util.h"
 
-/* The depth bounds the parser's recursion on nesting. The node limit bounds
- * a flat a&&a&&a... chain, whose left-leaning tree the evaluator and the tree
- * walkers recurse through in full. */
 static constexpr int EXPR_MAX_DEPTH = 32;
 static constexpr int EXPR_MAX_NODES = 512;
 
-/* A longer value is never a number. Bounds the stack copy number parsing
- * needs, since a lifted field is not NUL-terminated. */
 static constexpr int EXPR_NUM_MAX = 40;
 
 typedef enum {
@@ -76,7 +36,7 @@ typedef enum {
 } accessor;
 
 typedef enum {
-    OP_PRESENT, /* no operator at all */
+    OP_PRESENT,
     OP_EQ,
     OP_NE,
     OP_LT,
@@ -94,29 +54,20 @@ struct expr {
         struct expr *un;
         struct {
             accessor    acc;
-            const char *key; /* label/annotation/field only */
+            const char *key;
             cmp_op      op;
             const char *lit;
-            /* Parsed once, not per record. */
             bool         lit_num_ok;
             double       lit_num;
             bool         lit_sev_ok;
             log_severity lit_sev;
-            /* A record test (stream, severity, field, message) as a leaf for
-             * file programs (cond.h); null for a pod test. */
             struct expr_leaf *leaf;
         } test;
     } u;
-    /* The source text, on the root node only, so diagnostics can quote what
-     * was written. */
     const char *text;
-    /* Set on the root node only. It has bit 1 << acc set for each accessor
-     * that the expression tests. */
     uint16_t accs;
 };
 
-/* The accessors that read a record rather than its pod, and those that need
- * the pod's metadata from the API server. */
 static constexpr uint16_t ACCS_RECORD = 1u << ACC_STREAM | 1u << ACC_SEVERITY |
                                         1u << ACC_FIELD | 1u << ACC_MSG;
 static constexpr uint16_t ACCS_META   = 1u << ACC_LABEL | 1u << ACC_ANNOTATION |
@@ -130,12 +81,10 @@ struct expr_leaf {
 
 static bool leaves_make(arena *a, struct expr *e, uint16_t *accs);
 
-/* ------------------------------------------------------------------ lex -- */
-
 typedef enum {
     T_END,
     T_IDENT,
-    T_STRING, /* was quoted: never an operator, never a keyword */
+    T_STRING,
     T_OP,
     T_LPAREN,
     T_RPAREN,
@@ -151,7 +100,7 @@ typedef struct {
     size_t      i;
 
     tok_kind kind;
-    char    *text; /* T_IDENT / T_STRING, NUL-terminated in the arena */
+    char    *text;
     cmp_op   op;
 
     char  *err;
@@ -174,13 +123,9 @@ static void lex_fail(lexer *lx, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-    /* The offset, to find a missing bracket in a one-line expression. */
     snprintf(lx->err, lx->errcap, "%s at offset %zu", msg, lx->i);
 }
 
-/* A bare word ends at whitespace, a parenthesis, a quote or an operator
- * character, so a glob (`2*`), a label key (`app.kubernetes.io/name`) and a
- * number (`1.5`) need no quotes. */
 static bool word_stops(char c)
 {
     return c == '\0' || c == ' ' || c == '\t' || c == '\n' || c == '(' || c == ')' || c == '=' ||
@@ -197,7 +142,7 @@ static char *lex_quoted(lexer *lx, char quote)
         return nullptr;
     }
     char *out = arena_strndup(lx->a, lx->s + start, lx->i - start);
-    lx->i++; /* past the closing quote */
+    lx->i++;
     if (!out)
         lex_fail(lx, "out of memory");
     return out;
@@ -282,9 +227,6 @@ static void lex_next(lexer *lx)
     size_t start = lx->i;
     while (lx->i < lx->len && !word_stops(lx->s[lx->i])) {
         if (lx->s[lx->i] == '[') {
-            /* A bracketed key runs to its closing bracket, so a quoted key
-             * may hold spaces and quotes. An unclosed bracket is an ordinary
-             * character, as in a glob. */
             size_t j = lx->i + 1;
             char   q = j < lx->len && (lx->s[j] == '"' || lx->s[j] == '\'') ? lx->s[j] : '\0';
             if (q) {
@@ -315,8 +257,6 @@ static void lex_next(lexer *lx)
     lx->kind = T_IDENT;
 }
 
-/* --------------------------------------------------------------- parse -- */
-
 typedef struct {
     lexer   *lx;
     arena   *a;
@@ -339,8 +279,6 @@ static struct expr *node(parser *p, expr_kind kind)
     return e;
 }
 
-/* "label.tier" and "label[tier]" both name a label; the bracket form is for
- * keys a bare word cannot hold. */
 static bool split_accessor(char *ident, accessor *acc, const char **key)
 {
     static const struct {
@@ -383,13 +321,11 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
             return true;
         }
         if (p[n] == '[') {
-            /* The lexer keeps the brackets in the word. */
             size_t len = strlen(p + n + 1);
             if (len > 1 && p[n + 1 + len - 1] == ']') {
                 char *k    = p + n + 1;
                 k[len - 1] = '\0';
                 len--;
-                /* One layer of quotes comes off: label["a b"] names a b. */
                 if (len >= 2 && (k[0] == '"' || k[0] == '\'') && k[len - 1] == k[0]) {
                     k[len - 1] = '\0';
                     k++;
@@ -401,7 +337,6 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
         }
     }
 
-    /* Anything else is a lifted field, so `response_code = 2*` works. */
     *acc = ACC_FIELD;
     *key = ident;
     return true;
@@ -411,8 +346,6 @@ static bool literal_number(const char *s, double *out)
 {
     if (!s || !*s)
         return false;
-    /* JSON number characters only. strtod also takes "nan", "inf" and hex,
-     * and a NaN would satisfy `latency >= 1000`. Those compare as strings. */
     for (const char *p = s; *p; p++)
         if (!((*p >= '0' && *p <= '9') || *p == '+' || *p == '-' || *p == '.' || *p == 'e' ||
               *p == 'E'))
@@ -461,8 +394,6 @@ static struct expr *parse_primary(parser *p, int depth)
         e->u.test.op = OP_PRESENT;
         if (e->u.test.acc == ACC_SEVERITY || e->u.test.acc == ACC_STREAM ||
             e->u.test.acc == ACC_MSG) {
-            /* These always have a value: a presence test would match every
-             * record, which is never what was meant. */
             lex_fail(lx, "\"%s\" is always present; compare it to something", ident);
             return nullptr;
         }
@@ -482,8 +413,6 @@ static struct expr *parse_primary(parser *p, int depth)
     e->u.test.lit_sev_ok =
         log_severity_parse(e->u.test.lit, strlen(e->u.test.lit), &e->u.test.lit_sev);
 
-    /* A severity compared with a non-severity never matches. Reject it here,
-     * where the position is known. */
     if (e->u.test.acc == ACC_SEVERITY && !e->u.test.lit_sev_ok) {
         lex_fail(lx, "\"%s\" is not a severity", e->u.test.lit);
         return nullptr;
@@ -585,8 +514,6 @@ const char *expr_text(const expr *e)
     return e && e->text ? e->text : "";
 }
 
-/* --------------------------------------------------------------- shape -- */
-
 bool expr_needs_meta(const expr *e)
 {
     return e && (e->accs & ACCS_META);
@@ -602,14 +529,10 @@ bool expr_needs_namespaces(const expr *e)
     return e && (e->accs & 1u << ACC_NS_LABEL);
 }
 
-/* Stream, severity, a lifted field and the message vary per record. A filter
- * decides on a whole file before any record exists. */
 bool expr_is_file_scoped(const expr *e)
 {
     return !e || !(e->accs & ACCS_RECORD);
 }
-
-/* ---------------------------------------------------------------- eval -- */
 
 static match_result and3(match_result a, match_result b)
 {
@@ -648,7 +571,6 @@ bool expr_value_number(const char *s, size_t len, double *out)
     return literal_number(tmp, out);
 }
 
-/* Returns the ordering test e (OP_LT .. OP_GE) in the form cond.h uses. */
 static cond_order order_of(const struct expr *e)
 {
     return (cond_order){
@@ -663,7 +585,6 @@ static cond_order order_of(const struct expr *e)
     };
 }
 
-/* Compares a present value. A lifted field is not NUL-terminated: use `len`. */
 static bool compare(const struct expr *e, const char *val, size_t len)
 {
     switch (e->u.test.op) {
@@ -694,8 +615,6 @@ static bool compare_severity(const struct expr *e, log_severity have)
     }
 }
 
-/* A missing value satisfies only `!=`, as in the fixed conditions: "not a
- * 2xx" holds for a line with no response code. Orderings are false. */
 static bool absent_satisfies(const struct expr *e)
 {
     return e->u.test.op == OP_NE;
@@ -716,8 +635,6 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
 
     case ACC_LABEL:
     case ACC_ANNOTATION: {
-        /* Unknown until the cache knows the pod, or an unknown pod would read
-         * as "no such label" and an opt-in filter would collect nothing. */
         if (!meta || !meta->known || !in->id || !meta->known(meta->ud, in->id))
             return MATCH_UNKNOWN;
         const char *(*get)(void *, const pod_identity *, const char *) =
@@ -744,7 +661,7 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
 
     case ACC_MSG:
         if (!in->msg)
-            return MATCH_UNKNOWN; /* no record here; binders refuse this */
+            return MATCH_UNKNOWN;
         return compare(e, in->msg, in->msg_len) ? MATCH_YES : MATCH_NO;
 
     case ACC_FIELD: {
@@ -764,11 +681,6 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
     return compare(e, v, strlen(v)) ? MATCH_YES : MATCH_NO;
 }
 
-/* ------------------------------------------------------------ for a file --
- *
- * See cond.h. Record tests become leaves once, at parse time; pod tests are
- * decided per file by eval_test. */
-
 static bool of_the_record(accessor acc)
 {
     return acc == ACC_STREAM || acc == ACC_SEVERITY || acc == ACC_FIELD || acc == ACC_MSG;
@@ -785,7 +697,6 @@ static bool leaf_make(arena *a, struct expr *e)
     cond_leaf *l   = &lf->leaf;
 
     if (e->u.test.acc == ACC_STREAM || e->u.test.acc == ACC_SEVERITY) {
-        /* The result for each of two streams times eight severities. */
         l->on = COND_ON_BITS;
         for (unsigned st = 0; st < 2; st++) {
             log_stream  stream = st ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT;
@@ -816,7 +727,6 @@ static bool leaf_make(arena *a, struct expr *e)
     case OP_NE:
         if (!glob_plan_make(&lf->glob, a, e->u.test.lit))
             return false;
-        /* A pattern every value matches only tests whether there is one. */
         l->is       = lf->glob.kind == GLOB_PLAN_ALL ? COND_IS_PRESENT : COND_IS_GLOB;
         l->u.glob   = &lf->glob;
         l->inverted = e->u.test.op == OP_NE;
@@ -831,8 +741,6 @@ static bool leaf_make(arena *a, struct expr *e)
     return true;
 }
 
-/* Makes the leaves of every test under e, and adds the bit of each test's
- * accessor to *accs. */
 static bool leaves_make(arena *a, struct expr *e, uint16_t *accs)
 {
     switch (e->kind) {
@@ -857,8 +765,6 @@ cond_ref expr_residual(const expr *e, bool met, const pod_identity *id, const po
     switch (e->kind) {
     case EX_OR:
     case EX_AND: {
-        /* For met, `and` needs both and `or` either; for unmet, the reverse.
-         * The right side is skipped when the left decides, as in expr_eval. */
         bool     both = (e->kind == EX_AND) == met;
         cond_ref l    = expr_residual(e->u.bin.l, met, id, meta, b);
         if (l == (both ? COND_FALSE : COND_TRUE))
@@ -875,7 +781,6 @@ cond_ref expr_residual(const expr *e, bool met, const pod_identity *id, const po
     if (e->u.test.leaf)
         return cond_test(b, &e->u.test.leaf->leaf, !met);
 
-    /* A pod test, decided now for the whole file. Unknown is neither. */
     route_input  in = { .id = id };
     match_result r  = eval_test(e, &in, meta);
     return r == (met ? MATCH_YES : MATCH_NO) ? COND_TRUE : COND_FALSE;
@@ -888,7 +793,6 @@ match_result expr_eval(const expr *e, const route_input *in, const pod_meta *met
 
     switch (e->kind) {
     case EX_OR: {
-        /* Short-circuit only on the absorbing value: yes for or, no for and. */
         match_result l = expr_eval(e->u.bin.l, in, meta);
         if (l == MATCH_YES)
             return MATCH_YES;

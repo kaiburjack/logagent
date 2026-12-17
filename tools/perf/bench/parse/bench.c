@@ -1,4 +1,3 @@
-/* Instructions per parse_line, for a handful of JSON line shapes. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,20 +6,15 @@
 #include "parse.h"
 
 static const char *const LINES[] = {
-    /* allocdrill's JSON corpus */
     "{\"level\":\"info\",\"msg\":\"line 1234 container 56\",\"response_code\":200,\"duration\":12}",
-    /* a Go service on GKE (zap, Cloud Logging keys) */
     "{\"severity\":\"INFO\",\"time\":\"2026-08-23T10:00:00.123456789Z\",\"caller\":\"server/handler.go:142\","
     "\"message\":\"request completed\",\"method\":\"GET\",\"path\":\"/api/v1/items?page=2\",\"status\":200,"
     "\"latency_ms\":12.5,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64)\","
     "\"request_id\":\"7f9c2ba4-e88f-11ee-a1b2-0242ac120002\"}",
-    /* Python's json.dumps, spaces after ':' and ',' */
     "{\"asctime\": \"2026-08-23 10:00:00,123\", \"levelname\": \"INFO\", \"name\": \"app.worker\", "
     "\"message\": \"processed 42 items in 0.123s\", \"taskName\": null}",
-    /* nested values and a float epoch */
     "{\"level\":\"info\",\"ts\":1756000000.123,\"msg\":\"handled\",\"http\":{\"method\":\"POST\","
     "\"status\":201},\"tags\":[\"a\",\"b\"]}",
-    /* escapes */
     "{\"level\":\"error\",\"msg\":\"failed: \\\"quoted\\\" path C:\\\\temp\\\\x\",\"stack\":\"line1\\nline2\\n\\tat foo\"}",
 };
 

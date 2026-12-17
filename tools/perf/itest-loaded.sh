@@ -1,16 +1,4 @@
 #!/bin/sh
-# Runs the integration suite RUNS times in the builder, with LOAD busy loops
-# running beside it. This shows what a busy CI runner does to the cases that
-# depend on timing. A case that fails here but passes alone waits for a fixed
-# time where it should wait for the agent.
-#
-#   scripts/devpod.sh run 'RUNS=3 sh tools/perf/itest-loaded.sh'
-#   scripts/devpod.sh run 'RUNS=5 LOAD=12 sh tools/perf/itest-loaded.sh "k8s"'
-#
-# LOAD is the number of busy loops. The default is the number of available
-# CPUs, so the suite gets about half of them. ITEST and BIN name the runner
-# and the agent. Arguments go to the runner, as a substring of the case
-# names. Each run's output is kept in tools/perf/data/itest-loaded/.
 set -u
 RUNS=${RUNS:-3}
 LOAD=${LOAD:-$(sh scripts/cpus.sh)}
@@ -26,10 +14,7 @@ while [ "$i" -lt "$LOAD" ]; do
     pids="$pids $!"
     i=$((i + 1))
 done
-# Kill the loops and also wait for them. The builder's init process does
-# not reap orphans, so a loop left behind would hold a process id until the
-# pod restarts.
-# shellcheck disable=SC2086 # the ids are words
+# shellcheck disable=SC2086
 trap 'kill $pids 2>/dev/null; wait $pids 2>/dev/null' EXIT
 trap 'exit 130' INT TERM
 

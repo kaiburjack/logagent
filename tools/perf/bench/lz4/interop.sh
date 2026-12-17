@@ -1,9 +1,4 @@
 #!/bin/sh
-# Checks that the real lz4 decodes what src/lz4.c writes, byte for byte,
-# from the stream fed in one piece and in many. The inputs are every captured
-# body in tools/perf/data/bodies and generated inputs at the edges of the
-# format. Runs on the workstation and needs the lz4 command.
-#   sh tools/perf/bench/lz4/interop.sh [src dir]
 set -e
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 SRC=${1:-$ROOT/src}

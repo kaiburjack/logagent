@@ -1,24 +1,11 @@
-# kube-linter (https://docs.kubelinter.io/) for the Helm chart. It lints the
-# RENDERED output of every values variant (scripts/chart-lint.sh), in
-# addition to kubeconform's schema validation. All default checks stay on,
-# and the security checks below are added. No check is excluded globally.
-# Exemptions for one object are ignore-check annotations with the reason next
-# to them. The agent's DaemonSet runs as root (the kubelet's log files belong
-# to root, mode 0640), mounts the node's logs read-only, has a writable host
-# mount (for its read positions), and has no memory limit (a limit would stop
-# the node's log collection in the middle of a batch). The control plane has
-# no memory limit either, and the `helm test` pod has nothing to probe.
 checks:
   include:
-    # RBAC: read pods and LogConfigs, write LogConfig status and the overrides
-    # ConfigMap, and nothing more.
     - access-to-create-pods
     - access-to-secrets
     - cluster-admin-role-binding
     - wildcard-in-rules
-    # Pods and containers.
     - default-service-account
-    - env-value-from # credentials are files, not secretKeyRef/configMapKeyRef in env
+    - env-value-from
     - read-secret-from-env-var
     - privileged-ports
     - unsafe-proc-mount
@@ -26,14 +13,7 @@ checks:
     - scc-deny-privileged-container
     - no-liveness-probe
     - no-readiness-probe
-    - exposed-services # no NodePort/LoadBalancer
-    # References inside the chart must resolve.
+    - exposed-services
     - dangling-networkpolicy
     - dangling-networkpolicypeer-podselector
     - dangling-servicemonitor
-  # Not enabled, on purpose:
-  # - non-isolated-pod: the agents' egress goes to the sinks, which differ per
-  #   cluster. The control plane's NetworkPolicy is opt-in
-  #   (controlPlane.networkPolicy.enabled), because kindnet and some other
-  #   network plugins cut a pod's own connections when a policy selects it.
-  #   The networkpolicy variant is linted with the policy on.

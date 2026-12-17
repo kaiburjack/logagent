@@ -1,13 +1,4 @@
 // cbmc: --unwind 14
-/* The two places that decide where a UTF-8 sequence starts and ends.
- *
- * utf8_seq_len, for every `avail` bytes up to six: it reads no byte past
- * `avail`, and the length it answers is one it has seen in full -- never
- * more than `avail`, never more than four.
- *
- * utf8_cut, for every text of up to twelve bytes and every cap: it reads
- * nothing outside the text, and what it keeps is no longer than the cap,
- * no longer than the text, and at most three bytes short of the cap. */
 #include <stdlib.h>
 
 #include "util.c"

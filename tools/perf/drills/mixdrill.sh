@@ -1,6 +1,4 @@
 #!/bin/sh
-# A backlog of a dozen workloads' real lines into ES and OTLP, uncompressed,
-# with the stub keeping bodies: what a mixed node's batches look like.
 ulimit -n 4096
 R=/tmp/mixdrill; rm -rf $R; mkdir -p $R/pods
 cp -R tools/perf/data/mixcorpus/* $R/pods/

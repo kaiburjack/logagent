@@ -1,16 +1,7 @@
-/* The snappy compressor, whose inner loop writes through a raw cursor with no
- * bounds check and reads sixteen bytes at a time past a literal's end: every
- * byte it writes must land inside the reservation snappy_max_compressed_len
- * sized, and what it wrote must decode, through the reference decoder, to
- * exactly the input. Under the sanitiser a read or write past either buffer
- * is the crash this exists to find.
- */
 #include "fuzz.h"
 #include "snappy.h"
 #include "snappy_ref.h"
 
-/* Where a stream's pieces end: from the input itself, so a mutator steers
- * them, from one byte to past a block. */
 static size_t next_cut(uint32_t *state, size_t left)
 {
     *state     = *state * 1103515245u + 12345u;
@@ -19,8 +10,6 @@ static size_t next_cut(uint32_t *state, size_t left)
     return n < left ? n : left;
 }
 
-/* The input again and again with one byte changing, past several blocks: a
- * mutator's inputs are a few kilobytes, and a run is a block. */
 static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
 {
     size_t   n = size == 0 ? 0 : ((size_t)300000 / size + 1) * size;
@@ -35,11 +24,6 @@ static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
     return p;
 }
 
-/* The input through a stream, written into a buffer of our own in pieces the
- * input chooses -- some larger than a block, so a run is longer than one --
- * and, when `cut`, every piece whose first byte is odd cut back before it is
- * taken, with takes after some pieces and not others. What decodes is what
- * was kept. */
 static void stream_check(const uint8_t *data, size_t size, bool cut)
 {
     snappy_stream ss;
@@ -74,10 +58,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     buf packed = { 0 }, back = { 0 }, in = { 0 };
 
-    /* A buffer of the length's varint and exactly the bound, so that writing
-     * one byte past it is a heap overflow the sanitiser sees rather than
-     * slack it does not. A run of the whole input reserves exactly the bound,
-     * so the buffer does not grow. */
     size_t bound = 5 + snappy_max_compressed_len(size);
     packed.p     = malloc(bound);
     FUZZ_ASSERT(packed.p != nullptr, "out of memory");

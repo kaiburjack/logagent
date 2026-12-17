@@ -1,18 +1,9 @@
-/* The reference decoder for src/snappy.c: written from the format description
- * rather than from that encoder, so a round trip through it says the output
- * is snappy and not merely something the encoder can read back. Its own file
- * because two harnesses need it -- the unit and integration tests through
- * test.h, and the compressor's fuzz target, which links nothing else of the
- * test harness.
- */
 #include "snappy_ref.h"
 
 static bool copy_back(buf *out, size_t off, size_t len)
 {
     if (off == 0 || off > out->len)
         return false;
-    /* One byte at a time on purpose: offsets smaller than the length are
-     * legal and mean the output repeats what it just produced. */
     for (size_t i = 0; i < len; i++)
         if (buf_putc(out, out->p[out->len - off]) != 0)
             return false;
@@ -40,10 +31,10 @@ bool snappy_ref_uncompress(const char *in, size_t n, buf *out)
         size_t        len, off;
 
         switch (tag & 0x03) {
-        case 0: /* literal */
+        case 0:
             len = tag >> 2;
             if (len >= 60) {
-                size_t cnt = len - 59; /* 1..4 length bytes follow */
+                size_t cnt = len - 59;
                 if (ip + cnt > n)
                     return false;
                 size_t v = 0;
@@ -58,7 +49,7 @@ bool snappy_ref_uncompress(const char *in, size_t n, buf *out)
             ip += len;
             break;
 
-        case 1: /* copy, 3-bit length, 11-bit offset */
+        case 1:
             if (ip + 1 > n)
                 return false;
             len = 4 + ((tag >> 2) & 0x07);
@@ -68,7 +59,7 @@ bool snappy_ref_uncompress(const char *in, size_t n, buf *out)
                 return false;
             break;
 
-        case 2: /* copy, 6-bit length, 16-bit offset */
+        case 2:
             if (ip + 2 > n)
                 return false;
             len = 1 + (tag >> 2);
@@ -78,7 +69,7 @@ bool snappy_ref_uncompress(const char *in, size_t n, buf *out)
                 return false;
             break;
 
-        default: /* copy, 6-bit length, 32-bit offset */
+        default:
             if (ip + 4 > n)
                 return false;
             len = 1 + (tag >> 2);

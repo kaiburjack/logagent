@@ -1,7 +1,3 @@
-/* Writes src/deflate.c's gzip members of each input file, for the real gzip
- * to decode (interop.sh): <out dir>/<name>.gz from the stream fed in one
- * piece, and <name>.s.gz from the stream fed in pieces of 1 to 40000 bytes.
- *   members <out dir> <file>...                                             */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

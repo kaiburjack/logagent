@@ -1,17 +1,4 @@
 #!/bin/sh
-# Runs the analyzer checkers that `make analyze` leaves off, over src/ and
-# with the same flags:
-#   - Clang's alpha and optin checkers, including taint, one file at a time
-#     and across files;
-#   - GCC's taint checker, as is, and with the functions that receive
-#     untrusted bytes marked;
-#   - cppcheck's misc addon. The CERT addon is no longer open source, and
-#     this code does not follow the MISRA style.
-# Run it in the builder:
-#   scripts/devpod.sh run 'sh tools/perf/analyze-extra.sh'
-# Each tool's findings go to tools/perf/data/analyze-extra/, and the script
-# prints a count per checker. Nothing here fails. The output is for triage,
-# not a gate.
 cd "$(dirname "$0")/../.." || exit 1
 OUT=tools/perf/data/analyze-extra
 rm -rf $OUT
@@ -28,30 +15,24 @@ export CLANG GCC CLANG_FLAGS GCC_FLAGS CPP_FLAGS OUT
 
 CHECKERS=alpha.core,alpha.deadcode,alpha.security,alpha.unix,optin.core,optin.portability,optin.taint
 
-# Clang: each file on its own, as the analyze target runs it.
 printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CLANG_FLAGS"
   "$CLANG" "$@" --analyze -Xanalyzer -analyzer-output=text \
     -Xanalyzer -analyzer-checker='"$CHECKERS"' "{}" -o /dev/null 2>&1' \
   | grep -E "^src/.*: warning: .*\[[a-zA-Z.]+\]$" | sort -u > $OUT/clang.txt
 
-# GCC: only the taint checker, because the analyze target runs the others.
 printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CPP_FLAGS $GCC_FLAGS"
   "$GCC" "$@" -fanalyzer -fanalyzer-checker=taint -fdiagnostics-plain-output \
     -c -o /dev/null "{}" 2>&1' \
   | grep -E "^src/.*: warning: .*\[-Wanalyzer-[a-z-]+\]$" | sort -u > $OUT/gcc-taint.txt
 
-# cppcheck's misc addon, with the same suppressions as the analyze target.
 eval "set -- $CPP_FLAGS"
 cppcheck --quiet --std=c2y --enable=all --inconclusive --addon=misc \
   --suppress=missingIncludeSystem --suppress=checkersReport --suppress=unmatchedSuppression \
   --suppressions-list=.cppcheck-suppressions --template='{file}:{line}: {severity}: {message} [{id}]' \
   -j"$NPROC" "$@" src/ 2>&1 | grep -E "\[misc-[A-Za-z0-9-]+\]$" | sort -u > $OUT/cppcheck-misc.txt
 
-# Clang across files (CTU). Every function body is visible from every other
-# file, so the analyzer can follow one path from where bytes are read to
-# where they are parsed.
 CTU=$(pwd)/$OUT/ctu
 mkdir -p $CTU/ast
 printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
@@ -70,11 +51,6 @@ printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
     "{}" -o /dev/null 2>&1' \
   | grep -E "^src/.*: warning: .*\[[a-zA-Z.]+\]$" | sort -u > $OUT/clang-ctu.txt
 
-# GCC's taint checker with marked entry points. In a copy of src/, the
-# functions that receive untrusted bytes (the ones the fuzz targets call)
-# are marked tainted_args. The checker reports any index or size derived
-# from their arguments that is not bounds-checked. The length of a
-# (pointer, length) pair counts as such, so s[n - 1] alone is reported.
 TAINT=$OUT/taint
 mkdir -p $TAINT
 cp -R src $TAINT/

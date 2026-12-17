@@ -1,8 +1,3 @@
-# gitleaks (https://github.com/gitleaks/gitleaks): the Lint workflow's secret
-# scan of the repository, over the whole git history. The built-in rules
-# apply. Each allowlist below covers one documented group of false positives:
-# the rules that report it and the files it is in (all conditions must
-# match). For a new false positive, add the narrowest entry that covers it.
 [extend]
 useDefault = true
 

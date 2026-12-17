@@ -1,59 +1,19 @@
-# Connection reuse for every service in the demo namespace.
-#
-# Without it, the gateway's sidecar responds under load with
-#
-#   503 URX,UF upstream_reset_before_response_started{
-#     immediate_connect_error: Cannot_assign_requested_address}
-#
-# This is EADDRNOTAVAIL. The sidecar has run out of ephemeral source ports for
-# its connections to logdemo. A network namespace has about 28,000 of them,
-# and a closed connection stays in TIME_WAIT for sixty seconds. So about 470
-# new connections a second is the maximum. The failure appeared at 500
-# requests a second. With one connection per request, that rate cannot work.
-#
-# The fix is on both ends of that hop, and neither end is the agent:
-#
-#   - Tomcat, in the springapp manifests, is set to keep a connection open
-#     for any number of requests. By default it closes a connection after a
-#     hundred requests.
-#   - Envoy, in this file, keeps its upstream pool open and keeps the sockets
-#     in it alive, instead of closing idle ones and connecting again.
-#
-# This applies to the whole namespace, not per service, because every
-# workload here either sends or receives this kind of traffic.
-#
-#   kubectl apply -f deploy/dev/mesh-keepalive.yaml
-#
-# This is a development cluster that sends a very high request rate at a
-# single node. The numbers below are sized for that and are not advice for a
-# real deployment. There, the usual question is the opposite one: how few
-# connections a service should accept.
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:
   name: demo-keepalive
   namespace: demo
 spec:
-  # Every service in the namespace, including logdemo, which the gateway
-  # calls. That is the hop that failed.
   host: "*.demo.svc.cluster.local"
   trafficPolicy:
     connectionPool:
       tcp:
-        # Well above what the load needs, so that the workload limits the
-        # pool, not this number.
         maxConnections: 1024
-        # Keeps idle sockets in the pool from being closed, and detects a peer
-        # that has gone away before a request is sent to it.
         tcpKeepalive:
           time: 60s
           interval: 10s
           probes: 3
       http:
-        # 0 means unlimited. A pooled connection carries requests until
-        # something closes it, which is the point here.
         maxRequestsPerConnection: 0
         http1MaxPendingRequests: 1024
-        # Long enough that a pause in the load does not empty the pool and
-        # make the next burst open every connection again.
         idleTimeout: 300s

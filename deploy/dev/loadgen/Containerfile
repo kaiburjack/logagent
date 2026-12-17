@@ -1,18 +1,5 @@
-# Builds the oha HTTP load generator from source.
-#
-# A prebuilt image would need one more registry pull and one more image nobody
-# has reviewed. The build stage compiles oha from crates.io. The runtime stage
-# holds only the binary, on the same alpine base that the other images here use.
-#
-#   podman build -t localhost/oha:dev deploy/dev/loadgen
-#
-# See loadgen.yaml for getting it onto the node.
-
 FROM docker.io/library/rust:1-alpine AS build
 
-# build-base provides make and a C compiler, which oha's allocator crate
-# (tikv-jemalloc-sys) calls. The other packages are for crates in the
-# dependency tree that link a system library.
 RUN apk add --no-cache build-base musl-dev pkgconf openssl-dev openssl-libs-static
 
 ARG OHA_VERSION

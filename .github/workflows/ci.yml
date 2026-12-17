@@ -17,38 +17,21 @@ defaults:
     shell: bash --noprofile --norc -euo pipefail {0}
 
 env:
-  # Only pushes to main save caches. Pull requests and the merge queue only
-  # restore them. Otherwise every PR run would save outdated entries, and the
-  # repository's 10 GB cache limit would evict main's useful ones.
   SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
 
-# Every C job runs in the toolchain image (toolchain.yml). The image holds the
-# compilers, analyzers and sysroots that developers build with, so a result in
-# CI matches a local result. The jobs only call `make`, and the Makefile
-# defines the targets. The jobs refer to the image by digest, from
-# toolchain.yml's output. zizmor cannot see the digest in an expression, so
-# each `container.image` line has a zizmor ignore comment.
-
 jobs:
-  # Detects which areas a pull request changes. Pushes and the merge queue run
-  # all jobs.
   changes:
     name: Detect changes
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      pull-requests: read # list the PR's changed files
+      pull-requests: read
     outputs:
       c: ${{ github.event_name != 'pull_request' || steps.filter.outputs.c == 'true' }}
       image: ${{ github.event_name != 'pull_request' || steps.filter.outputs.image == 'true' }}
       chart: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart == 'true' }}
       toolchain: ${{ github.event_name != 'pull_request' || steps.filter.outputs.toolchain == 'true' }}
     steps:
-      # The C jobs depend on the sources and tests, the vendored libraries,
-      # the Makefile, the files the Makefile reads (the analyzer settings and
-      # the version in release-please's manifest), and the toolchain they run
-      # in. The images are built from all of these, and the chart's kind test
-      # runs the image.
       - if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -78,7 +61,7 @@ jobs:
               - Containerfile
               - Containerfile.glibc
               - .dockerignore
-              - tools/images.Dockerfile # pins BuildKit, binfmt, Trivy, Grype, CBMC
+              - tools/images.Dockerfile
               - .grype.yaml
               - scripts/grype.sh
               - scripts/vendored-sbom.sh
@@ -91,9 +74,6 @@ jobs:
               - scripts/chart-smoke.sh
               - scripts/tool
 
-  # The toolchain image that the jobs below run in. If this commit's toolchain
-  # is new, a push to main builds and publishes it, which takes hours. All
-  # other events only look the image up.
   toolchain:
     name: Toolchain
     needs: changes
@@ -103,11 +83,8 @@ jobs:
       publish: ${{ github.event_name == 'push' }}
     permissions:
       contents: read
-      packages: write # toolchain.yml pushes only on main. A fork's token cannot push.
+      packages: write
 
-  # When a pull request changes the toolchain, this job builds the new image as
-  # a check. The other jobs still run in the base commit's image (see
-  # toolchain.yml).
   toolchain-check:
     name: Toolchain (check)
     needs: changes
@@ -117,12 +94,8 @@ jobs:
       check: true
     permissions:
       contents: read
-      packages: write # for toolchain.yml's build job. A check never pushes.
+      packages: write
 
-  # Builds and tests the agent natively on each architecture. First the
-  # development build with its unit, integration and smoke tests. Then the
-  # static musl release binary, with its own unit tests and the integration
-  # suite run against it.
   build:
     name: Build and test (${{ matrix.arch }})
     needs: [changes, toolchain]
@@ -131,7 +104,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -175,7 +148,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Runs the unit and integration suites under AddressSanitizer and UBSan.
   sanitizers:
     name: ASan and UBSan (${{ matrix.arch }})
     needs: [changes, toolchain]
@@ -184,7 +156,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -210,20 +182,7 @@ jobs:
       - name: Integration tests
         if: success() || failure()
         run: make ASAN=1 itest
-      # ThreadSanitizer does not run here. tools/perf/verify.sh runs both
-      # suites under it (make TSAN=1 test itest). On some runners of both
-      # architectures, and on most amd64 runners, the kernel maps the process
-      # at addresses that leave ThreadSanitizer no room. ThreadSanitizer then
-      # restarts the program with address randomization off, by calling
-      # personality(ADDR_NO_RANDOMIZE). This container's seccomp profile
-      # blocks that call.
 
-  # Runs GCC's analyzer, clang's analyzer, cppcheck and clang-tidy with `make
-  # analyze`. Every finding is an error. cppcheck's build directory is cached.
-  # cppcheck keys the results of each file by a hash of its content and
-  # configuration, re-checks only changed files, and reports stored findings
-  # again. The stamps of the other analyzers are not cached, because make
-  # trusts a stamp by its time. A restored stamp would skip a changed file.
   analyze:
     name: Static analysis
     needs: [changes, toolchain]
@@ -232,7 +191,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -251,10 +210,6 @@ jobs:
       - name: make analyze
         run: make analyze
 
-  # Runs the unit tests under memcheck, which reports every leak kind and every
-  # file descriptor left open. Then runs the lifecycle drill
-  # (scripts/leakdrill.sh), which takes one agent under valgrind through
-  # configuration changes.
   memcheck:
     name: Valgrind
     needs: [changes, toolchain]
@@ -263,7 +218,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -282,9 +237,6 @@ jobs:
         if: success() || failure()
         run: make leakdrill
 
-  # Builds the variants that leave a part out: without TLS, and without HTTP/2
-  # (and so without gRPC). The Makefile supports them, and no other job
-  # compiles them.
   variants:
     name: Build variants (TLS=0, H2=0)
     needs: [changes, toolchain]
@@ -293,7 +245,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -311,16 +263,10 @@ jobs:
       - name: Without HTTP/2
         if: success() || failure()
         run: make -j"$(nproc)" test-noh2
-      # Builds the rewritten copy of the sources that the proofs job reads,
-      # and runs the unit suite on it. This checks that the copy behaves like
-      # the original sources.
       - name: The sources as CBMC reads them
         if: success() || failure()
         run: sh tools/perf/cbmc-dialect-check.sh
 
-  # Runs the bounded proofs in tests/cbmc (scripts/cbmc.sh). CBMC runs in its
-  # own image, on a copy of the sources rewritten for its parser. This job
-  # runs directly on the runner, because the script starts the container.
   proofs:
     name: Bounded proofs (CBMC)
     needs: changes
@@ -336,12 +282,6 @@ jobs:
       - name: Proofs
         run: scripts/cbmc.sh
 
-  # Replays every input in tests/fuzz/regressions and in the corpus through the
-  # fuzz targets. Then fuzzes each target for a short time, starting from that
-  # corpus. The nightly runs grow and minimize the corpus (nightly.yml). This
-  # job restores it but never saves it, because ten seconds per target add
-  # little to it. libFuzzer writes a finding next to the corpus
-  # (-artifact_prefix), and the job uploads it.
   fuzz:
     name: Fuzz
     needs: [changes, toolchain]
@@ -350,7 +290,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # pull the toolchain image
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -385,11 +325,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Builds the two images natively on each architecture: Containerfile (static
-  # musl, FROM scratch) and Containerfile.glibc (distroless). Each image must
-  # run and check a configuration. The glibc image must also pass Trivy. The
-  # scratch image holds only the binary, with no package a scanner can
-  # recognize.
   image:
     name: Images (${{ matrix.arch }})
     needs: [changes, toolchain]
@@ -398,7 +333,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read # the build pulls the toolchain image
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -459,9 +394,6 @@ jobs:
               -v "$RUNNER_TEMP/config.yaml:/etc/logagent/config.yaml:ro" "$image" -t -c /etc/logagent/config.yaml
           done
           docker image ls logagent
-      # The action's own caches (DB and binary) are off, because they would
-      # also save on pull requests. This cache keeps one entry per day, shared
-      # with the nightly scan (nightly.yml).
       - name: Trivy DB cache key (one per day)
         id: trivy-day
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
@@ -474,18 +406,14 @@ jobs:
       - name: Trivy (glibc image; HIGH/CRITICAL with a fix available)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          cache: false # see above
-          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          cache: false
+          version: v${{ steps.pins.outputs.trivy-version }}
           scan-type: image
           image-ref: logagent:ci-glibc
           scanners: vuln
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-      # Grype (scripts/grype.sh) scans the same image with a second database.
-      # It also checks the libraries compiled into the binary (Mbed TLS,
-      # nghttp2, musl) by version, which no image scan can see. Its database
-      # is also one cache entry per day, shared with the nightly scan.
       - uses: ./.github/actions/cache
         with:
           path: .cache/grype
@@ -499,14 +427,6 @@ jobs:
           scripts/grype.sh vendored
           scripts/grype.sh image logagent:ci-glibc
 
-  # Tests the Helm chart. First, scripts/chart-lint.sh runs helm lint,
-  # kubeconform for three Kubernetes minor versions, kube-linter,
-  # helm-unittest and helm-docs, and the agent checks every configuration the
-  # chart renders. Then scripts/chart-smoke.sh installs the image built here
-  # in kind, once with pod metadata from the apiserver and once from the
-  # control plane. It checks that the pods start, helm test passes, a pod's
-  # log line arrives with its app label, and an upgrade that changes only the
-  # chart version restarts no pod. kind and kubectl come with the runner.
   chart:
     name: Helm chart (lint, unit tests, kind install)
     needs: [changes, toolchain]
@@ -515,7 +435,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-      packages: read # the build pulls the toolchain image
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -545,8 +465,6 @@ jobs:
           tags: logagent:ci
           load: true
           push: false
-      # kubeconform's schemas, pinned by commit in scripts/chart-lint.sh. The
-      # image's own `-t` checks the rendered configurations.
       - uses: ./.github/actions/cache
         with:
           path: ~/.cache/kubeconform
@@ -577,8 +495,6 @@ jobs:
           path: ${{ runner.temp }}/kind-logs/
           retention-days: 14
 
-  # The only check to require in branch protection. It passes when every job
-  # above succeeded, or was skipped because its area did not change.
   ci-ok:
     name: ci-ok
     if: ${{ always() }}

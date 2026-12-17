@@ -1,8 +1,4 @@
 {{- if .Values.prometheusRule.enabled }}
-# The agent's alerts, from files/prometheus-rules.yaml. deploy/*/prometheus.yaml
-# have the same rules, and scripts/check-version-sync.sh checks that they are
-# equal. The {{`{{ $labels.pod }}`}} templates in the rules are for
-# Prometheus. Helm does not render the file as a template.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:

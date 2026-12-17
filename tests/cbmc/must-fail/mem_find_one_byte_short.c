@@ -1,7 +1,5 @@
 // cbmc: --unwindset mem_find.0:4,mem_find.1:9
 // expect: failure
-/* The buffer is one byte shorter than mem_find is told: the read of that
- * byte is what has to be found, in each of its three ways of looking. */
 #include <stdlib.h>
 
 #include "util.c"

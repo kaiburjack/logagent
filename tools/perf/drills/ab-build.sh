@@ -1,5 +1,4 @@
 #!/bin/sh
-# Build the baseline worktree's static arm64 binary (stripped + unstripped twin)
 set -e
 cd /work/build/base-src
 make -j16 static-arm64 >/dev/null 2>&1 && echo "base stripped ok"

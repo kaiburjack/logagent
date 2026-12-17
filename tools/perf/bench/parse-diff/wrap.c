@@ -1,5 +1,3 @@
-/* Built twice: against the reference revision's headers with its symbols
- * renamed old_*, and against the tree's. RUN names the entry point. */
 #include <string.h>
 #include "common.h"
 #include "parse.h"

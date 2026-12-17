@@ -1,6 +1,3 @@
-/* test_sink.c -- what every sink shares: the counters, and the words a drop is
- * counted under. The concrete sinks are exercised end to end by the
- * integration suite; this is the common floor they stand on. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -36,8 +33,6 @@
 #  include <sanitizer/lsan_interface.h>
 #endif
 
-/* A sink with no behaviour: it takes what it is given and does nothing with
- * it, which is all these tests need. */
 static const sink_vtable inert = { .type = "inert" };
 
 static source *g_src;
@@ -78,15 +73,9 @@ static bool contains(const char *haystack, const char *needle)
     return haystack && strstr(haystack, needle) != nullptr;
 }
 
-/* A write that fails part of the way through a tick takes stdio's buffer
- * with it, the records written into it before the failure too: none of
- * them is counted sent. A small record and then one larger than the buffer,
- * to a file that refuses every byte. */
 static void test_a_failed_write_takes_what_was_buffered_with_it(void)
 {
 #ifdef __linux__
-    /* Linux's, and the case needs a file that refuses writes: missing
-     * there, the test fails rather than pass without running. */
     CHECK(access("/dev/full", W_OK) == 0);
 #endif
     if (access("/dev/full", W_OK) != 0)
@@ -116,8 +105,6 @@ static void test_a_failed_write_takes_what_was_buffered_with_it(void)
     teardown();
 }
 
-/* A dashboard asking for a reason's rate must find the series before the
- * first loss, at zero, or the first loss is drawn as a climb from nothing. */
 static void test_every_reason_is_exposed_from_the_start(void)
 {
     setup();
@@ -126,8 +113,6 @@ static void test_every_reason_is_exposed_from_the_start(void)
     CHECK(sink_init(&s, "loki", &inert, 8, 1u << 20));
 
     const char *text = render();
-    /* The submitted counter, per level, as well: resolved on first use it
-     * would be a series the table may be full for by then. */
     CHECK(contains(text, "logagent_sink_submitted_total{sink=\"loki\",level=\"info\"} 0\n"));
     CHECK(contains(text, "logagent_sink_submitted_total{sink=\"loki\",level=\"fatal\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"} 0\n"));
@@ -138,9 +123,7 @@ static void test_every_reason_is_exposed_from_the_start(void)
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"unwritable\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"shutdown\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"removed\"} 0\n"));
-    /* And no series without a reason: the family has two labels, always. */
     CHECK(!contains(text, "logagent_sink_dropped_total{sink=\"loki\"}"));
-    /* What it waits for, likewise: its own three causes and every kind. */
     CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"batch\"} 0\n"));
     CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"request\"} 0\n"));
     CHECK(contains(text, "logagent_sink_wait_ms_total{sink=\"loki\",cause=\"token\"} 0\n"));
@@ -174,10 +157,6 @@ static void test_a_drop_is_counted_under_its_reason(void)
     teardown();
 }
 
-/* The same for a failure's kind: all eleven at zero from the start and none
- * without a kind, a failure under the one it was given, and the requests
- * that ended beside the time they took. */
-/* A request that left and ended `ms` later. */
 static void attempt_of(sink *s, uint64_t ms)
 {
     (void)sink_attempt_started(s);
@@ -214,11 +193,11 @@ static void test_a_failure_is_counted_under_its_kind(void)
     sink_failed(&s, SINK_ERR_THROTTLED);
     sink_failed(&s, SINK_ERR_TLS);
     sink_failed(&s, SINK_ERR_THROTTLED);
-    sink_failed(&s, SINK_ERR_KINDS); /* not a kind: counted all the same */
+    sink_failed(&s, SINK_ERR_KINDS);
     attempt_of(&s, 250);
     attempt_of(&s, 30);
     (void)sink_attempt_started(&s);
-    sink_attempt_done(&s, now_mono_ms() - 10); /* a clock read before the send's: no time */
+    sink_attempt_done(&s, now_mono_ms() - 10);
 
     text = render();
     CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"throttled\"} 2\n"));
@@ -227,12 +206,9 @@ static void test_a_failure_is_counted_under_its_kind(void)
     CHECK(contains(text, "logagent_sink_errors_total{sink=\"es\",kind=\"server\"} 0\n"));
     CHECK(contains(text, "logagent_sink_requests_total{sink=\"es\"} 3\n"));
     CHECK(contains(text, "logagent_sink_request_ms_total{sink=\"es\"} 280\n"));
-    /* One of the three ran past a tenth of a second, and none past more. */
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"100ms\"} 1\n"));
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 0\n"));
 
-    /* A request of exactly a bound has not run past it; one past a longer
-     * bound is counted under every shorter one. */
     attempt_of(&s, 100);
     attempt_of(&s, 1000);
     attempt_of(&s, 1001);
@@ -245,8 +221,6 @@ static void test_a_failure_is_counted_under_its_kind(void)
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"1s\"} 4\n"));
     CHECK(contains(text, "logagent_sink_slow_requests_total{sink=\"es\",over=\"10s\"} 2\n"));
 
-    /* An end with no request out is no request: one that ended already, one
-     * the transport did not take, one that never left. */
     sink_attempt_done(&s, now_mono_ms() + 500);
     (void)sink_attempt_started(&s);
     sink_attempt_unsent(&s);
@@ -261,10 +235,6 @@ static void test_a_failure_is_counted_under_its_kind(void)
     teardown();
 }
 
-/* Which kind an attempt's outcome is: by how far it came when there was no
- * answer, by the status or the gRPC code when there was one. The two tell
- * the same four stories -- the credential, slow down, the destination
- * failing, no -- so that a sink reads the same over either transport. */
 static void test_an_outcome_has_one_kind(void)
 {
     CHECK(sink_error_of_net(NET_FAIL_RESOLVE) == SINK_ERR_RESOLVE);
@@ -274,7 +244,6 @@ static void test_an_outcome_has_one_kind(void)
     CHECK(sink_error_of_net(NET_FAIL_CONNECTION) == SINK_ERR_CONNECTION);
     CHECK(sink_error_of_net(NET_FAIL_ANSWER) == SINK_ERR_ANSWER);
     CHECK(sink_error_of_net(NET_FAIL_LOCAL) == SINK_ERR_LOCAL);
-    /* A failure that says nothing of where it stopped never left. */
     CHECK(sink_error_of_net(NET_FAIL_NONE) == SINK_ERR_LOCAL);
 
     CHECK(sink_error_of_status(401) == SINK_ERR_AUTH);
@@ -289,7 +258,6 @@ static void test_an_outcome_has_one_kind(void)
     CHECK(sink_error_of_status(413) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_status(301) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_status(100) == SINK_ERR_REJECTED);
-    /* A success counted as a failure is one whose body was the trouble. */
     CHECK(sink_error_of_status(200) == SINK_ERR_ANSWER);
     CHECK(sink_error_of_status(204) == SINK_ERR_ANSWER);
 
@@ -308,15 +276,11 @@ static void test_an_outcome_has_one_kind(void)
     CHECK(sink_error_of_grpc(GRPC_FAILED_PRECONDITION) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_grpc(GRPC_OUT_OF_RANGE) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_grpc(GRPC_UNIMPLEMENTED) == SINK_ERR_REJECTED);
-    CHECK(sink_error_of_grpc(6 /* ALREADY_EXISTS */) == SINK_ERR_REJECTED);
+    CHECK(sink_error_of_grpc(6) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_grpc(99) == SINK_ERR_REJECTED);
     CHECK(sink_error_of_grpc(GRPC_OK) == SINK_ERR_ANSWER);
 }
 
-/* A refusal is said in full once a minute, and counted in between: the first
- * at once, the ones in the minute after it counted, the first after the
- * minute said again -- and the count of a spell that ends is said by the
- * tick once its minute is up, and only once. */
 static void test_refusals_are_said_once_a_minute(void)
 {
     setup();
@@ -332,12 +296,10 @@ static void test_refusals_are_said_once_a_minute(void)
     CHECK_U64(s.refused.pushes, 40);
     CHECK_U64(s.refused.records, 400);
 
-    /* Past the minute: said in full, the count before it. */
     sink_refused(&s, 61000, 10, "sink %s: refused %d", s.name, 3);
     CHECK_U64(s.refused.pushes, 0);
     CHECK_U64(s.refused.said_ms, 61000);
 
-    /* A spell that ends: counted, then told by the tick after its minute. */
     sink_refused(&s, 62000, 7, "sink %s: refused %d", s.name, 4);
     CHECK_U64(s.refused.pushes, 1);
     sink_tick(&s, 100000);
@@ -350,7 +312,6 @@ static void test_refusals_are_said_once_a_minute(void)
     teardown();
 }
 
-/* Two sinks with the same reason are two series, not one shared counter. */
 static void test_reasons_are_per_sink(void)
 {
     setup();
@@ -371,8 +332,6 @@ static void test_reasons_are_per_sink(void)
     teardown();
 }
 
-/* What is still queued when a sink goes away was never acknowledged, so it
- * is counted -- and counted as what it is, which is not a loss. */
 static void test_records_queued_at_teardown_count_as_shutdown(void)
 {
     setup();
@@ -392,10 +351,6 @@ static void test_records_queued_at_teardown_count_as_shutdown(void)
     teardown();
 }
 
-/* How long a sink holds its batch buffers once it has nothing to send: the
- * clock starts at the first tick that found nothing, not at the last batch,
- * runs down to zero and stays there, and starts again from the top after the
- * sink has had records in hand. */
 static void test_rest_is_counted_from_the_first_empty_tick(void)
 {
     setup();
@@ -408,7 +363,6 @@ static void test_rest_is_counted_from_the_first_empty_tick(void)
     CHECK_U64(sink_rest_left(&s, 1000 + SINK_REST_RELEASE_MS), 0);
     CHECK_U64(sink_rest_left(&s, 1000 + 10 * SINK_REST_RELEASE_MS), 0);
 
-    /* Records in hand: whatever quiet came before no longer counts. */
     sink_stirred(&s);
     CHECK_U64(sink_rest_left(&s, 90000), SINK_REST_RELEASE_MS);
     CHECK_U64(sink_rest_left(&s, 90000 + SINK_REST_RELEASE_MS), 0);
@@ -417,12 +371,6 @@ static void test_rest_is_counted_from_the_first_empty_tick(void)
     teardown();
 }
 
-/* A sink torn down with a batch in its hand has not delivered it, and must
- * not say it has. Each of the four network sinks, pointed at a port nothing
- * listens on: three records are taken into a batch and sent nowhere, and the
- * sink is destroyed. The file's position is where it was -- releasing a
- * record is acknowledging it, and a position moved past lines nobody has is
- * lines the next start never reads. */
 static void test_teardown_does_not_acknowledge(void)
 {
     static const struct {
@@ -467,7 +415,6 @@ static void test_teardown_does_not_acknowledge(void)
             CHECK_U64(g_src->safe_offset, 0);
             sink_request_flush(s);
             sink_tick(s, now_mono_ms());
-            /* In hand, whatever the sink could do with them. */
             CHECK(rqueue_empty(&s->q));
             if (sink_quiet(s))
                 test_failf(__FILE__, __LINE__, "the %s sink has nothing in hand", kinds[k].type);
@@ -484,13 +431,6 @@ static void test_teardown_does_not_acknowledge(void)
     }
 }
 
-/* The largest configuration fits one loop: every sink at the most lanes it
- * may open, each lane a sink of its own with its clients and their timers,
- * and twice over -- a reload that replaces every sink holds the old ones
- * while they deliver what they have, beside the new. For each kind and
- * transport, since what a lane holds differs between them. A lane that
- * cannot be made is a configuration accepted and quietly given fewer batches
- * in flight than it says. */
 static sink *(*g_wide_make)(const sink_config *sc, evloop *l, const char *node);
 static sink_config g_wide_one;
 static evloop     *g_wide_loop;
@@ -552,8 +492,6 @@ static void test_the_largest_configuration_fits_one_loop(void)
         unsigned count  = 0, failed = 0;
         for (unsigned set = 0; set < SETS; set++)
             for (unsigned s = 0; s < CONFIG_MAX_SINKS; s++) {
-                /* The sink, which makes its first lane, and the rest of its
-                 * lanes, which open under load. */
                 sink *front = sink_lanes_new(&sc, l, wide_lane, nullptr);
                 failed += front == nullptr;
                 made[count++] = front;
@@ -573,11 +511,8 @@ static void test_the_largest_configuration_fits_one_loop(void)
     }
 }
 
-/* One request read off a connection as far as its blank line, and answered
- * with a bare status. */
 static bool answer_with(int listener, evloop *l, sink *s, int status, const char *body);
 
-/* The Content-Length of the request answer_with() answered last. */
 static size_t g_request_len;
 
 static bool answer_one(int listener, evloop *l, sink *s, int status)
@@ -585,7 +520,6 @@ static bool answer_one(int listener, evloop *l, sink *s, int status)
     return answer_with(listener, l, s, status, "");
 }
 
-/* The next request, answered with `status` and `body`. */
 static bool answer_with(int listener, evloop *l, sink *s, int status, const char *body)
 {
     int fd = -1;
@@ -622,13 +556,6 @@ static bool answer_with(int listener, evloop *l, sink *s, int status, const char
     return sent && have > 0;
 }
 
-/* The same for what an OTLP sink has set aside. A request of four records --
- * two from one file, then two from another -- is called too large; the first
- * two go again and the other two wait. Torn down then, the sink has
- * delivered none of the four, and all four are still owed. The second
- * file is the one that shows it: every record it has was among the ones
- * waiting, and its position has not moved.
- */
 static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
 {
     setup();
@@ -673,7 +600,6 @@ static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
         }
         sink_request_flush(s);
         CHECK(answer_one(listener, l, s, 413));
-        /* The first half is on its way again, unanswered; the second waits. */
         int half = -1;
         for (int i = 0; i < 200 && half < 0; i++) {
             (void)sink_tick(s, now_mono_ms());
@@ -704,7 +630,6 @@ static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
     teardown();
 }
 
-/* A lane of the Loki sink loki_at() made, as main.c makes one. */
 static sink_config g_loki_sc;
 static evloop     *g_loki_loop;
 
@@ -715,8 +640,6 @@ static sink *make_loki_lane(void *ud)
     return sink_loki_new(&one, g_loki_loop, "node");
 }
 
-/* A Loki sink against a listener on the loopback, labelled by what a path
- * alone tells: the namespace and the container. */
 static sink *loki_at(evloop *l, int listener, uint32_t batch_entries, uint32_t in_flight,
                      uint64_t timeout_ms)
 {
@@ -759,7 +682,6 @@ static int listen_loopback(void)
     return fd;
 }
 
-/* A record of `len` bytes of message from `src`. */
 static record *sized_record(source *src, uint64_t end_offset, size_t len)
 {
     static char text[32768];
@@ -779,9 +701,6 @@ static void check_sink(sink *s, int line)
         test_failf(__FILE__, line, "the sink is inconsistent: %s", why);
 }
 
-/* A push refused as too large is cut to a prefix of the batch, the prefix
- * goes, and the rest is kept and the streams rebuilt around it: each stream
- * then accounts for the records it still holds, and for no others. */
 static void test_loki_streams_hold_what_a_prefix_left(void)
 {
     setup();
@@ -796,11 +715,11 @@ static void test_loki_streams_hold_what_a_prefix_left(void)
             CHECK(r != nullptr && sink_submit(s, r));
         }
         sink_request_flush(s);
-        CHECK(answer_one(listener, l, s, 413)); /* the whole batch: too large */
+        CHECK(answer_one(listener, l, s, 413));
         check_sink(s, __LINE__);
-        CHECK(answer_one(listener, l, s, 204)); /* the prefix it was cut to */
+        CHECK(answer_one(listener, l, s, 204));
         check_sink(s, __LINE__);
-        CHECK(answer_one(listener, l, s, 204)); /* and the rest */
+        CHECK(answer_one(listener, l, s, 204));
         check_sink(s, __LINE__);
     }
     if (s)
@@ -814,10 +733,6 @@ static void test_loki_streams_hold_what_a_prefix_left(void)
     teardown();
 }
 
-/* ------------------------------------------------- loki and pod fields -- */
-
-/* A pod every label of which has g_field_value, as the cache of generation
- * g_field_gen says it. */
 static char     g_field_value[320];
 static uint32_t g_field_gen = 1;
 
@@ -850,8 +765,6 @@ static uint32_t fields_generation(void *ud)
     return g_field_gen;
 }
 
-/* Eight fields on the file, as many as there can be, each with a value of
- * `value_len` bytes. */
 static void give_fields(source *src, size_t value_len)
 {
     static const pod_field FIELDS[] = {
@@ -870,10 +783,6 @@ static void give_fields(source *src, size_t value_len)
     source_resolve_fields(src, &m, FIELDS, _Countof(FIELDS), 1);
 }
 
-/* The next request, answered as a Loki whose message limit is `limit` bytes
- * answers it: taken when the push decodes to no more than that, refused
- * otherwise in Loki's words, which name both numbers. What it decodes to is
- * what a snappy block begins with. 1 taken, 0 refused, -1 when none came. */
 static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t *raw)
 {
     int fd = -1;
@@ -925,8 +834,6 @@ static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t
     return !sent || !body ? -1 : taken ? 1 : 0;
 }
 
-/* A Loki sink that writes pod fields as structured metadata, set to three
- * quarters of a 64 KiB limit as the documentation has it set. */
 enum { FIELDS_LOKI_LIMIT = 64 * 1024 };
 
 static sink *loki_for_fields(evloop *l, int listener)
@@ -956,15 +863,12 @@ static sink *loki_for_fields(evloop *l, int listener)
     return sink_loki_new(&g_loki_sc, l, "node");
 }
 
-/* Answers by size until the file's records up to `end` are acknowledged.
- * No push the sink is left with is one Loki refuses: none is dropped. */
 static void deliver_by_size(int listener, evloop *l, sink *s, source *src, uint64_t end,
                             unsigned *taken, unsigned *refused)
 {
     *taken = *refused = 0;
     for (int i = 0; i < 64 && src->safe_offset < end; i++) {
         size_t raw = 0;
-        /* Whatever is left is to go now, not when its batch is due. */
         sink_request_flush(s);
         int got = answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw);
         if (got < 0)
@@ -980,12 +884,6 @@ static void deliver_by_size(int listener, evloop *l, sink *s, source *src, uint6
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"} 0\n"));
 }
 
-/* What a pod's fields add to every entry is part of what a push is admitted
- * at. Eight fields of 256 bytes are two kilobytes an entry, on lines of ten
- * bytes: admitted without them, a push under the sink's ceiling comes to
- * more than Loki takes, and one that is refused while its estimate is under
- * the ceiling cannot be made shorter by it. Every push goes at the first
- * try, and every record arrives. */
 static void test_loki_counts_pod_fields_in_a_push(void)
 {
     setup();
@@ -1020,11 +918,6 @@ static void test_loki_counts_pod_fields_in_a_push(void)
     teardown();
 }
 
-/* A push can still come to more than it was admitted at: its records were
- * taken into the batch while their pod said little, and are encoded after
- * it was relabelled to say a great deal. Refused, such a push is cut by what
- * it came to and not by what it was admitted at -- by which it fits already
- * -- and goes in pieces. Nothing is dropped for having been measured short. */
 static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
 {
     setup();
@@ -1039,7 +932,6 @@ static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
             record *r = sized_record(src, i * 10, 10);
             CHECK(r != nullptr && sink_submit(s, r));
         }
-        /* Taken into the batch, which is not due. */
         for (int i = 0; i < 3; i++) {
             (void)sink_tick(s, now_mono_ms());
             (void)loop_run_once(l, 5);
@@ -1064,15 +956,8 @@ static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
     teardown();
 }
 
-/* ------------------------------------------------------- loki tenants -- */
-
-/* The tenant the request take_request() last read came under, or "". */
 static char g_request_tenant[160];
 
-/* The next request, read and not answered: its descriptor, or -1 when none
- * comes. The sink is ticked at `now`, or at the clock's own time for zero:
- * what a sink makes of a batch it decides by the time it is ticked at, so a
- * case about waiting says what time it is and does not wait. */
 static int take_request(int listener, evloop *l, sink *s, uint64_t now)
 {
     int fd = -1;
@@ -1105,8 +990,6 @@ static int take_request(int listener, evloop *l, sink *s, uint64_t now)
     return fd;
 }
 
-/* Answers a request taken, and gives the sink the time to take the answer:
- * until it has asked for something else, or a while. */
 static bool answer_taken(int fd, int listener, evloop *l, sink *s, uint64_t now, int status)
 {
     if (fd < 0)
@@ -1126,7 +1009,6 @@ static bool answer_taken(int fd, int listener, evloop *l, sink *s, uint64_t now,
     return sent;
 }
 
-/* Whether no request comes, the sink ticked at `now` the while. */
 static bool no_request(int listener, evloop *l, sink *s, uint64_t now)
 {
     for (int i = 0; i < 30; i++) {
@@ -1141,7 +1023,6 @@ static bool no_request(int listener, evloop *l, sink *s, uint64_t now)
     return true;
 }
 
-/* What the wait counter of the sink "loki" says under `cause`. */
 static bool waited(const char *cause, unsigned long long ms)
 {
     char line[160];
@@ -1159,12 +1040,6 @@ static bool waited(const char *cause, unsigned long long ms)
     return is;
 }
 
-/* Every millisecond a sink holds records is counted under what it was
- * waiting for: a batch to fill, the answer to a request, and -- from a
- * refusal until the destination takes the batch -- the kind of the refusal,
- * through the wait before it goes again and the request that carries it.
- * The times are the ones the sink is ticked at; a scrape counts as a tick
- * does, so a wait of minutes is not one step at its end. */
 static void test_the_wait_is_counted_under_its_cause(void)
 {
     setup();
@@ -1173,22 +1048,18 @@ static void test_the_wait_is_counted_under_its_cause(void)
     sink   *s        = l && listener >= 0 ? loki_at(l, listener, 16, 1, 1000) : nullptr;
     CHECK(s != nullptr);
     if (s) {
-        /* From the clock's own time: what the sink is told to wait it adds
-         * to that, and the times it is ticked at here have to be past it. */
         const uint64_t t0 = now_mono_ms() + 3000;
-        (void)sink_tick(s, t0 - 3000); /* nothing held: nothing counted */
+        (void)sink_tick(s, t0 - 3000);
         record *r = sized_record(g_src, 10, 100);
         CHECK(r != nullptr && sink_submit(s, r));
         (void)sink_tick(s, t0);
         CHECK(waited("batch", 0));
 
-        /* Less than a batch, for its second. */
         CHECK(no_request(listener, l, s, t0 + 400));
         CHECK(waited("batch", 400));
         int fd = take_request(listener, l, s, t0 + 1000);
         CHECK(waited("batch", 1000));
 
-        /* Out for 700 ms, and told to come back in thirty seconds. */
         static const char SLOW_DOWN[] = "HTTP/1.1 429 Stub\r\nRetry-After: 30\r\n"
                                         "Content-Length: 0\r\nConnection: close\r\n\r\n";
         CHECK(fd >= 0 && write(fd, SLOW_DOWN, sizeof(SLOW_DOWN) - 1) == sizeof(SLOW_DOWN) - 1);
@@ -1202,9 +1073,6 @@ static void test_the_wait_is_counted_under_its_cause(void)
         CHECK(waited("request", 700));
         CHECK(waited("throttled", 0));
 
-        /* The wait, seen by a scrape and by a tick while it lasts, and after
-         * it by the request that goes again -- which is the refusal's too,
-         * until it is answered. */
         sink_sample_name(s, nullptr, 0, t0 + 11700);
         CHECK(waited("throttled", 10000));
         (void)sink_tick(s, t0 + 21700);
@@ -1215,7 +1083,6 @@ static void test_the_wait_is_counted_under_its_cause(void)
         CHECK(sink_quiet(s));
         CHECK(waited("throttled", 100300));
 
-        /* Delivered: nothing is held, and nothing more is counted. */
         (void)sink_tick(s, t0 + 190000);
         sink_sample_name(s, nullptr, 0, t0 + 195000);
         CHECK(waited("batch", 1000));
@@ -1234,7 +1101,6 @@ static void test_the_wait_is_counted_under_its_cause(void)
     teardown();
 }
 
-/* A sink whose request failed on the server's side, whatever it holds. */
 static unsigned fails_on_the_server(const sink *s)
 {
     (void)s;
@@ -1242,18 +1108,13 @@ static unsigned fails_on_the_server(const sink *s)
 }
 static const sink_vtable failing = { .type = "inert", .waits = fails_on_the_server };
 
-/* A sink a reload replaced, still trying the batch it had in hand, and the
- * sink in its place share the name's series. A second is a second of the
- * name's, counted once, under the worse of what the two wait for: the time
- * the name's records were late, which the alerts read as a share of the
- * time that passed. */
 static void test_a_name_waits_once_while_its_old_sink_retires(void)
 {
     setup();
     sink old, in_force;
     memset(&old, 0, sizeof old);
     memset(&in_force, 0, sizeof in_force);
-    CHECK(sink_init(&old, "loki", &failing, 4, 1u << 20)); /* room for three */
+    CHECK(sink_init(&old, "loki", &failing, 4, 1u << 20));
     CHECK(sink_init(&in_force, "loki", &inert, 8, 1u << 20));
     for (uint64_t end = 10; end <= 30; end += 10) {
         record *r = make_record(end);
@@ -1265,7 +1126,6 @@ static void test_a_name_waits_once_while_its_old_sink_retires(void)
 
     sink *retired[] = { &old };
     sink_sample_name(&in_force, retired, 1, 1000);
-    /* Both are ticked between the samples, as the agent ticks them. */
     (void)sink_tick(&old, 1400);
     (void)sink_tick(&in_force, 1500);
     (void)sink_tick(&old, 1700);
@@ -1275,8 +1135,6 @@ static void test_a_name_waits_once_while_its_old_sink_retires(void)
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1000\n"));
     CHECK(contains(render(), "logagent_sink_queue_records{sink=\"loki\"} 4\n"));
 
-    /* The old one gone, the one in force counts its own: the second since
-     * the last look is under what was found then. */
     sink_destroy(&old);
     sink_sample_name(&in_force, nullptr, 0, 3000);
     sink_sample_name(&in_force, nullptr, 0, 4000);
@@ -1285,7 +1143,6 @@ static void test_a_name_waits_once_while_its_old_sink_retires(void)
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 2000\n"));
     sink_destroy(&in_force);
 
-    /* Two retired under a name none is in force under: still once. */
     sink a, b;
     memset(&a, 0, sizeof a);
     memset(&b, 0, sizeof b);
@@ -1307,15 +1164,12 @@ static void test_a_name_waits_once_while_its_old_sink_retires(void)
     teardown();
 }
 
-/* The time a sink's queue is full is counted: a queue found full was filled
- * since it was last looked at, and one that was full then stayed so until
- * something was taken from it. */
 static void test_a_full_queue_is_counted(void)
 {
     setup();
     sink s;
     memset(&s, 0, sizeof s);
-    CHECK(sink_init(&s, "loki", &inert, 4, 1u << 20)); /* room for three */
+    CHECK(sink_init(&s, "loki", &inert, 4, 1u << 20));
     (void)sink_tick(&s, 1000);
 
     for (uint64_t end = 10; end <= 30; end += 10) {
@@ -1325,14 +1179,11 @@ static void test_a_full_queue_is_counted(void)
     CHECK(!sink_accepts(&s));
     (void)sink_tick(&s, 1500);
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 500\n"));
-    /* It held nothing when it was last looked at: the half second is not a
-     * wait for anything. */
     CHECK(waited("batch", 0));
     (void)sink_tick(&s, 2000);
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1000\n"));
     CHECK(waited("batch", 500));
 
-    /* Room again: full until now, and not from here. */
     record *taken = rqueue_pop(&s.q);
     CHECK(taken != nullptr);
     if (taken)
@@ -1344,15 +1195,11 @@ static void test_a_full_queue_is_counted(void)
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1600\n"));
     CHECK(waited("batch", 1500));
 
-    /* A clock that reads earlier than the last look counts nothing, and
-     * does not put the look back. */
     (void)sink_tick(&s, 2900);
     CHECK(waited("batch", 1500));
     (void)sink_tick(&s, 3100);
     CHECK(waited("batch", 1600));
 
-    /* A sink is counted from its first look, whatever the clock reads then
-     * and whatever it holds by then. */
     sink late;
     memset(&late, 0, sizeof late);
     CHECK(sink_init(&late, "es", &inert, 4, 1u << 20));
@@ -1371,8 +1218,6 @@ static void test_a_full_queue_is_counted(void)
     teardown();
 }
 
-/* loki_at()'s sink with each record under its namespace as the tenant, and
- * "fallback" for one whose namespace is not a tenant Loki would take. */
 static sink *loki_tenants_labelled(evloop *l, int listener, uint32_t batch_entries,
                                    uint64_t timeout_ms, uint32_t labels)
 {
@@ -1408,8 +1253,6 @@ static sink *loki_tenants_at(evloop *l, int listener, uint32_t batch_entries, ui
                                  SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER);
 }
 
-/* Two tenants' lines under one label set are two streams, and two pushes:
- * the labels do not have to tell tenants apart for the tenants to be. */
 static void test_loki_tenants_share_no_stream(void)
 {
     setup();
@@ -1418,7 +1261,6 @@ static void test_loki_tenants_share_no_stream(void)
     sink   *s        = l && listener >= 0
                            ? loki_tenants_labelled(l, listener, 16, 60000, SINK_LABEL_CONTAINER)
                            : nullptr;
-    /* The suite's own source is ns/app-0/app: the same container name. */
     source *web = source_new("/var/log/pods/web_web-0_uid2/app/0.log", 1, 2, 64);
     CHECK(s != nullptr && web != nullptr);
     if (s && web) {
@@ -1451,11 +1293,6 @@ static void test_loki_tenants_share_no_stream(void)
     teardown();
 }
 
-/* A push is of one tenant. A batch of three tenants' records goes as three
- * pushes, the first record's tenant first, each with all of its records in
- * the order they came -- and each file's place moves when its own push is
- * taken, not before. A namespace Loki would not have as a tenant goes under
- * the sink's own. */
 static void test_loki_pushes_a_tenant_at_a_time(void)
 {
     setup();
@@ -1467,7 +1304,7 @@ static void test_loki_pushes_a_tenant_at_a_time(void)
     CHECK(s != nullptr && web != nullptr && odd != nullptr);
     if (s && web && odd) {
         static const struct {
-            int      who; /* 0 the suite's own source, in namespace "ns" */
+            int      who;
             uint64_t end;
         } LINES[] = { { 0, 10 }, { 1, 10 }, { 0, 20 }, { 2, 10 }, { 1, 20 }, { 0, 30 } };
         source *const from[] = { g_src, web, odd };
@@ -1513,11 +1350,6 @@ static void test_loki_pushes_a_tenant_at_a_time(void)
     teardown();
 }
 
-/* What comes in while a batch is going out, a tenant a push, is a batch of
- * its own: it waits batch_timeout from when the one ahead of it was found
- * old enough, and is not sent the moment its turn comes for the age of
- * records that have left. Left to that, two tenants that keep logging are a
- * push for every line. */
 static void test_loki_tenants_what_comes_behind_waits(void)
 {
     setup();
@@ -1532,12 +1364,9 @@ static void test_loki_tenants_what_comes_behind_waits(void)
         CHECK(r != nullptr && sink_submit(s, r));
         r = sized_record(web, 10, 100);
         CHECK(r != nullptr && sink_submit(s, r));
-        /* Taken at t0, and not old enough yet. */
         CHECK(no_request(listener, l, s, t0));
         CHECK(no_request(listener, l, s, t0 + 999));
 
-        /* Old enough: the first tenant's goes. Another line of it comes in
-         * while that is out. */
         int fd = take_request(listener, l, s, t0 + 1000);
         CHECK_STR(g_request_tenant, "ns");
         r = sized_record(g_src, 20, 100);
@@ -1545,18 +1374,15 @@ static void test_loki_tenants_what_comes_behind_waits(void)
         CHECK(answer_taken(fd, listener, l, s, t0 + 1001, 204));
         CHECK_U64(g_src->safe_offset, 10);
 
-        /* The other tenant's, which was as old, goes at once. */
         fd = take_request(listener, l, s, t0 + 1002);
         CHECK_STR(g_request_tenant, "web");
         check_sink(s, __LINE__);
         CHECK(answer_taken(fd, listener, l, s, t0 + 1003, 204));
         CHECK_U64(web->safe_offset, 10);
 
-        /* The line that came in behind them waits its own time out... */
         CHECK(no_request(listener, l, s, t0 + 1500));
         CHECK(!sink_quiet(s));
         CHECK_U64(g_src->safe_offset, 10);
-        /* ... which runs from when the batch ahead of it was due. */
         fd = take_request(listener, l, s, t0 + 2000);
         CHECK_STR(g_request_tenant, "ns");
         CHECK(answer_taken(fd, listener, l, s, t0 + 2001, 204));
@@ -1575,9 +1401,6 @@ static void test_loki_tenants_what_comes_behind_waits(void)
     teardown();
 }
 
-/* A tenant's push refused as too large is cut as any push is: a part of that
- * tenant's records goes, then the rest of them, and only then the next
- * tenant's -- nothing of one tenant under another's name at any cut. */
 static void test_loki_tenants_survive_a_cut(void)
 {
     setup();
@@ -1587,13 +1410,10 @@ static void test_loki_tenants_survive_a_cut(void)
     source *web      = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
     CHECK(s != nullptr && web != nullptr);
     if (s && web) {
-        /* ns web ns web ns ns: four of the one, two of the other. */
         static const int WHO[] = { 0, 1, 0, 1, 0, 0 };
         uint64_t         end[] = { 0, 0 };
         for (size_t i = 0; i < _Countof(WHO); i++) {
             end[WHO[i]] += 10;
-            /* Long enough that half of a push of four is over the floor a
-             * ceiling is lowered to, and so a push to cut. */
             record *r = sized_record(WHO[i] ? web : g_src, end[WHO[i]], 3000);
             CHECK(r != nullptr && sink_submit(s, r));
         }
@@ -1601,7 +1421,7 @@ static void test_loki_tenants_survive_a_cut(void)
 
         int fd = take_request(listener, l, s, 0);
         CHECK_STR(g_request_tenant, "ns");
-        CHECK(answer_taken(fd, listener, l, s, 0, 413)); /* all four: too large */
+        CHECK(answer_taken(fd, listener, l, s, 0, 413));
         check_sink(s, __LINE__);
         CHECK_U64(g_src->safe_offset, 0);
 
@@ -1616,10 +1436,9 @@ static void test_loki_tenants_survive_a_cut(void)
             if (fd < 0)
                 break;
         }
-        CHECK(ns_pushes >= 2); /* cut, and so more than one */
+        CHECK(ns_pushes >= 2);
         CHECK_U64(g_src->safe_offset, 40);
 
-        /* The other tenant's, under the ceiling the first one's lowered. */
         for (unsigned n = 0; web->safe_offset < 20 && n < 4; n++) {
             fd = take_request(listener, l, s, 0);
             CHECK_STR(g_request_tenant, "web");
@@ -1642,9 +1461,6 @@ static void test_loki_tenants_survive_a_cut(void)
     teardown();
 }
 
-/* More tenants than one batch holds records of: the batch closes at the
- * last it has room for, and the rest follow in the next. Every record goes,
- * each under its own tenant, once. */
 static void test_loki_more_tenants_than_a_batch_holds(void)
 {
     enum { TENANTS = 40 };
@@ -1704,12 +1520,6 @@ static void test_loki_more_tenants_than_a_batch_holds(void)
     teardown();
 }
 
-/* A lane made after Loki has named the most it takes knows it too, as the
- * first lane does: a record no push under that limit can carry is dropped as
- * it is taken, rather than sent alone to be refused while every lane waits.
- * The first lane learns the limit from a refusal; its re-cut push goes, and
- * its next is left unanswered, so that the record, in a whole batch, can
- * only go to a new lane. */
 static void test_loki_lane_adopts_the_named_limit(void)
 {
     setup();
@@ -1726,11 +1536,9 @@ static void test_loki_lane_adopts_the_named_limit(void)
         sink_request_flush(s);
         CHECK(answer_with(listener, l, s, 413,
                           "grpc: received message larger than max (8400 vs. 6000)"));
-        CHECK(answer_one(listener, l, s, 204)); /* the prefix it was cut to */
+        CHECK(answer_one(listener, l, s, 204));
         check_sink(s, __LINE__);
 
-        /* Past what Loki takes, inside what this sink is configured for, and
-         * three more to make a batch. */
         record *big = sized_record(g_src, 100, 7000);
         CHECK(big != nullptr && sink_submit(s, big));
         for (uint64_t i = 1; i <= 3; i++) {
@@ -1756,8 +1564,6 @@ static void test_loki_lane_adopts_the_named_limit(void)
     teardown();
 }
 
-/* An Elasticsearch sink against a listener on the loopback, uncompressed, so
- * that a request's length is what the sink counted it as. */
 static sink *es_at(evloop *l, int listener, sink_compression codec)
 {
     struct sockaddr_in at   = { 0 };
@@ -1793,11 +1599,6 @@ static bool submit_sized(sink *s, uint64_t *offset, uint32_t n, size_t len)
     return true;
 }
 
-/* What a refusal for size lowers, requests taken raise again: a doubling
- * at a time, each after SINK_CEILING_CLIMB_MS with none refused and
- * SINK_CEILING_CLIMB_MS after the last, to where it started and no further.
- * A refusal while it climbs starts the wait over, and half of a request
- * larger than the ceiling does not raise it. */
 static void test_ceiling_climbs_back(void)
 {
     static constexpr uint64_t T0 = 1000000;
@@ -1806,25 +1607,24 @@ static void test_ceiling_climbs_back(void)
     sink_ceiling c;
     sink_ceiling_init(&c, 1000);
     CHECK_U64(c.bytes, 1000);
-    CHECK(!sink_ceiling_taken(&c, "s", T0)); /* at the top, nothing to climb */
+    CHECK(!sink_ceiling_taken(&c, "s", T0));
 
     sink_ceiling_refused(&c, 600, T0);
     CHECK_U64(c.bytes, 300);
-    sink_ceiling_refused(&c, 1000, T0 + 1); /* half of it is more than 300 */
+    sink_ceiling_refused(&c, 1000, T0 + 1);
     CHECK_U64(c.bytes, 300);
 
     CHECK(!sink_ceiling_taken(&c, "s", T0 + 1 + W - 1));
     CHECK_U64(c.bytes, 300);
     CHECK(sink_ceiling_taken(&c, "s", T0 + 1 + W));
     CHECK_U64(c.bytes, 600);
-    CHECK(!sink_ceiling_taken(&c, "s", T0 + 1 + W + W - 1)); /* paced */
+    CHECK(!sink_ceiling_taken(&c, "s", T0 + 1 + W + W - 1));
     CHECK_U64(c.bytes, 600);
     CHECK(sink_ceiling_taken(&c, "s", T0 + 1 + 2 * W));
-    CHECK_U64(c.bytes, 1000); /* the top, not 1200 */
+    CHECK_U64(c.bytes, 1000);
     CHECK(!sink_ceiling_taken(&c, "s", T0 + 9 * W));
     CHECK_U64(c.bytes, 1000);
 
-    /* Refused again on the way back up: the wait starts over. */
     sink_ceiling_refused(&c, 400, 2 * T0);
     CHECK(sink_ceiling_taken(&c, "s", 2 * T0 + W) && c.bytes == 400);
     sink_ceiling_refused(&c, 500, 2 * T0 + W + 1);
@@ -1833,8 +1633,6 @@ static void test_ceiling_climbs_back(void)
     CHECK(sink_ceiling_taken(&c, "s", 2 * T0 + 2 * W + 1));
     CHECK_U64(c.bytes, 500);
 
-    /* However small the refused request, the ceiling is not left at zero,
-     * where doubling would hold it for ever. */
     sink_ceiling_refused(&c, 1, 3 * T0);
     CHECK_U64(c.bytes, 1);
     CHECK(sink_ceiling_taken(&c, "s", 3 * T0 + W));
@@ -1842,11 +1640,6 @@ static void test_ceiling_climbs_back(void)
     teardown();
 }
 
-/* A refusal of a request as too large only ever lowers what requests are
- * held to. A request is cut once it reaches the ceiling, so it carries one
- * document past it, and when that one is larger than the ceiling, half the
- * refused request is more than the ceiling was: requests of small documents
- * after it must be held as they were before it. */
 static void test_es_ceiling_only_comes_down(void)
 {
     static constexpr char ok[] = "{\"errors\":false}";
@@ -1858,16 +1651,15 @@ static void test_es_ceiling_only_comes_down(void)
     CHECK(s != nullptr);
     if (s) {
         CHECK(submit_sized(s, &offset, 4, 2000));
-        CHECK(answer_one(listener, l, s, 413)); /* four: the ceiling is two of them */
+        CHECK(answer_one(listener, l, s, 413));
         CHECK(answer_with(listener, l, s, 200, ok));
         size_t held = g_request_len;
         CHECK(answer_with(listener, l, s, 200, ok));
 
-        /* A small document, then one many times the ceiling. */
         CHECK(submit_sized(s, &offset, 1, 2000) && submit_sized(s, &offset, 1, 30000));
         CHECK(answer_one(listener, l, s, 413));
-        CHECK(answer_with(listener, l, s, 200, ok)); /* the small one */
-        CHECK(answer_with(listener, l, s, 200, ok)); /* the large one */
+        CHECK(answer_with(listener, l, s, 200, ok));
+        CHECK(answer_with(listener, l, s, 200, ok));
 
         CHECK(submit_sized(s, &offset, 6, 2000));
         CHECK(answer_with(listener, l, s, 200, ok));
@@ -1886,12 +1678,6 @@ static void test_es_ceiling_only_comes_down(void)
     teardown();
 }
 
-/* A request called too large goes again in halves, which takes a list of
- * the batch's records set aside. When that list cannot be had, the batch is
- * dropped as one that could not be sent, which is what it is -- not as a
- * record too large on its own, which none of them was shown to be. The list
- * is the only allocation of its size: one record pointer per batch entry, and
- * a batch of 37. */
 static void test_otlp_batch_not_halved_for_want_of_memory(void)
 {
     if (!memstat_can_fail())
@@ -1946,7 +1732,6 @@ static void test_otlp_batch_not_halved_for_want_of_memory(void)
     teardown();
 }
 
-/* An OTLP/HTTP sink against a listener on the loopback. */
 static sink *otlp_at(evloop *l, int listener, sink_compression codec)
 {
     struct sockaddr_in at   = { 0 };
@@ -1971,12 +1756,6 @@ static sink *otlp_at(evloop *l, int listener, sink_compression codec)
     return sink_otlp_new(&sc, l, "node");
 }
 
-/* One record through the sink `s`, on a turn of the loop that began at
- * `turn`: the request it makes is taken, kept for `kept_ms` and answered
- * with `status` and `body`. Whether the sink took the answer. The loop is
- * run without a wait, which on the stopped clock is without moving it, and
- * what has to arrive is waited for by the kernel's clock: the only time that
- * passes for the sink is the time this says. */
 static uint64_t g_one_offset;
 
 static bool one_request(int listener, evloop *l, sink *s, uint64_t turn, uint64_t kept_ms,
@@ -1996,7 +1775,6 @@ static bool one_request(int listener, evloop *l, sink *s, uint64_t turn, uint64_
     }
     if (fd < 0)
         return false;
-    /* The whole request, so that closing the connection is no reset. */
     char   req[8192];
     size_t have = 0, want = 0;
     for (int i = 0; i < 400 && (want == 0 || have < want); i++) {
@@ -2027,7 +1805,6 @@ static bool one_request(int listener, evloop *l, sink *s, uint64_t turn, uint64_
     return sent && sink_quiet(s);
 }
 
-/* What the three counters of a sink's requests say. */
 static bool requests_are(const char *name, unsigned requests, unsigned long long ms,
                          unsigned over_100ms)
 {
@@ -2054,14 +1831,6 @@ static bool requests_are(const char *name, unsigned requests, unsigned long long
     return is;
 }
 
-/* A request's time is the destination's: from when the request leaves to
- * when its answer is read. The time a sink is ticked at is the loop's, taken
- * at the top of a turn, before the turn read and parsed what the files held
- * and before this sink encoded its batch: counted from there, a request is
- * charged the agent's own work, and a destination that answers at once is a
- * slow one on exactly the agent that is busy. Each of the three sinks that
- * can be reached without a credential, on a turn that took 150 ms before it
- * came to the sink; and after it a request the destination did keep. */
 static void test_a_requests_time_starts_when_it_leaves(void)
 {
     static const struct {
@@ -2086,7 +1855,7 @@ static void test_a_requests_time_starts_when_it_leaves(void)
         CHECK(s != nullptr);
         if (s) {
             uint64_t turn = now_mono_ms();
-            mono_advance(150); /* the turn's reading and parsing */
+            mono_advance(150);
             CHECK(one_request(listener, l, s, turn, 0, SINKS[k].status, SINKS[k].body));
             CHECK(requests_are(SINKS[k].name, 1, 0, 0));
 
@@ -2104,10 +1873,6 @@ static void test_a_requests_time_starts_when_it_leaves(void)
     }
 }
 
-/* A request that could not be started is no request that ended: nothing was
- * sent, and no time passed for a destination to be charged with. A header
- * value that would end its line is what the client refuses to send; the
- * failure is counted as the local one it is, and that is all. */
 static void test_a_request_never_sent_has_not_ended(void)
 {
     for (int k = 0; k < 2; k++) {
@@ -2172,7 +1937,6 @@ static void test_a_request_never_sent_has_not_ended(void)
     }
 }
 
-/* What a sink has settled, by its own count: sent, or dropped for a reason. */
 static uint64_t settled(const sink *s)
 {
     uint64_t n = metric_get(s->m.sent);
@@ -2188,16 +1952,11 @@ typedef struct {
     char   req[65536];
 } peer;
 
-/* What a request is answered with. A scenario is a list of them, the n-th
- * for the n-th request and the last for every one after. */
 typedef struct {
     int         status;
     const char *body;
 } answer;
 
-/* Reads what a peer has sent; answers once the request is whole -- its
- * head, and the body its Content-Length says -- and then waits for the
- * close. False once the peer is done with. */
 static bool serve(peer *p, const answer *with, size_t answers, size_t *served)
 {
     for (;;) {
@@ -2208,7 +1967,7 @@ static bool serve(peer *p, const answer *with, size_t answers, size_t *served)
             break;
         p->have += (size_t)n;
         if (p->have == sizeof(p->req) - 1)
-            p->have = 0; /* a body past the buffer: only its length matters */
+            p->have = 0;
     }
     p->req[p->have] = '\0';
     const char *end = strstr(p->req, "\r\n\r\n");
@@ -2227,9 +1986,6 @@ static bool serve(peer *p, const answer *with, size_t answers, size_t *served)
     return write(p->fd, resp, (size_t)len) == len;
 }
 
-/* Drives a sink until it has settled `want` records and is quiet, answering
- * the requests it makes as `with` says and checking it after every step, or
- * until `ms` have passed. */
 static bool drive(sink *s, evloop *l, int listener, const answer *with, size_t answers,
                   uint64_t want, uint64_t ms, char *why, size_t why_len)
 {
@@ -2273,18 +2029,12 @@ static bool drive(sink *s, evloop *l, int listener, const answer *with, size_t a
     return done;
 }
 
-/* A batch delivered with each allocation the sink makes for it made to fail
- * in turn: the first, then the second, and so on until one the delivery
- * does not get to. Whatever fails, the sink stays consistent after every
- * step, and every record ends sent -- the try again after a failure that
- * can be tried again -- or counted as dropped, and none leaks. */
 static void fail_each_allocation(const char *what, sink *(*make)(evloop *, int),
                                  const answer *with, size_t answers)
 {
     if (!memstat_can_fail())
         return;
 
-    /* Made, first: a sink that cannot be made frees what it had. */
     uint64_t k = 1;
     for (; k < 5000; k++) {
         setup();
@@ -2330,9 +2080,6 @@ static void fail_each_allocation(const char *what, sink *(*make)(evloop *, int),
         if (made) {
             uint64_t before = memstat_failed();
             char     why[256] = "";
-            /* The window every sink writes its requests into is the
-             * process's, and made by whichever needs it first; freed, it is
-             * made in this pass too. */
             (void)gzip_rest(gzip_shared());
             memstat_fail_nth(k);
             sink_request_flush(s);
@@ -2414,8 +2161,6 @@ static void test_es_fails_each_allocation(void)
     fail_each_allocation("es halved", es_gzip, halved, 2);
 }
 
-/* A record made with its keys said to be plain says so, and one made without
- * does not. The fields come back as they went in either way. */
 static void test_a_record_keeps_its_plain_mark(void)
 {
     setup();
@@ -2452,9 +2197,6 @@ static void test_a_record_keeps_its_plain_mark(void)
     teardown();
 }
 
-/* Two sinks of one name, as a reload leaves them: the one taken out of
- * service with room for `from_cap`, the one that took its place with
- * `to_cap`. */
 static void two_of_a_name(sink *from, sink *to, uint32_t from_cap, uint32_t to_cap)
 {
     memset(from, 0, sizeof(*from));
@@ -2463,10 +2205,6 @@ static void two_of_a_name(sink *from, sink *to, uint32_t from_cap, uint32_t to_c
     CHECK(sink_init(to, "l", &inert, to_cap, 1u << 20));
 }
 
-/* A sink a reload replaced hands the new one its queue, oldest first and as
- * far as the new one has room. What does not fit stays with the old one,
- * which delivers it under the old settings; and nothing is counted twice:
- * it was submitted under the name once. */
 static void test_a_queue_is_passed_as_far_as_there_is_room(void)
 {
     setup();
@@ -2485,7 +2223,6 @@ static void test_a_queue_is_passed_as_far_as_there_is_room(void)
     CHECK(rqueue_peek(&to.q) == r[0]);
     CHECK_U64(rqueue_len(&from.q), 2);
     CHECK(rqueue_peek(&from.q) == r[room]);
-    /* Passing again moves nothing: the new one is full. */
     CHECK_U64(sink_pass_queue(&from, &to), 0);
 
     const char *text = render();
@@ -2501,12 +2238,6 @@ static void test_a_queue_is_passed_as_far_as_there_is_room(void)
     teardown();
 }
 
-/* What a sink that is taken down does with what it holds, in flight or
- * queued: handed to the sink of its name while that has room; past that,
- * settled -- counted as dropped for "removed" -- when it is let go of, so the
- * file's position moves on once the handed ones are delivered too; and with
- * nowhere to go and no letting go -- at shutdown -- abandoned: not settled,
- * and read again by the next start. */
 static void test_put_down_hands_then_settles_or_abandons(void)
 {
     setup();
@@ -2525,20 +2256,16 @@ static void test_put_down_hands_then_settles_or_abandons(void)
     sink_put_down(&from, r, n, "in flight");
     CHECK_U64(rqueue_len(&to.q), room);
     CHECK(rqueue_peek(&to.q) == r[0]);
-    /* Two settled, behind the handed ones: the position waits for those. */
     CHECK_U64(g_src->safe_offset, 0);
     const char *text = render();
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"l\",reason=\"removed\"} 2\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"l\",reason=\"shutdown\"} 0\n"));
 
-    /* The new sink delivers what it was handed, and the position moves past
-     * all of them. */
     for (record *x = rqueue_pop(&to.q); x; x = rqueue_pop(&to.q))
         record_release(x);
     CHECK_U64(g_src->safe_offset, 10ull * n);
     CHECK_U64(source_inflight(g_src), 0);
 
-    /* Queued ones go the same way when the sink is torn down. */
     record *q[3];
     for (unsigned i = 0; i < 3; i++) {
         q[i] = make_record(10ull * (n + 1 + i));
@@ -2556,8 +2283,6 @@ static void test_put_down_hands_then_settles_or_abandons(void)
         record_release(x);
     CHECK_U64(g_src->safe_offset, 10ull * (n + 3));
 
-    /* At shutdown nothing is handed or settled: abandoned, the position
-     * stays where it was and the next start reads them again. */
     record *last = make_record(10ull * (n + 4));
     CHECK(last != nullptr && sink_submit(&to, last));
     sink_destroy(&to);
@@ -2567,8 +2292,6 @@ static void test_put_down_hands_then_settles_or_abandons(void)
     teardown();
 }
 
-/* A sink with a batch in flight: what a destination sink holds outside its
- * queue. */
 static record  *g_flight[4];
 static uint32_t g_flight_n;
 
@@ -2580,10 +2303,6 @@ static void flight_put_down(sink *s)
 
 static const sink_vtable in_flight = { .type = "inert", .put_down = flight_put_down };
 
-/* Taken down, a sink hands the one that took its place what it has in
- * flight before what it has queued: the batch was read first. Handed the
- * queue first, the new sink sent the newer lines ahead of the older, and
- * when it was short of room it was the older it had none for. */
 static void test_put_down_hands_what_is_in_flight_first(void)
 {
     setup();
@@ -2615,10 +2334,6 @@ static void test_put_down_hands_what_is_in_flight_first(void)
     teardown();
 }
 
-/* Taken down with nothing to hand to: what is in flight is abandoned as what
- * is queued is, and counted with it -- not only said in a log line, with the
- * counter showing the queue alone. Neither is acknowledged; the next start
- * reads them again. */
 static void test_in_flight_at_teardown_counts_as_shutdown(void)
 {
     setup();

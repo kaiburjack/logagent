@@ -1,44 +1,3 @@
-/* loggen: log lines on standard output at a set rate, for as little
- * processor time as lines can be had for.
- *
- * It is what to load an agent with when the agent is what is being looked
- * at. An application made to log -- the gateway of deploy/dev/springapp,
- * driven by deploy/dev/loadgen -- spends a processor and more on answering
- * requests to write a few thousand lines a second, and a node busy with
- * that says little about the agent on it. This writes the same lines and
- * answers nothing.
- *
- * How it stays cheap: every line it will ever write is made once, at the
- * start, but for its time and its number. A line is then a copy, three
- * digits of milliseconds and a counter kept as text; the lines of ten
- * milliseconds go out in one write(); and between writes it sleeps. Five
- * thousand lines a second cost it two thousandths of a processor, a hundred
- * thousand eight.
- * What the container runtime spends on reading them from the pipe and
- * writing them to the log file is the runtime's, and the same for any
- * container that writes as much.
- *
- * Settings, from the environment:
- *
- *   RATE        lines a second (1000); 1 to 10000000
- *   FORMAT      spring (the default), json or logfmt
- *   LINE_BYTES  pad each line's message to make the line this long; 0, the
- *               default, leaves the lines as they are: 170 bytes as spring,
- *               190 as logfmt, 216 as json
- *   TICK_MS     how often it writes (10); 1 to 1000
- *   STATS_SECS  a line about itself this often (60); 0 for none
- *   SECS        stop after this long; 0, the default, runs until SIGTERM
- *
- * FORMAT=spring writes what Spring Boot's default console pattern does, in
- * local time: the lines of the gateway. json and logfmt write the same
- * events with the keys an application would use, in UTC. Every line ends in
- * its number, seq, counted from 1 by each process: what arrived can be held
- * against what was written.
- *
- * A reader slower than the rate is not owed the difference. The write
- * blocks on the full pipe, and what was due more than a second ago is not
- * written at all; the line it writes about itself says how many were shed.
- */
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -53,17 +12,15 @@ enum { VARIANTS = 32, OUT_BYTES = 256 * 1024, LINE_BYTES_MAX = 16000, SEQ_DIGITS
 
 typedef enum { FMT_SPRING, FMT_JSON, FMT_LOGFMT } format;
 
-/* One line as it is written, but for the sequence number, which follows
- * `text` and is followed by the format's `tail`. */
 typedef struct {
     char  *text;
     size_t len;
-    size_t stamp; /* where its date and time begin */
+    size_t stamp;
 } variant;
 
-static constexpr size_t STAMP_SECOND = 19; /* YYYY-MM-DDTHH:MM:SS */
-static constexpr size_t STAMP_MILLIS = 20; /* the three digits after the point */
-static constexpr size_t STAMP_ZONE   = 23; /* +HH:MM, in FMT_SPRING */
+static constexpr size_t STAMP_SECOND = 19;
+static constexpr size_t STAMP_MILLIS = 20;
+static constexpr size_t STAMP_ZONE   = 23;
 
 static volatile sig_atomic_t g_stop;
 
@@ -103,8 +60,6 @@ static void write_all(const char *buf, size_t len)
     while (len) {
         ssize_t n = write(STDOUT_FILENO, buf, len);
         if (n < 0) {
-            /* A signal: the lines begun are finished all the same, so that
-             * the last thing written is a whole line. */
             if (errno == EINTR)
                 continue;
             exit(errno == EPIPE ? 0 : 1);
@@ -116,7 +71,6 @@ static void write_all(const char *buf, size_t len)
 
 static const char LOGGER[] = "dev.logagent.loggen.Generator";
 
-/* What the events are: a service answering for an upstream, mostly well. */
 static const struct {
     const char *level;
     const char *path;
@@ -135,16 +89,12 @@ static const char *lower(const char *level)
     return level[0] == 'I' ? "info" : level[0] == 'W' ? "warn" : "error";
 }
 
-/* The line of one event, up to where its number goes. The time is a
- * placeholder of the right width: stamp_second() and the loop write it. */
 static void make_variant(variant *v, format f, unsigned i, size_t line_bytes)
 {
     const char *level  = EVENTS[i % (sizeof(EVENTS) / sizeof(EVENTS[0]))].level;
     const char *path   = EVENTS[i % (sizeof(EVENTS) / sizeof(EVENTS[0]))].path;
     unsigned    status = EVENTS[i % (sizeof(EVENTS) / sizeof(EVENTS[0]))].status;
     unsigned    took   = i * 5 % 13;
-    /* Tomcat's worker threads, as Spring Boot prints them: the last
-     * fifteen characters of http-nio-8080-exec-N. */
     unsigned worker = 1 + i * 7 % 24;
     char     thread[24];
     snprintf(thread, sizeof(thread), "%s-8080-exec-%u", worker < 10 ? "nio" : "io", worker);
@@ -153,7 +103,6 @@ static void make_variant(variant *v, format f, unsigned i, size_t line_bytes)
     snprintf(msg, sizeof(msg), "upstream http://logdemo:8080%s answered %u in %ums", path, status,
              took);
 
-    /* The longest head any format writes is well under this. */
     size_t cap = LINE_BYTES_MAX + 512;
     v->text    = malloc(cap);
     if (!v->text)
@@ -185,10 +134,8 @@ static void make_variant(variant *v, format f, unsigned i, size_t line_bytes)
     }
     size_t len = (size_t)head;
 
-    /* What follows the message, before the number: the padding goes ahead
-     * of it, inside the message. */
     const char *before_seq = f == FMT_SPRING ? " seq=" : f == FMT_JSON ? "\",\"seq\":" : "\" seq=";
-    size_t      fixed      = len + strlen(before_seq) + 1 /* a digit */ + (f == FMT_JSON ? 2 : 1);
+    size_t      fixed      = len + strlen(before_seq) + 1 + (f == FMT_JSON ? 2 : 1);
     if (line_bytes > fixed + 1) {
         static const char FILL[] = "lorem ipsum dolor sit amet consectetur adipiscing elit ";
         size_t            pad    = line_bytes - fixed - 1;
@@ -200,8 +147,6 @@ static void make_variant(variant *v, format f, unsigned i, size_t line_bytes)
     v->len = len + strlen(before_seq);
 }
 
-/* A note of the generator's own, in the format of the rest: what it was
- * started as, and what it has done. Seldom, so snprintf will do. */
 __attribute__((format(printf, 2, 3))) static void note(format f, const char *fmt, ...)
 {
     char    msg[256];
@@ -253,8 +198,6 @@ __attribute__((format(printf, 2, 3))) static void note(format f, const char *fmt
         write_all(line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
 }
 
-/* The date, the time to the second and the zone, into every line: once a
- * second, so that a line needs its milliseconds and nothing else. */
 static void stamp_second(variant *v, format f, time_t second)
 {
     struct tm tm;
@@ -320,7 +263,6 @@ int main(void)
     longest += SEQ_DIGITS + tail_len;
 
     static char out[OUT_BYTES];
-    /* The number of the next line, as it is written: counted up in place. */
     char   seq[SEQ_DIGITS + 1] = "1";
     size_t seq_len             = 1;
 
@@ -346,12 +288,9 @@ int main(void)
 
         uint64_t mono    = nanos(CLOCK_MONOTONIC);
         uint64_t elapsed = mono - start;
-        /* Lines due by now. The nanoseconds of the last second times the
-         * rate stay far inside 64 bits. */
         uint64_t due = elapsed / 1000000000u * rate + elapsed % 1000000000u * rate / 1000000000u;
         uint64_t n   = due - (written + shed);
         if (n > rate) {
-            /* More than a second behind: the reader was not reading. */
             shed += n - rate;
             n = rate;
         }
@@ -384,7 +323,6 @@ int main(void)
             used += line->len + seq_len + tail_len;
             written++;
 
-            /* The next number: add one to its text. */
             size_t d = seq_len;
             while (d > 0 && seq[d - 1] == '9')
                 seq[--d] = '0';
@@ -399,8 +337,6 @@ int main(void)
         if (used)
             write_all(out, used);
 
-        /* The write may have blocked past any number of ticks: the next
-         * one is the first that has not begun. */
         mono      = nanos(CLOCK_MONOTONIC);
         next_tick = mono - (mono - start) % tick_ns + tick_ns;
 

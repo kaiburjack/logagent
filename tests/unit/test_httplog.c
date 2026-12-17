@@ -1,11 +1,3 @@
-/* Deciding that a set of lifted fields is an access log.
- *
- * Two sinks act on this answer and they must not act on different ones, which
- * is why it is one function and why it is tested here rather than through
- * either of them. The interesting half is everything it declines to believe:
- * the values arrive as text with no type and no unit, and an application's own
- * `duration=` must not become a request latency it never meant.
- */
 #include <string.h>
 
 #include "httplog.h"
@@ -15,7 +7,6 @@
 
 #define POD_PATH "/var/log/pods/prod_api-0_uid/app/0.log"
 
-/* One record carrying exactly the fields given, and nothing else. */
 static record *rec_with(const log_field *fields, uint32_t n)
 {
     source *s = source_new(POD_PATH, 1, 2, 8);
@@ -43,9 +34,6 @@ static record *rec_with(const log_field *fields, uint32_t n)
 
 #define F(k, v) { (k), (uint32_t)(sizeof(k) - 1), (v), (uint32_t)(sizeof(v) - 1) }
 
-/* The mask's first word. Every assertion below is about fields near the front
- * of a record, which is where an access log's are, so one word says all of it
- * and the checks stay readable as numbers. */
 static uint64_t low64(field_mask m)
 {
     return m.w[0];
@@ -83,8 +71,6 @@ static void test_recognises_an_access_log(void)
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
 
-    /* Every one of them was taken, so none of them is also an ordinary
-     * field: the mask is what stops a document saying everything twice. */
     CHECK_U64(low64(consumed), 0x3ff);
 
     check_slot(slot, HTTPLOG_METHOD, "GET");
@@ -104,9 +90,6 @@ static void test_recognises_an_access_log(void)
     record_release(r);
 }
 
-/* The gate. A line with neither a method nor a status is not a request,
- * whatever else it happens to carry -- and plenty of ordinary logging carries
- * a `duration`. */
 static void test_the_gate(void)
 {
     const log_field ordinary[] = {
@@ -118,14 +101,10 @@ static void test_the_gate(void)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     CHECK(!field_mask_any(httplog_slots(r, slot)));
-    /* And nothing is left behind. All three of those names are in the table
-     * and all three fill a slot on the way through, so a caller reading the
-     * slots before the mask would find a request where there is none. */
     for (int i = 0; i < HTTPLOG_COUNT; i++)
         check_slot(slot, i, nullptr);
     record_release(r);
 
-    /* A status alone is enough, and so is a method alone. */
     const log_field just_status[] = { F("status", "200") };
     r                             = rec_with(just_status, 1);
     CHECK(r != nullptr);
@@ -147,17 +126,15 @@ static void test_the_gate(void)
     }
 }
 
-/* Every value is checked before it is believed. What fails the check stays an
- * ordinary field rather than becoming a wrong one. */
 static void test_values_are_checked(void)
 {
     const log_field bad[] = {
-        F("method", "Get"),          /* not a run of capitals */
-        F("status", "99"),           /* not three digits */
-        F("bytes_sent", "1.5k"),     /* not digits */
-        F("duration_ms", "31.2"),    /* not a whole number of them */
-        F("response_code", "700"),   /* no such class of status */
-        F("bytes_in", "9999999999999999999"), /* past the int64 a sink writes it into */
+        F("method", "Get"),
+        F("status", "99"),
+        F("bytes_sent", "1.5k"),
+        F("duration_ms", "31.2"),
+        F("response_code", "700"),
+        F("bytes_in", "9999999999999999999"),
     };
     record *r = rec_with(bad, 6);
     CHECK(r != nullptr);
@@ -165,7 +142,6 @@ static void test_values_are_checked(void)
         return;
 
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    /* Nothing believable, so not a request at all. */
     CHECK(!field_mask_any(httplog_slots(r, slot)));
     check_slot(slot, HTTPLOG_METHOD, nullptr);
     check_slot(slot, HTTPLOG_STATUS, nullptr);
@@ -173,8 +149,6 @@ static void test_values_are_checked(void)
     check_slot(slot, HTTPLOG_LATENCY_MS, nullptr);
     record_release(r);
 
-    /* And a believable status rescues the record without rescuing the fields
-     * that were not believable. */
     const log_field mixed[] = {
         F("status", "200"), F("bytes_sent", "1.5k"), F("duration", "31.2"),
     };
@@ -183,16 +157,12 @@ static void test_values_are_checked(void)
     if (r) {
         httplog_val s2[HTTPLOG_COUNT] = { { nullptr, 0 } };
         field_mask  consumed          = httplog_slots(r, s2);
-        CHECK_U64(low64(consumed), 1); /* only the status */
+        CHECK_U64(low64(consumed), 1);
         check_slot(s2, HTTPLOG_RESP_SIZE, nullptr);
         check_slot(s2, HTTPLOG_LATENCY_MS, nullptr);
         record_release(r);
     }
 
-    /* A latency is sent as a Duration, which ends at ten thousand years.
-     * Fourteen digits of milliseconds are inside that and are taken; a
-     * fifteenth may not be, and such a value stays an ordinary field rather
-     * than become one a receiver refuses the whole request over. */
     const log_field slow[] = { F("status", "200"), F("duration_ms", "99999999999999") };
     r = rec_with(slow, 2);
     CHECK(r != nullptr);
@@ -207,15 +177,12 @@ static void test_values_are_checked(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s4[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK_U64(low64(httplog_slots(r, s4)), 1); /* only the status */
+        CHECK_U64(low64(httplog_slots(r, s4)), 1);
         check_slot(s4, HTTPLOG_LATENCY_MS, nullptr);
         record_release(r);
     }
 }
 
-/* Both spellings of a slot exist because different proxies write different
- * ones. The first that appears wins, so a line carrying both does not depend
- * on the order of the table. */
 static void test_first_spelling_wins(void)
 {
     const log_field both[] = {
@@ -228,13 +195,10 @@ static void test_first_spelling_wins(void)
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
     check_slot(slot, HTTPLOG_RESP_SIZE, "10");
-    /* And the one that lost is not consumed, so it survives as a field. */
     CHECK_U64(low64(consumed) & 4u, 0);
     record_release(r);
 }
 
-/* An empty value says nothing, and a record with no fields at all is not a
- * request. */
 static void test_empty_and_absent(void)
 {
     const log_field empty[] = { F("method", ""), F("status", "200") };
@@ -256,15 +220,6 @@ static void test_empty_and_absent(void)
     }
 }
 
-/* The mask describes every field a line can carry -- PARSE_MAX_FIELDS of them
- * -- so one at index 68 is consumed like any other. It was not while the mask
- * was a single word, and that is what this case used to assert.
- *
- * Past the ceiling a field is still not consumed, which is the safe direction:
- * it stays an ordinary field rather than being dropped from both places. Only
- * a record built by hand reaches there -- the lifters stop at the ceiling --
- * but the sinks read whatever the record holds, so the boundary is theirs to
- * honour rather than to assume. */
 static void test_beyond_the_mask(void)
 {
     enum { N = PARSE_MAX_FIELDS + 6 };
@@ -277,8 +232,6 @@ static void test_beyond_the_mask(void)
         many[i].val     = "v";
         many[i].val_len = 1;
     }
-    /* A status at the front, a method at 68 -- which one word could not
-     * describe -- and a url past the ceiling, which nothing can. */
     many[0].key     = "status";
     many[0].key_len = 6;
     many[0].val     = "200";
@@ -299,13 +252,11 @@ static void test_beyond_the_mask(void)
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
 
-    /* Both of the first two, and the mask says so at both indices. */
     check_slot(slot, HTTPLOG_STATUS, "200");
     check_slot(slot, HTTPLOG_METHOD, "GET");
     CHECK(field_mask_get(consumed, 0));
     CHECK(field_mask_get(consumed, 68));
 
-    /* The url past the ceiling was never looked at, and is not claimed. */
     check_slot(slot, HTTPLOG_URL, nullptr);
     CHECK(!field_mask_get(consumed, N - 1));
     record_release(r);

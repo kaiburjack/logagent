@@ -1,25 +1,3 @@
-/* sink_es.c -- batches records and posts them to Elasticsearch's _bulk API.
- *
- * NDJSON: for each document an action line naming its index, then the
- * document. One request may name any number of indices, so unlike
- * sink_loki.c there is no grouping pass.
- *
- *      queue ──> batch ──> {"create":{"_index":"logs-k8s-prod"}}
- *                          {"@timestamp":…,"message":…}
- *                          {"create":{"_index":"logs-k8s-demo"}}
- *                          {"@timestamp":…,"message":…}       ──> POST /_bulk
- *
- * Field names are ECS, which Kibana reads. Keys are dotted, not nested, so
- * the identity block can be one memoized byte string.
- *
- * _bulk can succeed partially: 200 with a status per item, and under load a
- * subset refused with 429. So each record is settled alone: accepted ones are
- * released, refused ones held to lead the next attempt.
- *
- * Otherwise this follows the Loki sink: three states, peek-then-pop batching,
- * jittered backoff, and a reference on every record until the server
- * accounts for it.
- */
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -38,111 +16,66 @@
 #include "workload.h"
 #include "util.h"
 
-/* http.max_content_length defaults to 100MB; a third of it leaves room for a
- * proxy with a smaller limit. The soft ceiling, on the encoded body, leaves
- * room for one more document after the last that fitted. */
 static constexpr unsigned ES_MAX_REQUEST = 32u * 1024 * 1024;
 static constexpr unsigned ES_MAX_DOC     = 1u * 1024 * 1024;
 static constexpr unsigned ES_SOFT_CEILING = ES_MAX_REQUEST - ES_MAX_DOC - 64u * 1024;
-/* Unsigned: a request cap below the document cap would wrap, and the size
- * test would never close a batch. */
 static_assert(ES_MAX_REQUEST > ES_MAX_DOC + 64u * 1024,
               "ES_SOFT_CEILING would wrap: the request cap must exceed the "
               "document cap plus its margin");
 
-/* Lifted field values are cut to this on a UTF-8 boundary. Elasticsearch
- * refuses keywords over 32766 bytes, and templates with ignore_above stop
- * indexing well before; the whole line is still in `message`. */
 static constexpr int ES_FIELD_MAX = 1024;
 
-/* filter_path bounds the response by the batch: about 80 bytes per item at
- * worst, so 8 MB covers 100,000 refused documents, more than any batch. A
- * response too large to read could settle no record. */
 static constexpr unsigned ES_MAX_RESPONSE = 8u * 1024 * 1024;
 
-/* error.reason is not requested: it restates the type at unbounded length
- * (a mapper_parsing_exception quotes the document). */
 #define ES_FILTER_PATH "filter_path=took,errors,items.*.status,items.*.error.type"
 
 typedef struct {
-    /* The network core, which starts with the sink itself. A failed request,
-     * and the documents a partial response refused, are sent again. */
     netsink ns;
 
-    char     path[768]; /* "/_bulk?filter_path=..." and maybe "&pipeline=..." */
+    char     path[768];
     char     node[256];
     es_index index;
 
-    char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_es_new */
+    char    *label_fields[SINK_MAX_LABEL_FIELDS];
     size_t   label_field_lens[SINK_MAX_LABEL_FIELDS];
-    /* parse.json.lift_nulls; see the note in sink_gcp.c. */
     bool     lift_nulls;
     uint32_t label_field_count;
 
-    /* The credential, kept as the finished header value. Rebuilt when the
-     * file is re-read: at startup and when the server rejects it. */
     char *username;
     char *password_file;
     char *api_key_file;
     char  auth[2304];
     bool  have_auth;
 
-    /* ns.recs holds one reference per record: [0, enc_count) is encoded and
-     * settled by the response (verdict[]), [enc_count, rec_count) is the
-     * carry that leads the next request. */
-    uint8_t *verdict; /* one es_item per encoded document, from the response */
-    /* Per slot of recs[]: fault refusals so far (es_refusals_judge). */
+    uint8_t *verdict;
     uint8_t *faults;
     uint32_t enc_count;
 
-    /* Action line and identity fields, encoded once per (file, stream) run.
-     * The inode catches a reused source address, the serial a relabel. */
     buf       id_memo;
-    sink_memo id; /* what id_memo was built for, with id_birth */
-    /* With document ids the memo has two parts and the record's stamp and
-     * offset go between them; id_split is where the first ends (0 without). */
+    sink_memo id;
     size_t   id_split;
     uint64_t id_birth;
-    /* The index name in the memo was cut to fit (fields_cut). */
     bool     id_cut;
     bool     doc_ids;
-    /* Values cut in the last document encoded (fields_cut). */
     uint32_t doc_cuts;
-    /* The node name in ids: $NODE_NAME, else the host name. */
     char     id_node[256];
-    /* Cluster name and static labels as members, comma first. */
     buf      fixed;
 
-    /* How large a request may grow: ES_SOFT_CEILING, or less while something
-     * on the way refuses requests that large; see sink_ceiling. */
     sink_ceiling ceiling;
-    /* After a too-large refusal, half as many documents per request, so a
-     * refusal caused by one document narrows down to it. 0: no limit. */
     uint32_t enc_limit;
 
-    /* Refusals that may pass (eswire.h). `held_for_privilege`: all that is
-     * held, per the last response, is held for a privilege. */
     es_refusals refusals;
     bool        held_for_privilege;
     bool        privilege_said;
 
-    /* The request: NDJSON in wire.body, or with gzip compressed into
-     * wire.packed straight from the compressor's window, never held whole
-     * uncompressed. http borrows it in flight; a retry re-encodes rather than
-     * resends. */
     sink_wire wire;
     bool      gzip;
-    gzip_ctx *gz; /* the process's: see gzip_shared() */
+    gzip_ctx *gz;
 
-    /* A document over ES_MAX_DOC is re-encoded with `cut_len` bytes of its
-     * message (fit_document()); `msg_enc` is the last message's encoded size.
-     * `cut_at` marks cut documents, a bit each, counted when settled. */
     bool      cut;
     size_t    cut_len;
     size_t    msg_enc;
     uint64_t *cut_at;
-    /* Values cut per encoded document, counted like cut_at when its request
-     * settles it for good, since retries, splits and holds re-encode. */
     uint8_t  *fcut;
 
     metric *m_bulks;
@@ -151,9 +84,6 @@ typedef struct {
     metric *m_cut;
 } es_sink;
 
-/* ------------------------------------------------------------ credential -- */
-
-/* The first line of a file, as k8s.c reads a serviceaccount token. */
 static bool read_secret(const char *path, char *dst, size_t cap)
 {
     FILE *f = fopen(path, "re");
@@ -164,22 +94,15 @@ static bool read_secret(const char *path, char *dst, size_t cap)
     dst[n]      = '\0';
     fclose(f);
     if (more)
-        return false; /* cut short it is a wrong credential, not a shorter one */
-    /* Only the first line: http.c refuses a newline in the Authorization
-     * header as injection, so the request could never start. */
+        return false;
     for (n = 0; n + 1 < cap && dst[n] != '\0' && dst[n] != '\r' && dst[n] != '\n'; n++)
         ;
     dst[n] = '\0';
     return n > 0;
 }
 
-/* Builds the Authorization header value, or leaves the sink without one. The
- * file's name may be logged; its content never is, on any path. */
 static bool load_credential(es_sink *es)
 {
-    /* Built aside and committed only when whole. Kubernetes updates a Secret
-     * by swapping a symlink, so a read can fail for a moment; a failed read
-     * keeps the current credential rather than sending none. */
     char next[sizeof(es->auth)];
 
     if (es->api_key_file) {
@@ -207,7 +130,6 @@ static bool load_credential(es_sink *es)
         }
         snprintf(next, sizeof(next), "Basic %s", b64);
     } else {
-        /* None configured, which is a choice and not a fault. */
         es->have_auth = false;
         return true;
     }
@@ -217,11 +139,6 @@ static bool load_credential(es_sink *es)
     return true;
 }
 
-/* --------------------------------------------------------------- encoder -- */
-
-/* The log.level pair, comma first, with its length. ECS uses lower case and
- * "critical" for FATAL, "warning" for WARN. An unknown severity is left out
- * rather than guessed. */
 #define ECS_LEVEL(name) { ",\"log.level\":\"" name "\"", sizeof(",\"log.level\":\"" name "\"") - 1 }
 static const struct {
     const char *pair;
@@ -233,8 +150,6 @@ static const struct {
     [LOG_SEV_FATAL] = ECS_LEVEL("critical"),
 };
 
-/* Bytes allowed in a field name; others become '_'. A dot would nest the
- * value under a parent that may be a string elsewhere: a mapping conflict. */
 static const unsigned char KEY_BYTE[256] = {
     ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1, ['h'] = 1,
     ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1, ['o'] = 1, ['p'] = 1,
@@ -246,8 +161,6 @@ static const unsigned char KEY_BYTE[256] = {
     ['4'] = 1, ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1, ['_'] = 1, ['-'] = 1,
 };
 
-/* Writes into reserved room through its own pointer, so the compiler need not
- * reload the buffer's length after each char stored. */
 static void fold_key(char *out, const char *key, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -256,8 +169,6 @@ static void fold_key(char *out, const char *key, size_t len)
     }
 }
 
-/* A plain key (record.keys_plain) needs no folding: copied as two overlapping
- * words, or bytewise below four, since a memcpy call costs as much as folding. */
 static void copy_plain_key(char *out, const char *key, size_t len)
 {
     if (len >= 8 && len <= 16) {
@@ -274,18 +185,12 @@ static void copy_plain_key(char *out, const char *key, size_t len)
     }
 }
 
-/* One "key":"value" pair, comma first (the identity block opens with a field
- * always present). For this file's dotted ECS keys; keys from log lines go
- * through put_lifted. A literal key makes comma, quotes and name one append. */
 #define PUT_PAIR(b, key, val, vlen)                                                           \
     (buf_puts_lit((b), ",\"" key "\":\"") != 0 ||                                             \
              buf_append_json_escaped((b), (val), (vlen)) != 0                                 \
          ? -1                                                                                 \
          : buf_putc((b), '"'))
 
-/* A pair whose name an application chose, under labels, or at the top level
- * when promoted. Everything before the value has a known length, so it is one
- * reserve and plain stores; a null value goes without its opening quote. */
 static constexpr size_t LABELS_LEN = sizeof("labels.") - 1;
 
 static int put_lifted(buf *b, bool promoted, const char *key, size_t klen, bool plain,
@@ -305,9 +210,6 @@ static int put_lifted(buf *b, bool promoted, const char *key, size_t klen, bool 
         fold_key(o + 2 + plen, key, klen);
     memcpy(o + 2 + plen + klen, "\":\"", 3);
 
-    /* A null is written as null, not text: this is a document, not a string
-     * map. It does not break the all-strings rule (the first document to carry
-     * a name fixes its type): Elasticsearch neither maps nor indexes a null. */
     if (lift_nulls && log_field_is_null(val, vlen)) {
         b->len += head - 1;
         return buf_puts_lit(b, "null");
@@ -322,7 +224,6 @@ static int put_lifted(buf *b, bool promoted, const char *key, size_t klen, bool 
 #define PUT_LIT(b, key, val)                                       \
     ((val) && *(val) ? PUT_PAIR((b), key, (val), strlen(val)) : 0)
 
-/* Whether a lifted field is in label_fields and so goes at the top level. */
 static bool is_promoted(const es_sink *es, const char *key, size_t klen)
 {
     for (uint32_t i = 0; i < es->label_field_count; i++) {
@@ -332,7 +233,6 @@ static bool is_promoted(const es_sink *es, const char *key, size_t klen)
     return false;
 }
 
-/* The index this record's document goes to, and whether its name was cut. */
 static size_t index_for(const es_sink *es, const record *r, char *dst, size_t cap, bool *cut)
 {
     const char *v[ES_INDEX_VALUES] = { nullptr };
@@ -348,16 +248,12 @@ static size_t index_for(const es_sink *es, const record *r, char *dst, size_t ca
     return es_index_render(&es->index, v, dst, cap, cut);
 }
 
-/* The action line and identity half of the document, the same for every
- * record of a run from one file, so built once and appended verbatim. The
- * index goes on the action line even when constant: one code path. */
 static bool identity_memo(es_sink *es, const record *r)
 {
     const source *src = r->src;
     if (sink_memo_holds(&es->id, r) && es->id_birth == src->birth_ns)
         return true;
 
-    /* Invalidated first: a failure midway must not leave half a memo valid. */
     es->id.src = nullptr;
     buf_reset(&es->id_memo);
     buf *b = &es->id_memo;
@@ -370,12 +266,6 @@ static bool identity_memo(es_sink *es, const record *r)
     if (buf_puts_lit(b, "{\"create\":{\"_index\":\"") != 0 || buf_append(b, idx, idx_len) != 0)
         return false;
 
-    /* The document id: node, inode, file birth time, then the record's
-     * first-line time and offset (added by encode_entry()). A resent record
-     * (lost response, replay after restart, a proxy's 504 for a write that
-     * happened) then gets "already exists", not a second copy. The times keep
-     * a rewritten file or a reused inode from passing a new record off as an
-     * old one, which would count as delivered but never be stored. */
     es->id_split = 0;
     if (es->doc_ids) {
         char   tail[64];
@@ -396,9 +286,6 @@ static bool identity_memo(es_sink *es, const record *r)
         buf_puts(b, log_stream_name(r->stream)) != 0 || buf_putc(b, '"') != 0)
         return false;
 
-    /* Both spellings where there are two: kubernetes.* for Elastic's
-     * Kubernetes dashboards, container.name and host.name for generic ECS
-     * readers. Filebeat sends both. */
     if (PUT_LIT(b, "kubernetes.namespace", src->pod.namespace_) != 0 ||
         PUT_LIT(b, "kubernetes.pod.name", src->pod.pod) != 0 ||
         PUT_LIT(b, "kubernetes.pod.uid", src->pod.pod_uid) != 0 ||
@@ -408,17 +295,9 @@ static bool identity_memo(es_sink *es, const record *r)
         PUT_LIT(b, "host.name", es->node) != 0 ||
         PUT_LIT(b, "log.file.path", src->path) != 0)
         return false;
-    /* orchestrator.cluster.name is ECS's place for the cluster, fields.*
-     * Filebeat's for operator-set values. Both contain a dot, so no lifted
-     * field can collide with them (see below). */
     if (buf_append(b, es->fixed.p, es->fixed.len) != 0)
         return false;
 
-    /* The workload: service.name is ECS's field for `app`; ECS has none for
-     * instance or component, so all three also go under kubernetes.workload,
-     * as in the Loki sink. Not under labels, where lifted fields go: an app's
-     * own "app" field would repeat it, and Elasticsearch refuses the document.
-     * Lifted keys have no dots (fold_key), so dotted names cannot collide. */
     if (PUT_LIT(b, "service.name", src->workload[WL_APP]) != 0)
         return false;
     for (int w = 0; w < WL_COUNT; w++) {
@@ -432,8 +311,6 @@ static bool identity_memo(es_sink *es, const record *r)
             return false;
     }
 
-    /* The pod's fields (enrich.fields), under kubernetes.labels. as Filebeat
-     * writes pod labels; dotted for the same reason as the workload. */
     const char *fname, *fval;
     size_t      nlen, vlen;
     for (uint32_t n = 0; source_field_at(src, n, &fname, &nlen, &fval, &vlen); n++) {
@@ -448,7 +325,6 @@ static bool identity_memo(es_sink *es, const record *r)
     return true;
 }
 
-/* Digits straight into the buffer; u64_decimal() needs 20 bytes of room. */
 static int put_u64(buf *b, uint64_t v)
 {
     if (buf_reserve(b, 20) != 0)
@@ -457,14 +333,10 @@ static int put_u64(buf *b, uint64_t v)
     return 0;
 }
 
-/* "key":number, comma first; the key a literal, as in PUT_PAIR. */
 #define PUT_NUMBER(b, key, v) (buf_puts_lit((b), ",\"" key "\":") != 0 ? -1 : put_u64((b), (v)))
 
 #define PUT_SLOT(b, key, sl) ((sl)->v ? PUT_PAIR((b), key, (sl)->v, (sl)->len) : 0)
 
-/* ECS maps client.ip as an ip, and Elasticsearch refuses the whole document
- * if the value is not one. Log lines hold "10.0.0.1:53124", host names or
- * "unknown", so check with libc's inet_pton rather than a hand-made parser. */
 static bool is_ip_literal(const char *s, uint32_t len)
 {
     char tmp[INET6_ADDRSTRLEN];
@@ -478,9 +350,6 @@ static bool is_ip_literal(const char *s, uint32_t len)
     return inet_pton(AF_INET, tmp, &v4) == 1 || inet_pton(AF_INET6, tmp, &v6) == 1;
 }
 
-/* An access log in ECS's fields. The only non-string values: an open key set
- * goes as text because the first document fixes a field's type, but this set
- * is closed and always typed the same, as ECS's numbers. */
 static int encode_http(buf *b, const httplog_val *slot)
 {
     if (PUT_SLOT(b, "http.request.method", &slot[HTTPLOG_METHOD]) != 0 ||
@@ -489,7 +358,6 @@ static int encode_http(buf *b, const httplog_val *slot)
         PUT_SLOT(b, "http.request.referrer", &slot[HTTPLOG_REFERER]) != 0)
         return -1;
 
-    /* ECS spells the version "1.1"; an access log writes "HTTP/1.1". */
     const httplog_val *proto = &slot[HTTPLOG_PROTOCOL];
     if (proto->v) {
         const char *v = proto->v;
@@ -504,7 +372,6 @@ static int encode_http(buf *b, const httplog_val *slot)
 
     const httplog_val *ip = &slot[HTTPLOG_REMOTE_IP];
     if (ip->v) {
-        /* Not an address: ECS puts it in client.address. */
         if (is_ip_literal(ip->v, ip->len)) {
             if (PUT_PAIR(b, "client.ip", ip->v, ip->len) != 0)
                 return -1;
@@ -525,8 +392,6 @@ static int encode_http(buf *b, const httplog_val *slot)
 
     if (slot[HTTPLOG_LATENCY_MS].v) {
         uint64_t ms = httplog_number(&slot[HTTPLOG_LATENCY_MS]);
-        /* ECS durations are in nanoseconds. Guarded: the digits come from a
-         * log line and may be implausible. */
         if (ms <= UINT64_MAX / 1000000u &&
             PUT_NUMBER(b, "event.duration", ms * 1000000u) != 0)
             return -1;
@@ -551,7 +416,6 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     }
 
-    /* Formatted in place; the closing quote goes on its terminator. */
     if (buf_puts_lit(b, ",\"@timestamp\":\"") != 0 || buf_reserve(b, 32) != 0)
         return -1;
     size_t n = rfc3339_format(r->ts_ns, b->p + b->len, 32);
@@ -564,10 +428,6 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         buf_append(b, SEV_ECS[r->severity].pair, SEV_ECS[r->severity].len) != 0)
         return -1;
 
-    /* Marks, only when set, as strings since the first document fixes the
-     * mapping. Names match the Loki sink's; joined_lines is a count. Under
-     * log., ECS's place for facts about the record, out of reach of
-     * application field names. */
     if ((r->truncated || es->cut) && buf_puts_lit(b, ",\"log.truncated\":\"true\"") != 0)
         return -1;
     if (r->reassembled && buf_puts_lit(b, ",\"log.reassembled\":\"true\"") != 0)
@@ -578,18 +438,11 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
             return -1;
     }
 
-    /* An access log also gets ECS's http.*, url.* and client.*. `consumed`
-     * marks the fields used there so they are not repeated under labels,
-     * except one the operator promoted by name (below). */
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
     if (field_mask_any(consumed) && encode_http(b, slot) != 0)
         return -1;
 
-    /* Names already used, as buffer offsets (the buffer moves): a repeated
-     * JSON key lifts two fields of one name, and Elasticsearch refuses such a
-     * document. The first value stands. At most PARSE_MAX_FIELDS fields, so
-     * the scan is exact. */
     size_t   seen_at[PARSE_MAX_FIELDS];
     uint32_t seen_len[PARSE_MAX_FIELDS];
     unsigned nseen = 0;
@@ -603,24 +456,17 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         if (f.key_len == 0)
             continue;
         bool promoted = is_promoted(es, f.key, f.key_len);
-        /* Already written in ECS's fields. */
         if (!promoted && field_mask_get(consumed, idx))
             continue;
         size_t vlen = utf8_cut(f.val, f.val_len, ES_FIELD_MAX);
         es->doc_cuts += vlen < f.val_len;
-        /* Unpromoted fields go under labels, ECS's place for arbitrary pairs,
-         * which one template rule can map. */
         size_t before = b->len;
         if (put_lifted(b, promoted, f.key, f.key_len, plain, f.val, vlen, es->lift_nulls) != 0)
             return -1;
 
-        /* All names plain means no repeats: a text parser keeps one field per
-         * name (text.c's add_field_bit), plain names are not folded, and
-         * labels.* names differ from promoted ones by the dot. */
         if (plain)
             continue;
 
-        /* The name follows put_lifted's quote; folding keeps its length. */
         size_t at   = before + 2;
         size_t nlen = (promoted ? 0 : LABELS_LEN) + f.key_len;
         bool   dup  = false;
@@ -645,16 +491,9 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
     return buf_puts_lit(b, "\"}\n") != 0 ? -1 : 0;
 }
 
-/* Makes a document over ES_MAX_DOC fit by cutting its message and marking it
- * log.truncated. Each round cuts the message (written last, its encoded size
- * known) by the excess, then re-encodes and measures, correcting uneven
- * escapes. Lifted fields stay: at most PARSE_MAX_FIELDS, each ES_FIELD_MAX.
- * Returns 1 when it fits, 0 when it cannot even without its message, -1 when
- * out of memory. */
 static int fit_document(es_sink *es, buf *b, const record *r, size_t before, size_t *len)
 {
     enum { ROUNDS = 8 };
-    /* Room for the cut mark, not yet in the document, and for rounding. */
     static constexpr size_t MARK = 64;
     int rc = 0;
 
@@ -679,12 +518,6 @@ static int fit_document(es_sink *es, buf *b, const record *r, size_t before, siz
     return rc;
 }
 
-/* ----------------------------------------------------------------- batch -- */
-
-/* An encode gave up partway. recs[] then holds [0, written) compacted
- * survivors and [from, rec_count) untouched; oversized documents were
- * released. Compaction can leave a record in two slots, so gather each live
- * record exactly once, or the caller's release would free one twice. */
 static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
 {
     netsink_carry(&es->ns, written, from, es->faults);
@@ -692,15 +525,11 @@ static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
     return false;
 }
 
-/* Encodes, and compresses, before every send; a retry comes back here and
- * re-encodes rather than resending. */
 static bool encode_batch(es_sink *es)
 {
     buf_reset(&es->wire.body);
     buf_reset(&es->wire.packed);
     es->wire.raw_len = 0;
-    /* The expected size (records plus an action line each) sizes how much of
-     * the compressor's match table is cleared and used. */
     if (es->gzip &&
         gzip_stream_begin(es->gz, &es->wire.packed,
                           (size_t)es->ns.rec_bytes + (size_t)es->ns.rec_count * 128) != 0)
@@ -709,25 +538,18 @@ static bool encode_batch(es_sink *es)
     uint32_t written    = 0;
     uint32_t carry_from = es->ns.rec_count;
     for (uint32_t i = 0; i < es->ns.rec_count; i++) {
-        /* Room is judged on the encoded body, as escaping can turn one byte
-         * into six. What does not fit stays held and leads the next request. */
         if (written && (es->wire.raw_len >= es->ceiling.bytes ||
                         (es->enc_limit && written >= es->enc_limit))) {
             carry_from = i;
             break;
         }
 
-        /* With gzip, a document is encoded into the compressor's window and
-         * handed over only once it is known to fit; that cannot be undone. */
         buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->wire.body;
         size_t before = b->len;
         if (encode_entry(es, b, es->ns.recs[i]) != 0)
             return encode_gave_up(es, written, i);
         size_t len = b->len - before;
 
-        /* Cut to fit; one that cannot fit is dropped here, where it can be
-         * named. Released, not kept: kept, it would count as sent and the
-         * checkpoint could never pass it. */
         size_t was  = len;
         int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->ns.recs[i], before, &len);
         if (fits < 0)
@@ -778,10 +600,6 @@ static void batch_release(es_sink *es)
     buf_reset(&es->wire.packed);
 }
 
-/* Settles the encoded prefix and moves the carry up to lead the next request.
- * With `verdict` nullptr every encoded document is finished; otherwise those
- * refused for a passing reason (ES_ITEM_RETRY) are held and go again. Every
- * live record ends in exactly one slot, so none is released twice. */
 static void batch_settled(es_sink *es, const uint8_t *verdict)
 {
     uint32_t kept = 0;
@@ -812,8 +630,6 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     buf_reset(&es->wire.packed);
 }
 
-/* ------------------------------------------------------------------ send -- */
-
 static void es_done(void *ud, const http_response *r);
 
 static void send_batch(es_sink *es)
@@ -836,8 +652,6 @@ static void send_batch(es_sink *es)
     netsink_post(&es->ns, es->path, hdrs, nh, wire, wire_len, es_done);
 }
 
-/* The first bytes of a body, safe for a log line. Shown when a 2xx is not a
- * bulk response: a proxy's HTML error page shows in its first line. */
 static const char *body_excerpt(const http_response *r, char *out, size_t cap)
 {
     size_t n = r->body_len < cap - 1 ? r->body_len : cap - 1;
@@ -851,12 +665,8 @@ static const char *body_excerpt(const http_response *r, char *out, size_t cap)
     return out;
 }
 
-/* A hint about what to change, from the status: the body in the log is
- * truncated and may not show it. */
 static const char *rejection_hint(const es_sink *es, const http_response *r)
 {
-    /* gzip can make a request unacceptable, and the server's message does
-     * not say so plainly. */
     if (es->gzip && (r->status == 400 || r->status == 406 || r->status == 415))
         return " (this sink is sending Content-Encoding: gzip; a server with"
                " http.compression disabled refuses it -- set compression: none)";
@@ -874,17 +684,12 @@ static const char *rejection_hint(const es_sink *es, const http_response *r)
     return "";
 }
 
-/* -------------------------------------------------------------- response -- */
-
 static void es_done(void *ud, const http_response *r)
 {
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
     sink_attempt_done(&es->ns.base, now);
 
-    /* A refusal not read in full still counts (http.h); resent, it would be
-     * refused for ever. A 2xx does not: its body decides each document, and
-     * an unreadable one is retried, like a mismatched one below. */
     http_response heard;
     char          heard_text[192];
     if (r->status < 200 || r->status >= 300)
@@ -892,12 +697,9 @@ static void es_done(void *ud, const http_response *r)
 
     if (r->ok && r->status >= 200 && r->status < 300) {
         es_bulk_result out     = { 0 };
-        uint32_t       encoded = es->enc_count; /* batch_settled zeroes it */
+        uint32_t       encoded = es->enc_count;
 
         if (!es_bulk_read(r->body, r->body_len, encoded, es->verdict, &out)) {
-            /* A 200 that does not match the batch: resend rather than release
-             * records perhaps never indexed; duplicates are within
-             * at-least-once. filter_path keeps this rare. */
             sink_failed(&es->ns.base, SINK_ERR_ANSWER);
             char excerpt[120], why[384];
             snprintf(why, sizeof(why),
@@ -909,11 +711,8 @@ static void es_done(void *ud, const http_response *r)
             return;
         }
 
-        /* A bulk response means the request got through, whatever it says
-         * about the documents. */
         sink_ceiling_taken(&es->ceiling, es->ns.base.name, now);
 
-        /* Settle what one response cannot, from what came before. */
         bool given_up          = es->refusals.forbidden_given_up;
         es->held_for_privilege =
             es_refusals_judge(&es->refusals, now, es->verdict, es->faults, encoded, &out);
@@ -942,15 +741,9 @@ static void es_done(void *ud, const http_response *r)
         es->ns.auth_complained = false;
 
         if (out.retried) {
-            /* Part of the batch was refused for load or a missing privilege.
-             * Settle what landed, hold exactly the rest, and back off: a 429
-             * asks for less, and resending at once is not less. */
             metric_add(es->m_rejected, out.retried);
             batch_settled(es, es->verdict);
             if (es->held_for_privilege && out.accepted) {
-                /* Refused for a privilege while others were accepted: the
-                 * held ones stay at the head and go with what comes next, at
-                 * the batch's pace, until dropped (eswire.h). Logged once. */
                 if (!es->privilege_said) {
                     es->privilege_said = true;
                     log_warn("sink %s: Elasticsearch took %u of %u document(s) and refused %u "
@@ -973,8 +766,6 @@ static void es_done(void *ud, const http_response *r)
             char why[160];
             snprintf(why, sizeof(why), "Elasticsearch asked for %u document(s) again, status %d %s",
                      out.retried, out.first_status, out.first_type);
-            /* The request did not fail, but the held documents wait, under
-             * the reason they were refused for. */
             sink_held_for(&es->ns.base, es->held_for_privilege
                                          ? SINK_ERR_AUTH
                                          : sink_error_of_status(out.first_status));
@@ -987,11 +778,8 @@ static void es_done(void *ud, const http_response *r)
                   (unsigned long long)(now - es->ns.sent_at));
         netsink_recovered(&es->ns, out.accepted);
 
-        /* Before batch_settled, which empties the buffers. http has given
-         * the body back before calling this. */
         sink_wire_trim(&es->wire, es->gzip ? SINK_COMPRESS_GZIP : SINK_COMPRESS_NONE);
 
-        /* Releasing records acknowledges them, so the checkpoint moves. */
         batch_settled(es, nullptr);
 
         netsink_idle(&es->ns);
@@ -1004,9 +792,6 @@ static void es_done(void *ud, const http_response *r)
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
 
-    /* 401 and 403 are not final here, unlike other 4xx. The usual cause is a
-     * rotated Secret, and the credential file is re-read before each retry,
-     * so rotation needs no rollout and loses no logs. */
     if (r->ok && (r->status == 401 || r->status == 403)) {
         if (!es->ns.auth_complained) {
             es->ns.auth_complained = true;
@@ -1014,17 +799,11 @@ static void es_done(void *ud, const http_response *r)
                      "re-reading it on every attempt until it is accepted",
                      es->ns.base.name, r->status, rejection_hint(es, r));
         }
-        /* Re-read on every rejection, so a corrected credential is picked
-         * up; the backoff bounds the reads. */
         load_credential(es);
         netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
         return;
     }
 
-    /* A 413 for several documents is about the request: something on the way
-     * (a proxy, an ingress, http.max_content_length) takes less. They go again
-     * in requests of half as many, and sink_ceiling remembers the size. Only a
-     * document refused alone is too large itself. */
     if (r->ok && r->status == 413 && es->enc_count > 1) {
         size_t was = es->wire.raw_len;
         sink_ceiling_refused(&es->ceiling, was, now);
@@ -1039,9 +818,6 @@ static void es_done(void *ud, const http_response *r)
         return;
     }
 
-    /* Any other 4xx is final: the batch is dropped and counted, logging what
-     * the server said. A 3xx is about the URL, not the batch: it is retried
-     * like an outage, and the retry line names the target. */
     bool permanent =
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
@@ -1059,9 +835,6 @@ static void es_done(void *ud, const http_response *r)
     netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
 }
 
-/* ------------------------------------------------------------------ tick -- */
-
-/* Moves records from the queue into the batch while it has room. */
 static void take_more(es_sink *es, uint64_t now_ms)
 {
     while (es->ns.rec_count < es->ns.batch_entries && es->ns.rec_bytes < es->ns.batch_bytes) {
@@ -1083,12 +856,8 @@ static bool es_tick(sink *s, uint64_t now_ms)
     if (netsink_busy(&es->ns, now_ms))
         return false;
     if (es->ns.state == NETSINK_BACKOFF) {
-        /* Documents held for a privilege do not hold back new ones, which go
-         * with the attempt; if nothing is accepted, the batch fills and the
-         * sink holds, as in an outage. */
         if (es->held_for_privilege)
             take_more(es, now_ms);
-        /* and fall through to encode and send what is left */
     } else {
         take_more(es, now_ms);
 
@@ -1103,8 +872,6 @@ static bool es_tick(sink *s, uint64_t now_ms)
         es->ns.batch_started_ms = now_ms;
     }
 
-    /* Encoded before every send, retries included, since a partial response
-     * changes which records the batch holds. */
     if (!encode_batch(es)) {
         log_error("sink %s: could not encode %u document(s); dropping them", s->name,
                   es->ns.rec_count);
@@ -1115,22 +882,14 @@ static bool es_tick(sink *s, uint64_t now_ms)
         return false;
     }
     if (es->enc_count == 0) {
-        /* Every document was oversized and has been dropped and counted. */
         netsink_idle(&es->ns);
         return false;
     }
-    /* Cleared here, where the flush happens, on retries too. A busy sink's
-     * queue is rarely empty, and a flag left set would send every batch at
-     * its first record. */
     es->ns.flush_now = false;
     send_batch(es);
     return false;
 }
 
-/* ------------------------------------------------------------- lifecycle -- */
-
-/* Frees the sink and everything it holds. Also used on a constructor's
- * failure path, where some parts are not made yet. */
 static void es_free(es_sink *es)
 {
     netsink_free(&es->ns);
@@ -1155,8 +914,6 @@ static void es_destroy(sink *s)
     es_free((es_sink *)s);
 }
 
-/* Documents held for a privilege, to go again beside what follows, are the
- * oldest the sink has: they wait for a role, whatever is sent meanwhile. */
 static unsigned es_waits(const sink *s)
 {
     const es_sink *es = (const es_sink *)s;
@@ -1165,16 +922,12 @@ static unsigned es_waits(const sink *s)
     return netsink_waits(s);
 }
 
-/* Held for a privilege while others were accepted: the credential works, so
- * the held documents go along with new ones (take_more). With nothing ever
- * accepted, the credential is at fault: an outage. */
 static bool es_holds_aside(const sink *s)
 {
     const es_sink *es = (const es_sink *)s;
     return es->ns.rec_count > 0 && es->held_for_privilege && es->refusals.forbidden_mixed;
 }
 
-/* See sink_vtable.check. */
 static bool es_check(const sink *s, char *why, size_t why_len)
 {
     const es_sink *es        = (const es_sink *)s;
@@ -1199,8 +952,6 @@ static bool es_check(const sink *s, char *why, size_t why_len)
     return true;
 }
 
-/* For a sink with several lanes: take the first lane's ceiling rather than
- * be refused to learn it again. */
 static void es_adopt(sink *s, sink *first)
 {
     ((es_sink *)s)->ceiling = ((es_sink *)first)->ceiling;
@@ -1235,8 +986,6 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     if (!netsink_parse_url(&u, sc->name, sc->url, "; expected http://host:9200", nullptr))
         return nullptr;
 
-    /* The url's path plus /_bulk. Trailing slashes are dropped so a url
-     * ending in "/" works too; a prefix stays, for path-routing proxies. */
     size_t plen = strlen(u.path);
     while (plen > 0 && u.path[plen - 1] == '/')
         plen--;
@@ -1253,8 +1002,6 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         return nullptr;
     netsink_init(&es->ns, &ES_KIND, l, sc);
 
-    /* Checked: a long proxy prefix plus a long pipeline name can overrun this,
-     * and a cut query would silently break filter_path or the pipeline name. */
     int plen_out = sc->pipeline
                        ? snprintf(es->path, sizeof(es->path),
                                   "%s/_bulk?" ES_FILTER_PATH "&pipeline=%s", u.path, pipeline)
@@ -1277,23 +1024,16 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     }
     es->doc_ids = sc->document_ids;
     sink_ceiling_init(&es->ceiling, ES_SOFT_CEILING);
-    /* Ids must tell nodes apart even without $NODE_NAME; then the host name
-     * is used, which in a pod is the pod's: a resend by the same agent is
-     * recognised, a replay by its replacement pod is not. */
     str_copy(es->id_node, sizeof(es->id_node), es->node);
     if (!es->id_node[0] && gethostname(es->id_node, sizeof(es->id_node) - 1) != 0)
         es->id_node[0] = '\0';
 
     char why[CONFIG_ERROR_MAX];
     if (!es_index_compile(&es->index, sc->index, why, sizeof(why))) {
-        /* The configuration binder would have refused this; if the two
-         * disagree, say so. */
         log_error("sink %s: index: %s", sc->name, why);
         goto fail;
     }
 
-    /* Copied, like the credential paths: they point into the YAML arena, which
-     * a reload frees while the sink lives on. Capped at the array's size. */
     for (uint32_t i = 0; i < sc->label_field_count && i < _Countof(es->label_fields); i++) {
         if (!(es->label_fields[i] = strdup(sc->label_fields[i])))
             goto fail;
@@ -1319,9 +1059,6 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
 
     es->lift_nulls = sc->lift_nulls;
-    /* Off unless asked for (unlike the OTLP sink): a server with
-     * http.compression off rejects gzip with a 4xx, which this sink treats as
-     * final and drops. */
     es->gzip = sc->compression == SINK_COMPRESS_GZIP;
     if (es->gzip && !(es->gz = gzip_shared()))
         goto fail;
@@ -1345,8 +1082,6 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
                        "the sink allows a document.",
                        "sink"),
         es->ns.base.name);
-    /* Separate from the drop count: rising rejections with flat drops are
-     * Elasticsearch asking for less load, with nothing lost. */
     es->m_rejected = metrics_series(
         metrics_define("logagent_es_items_rejected_total", METRIC_COUNTER,
                        "Documents Elasticsearch refused for load and were sent again.", "sink"),

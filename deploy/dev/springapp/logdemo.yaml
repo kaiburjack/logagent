@@ -1,12 +1,3 @@
-# The stock Spring Boot application, as a workload for logagent to read.
-#
-#   podman build -t localhost/logdemo:dev deploy/dev/springapp
-#   podman save --format docker-archive localhost/logdemo:dev |
-#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
-#   kubectl apply -f deploy/dev/springapp/logdemo.yaml
-#
-# (`kind load docker-image` would normally do the middle step, but it cannot
-# see podman 6.x images -- see scripts/devpod.sh for the same incompatibility.)
 ---
 apiVersion: v1
 kind: Namespace
@@ -27,8 +18,6 @@ spec:
     metadata:
       labels:
         app: logdemo
-        # An annotation logagent's routing can key on, so the enrichment work
-        # in M5 has something real to match against.
       annotations:
         logagent.dev/note: "stock spring boot, default logging"
     spec:
@@ -38,13 +27,6 @@ spec:
           imagePullPolicy: Never
           env:
             - {name: TZ, value: Europe/Berlin}
-            # Keep connections alive rather than closing them under load.
-            # Tomcat's default is to close a connection after 100 requests and
-            # after 20s idle; at a few hundred requests a second through the
-            # mesh that churns sockets fast enough for the caller's sidecar to
-            # run its ephemeral ports into TIME_WAIT and start answering
-            # "Cannot assign requested address". Unlimited requests per
-            # connection, and long enough idle that a pool survives a lull.
             - {name: SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS, value: "-1"}
             - {name: SERVER_TOMCAT_KEEP_ALIVE_TIMEOUT, value: "300000"}
             - {name: SERVER_TOMCAT_CONNECTION_TIMEOUT, value: "60000"}
@@ -56,12 +38,8 @@ spec:
             failureThreshold: 120
           resources:
             requests: {cpu: "100m", memory: "384Mi"}
-            # No memory limit: a JVM sizes its heap from what it can see,
-            # and a container limit turns a GC pause into a kill.
             limits: {cpu: "2"}
 ---
-# A Service so requests reach the pod through its sidecar, which is what makes
-# the access log exist at all.
 apiVersion: v1
 kind: Service
 metadata:
@@ -73,6 +51,3 @@ spec:
   ports:
     - {name: http, port: 8080, targetPort: http}
 ---
-# Traffic lives next door, in deploy/dev/loadgen: it is a separate image built
-# from source and it outlives any one run of this manifest, so putting it here
-# would mean rebuilding the demo app to change a request rate.

@@ -1,4 +1,3 @@
-# https://editorconfig.org
 root = true
 
 [*]
@@ -16,10 +15,8 @@ indent_size = 4
 indent_style = tab
 
 [*.md]
-# Two trailing spaces are a Markdown line break.
 trim_trailing_whitespace = false
 
-# Vendored code and byte-exact test inputs stay as they are.
 [{third_party/**,tests/fuzz/regressions/**}]
 charset = unset
 end_of_line = unset
@@ -27,3 +24,6 @@ insert_final_newline = unset
 trim_trailing_whitespace = unset
 indent_style = unset
 indent_size = unset
+
+[*.patch]
+trim_trailing_whitespace = false

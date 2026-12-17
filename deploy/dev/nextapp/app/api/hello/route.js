@@ -1,5 +1,3 @@
-// Ordinary application output: whatever a team writes with console.*, which
-// for a stock app is plain text on stdout.
 let count = 0;
 
 export async function GET() {

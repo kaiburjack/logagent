@@ -6,13 +6,8 @@
 #include "test.h"
 #include "util.h"
 
-/* Reused across calls so that a pointer a test is still holding stays valid.
- * Released by the suite rather than left to the exit: memcheck runs here with
- * every leak kind fatal, and "still reachable" is a leak in a program that
- * frees what it owns. */
 static buf g_rendered;
 
-/* Renders the registry into a NUL-terminated string the tests can search. */
 static char *render(void)
 {
     buf_reset(&g_rendered);
@@ -58,8 +53,6 @@ static void test_labelled_series(void)
     CHECK(loki != nullptr && gcp != nullptr);
     CHECK(loki != gcp);
 
-    /* Asking again for the same label must return the same series, not a new
-     * one -- otherwise every call site would fork its own counter. */
     CHECK(metrics_series(f, "loki") == loki);
 
     metric_add(loki, 10);
@@ -68,7 +61,6 @@ static void test_labelled_series(void)
     const char *text = render();
     CHECK(contains(text, "logagent_sink_sent_total{sink=\"loki\"} 10\n"));
     CHECK(contains(text, "logagent_sink_sent_total{sink=\"gcp\"} 5\n"));
-    /* Exposition order follows registration order. */
     const char *a = strstr(text, "sink=\"loki\"");
     const char *b = strstr(text, "sink=\"gcp\"");
     CHECK(a && b && a < b);
@@ -112,8 +104,6 @@ static void test_gauge_semantics(void)
 
 static void test_null_metric_is_safe(void)
 {
-    /* metrics_series() returns nullptr when the table is full. Every mutator has
-     * to tolerate that so no call site needs a nullptr check on a hot path. */
     metric_inc(nullptr);
     metric_add(nullptr, 5);
     metric_set(nullptr, 5);
@@ -130,14 +120,11 @@ static void test_label_escaping(void)
 
     const char *text = render();
     CHECK(contains(text, "logagent_escape_test{reason=\"a\\\"b\\\\c\"} 1\n"));
-    /* HELP text escapes backslashes but leaves quotes alone, per the
-     * exposition format. */
     CHECK(contains(text, "# HELP logagent_escape_test Quotes \" and \\\\.\n"));
 
     metrics_reset();
 }
 
-/* Whether `text` is UTF-8 from end to end. */
 static bool is_utf8(const char *text)
 {
     size_t len = strlen(text);
@@ -150,23 +137,17 @@ static bool is_utf8(const char *text)
     return true;
 }
 
-/* The page is UTF-8 whatever a label value holds. Prometheus refuses a
- * scrape with one label value that is not, and with it every series of the
- * agent: every rule over them goes quiet at once. A byte that begins no
- * sequence, a sequence cut short, an overlong one and half a surrogate pair
- * are each written as U+FFFD, a byte at a time; text that is UTF-8 is written
- * as it is. */
 static void test_a_label_value_that_is_not_text_keeps_the_page_readable(void)
 {
     metrics_reset();
 
     metric_family *f = metrics_define("logagent_bytes_test", METRIC_COUNTER, "Bytes.", "pod");
-    metric_inc(metrics_series(f, "caf\xc3\xa9"));         /* é */
-    metric_inc(metrics_series(f, "a\xff\xfe" "b"));       /* no sequence begins so */
-    metric_inc(metrics_series(f, "cut\xe2\x82"));         /* the euro sign, less its last byte */
-    metric_inc(metrics_series(f, "long\xc0\xaf"));        /* a slash in two bytes */
-    metric_inc(metrics_series(f, "half\xed\xa0\x80"));    /* a high surrogate alone */
-    metric_inc(metrics_series(f, "\xf0\x9f\x98\x80"));    /* four bytes, as they should be */
+    metric_inc(metrics_series(f, "caf\xc3\xa9"));
+    metric_inc(metrics_series(f, "a\xff\xfe" "b"));
+    metric_inc(metrics_series(f, "cut\xe2\x82"));
+    metric_inc(metrics_series(f, "long\xc0\xaf"));
+    metric_inc(metrics_series(f, "half\xed\xa0\x80"));
+    metric_inc(metrics_series(f, "\xf0\x9f\x98\x80"));
 
     const char *text = render();
     CHECK(text != nullptr && is_utf8(text));
@@ -178,7 +159,6 @@ static void test_a_label_value_that_is_not_text_keeps_the_page_readable(void)
                    "logagent_bytes_test{pod=\"half\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"} 1\n"));
     CHECK(contains(text, "logagent_bytes_test{pod=\"\xf0\x9f\x98\x80\"} 1\n"));
 
-    /* And under the label every series carries. */
     metrics_global_label("cluster", "east\xff");
     text = render();
     CHECK(text != nullptr && is_utf8(text));
@@ -199,11 +179,6 @@ static void test_empty_family_is_omitted(void)
     metrics_reset();
 }
 
-/* A counter is exported modulo 2^52, because Prometheus keeps every sample in
- * a float64 and its mantissa is 53 bits: past that an increment of one stops
- * arriving. The fold is a power of two, so it is exact, and a drop to zero is
- * a counter reset -- which Prometheus already handles, being what a restart
- * looks like. */
 static void test_counter_folds_for_float64(void)
 {
     metric *c = metrics_series(
@@ -214,32 +189,22 @@ static void test_counter_folds_for_float64(void)
     if (!c || !g)
         return;
 
-    /* Everything a real deployment reaches is passed through untouched. */
     metric_set(c, 1234567);
     CHECK(contains(render(), "test_fold_total 1234567"));
 
-    /* Just below the fold: still itself. */
     metric_set(c, METRIC_COUNTER_WRAP - 1);
     CHECK(contains(render(), "test_fold_total 4503599627370495"));
 
-    /* At the fold: zero, which reads as a reset rather than as a number no
-     * float64 can hold. */
     metric_set(c, METRIC_COUNTER_WRAP);
     CHECK(contains(render(), "test_fold_total 0"));
     metric_set(c, METRIC_COUNTER_WRAP + 7);
     CHECK(contains(render(), "test_fold_total 7"));
 
-    /* Whatever is exported is representable in a double without loss, which is
-     * the whole point. */
     metric_set(c, METRIC_COUNTER_WRAP - 1);
-    /* Read back through the exposition, which is where the double would lose
-     * it: comparing the constant to its own cast asks nothing of the code. */
     char want[64];
     snprintf(want, sizeof want, "test_fold_total %llu", (unsigned long long)(METRIC_COUNTER_WRAP - 1));
     CHECK(contains(render(), want));
 
-    /* A gauge is an absolute quantity and is never folded: resident bytes
-     * dropping to zero would be a lie about the machine rather than a reset. */
     metric_set(g, METRIC_COUNTER_WRAP + 7);
     CHECK(contains(render(), "test_fold_gauge 4503599627370503"));
 }
@@ -256,14 +221,10 @@ static void test_global_label(void)
     metric_set(metrics_series(lab, "free"), 9);
 
     const char *text = render();
-    /* The pair lands on every series: alone on an unlabelled one, ahead of
-     * the family's own labels otherwise. */
     CHECK(contains(text, "\nlogagent_test_plain{role=\"agent\"} 7\n"));
     CHECK(contains(text, "\nlogagent_test_labelled{role=\"agent\",state=\"free\"} 9\n"));
-    /* HELP and TYPE stay bare: the label belongs to series, not families. */
     CHECK(contains(text, "# TYPE logagent_test_plain gauge\n"));
 
-    /* Cleared with the registry, so no other suite inherits it. */
     metrics_reset();
     metric_family *after = metrics_define("logagent_test_after", METRIC_GAUGE, "After.", nullptr);
     metric_set(metrics_series(after, nullptr), 1);
@@ -276,8 +237,6 @@ static void test_series_index(void)
 {
     metrics_reset();
 
-    /* Tuples whose bytes could spell each other stay apart: the index hashes
-     * values with a stop after each and a mark for an absent one. */
     static const char *const KEYS[3] = { "a", "b", "c" };
     metric_family *f = metrics_definev("logagent_test_tuples", METRIC_COUNTER, "Tuples.", KEYS, 3);
     const char *t1[3] = { "ab", "c", nullptr };
@@ -299,7 +258,6 @@ static void test_series_index(void)
     CHECK(metrics_seriesv(f, t1, 3) == m1 && metrics_seriesv(f, t4, 3) == m4);
     CHECK(metrics_seriesv(f, t5, 3) == m5 && metrics_seriesv(f, t6, 3) == m6);
 
-    /* The same tuple under another family is another series. */
     metric_family *g =
         metrics_definev("logagent_test_tuples_too", METRIC_COUNTER, "Tuples.", KEYS, 3);
     metric *g1 = metrics_seriesv(g, t1, 3);
@@ -307,9 +265,6 @@ static void test_series_index(void)
     CHECK(metrics_seriesv(g, t1, 3) == g1);
     CHECK(metrics_seriesv(f, t1, 3) == m1);
 
-    /* Many series, then each found again from a fresh copy of its values --
-     * the lookup compares bytes, not pointers -- and listed in the order they
-     * appeared, which the exposition depends on. */
     enum { MANY = 600 };
     static char    names[MANY][16];
     static metric *made[MANY];
@@ -334,8 +289,6 @@ static void test_series_index(void)
     }
     CHECK(m == nullptr);
 
-    /* A reset empties the index with the table: a lookup afterwards creates
-     * afresh rather than handing back a series the reset threw away. */
     metric_add(m1, 7);
     metrics_reset();
     f = metrics_definev("logagent_test_tuples", METRIC_COUNTER, "Tuples.", KEYS, 3);
@@ -346,12 +299,6 @@ static void test_series_index(void)
     metrics_reset();
 }
 
-/* A workload's series go when the workload has: kept at every sweep that is
- * told it is here, retired at the grace-th sweep in a row that is not, and
- * nothing else with them -- not a series of no workload in the same family,
- * not another family's, not the workload still here, which all read back as
- * they were. A retired series asked for again is made afresh at zero, and the
- * epoch has moved, so nothing goes on counting into its slot by number. */
 static void test_the_series_of_a_gone_workload_are_retired(void)
 {
     metrics_reset();
@@ -390,7 +337,6 @@ static void test_the_series_of_a_gone_workload_are_retired(void)
     CHECK(contains(r, "t_sink_total{sink=\"loki\"} 5\n"));
     CHECK(metrics_epoch() != epoch);
 
-    /* What is left is found again by its values; what went is made afresh. */
     CHECK(metrics_seriesv(f, a, 5) == ma);
     CHECK(metrics_seriesv(f, none, 1) == mn);
     CHECK(metrics_series(g, "loki") == ms);
@@ -398,7 +344,6 @@ static void test_the_series_of_a_gone_workload_are_retired(void)
     CHECK(again != nullptr);
     CHECK_U64(again ? again->value : 1, 0);
 
-    /* Named at every sweep, a workload outlives any number of them. */
     for (unsigned i = 0; i < 20; i++) {
         metrics_keep(&b[1], 4);
         metrics_keep(&a[1], 4);
@@ -407,8 +352,6 @@ static void test_the_series_of_a_gone_workload_are_retired(void)
     CHECK(metrics_seriesv(f, a, 5) == ma);
     CHECK_U64(ma->value, 3);
 
-    /* And the sweeps that count are the ones in a row: unnamed four times,
-     * named once, it has four more before it goes. */
     for (unsigned i = 0; i < 4; i++)
         CHECK_U64(metrics_sweep(W, 4, 5), 0);
     metrics_keep(&a[1], 4);
@@ -416,17 +359,10 @@ static void test_the_series_of_a_gone_workload_are_retired(void)
     CHECK_U64(metrics_sweep(W, 4, 5), 0);
     for (unsigned i = 0; i < 4; i++)
         CHECK_U64(metrics_sweep(W, 4, 5), 0);
-    CHECK_U64(metrics_sweep(W, 4, 5), 2); /* the two workloads' series, and not mn */
+    CHECK_U64(metrics_sweep(W, 4, 5), 2);
     metrics_reset();
 }
 
-/* A node whose pods come and go makes far more series over its life than the
- * table holds; it is the ones on the node at once that have to fit. Rounds of
- * fresh workloads, each gone by the next, make four times the series the table
- * has room for, twice the label values and more bytes of them than the pool
- * holds, and every one is made; each round's values read back as written, and
- * so do those of the workloads here throughout. A value whose number was given
- * back is no value: an empty one made after is one of its own. */
 static void test_workloads_that_come_and_go_fit_in_the_table(void)
 {
     metrics_reset();
@@ -460,8 +396,6 @@ static void test_workloads_that_come_and_go_fit_in_the_table(void)
                  "container=\"server\",app=\"web\"} %u\n",
                  round, (unsigned)PODS - 1, 2 * (round + 1));
         CHECK(contains(render(), want));
-        /* Halfway, a workload that stays: its values are numbered above
-         * those the next sweep gives back. */
         if (round == ROUNDS / 2)
             later = metrics_seriesv(g, ops, 4);
         metric_add(later, 1);
@@ -486,12 +420,6 @@ static void test_workloads_that_come_and_go_fit_in_the_table(void)
     metrics_reset();
 }
 
-/* A series names its label values by their number among the interned ones,
- * so the table of those is a ceiling of its own: when it is full, a series
- * with a value not seen before cannot be made -- it is refused, and nothing
- * is half made -- while every series made of values already known still can
- * be, and what was made before reads back as it was written. Six labels a
- * series fills that table before the series table fills. */
 static void test_label_values_run_out_before_series_do(void)
 {
     metrics_reset();
@@ -517,11 +445,8 @@ static void test_label_values_run_out_before_series_do(void)
         metric_add(m, i + 1);
         made++;
     }
-    /* It stopped, and well short of the series table's own limit. */
     CHECK(made > 600 && made < 800);
 
-    /* Values already known still make a series: the last one's, in a family
-     * of its own. */
     metric_family *g = metrics_definev("t_known_total", METRIC_COUNTER, "known values", keys, 6);
     const char    *known[6];
     char           kv[6][16];
@@ -533,7 +458,6 @@ static void test_label_values_run_out_before_series_do(void)
     CHECK(again != nullptr);
     metric_add(again, 7);
 
-    /* And the first and the last made read back with their own values. */
     buf out = BUF_INIT;
     CHECK(metrics_render(&out) == 0);
     CHECK(buf_putc(&out, '\0') == 0);
@@ -550,11 +474,6 @@ static void test_label_values_run_out_before_series_do(void)
     metrics_reset();
 }
 
-/* Checks that label values read back correctly after a sweep frees value
- * numbers and new values reuse them. The test makes eighty 2 KB values with
- * a small value numbered between each pair. A sweep frees the small values,
- * and 100-byte values take their numbers. A second sweep frees more. Every
- * value must read back unchanged, and a new value must still fit. */
 static void test_label_values_read_back_across_freed_numbers(void)
 {
     metrics_reset();
@@ -571,7 +490,6 @@ static void test_label_values_read_back_across_freed_numbers(void)
     metric     *pair[2 * PAIRS] = { nullptr }, *between[2 * PAIRS] = { nullptr };
     unsigned    numbered        = 0;
     for (unsigned i = 0; i < 2 * PAIRS; i++) {
-        /* 2039 characters and the terminator. */
         snprintf(big[i], BIG, "%c%02u-", i % 2 ? 'm' : 'b', i / 2);
         memset(big[i] + 4, 'x', BIG - 5);
         big[i][BIG - 1] = '\0';
@@ -582,8 +500,6 @@ static void test_label_values_read_back_across_freed_numbers(void)
         numbered += 2;
         CHECK(pair[i] != nullptr);
     }
-    /* The rest of the numbers, to the last, which a kept value takes: only
-     * with every number in use is a freed one given out again. */
     char     f[6][8];
     unsigned k = 0;
     while (numbered < 4095) {
@@ -619,15 +535,10 @@ static void test_label_values_read_back_across_freed_numbers(void)
     snprintf(want, sizeof(want), "t_kept_total{v=\"%s\"} %u\n", small[2 * PAIRS - 1],
              (unsigned)(2 * PAIRS));
     CHECK(contains(render(), want));
-    /* And a value not seen before still finds room. */
     CHECK(metrics_series(keep, "after") != nullptr);
     metrics_reset();
 }
 
-/* The registry says how many series it holds and how many it had to refuse:
- * a full table is counters that stop moving, and one line in the log is all
- * that says so otherwise. Held follows what is made and what a sweep
- * retires; refused counts each asking that got nothing, of either table. */
 static void test_series_held_and_refused_are_counted(void)
 {
     metrics_reset();
@@ -641,19 +552,14 @@ static void test_series_held_and_refused_are_counted(void)
     const char    *b[] = { "prod", "api-1", "server", "checkout" };
     CHECK(metrics_seriesv(f, a, 4) && metrics_seriesv(f, b, 4) && metrics_series(g, "loki"));
     CHECK_U64(metrics_series_held(), 3);
-    /* Found again, not made again. */
     CHECK(metrics_seriesv(f, a, 4) != nullptr);
     CHECK_U64(metrics_series_held(), 3);
 
-    /* One workload goes: its series is given back. */
     metrics_keep(a, 4);
     CHECK_U64(metrics_sweep(W, 4, 1), 1);
     CHECK_U64(metrics_series_held(), 2);
     CHECK_U64(metrics_series_refused(), 0);
 
-    /* The table filled, by seventy values of each of two labels, which are
-     * few and make 4900 series: each asking past its room is a refusal, and
-     * what is held is what there is room for. */
     static const char *const XY[] = { "x", "y" };
     metric_family *h = metrics_definev("t_many_total", METRIC_COUNTER, "many", XY, 2);
     char           x[16], y[16];
@@ -666,12 +572,9 @@ static void test_series_held_and_refused_are_counted(void)
     CHECK(made > 4000 && made < 4900);
     CHECK_U64(metrics_series_held(), 2 + made);
     CHECK_U64(metrics_series_refused(), 4900 - made);
-    /* One that is held is still found, and asking for it is no refusal. */
     CHECK(metrics_seriesv(h, (const char *[]){ "x0", "y0" }, 2) != nullptr);
     CHECK_U64(metrics_series_refused(), 4900 - made);
 
-    /* And the pool of label values, which series that share none run out
-     * of first. */
     metrics_reset();
     CHECK_U64(metrics_series_held(), 0);
     CHECK_U64(metrics_series_refused(), 0);
@@ -693,11 +596,6 @@ static void test_series_held_and_refused_are_counted(void)
     metrics_reset();
 }
 
-/* A refusal is counted when it happens, and what was refused is missing for
- * as long as the registry has no room: it also says how many it has refused
- * since it last gave room back. Whoever was refused asks again when that
- * moves -- metrics_epoch() -- so the number starts again from there, and is
- * above nothing for as long as something asked for is not there. */
 static void test_what_is_refused_is_missing_until_there_is_room(void)
 {
     metrics_reset();
@@ -718,8 +616,6 @@ static void test_what_is_refused_is_missing_until_there_is_room(void)
     CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "another", "server", "x" }, 4));
     CHECK_U64(metrics_series_refused_now(), 2);
 
-    /* A sweep that finds every workload still there retires nothing: no
-     * room, and what was refused is refused still. */
     uint32_t epoch = metrics_epoch();
     for (unsigned i = 0; i < made; i++) {
         snprintf(pod, sizeof(pod), "pod-%u", i);
@@ -729,8 +625,6 @@ static void test_what_is_refused_is_missing_until_there_is_room(void)
     CHECK_U64(metrics_epoch(), epoch);
     CHECK_U64(metrics_series_refused_now(), 2);
 
-    /* One workload goes: there is room, and nothing is said to be missing
-     * until somebody asks and is refused again. What was counted stays. */
     for (unsigned i = 1; i < made; i++) {
         snprintf(pod, sizeof(pod), "pod-%u", i);
         metrics_keep((const char *const[]){ "prod", pod, "server", "x" }, 4);
@@ -748,11 +642,6 @@ static void test_what_is_refused_is_missing_until_there_is_room(void)
     CHECK_U64(metrics_series_refused_now(), 0);
 }
 
-/* The series a node can have any number of are its workloads', and they do
- * not take the table's last places: a sink a reload adds while workload
- * metrics have filled the table takes its series once, as it starts, and
- * with no place for them would count nothing for as long as it lives. The
- * places kept are for every series that is not a workload's. */
 static void test_workload_series_leave_room_for_the_rest(void)
 {
     metrics_reset();
@@ -772,7 +661,6 @@ static void test_workload_series_leave_room_for_the_rest(void)
     CHECK_U64(made, metrics_series_capacity() - METRICS_SERIES_KEPT_FREE);
     CHECK_U64(metrics_series_refused_now(), 1);
 
-    /* A sink's worth of series, and another's: made, each of them. */
     unsigned fixed = 0;
     for (unsigned i = 0; i < 160; i++) {
         snprintf(v, sizeof(v), "reason-%u", i % 80);
@@ -782,9 +670,7 @@ static void test_workload_series_leave_room_for_the_rest(void)
     CHECK_U64(metrics_series_refused_now(), 1);
     CHECK_U64(metrics_series_held(), made + 160);
 
-    /* And the kept places are no workload's however many of them are left. */
     CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "late", "server", "x" }, 4));
-    /* Past them the table is full for everybody. */
     unsigned more = 0;
     for (unsigned i = 0; i < METRICS_SERIES_KEPT_FREE; i++) {
         snprintf(v, sizeof(v), "sink-%u", i);
@@ -793,15 +679,12 @@ static void test_workload_series_leave_room_for_the_rest(void)
     CHECK_U64(more, METRICS_SERIES_KEPT_FREE - 160);
     CHECK_U64(metrics_series_held(), metrics_series_capacity());
 
-    /* The sinks go, and their places are given back: kept places still, and
-     * no workload's. */
     static const char *const by_sink[] = { "sink" };
     CHECK_U64(metrics_sweep(by_sink, 1, 1), METRICS_SERIES_KEPT_FREE);
     CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "later", "server", "x" }, 4));
     CHECK(metrics_seriesv(g, (const char *[]){ "loki", "rejected" }, 2) != nullptr);
     CHECK_U64(metrics_series_held(), metrics_series_capacity() - METRICS_SERIES_KEPT_FREE + 1);
 
-    /* Without the word, a registry keeps no places: a control plane's. */
     metrics_reset();
     f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
     made = 0;
@@ -815,11 +698,6 @@ static void test_workload_series_leave_room_for_the_rest(void)
     metrics_reset();
 }
 
-/* What a workload was refused is missing while that workload is here and
- * has not been given it: not after the workload has gone, with nothing of
- * it missing, and not before it has asked again, because room was given
- * back for another. A workload asks again when the registry gives room
- * back, and a quiet one only on its next line. */
 static void fill_to_the_kept_places(metric_family *f, unsigned *made)
 {
     char v[24];
@@ -832,7 +710,6 @@ static void fill_to_the_kept_places(metric_family *f, unsigned *made)
     }
 }
 
-/* Names every pod filled in but `but`, for the sweep after. */
 static void keep_but(unsigned made, unsigned but)
 {
     char v[24];
@@ -848,9 +725,6 @@ static void test_what_is_refused_is_missing_while_its_workload_waits(void)
 {
     static const char *const W[] = { "namespace", "pod", "container", "app" };
 
-    /* A Job's pod, refused every series it asked for, done and deleted:
-     * nothing of the workloads here is missing. The pod that found the
-     * table at its kept places was refused too, and goes the same way. */
     metrics_reset();
     metrics_unbounded_by("pod");
     metric_family *f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
@@ -870,9 +744,6 @@ static void test_what_is_refused_is_missing_while_its_workload_waits(void)
     CHECK_U64(metrics_series_refused_now(), 0);
     CHECK_U64(metrics_series_refused(), 3);
 
-    /* Two quiet pods refused, and another pod's series retired: there is
-     * room, and they are missing still, until each has asked and been
-     * given its series. */
     metrics_reset();
     metrics_unbounded_by("pod");
     f = metrics_definev("t_read_total", METRIC_COUNTER, "by workload", W, 4);
@@ -885,13 +756,10 @@ static void test_what_is_refused_is_missing_while_its_workload_waits(void)
     metrics_keep((const char *const[]){ "prod", "q", "server", "x" }, 4);
     CHECK_U64(metrics_sweep(W, 4, 1), 1);
     CHECK(metrics_series_refused_now() >= 2);
-    /* p asks and is given its series; q asks twice, refused twice: one
-     * series missing, counted once. */
     CHECK(metrics_seriesv(f, (const char *[]){ "prod", "p", "server", "x" }, 4) != nullptr);
     CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "q", "server", "x" }, 4));
     CHECK(!metrics_seriesv(f, (const char *[]){ "prod", "q", "server", "x" }, 4));
     CHECK(metrics_series_refused_now() >= 1);
-    /* q goes, and nothing of what is here is missing. */
     for (int sweep = 0; sweep < 2; sweep++) {
         keep_but(made, 0);
         metrics_keep((const char *const[]){ "prod", "p", "server", "x" }, 4);
@@ -901,8 +769,6 @@ static void test_what_is_refused_is_missing_while_its_workload_waits(void)
     metrics_reset();
 }
 
-/* A family past the table of families is not there, and none of its series:
- * that is a refusal too, and counted as one. */
 static void test_a_family_with_no_place_is_a_refusal(void)
 {
     metrics_reset();
@@ -915,15 +781,11 @@ static void test_a_family_with_no_place_is_a_refusal(void)
     CHECK(defined >= 200 && defined < 400);
     CHECK_U64(metrics_series_refused(), 400 - defined);
     CHECK_U64(metrics_series_refused_now(), 400 - defined);
-    /* One that has its place is found again, and asking is no refusal. */
     CHECK(metrics_define(names[0], METRIC_COUNTER, "one of many", nullptr) != nullptr);
     CHECK_U64(metrics_series_refused(), 400 - defined);
     metrics_reset();
 }
 
-/* Every family the source defines has a place: the agent's and the control
- * plane's are not registered by one process, and all of them together still
- * fit with the table's room to spare. */
 static void test_the_family_table_has_room(void)
 {
     metrics_reset();

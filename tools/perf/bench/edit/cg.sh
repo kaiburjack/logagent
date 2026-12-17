@@ -1,33 +1,17 @@
 #!/bin/sh
-# Counts the instructions per record that the edit rules take, for each
-# scenario in bench.c. Reports four numbers: with the file's compiled program,
-# with the same rules written by hand in C, with the rules as written, and the
-# cost of building the file's program. The hand-written C exists only for
-# some scenarios. It estimates what machine code generated for the rules
-# could reach.
-# Run in the builder, after `make`, because it links the tree's own objects:
-#   sh tools/perf/bench/edit/cg.sh [tag]
-#       prints the results table
-#   sh tools/perf/bench/edit/cg.sh <tag> <scenario> [mode]
-#       prints one scenario's instructions by function
-# callgrind counts two runs with different numbers of records, and the result
-# is the difference per extra record. This leaves out the startup cost. The
-# cost of copying the fields (mode copy) is subtracted too.
 set -e
 cd "$(dirname "$0")/../../../.."
-ulimit -n 4096 # valgrind does not start with the container's default limit
+ulimit -n 4096
 tag=${1:-tree}
 W=tools/perf/data/work
 mkdir -p $W
 B=$W/edit-bench.$tag
 
-# Use the agent's own link line, with bench.c's object in place of main.o.
 link=$(make -n -B build/logagent 2>/dev/null | tail -1)
 obj=$W/edit-bench.$tag.o
 cflags=$(make -n -B build/cond.o 2>/dev/null | grep -- '-c -o build/cond.o' | sed -e 's/ -c -o .*//' -e 's/^[^ ]* //')
 # shellcheck disable=SC2086
 clang $cflags -w -c -o $obj tools/perf/bench/edit/bench.c
-# The link line is a shell command, as make would run it.
 sh -c "$(echo "$link" | sed -e "s#build/main.o#$obj#" -e "s#-o build/logagent#-o $B#")"
 
 count() {

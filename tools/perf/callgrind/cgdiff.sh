@@ -1,8 +1,4 @@
 #!/bin/sh
-# Compares the self cost per function of two unstripped binaries on one
-# allocdrill shape, and lists the functions whose cost changed most. Run it
-# in the builder.
-# usage: FORMAT=json SINK=loki SHAPE=gke sh tools/perf/callgrind/cgdiff.sh <bin a> <bin b> [n]
 A=$1; B=$2; N=${3:-20}
 for x in a b; do
   if [ $x = a ]; then bin=$A; else bin=$B; fi

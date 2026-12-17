@@ -6,10 +6,6 @@
 #include "proto.h"
 #include "util.h"
 
-/* ------------------------------------------------------------ severity -- */
-
-/* The specification's mapping appendix, in this agent's enum order. NOTICE,
- * which OTLP lacks, goes to INFO2, where the appendix puts syslog's. */
 static const uint32_t SEVERITY[] = {
     [LOG_SEV_UNKNOWN] = OTLP_SEVERITY_UNSPECIFIED,
     [LOG_SEV_TRACE]   = OTLP_SEVERITY_TRACE,
@@ -23,44 +19,32 @@ static const uint32_t SEVERITY[] = {
 
 uint32_t otlp_severity_number(log_severity s)
 {
-    /* Out of range is a bug elsewhere; UNSPECIFIED says "not known". */
     if ((unsigned)s >= _Countof(SEVERITY))
         return OTLP_SEVERITY_UNSPECIFIED;
     return SEVERITY[s];
 }
 
-/* ------------------------------------------------------------- statuses -- */
-
 bool otlp_http_retryable(int status)
 {
-    /* The specification's four, and 408. Not 500: OTLP treats it as permanent,
-     * since a receiver has three codes for "come back later". 408 comes from a
-     * proxy when the request arrived too slowly, so none of it was received. */
     return status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
 }
 
 bool otlp_grpc_retryable(int code, bool throttled)
 {
     switch (code) {
-    case GRPC_CANCELLED:         /* the stream went away mid-call */
-    case GRPC_DEADLINE_EXCEEDED: /* it did not finish in time */
-    case GRPC_ABORTED:           /* a conflict the receiver expects to clear */
-    case GRPC_OUT_OF_RANGE:      /* listed by OTLP, unlike everywhere else */
-    case GRPC_UNAVAILABLE:       /* the receiver is not there right now */
+    case GRPC_CANCELLED:
+    case GRPC_DEADLINE_EXCEEDED:
+    case GRPC_ABORTED:
+    case GRPC_OUT_OF_RANGE:
+    case GRPC_UNAVAILABLE:
     case GRPC_DATA_LOSS:
         return true;
     case GRPC_RESOURCE_EXHAUSTED:
-        /* With a retry delay this is backpressure and clears; without one the
-         * request is too large, which the same bytes cannot fix. */
         return throttled;
     default:
-        /* INVALID_ARGUMENT, UNIMPLEMENTED, UNAUTHENTICATED, PERMISSION_DENIED,
-         * INTERNAL, UNKNOWN: not listed by the specification. */
         return false;
     }
 }
-
-/* ------------------------------------------------------------ trace ids -- */
 
 static int hex_nibble(unsigned char c)
 {
@@ -78,7 +62,6 @@ bool otlp_hex_id(const char *s, size_t len, uint8_t *out, size_t want)
     if (!s || len != want * 2)
         return false;
 
-    /* OR-ing every byte detects an all-zero id at no extra cost. */
     unsigned char seen = 0;
     for (size_t i = 0; i < want; i++) {
         int hi = hex_nibble((unsigned char)s[i * 2]);
@@ -91,13 +74,10 @@ bool otlp_hex_id(const char *s, size_t len, uint8_t *out, size_t want)
     return seen != 0;
 }
 
-/* ------------------------------------------------------------- response -- */
-
 bool otlp_response_read(const void *body, size_t len, otlp_result *out)
 {
     memset(out, 0, sizeof(*out));
 
-    /* A 204, or an empty message from a receiver with nothing to report. */
     if (len == 0)
         return true;
 
@@ -107,7 +87,7 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
 
     while (pb_read(&top, &f)) {
         if (f.field != OTLP_F_PARTIAL_SUCCESS || f.wire != PB_WIRE_LEN)
-            continue; /* a field this agent does not read; the value is consumed */
+            continue;
 
         pb_reader ps;
         pb_field  g;
@@ -119,7 +99,6 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
                 size_t n = g.len < sizeof(out->message) - 1 ? g.len : sizeof(out->message) - 1;
                 memcpy(out->message, g.data, n);
                 out->message[n] = '\0';
-                /* It goes into a log line, so no control bytes. */
                 for (size_t i = 0; i < n; i++) {
                     unsigned char c = (unsigned char)out->message[i];
                     if (c < 0x20 || c == 0x7f)
@@ -135,14 +114,10 @@ bool otlp_response_read(const void *body, size_t len, otlp_result *out)
     return true;
 
 bad:
-    /* No partial result from bytes that stopped making sense part-way. */
     memset(out, 0, sizeof(*out));
     return false;
 }
 
-/* ------------------------------------------------------------- encoding -- */
-
-/* Tags of length-delimited fields; size and store use the same varint code. */
 static size_t tag_size(uint32_t field)
 {
     return pb_varint_size(((uint64_t)field << 3) | PB_WIRE_LEN);
@@ -153,7 +128,6 @@ static size_t put_tag(char *p, uint32_t field)
     return pb_varint_put(p, ((uint64_t)field << 3) | PB_WIRE_LEN);
 }
 
-/* tag, length, body -- the shape every one of these fields has. */
 static size_t field_size(uint32_t field, size_t body)
 {
     return tag_size(field) + pb_varint_size(body) + body;
@@ -166,7 +140,6 @@ static char *put_header(char *p, uint32_t field, size_t body)
     return p;
 }
 
-/* memcpy(p, nullptr, 0) is undefined, and empty runs are routine. */
 static char *put_run(char *p, const char *src, size_t len)
 {
     mem_copy(p, src, len);
@@ -176,10 +149,6 @@ static char *put_run(char *p, const char *src, size_t len)
 int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char *val,
                 size_t vlen)
 {
-    /* An empty value is still written: AnyValue is a oneof, and leaving it out
-     * would mean "no value" rather than the empty string. */
-    /* Fast path: all four lengths (kv, the largest, is both strings plus six
-     * framing bytes) and every tag fit in one byte, so it is plain stores. */
     if (field < 16 && klen + vlen <= 127 - 6) {
         size_t any = 2 + vlen, kv = 2 + klen + 2 + any, all = 2 + kv;
         if (buf_reserve(b, all) != 0)
@@ -207,7 +176,6 @@ int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char
     if (buf_reserve(b, all) != 0)
         return -1;
 
-    /* Sizes and stores use the same helpers, so they cannot disagree. */
     char *p = b->p + b->len;
     p       = put_header(p, field, kv);
     p       = put_header(p, OTLP_F_KEY, klen);
@@ -241,14 +209,11 @@ int otlp_put_scope(buf *b, const char *name, const char *version)
 {
     if (pb_string(b, OTLP_F_SCOPE_NAME, name) != 0)
         return -1;
-    /* An unversioned scope is legal; an empty version string is noise. */
     if (version && *version && pb_string(b, OTLP_F_SCOPE_VERSION, version) != 0)
         return -1;
     return 0;
 }
 
-/* The lengths of a ResourceLogs around records_len bytes of records: its two
- * nested messages', the whole field's, and what comes before the records. */
 typedef struct {
     size_t scope_logs, res_logs, all, head;
 } group_size;

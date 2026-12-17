@@ -1,34 +1,3 @@
-/* Checks that the compiled routing program picks the same rule as the
- * routing table checked rule by rule.
- *
- * The agent does not test a file's records against the routing rules one by
- * one. It compiles the table into a program (edit.h). The program resolves
- * once the conditions that depend only on the file's pod. It does not repeat
- * a test whose result is already known. It finds the rules that match some
- * text of a field or of the message by looking that text up. route_lookup()
- * checks the table rule by rule, in order. Both must pick the same rule for
- * every record:
- *
- *   route_run(route_program(table, pod)) == route_lookup(table, record)
- *
- * If the program picks a different rule, a record goes to another sink, or
- * to none, and nothing later can detect it.
- *
- * The input builds a table, a pod and some records. The rules' texts come
- * from a small word list and from pieces of three longer strings, chosen by
- * position and length. This is because two random strings never match, and a
- * target that never matches explores nothing. With these pieces, prefixes
- * contain one another, suffixes contain one another and substrings overlap.
- * Those are the cases the lookups can get wrong. The records' values are
- * built the same way, or are raw input bytes. Each value is in its own block
- * of exactly its size, so that the sanitizer catches a read past its end. A
- * record has at most one field of each name. This matches the parsers, which
- * keep the first one (parse.c and text.c), and every edit keeps it that way.
- * So no test has to pick one of two fields with the same name.
- *
- * If no rule in the table matches on the pod, one program serves every file.
- * That program is built with no pod at all, and it is checked the same way.
- */
 #include <string.h>
 
 #include "config.h"
@@ -66,8 +35,6 @@ static const char *meta_label(void *ud, const pod_identity *id, const char *key)
     return c->known && c->team && strcmp(key, "team") == 0 ? c->team : nullptr;
 }
 
-/* Writes one rule of the table as YAML to `out`, built from five input
- * bytes. Returns the length written. */
 static size_t rule(char *out, size_t cap, const uint8_t *b)
 {
     const unsigned deep = 1 + b[2] % (sizeof(DEEP) - 1);
@@ -121,8 +88,6 @@ static size_t rule(char *out, size_t cap, const uint8_t *b)
         SAY("label: \"team=%s\"", b[1] & 1u ? "a" : "b");
         break;
     default:
-        /* A rule with an empty match matches every record, so no later rule
-         * is reached. Make one only in a quarter of these cases. */
         if (b[1] & 3u)
             SAY("field: \"%s=%s\"", KEYS[b[1] % _Countof(KEYS)],
                 VALUES[b[2] % _Countof(VALUES)]);
@@ -138,8 +103,6 @@ static size_t rule(char *out, size_t cap, const uint8_t *b)
     return at;
 }
 
-/* Returns a heap copy of the `n` bytes at `s`, in a block of exactly that
- * size. */
 static char *own(const char *s, size_t n)
 {
     char *p = malloc(n ? n : 1);
@@ -148,9 +111,6 @@ static char *own(const char *s, size_t n)
     return p;
 }
 
-/* Returns a new value or message, chosen by two bytes, and stores its length
- * in `*len`. The value is a word, a prefix of DEEP, a suffix of HOST, a piece
- * of TEXT, or the input's bytes at `raw`. */
 static char *value(uint8_t kind, uint8_t n, const uint8_t *raw, size_t raw_len, size_t *len)
 {
     switch (kind % 6) {
@@ -220,7 +180,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (!cfg)
         return 0;
 
-    /* Build the records from the rest of the input. */
     rec      r[RECORDS];
     unsigned n = 0;
     for (; n < RECORDS && size >= 4; n++) {

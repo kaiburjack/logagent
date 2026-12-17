@@ -1,22 +1,3 @@
-# A second instance of the same application, in front of the first.
-#
-#   podman build -t localhost/logdemo:dev deploy/dev/springapp
-#   podman save --format docker-archive localhost/logdemo:dev |
-#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
-#   kubectl apply -f deploy/dev/springapp/gateway.yaml
-#   kubectl -n demo rollout restart deploy/logdemo   # if it predates injection
-#
-# Why a second service at all: a cluster where nothing calls anything produces
-# only *inbound* access logs. Half of what a sidecar writes -- and the half
-# that carries the upstream's identity, its response code and the time it took
-# -- only exists when one service calls another. Putting a forwarder in front
-# of logdemo makes every request cross two sidecars in each direction, which is
-# four access log lines where there was one, and gives the istio parser and the
-# response_code routing rules a realistic shape to work on.
-#
-# Same image as logdemo, deliberately. The jar decides which role it is playing
-# from `logdemo.upstream`, so there is one thing to build and load rather than
-# two that drift apart.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,8 +13,6 @@ spec:
     metadata:
       labels:
         app: gateway
-        # A second dimension for the routing rules to sort on, so a rule can
-        # name the tier rather than the service.
         tier: edge
       annotations:
         logagent.dev/note: "forwards to logdemo, so the mesh has east-west traffic"
@@ -43,24 +22,11 @@ spec:
           image: localhost/logdemo:dev
           imagePullPolicy: Never
           env:
-            # Through the Service name, so the request goes out through this
-            # pod's sidecar and in through logdemo's -- which is the entire
-            # point. Naming the pod IP would skip the mesh.
             - {name: LOGDEMO_UPSTREAM, value: "http://logdemo:8080"}
             - {name: TZ, value: Europe/Berlin}
-            # Keep connections alive rather than closing them under load.
-            # Tomcat's default is to close a connection after 100 requests and
-            # after 20s idle; at a few hundred requests a second through the
-            # mesh that churns sockets fast enough for the caller's sidecar to
-            # run its ephemeral ports into TIME_WAIT and start answering
-            # "Cannot assign requested address". Unlimited requests per
-            # connection, and long enough idle that a pool survives a lull.
             - {name: SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS, value: "-1"}
             - {name: SERVER_TOMCAT_KEEP_ALIVE_TIMEOUT, value: "300000"}
             - {name: SERVER_TOMCAT_CONNECTION_TIMEOUT, value: "60000"}
-            # Spring relaxed binding maps LOGDEMO_UPSTREAM onto this, but
-            # saying it outright means the manifest and the code use the same
-            # name.
             - {name: SPRING_APPLICATION_NAME, value: "gateway"}
           ports:
             - {name: http, containerPort: 8080}
@@ -70,9 +36,6 @@ spec:
             failureThreshold: 120
           resources:
             requests: {cpu: "100m", memory: "384Mi"}
-            # No memory limit, for the reason logdemo.yaml gives: a JVM sizes
-            # its heap from what it can see, and a container limit turns a GC
-            # pause into a kill.
             limits: {cpu: "2"}
 ---
 apiVersion: v1

@@ -1,6 +1,3 @@
-/* A configuration and a result both sides fill in without sharing a layout:
- * the reference revision's json_parse_config and parsed_line need not be the
- * tree's. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

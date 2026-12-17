@@ -1,6 +1,4 @@
 {{- if .Values.service.enabled }}
-# Headless: the endpoints are every agent, one per node, which is what a
-# ServiceMonitor scrapes; a virtual IP in front of them would mean nothing.
 apiVersion: v1
 kind: Service
 metadata:

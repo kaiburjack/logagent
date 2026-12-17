@@ -1,15 +1,3 @@
-/* The non-JSON parsers: logfmt, Envoy's access log, and Istio's sidecar, which
- * is really three formats told apart per line.
- *
- * These are the youngest code in the tree and the most positional -- the Envoy
- * parser reads fields by their index among space-separated tokens, and the
- * Istio one splits on tabs and then guesses whether the tail is a bag of
- * key=value pairs. Both are exactly the shape that goes wrong on input nobody
- * pictured.
- *
- * The first byte picks the mode, so one corpus covers all of them and the
- * mutator can move a line between parsers.
- */
 #include "fuzz.h"
 #include "text.h"
 
@@ -24,7 +12,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE,   TEXT_GO,     TEXT_POSTGRES,
         TEXT_NONE,
     };
-    /* The low bit picks detect-vs-parse; the rest pick the explicit mode. */
     bool detect = data[0] & 1;
 
     const char *line = (const char *)data + 1;
@@ -35,18 +22,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     parsed_line pl;
     memset(&pl, 0, sizeof(pl));
-    /* Sentinels: a declined line must leave every one of these exactly as
-     * it found them -- the decline-untouched contract, whole. The message
-     * sentinel mirrors what the pipeline's own pre-fill once was; ts_ns is a
-     * value no parser would compute. */
     pl.msg      = line;
     pl.msg_len  = len;
     pl.ts_ns    = 0x5EEDF00DULL;
     pl.severity = LOG_SEV_UNKNOWN;
 
     if (detect) {
-        /* The same selector bits pick the hint, so the corpus also walks
-         * every remembered-voice-first path through the chain. */
         text_mode hint = MODES[(data[0] >> 1) % (_Countof(MODES))];
         text_detect(fuzz_scratch(), &cfg, line, len, &pl, hint);
     } else {

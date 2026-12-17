@@ -1,13 +1,3 @@
-/* inflate: the kubelet's compressed rotations read back.
- *
- * The vectors are Go's compress/gzip -- what the kubelet compresses a rotated
- * log with -- made by tools/perf/gzvectors from the same generators as below:
- * a dynamic-code member of container lines, a stored one, one with a name in
- * its header, and one whose matches reach as far back as a distance can,
- * across several slides of the window. The rest is what a power cut or a
- * stray bit leaves of a file: every cut, every flipped bit, a distance from
- * before the member began.
- */
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,9 +9,6 @@
 #include "suites.h"
 #include "test.h"
 
-/* ----------------------------------------------- the vectors' plain texts -- */
-
-/* xorshift32, as tools/perf/gzvectors has it. */
 static uint32_t next(uint32_t *r)
 {
     uint32_t x = *r;
@@ -61,13 +48,11 @@ static void far_matches(buf *b)
     }
 }
 
-/* ----------------------------------------------------------- decoding -- */
-
 typedef struct {
     buf    out;
     size_t pieces;
     size_t largest;
-    size_t stop_after; /* pieces; 0 for never */
+    size_t stop_after;
 } got;
 
 static bool take(void *ud, const unsigned char *p, size_t n)
@@ -132,8 +117,6 @@ static void test_go_named(void)
     buf_free(&plain);
 }
 
-/* As far back as a distance reaches, across three slides of the window, and
- * handed over in pieces no larger than it. */
 static void test_far_matches(void)
 {
     buf plain = BUF_INIT;
@@ -147,13 +130,10 @@ static void test_far_matches(void)
     buf_free(&plain);
 }
 
-/* The named vector's member with every optional header field: an extra
- * field, a name, a comment and a header CRC. */
 static void test_every_header_field(void)
 {
     buf plain = BUF_INIT;
     cri_lines(&plain, 150);
-    /* Its own header is ten bytes and the name. */
     size_t        skip = 10 + strlen("0.log.20261212-160116") + 1;
     buf           gz   = BUF_INIT;
     unsigned char head[10];
@@ -170,7 +150,6 @@ static void test_every_header_field(void)
     CHECK(same(&g, &plain, 500));
     buf_free(&g.out);
 
-    /* A reserved flag is not gzip as this knows it. */
     gz.p[3] |= 0x20;
     CHECK(decode(gz.p, gz.len, &g) == GUNZIP_CORRUPT);
     CHECK_U64(g.out.len, 0);
@@ -179,8 +158,6 @@ static void test_every_header_field(void)
     buf_free(&plain);
 }
 
-/* Members one after another are one file; after the last, what does not
- * start another is ignored. */
 static void test_members_follow_each_other(void)
 {
     buf plain = BUF_INIT, want = BUF_INIT, gz = BUF_INIT;
@@ -200,7 +177,6 @@ static void test_members_follow_each_other(void)
     CHECK(same(&g, &want, want.len));
     buf_free(&g.out);
 
-    /* The start of a member that is not all there is a cut member. */
     gz.len -= sizeof(zeros);
     MUST_OK(buf_append(&gz, GZ_CRI_NAMED, 20));
     CHECK(decode(gz.p, gz.len, &g) == GUNZIP_TRUNCATED);
@@ -211,8 +187,6 @@ static void test_members_follow_each_other(void)
     buf_free(&plain);
 }
 
-/* A file cut anywhere -- a power cut while the kubelet wrote it -- is
- * truncated, and what came out before the cut is the start of the file. */
 static void cut_everywhere(const unsigned char *gz, size_t n, const buf *plain, size_t step)
 {
     for (size_t len = 0; len < n; len += step) {
@@ -246,8 +220,6 @@ static void test_every_cut_is_truncated(void)
     buf_free(&plain);
 }
 
-/* Any one bit wrong: nothing read or written outside what it owns (the
- * sanitizers' part), and "ok" only for the file's own bytes. */
 static void test_a_flipped_bit(void)
 {
     buf plain = BUF_INIT;
@@ -267,7 +239,6 @@ static void test_a_flipped_bit(void)
     buf_free(&plain);
 }
 
-/* What the agent's own writer makes reads back as it went in. */
 static void test_the_writers_members(void)
 {
     gzip_ctx *ctx = gzip_new();
@@ -315,15 +286,12 @@ static void test_not_gzip(void)
     buf_free(&g.out);
 }
 
-/* --------------------------------------------- a stream written by hand -- */
-
 typedef struct {
     buf      b;
     uint32_t acc;
     unsigned n;
 } bitw;
 
-/* Values low bit first. */
 static void put_bits(bitw *w, uint32_t v, unsigned k)
 {
     for (unsigned i = 0; i < k; i++) {
@@ -336,7 +304,6 @@ static void put_bits(bitw *w, uint32_t v, unsigned k)
     }
 }
 
-/* Huffman codes high bit first. */
 static void put_code(bitw *w, uint32_t code, unsigned len)
 {
     for (unsigned i = len; i-- > 0;)
@@ -351,33 +318,30 @@ static void put_fixed_literal(bitw *w, unsigned c)
         put_code(w, 0x190 + (c - 144), 9);
 }
 
-/* "a", then three bytes from two back: one byte before the member began. */
 static void test_a_distance_before_the_member(void)
 {
     bitw w = { .b = BUF_INIT };
     MUST_OK(buf_append(&w.b, "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10));
-    put_bits(&w, 1, 1); /* the last block */
-    put_bits(&w, 1, 2); /* fixed codes */
+    put_bits(&w, 1, 1);
+    put_bits(&w, 1, 2);
     put_fixed_literal(&w, 'a');
-    put_code(&w, 1, 7); /* 257: length 3 */
-    put_code(&w, 1, 5); /* distance code 1: two back */
-    put_code(&w, 0, 7); /* 256: the end */
+    put_code(&w, 1, 7);
+    put_code(&w, 1, 5);
+    put_code(&w, 0, 7);
     put_bits(&w, 0, 7);
     MUST_OK(buf_append(&w.b, "\0\0\0\0\0\0\0\0", 8));
     got g;
     CHECK(decode(w.b.p, w.b.len, &g) == GUNZIP_CORRUPT);
-    CHECK_MEM(g.out.p, g.out.len, "a"); /* what came before the fault */
+    CHECK_MEM(g.out.p, g.out.len, "a");
     buf_free(&g.out);
 
-    /* The same stream with the distance one back is "aaaa", and only the
-     * trailer is wrong. */
     bitw ok = { .b = BUF_INIT };
     MUST_OK(buf_append(&ok.b, "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10));
     put_bits(&ok, 1, 1);
     put_bits(&ok, 1, 2);
     put_fixed_literal(&ok, 'a');
     put_code(&ok, 1, 7);
-    put_code(&ok, 0, 5); /* distance code 0: one back */
+    put_code(&ok, 0, 5);
     put_code(&ok, 0, 7);
     put_bits(&ok, 0, 7);
     uint32_t crc = gzip_crc32("aaaa", 4);
@@ -387,7 +351,7 @@ static void test_a_distance_before_the_member(void)
     CHECK(decode(ok.b.p, ok.b.len, &g) == GUNZIP_OK);
     CHECK_MEM(g.out.p, g.out.len, "aaaa");
     buf_free(&g.out);
-    ok.b.p[ok.b.len - 4] = 5; /* a length that is not the member's */
+    ok.b.p[ok.b.len - 4] = 5;
     CHECK(decode(ok.b.p, ok.b.len, &g) == GUNZIP_CORRUPT);
     CHECK_MEM(g.out.p, g.out.len, "aaaa");
     buf_free(&g.out);

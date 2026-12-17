@@ -4,19 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The deepest nesting accepted. Real configs need far less. The parsers
- * recurse, so the limit keeps a malformed file from exhausting the stack. */
 static constexpr int YAML_MAX_DEPTH = 32;
 
-/* One line of the document: its indentation and its content, without the
- * comment or trailing space. parse_seq() rewrites a "- key: value" line in
- * place to start at the column of "key", so that a map in a sequence item
- * parses like any other map. */
 typedef struct {
     const char *text;
     size_t      len;
     int         indent;
-    int         line; /* 1-based, for error messages */
+    int         line;
 } yline;
 
 typedef struct {
@@ -28,14 +22,12 @@ typedef struct {
     bool        failed;
 } yparser;
 
-/* ------------------------------------------------------------- helpers -- */
-
 LA_PRINTF(3, 4) static void fail(yparser *p, int line, const char *fmt, ...);
 
 static void fail(yparser *p, int line, const char *fmt, ...)
 {
     if (p->failed)
-        return; /* keep the first error, which is the most specific */
+        return;
     p->failed    = true;
     p->err->line = line;
 
@@ -117,11 +109,6 @@ static bool seq_push(yparser *p, yaml_node *seq, yaml_node *item, int line)
     return true;
 }
 
-/* -------------------------------------------------------- line scanner -- */
-
-/* Splits the document into lines, strips comments, skips blank lines and
- * records each line's indentation. A '#' inside quotes, as in "a#b", does
- * not start a comment. */
 static bool split_lines(yparser *p, const char *text, size_t len)
 {
     size_t cap = 16;
@@ -143,12 +130,9 @@ static bool split_lines(yparser *p, const char *text, size_t len)
             i++;
         size_t end = i;
         if (end > start && text[end - 1] == '\r')
-            end--; /* accept CRLF line ends */
+            end--;
         lineno++;
 
-        /* Measure the indentation. A tab is an error, because any width
-         * chosen for it could make the file parse differently from how its
-         * author sees it. */
         size_t c = start;
         while (c < end && text[c] == ' ')
             c++;
@@ -158,7 +142,6 @@ static bool split_lines(yparser *p, const char *text, size_t len)
         }
         int indent = (int)(c - start);
 
-        /* An unquoted '#' at the start or after a space begins a comment. */
         size_t stop   = end;
         bool   in_sq  = false;
         bool   in_dq  = false;
@@ -170,15 +153,11 @@ static bool split_lines(yparser *p, const char *text, size_t len)
                 else if (ch == '"')
                     in_dq = false;
             } else if (in_sq) {
-                /* '' is an escaped apostrophe, not the end of the scalar. */
                 if (ch == '\'' && k + 1 < end && text[k + 1] == '\'')
                     k++;
                 else if (ch == '\'')
                     in_sq = false;
             } else {
-                /* A quote starts a quoted scalar only at the start of the
-                 * line or after a space or one of ":,[{-". An apostrophe
-                 * inside a plain scalar, as in "don't", is literal. */
                 char prev     = k == c ? '\0' : text[k - 1];
                 bool at_start = k == c || is_space(prev) || prev == ':' || prev == ',' ||
                                 prev == '[' || prev == '{' || prev == '-';
@@ -205,12 +184,10 @@ static bool split_lines(yparser *p, const char *text, size_t len)
 
         if (i >= len)
             break;
-        i++; /* skip the newline */
+        i++;
     }
     return true;
 }
-
-/* --------------------------------------------------------- flow parser -- */
 
 typedef struct {
     yparser    *p;
@@ -228,13 +205,10 @@ static void flow_skip_space(flow *f)
         f->i++;
 }
 
-/* Parses a double-quoted scalar into a new string and decodes the escapes
- * that YAML shares with JSON. \uXXXX is not supported, because config files
- * do not need it. */
 static yaml_node *flow_dquote(flow *f)
 {
     yparser *p     = f->p;
-    size_t   start = ++f->i; /* skip the opening quote */
+    size_t   start = ++f->i;
     size_t   n     = 0;
 
     for (size_t k = start; k < f->len; k++) {
@@ -266,9 +240,6 @@ static yaml_node *flow_dquote(flow *f)
                 case '\\': out[w++] = '\\'; break;
                 case '/': out[w++] = '/'; break;
                 case '0':
-                    /* \0 is valid YAML, but scalars are C strings. A NUL
-                     * inside one would make the C string shorter than the
-                     * stored length. */
                     fail(p, f->line, "\"\\0\" is not usable here: a scalar cannot contain a NUL");
                     return nullptr;
                 default:
@@ -287,8 +258,6 @@ static yaml_node *flow_dquote(flow *f)
     return nullptr;
 }
 
-/* Parses a single-quoted scalar. The text is literal, except that '' stands
- * for one quote. */
 static yaml_node *flow_squote(flow *f)
 {
     yparser *p     = f->p;
@@ -314,7 +283,7 @@ static yaml_node *flow_squote(flow *f)
         for (size_t j = start; j < k; j++) {
             out[w++] = f->s[j];
             if (f->s[j] == '\'')
-                j++; /* skip the second quote of the pair */
+                j++;
         }
         out[w] = '\0';
         f->i   = k + 1;
@@ -387,7 +356,7 @@ static yaml_node *flow_map(flow *f, int depth)
     yaml_node *m = node_new(f->p, YAML_MAP, f->line);
     if (!m)
         return nullptr;
-    f->i++; /* skip the '{' */
+    f->i++;
 
     flow_skip_space(f);
     if (f->i < f->len && f->s[f->i] == '}') {
@@ -417,7 +386,6 @@ static yaml_node *flow_map(flow *f, int depth)
         if (f->i < f->len && f->s[f->i] == ',') {
             f->i++;
             flow_skip_space(f);
-            /* Allow a trailing comma: "{a: 1, }". */
             if (f->i < f->len && f->s[f->i] == '}') {
                 f->i++;
                 return m;
@@ -438,7 +406,7 @@ static yaml_node *flow_seq(flow *f, int depth)
     yaml_node *s = node_new(f->p, YAML_SEQ, f->line);
     if (!s)
         return nullptr;
-    f->i++; /* skip the '[' */
+    f->i++;
 
     flow_skip_space(f);
     if (f->i < f->len && f->s[f->i] == ']') {
@@ -492,8 +460,6 @@ static yaml_node *flow_value(flow *f, int depth)
     }
 }
 
-/* Parses a value that is on one line: a flow collection, a quoted scalar or a
- * plain scalar. */
 static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, int depth)
 {
     flow f = { .p = p, .s = s, .len = len, .i = 0, .line = line };
@@ -510,14 +476,9 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
     case '"': n = flow_dquote(&f); break;
     case '\'': n = flow_squote(&f); break;
     default: {
-        /* Outside a flow collection, a plain scalar runs to the end of the
-         * line, commas included, as in "message: hello, world". */
         size_t end = f.len;
         while (end > f.i && is_space(f.s[end - 1]))
             end--;
-        /* Refuse anchors, aliases and tags. Read as text, an alias such as
-         * "*loki" would pass `logagent -t` as a URL, and the sink would then
-         * fail at startup. */
         if (end > f.i && (f.s[f.i] == '&' || f.s[f.i] == '*' || f.s[f.i] == '!')) {
             fail(p, line,
                  "anchors, aliases and tags are not supported; quote the value if it is literal");
@@ -542,11 +503,6 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
     return n;
 }
 
-/* -------------------------------------------------------- block parser -- */
-
-/* Returns the position of the ':' that ends a key. This is the first ':'
- * outside quotes and flow collections that is followed by a space or by the
- * end of the line. Returns SIZE_MAX if the line is not a map entry. */
 static size_t key_colon(const char *s, size_t len)
 {
     bool in_sq = false, in_dq = false;
@@ -591,8 +547,6 @@ static bool is_seq_line(const yline *l)
 
 static yaml_node *parse_block(yparser *p, int indent, int depth);
 
-/* Parses the value after a key or a sequence dash. The value is the rest of
- * the line, or else the more indented block below it. */
 static yaml_node *parse_value_after(yparser *p, const char *rest, size_t rest_len, int line,
                                     int indent, int depth)
 {
@@ -602,7 +556,6 @@ static yaml_node *parse_value_after(yparser *p, const char *rest, size_t rest_le
     if (p->pos < p->count && p->lines[p->pos].indent > indent)
         return parse_block(p, p->lines[p->pos].indent, depth + 1);
 
-    /* A "key:" with nothing after it or below it has an empty value. */
     return scalar_new(p, "", 0, line);
 }
 
@@ -687,16 +640,12 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
         if (!is_seq_line(l))
             break;
 
-        /* Skip the dash and the spaces after it. The rest is read as a line
-         * that starts at that column. */
         size_t off = 1;
         while (off < l->len && is_space(l->text[off]))
             off++;
 
         int line = l->line;
         if (off >= l->len) {
-            /* A "-" alone on its line. The item is the indented block below
-             * it, or an empty value. */
             p->pos++;
             yaml_node *item = parse_value_after(p, nullptr, 0, line, indent, depth);
             if (!item || !seq_push(p, s, item, line))
@@ -710,8 +659,6 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
 
         yaml_node *item;
         if (key_colon(rest, rest_len) != SIZE_MAX || is_seq_text(rest, rest_len)) {
-            /* The item is a map or a sequence. Rewrite the line in place so
-             * that the block parsers read it as a line at column col. */
             l->text   = rest;
             l->len    = rest_len;
             l->indent = col;
@@ -740,8 +687,6 @@ static yaml_node *parse_block(yparser *p, int indent, int depth)
                                           : parse_map(p, indent, depth);
 }
 
-/* ----------------------------------------------------------- entry point -- */
-
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
 {
     yaml_error local;
@@ -750,17 +695,11 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
     err->msg[0] = '\0';
     err->line   = 0;
 
-    /* Skip a UTF-8 byte-order mark. Some editors add one without showing it,
-     * and it would otherwise become part of the first key. */
     if (len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) {
         text += 3;
         len -= 3;
     }
 
-    /* Refuse a NUL byte. After a NUL, a scalar's C string is shorter than its
-     * stored length. map_put() compares keys with strcmp() while the binder
-     * reports unknown keys by length, so a setting could escape the unknown
-     * key check. */
     const char *nul = memchr(text, '\0', len);
     if (nul) {
         int line = 1;
@@ -781,7 +720,6 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
         return p.failed ? nullptr : empty;
     }
 
-    /* Accept a leading "---", which is common in Kubernetes manifests. */
     if (p.lines[0].len == 3 && memcmp(p.lines[0].text, "---", 3) == 0)
         p.pos = 1;
 
@@ -805,8 +743,6 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
     }
     return root;
 }
-
-/* ------------------------------------------------------------ accessors -- */
 
 yaml_node *yaml_map_get(yaml_node *n, const char *key)
 {
@@ -871,7 +807,7 @@ bool yaml_as_u64(const yaml_node *n, uint64_t *out)
     bool     digit = false;
     for (const char *p = s; *p; p++) {
         if (*p == '_')
-            continue; /* 1_000_000 is valid YAML and easier to read */
+            continue;
         if (*p < '0' || *p > '9')
             return false;
         if (v > (UINT64_MAX - 9) / 10)
@@ -880,7 +816,7 @@ bool yaml_as_u64(const yaml_node *n, uint64_t *out)
         digit = true;
     }
     if (!digit)
-        return false; /* "_" alone is not zero */
+        return false;
     *out = v;
     return true;
 }

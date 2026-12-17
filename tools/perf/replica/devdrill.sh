@@ -1,22 +1,9 @@
 #!/bin/sh
-# Runs a local replica of one dev-fleet node (logagent-worker4). It uses the
-# dev config, the LogConfig document the control plane pushed, and the node's
-# real pod list, served by a stand-in apiserver. It writes real gateway lines
-# at RATE per second, and one line for every other container every QUIET
-# seconds.
-#   sh tools/perf/replica/devdrill.sh                  # schedstat CPU over SECS
-#   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/dd.out' sh tools/perf/replica/devdrill.sh
-# COMPRESSION sets the compression of the Elasticsearch and OTLP sinks
-# (default gzip). OTLP_COMPRESSION sets only the OTLP sink's, for example lz4,
-# which Elasticsearch does not accept.
-# DRAIN=secs waits for every sink to finish after the writing stops (see the
-# end of this script). Together with the stub's OUTAGE=from:for, this makes an
-# outage drill.
 set -e
 ulimit -n 4096 2>/dev/null || true
 D=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$D/../../.." && pwd)
-DATA=$ROOT/tools/perf/data/replica  # filled from the kind cluster by snapshot.sh
+DATA=$ROOT/tools/perf/data/replica
 BIN=${BIN:-./build/logagent}
 RATE=${RATE:-1800}
 SECS=${SECS:-30}
@@ -152,11 +139,6 @@ awk '/^logagent_otlp_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*
 awk '/^logagent_es_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*sink="es"/ {n += $NF}
      END {if (n) printf "es %.1f bytes/record over %d records\n", b / n, n}' $R/m.txt
 grep -E "^logagent_(sink_dropped|sink_errors)" $R/m.txt | awk '$NF>0' | head -5
-# DRAIN=secs: after the writing stops, wait up to that many seconds until
-# every sink has finished all records it was given (sent plus dropped equals
-# submitted). Then print the counts of each sink. An outage drill
-# (OUTAGE=from:for, read by the stub) passes if everything was delivered and
-# nothing was dropped.
 settled() {
   metrics
   awk '/^logagent_sink_submitted_total\{/ {match($0, /sink="[^"]*"/); s[substr($0, RSTART+6, RLENGTH-7)] += $NF}
@@ -173,5 +155,4 @@ if [ -n "${DRAIN:-}" ]; then
 fi
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true
-# Print sanitizer errors, if this was a sanitizer build.
 grep -E "ERROR: (Address|Leak|Undefined)Sanitizer|runtime error:" $R/err 2>/dev/null | head -5

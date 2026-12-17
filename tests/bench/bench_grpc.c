@@ -1,15 +1,3 @@
-/* What the gRPC transport costs, with the encoder held still.
- *
- * The end-to-end comparison in the integration suite says the gRPC sink burns
- * far more CPU than the REST one for the same records. That measurement
- * includes everything -- reading, parsing, routing, encoding, framing -- so it
- * says there is a cost without saying where. This pushes an already-encoded
- * body through the real client against the real stub, so what is left is the
- * transport and nothing else, and it is small enough to run under callgrind.
- *
- *   make bench-grpc
- *   valgrind --tool=callgrind build/bench_grpc
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,16 +12,13 @@
 
 #include "../integration/itlib.h"
 
-#define CALLS   200   /* batches, which is what a sink sends */
-#define ENTRIES 1000  /* per batch, the Cloud Logging ceiling */
+#define CALLS   200
+#define ENTRIES 1000
 
 static volatile uint32_t g_sink;
 static bool              g_done;
 static int               g_code;
 
-/* This process's own CPU. Wall time here is mostly the stub -- a forked
- * server reading eight kilobytes at a time -- and the question is what the
- * client spends, not what it waits for. */
 static uint64_t self_cpu_us(void)
 {
     struct rusage ru;
@@ -57,8 +42,6 @@ static void on_done(void *ud, const grpc_response *r)
     g_sink = (uint32_t)(g_sink ^ (uint32_t)r->code);
 }
 
-/* One entry shaped like the ones the sink writes: about 460 bytes, a Struct
- * payload with eight lifted fields in it. */
 static void add_entry(buf *b, int i)
 {
     static const char *const KEYS[] = { "method",  "path",   "response_code", "duration",
@@ -118,10 +101,8 @@ int main(void)
     }
     it_stub_grpc_reply(&stub, 0, nullptr, 0);
 
-    /* One body, encoded once: what is being measured is what happens to it
-     * afterwards. */
     buf body = BUF_INIT;
-    pb_uint64(&body, 5, 1); /* partial_success */
+    pb_uint64(&body, 5, 1);
     for (int i = 0; i < ENTRIES; i++)
         add_entry(&body, i);
 

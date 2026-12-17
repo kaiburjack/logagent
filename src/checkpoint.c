@@ -18,83 +18,42 @@
 #include "source.h"
 #include "util.h"
 
-/* Line formats in version 2:
- *   - a position: `dev ino offset birth path`;
- *   - a skip mark: `skip dev ino birth path`;
- *   - a stop: `stop dev ino from until resume birth path`.
- * If the file was longer than the position when last checked, the position
- * line is followed by `seen dev ino birth size`. Version 1 lines have no
- * birth time. The agent still reads them and treats every birth time as
- * unknown. */
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
-/* Optional words after the version number on the first line. A version that
- * does not know a word ignores it. For "copies", see
- * checkpoint_records_copies(). */
 #define CHECKPOINT_COPIES       "copies"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
 #define CHECKPOINT_ENDS_MAGIC "logagent-ends 1"
 #define CHECKPOINT_GUARDS_MAGIC "logagent-guards 3"
-/* This version has no time per guard. Each guard gets the file's mtime. */
 #define CHECKPOINT_GUARDS_MAGIC_2 "logagent-guards 2"
-/* Lines in this version do not name their file, so a line may now belong to
- * another entry. The agent does not read them. */
 #define CHECKPOINT_GUARDS_MAGIC_1 "logagent-guards 1"
 
-/* Starts the line of a skip mark, in place of an offset. It is a word, not a
- * special number, so that an older agent skips the line as malformed. */
 #define CHECKPOINT_SKIP     "skip "
 static constexpr size_t CHECKPOINT_SKIP_LEN = sizeof(CHECKPOINT_SKIP) - 1;
 
-/* Starts the line of a stop (see checkpoint_owed). An older agent that does
- * not know stops skips the line as malformed and reads the file from its
- * start. That repeats lines but loses none. */
 #define CHECKPOINT_STOP     "stop "
 static constexpr size_t CHECKPOINT_STOP_LEN = sizeof(CHECKPOINT_STOP) - 1;
 
-/* Starts the line that follows a position if the file was longer than the
- * position when last checked. The line holds that size (see checkpoint_seen).
- * It is a separate line so that an older agent skips it and keeps the
- * position. An extra number on the position line would be read as part of
- * the path. */
 #define CHECKPOINT_SEEN     "seen "
 static constexpr size_t CHECKPOINT_SEEN_LEN = sizeof(CHECKPOINT_SEEN) - 1;
 
 typedef struct {
     dev_t    dev;
     ino_t    ino;
-    uint64_t birth; /* the file's creation time, or 0 if unknown */
-    uint64_t offset; /* the position, or a stop's first byte to deliver */
+    uint64_t birth;
+    uint64_t offset;
     char    *path;
-    /* A skip mark, not a position. A restart starts the file at its end. */
     bool     skip;
-    /* A skip mark with the bytes [offset, until) still to deliver is a stop.
-     * After those bytes, reading resumes at `resume`, or the entry stays a
-     * mark if `resume` is 0. See checkpoint_owed. */
     uint64_t until;
     uint64_t resume;
-    /* The file's size when last checked. If it is not past the position, no
-     * unread bytes are known. */
     uint64_t seen;
-    uint8_t  voice[2];    /* the source's ml_auto */
-    uint64_t voice_at[2]; /* the source's ml_auto_at */
-    /* The end record is not yet delivered (see source_owes_end). */
+    uint8_t  voice[2];
+    uint64_t voice_at[2];
     bool     end_owed;
-    /* Hash of the guard_len bytes before offset guard_at. The entry takes a
-     * guard once anything is read. It takes a new one after the guard is
-     * dropped, which happens when the file was cut or the entry moved to
-     * another name. guard_cuts is the source's cut count when the guard was
-     * taken. See checkpoint_disowns(). */
     uint64_t guard_at;
     uint64_t guard_hash;
     uint8_t  guard_len;
     uint32_t guard_cuts;
-    /* Wall-clock time in ns by which the guard bytes had been read. It is the
-     * guards file's mtime if that file has no times, and 0 if unknown. A line
-     * written later than this cannot be the guarded line (see is_copy_of()). */
     uint64_t guard_by;
-    /* The guard from before a cut. checkpoint_flush writes it instead of the
-     * new guard until the positions after the cut are on disk. */
     bool     prior;
     uint64_t prior_at;
     uint64_t prior_hash;
@@ -102,8 +61,6 @@ typedef struct {
     uint8_t  prior_len;
 } cp_entry;
 
-/* The extra cause after the FILE_ERR_CAUSES causes of file_error. See
- * m_write_failures. */
 static constexpr unsigned WRITE_FAILED_UNREAD = FILE_ERR_CAUSES;
 
 struct checkpoint {
@@ -112,24 +69,17 @@ struct checkpoint {
     uint32_t  count;
     uint32_t  cap;
     bool      dirty;
-    bool      urgent;          /* see checkpoint_urgent() */
-    bool      existed;         /* a position file was present at startup */
-    bool      load_incomplete; /* the file could not be read to its end */
-    /* see checkpoint_unknown() */
+    bool      urgent;
+    bool      existed;
+    bool      load_incomplete;
     bool      unknown;
-    bool      gc_held;         /* the last collection was skipped and logged */
-    bool      voices_dirty;    /* the voices file differs from the entries */
-    bool      guards_dirty;    /* the guards file differs from the entries */
-    bool      ends_dirty;      /* the ends file differs from the entries */
-    uint64_t  ends_since;      /* checkpoint_ends_since() */
-    /* A collection has run. Only the first collection checks the entries the
-     * previous run left (see checkpoint_gc). */
+    bool      gc_held;
+    bool      voices_dirty;
+    bool      guards_dirty;
+    bool      ends_dirty;
+    uint64_t  ends_since;
     bool      collected;
-    /* Write failures by file_error, plus one series for a file that was not
-     * fully read at start and so is never overwritten. */
     metric   *m_write_failures[FILE_ERR_CAUSES + 1];
-    /* Complete flushes, flush time, and the gauges that
-     * checkpoint_sample_gauges() sets. */
     metric   *m_writes;
     metric   *m_write_ms;
     metric   *m_positions;
@@ -141,14 +91,10 @@ struct checkpoint {
     char     *dir;
     checkpoint_held_fn *held;
     void               *held_ud;
-    /* checkpoint_records_drained(), checkpoint_records_copies() */
     bool      records_drained;
     bool      records_copies;
 };
 
-/* The kernel gives a freed inode number to the next new file, often at the
- * same path (the next 0.log). The birth time tells the two files apart when
- * both birth times are known. A birth time of 0 (unknown) matches any. */
 static bool same_birth(uint64_t a, uint64_t b)
 {
     return a == 0 || b == 0 || a == b;
@@ -159,11 +105,6 @@ static bool has_voice(const cp_entry *e)
     return e->voice[0] || e->voice[1];
 }
 
-/* Returns the entry with this device, inode and birth time. If there is none
- * and the birth time is known, returns the entry with this inode and birth
- * time on any device, because a disk can get another device number after a
- * reboot. learn_identity() then stores the new device number. Returns
- * nullptr if no entry matches. */
 static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     for (uint32_t i = 0; i < cp->count; i++) {
@@ -179,8 +120,6 @@ static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth
     return nullptr;
 }
 
-/* Gives an entry without a birth time the file's birth time, so that the
- * inode number alone no longer matches it. */
 static void learn_birth(checkpoint *cp, cp_entry *e, uint64_t birth)
 {
     if (e->birth == 0 && birth != 0) {
@@ -189,7 +128,6 @@ static void learn_birth(checkpoint *cp, cp_entry *e, uint64_t birth)
     }
 }
 
-/* Like learn_birth(), and also stores the device number if it changed. */
 static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birth)
 {
     bool learnt = (e->birth == 0 && birth != 0) || e->dev != dev;
@@ -198,14 +136,11 @@ static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birt
         e->dev    = dev;
         cp->dirty = true;
     }
-    /* The voices, guards and ends files identify the entry by the same
-     * fields, so they must be written again too. */
     cp->voices_dirty |= learnt && has_voice(e);
     cp->guards_dirty |= learnt && e->guard_len != 0;
     cp->ends_dirty |= learnt && e->end_owed;
 }
 
-/* Returns the FNV-1a hash of the bytes. A guard is stored as this hash. */
 static uint64_t guard_hash(const uint8_t *p, size_t n)
 {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -214,15 +149,11 @@ static uint64_t guard_hash(const uint8_t *p, size_t n)
     return h;
 }
 
-/* Whether the entry is a stop with bytes left to deliver. */
 static bool owes(const cp_entry *e)
 {
     return e->skip && e->until > e->offset;
 }
 
-/* Returns the number of bytes known to be undelivered. For a stop, these are
- * the bytes it has left to deliver. For a position, these are the bytes the
- * file held past the position when last checked. */
 static uint64_t undelivered(const cp_entry *e)
 {
     if (e->skip)
@@ -250,8 +181,6 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     return e;
 }
 
-/* Returns the format number that follows the prefix. A number too large for
- * an int returns INT_MAX, which still counts as newer than this build. */
 static int format_named(const char *digits)
 {
     int format = 0;
@@ -260,8 +189,6 @@ static int format_named(const char *digits)
     return format;
 }
 
-/* Whether `word` is one of the words after the format number on the first
- * line. */
 static bool format_says(const char *digits, const char *word)
 {
     size_t      len = strlen(word);
@@ -284,12 +211,6 @@ static void load(checkpoint *cp)
     FILE *f = fopen(cp->path, "re");
     if (!f) {
         if (errno != ENOENT) {
-            /* The file exists but cannot be read, so the agent ran on this
-             * node before. If the agent treated the node as new, every file
-             * would start at its end and skip the lines written while the
-             * agent was down, and the first flush would replace the
-             * positions. So read every file from its start, which repeats
-             * lines but loses none, and never write over the file. */
             log_error("checkpoint: cannot read %s: %s; its positions are not loaded, every "
                       "file is read from its start, and the file will not be written over",
                       cp->path, strerror(errno));
@@ -298,9 +219,6 @@ static void load(checkpoint *cp)
             cp->load_incomplete = true;
             return;
         }
-        /* Mark the table dirty so that the first flush creates the file, even
-         * if it is empty. Then a crash later does not look like a fresh
-         * install. */
         cp->dirty = true;
         return;
     }
@@ -315,12 +233,6 @@ static void load(checkpoint *cp)
     cp->records_copies  = version == 2 &&
                           format_says(line + strlen(CHECKPOINT_MAGIC_PREFIX), CHECKPOINT_COPIES);
     if (version > 2) {
-        /* A newer version wrote the file, so this is a rollback. This version
-         * cannot read the file, but the newer version needs it when it is
-         * rolled out again. Hard-link the file to <path>.v<N>, and start a
-         * new file that reads every log from its start. That repeats lines
-         * but skips none. The file is linked, not renamed, so the original
-         * stays in place until the first flush replaces it. */
         fclose(f);
         cp->unknown = true;
         buf aside = BUF_INIT, linking = BUF_INIT;
@@ -363,8 +275,6 @@ static void load(checkpoint *cp)
         int                path_pos = 0;
         int                got, want;
         if (strncmp(line, CHECKPOINT_SEEN, CHECKPOINT_SEEN_LEN) == 0) {
-            /* The size belongs to the position line before it, if that line
-             * was loaded. */
             unsigned long long size;
             if (sscanf(line + CHECKPOINT_SEEN_LEN, "%llu %llu %llu %llu", &dev, &ino, &birth,
                        &size) != 4) {
@@ -415,9 +325,6 @@ static void load(checkpoint *cp)
         }
         cp_entry *e = insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark);
         if (!e) {
-            /* Out of memory partway through. Writing back only the entries
-             * read so far would lose the rest for good, and those files
-             * would be sent again from their start. */
             cp->load_incomplete = true;
             cp->unknown         = true;
             break;
@@ -454,7 +361,6 @@ static void load_ends(checkpoint *cp);
 
 static void parent_dir(char *dir, size_t cap, const char *path);
 
-/* Defines a metric family with no labels and returns its only series. */
 static metric *plain_metric(const char *name, metric_kind kind, const char *help)
 {
     return metrics_series(metrics_define(name, kind, help, nullptr), nullptr);
@@ -523,8 +429,6 @@ checkpoint *checkpoint_open(const char *path)
     return cp;
 }
 
-/* Counts a write that failed with `err`, an errno value, or 0 if memory ran
- * out. */
 static void write_failed(checkpoint *cp, int err)
 {
     metric_inc(cp->m_write_failures[file_error_of(err)]);
@@ -554,10 +458,6 @@ static bool is_copy_name(const char *name)
     return n > 3 && strcmp(name + n - 3, ".gz") == 0;
 }
 
-/* Whether `path` is `recorded` plus a rotation suffix. "0.log" matches
- * "0.log.20260821-120000", but not "0.log2", "10.log" or a ".gz" copy. A
- * compressed copy is a separate file. Without birth times, a copy can have an
- * inode number that the log once had. */
 static bool rotated_from(const char *recorded, const char *path)
 {
     size_t n = strlen(recorded);
@@ -595,7 +495,6 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
     return true;
 }
 
-/* Copies the source's multiline locks onto its entry. */
 static void take_voices(checkpoint *cp, cp_entry *e, const source *src)
 {
     for (int s = 0; s < 2; s++) {
@@ -608,8 +507,6 @@ static void take_voices(checkpoint *cp, cp_entry *e, const source *src)
     }
 }
 
-/* Copies onto the entry whether the source's end record is still to be
- * delivered. Never for a mark, because a mark's file is not read. */
 static void take_end(checkpoint *cp, cp_entry *e, const source *src)
 {
     bool owed = source_owes_end(src) && !e->skip;
@@ -620,11 +517,6 @@ static void take_end(checkpoint *cp, cp_entry *e, const source *src)
     }
 }
 
-/* Gives the entry the source's guard if the entry has none. An entry can
- * exist before its file is read. If the file rotates before that, the entry
- * is updated by checkpoint_update_kept(), not checkpoint_update(). Without
- * this function, such an entry would never get a guard, and its compressed
- * copy could be identified only by name. */
 static void take_guard(checkpoint *cp, cp_entry *e, const source *src)
 {
     if (e->guard_len || !src->guard_len)
@@ -655,10 +547,6 @@ void checkpoint_take_guard(checkpoint *cp, const source *src)
         take_guard(cp, e, src);
 }
 
-/* Records that the entry's file is now at the rotated name `path`, and takes
- * ownership of `path`. The voices, guards and ends files identify entries by
- * path, so they are written again. A rotated file is not the last file of its
- * container instance, so it gets no end record. */
 static void renamed(checkpoint *cp, cp_entry *e, char *path)
 {
     free(e->path);
@@ -701,10 +589,6 @@ bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, in
     if (!e || e->skip || !e->guard_len)
         return false;
     if (size < e->guard_at) {
-        /* The file is shorter than the guard. Either it lost its tail or it
-         * is another file, and only the birth times can tell which. Without
-         * them, a position inside the file is not trusted. A position past
-         * the end is left to initial_offset in watcher.c. */
         if (e->offset == 0 || e->offset > size ||
             checkpoint_birth_confirmed(cp, dev, ino, birth))
             return false;
@@ -734,7 +618,6 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
     cp->dirty = true;
 }
 
-/* Drops the entry's guard. The next write removes it from disk too. */
 static void drop_guard(checkpoint *cp, cp_entry *e)
 {
     if (!e->guard_len)
@@ -743,10 +626,6 @@ static void drop_guard(checkpoint *cp, cp_entry *e)
     cp->guards_dirty = true;
 }
 
-/* Points the entry at the file at `path`. The entry's guard came from the old
- * name and could wrongly disown this file, so it is dropped. The next read
- * takes a new guard (see checkpoint_update). If copying `path` fails, the
- * entry stays as it was. */
 static void point_at(checkpoint *cp, cp_entry *e, const char *path)
 {
     if (e->path && strcmp(e->path, path) == 0)
@@ -765,9 +644,6 @@ void checkpoint_update(checkpoint *cp, const source *src)
     cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
     if (e) {
         learn_identity(cp, e, src->dev, src->birth_ns);
-        /* Store the file's current name. checkpoint_gc() checks the path
-         * with stat, so an old name could get a live entry dropped, or a
-         * dead one kept forever. */
         if (src->path)
             point_at(cp, e, src->path);
     }
@@ -777,12 +653,7 @@ void checkpoint_update(checkpoint *cp, const source *src)
             return;
         cp->dirty = true;
     }
-    /* Appends never change the bytes already in a file, so any guard
-     * identifies the file until the file is cut and written again. */
     if (e->guard_len && e->guard_cuts != src->cuts) {
-        /* The positions on disk still belong to the old content. Keep the
-         * old guard with them until the positions after the cut are written.
-         * That happens soon, because the table is marked urgent. */
         if (!e->prior) {
             e->prior      = true;
             e->prior_at   = e->guard_at;
@@ -796,8 +667,6 @@ void checkpoint_update(checkpoint *cp, const source *src)
     take_guard(cp, e, src);
     take_voices(cp, e, src);
     if (e->skip) {
-        /* The file is read again, so the mark is no longer needed. The
-         * entry becomes a position. */
         e->skip   = false;
         e->until  = 0;
         e->resume = 0;
@@ -815,8 +684,6 @@ void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e || e->seen == size)
         return;
-    /* Mark the table dirty only if the undelivered amount changed. Then a
-     * file delivered to its end, the usual case, causes no write. */
     uint64_t was = undelivered(e);
     e->seen      = size;
     if (!e->skip && undelivered(e) != was)
@@ -832,11 +699,6 @@ void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
         cp->dirty = true;
 }
 
-/* Returns the entry for this file. If there is none, adds one at `offset`
- * (a skip mark if `skip`), marks the table urgent so that it is written soon,
- * and sets *made.
- * Returns nullptr if `path` is null, or if there is no entry and none can
- * be added. */
 static cp_entry *decided(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
                          uint64_t offset, bool skip, bool *made)
 {
@@ -863,11 +725,8 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     if (!e || made)
         return;
     if (e->skip && !owes(e) && strcmp(e->path, path) == 0)
-        return; /* already a mark at this name, so nothing changes */
+        return;
 
-    /* A lookup matches a mark by its name too, so the mark takes the current
-     * name. If copying the name fails, the mark does not match, and the file
-     * is read from its start. That is the safe outcome. */
     point_at(cp, e, path);
     if (!e->skip || owes(e))
         cp->urgent = true;
@@ -889,7 +748,7 @@ void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64
     if (e->guard_at > offset)
         drop_guard(cp, e);
     e->offset  = offset;
-    e->seen    = 0; /* the size from before the file was found shorter */
+    e->seen    = 0;
     cp->dirty  = true;
     cp->urgent = true;
 }
@@ -901,12 +760,8 @@ void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint
     cp_entry *e = decided(cp, dev, ino, birth, path, offset, false, &made);
     if (!e || made)
         return;
-    /* A lookup matches the position by its name, as for a mark, so store the
-     * current name. */
     point_at(cp, e, path);
     if (e->skip) {
-        /* Removing the mark is urgent too. A restart that finds the mark
-         * would start at the file's end and skip everything written since. */
         e->skip    = false;
         e->until   = 0;
         e->resume  = 0;
@@ -925,8 +780,6 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     if (!path)
         return;
     if (owed->until <= owed->from) {
-        /* Nothing to deliver. Store what the stop would become afterwards: a
-         * position at `resume` if set, else a skip mark. */
         if (owed->resume)
             checkpoint_place(cp, dev, ino, birth, owed->resume, path);
         else
@@ -941,14 +794,10 @@ void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     }
     if (!e || made)
         return;
-    /* A new `until` or `resume` changes what happens to the file, so it is
-     * urgent. A new `from` is an ordinary position update. */
     if (!owes(e) || e->until != owed->until || e->resume != owed->resume)
         cp->urgent = true;
     else if (e->offset == owed->from && strcmp(e->path, path) == 0)
         return;
-    /* A lookup matches the stop by its name, as for a mark, so store the
-     * current name. */
     point_at(cp, e, path);
     e->skip   = true;
     e->offset = owed->from;
@@ -963,10 +812,6 @@ bool checkpoint_urgent(const checkpoint *cp)
     return cp->urgent;
 }
 
-/* Whether the file at `candidate` is the entry's file. It must have the same
- * inode and birth time. If the device number differs, both birth times must
- * be known and equal. On a match, sets *dev and *birth to the file's
- * values. */
 static bool is_entrys(const cp_entry *e, const char *candidate, dev_t *dev, uint64_t *birth)
 {
     struct stat st;
@@ -980,14 +825,6 @@ static bool is_entrys(const cp_entry *e, const char *candidate, dev_t *dev, uint
     return true;
 }
 
-/* Finds the entry's inode after the entry's path no longer points at it.
- * Looks in the same directory for the recorded name plus a rotation suffix,
- * but never at a compressed copy, which is a separate file. Also checks the
- * reverse case: an entry at a rotated name whose file is back at the old
- * name, because a power cut undid the rename but not the positions. Returns
- * the new path, or nullptr if no file there has the inode. Sets *unknown if
- * the directory exists but could not be read. Sets *dev and *birth to the
- * found file's values. */
 static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint64_t *birth)
 {
     *unknown          = false;
@@ -1021,13 +858,10 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
         if (is_entrys(e, candidate, dev, birth))
             found = strdup(candidate);
     }
-    /* The read stopped partway, so the file may be in the unread part. */
     if (!found && d.error && d.error != ENOENT)
         *unknown = true;
     dirread_close(&d);
 
-    /* The reverse case: "0.log.20261212-000000" back at "0.log". Never for a
-     * compressed copy. */
     const char *dot = strstr(base, ".log.");
     if (!found && dot && !is_copy_name(base)) {
         char candidate[PATH_MAX];
@@ -1044,8 +878,6 @@ static char *rotated_name_of(const cp_entry *e, bool *unknown, dev_t *dev, uint6
     return found;
 }
 
-/* Whether the tree can be read and is not empty. The real pod log tree is
- * never empty, because it always holds the agent's own pod. */
 static bool tree_is_there(const char *root)
 {
     dirread d;
@@ -1070,28 +902,21 @@ const char *checkpoint_dir(const checkpoint *cp)
     return cp->dir;
 }
 
-/* Whether the entry had something to deliver. True for a position and for a
- * stop with bytes left, false for a mark. */
 static bool was_owed(const cp_entry *e)
 {
     return !e->skip || owes(e);
 }
 
-/* State for decoding a candidate copy. It collects the guard bytes, which end
- * at guard_at, and the start of the line the guard ends in. That is where a
- * CRI line has its timestamp. */
 typedef struct {
     const cp_entry *e;
     uint64_t        at;
-    uint64_t        need; /* decode up to this offset */
+    uint64_t        need;
     unsigned char   guard[256];
     unsigned char   head[40];
     uint8_t         head_len;
-    bool            head_full; /* the line continues past `head` */
+    bool            head_full;
 } copy_look;
 
-/* Keeps the start of the line that holds the guard's last byte. If that byte
- * is a newline, it ends that line and starts no new one. */
 static void look_at_heads(copy_look *l, const unsigned char *p, uint64_t start, uint64_t end)
 {
     uint64_t stop = end < l->e->guard_at ? end : l->e->guard_at;
@@ -1134,15 +959,8 @@ static bool look_at(void *ud, const unsigned char *p, size_t n)
     return l->at < l->need;
 }
 
-/* How far a line's timestamp may be after the guard's time, or before the
- * file's birth time, and still belong to the file. The slack is needed
- * because runtimes stamp a line before they write it, and file times use a
- * coarser clock. */
 static constexpr uint64_t GUARD_BY_SLACK_NS = 1000000000ull;
 
-/* Whether the candidate's line at the guard has a timestamp after the guard
- * was taken, which means a later rotation, or before the file was created,
- * which means an earlier one. */
 static bool written_apart_from_guard(const copy_look *l)
 {
     if (!l->head_len)
@@ -1155,10 +973,6 @@ static bool written_apart_from_guard(const copy_look *l)
            (l->e->birth && t + GUARD_BY_SLACK_NS < l->e->birth);
 }
 
-/* Reads the decoded length of the gzip file at `fd` from its trailer, and
- * fills *st. The trailer is the last member's, and the kubelet writes only
- * one member. Returns false if fstat or the read fails, or if the file is not
- * a regular file of at least 18 bytes. */
 static bool copy_length(int fd, struct stat *st, uint64_t *len)
 {
     unsigned char tail[4];
@@ -1170,22 +984,8 @@ static bool copy_length(int fd, struct stat *st, uint64_t *len)
     return true;
 }
 
-/* Result of is_copy_of(): the gzip file is not the entry's copy, it is the
- * copy and has something left to deliver, or it is the copy and was read to
- * its end. */
 typedef enum { COPY_NOT, COPY_MORE, COPY_READ } copy_is;
 
-/* Checks whether the gzip file at `path` is the copy of `e`'s file. It is if
- * it holds the guard's bytes and is no shorter than the position. If the
- * entry has no guard, it is only if `exact` is set, which means `path` is the
- * copy of `e`'s rotated name. The gzip trailer gives the length, so only a
- * copy that is long enough is decoded, and only up to the guard.
- *
- * Two files can share 32 bytes at the same offset. So a copy that is not
- * `exact` is also rejected if the guard's line was written after the guard
- * was taken, or before the file was created. Taking a later rotation would
- * skip its start. Taking an earlier one would read it again from the
- * position. */
 static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
 {
     if (e->guard_len == 0 && !exact)
@@ -1211,17 +1011,11 @@ static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struc
     return !is ? COPY_NOT : len > past || owes(e) ? COPY_MORE : COPY_READ;
 }
 
-/* Result of follow() for an entry whose file is gone: no copy was used, the
- * entry moved to the copy, or the copy's mark took over the entry's state and
- * the caller drops the entry. */
 typedef enum { FOLLOW_NOT, FOLLOW_MOVED, FOLLOW_GIVEN } followed;
 
 static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
                        bool read);
 
-/* Whether another entry has the plain name of `copy`, which is `copy`
- * without ".gz". The copy then belongs to that entry, even if it shares
- * bytes with `e`'s file. */
 static bool copy_named_by_another(const checkpoint *cp, const cp_entry *e, const char *copy)
 {
     size_t len = strlen(copy) - 3;
@@ -1233,8 +1027,6 @@ static bool copy_named_by_another(const checkpoint *cp, const cp_entry *e, const
     return false;
 }
 
-/* The compressed copy of an entry's file: its path, its stat, and whether the
- * entry read all of it. */
 typedef struct {
     char        path[PATH_MAX];
     struct stat st;
@@ -1247,8 +1039,6 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
     const char *slash = strrchr(e->path, '/');
     if (!slash || slash == e->path)
         return false;
-    /* A mark needs nothing from its file, so it needs nothing from the copy
-     * either. */
     bool mark = !was_owed(e);
     const char *name = slash + 1;
     const char *dot  = strstr(name, ".log.");
@@ -1265,8 +1055,6 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
 
     char *found = c->path;
     found[0]    = '\0';
-    /* For an entry at a rotated name, only "<that name>.gz" is checked,
-     * because the time stamp in the name is unique. */
     if (dot) {
         if (snprintf(found, sizeof(c->path), "%s.gz", e->path) >= (int)sizeof(c->path))
             return false;
@@ -1281,14 +1069,8 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
         }
         found[0] = '\0';
     }
-    /* A mark at the log's own name is dropped with its file. Its copy is
-     * left to the next start that finds it, which applies the rules active
-     * then. */
     if (mark)
         return false;
-    /* The file rotated and was then removed. Take the copy that holds its
-     * guard bytes. Prefer a copy that ends exactly at the position over a
-     * longer one. */
     dirread d;
     if (!dirread_open(&d, dir))
         return false;
@@ -1317,8 +1099,6 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
     return best != COPY_NOT;
 }
 
-/* Moves the entry of a removed file to its compressed copy. See
- * checkpoint_gc(). */
 static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
 {
     its_copy c;
@@ -1348,7 +1128,6 @@ bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
     return how == FOLLOW_GIVEN;
 }
 
-/* Turns the entry into a plain skip mark. */
 static void made_a_mark(checkpoint *cp, cp_entry *e)
 {
     cp->voices_dirty |= has_voice(e);
@@ -1365,20 +1144,12 @@ static void made_a_mark(checkpoint *cp, cp_entry *e)
     e->prior_len = 0;
 }
 
-/* Moves the entry to the copy at `found`. The entry stays as it is if the
- * copy holds more to deliver. If `read` is set, because the file was read to
- * its end or was not wanted, the entry becomes a mark, so that no later start
- * reads the copy. */
 static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
                        bool read)
 {
     uint64_t  birth = path_birth_ns(found);
     cp_entry *there = find(cp, st->st_dev, st->st_ino, birth);
     if (there && there != e) {
-        /* Another entry already has the copy and keeps it. The exception is
-         * a mark on the copy while this entry has something to deliver,
-         * which is in the copy. Then the mark takes this entry's state, and
-         * the caller drops this entry. */
         if (read || !there->skip || owes(there))
             return FOLLOW_NOT;
         log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
@@ -1418,8 +1189,6 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
     e->ino   = st->st_ino;
     e->birth = birth;
     cp->dirty = true;
-    /* Write the voices, guards and ends files again. A copy gets no end
-     * record. */
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
     cp->ends_dirty |= e->end_owed;
@@ -1429,19 +1198,12 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
     return FOLLOW_MOVED;
 }
 
-/* Reads the restart count at the start of a kubelet log name into *instance.
- * The name must be "<N>.log", "<N>.log.<stamp>" or "<N>.log.<stamp>.gz".
- * Returns false for any other name. */
 static bool instance_of(const char *name, uint64_t *instance)
 {
     const char *rest = source_log_instance(name, instance);
     return rest && (*rest == '\0' || *rest == '.');
 }
 
-/* Whether the plain file of the copy at `path`, which is the name without
- * ".gz", still exists. The kubelet writes the copy before it removes the
- * file. Until then, the file's own entry covers the copy. If the file has no
- * entry, the agent reads it as a rotated file. */
 static bool plain_file_there(const char *path)
 {
     size_t len = strlen(path);
@@ -1453,10 +1215,6 @@ static bool plain_file_there(const char *path)
     return access(plain, F_OK) == 0;
 }
 
-/* Adds an entry at byte 0 for each copy the container wrote after `path`,
- * which is a copy with something left to deliver. A copy is added if it has a
- * later time stamp or restart count, has no entry yet, and its plain file is
- * gone. */
 static void owe_copies_after(checkpoint *cp, const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -1501,7 +1259,6 @@ static void owe_copies_after(checkpoint *cp, const char *path)
 
 void checkpoint_owe_later_copies(checkpoint *cp)
 {
-    /* Entries added by this loop do not need to be checked themselves. */
     uint32_t count = cp->count;
     for (uint32_t i = 0; i < count; i++) {
         const cp_entry *e = &cp->entries[i];
@@ -1516,7 +1273,6 @@ void checkpoint_owe_later_copies(checkpoint *cp)
         close(fd);
         if (!owing)
             continue;
-        /* Copy the path, because adding an entry below can move the table. */
         char *path = strdup(e->path);
         if (path)
             owe_copies_after(cp, path);
@@ -1530,16 +1286,11 @@ void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
     size_t len = strlen(path);
     if (!is_copy_name(path) || len >= PATH_MAX || find(cp, dev, ino, birth))
         return;
-    /* The plain file is still there. Its entry moves to the copy when the
-     * file is removed. */
     if (plain_file_there(path))
         return;
     char plain[PATH_MAX];
     memcpy(plain, path, len - 3);
     plain[len - 3] = '\0';
-    /* If an entry still has the plain file's name, the file was compressed
-     * and removed after this start's collection. Move the entry to the copy,
-     * as that collection would have done. */
     for (uint32_t i = 0; i < cp->count; i++) {
         if (strcmp(cp->entries[i].path, plain) != 0)
             continue;
@@ -1576,8 +1327,6 @@ void checkpoint_gc(checkpoint *cp, const char *root)
     }
     cp->gc_held = false;
 
-    /* Only the first collection counts losses left by the previous run. The
-     * reader in watcher.c counts this run's losses. */
     bool     first   = !cp->collected;
     cp->collected    = true;
     uint32_t removed = 0, moved = 0;
@@ -1586,40 +1335,23 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         bool        renumbered = false;
         int         found      = stat(cp->entries[i].path, &st);
         if (found != 0 && errno != ENOENT && errno != ENOTDIR) {
-            /* stat failed for another reason, such as permissions or no
-             * free descriptors. Keep the position. */
             i++;
             continue;
         }
         if (found == 0 && st.st_ino == cp->entries[i].ino) {
-            /* Same inode and name. It is the same file unless the inode
-             * number was reused, which the birth time shows. If the device
-             * number changed, both birth times must be known. */
             uint64_t birth = path_birth_ns(cp->entries[i].path);
             bool     same  = st.st_dev == cp->entries[i].dev
                                  ? same_birth(cp->entries[i].birth, birth)
                                  : cp->entries[i].birth != 0 && cp->entries[i].birth == birth;
             if (same) {
-                /* Keep the entry. Without a recorded birth time, this may
-                 * be a later file. Storing the file's birth time here would
-                 * make checkpoint_birth_confirmed() true either way, so the
-                 * watcher stores it after it has decided. */
                 if (cp->entries[i].birth != 0)
                     learn_identity(cp, &cp->entries[i], st.st_dev, birth);
                 i++;
                 continue;
             }
-            /* The device number changed and a birth time is unknown, so the
-             * file cannot be identified. It is read from byte 0 as another
-             * file, and the entry's bytes are not counted as lost. */
             renumbered = st.st_dev != cp->entries[i].dev &&
                          (cp->entries[i].birth == 0 || birth == 0);
         }
-        /* The path now points at another file or at nothing. If the inode
-         * still exists under a rotated name, the entry moves there. A
-         * position moves so that a restart can read the rest of the file. A
-         * mark moves because a rotated file without an entry is read from
-         * byte 0. */
         bool     unknown;
         dev_t    dev   = 0;
         uint64_t birth = 0;
@@ -1636,10 +1368,6 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        /* The file is gone by every name, but the watcher still holds it,
-         * because it is open or has lines no sink has confirmed. Its reader
-         * keeps the entry. The check matches the birth time too, because a
-         * freed inode number soon goes to the next new file. */
         if (cp->held && cp->held(cp->held_ud, cp->entries[i].dev, cp->entries[i].ino,
                                  cp->entries[i].birth)) {
             i++;
@@ -1651,8 +1379,6 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        /* The file is gone for good. The bytes it held past the position are
-         * lost, unless a copy's entry took them over. */
         uint64_t lost =
             first && !renumbered && how == FOLLOW_NOT ? undelivered(&cp->entries[i]) : 0;
         if (lost) {
@@ -1678,8 +1404,6 @@ void checkpoint_gc(checkpoint *cp, const char *root)
     }
 }
 
-/* Writes the directory of `path` to `dir`: "." for a bare name, and "/" for
- * a name directly under the root. */
 static void parent_dir(char *dir, size_t cap, const char *path)
 {
     str_copy(dir, cap, path);
@@ -1739,9 +1463,6 @@ int checkpoint_lock_try(int fd)
     return -1;
 }
 
-/* Without an fsync of the directory, a rename is not durable. A power cut
- * could bring back the previous positions, and lines would be sent again.
- * Avoiding that is worth one fsync per interval. */
 int checkpoint_fsync_parent(const char *path)
 {
     char dir[PATH_MAX];
@@ -1764,10 +1485,6 @@ int checkpoint_fsync_parent(const char *path)
     return rc;
 }
 
-/* Writes the file `<path><suffix>`: the `magic` line, then one line per entry
- * from `line`. Older versions ignore the file. A failure is counted, logged
- * with `costs` as its consequence, and retried at the next flush. Returns
- * true on success. */
 static bool write_beside(checkpoint *cp, const char *suffix, const char *magic,
                          bool (*line)(FILE *f, const cp_entry *e), const char *costs)
 {
@@ -1816,10 +1533,6 @@ static bool voice_line(FILE *f, const cp_entry *e)
                    (unsigned long long)e->voice_at[1]) >= 0;
 }
 
-/* Writes the multiline locks to `<path>.voices`. They are written when they
- * change, and before the positions. A restart restores a lock only if it was
- * taken before the resume point. If the positions were written ahead of the
- * locks, a restart could resume past a lock that is never restored. */
 static bool write_voices(checkpoint *cp)
 {
     return write_beside(cp, ".voices", CHECKPOINT_VOICES_MAGIC, voice_line,
@@ -1833,10 +1546,6 @@ static bool end_line(FILE *f, const cp_entry *e)
                    (unsigned long long)e->birth) >= 0;
 }
 
-/* Writes the files whose end record is not yet delivered to `<path>.ends`.
- * The list is written when it changes, and before the positions. A restart
- * does not reopen a file whose position is at its end, so without this list
- * the file's end record would never be made. */
 static bool write_ends(checkpoint *cp)
 {
     char head[sizeof(CHECKPOINT_ENDS_MAGIC) + 40];
@@ -1849,8 +1558,6 @@ static bool write_ends(checkpoint *cp)
                         "a restart may not say how a container that ended meanwhile did");
 }
 
-/* Writes a guard line with the file's name, so that the load applies it only
- * to that entry. */
 static bool guard_line(FILE *f, const cp_entry *e)
 {
     return !e->guard_len || !e->path ||
@@ -1861,8 +1568,6 @@ static bool guard_line(FILE *f, const cp_entry *e)
                    e->path) >= 0;
 }
 
-/* Writes the guard that matches the positions on disk. Until the positions
- * after a cut are written, that is the guard from before the cut. */
 static bool guard_line_on_disk(FILE *f, const cp_entry *e)
 {
     if (!e->prior)
@@ -1875,13 +1580,6 @@ static bool guard_line_on_disk(FILE *f, const cp_entry *e)
     return guard_line(f, &was);
 }
 
-/* Writes the guards to `<path>.guards`, before the positions. The guard of a
- * removed entry must be gone from disk before a position is written for the
- * next file with the same inode number. After a cut, the order is reversed.
- * The old guard stays with the old positions (`on_disk`), and the new guard
- * is written after the new positions. Otherwise a restart in between would
- * resume the new content at the old position. If the guards cannot be
- * written, checkpoint_flush removes the file. */
 static bool write_guards(checkpoint *cp, bool on_disk)
 {
     return write_beside(cp, ".guards", CHECKPOINT_GUARDS_MAGIC,
@@ -1892,7 +1590,6 @@ static bool write_guards(checkpoint *cp, bool on_disk)
 
 static bool drop_guards_file(checkpoint *cp);
 
-/* Writes the guards from after a cut, once their positions are on disk. */
 static bool settle_priors(checkpoint *cp)
 {
     bool any = false;
@@ -1906,15 +1603,10 @@ static bool settle_priors(checkpoint *cp)
         cp->guards_dirty = false;
         return true;
     }
-    /* Both failed, so guards from before the cut are on disk next to
-     * positions from after it. No entry has a prior guard now, so the next
-     * write writes the current guards. */
     cp->guards_dirty = true;
     return false;
 }
 
-/* Reads the guards file and sets each entry's guard. A missing file or a bad
- * line leaves the entry without a guard. */
 static void load_guards(checkpoint *cp)
 {
     buf path = BUF_INIT;
@@ -1932,7 +1624,6 @@ static void load_guards(checkpoint *cp)
         buf_free(&path);
         return;
     }
-    /* The file's mtime is the time of each guard whose line has none. */
     struct stat written;
     uint64_t    by = fstat(fileno(f), &written) == 0
                          ? (uint64_t)written.st_mtim.tv_sec * 1000000000ull +
@@ -1961,14 +1652,11 @@ static void load_guards(checkpoint *cp)
         while (end && (line[end - 1] == '\n' || line[end - 1] == '\r'))
             line[--end] = '\0';
         cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
-        /* Apply the line only to the entry with the same name. A line may be
-         * left over from another file. */
         if (!e || !e->path || strcmp(e->path, line + name) != 0)
             continue;
         e->guard_at   = at;
         e->guard_len  = (uint8_t)len;
         e->guard_hash = hash;
-        /* This run has seen no cut yet. */
         e->guard_cuts = 0;
         e->guard_by   = taken;
     }
@@ -1980,10 +1668,6 @@ static void load_guards(checkpoint *cp)
     buf_free(&path);
 }
 
-/* Reads the voices file and sets each entry's multiline locks. A missing file
- * or line leaves the entry without locks. A file that cannot be read is
- * counted as a failure. Without locks, multiline auto detects them again from
- * where each file resumes. */
 static void load_voices(checkpoint *cp)
 {
     buf path = BUF_INIT;
@@ -2027,8 +1711,6 @@ static void load_voices(checkpoint *cp)
     buf_free(&path);
 }
 
-/* Reads the ends file and marks the entries that still have an end record to
- * deliver. A mark never has one. */
 static void load_ends(checkpoint *cp)
 {
     buf path = BUF_INIT;
@@ -2069,9 +1751,6 @@ static void load_ends(checkpoint *cp)
     buf_free(&path);
 }
 
-/* Removes the guards file after it could not be written, because a stale
- * guard could disown the next file that gets a removed entry's inode number.
- * Returns false if the file is still there. */
 static bool drop_guards_file(checkpoint *cp)
 {
     buf path = BUF_INIT;
@@ -2107,14 +1786,11 @@ int checkpoint_flush(checkpoint *cp)
     uint64_t ended = now_mono_ms();
     metric_add(cp->m_write_ms, ended > began ? ended - began : 0);
     bool behind = has_unwritten(cp);
-    /* A failed step that is not retried leaves nothing marked as unwritten,
-     * but the write was still not complete. */
     if (rc == 0 && !behind)
         metric_inc(cp->m_writes);
     if (!behind) {
         cp->unwritten = false;
     } else if (!cp->unwritten) {
-        /* Count the time from when this flush began. */
         cp->unwritten          = true;
         cp->unwritten_since_ms = began;
     }
@@ -2130,24 +1806,17 @@ void checkpoint_sample_gauges(checkpoint *cp)
                                 : 0);
 }
 
-/* Writes the parts that changed. Returns 0 if all of them are on disk. */
 static int flush_changes(checkpoint *cp)
 {
-    /* The load was incomplete, so a write would discard the entries that
-     * were not loaded. Count this as a failed write. The load logged why. */
     if (cp->load_incomplete) {
         metric_inc(cp->m_write_failures[WRITE_FAILED_UNREAD]);
         return -1;
     }
 
-    /* Do not write positions past a lock that is not on disk yet (see
-     * write_voices). */
     if (cp->voices_dirty && write_voices(cp))
         cp->voices_dirty = false;
     else if (cp->voices_dirty)
-        return -1; /* counted and logged by write_beside */
-    /* Do not write a position at a file's end before the file's end record
-     * is on disk (see write_ends). */
+        return -1;
     if (cp->ends_dirty && write_ends(cp))
         cp->ends_dirty = false;
     else if (cp->ends_dirty)
@@ -2155,7 +1824,7 @@ static int flush_changes(checkpoint *cp)
     if (cp->guards_dirty && write_guards(cp, true))
         cp->guards_dirty = false;
     else if (cp->guards_dirty && !drop_guards_file(cp))
-        return -1; /* a stale guard must not stay on disk with new positions */
+        return -1;
     if (!cp->dirty)
         return settle_priors(cp) && !cp->guards_dirty ? 0 : -1;
 
@@ -2177,7 +1846,7 @@ static int flush_changes(checkpoint *cp)
     }
 
     int rc  = 0;
-    int why = 0; /* the errno of the step that failed */
+    int why = 0;
     if (fprintf(f, "%s %s\n", CHECKPOINT_MAGIC, CHECKPOINT_COPIES) < 0) {
         why = errno;
         rc  = -1;
@@ -2207,9 +1876,8 @@ static int flush_changes(checkpoint *cp)
         }
     }
 
-    /* fflush first, so that the data reaches the kernel before fsync. */
     if (rc == 0 && (fflush(f) != 0 || fsync(fileno(f)) != 0)) {
-        why = errno; /* a full disk fails here, not at fopen */
+        why = errno;
         rc  = -1;
     }
     if (fclose(f) != 0) {
@@ -2228,8 +1896,6 @@ static int flush_changes(checkpoint *cp)
     if (rc == 0 && (rc = checkpoint_fsync_parent(cp->path)) != 0)
         why = errno;
     if (rc != 0) {
-        /* Count the failure, not only log it, because its cost shows only at
-         * the next restart. */
         write_failed(cp, why);
         unlink(tmp_path.p);
     } else {

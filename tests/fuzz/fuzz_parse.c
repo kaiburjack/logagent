@@ -1,11 +1,3 @@
-/* JSON lifting: the layer that decides a line is an object, then goes looking
- * in it for a timestamp, a severity, a message and some fields.
- *
- * More than json.c is under test here. This is where a JSON string becomes a
- * bounded field value, where a number becomes a timestamp in whichever unit it
- * turns out to be, and where max_fields and max_field_bytes are enforced --
- * every one of which is a length calculation over attacker-supplied bytes.
- */
 #include "fuzz.h"
 #include "parse.h"
 

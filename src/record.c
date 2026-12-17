@@ -25,22 +25,6 @@ const size_t WORKLOAD_KEY_LENS[WL_COUNT] = { sizeof("app") - 1, sizeof("instance
 static uint64_t g_live_bytes;
 static uint64_t g_live_count;
 
-/* With musl (the shipped image), released records' blocks are kept for the
- * next records instead of freed. Records are released in waves (a sink's
- * completed push drops a whole batch), and musl unmaps a group of slots once
- * all are free, so each wave would return its pages and the next lines would
- * fault them in again. glibc's bins already reuse such chunks, so under glibc
- * the cache is off.
- *
- * Two bounds. Kept plus live blocks stay under the most held in this
- * checkpoint interval or the last, so nothing is kept after two idle
- * intervals. Kept blocks alone stay under CACHE_KEEP, about one wave on a
- * busy node: that cuts page faults from 186/s to 36/s and CPU by a quarter
- * for 6% more peak memory; more saves little (tools/perf/drills/abprod.sh). */
-
-/* Kept sizes are musl's size classes, so a kept block is the slot malloc
- * would give anyway. Classes are in units of 16 bytes including a 4-byte
- * header; these are the ones up to 4 KB. */
 static const uint16_t CLASS_UNITS[] = {
     1,  2,  3,  4,  5,  6,  7,  8,  9,   10,  12,  15,  18,  20,
     25, 31, 36, 42, 50, 63, 72, 84, 102, 127, 146, 170, 204, 255
@@ -50,15 +34,15 @@ static constexpr size_t   CACHE_MAX     = 16u * 255u - 4u;
 static constexpr uint64_t CACHE_KEEP    = 256u * 1024u;
 
 typedef struct {
-    void    *head; /* each block's first bytes hold the next one */
+    void    *head;
     uint32_t count;
 } cache_class;
 
 static cache_class g_cache[CACHE_CLASSES];
-static uint64_t    g_cached;  /* the bytes of the blocks kept */
-static uint64_t    g_held;    /* the bytes of the blocks live records hold */
-static uint64_t    g_most[2]; /* the most held, this interval and the last */
-static size_t      g_drop_at; /* where the next search for a block to let go starts */
+static uint64_t    g_cached;
+static uint64_t    g_held;
+static uint64_t    g_most[2];
+static size_t      g_drop_at;
 #if defined(__GLIBC__)
 static bool g_cache_on = false;
 #else
@@ -70,7 +54,6 @@ static size_t class_size(size_t cls)
     return 16u * CLASS_UNITS[cls] - 4u;
 }
 
-/* The class of an n-byte block (n <= CACHE_MAX), computed as musl does. */
 static size_t class_of(size_t n)
 {
     size_t units = (n + 3) >> 4;
@@ -85,7 +68,6 @@ static size_t class_of(size_t n)
     return cls;
 }
 
-/* What may be kept on top of what live records hold now. */
 static uint64_t cache_room(void)
 {
     uint64_t most = g_most[0] > g_most[1] ? g_most[0] : g_most[1];
@@ -93,7 +75,6 @@ static uint64_t cache_room(void)
     return room < CACHE_KEEP ? room : CACHE_KEEP;
 }
 
-/* Pops one block of a class, which must have one. */
 static void *class_pop(size_t cls)
 {
     cache_class *c = &g_cache[cls];
@@ -107,7 +88,6 @@ static void *class_pop(size_t cls)
     return p;
 }
 
-/* Frees kept blocks, round-robin over classes, until the cache fits `room`. */
 static void cache_fit(uint64_t room)
 {
     for (size_t tried = 0; g_cached > room && tried < CACHE_CLASSES;) {
@@ -122,8 +102,6 @@ static void cache_fit(uint64_t room)
     }
 }
 
-/* A block for an n-byte record: a kept one of its class if any, else a new
- * one of the class's size, so it can be kept later. */
 static void *block_take(size_t n)
 {
     bool   kept = g_cache_on && n <= CACHE_MAX;
@@ -135,7 +113,6 @@ static void *block_take(size_t n)
     g_held += size;
     if (g_held > g_most[0])
         g_most[0] = g_held;
-    /* More is held now, so the cache may exceed its room. */
     cache_fit(cache_room());
     return p;
 }
@@ -156,7 +133,6 @@ static void block_give(void *p, size_t n)
     c->count++;
     g_cached += size;
 #if defined(RECORD_ASAN)
-    /* Use after release then trips the sanitizer as freed memory would. */
     ASAN_POISON_MEMORY_REGION(p, size);
 #endif
 }
@@ -184,8 +160,6 @@ bool record_cache_use(bool on)
     return true;
 }
 
-/* Each field: two lengths, then the two strings. Accessed with memcpy, so the
- * blob needs no alignment. */
 static constexpr size_t FIELD_HEADER = 2 * sizeof(uint32_t);
 
 size_t record_footprint(const record *r)
@@ -267,7 +241,6 @@ void record_release(record *r)
     if (!r || --r->refs > 0)
         return;
 
-    /* The last reference acknowledges the record, however it ended. */
     record_drop(r, true);
 }
 
@@ -276,8 +249,6 @@ void record_abandon(record *r)
     if (!r || --r->refs > 0)
         return;
 
-    /* Not acknowledged: acknowledging would checkpoint as delivered bytes that
-     * reached no destination. A restart reads them again instead. */
     record_drop(r, false);
 }
 
@@ -315,8 +286,6 @@ uint64_t record_live_count(void)
     return g_live_count;
 }
 
-/* ------------------------------------------------------------- severity -- */
-
 const char *log_severity_name(log_severity s)
 {
     switch (s) {
@@ -332,9 +301,6 @@ const char *log_severity_name(log_severity s)
     return "DEFAULT";
 }
 
-/* Whether the len bytes at s spell `want` (len bytes of lower-case letters)
- * in any case. Setting bit 5 folds a letter to lower case and turns no other
- * byte into one. */
 static bool ieq(const char *s, size_t len, const char *want)
 {
     for (size_t i = 0; i < len; i++)
@@ -345,35 +311,30 @@ static bool ieq(const char *s, size_t len, const char *want)
 
 bool log_severity_parse(const char *s, size_t len, log_severity *out)
 {
-    /* Grouped by first letter for SEV_BY_FIRST, as every record's severity
-     * passes through here. Order within a group does not matter. */
     static const struct {
-        const char  *name; /* must be lower case */
+        const char  *name;
         uint8_t      len;
         log_severity sev;
     } NAMES[] = {
-        /* a */ { "alert", 5, LOG_SEV_FATAL },
-        /* c */ { "critical", 8, LOG_SEV_FATAL },     { "crit", 4, LOG_SEV_FATAL },
-        /* d */ { "debug", 5, LOG_SEV_DEBUG },        { "dbg", 3, LOG_SEV_DEBUG },
-        /* e */ { "error", 5, LOG_SEV_ERROR },        { "err", 3, LOG_SEV_ERROR },
+        { "alert", 5, LOG_SEV_FATAL },
+        { "critical", 8, LOG_SEV_FATAL },     { "crit", 4, LOG_SEV_FATAL },
+        { "debug", 5, LOG_SEV_DEBUG },        { "dbg", 3, LOG_SEV_DEBUG },
+        { "error", 5, LOG_SEV_ERROR },        { "err", 3, LOG_SEV_ERROR },
                 { "eror", 4, LOG_SEV_ERROR },         { "emerg", 5, LOG_SEV_FATAL },
                 { "emergency", 9, LOG_SEV_FATAL },
-        /* f */ { "fatal", 5, LOG_SEV_FATAL },        { "fine", 4, LOG_SEV_DEBUG },
+        { "fatal", 5, LOG_SEV_FATAL },        { "fine", 4, LOG_SEV_DEBUG },
                 { "finest", 6, LOG_SEV_TRACE },
-        /* i */ { "info", 4, LOG_SEV_INFO },          { "information", 11, LOG_SEV_INFO },
+        { "info", 4, LOG_SEV_INFO },          { "information", 11, LOG_SEV_INFO },
                 { "informational", 13, LOG_SEV_INFO },
-        /* l */ { "log", 3, LOG_SEV_INFO },
-        /* n */ { "notice", 6, LOG_SEV_NOTICE },
-        /* p */ { "panic", 5, LOG_SEV_FATAL },
-        /* s */ { "severe", 6, LOG_SEV_ERROR },
-        /* t */ { "trace", 5, LOG_SEV_TRACE },
-        /* v */ { "verbose", 7, LOG_SEV_TRACE },
-        /* w */ { "warn", 4, LOG_SEV_WARN },          { "warning", 7, LOG_SEV_WARN },
+        { "log", 3, LOG_SEV_INFO },
+        { "notice", 6, LOG_SEV_NOTICE },
+        { "panic", 5, LOG_SEV_FATAL },
+        { "severe", 6, LOG_SEV_ERROR },
+        { "trace", 5, LOG_SEV_TRACE },
+        { "verbose", 7, LOG_SEV_TRACE },
+        { "warn", 4, LOG_SEV_WARN },          { "warning", 7, LOG_SEV_WARN },
     };
 
-    /* First letter -> its run in NAMES. Only lower case is filled, since the
-     * letter is folded first; any other byte gets an empty run. The unit test
-     * test_severity_vocabulary (test_source.c) parses every word in NAMES. */
     static const struct {
         uint8_t at, n;
     } SEV_BY_FIRST[256] = {
@@ -392,7 +353,6 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     if (!len)
         return false;
 
-    /* Folding the first byte narrows 24 candidates to at most five. */
     unsigned char c0 = (unsigned char)(*s | 0x20);
     for (size_t i = SEV_BY_FIRST[c0].at, e = i + SEV_BY_FIRST[c0].n; i < e; i++) {
         if (NAMES[i].len == len && ieq(s, len, NAMES[i].name)) {
@@ -401,8 +361,6 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         }
     }
 
-    /* slog spells fine-grained levels DEBUG+3 and DEBUG-1: the word is the
-     * level, the suffix relative verbosity. */
     for (size_t i = 1; i < len; i++) {
         if (s[i] != '+' && s[i] != '-')
             continue;
@@ -415,8 +373,6 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         break;
     }
 
-    /* Numeric levels, three conventions that do not overlap: syslog's 0-7
-     * (0 most severe), bunyan/pino's 10-60, Cloud Logging's hundreds. */
     uint64_t n = 0;
     for (size_t i = 0; i < len; i++) {
         if (s[i] < '0' || s[i] > '9')
@@ -442,7 +398,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         *out = BUNYAN[n / 10];
         return true;
     }
-    if (n >= 600) /* CRITICAL, ALERT and EMERGENCY are all fatal here */
+    if (n >= 600)
         *out = LOG_SEV_FATAL;
     else if (n >= 500)
         *out = LOG_SEV_ERROR;

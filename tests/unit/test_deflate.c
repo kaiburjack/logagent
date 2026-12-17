@@ -1,12 +1,3 @@
-/* gzip, checked against a decoder written from the RFC rather than from the
- * encoder.
- *
- * A compressor is the kind of code that is either exactly right or quietly
- * wrong: a stream with one bit out of place still looks like a stream, and the
- * first thing that notices is a receiver rejecting a whole batch. So every
- * case here does the same thing -- compress, inflate with the reference,
- * compare against the original -- and the interesting part is the inputs.
- */
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,15 +5,8 @@
 #include "suites.h"
 #include "test.h"
 
-/* Compresses, inflates with the independent decoder, and checks the bytes came
- * back. Returns the compressed size so a caller can say something about it. */
-/* One context for the suite: the point of it being a handle is that it is not
- * rebuilt per call, and reusing it here is also what proves calls really are
- * independent -- every case below round-trips through the same tables. */
 static gzip_ctx *g_ctx;
 
-/* Compresses all of `in` into `out` as one member, fed to the stream at once.
- * Returns 0, or -1 on failure. */
 static int gzip_whole(buf *out, const char *in, size_t n)
 {
     if (gzip_stream_begin(g_ctx, out, n) != 0 || gzip_stream_feed(g_ctx, out, in, n) != 0)
@@ -70,12 +54,8 @@ static size_t round_trip(const char *in, size_t n, int line)
 
 static void test_short_inputs(void)
 {
-    /* Nothing at all still has to be a valid member: an empty request body is
-     * a thing a receiver can be sent. */
     round_trip("", 0, __LINE__);
 
-    /* Shorter than the shortest match, so nothing can be anything but a
-     * literal -- which is the branch that skips the match finder entirely. */
     round_trip("a", 1, __LINE__);
     round_trip("ab", 2, __LINE__);
     round_trip("abc", 3, __LINE__);
@@ -84,15 +64,11 @@ static void test_short_inputs(void)
 
 static void test_every_byte_value(void)
 {
-    /* All 256 values, which is what reaches the nine-bit half of the fixed
-     * alphabet -- everything above 143 -- and the only case where the output
-     * can be larger than the input. */
     char all[256];
     for (int i = 0; i < 256; i++)
         all[i] = (char)i;
     round_trip(all, sizeof(all), __LINE__);
 
-    /* And the same values repeated, so they are matched rather than emitted. */
     char rep[4096];
     for (size_t i = 0; i < sizeof(rep); i++)
         rep[i] = (char)(i & 0xff);
@@ -101,18 +77,14 @@ static void test_every_byte_value(void)
 
 static void test_runs(void)
 {
-    /* A run longer than the longest match, so it has to be several. */
     char *run = malloc(100000);
     CHECK(run != nullptr);
     if (!run)
         return;
     memset(run, 'x', 100000);
     size_t got = round_trip(run, 100000, __LINE__);
-    /* A hundred thousand identical bytes is the easiest thing deflate does; if
-     * this is not tiny, the match finder is not finding anything. */
     CHECK(got < 2000);
 
-    /* A distance of one, which means the copy overlaps itself. */
     memcpy(run, "ab", 2);
     for (size_t i = 2; i < 100000; i++)
         run[i] = run[i - 2];
@@ -122,8 +94,6 @@ static void test_runs(void)
 
 static void test_incompressible(void)
 {
-    /* Bytes with no structure: every one is a literal, and the stream grows.
-     * The stated bound has to hold here or the caller's reserve is wrong. */
     char *noise = malloc(65536);
     CHECK(noise != nullptr);
     if (!noise)
@@ -137,8 +107,6 @@ static void test_incompressible(void)
     free(noise);
 }
 
-/* Past the window, so a match has to be refused for being too far back and the
- * position arithmetic has to survive wrapping. */
 static void test_past_the_window(void)
 {
     size_t n   = 200000;
@@ -147,8 +115,6 @@ static void test_past_the_window(void)
     if (!big)
         return;
 
-    /* A distinctive head, a long uncompressible middle, then the head again --
-     * which is further back than 32768 and must not be matched to. */
     memcpy(big, "THE-HEAD-OF-THE-INPUT-", 22);
     uint32_t s = 999;
     for (size_t i = 22; i < n - 22; i++) {
@@ -160,8 +126,6 @@ static void test_past_the_window(void)
     free(big);
 }
 
-/* The shape this encoder exists for, and the number the plan is measured
- * against: an OTLP body is the same attribute keys again on every record. */
 static void test_repetitive_records(void)
 {
     buf b = BUF_INIT;
@@ -175,17 +139,12 @@ static void test_repetitive_records(void)
     }
     size_t got = round_trip(b.p, b.len, __LINE__);
     CHECK(got > 0);
-    /* Ten to one is a low bar for this shape of data; the measured figure on a
-     * real body was better. It is here to fail if the match finder regresses
-     * into emitting literals. */
     if (got && b.len / got < 10)
         test_failf(__FILE__, __LINE__, "%zu bytes compressed to %zu, only %zux", b.len, got,
                    b.len / (got ? got : 1));
     buf_free(&b);
 }
 
-/* CRC-32 a bit at a time, from the polynomial and nothing else: what the
- * encoder's ways of computing it are held to. */
 static uint32_t crc_bit_by_bit(const unsigned char *p, size_t n)
 {
     uint32_t c = 0xFFFFFFFFu;
@@ -197,15 +156,6 @@ static uint32_t crc_bit_by_bit(const unsigned char *p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
-/* The checksum, by every way there is of computing it. The reference decoder
- * checks the one a member carries, but on any one machine the encoder
- * computes it one way only -- arm64's instruction, x86-64's carry-less
- * multiplication, or tables -- so the way this machine takes and the tables
- * are both held here to the figures everybody quotes and to a third
- * computation that shares nothing with either, at every length and alignment
- * any of them has an edge at: the instruction takes thirty-two bytes a step
- * and then eight, the multiplication sixty-four once there are sixty-four
- * and then sixteen, and what is left over goes to the tables. */
 static void test_the_checksum_every_way(void)
 {
     uint32_t got = 0;
@@ -219,14 +169,10 @@ static void test_the_checksum_every_way(void)
     CHECK_U64(got, 0x414FA339u);
     CHECK_U64(gzip_crc32("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
 #if defined(__aarch64__)
-    /* Every arm64 this runs on has the CRC instruction. */
     CHECK(gzip_crc32_by("crc32", "123456789", 9, &got));
 #endif
     CHECK(!gzip_crc32_by("abacus", "123456789", 9, &got));
 
-    /* Every way this machine has, at every length up to a few of the widest
-     * step and from every alignment: the steps, their setup, the folding of
-     * the lanes into one and the tail behind it. */
     static const char *const WAYS[] = { "tables", "crc32", "pmull", "pmull-eor3", "pclmulqdq" };
     static unsigned char     bytes[720];
     uint32_t                 s = 7;
@@ -252,7 +198,6 @@ static void test_the_checksum_every_way(void)
     CHECK_U64((uint64_t)wrong, 0);
     CHECK_U64((uint64_t)wrong_default, 0);
 
-    /* And a body's worth, where the steps run for longer than their setup. */
     size_t         n   = 300007;
     unsigned char *big = malloc(n);
     CHECK(big != nullptr);
@@ -286,34 +231,6 @@ static void fill_noise(char *p, size_t n, uint32_t seed)
     }
 }
 
-/* A match begins where it begins, not where it was found -- and is no longer
- * for it than a match can be.
- *
- * Inside a long match only some positions go into the chains -- the first
- * few, the last few and one in sixteen between -- so text that turns up
- * again later, beginning somewhere inside, is found a few bytes after its
- * beginning, at the next position that is in. The bytes before that are the
- * match's all the same, and are not written as literals.
- *
- * The input is 700 bytes of noise, R, three times with noise between: once
- * as literals, once as long matches of the first -- which is what leaves R's
- * inside thinly in the chains, with the first copy by then too far back to
- * be reached -- and then only a stretch of it, three ways:
- *
- *   199 bytes from offset 101, a position that is in the chains;
- *   203 bytes from offset 97, four before it. Both are one match, of lengths
- *       and distances that cost the same bits, so the two inputs compress
- *       to the same number of bytes: four literals in front of the second
- *       would make it four or five longer;
- *   603 bytes from offset 97. What is found at 101 is already as long as a
- *       match can be, so the four bytes before it stay literals.
- *
- * Eight bytes copied from elsewhere stand in front of each stretch, so that
- * the distance of the match before is not the distance the stretch is found
- * at.
- *
- * This leans on DF_INSERT_EDGE being 4 and DF_INSERT_STRIDE 16: offset 101
- * is in, and 97 to 100 are not. */
 static void test_a_match_begins_where_it_begins(void)
 {
     enum { R = 700, GAP = 20000, MAX = 2 * GAP + R };
@@ -339,15 +256,9 @@ static void test_a_match_begins_where_it_begins(void)
     }
     CHECK(packed[0] > 0);
     CHECK_U64(packed[1], packed[0]);
-    /* Four literals and a match more than the first, and no fewer. */
     CHECK(packed[2] >= packed[0] + 4);
 }
 
-/* A body of documents, as the Elasticsearch sink sends one: an action line
- * and a document, a thousand times, the same but for an id, an offset and a
- * few words. It comes back as it went in, and goes out at better than ten
- * to one -- the long matches a record apart are found, and what is left out
- * of the chains inside them does not cost the ones that follow. */
 static void test_a_body_of_documents(void)
 {
     buf b = BUF_INIT;
@@ -377,15 +288,10 @@ static void test_a_body_of_documents(void)
     buf_free(&b);
 }
 
-/* Every length from nothing to past the longest match, because the length
- * alphabet has twenty-nine slots with different extra-bit widths and an
- * off-by-one in the slot lookup only shows up at a boundary. */
 static void test_all_match_lengths(void)
 {
     for (size_t len = 1; len <= 300; len++) {
         buf b = BUF_INIT;
-        /* "abc" then len bytes that repeat it, so the encoder has to name a
-         * match of about that length. */
         CHECK_U64(buf_append(&b, "abc", 3), 0);
         for (size_t i = 0; i < len; i++)
             CHECK_U64(buf_putc(&b, "abc"[i % 3]), 0);
@@ -394,8 +300,6 @@ static void test_all_match_lengths(void)
     }
 }
 
-/* Nothing may read past what it was given, and the bound has to hold for a
- * size that is not a whole number of anything. */
 static void test_odd_sizes(void)
 {
     char *src = malloc(70000);
@@ -411,12 +315,6 @@ static void test_odd_sizes(void)
     free(src);
 }
 
-/* A member written in pieces: begin, feed, end. Up to the stream's window,
- * however the input is cut, it is the member written when all of it is fed at
- * once, byte for byte -- the finder holds a longest match back at every cut,
- * so it decides everything as it would have; past the window it is one that
- * decodes to the input, a hair longer at most for the literals a slide writes
- * early. And the context goes back and forth between the two. */
 static uint32_t g_dseed = 99;
 static unsigned drnd(unsigned n)
 {
@@ -474,8 +372,6 @@ static void test_a_stream_is_the_member_whole(void)
     CHECK_U64(bad, 0);
     CHECK_U64(differ, 0);
 
-    /* Bytes with nothing to match, past the window several times over: the
-     * slide writes the literals it passes, and nothing is lost. */
     char *noise = malloc(400000);
     CHECK(noise != nullptr);
     if (noise) {
@@ -487,7 +383,6 @@ static void test_a_stream_is_the_member_whole(void)
               memcmp(back.p, noise, 400000) == 0);
         free(noise);
     }
-    /* An empty stream is an empty member. */
     CHECK(stream_in_pieces("", 0, 0, &pieces));
     buf_reset(&back);
     CHECK(gzip_ref_uncompress(pieces.p, pieces.len, &back) && back.len == 0);
@@ -498,13 +393,6 @@ static void test_a_stream_is_the_member_whole(void)
     buf_free(&back);
 }
 
-/* Written in the stream's own window and taken from there, some documents
- * cut back before they were taken, takes now after one document and now after
- * several, and now and then a document far larger than the window: the member
- * is the one written when what was kept is fed at once -- byte for byte inside
- * the window -- and decodes to it. The same documents are made twice from one
- * seed, once to learn what is kept, so that the stream is given the hint the
- * whole call sizes its table by. */
 static unsigned written_in_place(buf *kept, buf *z)
 {
     unsigned docs = 1 + drnd(2000), bad = 0;
@@ -520,10 +408,10 @@ static unsigned written_in_place(buf *kept, buf *z)
         if (buf_puts(room, "\"}\n") != 0)
             bad++;
         if (drnd(5) == 0) {
-            room->len = before; /* one not to send */
+            room->len = before;
             continue;
         }
-        bool take_now = drnd(3) != 0; /* drawn either way, for both makings to agree */
+        bool take_now = drnd(3) != 0;
         if (z) {
             if (buf_append(kept, room->p + before, room->len - before) != 0)
                 bad++;
@@ -575,10 +463,6 @@ static void test_a_stream_written_in_place(void)
     buf_free(&back);
 }
 
-/* What a stream asks of `out` past what it writes is gzip_stream_slack(): a
- * buffer with exactly the member and that much room is never grown -- which is
- * what the OTLP sink's keep rests on, so that the buffer is not freed and made
- * again around every export. */
 static void test_stream_slack_is_enough(void)
 {
     char *b = malloc(400000);

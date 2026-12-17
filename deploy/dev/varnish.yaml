@@ -1,17 +1,3 @@
-# The Varnish version matrix: every major version from the 6.0 LTS on. Each
-# pod runs varnishd, which writes its console output to stdout, and next to it
-# varnishncsa, which reads the shared memory log and prints NCSA lines. That
-# gives two containers with two formats. No LogConfig names either, so the
-# cluster default's auto detection must recognize both. The backend is the
-# demo nginx. The traffic sidecar keeps 200s and 404s flowing through the
-# cache.
-#
-#   for v in 6.0 7 8 9; do
-#     podman pull docker.io/library/varnish:$v
-#     podman save --format docker-archive docker.io/library/varnish:$v | \
-#         podman exec -i logagent-control-plane ctr -n k8s.io images import -
-#   done
-#   kubectl apply -f deploy/dev/varnish.yaml
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,9 +26,6 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images of the four major versions run varnishd as different users.
-      # A world-writable workdir avoids sorting that out in a development
-      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -52,18 +35,9 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:6.0
-          # IfNotPresent, not Never. Both use the local copy when it exists,
-          # but only IfNotPresent can pull the image when it is missing. Never
-          # is right for a localhost/ image that exists nowhere else, where a
-          # missing import should fail loudly. This image is on Docker Hub.
-          # With Never, a pod rescheduled to a node without the image would
-          # never start.
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one. varnishd's default of two
-          # pools with 100 threads each, times four major versions, uses most
-          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -82,8 +56,6 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to appear. Keep retrying,
-              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -126,9 +98,6 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images of the four major versions run varnishd as different users.
-      # A world-writable workdir avoids sorting that out in a development
-      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -141,9 +110,6 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one. varnishd's default of two
-          # pools with 100 threads each, times four major versions, uses most
-          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -162,8 +128,6 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to appear. Keep retrying,
-              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -206,9 +170,6 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images of the four major versions run varnishd as different users.
-      # A world-writable workdir avoids sorting that out in a development
-      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -221,9 +182,6 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one. varnishd's default of two
-          # pools with 100 threads each, times four major versions, uses most
-          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -242,8 +200,6 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to appear. Keep retrying,
-              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -286,9 +242,6 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
-      # The images of the four major versions run varnishd as different users.
-      # A world-writable workdir avoids sorting that out in a development
-      # cluster.
       initContainers:
         - name: workdir
           image: docker.io/library/busybox:1.38
@@ -301,9 +254,6 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
-          # A demo cache, not a production one. varnishd's default of two
-          # pools with 100 threads each, times four major versions, uses most
-          # of a pid limit by itself (see the node limit raised in devpod.sh).
           args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
           startupProbe:
             tcpSocket: {port: 80}
@@ -322,8 +272,6 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              # The shared memory log takes a moment to appear. Keep retrying,
-              # and keep running if varnishd restarts.
               while true; do varnishncsa 2>/dev/null; sleep 2; done
           volumeMounts:
             - {name: vsm, mountPath: /var/lib/varnish}

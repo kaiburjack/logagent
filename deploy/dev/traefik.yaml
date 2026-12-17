@@ -1,6 +1,3 @@
-# Traefik v3 in front of the demo nginx. It writes two log formats: the
-# zerolog console format with colors on (its default, even when piped), and a
-# CLF access log with extra fields at the end, which the nginx parser reads.
 apiVersion: v1
 kind: ConfigMap
 metadata:

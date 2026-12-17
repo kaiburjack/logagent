@@ -1,6 +1,4 @@
 #!/bin/sh
-# GKE-shaped memory: 110 containers with a 500-line backlog each, the manifest's parse/redact/metrics,
-# Cloud Logging over TLS (stub), batches_in_flight 4; RSS at peak and after REST seconds of quiet.
 ulimit -n 4096
 BIN=${BIN:-./build/logagent}; N=${N:-110}; LINES=${LINES:-500}; REST=${REST:-25}; PORT=${PORT:-19751}
 R=/tmp/gkemem; pkill -f "$R/config.yaml" 2>/dev/null; pkill -f "gcp-stub.py $PORT" 2>/dev/null; sleep 1; rm -rf $R; mkdir -p $R/pods

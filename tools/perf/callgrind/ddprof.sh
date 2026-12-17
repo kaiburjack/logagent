@@ -1,5 +1,4 @@
 #!/bin/sh
-# usage: sh tools/perf/callgrind/ddprof.sh <unstripped static bin> <tag>   (env passes through to devdrill)
 B=$1; tag=$2
 PROF="valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/dd.$tag.out" BIN=$B sh tools/perf/replica/devdrill.sh
 pkill -x logagent 2>/dev/null; sleep 2

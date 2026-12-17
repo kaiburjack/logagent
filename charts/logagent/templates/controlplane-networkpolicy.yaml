@@ -1,8 +1,4 @@
 {{- if and .Values.controlPlane.enabled .Values.controlPlane.networkPolicy.enabled }}
-# Ingress to the control plane. The fan-out port accepts only this release's
-# agents, because the token crosses the pod network unencrypted. The
-# telemetry port accepts metricsFrom and the chart's test pod, or any peer if
-# metricsFrom is empty.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

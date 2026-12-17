@@ -1,10 +1,3 @@
-// gzvectors writes tests/unit/inflate_vectors.h: gzip files as the kubelet
-// makes them -- Go's compress/gzip -- for test_inflate.c to decode.
-//
-//	cd tools/perf/gzvectors && go run . > ../../../tests/unit/inflate_vectors.h
-//
-// The plain texts are made by the same small generators test_inflate.c has,
-// so the header holds only the compressed bytes and their lengths.
 package main
 
 import (
@@ -15,7 +8,6 @@ import (
 	"strings"
 )
 
-// xorshift32, as in test_inflate.c.
 type rng uint32
 
 func (r *rng) next() uint32 {
@@ -27,7 +19,6 @@ func (r *rng) next() uint32 {
 	return x
 }
 
-// CRI lines with a counter and a little noise: what a container writes.
 func criLines(n int) []byte {
 	var b bytes.Buffer
 	r := rng(12345)
@@ -42,9 +33,6 @@ func criLines(n int) []byte {
 	return b.Bytes()
 }
 
-// A random kilobyte, then five copies of it each 32,700 bytes after the last
-// with one byte changed and a run of 'x' between: matches as far back as a
-// distance reaches, across three slides of a 64 KB window.
 func farMatches() []byte {
 	r := rng(777)
 	block := make([]byte, 1024)
@@ -77,8 +65,8 @@ func compress(plain []byte, level int, name string) []byte {
 	return b.Bytes()
 }
 
-func emit(out *strings.Builder, name string, gz []byte, plainLen int) {
-	fmt.Fprintf(out, "/* %d byte(s), %d plain */\nstatic const unsigned char %s[] = {", len(gz), plainLen, name)
+func emit(out *strings.Builder, name string, gz []byte) {
+	fmt.Fprintf(out, "static const unsigned char %s[] = {", name)
 	for i, c := range gz {
 		if i%16 == 0 {
 			out.WriteString("\n   ")
@@ -90,15 +78,13 @@ func emit(out *strings.Builder, name string, gz []byte, plainLen int) {
 
 func main() {
 	var out strings.Builder
-	out.WriteString("/* inflate_vectors.h -- written by tools/perf/gzvectors; do not edit.\n" +
-		" * Go's compress/gzip, as the kubelet compresses a rotated log. */\n" +
-		"#ifndef LOGAGENT_INFLATE_VECTORS_H\n#define LOGAGENT_INFLATE_VECTORS_H\n\n")
+	out.WriteString("#ifndef LOGAGENT_INFLATE_VECTORS_H\n#define LOGAGENT_INFLATE_VECTORS_H\n\n")
 	cri := criLines(150)
-	emit(&out, "GZ_CRI_DEFAULT", compress(cri, gzip.DefaultCompression, ""), len(cri))
-	emit(&out, "GZ_CRI_STORED", compress(cri[:1000], gzip.NoCompression, ""), 1000)
-	emit(&out, "GZ_CRI_NAMED", compress(cri[:500], gzip.BestSpeed, "0.log.20261212-160116"), 500)
+	emit(&out, "GZ_CRI_DEFAULT", compress(cri, gzip.DefaultCompression, ""))
+	emit(&out, "GZ_CRI_STORED", compress(cri[:1000], gzip.NoCompression, ""))
+	emit(&out, "GZ_CRI_NAMED", compress(cri[:500], gzip.BestSpeed, "0.log.20261212-160116"))
 	far := farMatches()
-	emit(&out, "GZ_FAR", compress(far, gzip.BestCompression, ""), len(far))
+	emit(&out, "GZ_FAR", compress(far, gzip.BestCompression, ""))
 	out.WriteString("#endif\n")
 	os.Stdout.WriteString(out.String())
 }

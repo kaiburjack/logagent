@@ -1,5 +1,3 @@
-# The control plane behind its NetworkPolicy, scraped from the monitoring
-# namespace only.
 controlPlane:
   enabled: true
   priorityClassName: system-cluster-critical

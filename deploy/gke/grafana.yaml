@@ -1,51 +1,3 @@
-# Grafana for the GKE cluster. It reads from the Prometheus next to it.
-#
-# Dashboards are provisioned from charts/logagent/files/dashboards/, the
-# source of truth for them. They are in git, they come back when the cluster
-# is recreated, and they do not depend on anyone clicking Save. Apply both:
-#
-#   kubectl create configmap grafana-dashboards -n monitoring \
-#       --from-file=charts/logagent/files/dashboards/ --dry-run=client -o yaml | \
-#       kubectl apply --server-side -f -
-#   kubectl apply -f deploy/gke/grafana.yaml
-#
-# Use server-side apply, because the dashboards are too large for the
-# last-applied-configuration annotation that plain `kubectl apply` writes. An
-# object's annotations may hold at most 262144 bytes, so the apiserver rejects
-# the ConfigMap when it is applied the plain way.
-#
-#   kubectl -n monitoring port-forward svc/grafana 3000:3000
-#   open http://localhost:3000
-#
-# THIS IS NOT deploy/dev/grafana.yaml WITH THE NAMESPACE CHANGED. That manifest
-# enables anonymous access with the Admin role, and its own comments say it
-# must never run where other people can reach it. Here:
-#
-#   - Anonymous access is off and basic auth is on, so users must log in.
-#   - The admin password comes from the `grafana-admin` Secret, which is not in
-#     this file and not in git. Create it before applying:
-#
-#       kubectl create secret generic grafana-admin -n monitoring \
-#           --from-literal=password="$(openssl rand -base64 24)"
-#
-#     Read it back when you need it:
-#
-#       kubectl get secret grafana-admin -n monitoring \
-#           -o jsonpath='{.data.password}' | base64 -d
-#
-#   - Sign-up is off, so the admin account is the only way in.
-#   - The Service is a ClusterIP, and there is no Ingress or LoadBalancer.
-#     Access is through `kubectl port-forward`, which goes through the
-#     apiserver and the kubelet instead of over the network. So reaching
-#     Grafana requires cluster credentials, not only a network route.
-#
-# One datasource, not three. This cluster has no Loki and no Elasticsearch,
-# because the agent's only sink here is Cloud Logging. The logagent dashboard
-# uses only Prometheus, so nothing is missing.
-#
-# allowUiUpdates is on, so dashboards can be edited in the browser. Such an
-# edit is saved in Grafana's database, which is on a volume. To keep the edit,
-# export the JSON back into charts/logagent/files/dashboards/.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -63,10 +15,6 @@ data:
         url: http://prometheus.monitoring:9090
         isDefault: true
         jsonData:
-          # Must match Prometheus's scrape_interval. Grafana uses it as the
-          # minimum for $__rate_interval and for a panel's step. At the
-          # default of 15s, every panel would be smoothed to 15s, however
-          # often the data arrives.
           timeInterval: 5s
 ---
 apiVersion: v1
@@ -80,8 +28,6 @@ spec:
   ports:
     - {name: http, port: 3000, targetPort: http}
 ---
-# Makes Grafana load dashboards from a directory, so that nobody has to import
-# them by hand.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -125,7 +71,6 @@ spec:
         - name: grafana
           image: grafana/grafana:latest
           env:
-            # Users must log in here, unlike in the development cluster.
             - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "false"}
             - {name: GF_AUTH_BASIC_ENABLED, value: "true"}
             - {name: GF_USERS_ALLOW_SIGN_UP, value: "false"}
@@ -146,13 +91,7 @@ spec:
           readinessProbe:
             httpGet: {path: /api/health, port: http}
           resources:
-            # 512Mi, because Grafana was OOM-killed at a 256Mi limit while
-            # rendering. The scheduler reserves the requested memory for it.
             requests: {cpu: "100m", memory: "512Mi"}
-            # No memory limit, on purpose. The kernel OOM-kills the container
-            # as soon as it crosses a limit, without warning and without a
-            # chance to shed load. The scheduler needs only the request. A
-            # process that grows unexpectedly should be observed, not killed.
             limits: {cpu: "1"}
           volumeMounts:
             - {name: datasources, mountPath: /etc/grafana/provisioning/datasources}
@@ -164,36 +103,11 @@ spec:
           configMap: {name: grafana-datasources}
         - name: dashboard-provider
           configMap: {name: grafana-dashboard-provider}
-        # Generated from charts/logagent/files/dashboards/, as the header
-        # describes. Optional, so that Grafana still starts on a cluster where
-        # the ConfigMap does not exist.
         - name: dashboards
           configMap: {name: grafana-dashboards, optional: true}
         - name: data
           persistentVolumeClaim: {claimName: grafana-data}
 ---
-# The volume outlives the pod and the node the pod ran on. An emptyDir would
-# not. It belongs to the pod, so anything that replaces the pod starts again
-# with no data: a node reboot, an image pull, or an edit to this file. Every
-# dashboard edited in the browser would then be lost.
-#
-# dynamic-rwo instead of the cluster default, because the nodes are N4.
-# Third-generation machine families support Hyperdisk, not Persistent Disk.
-# So the pd-balanced disk that standard-rwo provisions cannot attach to them.
-# GKE's dynamic-rwo supports both disk types and picks one by machine family,
-# so this also works if the pool is changed to E2. See the longer note in
-# deploy/gke/prometheus.yaml.
-#
-# 4Gi, while the development cluster requests 1Gi, because hyperdisk-balanced
-# has a minimum size of 4 GB and rejects anything smaller:
-#
-#   Disk size cannot be smaller than 4 GB for disk type hyperdisk-balanced
-#
-# When that happens, the claim stays Pending forever. The provisioner reports
-# an "infeasible error" and backs off. The pod shows nothing about the cause.
-# The reason appears only in the PersistentVolumeClaim's events.
-#
-# The disk is billed for as long as it exists. Deleting the claim deletes it.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

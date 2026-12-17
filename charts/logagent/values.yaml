@@ -1,7 +1,3 @@
-# Default values for the logagent chart. helm-docs generates the chart README
-# from the "# --" comments below. The README explains the two ways the agents
-# get pod metadata, the configuration, and the checks the chart runs on it.
-
 image:
   # -- Image repository (the static musl build, `FROM scratch`)
   repository: ghcr.io/kaiburjack/logagent
@@ -43,16 +39,10 @@ commonLabels: {}
 config:
   input:
     pods_dir: /var/log/pods
-    # On a first install, the agent starts at the end of the files already on
-    # the node. `beginning` would send every node's whole rotation window to
-    # the sinks.
     start_position: end
   enrich:
     kubernetes:
       enabled: true
-  # Writes records as JSON lines to the agent's own standard output
-  # (`kubectl logs`). The agent skips its own pod, so it does not read these
-  # lines back. Replace this sink with a real destination.
   sinks:
     - name: stdout
       type: stdout

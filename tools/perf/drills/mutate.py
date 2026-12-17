@@ -1,37 +1,3 @@
-"""Finds mutations that no test detects. Runs in the builder.
-
-    python3 tools/perf/drills/mutate.py --file src/sink_loki.c --fn loki_done \
-        --test 'build/itest build-mutate/logagent loki' [--fn ...] [--lines 100-180]
-        [--lcov tools/perf/data/coverage/lcov/logagent.info ...] [--max N] [--only OP,...]
-        [--list]
-
-Each mutant is one small change to one line of the named functions:
-- a comparison flipped (< and <=, > and >=, == and !=)
-- && and || swapped
-- a ! removed
-- true and false swapped
-- a 0 changed to 1, or a 1 to 0
-- += and -= swapped
-- + 1 and - 1 swapped
-- a call on a line of its own removed
-Each mutant is built into build-mutate/ with -O1 and no LTO, so that a build
-takes seconds. No other build uses that directory, so the flags do not mix
-with another build's. Then --test runs. If the test passes, no test detects
-the mutant: the line runs but its effect is not checked, or the line does not
-run at all. With --lcov, lines that no test runs are skipped and counted
-instead, because tools/perf/coverage.sh already reports them.
-
-The file is changed in place. Each mutant is written over it, and the
-original is restored at the end and on an interrupt. Nothing else may build
-from the tree while this runs. Results go to
-tools/perf/data/mutate/<file>-<fn>.txt: each survivor with its line and
-change. A survivor is a lead to investigate, not proof of a missing test. An
-equivalent mutant (a change that cannot change behaviour, such as < for <=
-where the two values are never equal) survives every possible test.
-
-tools/perf/drills/mutate-memo.sh is the older, hand-written version of this
-tool, for the routing memo.
-"""
 import argparse
 import os
 import re
@@ -43,7 +9,6 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 OUT = os.path.join(ROOT, 'tools', 'perf', 'data', 'mutate')
 
-# (name, pattern, replacement). Each match on a line makes a separate mutant.
 OPS = [
     ('lt-le', r'(?<![<>=!-])<(?![<=])', '<='),
     ('le-lt', r'<=', '<'),
@@ -68,9 +33,6 @@ NOT_A_CALL = re.compile(r'^\s*(return|if|while|for|switch|case|sizeof|else)\b')
 
 
 def code_part(line):
-    """Returns a mask for the line. mask[i] is True if line[i] may be
-    mutated, and False inside string and char literals and in a trailing //
-    or /* comment."""
     mask = [True] * len(line)
     i, quote = 0, None
     while i < len(line):
@@ -96,9 +58,6 @@ def code_part(line):
 
 
 def functions(src, names):
-    """Returns {name: (first, last)}, the 1-based line numbers of each named
-    function's body. A function is found by its definition at column 0, and
-    its body ends at the closing brace at column 0."""
     lines = src.split('\n')
     found = {}
     for name in names:
@@ -119,8 +78,6 @@ def functions(src, names):
 
 
 def comment_lines(lines):
-    """Returns the numbers of the lines inside /* */ comments that start a
-    line, the comment style this tree uses."""
     inside, out = False, set()
     for n, l in enumerate(lines, 1):
         s = l.strip()
@@ -156,8 +113,6 @@ def mutants(lines, ranges, only):
 
 
 def lcov_unrun(paths, file):
-    """Returns the lines of `file` that the coverage exports list but that no
-    export shows as run."""
     counted, ran = set(), set()
     for path in paths:
         cur = None
@@ -219,8 +174,6 @@ def main():
     tag = os.path.basename(path).replace('.c', '') + ('-' + '-'.join(a.fn) if a.fn else '')
     report = open(os.path.join(OUT, tag + '.txt'), 'w')
 
-    # Build and test the unmutated tree first. If the test fails there, its
-    # result on a mutant means nothing.
     if subprocess.run(a.build, shell=True, capture_output=True).returncode != 0:
         sys.exit('mutate: the unmutated tree does not build')
     if subprocess.run(a.test, shell=True, capture_output=True, timeout=a.timeout).returncode != 0:

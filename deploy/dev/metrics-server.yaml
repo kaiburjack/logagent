@@ -1,17 +1,3 @@
-# metrics-server, so that `kubectl top` and k9s can show per-pod and
-# per-container CPU and memory. kind does not ship one.
-#
-#   kubectl apply -f deploy/dev/metrics-server.yaml
-#   kubectl top pods -A
-#
-# This is the upstream release manifest with a few changes: a TZ variable, a
-# startup probe, a shorter metric resolution and kubelet request timeout (see
-# the comment at the args), and --kubelet-insecure-tls. kind's kubelets serve
-# metrics over TLS with certificates that the cluster CA did not issue, so
-# without --kubelet-insecure-tls every scrape fails verification. That is
-# acceptable for a local development cluster and nowhere else.
-#
-# Upstream: https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -152,14 +138,6 @@ spec:
         - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
         - --kubelet-insecure-tls
         - --kubelet-use-node-status-port
-        # 10s, not the 5s that everything else uses. 10s is the lowest useful
-        # value, for two reasons. metrics-server reads the kubelet, whose
-        # cAdvisor housekeeping updates every 10s, so reading more often
-        # returns unchanged numbers. And metrics-server does not start unless
-        # the resolution is strictly greater than the kubelet request timeout,
-        # which defaults to 10s. That is why the timeout is set to 5s below. A
-        # shorter interval would need a kubelet flag, which in kind means
-        # recreating the node, and the node holds the volumes.
         - --metric-resolution=10s
         - --kubelet-request-timeout=5s
         image: registry.k8s.io/metrics-server/metrics-server:v0.9.1

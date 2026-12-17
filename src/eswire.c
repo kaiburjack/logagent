@@ -8,11 +8,6 @@
 
 #include "util.h"
 
-/* What may appear in an index name: 1 anywhere, 2 anywhere but first, 0 never.
- * Elasticsearch refuses \ / * ? " < > | , # : and space, a leading -, _ or +,
- * and uppercase. A leading '.' is legal but makes a hidden index, so it is
- * not-first too. Non-ASCII is refused: a byte of a UTF-8 sequence has no
- * sensible lowercase. */
 static const unsigned char NAME_BYTE[256] = {
     ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1,
     ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1,
@@ -22,7 +17,6 @@ static const unsigned char NAME_BYTE[256] = {
     ['9'] = 1, ['-'] = 2, ['_'] = 2, ['+'] = 2, ['.'] = 2,
 };
 
-/* A SINK_LABEL_* bit's value slot: its position (see ES_INDEX_VALUES). */
 static uint32_t slot_of(uint32_t bit)
 {
     for (uint32_t i = 0; i < ES_INDEX_VALUES; i++)
@@ -65,8 +59,6 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
             p++;
             continue;
         }
-        /* '%' only starts a placeholder. A literal one would need
-         * percent-encoding in every URL, so it is reported as a mistake. */
         if (p[1] != '{') {
             snprintf(err, errcap, "a per cent must begin a placeholder, as in %%{namespace}");
             goto fail;
@@ -104,14 +96,11 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         p   = close + 1;
         lit = p;
     }
-    /* The literal after the last placeholder, or the whole template. */
     ix->seg[ix->count].lit     = lit;
     ix->seg[ix->count].lit_len = (uint32_t)(p - lit);
     ix->seg[ix->count].value   = ES_INDEX_VALUES;
     ix->count++;
 
-    /* Literals are the operator's own text and are never folded: quietly
-     * correcting them would hide a typo. Only values from pod labels are. */
     for (uint32_t i = 0; i < ix->count; i++) {
         for (uint32_t k = 0; k < ix->seg[i].lit_len; k++) {
             unsigned char c = (unsigned char)ix->seg[i].lit[k];
@@ -126,8 +115,6 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         goto fail;
     }
 
-    /* Literals are never cut to fit, so they must leave at least one byte for
-     * each placeholder; otherwise every record would get the same name. */
     size_t lits = 0;
     for (uint32_t i = 0; i < ix->count; i++)
         lits += ix->seg[i].lit_len;
@@ -136,7 +123,6 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         goto fail;
     }
 
-    /* No placeholders: render it once, here. */
     if (ix->count == 1) {
         memcpy(ix->fixed, ix->seg[0].lit, ix->seg[0].lit_len);
         ix->fixed[ix->seg[0].lit_len] = '\0';
@@ -198,8 +184,6 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
     }
     dst[out] = '\0';
 
-    /* A template starting with a placeholder can render a leading '-', '_' or
-     * '+', which is not allowed. Trim it rather than lose the record. */
     size_t lead = 0;
     while (lead < out && NAME_BYTE[(unsigned char)dst[lead]] != 1)
         lead++;
@@ -214,45 +198,28 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
     return out;
 }
 
-/* ---------------------------------------------------- the bulk response -- */
-
 es_item es_item_verdict(int status, const char *type, size_t type_len)
 {
     if (status >= 200 && status < 300)
         return ES_ITEM_ACCEPTED;
-    /* create's response for a document that already exists. The _id comes
-     * from the record's place in its file, so this is a resend (a lost
-     * response, a replay after restart) and counts as delivered. Any other
-     * conflict does not. */
     if (status == 409) {
         static const char THERE[] = "version_conflict_engine_exception";
         return type && type_len == sizeof(THERE) - 1 && memcmp(type, THERE, type_len) == 0
                    ? ES_ITEM_ACCEPTED
                    : ES_ITEM_DROP;
     }
-    /* Write queue full or a shard moving: transient on a busy cluster, and
-     * the reason responses are read per document. */
     if (status == 429 || status == 502 || status == 503 || status == 504)
         return ES_ITEM_RETRY;
-    /* No permission for this document's index. The index comes from the
-     * namespace, so this arrives per document. Whether the role is about to be
-     * granted is decided over time; see es_refusals_judge(). */
     if (status == 401 || status == 403)
         return ES_ITEM_FORBIDDEN;
-    /* Other 5xx are usually the cluster's trouble (a node that left
-     * mid-request fails the documents it held), so retry, but not for ever;
-     * see es_refusals_judge(). */
     if (status >= 500 && status < 600)
         return ES_ITEM_FAULT;
-    /* A mapping conflict or a malformed document fails the same way next
-     * time; retrying would stall the sink behind one bad line. */
     return ES_ITEM_DROP;
 }
 
 bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint8_t *faults,
                        uint32_t n, es_bulk_result *out)
 {
-
     bool drop_forbidden = false;
     if (out->forbidden) {
         if (!st->forbidden_since_ms ||
@@ -307,7 +274,6 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
 
     const json_value *errors = json_object_get(root, "errors");
     if (errors && errors->kind == JSON_BOOL && !errors->u.b) {
-        /* The common case: nothing refused, so skip the items array. */
         for (uint32_t i = 0; i < expected; i++)
             verdict[i] = ES_ITEM_ACCEPTED;
         out->accepted = expected;
@@ -323,8 +289,6 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
         const json_value *item = items->u.arr.items[i];
         if (!item || item->kind != JSON_OBJECT || !item->u.obj.first)
             goto done;
-        /* One member, named after the action. Read by position, not name: a
-         * proxy may rewrite the name, and the API guarantees the order. */
         const json_value *op = item->u.obj.first->value;
         if (!op || op->kind != JSON_OBJECT)
             goto done;
@@ -362,7 +326,6 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
 
 done:
     arena_free(&a);
-    /* On false, no document counts as settled. */
     if (!ok)
         memset(out, 0, sizeof(*out));
     return ok;
@@ -371,13 +334,10 @@ done:
 bool es_field_reserved(const char *name)
 {
     static const char *const RESERVED[] = {
-        /* written at the top level, verbatim */
         "stream", "message",
-        /* ECS parents the encoder writes children of */
         "log", "kubernetes", "container", "host", "service", "labels", "http", "url",
         "user_agent", "event", "client", "orchestrator", "fields",
     };
-    /* Elasticsearch's own names: _id, _index, _routing, _source... */
     if (name[0] == '_')
         return true;
     for (size_t i = 0; i < _Countof(RESERVED); i++)

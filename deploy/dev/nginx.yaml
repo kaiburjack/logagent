@@ -1,15 +1,3 @@
-# A stock nginx, for testing the agent with logs from a real web server. The
-# access log ("combined") goes to stdout and the error log to stderr, in the
-# same container. ML_AUTO locks each stream separately for exactly this case.
-# No LogConfig names nginx, so the cluster default's auto mode must recognise
-# both formats on its own.
-#
-#   kubectl apply -f deploy/dev/nginx.yaml
-#
-# The traffic sidecar keeps requests flowing: one to a page that exists, and
-# one to a page that does not (a 404 in the access log and an open() failure
-# in the error log). The Service exists because the Varnish deployments use
-# this nginx as their backend, by name.
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,8 +26,6 @@ spec:
       containers:
         - name: nginx
           image: docker.io/library/nginx:alpine
-          # Alpine has no tzdata. musl reads the POSIX form of the time zone
-          # directly.
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:

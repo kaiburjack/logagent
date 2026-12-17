@@ -1,13 +1,3 @@
-/* The small parsers, which are small enough that nobody looks at them twice:
- * an RFC 3339 timestamp, a size, a duration, a URL.
- *
- * Every one of them reads a length off the front of a string and indexes with
- * it. rfc3339_parse is the one that matters -- it runs on the timestamp of
- * every log line the kubelet writes -- and the other three run on
- * configuration, which is only trusted until somebody templates it.
- *
- * The first byte picks which, so one corpus feeds all four.
- */
 #include "fuzz.h"
 #include "http.h"
 

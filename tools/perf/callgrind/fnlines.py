@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-# Prints the self cost of one function by source line. It maps costs by
-# instruction address, so that code LTO inlined into the function is counted
-# at the line where it ran. callgrind's own line records follow its function
-# names, which inlining confuses. Each line is shown with the chain of inlined
-# calls that leads to it.
-# usage: fnlines.py <callgrind.out from --dump-instr=yes> <unstripped binary> <function> [top] [per]
-#   per: divide the counts by this number (the log lines in the run) to get a
-#        cost per log line
 import sys, subprocess, re, collections, shutil
 cg, binary, fn = sys.argv[1], sys.argv[2], sys.argv[3]
 top = int(sys.argv[4]) if len(sys.argv) > 4 else 40
@@ -30,8 +22,6 @@ for raw in open(cg):
         costs[addr] += c; total += c
     elif s.startswith('calls='): skip = True
 
-# Find the function's address range in the symbol table. The range runs from
-# the function's address to the next symbol's address.
 syms = []
 for line in subprocess.run([tool('nm'), '-n', binary], capture_output=True, text=True).stdout.splitlines():
     p = line.split()
@@ -47,7 +37,6 @@ if lo is None:
 mine = {a: c for a, c in costs.items() if lo <= a < hi and c}
 fn_total = sum(mine.values())
 
-# Get the inline chain of every address, innermost first.
 addrs = sorted(mine)
 out = subprocess.run([tool('symbolizer'), '--inlining', '--obj=' + binary, '--relativenames'],
                      input='\n'.join('0x%x' % a for a in addrs) + '\n', capture_output=True, text=True).stdout
@@ -55,7 +44,6 @@ chains = out.split('\n\n')
 by = collections.Counter()
 for a, ch in zip(addrs, chains):
     frames = [l for l in ch.strip().splitlines()]
-    # The output comes in pairs of lines: function name, then file:line:col.
     fr = [(frames[i], frames[i + 1].rsplit(':', 1)[0]) for i in range(0, len(frames) - 1, 2)]
     if not fr:
         by[('?', '')] += mine[a]; continue

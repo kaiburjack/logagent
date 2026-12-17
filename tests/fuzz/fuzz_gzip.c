@@ -1,26 +1,7 @@
-/* gzip, over arbitrary bytes.
- *
- * A compressor is either exactly right or quietly wrong. A stream with one bit
- * out of place is still a stream; what notices is a receiver rejecting a whole
- * batch, hours later, with a message about the request rather than about the
- * bit. So the invariant checked here is the only one that means anything --
- * that what comes back out is what went in -- and it is checked over inputs
- * nobody would think to write.
- *
- * The decoder below is deliberately a third implementation, after src/deflate.c
- * and the one in tests/harness.c. It is written from RFC 1951 and RFC 1952,
- * and it is here rather than shared because the fuzz targets link only against
- * src/ -- and because, as tests/fuzz/fuzz_esindex.c puts it about its own
- * restated table, a check that reads the same code it is checking proves
- * nothing. Two decoders that agree with the encoder and with each other is a
- * stronger statement than one.
- */
 #include <string.h>
 
 #include "deflate.h"
 #include "fuzz.h"
-
-/* ------------------------------------------------------- a small inflate -- */
 
 typedef struct {
     const unsigned char *p;
@@ -44,8 +25,6 @@ static unsigned ib_bit(inbits *r)
     return v;
 }
 
-/* Values are packed low bit first; Huffman codes are the exception and read
- * high bit first. RFC 1951 section 3.1.1. */
 static unsigned ib_bits(inbits *r, unsigned count)
 {
     unsigned v = 0;
@@ -75,7 +54,6 @@ static const unsigned char  DE[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
                                        4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
                                        9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
-/* The fixed alphabet by its code ranges, straight out of section 3.2.6. */
 static int fixed_symbol(inbits *r)
 {
     unsigned v = ib_code(r, 7);
@@ -116,7 +94,7 @@ static bool inflate_member(const char *in, size_t n, buf *out)
         unsigned final = ib_bit(&r);
         unsigned type  = ib_bits(&r, 2);
         if (r.bad || type != 1)
-            return false; /* this encoder emits fixed blocks and nothing else */
+            return false;
 
         for (;;) {
             int sym = fixed_symbol(&r);
@@ -156,10 +134,6 @@ static bool inflate_member(const char *in, size_t n, buf *out)
     return crc == crc32_ref((const unsigned char *)out->p, out->len);
 }
 
-/* ------------------------------------------------------------------------- */
-
-/* Where a stream's pieces end: from the input itself, so a mutator steers
- * them, and anything from one byte to more than a window. */
 static size_t next_cut(uint32_t *state, size_t left)
 {
     *state      = *state * 1103515245u + 12345u;
@@ -176,9 +150,6 @@ static uint32_t seed_of(const uint8_t *data, size_t size)
     return h ^ (uint32_t)size;
 }
 
-/* The input, and the input again and again with one byte changing, until it
- * is past every window a stream keeps: the slides are where a stream can lose
- * a byte, and a mutator's inputs are a few kilobytes. */
 static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
 {
     size_t   n = size == 0 ? 0 : ((size_t)300000 / size + 1) * size;
@@ -193,9 +164,6 @@ static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
     return p;
 }
 
-/* The same bytes as a stream, cut where the input says. Within the window it
- * keeps, the stream writes the same member as when all of the input is fed at
- * once, byte for byte. */
 static void stream_check(gzip_ctx *ctx, const uint8_t *data, size_t size, const buf *whole)
 {
     buf      gz = BUF_INIT, back = BUF_INIT;
@@ -217,10 +185,6 @@ static void stream_check(gzip_ctx *ctx, const uint8_t *data, size_t size, const 
     buf_free(&back);
 }
 
-/* The input as documents written in the stream's own window: cut where the
- * input says, every one whose first byte is odd cut back again before it is
- * taken, takes after some documents and not others. What comes out is what
- * was kept. */
 static void in_place_check(gzip_ctx *ctx, const uint8_t *data, size_t size)
 {
     buf      gz = BUF_INIT, back = BUF_INIT, kept = BUF_INIT;
@@ -253,9 +217,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    /* One context for the whole run, which is also how the sink uses it: a
-     * table reused across millions of inputs is the state a mutator gets to
-     * probe, and rebuilding it per input would hide exactly that. */
     static gzip_ctx *ctx;
     if (!ctx && !(ctx = gzip_new()))
         return 0;
@@ -264,12 +225,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     if (gzip_stream_begin(ctx, &gz, size) != 0 || gzip_stream_feed(ctx, &gz, data, size) != 0 ||
         gzip_stream_end(ctx, &gz) != 0) {
-        /* Only an allocation may fail; there is no input it refuses. */
         buf_free(&gz);
         return 0;
     }
 
-    /* A member always has the wrapper, whatever is between. */
     FUZZ_ASSERT(gz.len >= 18, "shorter than a header and a trailer");
     FUZZ_ASSERT((unsigned char)gz.p[0] == 0x1f && (unsigned char)gz.p[1] == 0x8b,
                 "not a gzip member");

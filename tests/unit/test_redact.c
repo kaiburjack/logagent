@@ -22,8 +22,6 @@ static arena *scratch(void)
     return &g_scratch;
 }
 
-/* The suite's standard rule: a handful of keys and every shape. "auth" is in
- * it partly to prove what it does NOT match: "oauth" and "Authorization". */
 static redact_rule std_rule(void)
 {
     redact_rule r         = { 0 };
@@ -37,8 +35,6 @@ static redact_rule std_rule(void)
     return r;
 }
 
-/* Returns the spans the agent masks in s. There are none when
- * redact_may_mask() returns false, else they are those of the full scan. */
 static uint32_t scan_masked(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                             uint32_t cap)
 {
@@ -67,10 +63,6 @@ static bool contains(const char *hay, size_t hay_len, const char *needle)
         CHECK_MEM(msg_, len_, (want));                                                         \
     } while (0)
 
-/* A credential glued onto the end of a token is found at the separator it
- * follows, however long the token before it is. Seventy bytes with no
- * separator in them are past what a key may be, and the token is then skipped
- * as a payload -- up to its first sub-boundary, wherever that falls. */
 static void test_shape_after_a_long_token(void)
 {
     redact_rule r = std_rule();
@@ -79,7 +71,6 @@ static void test_shape_after_a_long_token(void)
     memset(run, 'x', 70);
     run[70] = '\0';
 
-    /* The same credential after a short run and after a long one. */
     CHECK_MASKED(&r, "abc-AKIAIOSFODNN7EXAMPLE end", "abc-[REDACTED] end", 1);
 
     snprintf(in, sizeof(in), "%s-AKIAIOSFODNN7EXAMPLE end", run);
@@ -91,28 +82,19 @@ static void test_shape_after_a_long_token(void)
     snprintf(want, sizeof(want), "%s.[REDACTED] end", run);
     CHECK_MASKED(&r, in, want, 1);
 
-    /* And after a second separator, far into the token. */
     snprintf(in, sizeof(in), "%s_%s_AKIAIOSFODNN7EXAMPLE end", run, run);
     snprintf(want, sizeof(want), "%s_%s_[REDACTED] end", run, run);
     CHECK_MASKED(&r, in, want, 1);
 
-    /* The separator may be the token's own first byte: what stands in front
-     * of the credential is not a word byte, which is all a shape asks. */
     CHECK_MASKED(&r, "see -AKIAIOSFODNN7EXAMPLE end", "see -[REDACTED] end", 1);
     CHECK_MASKED(&r, "see .eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl end",
                  "see .[REDACTED] end", 1);
     CHECK_MASKED(&r, "see _ya29.a0AfH6SMBx1234567890abcdef end", "see _[REDACTED] end", 1);
 
-    /* A long token is still nobody's key: seventy bytes and an equals sign
-     * are a payload with something after it, whatever the bytes spell. */
     snprintf(in, sizeof(in), "%spassword=hunter2 end", run);
     CHECK_MASKED(&r, in, in, 0);
 }
 
-/* A plain word is stepped over without being read as a pair, and that is
- * only right while it is not one: the same word in front of '=' or ':' is a
- * key, at the end of the text it is nothing, and behind a separator it is
- * the tail a key is matched by. */
 static void test_plain_words_and_keys(void)
 {
     redact_rule r = std_rule();
@@ -127,8 +109,6 @@ static void test_plain_words_and_keys(void)
     CHECK_MASKED(&r, "9token=abc 1=2 a=b", "9token=abc 1=2 a=b", 0);
 }
 
-/* A rule made ready once gives what the rule gives, record after record:
- * the pipeline scans with the one it made when it resolved the file. */
 static void test_plan_is_the_rule(void)
 {
     static const char *const LINES[] = {
@@ -166,8 +146,6 @@ static void test_plan_is_the_rule(void)
         }
     }
 
-    /* A key list that changed is a plan to make again; made again, it is
-     * the new list and none of the old. */
     r.keys[0] = "user";
     redact_plan_init(&plan, &r);
     const char *m  = "password=hunter2 user=bob";
@@ -179,12 +157,6 @@ static void test_plan_is_the_rule(void)
     buf_free(&out_plan);
 }
 
-/* A line of near-misses costs a walk, as any line does. Each of these is a
- * quarter of a megabyte of something that opens like a credential and is
- * not one, strung on separators so that every one of them is a place a
- * shape could begin. Read to the end of its run each time, the first two
- * take seconds; the bound is processor time, and wide enough for a scanner
- * running under an instrumenting checker. */
 static void test_near_misses_cost_a_walk(void)
 {
     static const char *const UNITS[] = { "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a" };
@@ -208,9 +180,6 @@ static void test_near_misses_cost_a_walk(void)
     }
 }
 
-/* A scan given no room for spans writes none. The overflow path extends the
- * last span to the end of the line, and with a capacity of zero there is no
- * last span -- the slot before the table is somebody else's memory. */
 static void test_scan_with_no_room(void)
 {
     redact_rule r    = std_rule();
@@ -229,7 +198,7 @@ static void test_clean_line_untouched(void)
     size_t      len = strlen(in);
     uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, nullptr, 0);
     CHECK_U64(n, 0);
-    CHECK(msg == in); /* not merely equal: untouched */
+    CHECK(msg == in);
     CHECK_U64(len, strlen(in));
 }
 
@@ -243,10 +212,8 @@ static void test_logfmt_password(void)
 static void test_quoted_value_with_escapes(void)
 {
     redact_rule r = std_rule();
-    /* err="a \"b\" c" must mask to the real closing quote, quotes kept. */
     CHECK_MASKED(&r, "err=x password=\"a \\\"b\\\" c\" k=v", "err=x password=\"[REDACTED]\" k=v",
                  1);
-    /* An unterminated quote masks through to the end: fail closed. */
     CHECK_MASKED(&r, "password=\"oops it never closes", "password=\"[REDACTED]", 1);
 }
 
@@ -264,51 +231,34 @@ static void test_json_pair_inside_text(void)
                  "refused {\"token\":\"[REDACTED]\",\"a\":1}", 1);
 }
 
-/* A document logged inside a document: the pairs of a string that was
- * serialised wear a backslash on every quote -- three after a second round
- * -- and are still pairs. The lifted field is masked from its decoded value;
- * this is the same text where it is still text, in a message. */
 static void test_serialised_pairs(void)
 {
     redact_rule r = std_rule();
 
-    /* One round: a request body logged as a member of a JSON line. */
     CHECK_MASKED(&r, "{\"event\":\"login\",\"payload\":\"{\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"hunter2\\\"}\"}",
                  "{\"event\":\"login\",\"payload\":\"{\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"[REDACTED]\\\"}\"}", 1);
 
-    /* The same pair in plain text, the way a client logs the body it sent. */
     CHECK_MASKED(&r, "request body: {\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"hunter2\\\"}",
                  "request body: {\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"[REDACTED]\\\"}", 1);
 
-    /* Two rounds: that line as the message of another. */
     CHECK_MASKED(&r, "{\"log\":\"{\\\"payload\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2\\\\\\\"}\\\"}\"}",
                  "{\"log\":\"{\\\"payload\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}\\\"}\"}", 1);
 
-    /* A quote the value itself holds wears more backslashes than the one
-     * that closes it, and does not end the value. */
     CHECK_MASKED(&r, "{\\\"password\\\":\\\"a\\\\\\\"b\\\",\\\"n\\\":1}",
                  "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}", 1);
 
-    /* A value that ends in a backslash: the closing quote's own escaping is
-     * the last one of the run. */
     CHECK_MASKED(&r, "{\\\"password\\\":\\\"a\\\\\\\\\\\",\\\"n\\\":1}",
                  "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}", 1);
 
-    /* A bare key with an escaped value: a logfmt pair inside a serialised
-     * string. */
     CHECK_MASKED(&r, "{\"msg\":\"login password=\\\"hunter2\\\" ok\"}",
                  "{\"msg\":\"login password=\\\"[REDACTED]\\\" ok\"}", 1);
 
-    /* A bare number under an escaped key ends where the structure resumes. */
     CHECK_MASKED(&r, "{\\\"token\\\":12345,\\\"a\\\":1} and {\\\"token\\\":777}\\\"",
                  "{\\\"token\\\":[REDACTED],\\\"a\\\":1} and {\\\"token\\\":[REDACTED]}\\\"", 2);
 
-    /* Unterminated masks through to the end: fail closed. */
     CHECK_MASKED(&r, "{\\\"password\\\":\\\"it never closes",
                  "{\\\"password\\\":\\\"[REDACTED]", 1);
 
-    /* An empty value carries nothing to hide, a key that names no secret is
-     * left alone, and what is already masked scans to nothing. */
     CHECK_MASKED(&r, "{\\\"password\\\":\\\"\\\",\\\"user\\\":\\\"bob\\\",\\\"token\\\":\\\"[REDACTED]\\\"}",
                  "{\\\"password\\\":\\\"\\\",\\\"user\\\":\\\"bob\\\",\\\"token\\\":\\\"[REDACTED]\\\"}", 0);
 }
@@ -316,8 +266,6 @@ static void test_serialised_pairs(void)
 static void test_case_and_suffix(void)
 {
     redact_rule r = std_rule();
-    /* DB_PASSWORD by suffix after '_', X-Api-Key by '-'/'_' folding; oauth
-     * is not auth, and Authorization is not a suffix match either. */
     CHECK_MASKED(&r, "DB_PASSWORD=x X-Api-Key: y oauth=keep",
                  "DB_PASSWORD=[REDACTED] X-Api-Key: [REDACTED] oauth=keep", 2);
     CHECK_MASKED(&r, "Authorization=custom", "Authorization=custom", 0);
@@ -333,32 +281,21 @@ static void test_empty_value_untouched(void)
 static void test_bearer_and_basic(void)
 {
     redact_rule r = std_rule();
-    /* No configured key fires here ("auth" does not match Authorization);
-     * the shape alone must catch both schemes' tokens, keeping the scheme
-     * word readable. */
     CHECK_MASKED(&r,
                  "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc "
                  "and Basic dXNlcjpwYXNzd29yZDEyMw==",
                  "Authorization: Bearer [REDACTED] and Basic [REDACTED]", 2);
-    /* Prose survives: a short word after the scheme word is language. */
     CHECK_MASKED(&r, "Basic auth failed for bob", "Basic auth failed for bob", 0);
     CHECK_MASKED(&r, "Basically abcdefghijklmnopqrstuvwxyz", "Basically abcdefghijklmnopqrstuvwxyz",
                  0);
-    /* More than one blank between the scheme and its token, or a tab. */
     CHECK_MASKED(&r, "hdr Bearer  abcdefghijklmnopqrstuvwxyz", "hdr Bearer  [REDACTED]", 1);
     CHECK_MASKED(&r, "hdr Bearer\tabcdefghijklmnopqrstuvwxyz", "hdr Bearer\t[REDACTED]", 1);
-    /* A token whose '/' or '+' an encoder escaped is one token still. */
     CHECK_MASKED(&r, "{\"h\":\"x Bearer abcdefghijklmnop\\/qrstuvwxyz0123\"}",
                  "{\"h\":\"x Bearer [REDACTED]\"}", 1);
     CHECK_MASKED(&r, "{\"h\":\"x Basic dXNlcjpwYXNzd29y\\u002BZDEyMw==\"}",
                  "{\"h\":\"x Basic [REDACTED]\"}", 1);
 }
 
-/* A scheme is not a secret, and two of them are not either. A client that
- * prepends "Bearer" to a value that already has one is ordinary, and taking
- * only the first token after the scheme masked both words and left the
- * credential -- with scanning resumed past the second scheme word, so the
- * standalone shape, which gets this right on its own, never saw it. */
 static void test_doubled_scheme_under_a_key(void)
 {
     redact_rule r = std_rule();
@@ -366,11 +303,8 @@ static void test_doubled_scheme_under_a_key(void)
                  "token: [REDACTED]", 1);
     CHECK_MASKED(&r, "token: Bearer Basic abcdefghijklmnop",
                  "token: [REDACTED]", 1);
-    /* The ordinary case is unchanged: one scheme, one token, and the word
-     * after the token is not part of the value. */
     CHECK_MASKED(&r, "token: Bearer abcdefghijklmnop expired",
                  "token: [REDACTED] expired", 1);
-    /* A scheme with nothing after it is the whole value. */
     CHECK_MASKED(&r, "token: Bearer Bearer", "token: [REDACTED]", 1);
 }
 
@@ -379,16 +313,10 @@ static void test_jwt_gate_strictness(void)
     redact_rule r = std_rule();
     CHECK_MASKED(&r, "ctx eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9 tail",
                  "ctx [REDACTED] tail", 1);
-    /* Two segments and no signature -- a token cut by a size limit -- still
-     * masks. */
     CHECK_MASKED(&r, "cut eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9", "cut [REDACTED]", 1);
-    /* One segment is not a JWT, and neither is a second segment that does
-     * not open like one. */
     CHECK_MASKED(&r, "eyJhbGciOiJIUzI1NiJ9", "eyJhbGciOiJIUzI1NiJ9", 0);
     CHECK_MASKED(&r, "eyJhbGciOiJIUzI1NiJ9.notbase64at all", "eyJhbGciOiJIUzI1NiJ9.notbase64at all",
                  0);
-    /* A JWT inside a JSON string whose key is nobody's secret: the quoted
-     * key comes to nothing, and the interior must still be scanned. */
     CHECK_MASKED(&r, "{\"data\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9\"}",
                  "{\"data\":\"[REDACTED]\"}", 1);
 }
@@ -397,26 +325,19 @@ static void test_aws_key_boundaries(void)
 {
     redact_rule r = std_rule();
     CHECK_MASKED(&r, "using AKIAIOSFODNN7EXAMPLE now", "using [REDACTED] now", 1);
-    /* Fifteen or seventeen following characters is some other token. */
     CHECK_MASKED(&r, "using AKIAIOSFODNN7EXAMPL now", "using AKIAIOSFODNN7EXAMPL now", 0);
     CHECK_MASKED(&r, "using AKIAIOSFODNN7EXAMPLE2 now", "using AKIAIOSFODNN7EXAMPLE2 now", 0);
-    /* No word boundary before it: part of something else. */
     CHECK_MASKED(&r, "xAKIAIOSFODNN7EXAMPLE", "xAKIAIOSFODNN7EXAMPLE", 0);
 }
 
 static void test_gcp_key_shapes(void)
 {
     redact_rule r = std_rule();
-    /* An API key is AIza + exactly 35 more; one short is some other token. The made-up keys
-     * here are written as two literals, so that the source holds nothing a secret scanner
-     * reports as a leaked key; the compiler joins them. */
     CHECK_MASKED(&r, "key AIza" "SyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZW set", "key [REDACTED] set", 1);
     CHECK_MASKED(&r, "key AIzaSyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZ set",
                  "key AIzaSyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZ set", 0);
-    /* An OAuth access token: the ya29. prefix and a long opaque run. */
     CHECK_MASKED(&r, "tok ya29.a0AfH6SMBxFak3T0k3nF0rT3sts done", "tok [REDACTED] done", 1);
     CHECK_MASKED(&r, "ya29.short", "ya29.short", 0);
-    /* A GCS HMAC access ID for the S3-interoperable API. */
     CHECK_MASKED(&r, "id GOOG1EXAMPLEFAKEHMACID123456 secret elsewhere",
                  "id [REDACTED] secret elsewhere", 1);
     CHECK_MASKED(&r, "GOOG1SHORT", "GOOG1SHORT", 0);
@@ -428,14 +349,10 @@ static void test_pem_block(void)
     CHECK_MASKED(&r,
                  "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\ndef\n-----END RSA PRIVATE KEY----- ok",
                  "[REDACTED] ok", 1);
-    /* Truncated: no END armor masks through to the end. */
     CHECK_MASKED(&r, "-----BEGIN PRIVATE KEY-----\nMIIabc", "[REDACTED]", 1);
-    /* A certificate is handed out, not leaked. */
     CHECK_MASKED(&r, "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----",
                  "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----", 0);
 
-    /* Serialised: behind an escaped line break, a key after a certificate
-     * -- a combined .pem -- and a token on the line after a word. */
     CHECK_MASKED(&r,
                  "{\"b\":\"-----BEGIN CERTIFICATE-----\\nMIIBcertificatebodycertificatebody\\n"
                  "-----END CERTIFICATE-----\\n"
@@ -446,33 +363,19 @@ static void test_pem_block(void)
     CHECK_MASKED(&r, "out=\"issued\\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln\"",
                  "out=\"issued\\n[REDACTED]\"", 1);
     CHECK_MASKED(&r, "keys:\\tAKIAIOSFODNN7EXAMPLE\\r\\nnext", "keys:\\t[REDACTED]\\r\\nnext", 1);
-    /* And the escape's letter still opens a key of its own, as in a path. */
     CHECK_MASKED(&r, "dir=C:\\token=abc", "dir=C:\\token=[REDACTED]", 1);
 
-    /* Two blocks, each ending where it says it does. */
     CHECK_MASKED(&r,
                  "-----BEGIN RSA PRIVATE KEY-----\nAAA\n-----END RSA PRIVATE KEY-----\n"
                  "-----BEGIN RSA PRIVATE KEY-----\nBBB\n-----END RSA PRIVATE KEY-----",
                  "[REDACTED]\n[REDACTED]", 2);
 
-    /* A bundle whose armor does not line up: the END here belongs to a
-     * certificate, so the key block above it never closes. The next header's
-     * own "PRIVATE KEY-----" is 16 bytes that would serve as a terminator for
-     * anything looking for one, and taking it would end the first block past
-     * the second's header -- consuming the "-----BEGIN " that would have been
-     * recognised on its own and leaving MIIsecret in the clear. The search
-     * for an armor stops where the next block starts, so the unterminated
-     * block masks through the one after it instead. */
     CHECK_MASKED(&r,
                  "-----BEGIN PRIVATE KEY-----\nAAA\n-----END CERTIFICATE-----\n"
                  "-----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n-----END RSA PRIVATE KEY-----",
                  "[REDACTED]", 1);
 }
 
-/* A key whose value opens a PEM block. The value walk ends at the first
- * space, inside the header line, and scanning would resume past the
- * "-----BEGIN " that the block detector needs -- masking the ten bytes of the
- * marker and shipping the key underneath it. */
 static void test_pem_as_a_keyed_value(void)
 {
     redact_rule r = std_rule();
@@ -480,13 +383,10 @@ static void test_pem_as_a_keyed_value(void)
                  "api_key: -----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n"
                  "-----END RSA PRIVATE KEY----- done",
                  "api_key: [REDACTED] done", 1);
-    /* And behind a scheme word, where the value is "Basic" and the marker is
-     * the token the scheme walk took after it. */
     CHECK_MASKED(&r,
                  "api_key: Basic -----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n"
                  "-----END RSA PRIVATE KEY----- done",
                  "api_key: [REDACTED] done", 1);
-    /* A quoted one already ended where its quote did. */
     CHECK_MASKED(&r, "api_key: \"-----BEGIN RSA PRIVATE KEY-----\" done",
                  "api_key: \"[REDACTED]\" done", 1);
 }
@@ -494,17 +394,10 @@ static void test_pem_as_a_keyed_value(void)
 static void test_mask_idempotent(void)
 {
     redact_rule r = std_rule();
-    /* Already-masked output must scan to nothing: replayed or double-parsed
-     * logs must not inflate the counter or grow the line. */
     CHECK_MASKED(&r, "password=[REDACTED] x Bearer [REDACTED]",
                  "password=[REDACTED] x Bearer [REDACTED]", 0);
 }
 
-/* Short values, on both sides of the line. A value under a secret's name is
- * masked however short it is -- a password of "200" included -- because the
- * name decides before the value is looked at. A short value under any other
- * name is scanned for what it holds, and one holding a secret of its own is
- * masked like a long one; the rest, a status or a duration, stay as they are. */
 static void test_short_values(void)
 {
     redact_rule r = std_rule();
@@ -547,14 +440,11 @@ static void test_fields_masking(void)
     CHECK_U64(n, 3);
     CHECK_MEM(f[0].val, f[0].val_len, "[REDACTED]");
     CHECK_MEM(f[1].val, f[1].val_len, "call me [REDACTED] ok");
-    CHECK_U64(f[2].val_len, 0); /* an empty value has nothing to hide */
+    CHECK_U64(f[2].val_len, 0);
     CHECK_MEM(f[3].val, f[3].val_len, "{\"password\":\"[REDACTED]\"}");
-    CHECK_MEM(msg, len, "m"); /* a clean message beside dirty fields stays put */
+    CHECK_MEM(msg, len, "m");
 }
 
-/* A lifted field's name is a key whatever its length -- JSON lifts names of
- * up to 128 bytes and logfmt any -- and a property name's last segment is
- * the key there as it is in the text. */
 static void test_a_long_field_name_is_read_by_its_tail(void)
 {
     redact_rule       r      = std_rule();
@@ -582,8 +472,6 @@ static void test_span_overflow_fails_closed(void)
     size_t      len = in.len;
     uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, nullptr, 0);
     CHECK_U64(n, REDACT_MAX_SPANS);
-    /* More hits than the table holds: everything past the last slot is
-     * masked wholesale, scanned or not. */
     CHECK(!contains(msg, len, "verysecret"));
     buf_free(&in);
 }
@@ -594,7 +482,6 @@ static void test_utf8_value_whole(void)
     CHECK_MASKED(&r, "password=пароль x=1", "password=[REDACTED] x=1", 1);
 }
 
-/* The standard rule and the two header names a secret travels under. */
 static redact_rule header_rule(void)
 {
     redact_rule r         = std_rule();
@@ -603,39 +490,24 @@ static redact_rule header_rule(void)
     return r;
 }
 
-/* A value that comes wrapped is the whole of what is wrapped. The walk of an
- * unquoted value ends at a quote, which is right for a value that is
- * followed by the quote closing the string round it -- and masked the
- * wrapper and shipped the secret for every dialect that puts something in
- * front of the quote: a list, a hash rocket, a constructor, a bytes prefix,
- * a nested object. */
 static void test_a_wrapped_value_is_masked_whole(void)
 {
     redact_rule r = std_rule();
-    /* Go's http.Header marshals a header as a list. */
     CHECK_MASKED(&r, "{\"X-Api-Key\":[\"sk_live_abc\"]}", "{\"X-Api-Key\":[REDACTED]}", 1);
     CHECK_MASKED(&r, "token: [abc, def, ghi] rest", "token: [REDACTED] rest", 1);
     CHECK_MASKED(&r, "{\"secret\":[\"one\",\"two\"],\"n\":1}", "{\"secret\":[REDACTED],\"n\":1}", 1);
-    /* Ruby, PHP and Elixir write a pair with a rocket. */
     CHECK_MASKED(&r, "{\"password\"=>\"hunter2\"}", "{\"password\"=>\"[REDACTED]\"}", 1);
     CHECK_MASKED(&r, ":password => 'hunter2', :user => 'bob'",
                  ":password => '[REDACTED]', :user => 'bob'", 1);
-    /* Rust's Debug, and anything else that names a constructor. */
     CHECK_MASKED(&r, "password: Some(\"hunter2\") next", "password: [REDACTED] next", 1);
     CHECK_MASKED(&r, "secret=SecretString(\"hunter2\"), id=3", "secret=[REDACTED], id=3", 1);
-    /* Python's bytes and raw strings. */
     CHECK_MASKED(&r, "password=b'hunter2' x=1", "password=[REDACTED] x=1", 1);
     CHECK_MASKED(&r, "password=rb\"hun ter2\" x=1", "password=[REDACTED] x=1", 1);
-    /* A nested object under a secret's name is the secret. */
     CHECK_MASKED(&r, "\"secret\":{\"pass\":\"x\",\"n\":[1,2]} tail", "\"secret\":[REDACTED] tail", 1);
-    /* And what follows the wrapper is still the value: Spring's {bcrypt}. */
     CHECK_MASKED(&r, "password={bcrypt}$2a$10$abcdefghij user=bob",
                  "password=[REDACTED] user=bob", 1);
-    /* Never closed: to the end, which is the direction to fail in. */
     CHECK_MASKED(&r, "password=[abc def", "password=[REDACTED]", 1);
 
-    /* What it must not become: a value followed by the quote that closes
-     * the string round it ends at that quote, as it always has. */
     CHECK_MASKED(&r, "{\"msg\":\"login password=abc\",\"user\":\"bob\"}",
                  "{\"msg\":\"login password=[REDACTED]\",\"user\":\"bob\"}", 1);
     CHECK_MASKED(&r, "'user=bob password=abc' and more", "'user=bob password=[REDACTED]' and more",
@@ -643,15 +515,9 @@ static void test_a_wrapped_value_is_masked_whole(void)
     CHECK_MASKED(&r, "password: [REDACTED] again", "password: [REDACTED] again", 0);
 }
 
-/* A header's value is everything the header says. Bearer and Basic are two
- * schemes of many -- Token, ApiKey, Negotiate, NTLM, SSWS -- and with only
- * those two known, the others had the scheme's name masked and the
- * credential shipped beside it. A Cookie is a list, and its first member is
- * not the session. */
 static void test_a_header_value_is_masked_whole(void)
 {
     redact_rule r = header_rule();
-    /* However many blanks stand between the scheme and the token. */
     CHECK_MASKED(&r, "Authorization: Bearer  abcdefghijklmnopqrstuvwxyz", "Authorization: [REDACTED]",
                  1);
     CHECK_MASKED(&r, "Authorization: Token\t9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
@@ -668,21 +534,16 @@ static void test_a_header_value_is_masked_whole(void)
     CHECK_MASKED(&r,
                  "Authorization: Digest username=\"bob\", realm=\"x\", response=\"6629fae4\" done",
                  "Authorization: [REDACTED] done", 1);
-    /* The next header is the next header. */
     CHECK_MASKED(&r, "x-api-key: abc123, user-agent: curl", "x-api-key: [REDACTED], user-agent: curl",
                  1);
     CHECK_MASKED(&r, "password: abc, user: bob", "password: [REDACTED], user: bob", 1);
 }
 
-/* A value given with an equals sign ends at white space, or where the next
- * pair begins -- not at the first comma or ampersand in it. A password is
- * where such characters are. */
 static void test_a_value_ends_where_the_next_pair_begins(void)
 {
     redact_rule r = std_rule();
     CHECK_MASKED(&r, "password=p@ss,w0rd! user=bob", "password=[REDACTED] user=bob", 1);
     CHECK_MASKED(&r, "password=a;b&c;d user=bob", "password=[REDACTED] user=bob", 1);
-    /* The lists of pairs that are written with them still are. */
     CHECK_MASKED(&r, "User(name=bob, password=x1, id=3)", "User(name=bob, password=[REDACTED], id=3)",
                  1);
     CHECK_MASKED(&r, "GET /login?password=abc&user=bob HTTP/1.1",
@@ -692,10 +553,6 @@ static void test_a_value_ends_where_the_next_pair_begins(void)
     CHECK_MASKED(&r, "{password=abc}", "{password=[REDACTED]}", 1);
 }
 
-/* Blanks round the separator are still a pair. Jackson's pretty printer
- * writes "key" : "value"; INI, TOML, HCL and half of all code write
- * key = value. With the separator required to touch the key, each of those
- * shipped its secret in the message. */
 static void test_blanks_round_the_separator(void)
 {
     redact_rule r = std_rule();
@@ -706,47 +563,32 @@ static void test_blanks_round_the_separator(void)
     CHECK_MASKED(&r, "password= hunter2 x", "password= [REDACTED] x", 1);
     CHECK_MASKED(&r, "db_password   =   \"hunter2\"", "db_password   =   \"[REDACTED]\"", 1);
     CHECK_MASKED(&r, "secret\t:\thunter2", "secret\t:\t[REDACTED]", 1);
-    /* A word with a blank after it and no separator is a word. */
     CHECK_MASKED(&r, "the password was wrong = rejected", "the password was wrong = rejected", 0);
 }
 
-/* Where a key begins and ends. A key is not always a token with nothing
- * against it: an escape letter sits in front of one in a string that was
- * serialised, some dialects quote theirs with an apostrophe, a form body
- * brackets it, and a property name is longer than a key may be while its
- * last segment is one. */
 static void test_where_a_key_begins_and_ends(void)
 {
     redact_rule r = header_rule();
-    /* An escaped line break, then the header. */
     CHECK_MASKED(&r, "send: b'GET / HTTP/1.1\\r\\nAuthorization: Token abc\\r\\n'",
                  "send: b'GET / HTTP/1.1\\r\\nAuthorization: [REDACTED]\\r\\n'", 1);
     CHECK_MASKED(&r, "{\"stdout\":\"HOME=/root\\nPASSWORD=hunter2\\n\"}",
                  "{\"stdout\":\"HOME=/root\\nPASSWORD=[REDACTED]\\n\"}", 1);
-    /* Python's dict repr. */
     CHECK_MASKED(&r, "{'user': 'bob', 'password': 'hunter2'}",
                  "{'user': 'bob', 'password': '[REDACTED]'}", 1);
-    /* A quoted key with an escape letter against its quote. */
     CHECK_MASKED(&r, "x\\t\"password\":\"hunter2\"", "x\\t\"password\":\"[REDACTED]\"", 1);
-    /* Rails and PHP form bodies. */
     CHECK_MASKED(&r, "user[password]=hunter2&user[name]=bob",
                  "user[password]=[REDACTED]&user[name]=bob", 1);
-    /* Seventy-two bytes of property name, the last segment of which is the
-     * key. */
     CHECK_MASKED(&r,
                  "spring.security.oauth2.client.registration.my-client-name.client-secret=abc123 end",
                  "spring.security.oauth2.client.registration.my-client-name.client-secret=[REDACTED] "
                  "end",
                  1);
-    /* The same name quoted, as JSON writes a member's and a nested object
-     * serialised into a field's value carries it. */
     CHECK_MASKED(&r,
                  "{\"spring.security.oauth2.client.registration.my-client-name.client-secret\":"
                  "\"abc123\"}",
                  "{\"spring.security.oauth2.client.registration.my-client-name.client-secret\":"
                  "\"[REDACTED]\"}",
                  1);
-    /* Sixty-five bytes, one past what a key may be, is such a name too. */
     char name[66], in[128], want[128];
     memset(name, 'a', 58);
     memcpy(name + 58, "-secret", sizeof("-secret"));
@@ -756,21 +598,15 @@ static void test_where_a_key_begins_and_ends(void)
     snprintf(in, sizeof(in), "{\"%s\":\"abc123\"}", name);
     snprintf(want, sizeof(want), "{\"%s\":\"[REDACTED]\"}", name);
     CHECK_MASKED(&r, in, want, 1);
-    /* An apostrophe after a word is not a key's. */
     CHECK_MASKED(&r, "the token's owner: bob", "the token's owner: bob", 0);
 }
 
-/* The two shapes that were told apart from prose too strictly. Basic's
- * credential is base64 of user:password, and that of root:root is twelve
- * characters; what tells it from a word is what it decodes to. And a PGP
- * private key's armor says BLOCK after KEY. */
 static void test_short_basic_and_pgp_armor(void)
 {
     redact_rule r = std_rule();
     CHECK_MASKED(&r, "the header was Basic cm9vdDpyb290 today", "the header was Basic [REDACTED] today",
                  1);
     CHECK_MASKED(&r, "Basic dXNlcjpwYXNz", "Basic [REDACTED]", 1);
-    /* Words of the same length and alphabet that are not a credential. */
     CHECK_MASKED(&r, "Basic settings were applied", "Basic settings were applied", 0);
     CHECK_MASKED(&r, "Basic authentication failed", "Basic authentication failed", 0);
     CHECK_MASKED(&r, "Basic checksum mismatch", "Basic checksum mismatch", 0);
@@ -781,50 +617,31 @@ static void test_short_basic_and_pgp_armor(void)
                  "key: [REDACTED] after", 1);
 }
 
-/* A match hides nothing. What stands inside a value, or is glued on behind
- * it, is scanned like any other text and found as what it is. With the
- * scan going on behind the value instead -- which is how it went -- every
- * new way of reading a pair was also a new way of taking the next pair's
- * key along with the value and leaving that pair's own value standing. Each
- * of these lines is one a comparison of the two scanners over ten million
- * random ones turned up. */
 static void test_a_match_hides_nothing(void)
 {
     redact_rule r = header_rule();
 
-    /* The value runs into the key of the pair behind it, and that pair's
-     * value is masked too. */
     CHECK_MASKED(&r, "token => p@ss!_db_password:\t\"hunter2\" x",
                  "token => [REDACTED]\t\"[REDACTED]\" x", 2);
     CHECK_MASKED(&r, "password: abc_x-api-key: s3cr3t next", "password: [REDACTED] [REDACTED] next",
                  2);
-    /* A quoted value that is itself the key of what follows. */
     CHECK_MASKED(&r, "client-secret:\"auth\":12345 x", "client-secret:\"[REDACTED]\":[REDACTED] x", 2);
     CHECK_MASKED(&r, "'client-secret':'PASSWORD:'p@ss,w0rd!' x",
                  "'client-secret':'[REDACTED]'[REDACTED]' x", 2);
-    /* A scheme and its token behind a character that was part of the
-     * value. */
     CHECK_MASKED(&r, "token = x&Bearer abcdefghijklmnopqrstuvwxyz end",
                  "token = [REDACTED] [REDACTED] end", 2);
-    /* A PEM block whose armor the value ended in. */
     CHECK_MASKED(&r,
                  "secret=x,-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY----- "
                  "end",
                  "secret=[REDACTED] end", 1);
-    /* A credential glued into the key of a pair that matched. */
     CHECK_MASKED(&r, "id.AKIAIOSFODNN7EXAMPLE-client-secret : \"x1\" end",
                  "id.[REDACTED]-client-secret : \"[REDACTED]\" end", 2);
-    /* A key glued to the end of a credential. */
     CHECK_MASKED(&r, "Basic cm9vdDpyb290cm9vdDpyb290-x-api-key: s3cr3t end",
                  "Basic [REDACTED]: [REDACTED] end", 2);
-    /* A key whose opening quote closed the value before it. */
     CHECK_MASKED(&r, "password= \"a b \"token\"=>p@ss end",
                  "password= \"[REDACTED]\"token\"=>[REDACTED] end", 2);
 }
 
-/* The spans are sorted and disjoint whatever order they are found in: a
- * shape inside a key is found after the value behind that key, and a pair
- * inside a value after the value. */
 static void test_spans_are_sorted_whatever_the_order(void)
 {
     redact_rule r = header_rule();
@@ -838,16 +655,9 @@ static void test_spans_are_sorted_whatever_the_order(void)
         if (i)
             CHECK(sp[i].start > sp[i - 1].end);
     }
-    /* The inner pair's value is inside the outer one's, and is one span
-     * with it. */
     CHECK_MASKED(&r, line, "a.[REDACTED]-token : \"[REDACTED]\" k.[REDACTED]_secret=[REDACTED]", 4);
 }
 
-/* A key is the token or the tail of it behind a separator, whichever of the
- * rule's keys it is and however many of them end in the same letter -- and
- * a word that only ends like a key, or has one in its middle, is not one.
- * Every key of the rule, as the whole token and as a tail, in each of the
- * three spellings of a pair; and its neighbours that must stay. */
 static void test_a_key_is_a_tokens_tail(void)
 {
     static const char *const keys[] = { "password", "passwd",     "secret",      "token",
@@ -871,23 +681,16 @@ static void test_a_key_is_a_tokens_tail(void)
                 CHECK_MASKED(&r, line, want, 1);
             }
         }
-        /* The key with a letter in front of it, or behind it, is another
-         * word. */
         char line[160];
         snprintf(line, sizeof(line), "x%s=v4lue end", keys[k]);
         CHECK_MASKED(&r, line, line, 0);
         snprintf(line, sizeof(line), "%sx: v4lue end", keys[k]);
         CHECK_MASKED(&r, line, line, 0);
     }
-    /* Words that end as a key ends, in front of a separator, by the dozen. */
     CHECK_MASKED(&r, "http://gateway:8080/ok thread: main and: then upstream=logdemo",
                  "http://gateway:8080/ok thread: main and: then upstream=logdemo", 0);
-    /* The upper case of it, and the dash for the underscore. */
     CHECK_MASKED(&r, "X-API-KEY: abc123 PASSWORD=hunter2", "X-API-KEY: [REDACTED] PASSWORD=[REDACTED]",
                  2);
-    /* A token shorter than every key that ends as it does, at the very start
-     * of a text that has nothing in front of it: there is no tail of the
-     * token to look at, and no byte before the token to read. */
     static const char shorts[] = "d=1 n: 2 y=3 e: 4 t=5 l: 6";
     char             *exact    = malloc(sizeof(shorts) - 1);
     CHECK(exact != nullptr);
@@ -896,7 +699,6 @@ static void test_a_key_is_a_tokens_tail(void)
         redact_span sp[REDACT_MAX_SPANS];
         for (size_t from = 0; from < sizeof(shorts) - 1; from += 4)
             CHECK_U64(scan_masked(&r, exact + from, sizeof(shorts) - 1 - from, sp, REDACT_MAX_SPANS), 0);
-        /* And as the name of a field, which is asked the same question. */
         char *key = malloc(1);
         CHECK(key != nullptr);
         if (key) {
@@ -909,12 +711,9 @@ static void test_a_key_is_a_tokens_tail(void)
         }
         free(exact);
     }
-    /* A word behind a backslash may begin with an escape's letter. */
     CHECK_MASKED(&r, "line one\\ntoken=abc123 x", "line one\\ntoken=[REDACTED] x", 1);
     CHECK_MASKED(&r, "line one\\nnotes=abc123 x", "line one\\nnotes=abc123 x", 0);
 }
-
-/* ------------------------------------------------- the proof before the scan -- */
 
 static uint32_t g_rng = 2463534242u;
 
@@ -926,23 +725,18 @@ static uint32_t rnd(uint32_t n)
     return n ? g_rng % n : 0;
 }
 
-/* Appends what fits of `str`, always leaving room for nothing more than cap
- * allows. */
 static void app(char *out, size_t cap, size_t *n, const char *str)
 {
     for (size_t i = 0; str[i] && *n + 1 < cap; i++)
         out[(*n)++] = str[i];
 }
 
-/* A piece of a line: a key in some spelling, a separator, a value, a shape
- * whole or cut short, something that looks like one and is not, or bytes. */
 static size_t put_piece(char *out, size_t cap, const redact_rule *r)
 {
     static const char *const SEPS[]   = { "=", ":", " = ", " : ", "=>", "\":\"", ": ", "'='", "]=" };
     static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
                                           "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
                                           "x", "", "[REDACTED]", "a,b;c&d" };
-    /* The Google API key in two literals, as in test_gcp_key_shapes. */
     static const char *const SHAPES[] = {
         "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
@@ -956,7 +750,7 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     size_t n = 0;
     switch (rnd(7)) {
     case 0:
-    case 1: { /* a key, spelled any way, with something round it */
+    case 1: {
         if (!r->key_count)
             break;
         const char *k = r->keys[rnd(r->key_count)];
@@ -985,19 +779,19 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     case 3:
         app(out, cap, &n, NEAR[rnd(_Countof(NEAR))]);
         break;
-    case 4: { /* printable */
+    case 4: {
         unsigned len = rnd(24);
         for (unsigned i = 0; i < len && n + 1 < cap; i++)
             out[n++] = (char)(' ' + rnd(95));
         break;
     }
-    case 5: { /* anything at all */
+    case 5: {
         unsigned len = rnd(12);
         for (unsigned i = 0; i < len && n + 1 < cap; i++)
             out[n++] = (char)rnd(256);
         break;
     }
-    default: { /* words */
+    default: {
         static const char *const WORDS[] = { "upstream", "http://logdemo:8080/ok", "answered",
                                              "2026-11-28T17:48:02.602+01:00", "INFO", "[nio-8080-exec-7]",
                                              "dev.logagent.logdemo.Gateway", "GET", "/api/v1/items",
@@ -1011,10 +805,6 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     return n;
 }
 
-/* The proof is a filter in front of the scanner, so the scanner is its
- * oracle: over lines made of every kind of piece, under rules of every
- * shape, whatever the full walk masks the proof must not clear -- and the
- * scan the agent makes, proof and all, must come to the same spans. */
 static void test_the_proof_never_clears_what_is_masked(void)
 {
     static const char *const POOL[] = { "password", "passwd",      "secret",     "token",
@@ -1050,8 +840,6 @@ static void test_the_proof_never_clears_what_is_masked(void)
                 wrong++;
             if (na != nb || memcmp(a, b, na * sizeof(*a)) != 0)
                 differ++;
-            /* Every way the machine has comes to the same answer, at every
-             * length. */
             unsigned had = 0;
             bool     first = false;
             for (size_t w = 0; w < _Countof(WAYS); w++) {
@@ -1069,18 +857,14 @@ static void test_the_proof_never_clears_what_is_masked(void)
         }
     }
     CHECK(lines == 100000);
-    CHECK(masked > 10000); /* the generator does make secrets */
-    CHECK(cleared > 1000); /* and lines the proof can clear */
-    CHECK(ways >= 2);      /* the scalar way and this machine's own */
+    CHECK(masked > 10000);
+    CHECK(cleared > 1000);
+    CHECK(ways >= 2);
     CHECK_U64(wrong, 0);
     CHECK_U64(differ, 0);
     CHECK_U64(ways_differ, 0);
 }
 
-/* What a node writes, cleared without a walk; and each opening, wherever it
- * stands in a text -- either side of every sixteen-byte step, in the tail the
- * last step reads moved down from the text's end, and in a text shorter than
- * a step -- not cleared. */
 static void test_the_proof_clears_clean_lines(void)
 {
     redact_rule r = std_rule();
@@ -1124,12 +908,6 @@ static void test_the_proof_clears_clean_lines(void)
     CHECK_U64(missed, 0);
 }
 
-/* A text shorter than a step is one step from its two halves, and a longer
- * one ends in a step whose second half is moved down from the text's end: at
- * every length up to four steps, so every length of that last half, with
- * bytes of the openings in every place, the same answer as the proof a place
- * at a time. And a text shorter than every opening is cleared without a look,
- * which is exact: none fits in it. */
 static void test_texts_proven_alike_at_every_length(void)
 {
     static const char *const WAYS[]  = { "neon", "ssse3" };
@@ -1149,8 +927,6 @@ static void test_texts_proven_alike_at_every_length(void)
         for (unsigned n = 0; n < (len < 16 ? 20000u : 4000u); n++) {
             for (size_t i = 0; i < len; i++)
                 text[i] = ALPHA[rnd(sizeof(ALPHA) - 1)];
-            /* Half of them with an opening, or the first bytes of one -- the
-             * near misses -- somewhere in them, cut off where the text ends. */
             if (rnd(2)) {
                 const char *o  = OPENINGS[rnd(_Countof(OPENINGS))];
                 size_t      at = rnd((uint32_t)len), ol = 1 + rnd((uint32_t)strlen(o));
@@ -1170,7 +946,7 @@ static void test_texts_proven_alike_at_every_length(void)
             differ += redact_may_mask(&plan, text, len) != want;
         }
     }
-    CHECK(tried >= 15 * 20000 + 49 * 4000); /* this machine has a vector way */
+    CHECK(tried >= 15 * 20000 + 49 * 4000);
     CHECK(found > 30000);
     CHECK_U64(differ, 0);
 
@@ -1183,10 +959,6 @@ static void test_texts_proven_alike_at_every_length(void)
     CHECK(redact_may_mask(&plan, "a TOKEN", 7));
 }
 
-/* A terminal's colours are no part of a word: a key or a credential right
- * behind one stands at a boundary like any other. Loggers colour what they
- * write when it is piped as well -- zerolog's console writer, Traefik's --
- * and a line no parser strips comes to the redactor with the codes in it. */
 static void test_colour_codes_are_boundaries(void)
 {
     redact_rule r = std_rule();
@@ -1200,17 +972,11 @@ static void test_colour_codes_are_boundaries(void)
     CHECK_MASKED(&r, "hdr \x1b[1mBearer abcdefghijklmnopqrstuvwxyz\x1b[22m",
                  "hdr \x1b[1mBearer [REDACTED]\x1b[22m", 1);
     CHECK_MASKED(&r, "key \x1b[35mAKIAIOSFODNN7EXAMPLE\x1b[0m", "key \x1b[35m[REDACTED]\x1b[0m", 1);
-    /* A space is no part of a code, whatever the grammar allows. */
     CHECK_MASKED(&r, "\x1b[ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9", "\x1b[ [REDACTED]", 1);
-    /* Whatever stands before the code. */
     CHECK_MASKED(&r, "x\x1b[1mpassword=hunter2", "x\x1b[1mpassword=[REDACTED]", 1);
-    /* A key with no separator is no pair, coloured or not. */
     CHECK_MASKED(&r, "\x1b[1mpassword\x1b[0m reset", "\x1b[1mpassword\x1b[0m reset", 0);
 }
 
-/* JSON may write any character as \uXXXX, and Go's encoder writes '&', '<'
- * and '>' so by default: a query string inside a JSON line has its pairs
- * behind \u0026. The key, or the credential, begins after the escape. */
 static void test_unicode_escape_before_a_key(void)
 {
     redact_rule r = std_rule();
@@ -1220,15 +986,10 @@ static void test_unicode_escape_before_a_key(void)
                  "{\"q\":\"a=1\\u0026API_KEY=[REDACTED]\\u0026b=2\"}", 1);
     CHECK_MASKED(&r, "{\"h\":\"\\u003ceyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9\\u003e\"}",
                  "{\"h\":\"\\u003c[REDACTED]\\u003e\"}", 1);
-    /* Four hex digits make the escape; a word that only looks like the
-     * end of one is a word. */
     CHECK_MASKED(&r, "{\"q\":\"u0026password=x\"}", "{\"q\":\"u0026password=x\"}", 0);
     CHECK_MASKED(&r, "{\"q\":\"\\u00g6password=x\"}", "{\"q\":\"\\u00g6password=x\"}", 0);
 }
 
-/* A form body's bracketed name -- user[password] -- names a secret in a JSON
- * key as it does in the body itself: as a lifted field's name, and as the
- * key of a pair in the raw line. */
 static void test_bracketed_json_key(void)
 {
     redact_rule r = std_rule();
@@ -1251,12 +1012,6 @@ static void test_bracketed_json_key(void)
                  "{\\\"user[password]\\\":\\\"[REDACTED]\\\"}", 1);
 }
 
-/* A value may stand on the line after its key: YAML writes a long scalar so,
- * and a block scalar always; a multiline record joins such lines with real
- * line breaks, a serialised string with escaped ones. */
-/* A table full of spans masks from the last span it holds to the end: a
- * credential glued into the key whose value overflowed it lies behind that
- * span, and is masked with the rest. */
 static void test_overflow_covers_a_credential_in_the_key(void)
 {
     redact_rule r = std_rule();
@@ -1284,17 +1039,13 @@ static void test_value_on_the_next_line(void)
     CHECK_MASKED(&r, "password=\nhunter2", "password=\n[REDACTED]", 1);
     CHECK_MASKED(&r, "{\"log\":\"password:\\n  hunter2\"}", "{\"log\":\"password:\\n  [REDACTED]\"}",
                  1);
-    /* A block scalar is every line indented as far as its first. */
     CHECK_MASKED(&r, "db:\n  password: |\n    hunter2\n    and more\n  user: bob",
                  "db:\n  password: |\n    [REDACTED]\n  user: bob", 1);
     CHECK_MASKED(&r, "secret: >-\n  folded\n\n  still\nnext: 1", "secret: >-\n  [REDACTED]\nnext: 1",
                  1);
-    /* An escaped break with nothing indented behind it is no break, and the
-     * value begins at the backslash -- masked with it, as it always was. */
     CHECK_MASKED(&r, "{\"log\":\"password:\\nhunter2\"}", "{\"log\":\"password:[REDACTED]\"}", 1);
     CHECK_MASKED(&r, "password=\\nimda1 x", "password=[REDACTED] x", 1);
     CHECK_MASKED(&r, "password: \\r\\nhunter2", "password: [REDACTED]", 1);
-    /* A key at the end of the text has nothing to hide. */
     CHECK_MASKED(&r, "password:\n", "password:\n", 0);
 }
 

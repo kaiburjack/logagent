@@ -1,13 +1,3 @@
-/* test_server.c -- tests for the HTTP server, mostly for when every slot is
- * taken.
- *
- * Every pod can reach the listener, it has a fixed number of slots, and the
- * kubelet's probes go to it. These tests check three rules. A connection that
- * has sent no request is closed to make room for a new one, the oldest first.
- * A connection whose client stopped reading its response is also closed to
- * make room, the one stuck longest first. A connection that is being served,
- * such as a stream with a subscriber, is never closed to make room.
- */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -50,8 +40,6 @@ static http_route_result on_stream(void *ud, const http_request *req, http_conn 
     return HTTP_ROUTE_STREAM;
 }
 
-/* A response larger than the socket buffers between the two ends can hold.
- * net.ipv4.tcp_wmem limits a send buffer to four megabytes. */
 enum { BIG = 6 << 20 };
 static http_route_result on_big(void *ud, const http_request *req, http_conn *c)
 {
@@ -75,10 +63,6 @@ static int dial_with(int port, const char *say, int rcvbuf)
     if (fd < 0)
         return -1;
     if (rcvbuf) {
-        /* Use a small receive window and announce a small segment size. The
-         * kernel sizes the other end's send buffer by the segment size, and
-         * the loopback segment is so large that a megabyte would otherwise
-         * fit into the buffer whole. */
         int mss = 536;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         (void)setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss));
@@ -102,8 +86,6 @@ static int dial(int port, const char *say)
     return dial_with(port, say, 0);
 }
 
-/* Reads everything the server has sent so far, without waiting for more.
- * Returns the number of bytes read. */
 static size_t heard(int fd, char *out, size_t cap)
 {
     size_t have = 0;
@@ -117,8 +99,6 @@ static size_t heard(int fd, char *out, size_t cap)
     return have;
 }
 
-/* Returns whether the server has closed the connection. A peek shows that as
- * a read of 0 bytes, not as a read that would block. */
 static bool hung_up(int fd)
 {
     char    c;
@@ -126,11 +106,6 @@ static bool hung_up(int fd)
     return n == 0;
 }
 
-/* Returns whether the server closed this connection before it sent the whole
- * BIG response. In that case the bytes still in the kernel buffers arrive,
- * and then the end of the stream. For a connection that is still being
- * served, the bytes stop once the kernel buffers are empty, because this
- * function does not run the loop, and the stream does not end. */
 static bool cut_short(int fd)
 {
     static char sink[1 << 16];
@@ -151,9 +126,6 @@ static bool cut_short(int fd)
     }
 }
 
-/* Returns whether the server has closed the connection. That shows as the end
- * of the stream, or as a reset, which a close sends when the server did not
- * read all the bytes the client sent. */
 static bool ended(int fd)
 {
     char    c;
@@ -161,9 +133,6 @@ static bool ended(int fd)
     return n == 0 || (n < 0 && errno == ECONNRESET);
 }
 
-/* Returns the socket that the server accepted for the connection `fd`
- * opened. It is the descriptor in this process whose peer address is the
- * local address of `fd`. Returns -1 if there is none. */
 static int accepted_for(int fd)
 {
     struct sockaddr_in mine = { 0 };
@@ -181,13 +150,6 @@ static int accepted_for(int fd)
     return -1;
 }
 
-/* Checks that a client that disappears without closing (a node loses power,
- * a network partition) is detected within about a minute. Every accepted
- * connection gets keepalive probes when idle, and data sent on it may stay
- * unacknowledged for that long and no longer. With the kernel's defaults
- * detection would take two hours of idle time, or 15 minutes of
- * retransmitting what a subscription writes, and the slot would stay taken
- * the whole time. */
 static void test_a_vanished_peer_is_found_out(void)
 {
     metrics_reset();
@@ -244,9 +206,6 @@ static void test_a_vanished_peer_is_found_out(void)
     loop_free(l);
 }
 
-/* Returns the closed-connection count of the listener "test" for `reason`,
- * read from the rendered metrics page as a scrape reads it. Returns ~0 if the
- * series is missing. */
 static unsigned long long closed_for(const char *reason)
 {
     buf  page = BUF_INIT;
@@ -290,14 +249,11 @@ static void test_a_full_listener(void)
         return;
     }
 
-    /* Open the stream first, so that it is the oldest connection from now
-     * on. */
     int subscriber = dial(port, "GET /stream HTTP/1.1\r\n\r\n");
     turn(l, 4);
     CHECK(subscriber >= 0);
     CHECK(g_stream != nullptr);
 
-    /* Fill the other slots with connections that send no complete request. */
     int silent[SILENT + 6];
     for (int i = 0; i < SILENT; i++) {
         silent[i] = dial(port, i % 2 ? "GET /met" : nullptr);
@@ -307,8 +263,6 @@ static void test_a_full_listener(void)
     for (int i = 0; i < SILENT; i++)
         CHECK(!hung_up(silent[i]));
 
-    /* A probe gets a response, and the oldest silent connection is closed to
-     * make room for it. */
     int  probe = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
     char said[512];
     turn(l, 6);
@@ -317,9 +271,6 @@ static void test_a_full_listener(void)
     CHECK(!hung_up(silent[1]));
     CHECK_U64(closed_for("silent"), 1);
 
-    /* Open six more silent connections, one after another. Each one that
-     * finds no free slot closes the oldest silent connection, never the
-     * stream. */
     for (int i = SILENT; i < SILENT + 6; i++) {
         silent[i] = dial(port, nullptr);
         CHECK(silent[i] >= 0);
@@ -329,9 +280,6 @@ static void test_a_full_listener(void)
     CHECK(g_stream != nullptr && http_stream_write(g_stream, "still here\n", 11));
     turn(l, 6);
     CHECK(heard(subscriber, said, sizeof(said)) > 0 && strstr(said, "still here") != nullptr);
-    /* The first of the six took the probe's free slot. The other five each
-     * closed a silent one. No other connection was closed early or
-     * refused. */
     CHECK_U64(closed_for("silent"), 6);
     CHECK_U64(closed_for("unread"), 0);
     CHECK_U64(closed_for("turned_away"), 0);
@@ -349,12 +297,6 @@ static void test_a_full_listener(void)
     metrics_reset();
 }
 
-/* Checks a probe whose request is already in its socket, with a burst of
- * connections queued behind it. The listener accepts the whole queue before
- * it reads from any of them. With every slot taken, the probe is accepted in
- * the same millisecond as the rest and is not read yet, so it can look as
- * silent as they are. The probe has sent a request, so it must get a
- * response, and silent connections must be closed to make room instead. */
 static void test_a_probe_queued_before_a_burst(void)
 {
     enum { SLOTS = 8, BURST = 2 * SLOTS };
@@ -380,8 +322,6 @@ static void test_a_probe_queued_before_a_burst(void)
         return;
     }
 
-    /* Open every connection and write the probe's request before the loop
-     * runs once. */
     int probe = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
     int burst[BURST];
     for (int i = 0; i < BURST; i++)
@@ -390,7 +330,6 @@ static void test_a_probe_queued_before_a_burst(void)
 
     char said[512];
     CHECK(probe >= 0 && heard(probe, said, sizeof(said)) > 0 && strstr(said, " 200 ") != nullptr);
-    /* Only silent connections were closed to make room, never the probe. */
     CHECK(closed_for("silent") >= BURST + 1 - SLOTS);
 
     for (int i = 0; i < BURST; i++)
@@ -404,14 +343,6 @@ static void test_a_probe_queued_before_a_burst(void)
     metrics_reset();
 }
 
-/* Checks clients that send a request and then stop reading, such as a
- * scraper that hangs, or anyone on the pod network who wants the probes to
- * fail. Each response is larger than the socket buffers, so every response is
- * still being written when all slots are taken. None of these connections is
- * silent. If they kept their slots until the idle deadline (ten seconds) and
- * then reconnected, the kubelet's probe would find no slot three times in a
- * row and restart a healthy agent. So the connection stuck longest is closed
- * to make room, as a silent one is. */
 static void test_peers_that_stop_reading(void)
 {
     enum { SLOTS = 6, STUCK = SLOTS - 1 };
@@ -454,8 +385,6 @@ static void test_peers_that_stop_reading(void)
     for (int i = 0; i < STUCK; i++)
         CHECK(!hung_up(stuck[i]));
 
-    /* A probe gets a response, and the first stuck connection is closed to
-     * make room for it. */
     int  probe = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
     char said[512];
     turn(l, 6);
@@ -463,9 +392,6 @@ static void test_peers_that_stop_reading(void)
     CHECK(cut_short(stuck[0]));
     CHECK_U64(closed_for("unread"), 1);
 
-    /* Open three more, one after another. The first takes the probe's free
-     * slot. The next two each close the connection stuck longest, and never
-     * the subscriber. */
     for (int i = STUCK; i < STUCK + 3; i++) {
         stuck[i] = dial_with(port, "GET /big HTTP/1.1\r\n\r\n", 1024);
         CHECK(stuck[i] >= 0);
@@ -491,10 +417,6 @@ static void test_peers_that_stop_reading(void)
     metrics_reset();
 }
 
-/* Checks the other cases where the listener closes a connection without a
- * response, and that each one is counted: a new connection when every slot
- * is being served, a connection past its deadline, and a stream whose client
- * stopped reading. */
 static void test_what_is_ended_unanswered(void)
 {
     enum { SLOTS = 3 };
@@ -523,7 +445,6 @@ static void test_what_is_ended_unanswered(void)
         return;
     }
 
-    /* Fill every slot with a stream: one that nobody reads, and two more. */
     int subscriber = dial_with(port, "GET /stream HTTP/1.1\r\n\r\n", 1024);
     turn(l, 4);
     http_conn *stream = g_stream;
@@ -533,29 +454,22 @@ static void test_what_is_ended_unanswered(void)
     turn(l, 4);
     CHECK(subscriber >= 0 && third >= 0 && other >= 0 && stream != nullptr);
 
-    /* A new connection finds no slot and is closed without a response. */
     int late = dial(port, "GET /healthz HTTP/1.1\r\n\r\n");
     turn(l, 4);
     CHECK(late >= 0 && ended(late));
     CHECK_U64(closed_for("turned_away"), 1);
 
-    /* The third stream's client closes, and a request that never finishes
-     * its head takes the slot. */
     close(third);
     turn(l, 4);
     int waiting = dial(port, "GET /met");
     turn(l, 4);
     CHECK(waiting >= 0 && !hung_up(waiting));
 
-    /* Write to the first stream until its client's receive window is full. */
     static char chunk[64 * 1024];
     memset(chunk, 'y', sizeof(chunk));
     for (int i = 0; i < 64 && stream && http_stream_write(stream, chunk, sizeof(chunk)); i++)
         turn(l, 1);
 
-    /* Move past the request deadline, with the request still unfinished, and
-     * past the stall deadline, with the stream still not drained. Both are
-     * closed. The other stream has drained and stays open. */
     mono_advance(61000);
     turn(l, 8);
     CHECK(hung_up(waiting));
@@ -575,10 +489,6 @@ static void test_what_is_ended_unanswered(void)
     metrics_reset();
 }
 
-/* Checks which request heads the server accepts. A head must end with a blank
- * line (CRLF or bare LF), fit in 8 KB, and use GET or HEAD. Every case gets a
- * response with the expected status, and then the server closes the
- * connection. */
 static void test_request_heads(void)
 {
     metrics_reset();
@@ -597,7 +507,6 @@ static void test_request_heads(void)
         return;
     }
 
-    /* One head just within the limit, and one past it that never ends. */
     static char fits[8192], endless[9100];
     const char *open = "GET /healthz HTTP/1.1\r\nX-Pad: ";
     size_t      o    = strlen(open);

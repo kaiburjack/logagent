@@ -1,77 +1,4 @@
 #!/usr/bin/env python3
-"""Kills and restarts the control-plane replicas and the agent while the
-override and LogConfig documents change and pods are created and deleted.
-Checks that every written line arrives, that no line arrives that was not
-written, and that a line read under rules the agent had received arrives at
-the sink those rules name.
-
-  scripts/devpod.sh run "python3 tools/perf/drills/cpdrill.py"
-  scripts/devpod.sh run "SECS=300 SEED=7 python3 tools/perf/drills/cpdrill.py"
-
-The test cluster has these parts:
-
-- A stand-in apiserver that holds pods, the override ConfigMap and the
-  LogConfig resources. One revision counter stamps every change, as in etcd.
-  It serves lists, watches, ConfigMap reads and status patches. Watches send
-  bookmarks every few seconds and are closed after a while, as the real
-  apiserver does. Each status patch creates a MODIFIED event, as on a real
-  apiserver. It is served on two ports: one current, and one LAG seconds
-  behind, so that the two control-plane replicas see different points in its
-  history.
-- Two control-plane replicas (`--control-plane`), each reading one of the two
-  views. They are killed (SIGKILL or SIGTERM) and restarted at random, and
-  sometimes both are down.
-- A TCP proxy in place of the Service. It sends each new connection to a
-  random live replica and closes the connection when that replica dies.
-- The agent, subscribed through the proxy, killed and restarted as in
-  killdrill.py. It ships to three Elasticsearch sinks (a, b, c). One bulk
-  stub serves all three and tells them apart by index.
-
-The rules: the agent's own routes send namespace `web` to a and nothing
-else, so only LogConfigs route namespace `prod`. `lc-app` sends pods
-labelled app=checkout to c. The namespace default `lc-ns` sends the rest of
-prod to a or b, and switches between the two from time to time. With
-DELETE=1, lc-ns is also deleted and created again from time to time. The
-override document sometimes sends pod web-1 to b. Pods are replaced (deleted,
-and created again with a new UID). Containers rotate and restart as in
-killdrill.py.
-
-Checks:
-
-- lost: a line written and never received. Some lines of prod's unlabelled
-  pods are not counted, because the rules allow the agent to drop them. These
-  are lines written from READ_LAG seconds before a deletion of lc-ns until
-  shortly after the agent received the re-created lc-ns.
-- garbled: a line received that was never written.
-- misrouted: a line that first arrives at a sink other than the one the
-  rules name. A line only counts as misrouted if its rules did not change
-  between its write and its arrival, and the agent had received them before
-  the write.
-  The agent has received a change once a subscription through the proxy, to
-  a replica that had read the change, has lasted HOLD seconds. A replica
-  reads a change its view's lag plus HEAR seconds after it was made. For a
-  labelled pod, the pod's creation is such a change too. Also, the agent run
-  that delivered the line must have received its pods from the control
-  plane. A run that reaches no control plane reads files without labels once
-  its startup grace is over, so a label route then matches none of its lines
-  (enrichment never blocks).
-
-Each run writes report.txt in its directory. It lists the timeline of rule
-changes and when the agent received each change, the subscriptions, the
-missing lines, the misroutes by container instance, and every event in drill
-time.
-
-Settings (environment variables, defaults in parentheses): BIN
-(build/logagent), SECS (120), RATE (lines per second per pod, 100), ROTATE
-(1500), RESTART (3), LAG (4, seconds the second view is behind),
-DOC_MIN/DOC_MAX (seconds between document changes, 6/16), DELETE (1),
-CHURN_MIN/CHURN_MAX (seconds between pod replacements, 10/30),
-KILL_MIN_MS/KILL_MAX_MS/DOWN_MAX_MS/TERM_PCT (for the agent, as in
-killdrill.py: 500/6000/1500/20), CP_UP_MIN/CP_UP_MAX/CP_DOWN_MAX (for a
-replica, in seconds: 3/25/8), HEAR (3), HOLD (2), READ_LAG (20), DRAIN (120),
-SEED (current time), BASE (first of ten ports, 19990), DIR (a temporary
-directory under tools/perf/data/work).
-"""
 import gzip
 import http.server
 import json
@@ -129,7 +56,7 @@ NODE = 'drill-node'
 CP_NS = 'logagent-ns'
 
 rng = random.Random(SEED)
-net_rng = random.Random(SEED + 1)  # used by the threads that serve connections
+net_rng = random.Random(SEED + 1)
 T0 = time.time()
 
 
@@ -137,8 +64,8 @@ def now():
     return time.time() - T0
 
 
-EVENTS = []  # (seconds since the start, event text), for the report
-AGENT_STARTS = []  # start time of each agent run
+EVENTS = []
+AGENT_STARTS = []
 EVENTS_LOCK = threading.Lock()
 
 
@@ -147,19 +74,14 @@ def event(what):
         EVENTS.append((now(), what))
 
 
-# ------------------------------------------------------------ apiserver --
-
 class Cluster:
-    """The apiserver's objects, stored as a history. Each change is kept with
-    its time and revision, so that a view can be served as of any time."""
-
     def __init__(self):
         self.lock = threading.Lock()
         self.rv = 100
-        self.events = {'pods': [], 'lcs': []}  # (t, rv, type, object)
-        self.cm = []  # (t, rv, text)
-        self.status = {}  # (ns, name) -> status, for the MODIFIED event of a patch
-        self.objects = {'pods': {}, 'lcs': {}}  # key -> current object
+        self.events = {'pods': [], 'lcs': []}
+        self.cm = []
+        self.status = {}
+        self.objects = {'pods': {}, 'lcs': {}}
 
     def _next(self):
         self.rv += 1
@@ -201,7 +123,6 @@ class Cluster:
             self.events['lcs'].append((now(), rv, 'MODIFIED', obj))
             return True
 
-    # -- state at a given time --
     def visible(self, kind, at):
         with self.lock:
             return [e for e in self.events[kind] if e[0] <= at]
@@ -319,7 +240,6 @@ def view_handler(lag):
             n = int(self.headers.get('Content-Length', '0'))
             body = self.rfile.read(n)
             parts = urllib.parse.urlparse(self.path).path.split('/')
-            # /apis/logagent.dev/v1alpha1/namespaces/<ns>/logconfigs/<name>/status
             if len(parts) == 9 and parts[4] == 'namespaces' and parts[8] == 'status':
                 try:
                     status = json.loads(body).get('status')
@@ -336,12 +256,10 @@ def view_handler(lag):
     return View
 
 
-# ------------------------------------------------------------- es stub --
-
 class Es:
     def __init__(self):
         self.lock = threading.Lock()
-        self.received = []  # (message, index, seconds since the start)
+        self.received = []
 
 
 ES = Es()
@@ -391,16 +309,11 @@ def serve(port, handler):
     return srv
 
 
-# ---------------------------------------------------------------- proxy --
-
 class Proxy:
-    """Stands in for the Service. Sends each connection to a random live
-    replica."""
-
     def __init__(self, replicas):
         self.replicas = replicas
         self.lock = threading.Lock()
-        self.conns = []  # [start, end or None, replica]
+        self.conns = []
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(('127.0.0.1', SVC_PORT))
@@ -457,14 +370,6 @@ class Proxy:
                     pass
 
     def listed_in_run(self, arrival):
-        """Returns whether the agent run that delivered a line arriving at
-        `arrival` had received its pods by then. That is true if a
-        subscription made by that run had lasted HOLD seconds before
-        `arrival`. Until then the run does not know pod labels, because it
-        does not trust remembered labels before a list. Once
-        enrich.kubernetes.startup_grace is over, a record then skips a label
-        route and goes to the rules after it, because enrichment never
-        blocks."""
         began = max([s for s in AGENT_STARTS if s <= arrival], default=0.0)
         with self.lock:
             conns = list(self.conns)
@@ -474,10 +379,6 @@ class Proxy:
         return False
 
     def heard(self, change):
-        """Returns when the agent received a change made at time `change`, or
-        None if it never did. That is the first moment at which a
-        subscription to a replica that had read the change has lasted HOLD
-        seconds."""
         best = None
         with self.lock:
             conns = list(self.conns)
@@ -491,8 +392,6 @@ class Proxy:
                     best = h
         return best
 
-
-# ------------------------------------------------------------- processes --
 
 class Replica:
     def __init__(self, root, i):
@@ -575,8 +474,6 @@ shutdown: { drain_timeout: 200ms }
             self.proc.kill()
             self.proc.wait()
         self.proc = None
-        # Close the dead replica's connections. Otherwise the proxy's side of
-        # them stays open until the agent's idle deadline.
         with self.lock:
             socks = list(self.socks)
         for s in socks:
@@ -660,8 +557,6 @@ sinks:
             self.proc.wait()
         self.proc = None
 
-
-# ----------------------------------------------------------------- pods --
 
 def stamp():
     t = time.time()
@@ -768,11 +663,6 @@ class Pod:
             self.fd = None
 
     def let_go(self, timeline, t):
-        """Returns whether the rules allowed a line written at t to be
-        dropped. This is true for prod's unlabelled pods while lc-ns was
-        deleted (see Timeline.let_go). In the same window it is also true for
-        a labelled pod that the agent had not yet received, because the label
-        then matches nothing and routing does not wait."""
         if self.ns != 'prod' or not timeline.let_go(t):
             return False
         if self.labels.get('app') != 'checkout':
@@ -781,9 +671,6 @@ class Pod:
         return h is None or h > t
 
     def expect(self, timeline, t, arrival):
-        """Returns the sink for a line of this pod written at t that first
-        arrived at `arrival`. Returns None if the rules do not decide the
-        sink."""
         if self.ns == 'web':
             if self.name != 'web-1':
                 return 'a'
@@ -839,8 +726,6 @@ class Writer:
             p.close()
 
 
-# ------------------------------------------------------------ documents --
-
 def lc_object(name, uid, selector, sink, generation):
     spec = {'routes': [{'sinks': [sink]}]}
     if selector:
@@ -852,8 +737,6 @@ def lc_object(name, uid, selector, sink, generation):
 
 
 class Timeline:
-    """Stores each rule's value over time as a list of (since, value)."""
-
     def __init__(self):
         self.lock = threading.Lock()
         self.values = {}
@@ -882,10 +765,6 @@ class Timeline:
         return sink_of(value) if value is not None else None
 
     def let_go(self, t):
-        """Returns whether a line of prod's unlabelled pods written at t may
-        have been dropped. That is true if lc-ns was deleted at t, was deleted
-        up to READ_LAG seconds after t, or had been created again but the
-        agent had not yet received it."""
         ch = self.changes('lcns')
         for i, (c, v) in enumerate(ch):
             if v is not None:
@@ -906,7 +785,7 @@ class Documents:
         self.present = True
         self.override = False
         self.changes = 0
-        self.made = 1  # lc-ns gets a new uid each time it is created
+        self.made = 1
         CLUSTER.put('lcs', ('prod', 'lc-app'),
                     lc_object('lc-app', 'lc-app-1', {'app': 'checkout'}, 'c', 1))
         CLUSTER.put('lcs', ('prod', 'lc-ns'), lc_object('lc-ns', 'lc-ns-1', None, 'a', 1))
@@ -948,8 +827,6 @@ class Documents:
             self.tl.set('lcns', self.sink)
 
 
-# ---------------------------------------------------------------- drill --
-
 PROXY = None
 
 
@@ -969,8 +846,6 @@ def main():
 
     timeline = Timeline()
     docs = Documents(timeline)
-    # The agent's own pod. The control plane finds a subscriber's node by its
-    # address, and every connection through the proxy comes from 127.0.0.1.
     CLUSTER.put('pods', (CP_NS, 'logagent-drill', 'agent'), {
         'metadata': {'uid': 'a9e17000-1111-2222-3333-000000000000', 'namespace': CP_NS,
                      'name': 'logagent-drill', 'labels': {'app': 'logagent'}},

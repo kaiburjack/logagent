@@ -1,25 +1,3 @@
-# Kibana for the development cluster: a UI for the data that the
-# Elasticsearch sink writes.
-#
-#   kubectl apply -f deploy/dev/kibana.yaml
-#   kubectl -n es-dev port-forward svc/kibana 5601:5601      # then open :5601
-#   sh scripts/kibana-load.sh                               # load dashboards
-#
-# Or on the LAN, the same way as Grafana:
-#
-#   NAMESPACE=es-dev SERVICE=svc/kibana PORT=5601 TARGET=5601 \
-#       sh scripts/grafana-lan.sh install
-#
-# The version matches deploy/dev/elasticsearch.yaml exactly. Kibana does not
-# start against an Elasticsearch of a different minor version, so the two
-# versions must not drift apart. The -wolfi variant is used for the same
-# reason as there: a smaller package set, not a smaller image.
-#
-# There is no login. The Elasticsearch next to it has security off, so Kibana
-# has no users to check. Anyone who reaches port 5601 can read every log the
-# cluster has collected and delete the indices that hold them. The
-# unauthenticated Grafana gives the same access, and the cluster holds nothing
-# that anybody minds losing. If that changes, add a login first.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -31,29 +9,12 @@ data:
     server.name: logagent-dev
     elasticsearch.hosts: ["http://elasticsearch.es-dev:9200"]
 
-    # Telemetry is off. Nothing in this cluster is worth reporting.
     telemetry.enabled: false
     telemetry.optIn: false
 
-    # These three keys protect the saved objects that Kibana stores
-    # encrypted: alerting rules, connector credentials and reporting jobs.
-    # They are fixed, because otherwise Kibana generates a new key on every
-    # start, and anything encrypted with the old key becomes unreadable once
-    # the pod is replaced.
-    #
-    # So these keys are secrets stored in a ConfigMap.
-    # deploy/dev/gcp-metadata.yaml makes the same trade-off. It is acceptable
-    # only in a development cluster, because the objects they protect do not
-    # exist here, and the port in front of Kibana has no login at all.
     xpack.encryptedSavedObjects.encryptionKey: "dev-cluster-key-not-a-secret-01x"
     xpack.reporting.encryptionKey: "dev-cluster-key-not-a-secret-02x"
     xpack.security.encryptionKey: "dev-cluster-key-not-a-secret-03x"
-
-    # server.publicBaseUrl is deliberately unset. It sets the address that
-    # Kibana puts in the links it generates. This Kibana is reached through a
-    # port-forward, so its address changes: localhost from a laptop, or a LAN
-    # address from a phone. Without a value, Kibana logs a warning at startup.
-    # With a wrong value, the links lead nowhere.
 ---
 apiVersion: v1
 kind: Service
@@ -85,16 +46,10 @@ spec:
           image: docker.elastic.co/kibana/kibana-wolfi:9.6.0
           imagePullPolicy: IfNotPresent
           env:
-            # Node's default heap on a machine this size is almost 1.5 GB,
-            # and Node grows to it if not limited. Here Kibana serves one
-            # person with one Discover tab.
             - {name: NODE_OPTIONS, value: "--max-old-space-size=1024"}
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:
             - {containerPort: 5601}
-          # Kibana takes a minute or two to start here, because it optimizes
-          # its own bundles on first start. A liveness probe that begins
-          # before then only causes a restart loop.
           startupProbe:
             httpGet: {path: /api/status, port: 5601}
             periodSeconds: 5
@@ -111,18 +66,6 @@ spec:
         - name: conf
           configMap: {name: kibana}
 ---
-# Creates the data view. Without it, Discover opens with no data.
-#
-# Kibana cannot guess that `logs-k8s-*` holds the logs, or which field is the
-# time. This Job sets both once, and makes the data view the default, so that
-# Discover opens on the logs instead of on a setup page.
-#
-# It is a Job rather than an init container, because an init container runs
-# before Kibana, which it needs to talk to. It uses the Elasticsearch image
-# only because that image has curl and is already on the node. Run it again
-# after changing anything here:
-#
-#   kubectl -n es-dev delete job kibana-data-view
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -145,14 +88,10 @@ spec:
             - |
               set -e
               K=http://kibana.es-dev:5601
-              # Wait for "available", not just for a response. Kibana serves
-              # /api/status long before it accepts saved objects.
               until curl -sf "$K/api/status" | grep -q '"level":"available"'; do
                 echo "waiting for kibana"; sleep 5
               done
 
-              # Idempotent by id. A second run gets a 409, which is expected
-              # and not a failure.
               curl -sS -XPOST "$K/api/data_views/data_view" \
                 -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
                 -d '{"data_view":{"id":"logagent-logs","title":"logs-k8s-*","name":"Kubernetes logs","timeFieldName":"@timestamp"}}' \

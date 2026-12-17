@@ -1,67 +1,17 @@
-/* The response framing every sink's verdict comes through.
- *
- * A push either succeeded or it did not, and the only thing that says so is
- * whatever the peer wrote on the socket: a status line, a set of headers that
- * decide where the body ends, and the body itself. Everything downstream --
- * a retry, a drop, a watch event, a checkpoint save -- rests on reading that
- * correctly, and it arrives in whatever pieces the network chose to deliver.
- *
- * Which is the property this target is built around. The receive path is an
- * incremental parser: it is handed a prefix, keeps what it needs, and is
- * called again. So the same bytes are driven through it twice -- once whole,
- * once a few bytes at a time -- and the two readings have to agree about the
- * verdict, the status and every byte of the body. A resumed scan that skips a
- * terminator on a boundary, an offset measured from the wrong base, a chunk
- * whose remainder is forgotten when it does not all arrive at once: none of
- * those show up on a response that arrives in one read, and all of them are
- * what a real socket does.
- *
- * On top of that, half the inputs are built rather than taken raw: a
- * well-formed response carrying a known body, with the interim answers a
- * server may send before it, a status that may or may not be defined to carry
- * a body at all, and chunk boundaries, extensions and trailers where a
- * compliant server may put them -- so that "the body came out intact" is a
- * question the harness can ask. Raw inputs answer whether a hostile peer can
- * make the parser misbehave; built ones answer whether a correct peer is
- * understood.
- *
- * Then every input goes through once more against a cap small enough to be
- * reached, for the arithmetic on the way to a refusal. That pass claims less:
- * a cap measures every prefix as it arrives and only the end when everything
- * arrives together, so the two readings may legitimately differ about a body
- * near the limit and only "it answered, and it handed over no more than it
- * said it would" is asserted.
- *
- * http.c is included rather than linked because the framing is static, and
- * deliberately so: it has no callers outside the client. The Makefile leaves
- * http.o out of this one target's link for that reason.
- */
 #include "fuzz.h"
 
-#include "http.c" /* NOLINT: the framing under test is file-static */
+#include "http.c" /* NOLINT */
 
 #include "log.h"
 #include "loop.h"
 
-/* Larger than anything this target feeds, so the size cap never fires and the
- * two readings cannot disagree about it. A response held at the cap is a
- * separate question from whether it was read correctly, and mixing them would
- * make every near-cap input a false report: the split reading measures every
- * prefix, the whole reading measures only the end. */
 static constexpr size_t RESP_CAP = 4u * 1024u * 1024u;
 
-/* The cap for that third pass. */
 static constexpr size_t SMALL_CAP = 512u;
 
-/* What of the input becomes response bytes. The split reading calls the
- * parser once per few bytes, and a streaming chunked body moves its tail
- * down on every call, so an unbounded input turns one iteration quadratic. */
 static constexpr size_t RESP_MAX = 16u * 1024u;
 
-/* What the client was told the cap is, for the callback to check against. */
 static size_t g_cap = RESP_CAP;
-
-/* --------------------------------------------------------------- outcome -- */
 
 typedef struct {
     bool     called;
@@ -78,7 +28,7 @@ static bool on_chunk_cb(void *ud, const char *data, size_t len)
 {
     outcome *o = ud;
     if (buf_append(&o->body, data, len) != 0)
-        abort(); /* the harness ran out of memory, which is not a finding */
+        abort();
     return true;
 }
 
@@ -103,9 +53,6 @@ static void on_done_cb(void *ud, const http_response *r)
         abort();
 }
 
-/* ---------------------------------------------------------------- driving -- */
-
-/* The state http_request() would leave behind, without a socket to send on. */
 static void begin(http_client *hc, outcome *o, bool streaming)
 {
     buf_reset(&hc->in);
@@ -132,7 +79,6 @@ static void begin(http_client *hc, outcome *o, bool streaming)
     hc->phase = HP_RECEIVING;
 }
 
-/* try_recv()'s body, given bytes instead of a socket to read them from. */
 static void feed(http_client *hc, const char *p, size_t n)
 {
     if (hc->phase != HP_RECEIVING)
@@ -142,7 +88,6 @@ static void feed(http_client *hc, const char *p, size_t n)
     (void)process_buffered(hc, hc->seq);
 }
 
-/* And its CONN_EOF arm. */
 static void feed_eof(http_client *hc)
 {
     if (hc->phase != HP_RECEIVING)
@@ -160,7 +105,6 @@ static void read_whole(http_client *hc, outcome *o, bool streaming, const char *
     feed_eof(hc);
 }
 
-/* A splitmix step, for split points that are reproducible from the input. */
 static uint64_t next_rand(uint64_t *s)
 {
     uint64_t z = (*s += 0x9e3779b97f4a7c15u);
@@ -180,12 +124,10 @@ static void read_split(http_client *hc, outcome *o, bool streaming, const char *
         feed(hc, p + at, take);
         at += take;
         if (hc->phase != HP_RECEIVING)
-            break; /* the verdict came before the bytes ran out */
+            break;
     }
     feed_eof(hc);
 }
-
-/* ------------------------------------------------------------ built input -- */
 
 static void put(buf *b, const char *s, size_t n)
 {
@@ -198,8 +140,6 @@ static void put_lit(buf *b, const char *s)
     put(b, s, strlen(s));
 }
 
-/* size, in the shapes a server is allowed to write it: any case, and with as
- * many leading zeroes as the mutator asks for. */
 static void put_hex(buf *b, size_t v, unsigned pad, bool upper)
 {
     char     tmp[32];
@@ -215,14 +155,6 @@ static void put_hex(buf *b, size_t v, unsigned pad, bool upper)
         put(b, &tmp[--n], 1);
 }
 
-/* Builds a response carrying `payload` as its body, and says what the reader
- * should see. Everything varied here is something a compliant server may do:
- * the interim answers before the real one, the status, the framing, the chunk
- * boundaries, the extensions, the trailers, and a Content-Length that chunked
- * framing is required to win over.
- *
- * *want_body is what the caller is owed -- the payload, except on a status
- * that is defined to carry no body, where it is nothing at all. */
 static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, bool *chunked,
                   int *status, size_t *want_body)
 {
@@ -231,9 +163,6 @@ static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, 
     unsigned opts = (unsigned)(next_rand(&seed) & 0xffffu);
     *chunked      = (opts & 1u) != 0;
 
-    /* An interim answer, which the reader must skip and forget: 100 for a
-     * body it was going to send anyway, 103 carrying headers of its own that
-     * must not be read as the real response's. */
     unsigned interim = (unsigned)(next_rand(&seed) % 3u);
     for (unsigned i = 0; i < interim; i++) {
         put_lit(out, (opts & 0x100u) ? "HTTP/1.1 100 Continue\r\n" : "HTTP/1.1 103 Early Hints\r\n");
@@ -242,7 +171,6 @@ static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, 
         put_lit(out, "\r\n");
     }
 
-    /* A body-less status carries no body, whatever the payload was. */
     bool bodyless = (opts & 0x400u) != 0;
     *status       = bodyless ? ((opts & 0x800u) ? 304 : 204)
                              : WITH_BODY[(next_rand(&seed) % _Countof(WITH_BODY))];
@@ -265,9 +193,6 @@ static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, 
 
     if (*chunked) {
         put_lit(out, "Transfer-Encoding: chunked\r\n");
-        /* A body framed both ways is framed by the chunks: RFC 9112 says the
-         * length is to be ignored, and a proxy that got this wrong is how
-         * request smuggling works. */
         if (opts & 4u)
             put_lit(out, "Content-Length: 999999\r\n");
         put_lit(out, "\r\n");
@@ -291,7 +216,6 @@ static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, 
             put_lit(out, "X-Trailer: 1\r\n");
         put_lit(out, "\r\n");
     } else if (opts & 64u) {
-        /* No framing at all: the close delimits it. */
         put_lit(out, "Connection: close\r\n\r\n");
         put(out, (const char *)payload, plen);
     } else {
@@ -302,16 +226,10 @@ static void build(buf *out, const uint8_t *payload, size_t plen, uint64_t seed, 
     }
 }
 
-/* ----------------------------------------------------------------- entry -- */
-
 static void compare(const outcome *a, const outcome *b)
 {
     FUZZ_ASSERT(a->called && b->called, "a response stream never reached a verdict");
     FUZZ_ASSERT(a->ok == b->ok, "the two readings disagree about whether the request succeeded");
-    /* The reason as well as the verdict. A response the reader never found a
-     * head in and one whose head it read and refused both fail, and telling
-     * them apart is the whole of what a boundary bug in the head scan looks
-     * like from out here. */
     FUZZ_ASSERT(strcmp(a->err, b->err) == 0, "the two readings failed for different reasons");
     if (!a->ok)
         return;
@@ -383,9 +301,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     compare(&whole, &split);
 
-    /* A response this harness built is one a server is allowed to send, so
-     * the reader owes it the body it was given -- not a prefix of it, and not
-     * the chunk framing along with it. */
     if (construct) {
         FUZZ_ASSERT(whole.ok, "a well-formed response was refused");
         FUZZ_ASSERT(whole.status == want_st, "a well-formed status was read as another one");
@@ -395,12 +310,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                     "the body came back with different bytes than it went in");
     }
 
-    /* The cap paths, where the only claims that survive a split are that the
-     * reader answers and that it hands over no more than it said it would.
-     * Not the verdict: a cap measures every prefix on the way in and only the
-     * end when everything arrives together, so a chunked body just under it
-     * can be refused for framing that is still in flight and taken once that
-     * framing has been decoded away. */
     g_cap                  = SMALL_CAP;
     hc->max_response_bytes = SMALL_CAP;
     buf_reset(&whole.body);

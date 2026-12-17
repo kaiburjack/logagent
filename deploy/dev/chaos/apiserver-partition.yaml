@@ -1,32 +1,3 @@
-# Reproduces the fault that led to the chaos setup: the control plane cannot
-# reach the apiserver, while everything around it can.
-#
-#   kubectl apply -f deploy/dev/chaos/apiserver-partition.yaml
-#   kubectl -n logagent-dev port-forward deploy/logagent-control-plane 9551
-#   watch 'curl -s localhost:9551/metrics | grep k8s_stale_seconds'
-#   kubectl delete -f deploy/dev/chaos/apiserver-partition.yaml
-#
-# The fault happened once in a real cluster. Enrichment was stale for half an
-# hour before anything reported it. Both apiserver clients of the process timed
-# out on connect to 10.96.0.1:443. A busybox pod pinned to the same node
-# reached that address in under a millisecond. Restarting the pod fixed it
-# every time. This experiment reproduces the fault on demand.
-#
-# Expected results, in order:
-#   - logagent_k8s_stale_seconds rises from zero.
-#   - LogagentEnrichmentStale goes pending, then fires.
-#   - logagent_cp_pods stays steady and does not drop to zero, because the
-#     control plane keeps serving its stale cache.
-#   - Agents keep shipping records the whole time. The log paths contain the
-#     namespace, pod and container, so only the labels go stale.
-# /healthz keeps returning 200, because deploy/dev/controlplane.yaml sets
-# restart_when_stale to 0. So the kubelet does not replace the pod.
-#
-# The experiment uses `direction: to` and the apiserver's ClusterIP, not a pod
-# selector. It cuts only this pod's route to a Service VIP, as in the real
-# failure. Everything else the control plane talks to stays up, such as the
-# agents subscribed to it and its own telemetry. That is what makes the test
-# useful.
 apiVersion: chaos-mesh.org/v1alpha1
 kind: NetworkChaos
 metadata:
@@ -40,17 +11,6 @@ spec:
     labelSelectors:
       app: logagent-control-plane
   direction: to
-  # Both addresses are needed. 10.96.0.1 is the Service VIP the agent is
-  # configured with. kube-proxy's DNAT rewrites it to 10.89.0.7 before the
-  # packet leaves the pod, and the filter rule sees the rewritten address. A
-  # rule for 10.96.0.1 alone would match nothing.
-  #
-  # 10.89.0.7 is this cluster's control-plane node address. Get it from
-  # `kubectl get endpoints kubernetes -n default`. It changes when the cluster
-  # is recreated.
   externalTargets:
     - 10.96.0.1
     - 10.89.0.7
-  # The experiment has no duration and does not stop by itself. An experiment
-  # that ends while someone is reading a graph would mislead them. Delete it
-  # when you are done.

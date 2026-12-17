@@ -1,50 +1,3 @@
-# The agent on GKE. It collects every workload's logs into Cloud Logging.
-#
-# This deployment is for a cluster whose own logging is set to
-# SYSTEM_COMPONENTS. With that setting GKE collects logs only from its own
-# components, and nothing else collects workload logs. This agent collects
-# them. On a cluster where GKE's logging covers workloads too, both would
-# deliver every line, and Cloud Logging would bill each line twice.
-#
-#   kubectl apply -f deploy/gke/agent.yaml
-#
-# THREE THINGS TO CHANGE FOR ANOTHER CLUSTER. None of them is in the config
-# file.
-#
-# 1. The image. The tag below names a build of this repository. There is no
-#    `latest` tag on purpose, so every rollout is a deliberate digest change.
-#
-#      make static-amd64                          # or the multi-arch `static`
-#      podman build --platform linux/amd64 -t <ref> -f Containerfile .
-#      podman push <ref>
-#
-# 2. The permission. The sink gets a token from the GKE metadata server as the
-#    workload identity of the service account below. There is no Google
-#    service account in between and no key, so this file holds no credential
-#    of any kind. Grant the role to the workload identity directly:
-#
-#      gcloud projects add-iam-policy-binding <PROJECT_ID> \
-#        --role=roles/logging.logWriter \
-#        --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>\
-#      /locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog\
-#      /subject/ns/logagent/sa/logagent"
-#
-#    This needs Workload Identity on the cluster and GKE_METADATA on the node
-#    pool. Without the binding the agent starts, reads and enriches normally,
-#    but every write gets a 403 and is retried. The agent does not crash.
-#    Instead, logagent_sink_errors_total{kind="auth"} rises while
-#    logagent_sink_sent_total stays flat.
-#
-# 3. The pull. If the image is in a different project from the cluster, the
-#    nodes' service account needs roles/artifactregistry.reader on that
-#    project.
-#
-# Tested on kb-test in europe-west3 (the-project-test-372213). Entries arrive
-# as k8s_container with the right namespace, pod and container, and with a
-# severity taken from the line. The insertId is
-# <node>-<inode>-<birth>-<stamp>-<offset>. Cloud Logging drops an entry whose
-# insertId it has already stored, so retries under at-least-once delivery are
-# safe.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -56,9 +9,6 @@ metadata:
   name: logagent
   namespace: logagent
 ---
-# Read access to pods, and nothing else. The namespace, pod and container in
-# each entry's `resource` come from the log file's path. The workload labels
-# used to filter entries come from the pod object.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -81,11 +31,6 @@ subjects:
     name: logagent
     namespace: logagent
 ---
-# Kubernetes rejects system-node-critical pods outside kube-system, unless the
-# namespace has a quota whose scope selector allows that priority class. This
-# quota requirement is the only thing that keeps the class from being usable
-# everywhere. A log agent needs the class, because when a node is under
-# pressure, the collector that records the reason should be evicted last.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -93,9 +38,6 @@ metadata:
   namespace: logagent
 spec:
   hard:
-    # A pod count. Every agent pod counts against it, one per node, so this
-    # limits the node pool size. It is not meant as a budget, so it is set
-    # far above any pool size.
     pods: "1000"
   scopeSelector:
     matchExpressions:
@@ -112,25 +54,11 @@ data:
   config.yaml: |
     input:
       pods_dir: /var/log/pods
-      # The first deployment starts at the end of the logs already on the
-      # node. With `beginning`, the first start would send every rotated log
-      # still on the node to Cloud Logging, and all of it would be billed.
       start_position: end
     checkpoint:
       path: /var/lib/logagent/positions
       interval: 5s
     enrich:
-      # Needed for the Grafana dashboard's per-workload panels and its App and
-      # Container filters. Without it the counters have only the node and pod
-      # labels.
-      #
-      # It costs 17 series per container, out of a table of 4096. That allows
-      # about 240 containers on the node at once. A removed container's
-      # series are deleted about five minutes after its last file is gone.
-      # This cluster is one node with about twenty containers. On a node busy
-      # enough to produce fifty thousand lines a second, turn it off. When the
-      # table is full, the agent logs this once, and those counters stop
-      # counting. The logs are still shipped.
       workload_metrics: true
       kubernetes:
         enabled: true
@@ -138,51 +66,18 @@ data:
     parse:
       json:
         enabled: true
-        # The mesh operator chooses the fields of Envoy's JSON access log. With
-        # a custom format of more than the default 32 fields, the extra fields
-        # would silently not be lifted. 128 is the hard limit in parse.h.
-        # The cost grows with the number of fields a line has, not with this
-        # setting.
         max_fields: 128
       text:
-        # auto, not a fixed mode. This cluster runs Spring Boot, Envoy's own
-        # operational lines, klog from every GKE component, and other
-        # formats. A single fixed mode parses only one of them. With `logfmt`
-        # almost nothing matched. Of forty-five lines read per second, three
-        # were parsed, and 97% of records reached Cloud Logging without a
-        # severity. Viewers filter and colour by severity. auto tries the
-        # parsers per stream and remembers which one matched, so a stable
-        # container costs one probe per line.
         default: auto
       multiline:
-        # Each stream shows which joining it needs. A Spring line starts with
-        # its timestamp, a V8 stack starts with an Error, and a Go dump
-        # starts with panic:. auto detects this and sets each stream to the
-        # matching mode.
         default: auto
         flush_timeout: 1s
-        # No per-container rules are needed. A sidecar's stream mixes JSON
-        # access log lines with operational lines that start with a
-        # timestamp, and auto sets such a stream to timestamp mode.
-        # multiline_classify treats a line that is a whole JSON object as its
-        # own record in every mode. So the access log lines are not joined to
-        # the line before them.
     redact:
       keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
       shapes: [bearer, jwt, aws_key, gcp_key, pem]
     sinks:
-      # On GKE the sink needs almost no configuration. There is only one Cloud
-      # Logging, and the project, cluster and location come from the metadata
-      # server.
       - name: gcp
         type: cloud_logging
-        # Up to four writes in flight at once, for a node whose pods log
-        # faster than one write at a time can carry. With one, each round
-        # trip carries at most a thousand entries, however fast the pods log.
-        # This is a maximum, not a fixed count. A node that keeps up with one
-        # connection uses one. Each extra connection costs about half a
-        # megabyte, and only while it is in use. See "Several batches in
-        # flight" in docs/config.md.
         batches_in_flight: 4
     routes:
       - { match: {}, sinks: [gcp] }
@@ -209,16 +104,10 @@ spec:
         prometheus.io/path: /metrics
     spec:
       serviceAccountName: logagent
-      # On, unlike in the dev cluster, because this agent reads the apiserver
-      # directly instead of using a control plane. So it needs its own token.
       automountServiceAccountToken: true
-      # Run the agent on every node, including tainted nodes.
       tolerations:
         - {operator: Exists}
       priorityClassName: system-node-critical
-      # Runs as root, because the runtime writes /var/log/pods as root with
-      # mode 0640, and the reader must be the owner. The agent needs nothing
-      # more, so every other privilege is off.
       securityContext:
         runAsUser: 0
         runAsGroup: 0
@@ -251,9 +140,6 @@ spec:
             httpGet: {path: /healthz, port: telemetry}
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
-            # No memory limit. The agent is budgeted at 32 MB. If a regression
-            # made it use more, a limit would kill the node's log collection
-            # in the middle of a batch instead of showing the regression.
             limits: {cpu: "1"}
           volumeMounts:
             - {name: varlog, mountPath: /var/log, readOnly: true}

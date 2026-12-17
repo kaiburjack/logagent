@@ -1,12 +1,3 @@
-# The Node.js part of the polyglot demo. One image runs two programs with real
-# log formats: app.js (express, morgan dev, pino-pretty, winston simple and
-# stack traces) and nest.js (a stock NestJS application context and its
-# ConsoleLogger).
-#
-#   podman build -t localhost/nodenoise:dev deploy/dev/nodeapp
-#   podman save --format docker-archive localhost/nodenoise:dev | \
-#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
-#   kubectl apply -f deploy/dev/nodeapp/nodenoise.yaml
 FROM docker.io/library/node:26-alpine
 WORKDIR /app
 COPY package.json .

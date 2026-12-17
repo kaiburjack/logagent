@@ -1,12 +1,4 @@
 #!/bin/sh
-# Counts the instructions of the pipeline's masking of allocdrill's JSON line,
-# with the GKE manifest's keys and shapes, and of its parts. Runs natively on
-# the macOS workstation:
-#   sh tools/perf/bench/redact/run.sh [src dir] [tag] [arm64|x86_64]
-# Modes: 0 the whole line (message and two fields), 1 redact_may_mask on
-# "200", 3 redact_may_mask on the 22-byte message, 4 the scalar
-# redact_may_mask_by on it, 5 redact_may_mask on a 22-byte text of digits,
-# 6 redact_may_mask on a 41-byte text.
 set -e
 D=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$D/../../../.." && pwd)
 SRC=${1:-$ROOT/src}; TAG=${2:-tree}; ARCH=${3:-arm64}

@@ -1,8 +1,3 @@
-/* Fuzzes the YAML parser. Its input is a ConfigMap, not a log line, so the
- * risk is smaller. But it is the largest hand-written parser in the tree and
- * it runs first. A crash in it means the agent does not start on a node whose
- * config was damaged in transit.
- */
 #include "fuzz.h"
 #include "yaml.h"
 
@@ -13,9 +8,6 @@ static void walk(yaml_node *n, unsigned depth)
     sink_bytes(&n->kind, sizeof(n->kind));
     switch (n->kind) {
     case YAML_SCALAR:
-        /* The length and the NUL position must match. If the parser records
-         * a length longer than the string, a later yaml_as_string call reads
-         * past the end. */
         sink_bytes(n->u.scalar.s, n->u.scalar.len);
         FUZZ_ASSERT(strlen(n->u.scalar.s) == n->u.scalar.len,
                     "a scalar's length and its NUL disagree");
