@@ -589,11 +589,15 @@ void source_seek(source *src, uint64_t offset)
     src->maybe_more  = true;
 
     buf_reset(&src->pending);
-    src->skipping = false;
+    src->skipping    = false;
+    src->last_cri_ns = 0;
     for (int pi = 0; pi < 2; pi++) {
         buf_reset(&src->partial[pi]);
         src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
+        src->text_memo[pi]         = 0;
+        src->ml_auto[pi]           = 0;
+        src->ml_auto_at[pi]        = 0;
     }
     src->settle_owed = 0;
 

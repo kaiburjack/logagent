@@ -360,10 +360,13 @@ static bool deliver(tailer *t, source *src, entry *e)
         return group_open_capped(t, src, e, r);
     }
 
-    if (src->joined.len + 1 + e->msg_len > t->max_record_bytes) {
+    size_t limit = r->max_bytes ? LA_MIN(r->max_bytes, t->max_record_bytes) : t->max_record_bytes;
+    if (src->joined.len + 1 + e->msg_len > limit) {
+        bool joined = src->join_lines > 1;
         if (!flush_group(t, src))
             return false;
-        metric_inc(tm(t, src, TM_JOIN_LIMIT));
+        if (joined)
+            metric_inc(tm(t, src, TM_JOIN_LIMIT));
         return group_open_capped(t, src, e, r);
     }
 
@@ -531,6 +534,21 @@ static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
     return true;
 }
 
+static bool settle_discarded(source *src, uint64_t end)
+{
+    uint64_t safe = end;
+    for (int pi = 0; pi < 2; pi++)
+        if (src->partial_active[pi] && src->partial_start[pi] < safe)
+            safe = src->partial_start[pi];
+    if (src->join_active && src->join_start_offset < safe)
+        safe = src->join_start_offset;
+    uint64_t seq;
+    if (!source_track(src, safe, &seq))
+        return false;
+    source_ack(src, seq);
+    return true;
+}
+
 static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t start,
                         uint64_t end_offset, bool cut)
 {
@@ -554,6 +572,12 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
 
     if (cl.partial) {
         if (!src->partial_active[pi]) {
+            if (!cl.msg_len && !cut) {
+                if (!settle_discarded(src, end_offset))
+                    return false;
+                count_line(t, src, false, len);
+                return true;
+            }
             src->partial_active[pi]    = true;
             src->partial_ts_ns[pi]     = cl.ts_ns;
             src->partial_truncated[pi] = false;
@@ -598,21 +622,6 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     if (!deliver(t, src, &e))
         return false;
     count_line(t, src, false, len);
-    return true;
-}
-
-static bool settle_discarded(source *src, uint64_t end)
-{
-    uint64_t safe = end;
-    for (int pi = 0; pi < 2; pi++)
-        if (src->partial_active[pi] && src->partial_start[pi] < safe)
-            safe = src->partial_start[pi];
-    if (src->join_active && src->join_start_offset < safe)
-        safe = src->join_start_offset;
-    uint64_t seq;
-    if (!source_track(src, safe, &seq))
-        return false;
-    source_ack(src, seq);
     return true;
 }
 

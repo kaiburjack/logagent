@@ -582,6 +582,33 @@ static bool collect_and_settle(void *ud, const entry *e)
     return true;
 }
 
+static void test_empty_partial_does_not_hold_the_position(void)
+{
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, collect_and_settle, &s));
+    source *src = feed(&t, TS " stdout P \n");
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+
+    src = feed(&t, TS " stdout P \n" TS " stderr F first\n" TS " stderr F second\n");
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+
+    src = feed(&t, TS " stderr P head\n" TS " stdout P \n");
+    CHECK_U64(src->safe_offset, 0);
+    src->finished = true;
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "head");
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_a_flushed_fragment_has_an_identity_of_its_own(void)
 {
     sink s;
@@ -948,6 +975,38 @@ static void test_group_capped_at_its_first_line(void)
     CHECK_STR(s.msg[1], "  indented one");
     CHECK_STR(s.msg[2], "tail");
     CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_multiline_byte_cap_splits_before_the_next_line(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    r.max_bytes      = 1024;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 4096, 4096, collect_and_settle, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    char text[2048];
+    snprintf(text, sizeof(text), TS " stdout F %0600d\n" TS " stdout F  %0600d\n", 1, 2);
+    source *src = feed(&t, text);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_U64(s.msg_len[0], 600);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_U64(s.msg_len[1], 601);
+    CHECK(s.msg[0][599] == '1' && s.msg[1][600] == '2');
+    CHECK(!s.truncated[0] && !s.truncated[1]);
+    CHECK_U64(src->safe_offset, strlen(text));
+    source_release(src);
+
+    snprintf(text, sizeof(text), TS " stdout F %0600d\n" TS " stdout F  %0422d\n", 1, 2);
+    src = feed(&t, text);
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_U64(s.msg_len[2], 1024);
+    CHECK(s.joined[2] && !s.truncated[2]);
+    CHECK_U64(src->safe_offset, strlen(text));
     source_release(src);
     tailer_free(&t);
 }
@@ -1341,6 +1400,34 @@ static void test_flush_expired_on_a_finished_file(void)
     tailer_free(&t);
 }
 
+static void test_truncation_resets_multiline_detection(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    char   path[sizeof(FEED_PATH)];
+    tailer_for(&t, &s, &r);
+    source *src = feed_file(&t, TS " stdout F plain\n" TS " stdout F 2026-08-21 old\n", path);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    const char *fresh = TS " stdout F one\n" TS " stdout F two\n";
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    CHECK(write(fd, fresh, strlen(fresh)) == (ssize_t)strlen(fresh));
+    close(fd);
+    unlink(path);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64(src->cuts, 1);
+    CHECK_U64((uint64_t)s.n, 4);
+    CHECK_STR(s.msg[2], "one");
+    CHECK_STR(s.msg[3], "two");
+    CHECK_U64(src->ml_auto_at[0], 0);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_shrunken_file_restarts(void)
 {
     tailer t;
@@ -1403,6 +1490,7 @@ void suite_tailer(void)
     test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
+    test_run("tailer/empty-partial-position", test_empty_partial_does_not_hold_the_position);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
     test_run("tailer/a-finished-files-partial-line-is-whole",
              test_a_finished_files_partial_line_is_whole);
@@ -1439,6 +1527,7 @@ void suite_tailer(void)
     test_run("tailer/a-discarded-tail-does-not-settle-past-an-open-group",
              test_a_discarded_tail_does_not_settle_past_an_open_group);
     test_run("tailer/cap-from-first-line", test_group_capped_at_its_first_line);
+    test_run("tailer/multiline-byte-cap", test_multiline_byte_cap_splits_before_the_next_line);
     test_run("tailer/record-cap-holds-across-a-group", test_record_cap_holds_across_a_group);
     test_run("tailer/refused-line-once", test_refused_line_arrives_exactly_once);
     test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
@@ -1452,5 +1541,6 @@ void suite_tailer(void)
     test_run("tailer/flush-eof-not-a-cut", test_flush_eof_ships_the_group_without_a_cut);
     test_run("tailer/flush-expired-finished-file", test_flush_expired_on_a_finished_file);
     test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
+    test_run("tailer/truncation-resets-multiline", test_truncation_resets_multiline_detection);
     test_run("tailer/resume-reads-back-its-neighbour", test_resume_reads_back_its_neighbour);
 }
