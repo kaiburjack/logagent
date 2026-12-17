@@ -142,10 +142,31 @@ struct watcher {
     size_t       watch_count;
     size_t       watch_cap;
 
-    /* Parts of the tree the scan could not read; nothing under them is
-     * retired. A few by name; past that, or if the root failed, all of it. */
-    bool     scan_incomplete;
-    bool     scan_failed_all;
+    /* Counts and flags of the current scan. They are reset when a scan
+     * starts, and the gauges report them when it ends. */
+    struct {
+        uint32_t filtered;
+        uint32_t unrouted;
+        uint32_t collect_off;
+        uint32_t deferred;
+        uint32_t limit_hits;
+        uint32_t deferred_full;
+        /* Compressed copies left unread for lack of room beside the
+         * positions file. */
+        uint32_t copies_waiting;
+        /* Log files the scan could not open, directories it could not
+         * list, and watches it could not set, by cause. */
+        uint32_t unopened[FILE_ERR_CAUSES];
+        uint32_t unlisted[FILE_ERR_CAUSES];
+        uint32_t unwatched[WATCH_ERR_CAUSES];
+        /* The scan could not read part of the tree. Nothing under that part
+         * is retired, because a file the scan did not see may still be
+         * there. scan_failed_dir names up to WATCHER_FAILED_DIRS such
+         * directories. With more, or when the root could not be read,
+         * failed_all covers the whole tree. */
+        bool incomplete;
+        bool failed_all;
+    } scan;
     char    *scan_failed_dir[WATCHER_FAILED_DIRS];
     unsigned scan_failed_dirs;
     /* Directories the first scan could not list and none has since; the scan
@@ -156,9 +177,7 @@ struct watcher {
     bool     unjudged_all;
     copy_failure copy_failed[COPY_FAILURES_MAX];
     uint32_t     copy_failed_count;
-    /* Copies the last scan left compressed for lack of room beside the
-     * positions; logged once while there are some. */
-    uint32_t     scan_copies_waiting;
+    /* The copies waiting are logged once while there are some. */
     bool         copies_waiting_said;
     /* scan_container_dir() sees its directory for the first time. */
     bool     scan_first_look;
@@ -191,17 +210,6 @@ struct watcher {
     bool        deferred_full_warned;
     bool        open_error_warned; /* an open() failure that is not a rotation race */
     bool        self_warned;
-    uint32_t    scan_filtered;
-    uint32_t    scan_unrouted;
-    uint32_t    scan_collect_off;
-    uint32_t    scan_deferred;
-    uint32_t    scan_limit_hits;
-    uint32_t    scan_deferred_full;
-    /* By cause, what this scan could not do: open log files, list their
-     * directories, set watches. Published as gauges when the scan ends. */
-    uint32_t    scan_unopened[FILE_ERR_CAUSES];
-    uint32_t    scan_unlisted[FILE_ERR_CAUSES];
-    uint32_t    scan_unwatched[WATCH_ERR_CAUSES];
     /* The latest instance in the container directory being scanned. */
     uint64_t    scan_latest;
     bool        scan_latest_known;
@@ -358,7 +366,7 @@ static void watch_refused(watcher *w, int err)
 {
     const unsigned cause = watch_error_of(err);
     metric_inc(w->m.watch_errors[cause]);
-    w->scan_unwatched[cause]++;
+    w->scan.unwatched[cause]++;
 }
 
 /* The same for a log file that could not be opened, and for a directory of
@@ -367,20 +375,30 @@ static void open_refused(watcher *w, int err)
 {
     const file_error cause = file_error_of(err);
     metric_inc(w->m.open_errors[cause]);
-    w->scan_unopened[cause]++;
+    w->scan.unopened[cause]++;
 }
 
 static void list_refused(watcher *w, int err)
 {
     const file_error cause = file_error_of(err);
     metric_inc(w->m.dir_errors[cause]);
-    w->scan_unlisted[cause]++;
+    w->scan.unlisted[cause]++;
 }
 
-/* inotify_add_watch is idempotent per inode, so this doubles as "ensure". */
-static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kind, source *src)
+/* Sets an inotify watch on the directory at `path`, or on the file `src`
+ * reads, and returns the watch descriptor or -1. inotify_add_watch is
+ * idempotent per inode, so this doubles as "ensure". A file is watched
+ * through its descriptor (/proc/self/fd), not the path: the path may already
+ * name the successor file, and two sources would share one watch. The first
+ * one's close would then leave the second unread until it rotates, as only
+ * the watch clears `eof`. */
+static int add_watch(watcher *w, const char *path, source *src)
 {
-    int wd = inotify_add_watch(w->inotify_fd, path, mask);
+    char via[48];
+    if (src)
+        snprintf(via, sizeof via, "/proc/self/fd/%d", src->fd);
+    int wd = inotify_add_watch(w->inotify_fd, src ? via : path,
+                               src ? FILE_WATCH_MASK : DIR_WATCH_MASK);
     if (wd < 0) {
         int err = errno;
         if (err != ENOENT) {
@@ -394,7 +412,11 @@ static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kin
         inotify_rm_watch(w->inotify_fd, wd);
         return -1;
     }
-    e->kind = (uint8_t)kind;
+    /* One mark per inode: a source already holding this descriptor was
+     * watching this file, not its own, and is re-armed on the next scan. */
+    if (src && e->src && e->src != src)
+        e->src->wd = -1;
+    e->kind = src ? WATCH_FILE : WATCH_DIR;
     e->seen = true;
     e->src  = src;
     return wd;
@@ -423,38 +445,6 @@ static void drop_watch(watcher *w, int wd)
     if (e)
         watch_erase(w, e);
     inotify_rm_watch(w->inotify_fd, wd);
-}
-
-/* Watched through the descriptor (/proc/self/fd), not the path: the path may
- * already name the successor file, and two sources would share one watch.
- * The first one's close would then leave the second unread until it
- * rotates, as only the watch clears `eof`. */
-static int add_file_watch(watcher *w, source *src)
-{
-    char via[48];
-    snprintf(via, sizeof via, "/proc/self/fd/%d", src->fd);
-    int wd = inotify_add_watch(w->inotify_fd, via, FILE_WATCH_MASK);
-    if (wd < 0) {
-        int err = errno;
-        if (err != ENOENT) {
-            log_warn("inotify: cannot watch %s: %s", src->path, strerror(err));
-            watch_refused(w, err);
-        }
-        return -1;
-    }
-    watch_entry *e = watch_insert(w, wd);
-    if (!e) {
-        inotify_rm_watch(w->inotify_fd, wd);
-        return -1;
-    }
-    /* One mark per inode: a source already holding this descriptor was
-     * watching this file, not its own, and is re-armed on the next scan. */
-    if (e->src && e->src != src)
-        e->src->wd = -1;
-    e->kind = WATCH_FILE;
-    e->seen = true;
-    e->src  = src;
-    return wd;
 }
 
 /* A watch since taken over by another source is left to it. */
@@ -540,7 +530,7 @@ static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
  * unread, but a deletion before the decision is not seen or counted. */
 static void note_deferred_full(watcher *w, const char *path)
 {
-    w->scan_deferred_full++;
+    w->scan.deferred_full++;
     if (!w->deferred_full_warned) {
         w->deferred_full_warned = true;
         log_warn("watcher: too many files waiting to be decided (their pods' metadata, or the "
@@ -1026,7 +1016,7 @@ static source *start_on(watcher *w, const char *path, const struct stat *st, int
         source_release(src);
         return nullptr;
     }
-    src->wd = add_file_watch(w, src);
+    src->wd = add_watch(w, src->path, src);
     metric_inc(w->m.files_discovered);
     return src;
 }
@@ -1061,7 +1051,7 @@ static void retire(source *src, bool exclude, uint64_t now)
 static void note_limit(watcher *w, const char *path)
 {
     metric_inc(w->m.limit_hits);
-    w->scan_limit_hits++;
+    w->scan.limit_hits++;
     if (!w->limit_warned) {
         log_warn("watcher: at the %u file limit, not tracking %s (and others)",
                  w->cfg.max_open_files, path);
@@ -1203,7 +1193,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * size against read offset. Also after a failed read. */
         if (existing->fd >= 0 && (existing->wd < 0 || existing->read_failed)) {
             if (existing->wd < 0)
-                existing->wd = add_file_watch(w, existing);
+                existing->wd = add_watch(w, existing->path, existing);
             if ((uint64_t)st->st_size > existing->read_offset) {
                 existing->maybe_more = true;
                 existing->eof        = false;
@@ -1254,7 +1244,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         }
         /* Waits in the table like any deferred file, so a deletion is counted
          * and a decision reaches it at once (watcher_deferred_count). */
-        w->scan_deferred++;
+        w->scan.deferred++;
         uint64_t size  = (uint64_t)st->st_size;
         uint64_t to    = owed.until < size ? owed.until : size;
         uint64_t bytes = to > owed.from ? to - owed.from : 0;
@@ -1275,9 +1265,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     if (unroutable || verdict == FILTER_SUPPRESS) {
         if (unroutable)
-            w->scan_unrouted++;
+            w->scan.unrouted++;
         else
-            w->scan_collect_off++;
+            w->scan.collect_off++;
         /* Remembered as skipped by a rule, so if the rules change the file is
          * picked up at its end rather than replaying what was discarded. */
         deferred *held = deferred_find(w, st->st_dev, st->st_ino, path);
@@ -1302,7 +1292,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     }
 
     if (verdict == FILTER_REJECT) {
-        w->scan_filtered++;
+        w->scan.filtered++;
         deferred_remove(w, st->st_dev, st->st_ino);
         /* Rejected at a node's first start: hold its start at its current end
          * (start_position: end), or once the filter lets it in a later scan
@@ -1349,7 +1339,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     bool marked = !pending && verdict == FILTER_UNKNOWN && kind == CHECKPOINT_MARK;
 
     if (verdict == FILTER_UNKNOWN) {
-        w->scan_deferred++;
+        w->scan.deferred++;
         uint64_t unread = (uint64_t)st->st_size > offset ? (uint64_t)st->st_size - offset : 0;
         if (pending) {
             /* Its start is already set (first sight, or the lift above). */
@@ -1639,7 +1629,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
             deferred_drop_at(w, (uint32_t)(d - w->deferred_files));
         return;
     }
-    w->scan_deferred++;
+    w->scan.deferred++;
     if (d && strcmp(d->path, path) != 0) {
         char *copy = strdup(path);
         if (!copy)
@@ -1853,7 +1843,7 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     }
     const copy_failure *failed = copy_failure_of(w, st);
     if (failed && now_mono_ms() - failed->at_ms < COPY_RETRY_MS) {
-        w->scan_unopened[failed->cause]++;
+        w->scan.unopened[failed->cause]++;
         return;
     }
 
@@ -1868,7 +1858,7 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     if (w->cfg.max_deleted_bytes && in_use &&
         in_use + deleted_held(w) + decoded_length(gz, &opened) > w->cfg.max_deleted_bytes) {
         close(gz);
-        w->scan_copies_waiting++;
+        w->scan.copies_waiting++;
         return;
     }
     uint64_t born = file_birth_ns(gz);
@@ -2144,16 +2134,16 @@ static bool held_back(source *src)
 static void scan_failed(watcher *w, const char *dir)
 {
     int err = errno;
-    if (!w->scan_incomplete)
+    if (!w->scan.incomplete)
         log_warn("watcher: cannot read %s: %s; retiring nothing under it this scan", dir,
                  strerror(err));
     list_refused(w, err);
-    w->scan_incomplete = true;
+    w->scan.incomplete = true;
     if (w->scan_failed_dirs < WATCHER_FAILED_DIRS &&
         (w->scan_failed_dir[w->scan_failed_dirs] = strdup(dir)) != nullptr)
         w->scan_failed_dirs++;
     else
-        w->scan_failed_all = true;
+        w->scan.failed_all = true;
 }
 
 /* Whether the last scan could not read where this file is. Only the
@@ -2161,9 +2151,9 @@ static void scan_failed(watcher *w, const char *dir)
  * keep every gone file open until the file limit blocks new ones. */
 static bool scan_missed(const watcher *w, const char *path)
 {
-    if (!w->scan_incomplete)
+    if (!w->scan.incomplete)
         return false;
-    if (w->scan_failed_all)
+    if (w->scan.failed_all)
         return true;
     for (unsigned i = 0; i < w->scan_failed_dirs; i++) {
         size_t n = strlen(w->scan_failed_dir[i]);
@@ -2210,7 +2200,7 @@ static void note_unjudged(watcher *w)
     bool every = !w->initial_scan_done || w->unjudged_all;
     if (!every && w->unjudged_count == 0)
         return;
-    if (w->scan_failed_all) {
+    if (w->scan.failed_all) {
         /* What was listed is unknown, so all are still awaited. */
         if (!w->initial_scan_done)
             w->unjudged_all = true;
@@ -2322,7 +2312,7 @@ static void scan_container_dir(watcher *w, const char *dir)
         return;
     }
 
-    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
+    add_watch(w, dir, nullptr);
 
     /* Files are taken in write order, so at input.max_open_files the earliest
      * with bytes due gets the slot (order_containers). The latest instance is
@@ -2385,17 +2375,16 @@ static void scan_container_dir(watcher *w, const char *dir)
     dirread_close(&d);
 }
 
-static void scan_pod_dir(watcher *w, const char *dir)
+/* Lists `dir`, sets a watch on it, and calls `each` for every subdirectory.
+ * Returns 0, or the error of the open (*opened false) or of the listing. */
+static int scan_subdirs(watcher *w, const char *dir, void (*each)(watcher *, const char *),
+                        bool *opened)
 {
     dirread d;
-    if (!dirread_open(&d, dir)) {
-        if (errno != ENOENT)
-            scan_failed(w, dir);
-        return;
-    }
-
-    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
-
+    *opened = dirread_open(&d, dir);
+    if (!*opened)
+        return errno;
+    add_watch(w, dir, nullptr);
     const char   *name;
     unsigned char type;
     while ((name = dirread_next(&d, &type)) != nullptr) {
@@ -2403,10 +2392,23 @@ static void scan_pod_dir(watcher *w, const char *dir)
             continue;
         char path[PATH_MAX];
         if (entry_is_dir(dir, name, type, path, sizeof(path)))
-            scan_container_dir(w, path);
+            each(w, path);
     }
-    scan_read_out(w, dir, &d);
+    int err = d.error;
     dirread_close(&d);
+    return err;
+}
+
+/* Scans a pod directory. A pod directory that is removed while it is
+ * listed belongs to a deleted pod, so that is not a failure. */
+static void scan_pod_dir(watcher *w, const char *dir)
+{
+    bool opened;
+    int  err = scan_subdirs(w, dir, scan_container_dir, &opened);
+    if (err && err != ENOENT) {
+        errno = err;
+        scan_failed(w, dir);
+    }
 }
 
 /* A rule now discards everything from a file being read: stop where reading
@@ -2444,53 +2446,27 @@ void watcher_scan(watcher *w)
         w->unread_files[i].seen = false;
     for (size_t i = 0; i < w->watch_count; i++)
         w->watches[i].seen = false;
-    w->scan_filtered      = 0;
-    w->scan_unrouted      = 0;
-    w->scan_collect_off   = 0;
-    w->scan_deferred      = 0;
-    w->scan_limit_hits    = 0;
-    w->scan_deferred_full = 0;
-    w->scan_copies_waiting = 0;
-    memset(w->scan_unopened, 0, sizeof(w->scan_unopened));
-    memset(w->scan_unlisted, 0, sizeof(w->scan_unlisted));
-    memset(w->scan_unwatched, 0, sizeof(w->scan_unwatched));
-    w->scan_incomplete    = false;
-    w->scan_failed_all    = false;
+    memset(&w->scan, 0, sizeof(w->scan));
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
         free(w->scan_failed_dir[i]);
     w->scan_failed_dirs = 0;
 
-    dirread d;
-    if (!dirread_open(&d, w->cfg.pods_dir)) {
-        /* Unlike a missing pod directory, a missing root is every log on
-         * the node, and is counted as a failure. */
-        int err = errno;
-        log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(err));
-        list_refused(w, err);
-        w->scan_incomplete = true;
-        w->scan_failed_all = true;
-    } else {
-        add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
-        const char   *name;
-        unsigned char type;
-        while ((name = dirread_next(&d, &type)) != nullptr) {
-            if (name[0] == '.')
-                continue;
-            char path[PATH_MAX];
-            if (entry_is_dir(w->cfg.pods_dir, name, type, path, sizeof(path)))
-                scan_pod_dir(w, path);
-        }
-        /* The root read part way: every pod after the failure is unseen. */
-        if (d.error) {
+    /* Unlike a missing pod directory, a missing root is every log on the
+     * node, and is counted as a failure. If the root is read only part way,
+     * every pod after the failure is unseen. */
+    bool opened;
+    int  err = scan_subdirs(w, w->cfg.pods_dir, scan_pod_dir, &opened);
+    if (err) {
+        if (!opened)
+            log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(err));
+        else
             log_warn("watcher: cannot read %s: %s; retiring nothing this scan", w->cfg.pods_dir,
-                     strerror(d.error));
-            list_refused(w, d.error);
-            w->scan_incomplete = true;
-            w->scan_failed_all = true;
-        }
-        dirread_close(&d);
+                     strerror(err));
+        list_refused(w, err);
+        w->scan.incomplete = true;
+        w->scan.failed_all = true;
     }
-    if (!w->scan_incomplete)
+    if (!w->scan.incomplete)
         sweep_dir_watches(w);
 
     /* A file the scan did not find was renamed or deleted: retire it, reading
@@ -2551,38 +2527,38 @@ void watcher_scan(watcher *w)
 
     order_containers(w);
 
-    if (!w->scan_limit_hits)
+    if (!w->scan.limit_hits)
         w->limit_warned = false;
-    if (!w->scan_deferred_full)
+    if (!w->scan.deferred_full)
         w->deferred_full_warned = false;
-    if (w->scan_copies_waiting && !w->copies_waiting_said)
+    if (w->scan.copies_waiting && !w->copies_waiting_said)
         log_info("watcher: %u compressed cop%s wait%s to be read: what the copies being read "
                  "decoded into, with the deleted files held open, is at input.max_deleted_bytes "
                  "(%llu)",
-                 w->scan_copies_waiting, w->scan_copies_waiting == 1 ? "y" : "ies",
-                 w->scan_copies_waiting == 1 ? "s" : "", (unsigned long long)w->cfg.max_deleted_bytes);
-    w->copies_waiting_said = w->scan_copies_waiting != 0;
+                 w->scan.copies_waiting, w->scan.copies_waiting == 1 ? "y" : "ies",
+                 w->scan.copies_waiting == 1 ? "s" : "", (unsigned long long)w->cfg.max_deleted_bytes);
+    w->copies_waiting_said = w->scan.copies_waiting != 0;
     flush_decisions(w);
 
     note_unjudged(w);
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
-    metric_set(w->m.filtered, w->scan_filtered);
-    metric_set(w->m.unrouted, w->scan_unrouted);
-    metric_set(w->m.collect_off, w->scan_collect_off);
+    metric_set(w->m.filtered, w->scan.filtered);
+    metric_set(w->m.unrouted, w->scan.unrouted);
+    metric_set(w->m.collect_off, w->scan.collect_off);
     /* Only files waiting on pod metadata, which shows a stuck filter; files
      * the rules discard have their own gauge. */
-    metric_set(w->m.deferred, w->scan_deferred);
+    metric_set(w->m.deferred, w->scan.deferred);
 
     /* Gauges, valid until the next scan: a window over the counters would
      * read empty between scans far apart while files stay unread. */
-    metric_set(w->m.over_limit, w->scan_limit_hits);
+    metric_set(w->m.over_limit, w->scan.limit_hits);
     for (unsigned c = 0; c < FILE_ERR_CAUSES; c++) {
-        metric_set(w->m.unopened[c], w->scan_unopened[c]);
-        metric_set(w->m.unlisted[c], w->scan_unlisted[c]);
+        metric_set(w->m.unopened[c], w->scan.unopened[c]);
+        metric_set(w->m.unlisted[c], w->scan.unlisted[c]);
     }
     for (unsigned c = 0; c < WATCH_ERR_CAUSES; c++)
-        metric_set(w->m.unwatched[c], w->scan_unwatched[c]);
+        metric_set(w->m.unwatched[c], w->scan.unwatched[c]);
 }
 
 /* ------------------------------------------------------------- inotify -- */
