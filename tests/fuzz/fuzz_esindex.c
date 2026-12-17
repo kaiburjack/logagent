@@ -60,7 +60,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         values[i] = value;
 
     char   out[ES_INDEX_MAX];
-    size_t n = es_index_render(&ix, values, out, sizeof(out));
+    size_t n = es_index_render(&ix, values, out, sizeof(out), nullptr);
     sink_bytes(out, n);
 
     /* Whatever went in, what comes out is a name Elasticsearch accepts. */
@@ -76,7 +76,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      * same name twice, so a document cannot land in a different index on a
      * retry than it was going to on the first attempt. */
     char again[ES_INDEX_MAX];
-    FUZZ_ASSERT(es_index_render(&ix, values, again, sizeof(again)) == n &&
+    FUZZ_ASSERT(es_index_render(&ix, values, again, sizeof(again), nullptr) == n &&
                     memcmp(again, out, n) == 0,
                 "rendering the same template twice gave two names");
 

@@ -466,13 +466,6 @@ void sink_gauges_set(sink *s, const sink_gauges *g)
     metric_set(s->m.delay, g->waited_ms / 1000);
 }
 
-void sink_sample_gauges(sink *s, uint64_t now_ms)
-{
-    sink_gauges g = { 0 };
-    sink_gauges_add(s, now_ms, &g);
-    sink_gauges_set(s, &g);
-}
-
 void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms)
 {
     sink *counts = in_force ? in_force : (n ? retired[0] : nullptr);

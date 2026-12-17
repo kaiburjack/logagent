@@ -130,18 +130,16 @@ int otlp_put_any_string(buf *b, uint32_t field, const char *val, size_t vlen);
 /* An InstrumentationScope body (name and version), built once. */
 int otlp_put_scope(buf *b, const char *name, const char *version);
 
-/* Appends one complete ResourceLogs from three encoded runs:
+/* Returns the size of the head of one ResourceLogs that holds records_len
+ * bytes of records, or writes that head at `at`, which must have room for it.
+ * The encoder writes the records first, after room left for the head, and
+ * writes the head once their length is known. The parts:
  *
  *   scope     an InstrumentationScope body, from otlp_put_scope()
  *   resource  KeyValue entries at OTLP_F_RESOURCE_ATTRIBUTES (a Resource body)
  *   records   LogRecord entries at OTLP_F_LOG_RECORDS
  *
  * An empty `resource` still writes the Resource field: "no attributes". */
-int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
-                   size_t resource_len, const char *records, size_t records_len);
-
-/* What otlp_put_group() writes before the records: its size, and the bytes
- * written at `at` (which must have room), for encoding the records first. */
 size_t otlp_group_head_size(size_t scope_len, size_t resource_len, size_t records_len);
 void   otlp_group_head_write(char *at, const char *scope, size_t scope_len, const char *resource,
                              size_t resource_len, size_t records_len);

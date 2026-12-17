@@ -1205,7 +1205,7 @@ static void test_the_wait_is_counted_under_its_cause(void)
         /* The wait, seen by a scrape and by a tick while it lasts, and after
          * it by the request that goes again -- which is the refusal's too,
          * until it is answered. */
-        sink_sample_gauges(s, t0 + 11700);
+        sink_sample_name(s, nullptr, 0, t0 + 11700);
         CHECK(waited("throttled", 10000));
         (void)sink_tick(s, t0 + 21700);
         CHECK(waited("throttled", 20000));
@@ -1217,7 +1217,7 @@ static void test_the_wait_is_counted_under_its_cause(void)
 
         /* Delivered: nothing is held, and nothing more is counted. */
         (void)sink_tick(s, t0 + 190000);
-        sink_sample_gauges(s, t0 + 195000);
+        sink_sample_name(s, nullptr, 0, t0 + 195000);
         CHECK(waited("batch", 1000));
         CHECK(waited("request", 700));
         CHECK(waited("throttled", 100300));
@@ -1340,7 +1340,7 @@ static void test_a_full_queue_is_counted(void)
     CHECK(sink_accepts(&s));
     (void)sink_tick(&s, 2600);
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1600\n"));
-    sink_sample_gauges(&s, 3000);
+    sink_sample_name(&s, nullptr, 0, 3000);
     CHECK(contains(render(), "logagent_sink_full_ms_total{sink=\"loki\"} 1600\n"));
     CHECK(waited("batch", 1500));
 

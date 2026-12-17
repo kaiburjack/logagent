@@ -270,7 +270,7 @@ static bool submit(sink *s, unsigned n)
 /* As a scrape at `now` reads it: the most out at once in the second before. */
 static uint64_t in_flight_gauge(sink *s, uint64_t now)
 {
-    sink_sample_gauges(s, now);
+    sink_sample_name(s, nullptr, 0, now);
     return metric_get(metrics_series(
         metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"), "x"));
 }
@@ -326,7 +326,7 @@ static void test_the_wait_is_counted_once_for_all_lanes(void)
     (void)sink_tick(s, t);
     (void)sink_tick(s, t += 4000);
     CHECK_U64(waited("throttled"), 4000);
-    sink_sample_gauges(s, t += 1000);
+    sink_sample_name(s, nullptr, 0, t += 1000);
     CHECK_U64(waited("throttled"), 5000);
 
     /* Taken. What waited behind it has waited its time and goes. */
@@ -341,7 +341,7 @@ static void test_the_wait_is_counted_once_for_all_lanes(void)
 
     /* Nothing held, nothing counted; and every second above counted once. */
     (void)sink_tick(s, t += 60000);
-    sink_sample_gauges(s, t += 1000);
+    sink_sample_name(s, nullptr, 0, t += 1000);
     CHECK_U64(waited("batch"), 300);
     CHECK_U64(waited("request"), 1100);
     CHECK_U64(waited("throttled"), 5000);
@@ -912,13 +912,13 @@ static void test_the_delay_is_the_oldest_wherever_it_waits(void)
         return;
     uint32_t t;
     CHECK(!sink_oldest(s, &t));
-    sink_sample_gauges(s, 90000);
+    sink_sample_name(s, nullptr, 0, 90000);
     CHECK_U64(metric_get(s->m.delay), 0);
 
     /* In the queue in front of the lanes. */
     g_read_ms = 10000;
     CHECK(submit(s, 2));
-    sink_sample_gauges(s, 13500);
+    sink_sample_name(s, nullptr, 0, 13500);
     CHECK_U64(metric_get(s->m.delay), 3);
 
     /* In a lane's hand, refused; newer ones behind it in the queue. */
@@ -929,7 +929,7 @@ static void test_the_delay_is_the_oldest_wherever_it_waits(void)
     sink_tick(s, 1001);
     CHECK(sink_oldest(s, &t));
     CHECK_U64(t, 10000);
-    sink_sample_gauges(s, 30000);
+    sink_sample_name(s, nullptr, 0, 30000);
     CHECK_U64(metric_get(s->m.delay), 20);
 
     /* In a lane's own queue and older than anything else. */
@@ -942,13 +942,13 @@ static void test_the_delay_is_the_oldest_wherever_it_waits(void)
     CHECK(r != nullptr);
     if (r)
         CHECK(rqueue_push(&g_lane[0]->base.q, r));
-    sink_sample_gauges(s, 30000);
+    sink_sample_name(s, nullptr, 0, 30000);
     CHECK_U64(metric_get(s->m.delay), 25);
 
     /* Across the wrap: read at the top of the 32-bit clock, sampled past it. */
     if (r)
         r->read_ms = UINT32_MAX - 999;
-    sink_sample_gauges(s, (UINT64_C(1) << 32) + 4000);
+    sink_sample_name(s, nullptr, 0, (UINT64_C(1) << 32) + 4000);
     CHECK_U64(metric_get(s->m.delay), 5);
     sink_destroy(s);
     done(nullptr);
@@ -967,10 +967,10 @@ static void test_the_delay_is_the_oldest_wherever_it_waits(void)
     sink_tick(s, 1001);
     CHECK_U64(g_made, 2);
     CHECK(g_lane[0]->held == 1 && g_lane[1]->held == 1);
-    sink_sample_gauges(s, 10000);
+    sink_sample_name(s, nullptr, 0, 10000);
     CHECK_U64(metric_get(s->m.delay), 9);
     g_lane[0]->hand[0]->read_ms = 3000;
-    sink_sample_gauges(s, 10000);
+    sink_sample_name(s, nullptr, 0, 10000);
     CHECK_U64(metric_get(s->m.delay), 8);
 
     sink_destroy(s);
@@ -997,14 +997,14 @@ static void test_gauges_and_teardown(void)
 
     /* Four in a hand, which no queue gauge has ever counted, and six
      * waiting. */
-    sink_sample_gauges(s, 0);
+    sink_sample_name(s, nullptr, 0, 0);
     CHECK_U64(metric_get(s->m.queue_len), 6);
     CHECK(metric_get(s->m.queue_bytes) == rqueue_bytes(&s->q));
 
     /* One of them in a lane's own queue: still six waiting. */
     record *r = rqueue_pop(&s->q);
     CHECK(r && rqueue_push(&g_lane[0]->base.q, r));
-    sink_sample_gauges(s, 0);
+    sink_sample_name(s, nullptr, 0, 0);
     CHECK_U64(metric_get(s->m.queue_len), 6);
     CHECK_U64(in_flight_gauge(s, 1001), 1);
 

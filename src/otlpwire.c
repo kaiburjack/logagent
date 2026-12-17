@@ -264,32 +264,6 @@ static group_size group_size_of(size_t scope_len, size_t resource_len, size_t re
     return z;
 }
 
-static char *put_group_head(char *p, const group_size *z, const char *scope, size_t scope_len,
-                            const char *resource, size_t resource_len)
-{
-    p = put_header(p, OTLP_F_RESOURCE_LOGS, z->res_logs);
-
-    p = put_header(p, OTLP_F_RESOURCE, resource_len);
-    p = put_run(p, resource, resource_len);
-
-    p = put_header(p, OTLP_F_SCOPE_LOGS, z->scope_logs);
-    p = put_header(p, OTLP_F_SCOPE, scope_len);
-    return put_run(p, scope, scope_len);
-}
-
-int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
-                   size_t resource_len, const char *records, size_t records_len)
-{
-    group_size z = group_size_of(scope_len, resource_len, records_len);
-    if (buf_reserve(out, z.all) != 0)
-        return -1;
-    char *p = put_group_head(out->p + out->len, &z, scope, scope_len, resource, resource_len);
-    /* The records are already OTLP_F_LOG_RECORDS fields: the body's tail. */
-    put_run(p, records, records_len);
-    out->len += z.all;
-    return 0;
-}
-
 size_t otlp_group_head_size(size_t scope_len, size_t resource_len, size_t records_len)
 {
     return group_size_of(scope_len, resource_len, records_len).head;
@@ -299,5 +273,10 @@ void otlp_group_head_write(char *at, const char *scope, size_t scope_len, const 
                            size_t resource_len, size_t records_len)
 {
     group_size z = group_size_of(scope_len, resource_len, records_len);
-    put_group_head(at, &z, scope, scope_len, resource, resource_len);
+    char      *p = put_header(at, OTLP_F_RESOURCE_LOGS, z.res_logs);
+    p            = put_header(p, OTLP_F_RESOURCE, resource_len);
+    p            = put_run(p, resource, resource_len);
+    p            = put_header(p, OTLP_F_SCOPE_LOGS, z.scope_logs);
+    p            = put_header(p, OTLP_F_SCOPE, scope_len);
+    put_run(p, scope, scope_len);
 }

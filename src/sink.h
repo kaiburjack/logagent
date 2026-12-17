@@ -392,13 +392,10 @@ typedef struct {
 void sink_gauges_add(sink *s, uint64_t now_ms, sink_gauges *g);
 void sink_gauges_set(sink *s, const sink_gauges *g);
 
-/* Both, for a sink alone under its name. */
-void sink_sample_gauges(sink *s, uint64_t now_ms);
-
-/* Both, for every sink of one name: the active one, if any, and those a
- * reload retired. The series are set on the active sink, or the first retired
- * one if none is active. That sink also counts the name's wait time once,
- * under the worst cause among them; the others count none. */
+/* Adds and sets the gauges for every sink of one name: the active one, if
+ * any, and those a reload retired. The series are set on the active sink, or
+ * the first retired one if none is active. That sink also counts the name's
+ * wait time once, under the worst cause among them. The others count none. */
 void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms);
 
 /* Concrete sinks. */

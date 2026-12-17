@@ -38,7 +38,7 @@ static void test_constant(void)
     const char *v[ES_INDEX_VALUES];
     values_clear(v);
     char out[ES_INDEX_MAX];
-    CHECK_U64(es_index_render(&ix, v, out, sizeof(out)), 8);
+    CHECK_U64(es_index_render(&ix, v, out, sizeof(out), nullptr), 8);
     CHECK_STR(out, "logs-k8s");
     es_index_free(&ix);
 }
@@ -56,7 +56,7 @@ static void test_placeholders(void)
     v[V_CONTAINER] = "app";
 
     char out[ES_INDEX_MAX];
-    CHECK_U64(es_index_render(&ix, v, out, sizeof(out)), 13);
+    CHECK_U64(es_index_render(&ix, v, out, sizeof(out), nullptr), 13);
     CHECK_STR(out, "logs-prod-app");
 
     /* Every name in the vocabulary resolves, and each one lands in its own
@@ -73,7 +73,7 @@ static void test_placeholders(void)
     v[V_NODE]      = "o";
     v[V_STREAM]    = "s";
     v[V_POD_UID]   = "u";
-    CHECK_U64(es_index_render(&ix, v, out, sizeof(out)), 12);
+    CHECK_U64(es_index_render(&ix, v, out, sizeof(out), nullptr), 12);
     CHECK_STR(out, "anbpccdoesfu");
     es_index_free(&ix);
 }
@@ -93,21 +93,21 @@ static void test_folds_a_hostile_value(void)
     char out[ES_INDEX_MAX];
 
     v[V_APP] = "My/App Name";
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "logs-my-app-name");
 
     /* Above ASCII, where "lowercase" has no answer worth relying on. */
     v[V_APP] = "caf\xc3\xa9";
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "logs-caf--");
 
     /* An absent value is a word, not a hole: a pod without an `app` label is
      * ordinary, and dropping its logs over one is not a trade worth making. */
     v[V_APP] = nullptr;
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "logs-unknown");
     v[V_APP] = "";
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "logs-unknown");
 
     es_index_free(&ix);
@@ -126,13 +126,13 @@ static void test_leading_bytes_are_trimmed(void)
     char out[ES_INDEX_MAX];
 
     v[V_APP] = "_internal";
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "internal-logs");
 
     /* Folded to dashes first, then trimmed: nothing is left of the value but
      * the literal still names an index. */
     v[V_APP] = "///";
-    CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
+    CHECK(es_index_render(&ix, v, out, sizeof(out), nullptr) > 0);
     CHECK_STR(out, "logs");
     es_index_free(&ix);
 }
@@ -152,16 +152,16 @@ static void test_length_is_capped(void)
     v[V_POD] = long_pod;
 
     char   out[ES_INDEX_MAX];
-    size_t n = es_index_render(&ix, v, out, sizeof(out));
+    size_t n = es_index_render(&ix, v, out, sizeof(out), nullptr);
     CHECK_U64(n, ES_INDEX_MAX - 1);
     CHECK_U64(strlen(out), n);
 
     /* And says it was, which a name that fits exactly is not. */
     bool cut = false;
-    CHECK_U64(es_index_render_cut(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
+    CHECK_U64(es_index_render(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
     CHECK(cut);
     long_pod[ES_INDEX_MAX - 1 - 5] = '\0'; /* "logs-" and the rest, to the byte */
-    CHECK_U64(es_index_render_cut(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
+    CHECK_U64(es_index_render(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
     CHECK(!cut);
     es_index_free(&ix);
 }
@@ -192,7 +192,7 @@ static void test_rejects_a_template_that_leaves_no_room(void)
     values_clear(v);
     v[V_APP] = "zebra";
     char   out[ES_INDEX_MAX];
-    size_t n = es_index_render(&ix, v, out, sizeof(out));
+    size_t n = es_index_render(&ix, v, out, sizeof(out), nullptr);
     CHECK_U64(n, ES_INDEX_MAX - 1);
     CHECK_U64(out[ES_INDEX_MAX - 2], 'z');
     es_index_free(&ix);

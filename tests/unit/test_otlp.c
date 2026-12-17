@@ -538,6 +538,22 @@ static bool walk_request(const void *data, size_t len, struct walked *w)
     return pb_read_ok(&top);
 }
 
+/* One ResourceLogs as the sink writes it: the head sized for the records and
+ * written in front of them. */
+static int put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
+                     size_t resource_len, const char *records, size_t records_len)
+{
+    size_t head = otlp_group_head_size(scope_len, resource_len, records_len);
+    if (buf_reserve(out, head + records_len) != 0)
+        return -1;
+    otlp_group_head_write(out->p + out->len, scope, scope_len, resource, resource_len,
+                          records_len);
+    if (records_len)
+        memcpy(out->p + out->len + head, records, records_len);
+    out->len += head + records_len;
+    return 0;
+}
+
 static void test_group_round_trip(void)
 {
     buf scope = BUF_INIT, resource = BUF_INIT, records = BUF_INIT, out = BUF_INIT;
@@ -551,8 +567,8 @@ static void test_group_round_trip(void)
     for (int i = 0; i < 3; i++)
         CHECK_U64(pb_bytes(&records, OTLP_F_LOG_RECORDS, "body", 4), 0);
 
-    CHECK_U64(otlp_put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
-                             records.len),
+    CHECK_U64(put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
+                        records.len),
               0);
 
     struct walked w;
@@ -565,8 +581,8 @@ static void test_group_round_trip(void)
 
     /* Two groups in one request is the ordinary case -- a batch spanning two
      * containers -- and they concatenate with nothing between them. */
-    CHECK_U64(otlp_put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
-                             records.len),
+    CHECK_U64(put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
+                        records.len),
               0);
     CHECK(walk_request(out.p, out.len, &w));
     CHECK_U64(w.groups, 2);
@@ -578,7 +594,7 @@ static void test_group_round_trip(void)
     buf_free(&out);
 }
 
-/* The reason otlp_put_group() sizes ahead instead of using pb_begin/pb_end.
+/* The reason the group head is sized ahead instead of using pb_begin/pb_end.
  *
  * A ResourceLogs body is a whole batch. Past 16383 bytes its length needs a
  * third varint byte, and every length wrapping it needs one too -- so this is
@@ -607,8 +623,8 @@ static void test_group_past_the_varint_boundary(void)
         }
         free(payload);
 
-        CHECK_U64(otlp_put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
-                                 records.len),
+        CHECK_U64(put_group(&out, scope.p, scope.len, resource.p, resource.len, records.p,
+                            records.len),
                   0);
 
         struct walked w;
@@ -645,7 +661,7 @@ static void test_group_past_the_varint_boundary(void)
 static void test_group_empty_runs(void)
 {
     buf out = BUF_INIT;
-    CHECK_U64(otlp_put_group(&out, nullptr, 0, nullptr, 0, nullptr, 0), 0);
+    CHECK_U64(put_group(&out, nullptr, 0, nullptr, 0, nullptr, 0), 0);
 
     struct walked w;
     CHECK(walk_request(out.p, out.len, &w));

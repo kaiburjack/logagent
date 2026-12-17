@@ -56,11 +56,9 @@ void es_index_free(es_index *ix);
  * ES_INDEX_MAX. `values` is indexed by a SINK_LABEL_* bit's position; entries
  * may be nullptr or empty. Values are folded to what an index name allows
  * (lowercase; anything outside [a-z0-9._-] becomes '-'), and an absent one
- * renders as "unknown" rather than dropping the record. */
-size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap);
-/* The same, saying in *cut whether the name was cut at ES_INDEX_MAX. */
-size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, size_t cap,
-                           bool *cut);
+ * renders as "unknown" rather than dropping the record. If `cut` is not
+ * nullptr, *cut says whether the name was cut at ES_INDEX_MAX. */
+size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap, bool *cut);
 
 /* ---------------------------------------------------- the bulk response -- */
 

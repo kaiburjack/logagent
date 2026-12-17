@@ -384,7 +384,7 @@ static size_t index_for(const es_sink *es, const record *r, char *dst, size_t ca
     v[6] = r->src->workload[WL_APP];
     v[7] = r->src->workload[WL_INSTANCE];
     v[8] = r->src->workload[WL_COMPONENT];
-    return es_index_render_cut(&es->index, v, dst, cap, cut);
+    return es_index_render(&es->index, v, dst, cap, cut);
 }
 
 /* The action line and identity half of the document, the same for every

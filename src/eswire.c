@@ -156,13 +156,7 @@ void es_index_free(es_index *ix)
     ix->count = 0;
 }
 
-size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap)
-{
-    return es_index_render_cut(ix, values, dst, cap, nullptr);
-}
-
-size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, size_t cap,
-                           bool *cut)
+size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap, bool *cut)
 {
     bool cut_here = false;
     if (!cut)
