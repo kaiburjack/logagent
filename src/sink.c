@@ -617,13 +617,20 @@ void sink_ceiling_refused(sink_ceiling *c, uint64_t was, uint64_t now_ms)
         c->bytes = half;
 }
 
-bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms)
+bool sink_ceiling_climb(sink_ceiling *c, uint64_t target, uint64_t now_ms)
 {
-    if (c->bytes >= c->top || now_ms - c->refused_ms < SINK_CEILING_CLIMB_MS ||
+    if (c->bytes >= target || now_ms - c->refused_ms < SINK_CEILING_CLIMB_MS ||
         now_ms - c->climbed_ms < SINK_CEILING_CLIMB_MS)
         return false;
-    c->bytes      = c->bytes > c->top / 2 ? c->top : c->bytes * 2;
+    c->bytes      = c->bytes > target / 2 ? target : c->bytes * 2;
     c->climbed_ms = now_ms;
+    return true;
+}
+
+bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms)
+{
+    if (!sink_ceiling_climb(c, c->top, now_ms))
+        return false;
     log_info("sink %s: requests back up to %" PRIu64 " bytes after %" PRIu64
              " ms with none refused as too large",
              sink_name, c->bytes, now_ms - c->refused_ms);

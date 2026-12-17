@@ -54,10 +54,6 @@ static constexpr unsigned LOKI_PAIR_FRAMING = 8;
  * too large (a proxy returning 413 for all) is dropped like any other 4xx. */
 static constexpr uint64_t LOKI_PUSH_MIN = 4096;
 
-/* Time without a refusal before a lowered ceiling doubles once: a proxy's
- * passing 413s cost minutes, an unnamed limit one refusal every few seconds. */
-static constexpr uint64_t LOKI_CEILING_CLIMB_MS = 5000;
-
 /* Loki's protobuf, from grafana/loki pkg/push/push.proto. The golden test in
  * tests/unit/test_proto.c pins the encoder; the static_assert pins this table. */
 static constexpr int PB_PUSH_STREAMS      = 1;
@@ -132,14 +128,12 @@ typedef struct {
     bool     unlabellable_warned; /* the "labels do not fit" warning is once */
     bool     oversized_warned;    /* and so is "no push can carry this" */
     bool     structured_metadata;
-    /* The ceiling on est_bytes: lowered when Loki refuses a push as too large,
-     * climbing back toward the limit Loki named, or max_push_cfg if none was
-     * named (a proxy's refusal must not pin it). */
-    uint64_t max_push_bytes;
-    uint64_t max_push_cfg;    /* where it started */
-    uint64_t max_push_said;   /* the limit Loki itself named, or 0 */
-    uint64_t last_refusal_ms; /* when a push was last refused as too large */
-    uint64_t last_climb_ms;   /* when the ceiling last doubled back */
+    /* The limit on est_bytes. ceiling.top is the configured max_push_bytes.
+     * The ceiling goes down when Loki refuses a push as too large, and climbs
+     * back toward the limit Loki named, or to ceiling.top if the refusal named
+     * none. Such a refusal came from a proxy, and must not pin the ceiling. */
+    sink_ceiling ceiling;
+    uint64_t     max_push_said; /* the limit Loki named, or 0 */
 
     /* The rest of the batch, beside ns.recs: each stream's entries linked
      * through next[] in arrival order, and each record's estimate and stream,
@@ -688,8 +682,8 @@ static uint64_t entry_estimate(const loki_sink *ls, const record *r)
  * head record alone shows it cannot be carried. */
 static uint32_t fitting_prefix(const loki_sink *ls)
 {
-    uint64_t budget = ls->max_push_bytes > ls->label_bytes ? ls->max_push_bytes - ls->label_bytes
-                                                            : 0;
+    uint64_t budget =
+        ls->ceiling.bytes > ls->label_bytes ? ls->ceiling.bytes - ls->label_bytes : 0;
     uint64_t sum = 0;
     uint32_t n   = 0;
     while (n < ls->ns.rec_count && sum + ls->est[n] <= budget) {
@@ -1287,18 +1281,14 @@ static void loki_done(void *ud, const http_response *r)
         /* A lowered ceiling doubles once per interval without a refusal,
          * toward the limit Loki named or the configured value. */
         uint64_t target = ls->max_push_said ? ls->max_push_said - ls->max_push_said / 4
-                                            : ls->max_push_cfg;
-        if (target > ls->max_push_cfg)
-            target = ls->max_push_cfg;
-        if (ls->max_push_bytes < target && now - ls->last_refusal_ms >= LOKI_CEILING_CLIMB_MS &&
-            now - ls->last_climb_ms >= LOKI_CEILING_CLIMB_MS) {
-            uint64_t up        = ls->max_push_bytes * 2;
-            ls->max_push_bytes = up < target ? up : target;
-            ls->last_climb_ms  = now;
-            metric_set(ls->m_ceiling, ls->max_push_bytes);
+                                            : ls->ceiling.top;
+        if (target > ls->ceiling.top)
+            target = ls->ceiling.top;
+        if (sink_ceiling_climb(&ls->ceiling, target, now)) {
+            metric_set(ls->m_ceiling, ls->ceiling.bytes);
             log_info("sink %s: max_push_bytes back up to %" PRIu64 " after %" PRIu64
                      " ms without a refusal",
-                     ls->ns.base.name, ls->max_push_bytes, now - ls->last_refusal_ms);
+                     ls->ns.base.name, ls->ceiling.bytes, now - ls->ceiling.refused_ms);
         }
         return;
     }
@@ -1341,9 +1331,9 @@ static void loki_done(void *ud, const http_response *r)
         uint64_t limit = loki_limit_in(r);
         if (limit)
             ls->max_push_said = limit;
-        ls->last_refusal_ms = now;
-        uint64_t push       = ls->raw_len;
-        uint64_t was   = ls->max_push_bytes;
+        ls->ceiling.refused_ms = now;
+        uint64_t push          = ls->raw_len;
+        uint64_t was           = ls->ceiling.bytes;
         uint64_t next  = limit ? limit - limit / 4 : push / 2;
         if (next >= push)
             next = push - push / 4; /* below the push that was refused, whatever the body said */
@@ -1356,10 +1346,10 @@ static void loki_done(void *ud, const http_response *r)
         uint32_t sent  = ls->send_count;
         bool     recut = false;
         if (next >= LOKI_PUSH_MIN) {
-            ls->max_push_bytes = next;
-            recut              = fitting_prefix(ls) < sent;
+            ls->ceiling.bytes = next;
+            recut             = fitting_prefix(ls) < sent;
             if (!recut)
-                ls->max_push_bytes = was;
+                ls->ceiling.bytes = was;
         }
         if (recut) {
             metric_set(ls->m_ceiling, next);
@@ -1418,8 +1408,8 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
     if (!ls->ceiling_shown) {
         ls->ceiling_shown = true;
-        metric_set(ls->m_ceiling, ls->max_push_bytes);
-        metric_set(ls->m_configured, ls->max_push_cfg);
+        metric_set(ls->m_ceiling, ls->ceiling.bytes);
+        metric_set(ls->m_configured, ls->ceiling.top);
     }
 
     if (netsink_busy(&ls->ns, now_ms))
@@ -1454,7 +1444,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         }
         /* Stop before the server's ceiling, before the stream lookup and pop,
          * so a record that does not fit stays queued and opens no stream. */
-        if (ls->ns.rec_count && ls->est_bytes + est > ls->max_push_bytes) {
+        if (ls->ns.rec_count && ls->est_bytes + est > ls->ceiling.bytes) {
             ls->est_full = true;
             break;
         }
@@ -1503,7 +1493,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
     }
     sink_stirred(s);
 
-    bool full = netsink_full(&ls->ns) || ls->est_bytes >= ls->max_push_bytes || ls->est_full ||
+    bool full = netsink_full(&ls->ns) || ls->est_bytes >= ls->ceiling.bytes || ls->est_full ||
                 ls->streams_full;
     /* While due records are still going out, one tenant per push, records
      * that arrived behind them do not start their own timeout. */
@@ -1567,11 +1557,9 @@ static void loki_adopt(sink *s, sink *first)
 {
     loki_sink       *ls = (loki_sink *)s;
     const loki_sink *of = (const loki_sink *)first;
-    ls->max_push_bytes  = of->max_push_bytes;
+    ls->ceiling         = of->ceiling;
     ls->max_push_said   = of->max_push_said;
-    ls->last_refusal_ms = of->last_refusal_ms;
-    ls->last_climb_ms   = of->last_climb_ms;
-    metric_set(ls->m_ceiling, ls->max_push_bytes);
+    metric_set(ls->m_ceiling, ls->ceiling.bytes);
 }
 
 /* See sink_vtable.check. */
@@ -1639,11 +1627,11 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
         FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)ls->ns.rec_bytes,
              (unsigned long long)footprint);
     /* A limit Loki names is followed down to LOKI_PUSH_MIN and no further. */
-    if (ls->max_push_bytes > ls->max_push_cfg ||
-        (ls->max_push_said && ls->max_push_bytes > ls->max_push_said &&
+    if (ls->ceiling.bytes > ls->ceiling.top ||
+        (ls->max_push_said && ls->ceiling.bytes > ls->max_push_said &&
          ls->max_push_said - ls->max_push_said / 4 >= LOKI_PUSH_MIN))
         FAIL("ceiling %llu past the configured %llu or the %llu Loki named",
-             (unsigned long long)ls->max_push_bytes, (unsigned long long)ls->max_push_cfg,
+             (unsigned long long)ls->ceiling.bytes, (unsigned long long)ls->ceiling.top,
              (unsigned long long)ls->max_push_said);
     if (ls->fit < 64 || ls->fit > 1024)
         FAIL("fit %u", ls->fit);
@@ -1695,15 +1683,14 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
         ls->label_field_count++;
     }
     ls->structured_metadata = sc->structured_metadata;
-    ls->max_push_bytes      = sc->max_push_bytes;
-    ls->max_push_cfg        = sc->max_push_bytes;
     ls->memo_idx            = -1;
+    sink_ceiling_init(&ls->ceiling, sc->max_push_bytes);
     /* batch_bytes still bounds what is held, but the push ceiling closes
      * batches first. */
-    if (sc->batch_bytes > ls->max_push_bytes)
+    if (sc->batch_bytes > ls->ceiling.bytes)
         log_info("sink %s: batch_bytes is above max_push_bytes (%" PRIu64 "); batches close "
                  "at the push ceiling",
-                 sc->name, ls->max_push_bytes);
+                 sc->name, ls->ceiling.bytes);
     str_copy(ls->path, sizeof(ls->path), u.path);
     str_copy(ls->node, sizeof(ls->node), node ? node : "");
 

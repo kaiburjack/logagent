@@ -274,6 +274,10 @@ static constexpr uint64_t SINK_CEILING_CLIMB_MS = 5000;
 void sink_ceiling_init(sink_ceiling *c, uint64_t top);
 /* A request of `was` bytes was too large: lower to half of it, if lower. */
 void sink_ceiling_refused(sink_ceiling *c, uint64_t was, uint64_t now_ms);
+/* Doubles a lowered ceiling, up to `target`, if no request was refused as
+ * too large and the ceiling did not climb in the last SINK_CEILING_CLIMB_MS.
+ * Returns true if it climbed. */
+bool sink_ceiling_climb(sink_ceiling *c, uint64_t target, uint64_t now_ms);
 /* A request was taken: a lowered ceiling climbs back at its pace and logs it.
  * Returns whether it climbed. */
 bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms);
