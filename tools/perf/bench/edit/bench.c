@@ -28,7 +28,7 @@ static const char *const SCENARIOS[][2] = {
       "  - match: { namespace: \"kube-*\" }\n    remove: [\"debug_*\"]\n"
       "  - match: { container: istio-proxy }\n    remove: [upstream_host]\n"
       "  - match: { label: \"tier=debug\" }\n    set: { tier: debug }\n"
-      "  - match: { owner: \"Job/*\" }\n    rename: { lvl: level }\n"
+      "  - match: { owner: \"Job/*\" }\n    rename: { loglvl: level }\n"
       "  - match: { where: \"namespace = web || container != api\" }\n    remove: [user]\n" },
     { "remove two",
       "edit:\n"
@@ -36,7 +36,7 @@ static const char *const SCENARIOS[][2] = {
     { "remove, rename, set",
       "edit:\n"
       "  - remove: [trace_flags, \"debug_*\"]\n"
-      "    rename: { lvl: level }\n"
+      "    rename: { loglvl: level }\n"
       "    set: { team: payments }\n" },
     { "one condition on a field",
       "edit:\n"
@@ -55,7 +55,7 @@ static const char *const SCENARIOS[][2] = {
     { "a table of eight",
       "edit:\n"
       "  - match: { namespace: web }\n    remove: [a]\n"
-      "  - remove: [trace_flags, \"debug_*\"]\n    rename: { lvl: level }\n"
+      "  - remove: [trace_flags, \"debug_*\"]\n    rename: { loglvl: level }\n"
       "  - match: { min_severity: warn, where: \"code >= 500 || msg = *timeout*\" }\n"
       "    set: { alert: \"1\" }\n"
       "  - match: { container: api, field: \"path=/healthz*\" }\n    remove: [user, thread]\n"
@@ -91,7 +91,7 @@ static const char *scenario_text(size_t which)
         "  - remove: [trace_flags, \"debug_*\"]\n",
         "  - match: { namespace: \"pay*\", min_severity: warn }\n    set: { alert: \"1\" }\n",
         "  - match: { container: api, field: \"path=/healthz*\" }\n    remove: [user, thread]\n",
-        "  - match: { namespace: payments }\n    rename: { lvl: level }\n",
+        "  - match: { namespace: payments }\n    rename: { loglvl: level }\n",
         "  - match: { where: \"owner = Deployment/* && code >= 500\" }\n    set: { failed: \"1\" }\n",
         "  - match: { label: \"tier=prod\" }\n    set: { tier: prod }\n",
     };
@@ -211,24 +211,24 @@ static const shape SHAPES[] = {
         F("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736"), F("span_id", "00f067aa0ba902b7"),
         F("trace_flags", "01"), F("method", "GET"), F("path", "/api/v1/orders/1234"),
         F("code", "200"), F("duration_ms", "12"), F("user", "u-1234"),
-        F("debug_sql", "select * from orders where id = ?"), F("lvl", "info") },
+        F("debug_sql", "select * from orders where id = ?"), F("loglvl", "info") },
       LOG_SEV_INFO, "request completed" },
     { { F("logger", "com.example.checkout.PaymentService"), F("thread", "http-nio-8080-exec-2"),
         F("trace_id", "7a085853722dc6d2a3ce929d0e0e4736"), F("span_id", "53995c3f42cd8ad8"),
         F("trace_flags", "01"), F("method", "POST"), F("path", "/api/v1/payments"),
         F("code", "503"), F("duration_ms", "30004"), F("user", "u-88"),
-        F("debug_sql", "insert into payments values (?, ?, ?)"), F("lvl", "error") },
+        F("debug_sql", "insert into payments values (?, ?, ?)"), F("loglvl", "error") },
       LOG_SEV_ERROR, "upstream request timeout after 30000ms calling inventory-service" },
     { { F("logger", "com.example.checkout.Health"), F("thread", "http-nio-8080-exec-1"),
         F("trace_id", "00000000000000000000000000000000"), F("span_id", "0000000000000000"),
         F("trace_flags", "00"), F("method", "GET"), F("path", "/healthz"), F("code", "200"),
-        F("duration_ms", "0"), F("user", "-"), F("debug_sql", ""), F("lvl", "debug") },
+        F("duration_ms", "0"), F("user", "-"), F("debug_sql", ""), F("loglvl", "debug") },
       LOG_SEV_DEBUG, "health check" },
     { { F("logger", "com.example.checkout.CartService"), F("thread", "http-nio-8080-exec-5"),
         F("trace_id", "5b8aa5a2d2c872e8321cf37308d69df2"), F("span_id", "051581bf3cb55c13"),
         F("trace_flags", "01"), F("method", "POST"), F("path", "/api/v1/cart/items"),
         F("code", "201"), F("duration_ms", "1840"), F("user", "u-4411"),
-        F("debug_sql", "update cart set items = ? where id = ?"), F("lvl", "warn") },
+        F("debug_sql", "update cart set items = ? where id = ?"), F("loglvl", "warn") },
       LOG_SEV_WARN, "cart updated slowly: the lock on the row was held by another request" },
 };
 
@@ -258,7 +258,7 @@ static uint32_t hand_remove_rename_set(route_input *in, log_field *f)
     for (uint32_t i = 0; i < n; i++) {
         if (IS(f[i], "trace_flags") || (f[i].key_len >= 6 && memcmp(f[i].key, "debug_", 6) == 0))
             continue;
-        if (IS(f[i], "lvl"))
+        if (IS(f[i], "loglvl"))
             lvl = (int)w;
         else if (IS(f[i], "level"))
             level = (int)w;
