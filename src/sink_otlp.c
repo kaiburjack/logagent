@@ -47,9 +47,6 @@ static constexpr unsigned OTLP_MAX_REQUEST = 3u * 1024 * 1024;
 /* A response is a count and a sentence; anything larger is not worth it. */
 static constexpr unsigned OTLP_MAX_RESPONSE = 64u * 1024;
 
-static constexpr unsigned OTLP_BACKOFF_BASE = 500u;
-static constexpr unsigned OTLP_BACKOFF_MAX  = 30000u;
-static constexpr int OTLP_COMPLAIN_EVERY    = 10;
 
 /* Longest header file line; no receiver takes a header past 16 KB. */
 static constexpr size_t OTLP_HEADER_LINE_MAX = 16u * 1024u;
@@ -75,12 +72,6 @@ typedef struct {
 static const key_name TRACE_KEYS[] = { KEY_NAME("trace_id"), KEY_NAME("traceId") };
 static const key_name SPAN_KEYS[]  = { KEY_NAME("span_id"), KEY_NAME("spanId") };
 
-typedef enum {
-    OTLP_IDLE = 0, /* accumulating */
-    OTLP_INFLIGHT, /* an export is waiting for its result */
-    OTLP_BACKOFF,  /* an export failed; the same payload goes again later */
-} otlp_state;
-
 typedef struct {
     /* What makes records share a Resource. The serial is process-unique and
      * changes when what the source encodes to changes (a reused source
@@ -92,10 +83,12 @@ typedef struct {
 } otlp_group;
 
 typedef struct {
-    sink         base;
-    evloop      *loop;
-    http_client *http;
-    grpc_client *grpc;
+    /* The sink and its network core share the same start. An export that
+     * failed is sent again with the same encoded bytes. */
+    union {
+        sink    base;
+        netsink ns;
+    };
 
     char  path[512]; /* /v1/logs, or the gRPC method */
     char  node[256];
@@ -113,7 +106,6 @@ typedef struct {
     char    *secret_values[SINK_MAX_HEADERS];
     uint32_t secret_count;
     bool     secret_complained;
-    bool     auth_complained; /* the credential warning is once per outage */
     bool     unreadable_said; /* a response could not be read, until one can */
 
     /* Literal and Secret headers as one list for the gRPC client, rebuilt
@@ -127,13 +119,8 @@ typedef struct {
 
     sink_body_mode body_mode;
     bool           lift_nulls;
-    uint32_t       batch_entries;
-    uint64_t       batch_bytes;
-    uint64_t       batch_timeout_ms;
 
-    otlp_state state;
-
-    record   **recs;
+    /* The rest of the batch, beside ns.recs. */
     int       *next;
     /* Whether each record's text needs repair; decided at admission. */
     bool      *repair;
@@ -143,11 +130,8 @@ typedef struct {
      * is settled; `enc_cuts` is the encoder's running tally. */
     uint8_t   *fcut;
     uint32_t   enc_cuts;
-    uint32_t   rec_count;
-    uint64_t   rec_bytes;
     /* The expected encoded size; admission stops on this, not rec_bytes. */
     uint64_t   est_bytes;
-    uint64_t   first_added_ms;
     otlp_group groups[OTLP_MAX_GROUPS];
     uint32_t   group_count;
     bool       groups_full;
@@ -162,7 +146,6 @@ typedef struct {
      * ahead of the queue. Allocated on first use. */
     record   **back;
     uint32_t   back_at, back_count;
-    bool       flush_now;
 
     /* The InstrumentationScope block: the same bytes for the process's life. */
     buf scope;
@@ -194,15 +177,8 @@ typedef struct {
     gzip_ctx *gz;
     lz4_ctx  *lz;
 
-    uint32_t    attempt;
-    uint64_t    sent_at;
-    uint64_t    next_try_ms;
-    uint64_t    batch_started_ms;
-    loop_timer *timer;
-
     metric *m_exports;
     metric *m_cut;
-    metric *m_retries;
     metric *m_bytes;
     metric *m_rejected;
 } otlp_sink;
@@ -315,7 +291,7 @@ static bool load_headers(otlp_sink *os)
  * in `headers` work on both transports. */
 static void refresh_grpc_metadata(otlp_sink *os)
 {
-    if (!os->grpc)
+    if (!os->ns.grpc)
         return;
 
     os->grpc_meta_count = 0;
@@ -329,7 +305,7 @@ static void refresh_grpc_metadata(otlp_sink *os)
         os->grpc_meta[os->grpc_meta_count].value = os->secret_values[i];
         os->grpc_meta_count++;
     }
-    grpc_set_metadata(os->grpc, os->grpc_meta, os->grpc_meta_count);
+    grpc_set_metadata(os->ns.grpc, os->grpc_meta, os->grpc_meta_count);
 }
 
 /* --------------------------------------------------------------- encoder -- */
@@ -764,7 +740,7 @@ static bool encode_batch(otlp_sink *os)
             continue;
 
         os->enc_cuts = 0;
-        if (!build_resource(os, os->recs[g->head]))
+        if (!build_resource(os, os->ns.recs[g->head]))
             return false;
         uint32_t resource_cuts = os->enc_cuts;
 
@@ -776,7 +752,7 @@ static bool encode_batch(otlp_sink *os)
             return false;
         for (int i = g->head; i >= 0; i = os->next[i]) {
             os->enc_cuts = resource_cuts;
-            if (!encode_record(os, w, os->recs[i], os->repair[i], os->keep[i]))
+            if (!encode_record(os, w, os->ns.recs[i], os->repair[i], os->keep[i]))
                 return false;
             os->fcut[i] = os->enc_cuts < UINT8_MAX ? (uint8_t)os->enc_cuts : UINT8_MAX;
             size_t written = w->len - start - room;
@@ -837,13 +813,13 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
                          uint64_t est)
 {
     otlp_group *g = &os->groups[gi];
-    uint32_t    i = os->rec_count++;
+    uint32_t    i = os->ns.rec_count++;
 
-    g->est += est;
-    os->recs[i]   = r;
-    os->next[i]   = -1;
-    os->repair[i] = repair;
-    os->keep[i]   = keep;
+    g->est        += est;
+    os->ns.recs[i] = r;
+    os->next[i]    = -1;
+    os->repair[i]  = repair;
+    os->keep[i]    = keep;
     if (g->tail < 0)
         g->head = (int)i;
     else
@@ -866,31 +842,25 @@ static uint64_t record_estimate(const record *r, bool *repair)
 /* The batch is settled: count what its records had cut. */
 static void cuts_settled(otlp_sink *os)
 {
-    for (uint32_t i = 0; i < os->rec_count; i++)
+    for (uint32_t i = 0; i < os->ns.rec_count; i++)
         metric_add(os->base.m.fields_cut, os->fcut[i]);
 }
 
 static void batch_release(otlp_sink *os)
 {
-    for (uint32_t i = 0; i < os->rec_count; i++)
-        record_release(os->recs[i]);
-    os->rec_count   = 0;
-    os->rec_bytes   = 0;
-    os->est_bytes   = 0;
-    os->group_count = 0;
-    os->groups_full = false;
-    os->est_full    = false;
+    for (uint32_t i = 0; i < os->ns.rec_count; i++)
+        record_release(os->ns.recs[i]);
+    os->ns.rec_count = 0;
+    os->ns.rec_bytes = 0;
+    os->est_bytes    = 0;
+    os->group_count  = 0;
+    os->groups_full  = false;
+    os->est_full     = false;
     buf_reset(&os->body);
     buf_reset(&os->packed);
 }
 
 /* ------------------------------------------------------------------ send -- */
-
-/* No callback: the timer only gives the loop a deadline. */
-static void arm_timer(otlp_sink *os, uint64_t delay_ms)
-{
-    loop_timer_set(os->loop, os->timer, delay_ms);
-}
 
 static void otlp_http_done(void *ud, const http_response *r);
 static void otlp_grpc_done(void *ud, const grpc_response *r);
@@ -903,25 +873,14 @@ static const char *codec_said(sink_compression c)
 
 static void send_batch(otlp_sink *os)
 {
-    os->state   = OTLP_INFLIGHT;
-    os->sent_at = sink_attempt_started(&os->base);
+    netsink_sending(&os->ns);
     bool        packed   = os->codec != SINK_COMPRESS_NONE;
     const char *wire     = packed ? os->packed.p : os->body.p;
     size_t      wire_len = packed ? os->packed.len : os->body.len;
     log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->base.name,
-              os->rec_count, os->group_count, wire_len, codec_said(os->codec));
-    /* Wake while the request is out, so the transport enforces its deadline. */
-    arm_timer(os, 1000);
-
+              os->ns.rec_count, os->group_count, wire_len, codec_said(os->codec));
     if (os->use_grpc) {
-        if (!grpc_call(os->grpc, os->path, nullptr, wire, wire_len, otlp_grpc_done, os)) {
-            log_warn("sink %s: could not start the export", os->base.name);
-            sink_attempt_unsent(&os->base);
-            grpc_response failed = { .ok      = false,
-                                     .error   = "the call could not be started",
-                                     .failure = NET_FAIL_LOCAL };
-            otlp_grpc_done(os, &failed);
-        }
+        netsink_call(&os->ns, os->path, nullptr, wire, wire_len, otlp_grpc_done);
         return;
     }
 
@@ -937,48 +896,7 @@ static void send_batch(otlp_sink *os)
     for (uint32_t i = 0; i < os->secret_count; i++)
         hdrs[nh++] = (http_header){ os->secret_names[i], os->secret_values[i] };
 
-    if (!http_request(os->http, "POST", os->path, hdrs, nh, wire, wire_len, otlp_http_done,
-                      os)) {
-        log_warn("sink %s: could not start the export", os->base.name);
-        sink_attempt_unsent(&os->base);
-        http_response failed = { .ok      = false,
-                                 .error   = "the request could not be started",
-                                 .failure = NET_FAIL_LOCAL };
-        otlp_http_done(os, &failed);
-    }
-}
-
-/* `why` is what the attempt came back with, on the line an operator reads: a
- * receiver that is down and one that is slow look the same without it. */
-static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_ms,
-                           const char *why)
-{
-    os->attempt++;
-    metric_inc(os->m_retries);
-
-    uint64_t delay = retry_after_ms;
-    if (delay == 0) {
-        unsigned shift = os->attempt - 1 > 6 ? 6 : os->attempt - 1;
-        delay          = (uint64_t)OTLP_BACKOFF_BASE << shift;
-        if (delay > OTLP_BACKOFF_MAX)
-            delay = OTLP_BACKOFF_MAX;
-        /* Jitter, so agents do not all return at once. */
-        uint64_t spread = delay / 2;
-        delay           = delay - spread / 2 + (now_ms % (spread + 1));
-    }
-
-    os->state       = OTLP_BACKOFF;
-    os->next_try_ms = now_ms + delay;
-    arm_timer(os, delay);
-
-    if (os->attempt == 1 || os->attempt % OTLP_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64
-                 "ms (stuck for %" PRIu64 "s)",
-                 os->base.name, os->attempt, os->rec_count, why, delay,
-                 (now_ms - os->batch_started_ms) / 1000);
-    else
-        log_debug("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64 "ms",
-                  os->base.name, os->attempt, os->rec_count, why, delay);
+    netsink_post(&os->ns, os->path, hdrs, nh, wire, wire_len, otlp_http_done);
 }
 
 /* A rejected credential is held and retried, though the specification calls
@@ -986,8 +904,8 @@ static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_
  * rotation or config change fixes it. Logged once per outage. */
 static void credentials_refused(otlp_sink *os, const char *what)
 {
-    if (!os->auth_complained) {
-        os->auth_complained = true;
+    if (!os->ns.auth_complained) {
+        os->ns.auth_complained = true;
         if (os->header_file)
             log_warn("sink %s: the receiver refused our credentials (%s); re-reading %s before "
                      "every attempt until they are accepted",
@@ -996,7 +914,7 @@ static void credentials_refused(otlp_sink *os, const char *what)
             log_warn("sink %s: the receiver refused our credentials (%s); holding %u record(s) "
                      "until they are accepted -- the headers are literals in the "
                      "configuration, so changing them is a restart",
-                     os->base.name, what, os->rec_count);
+                     os->base.name, what, os->ns.rec_count);
     }
     if (os->header_file)
         (void)load_headers(os);
@@ -1016,34 +934,34 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
         log_msg(os->unreadable_said ? LOG_DEBUG : LOG_WARN,
                 "sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
                 "counting them as delivered",
-                os->base.name, os->rec_count, body_len);
+                os->base.name, os->ns.rec_count, body_len);
         os->unreadable_said = true;
-        metric_add(os->base.m.unverified, os->rec_count);
-        sink_count_sent(&os->base, os->rec_count);
+        metric_add(os->base.m.unverified, os->ns.rec_count);
+        sink_count_sent(&os->base, os->ns.rec_count);
         return;
     }
     os->unreadable_said = false;
 
     uint64_t rejected = res.rejected;
-    if (rejected > os->rec_count) {
+    if (rejected > os->ns.rec_count) {
         /* More than were sent: trust the batch size, the one number we know. */
         log_warn("sink %s: the receiver refused %" PRIu64 " record(s) out of %u sent",
-                 os->base.name, rejected, os->rec_count);
-        rejected = os->rec_count;
+                 os->base.name, rejected, os->ns.rec_count);
+        rejected = os->ns.rec_count;
     }
 
-    sink_count_sent(&os->base, os->rec_count - (uint32_t)rejected);
+    sink_count_sent(&os->base, os->ns.rec_count - (uint32_t)rejected);
     if (rejected) {
         sink_dropped(&os->base, SINK_DROP_REJECTED, rejected);
         metric_add(os->m_rejected, (uint32_t)rejected);
         log_warn("sink %s: the receiver accepted the request and refused %" PRIu64
                  " of %u record(s)%s%s",
-                 os->base.name, rejected, os->rec_count, res.message[0] ? ": " : "",
+                 os->base.name, rejected, os->ns.rec_count, res.message[0] ? ": " : "",
                  res.message);
     } else if (res.message[0]) {
         /* A message with nothing rejected is only a note. */
         log_debug("sink %s: the receiver accepted %u record(s) with a note: %s", os->base.name,
-                  os->rec_count, res.message);
+                  os->ns.rec_count, res.message);
     }
 }
 
@@ -1052,32 +970,30 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
  * unverified, not as a failure. */
 static void settle_unread(otlp_sink *os, const char *how)
 {
-    metric_add(os->base.m.unverified, os->rec_count);
+    metric_add(os->base.m.unverified, os->ns.rec_count);
     log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
              "delivered",
-             os->base.name, os->rec_count, how);
-    sink_count_sent(&os->base, os->rec_count);
+             os->base.name, os->ns.rec_count, how);
+    sink_count_sent(&os->base, os->ns.rec_count);
 }
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
-    for (uint32_t i = 0; i < os->rec_count; i++) {
-        if (os->keep[i] >= os->recs[i]->msg_len)
+    for (uint32_t i = 0; i < os->ns.rec_count; i++) {
+        if (os->keep[i] >= os->ns.recs[i]->msg_len)
             continue;
         char who[SOURCE_DESCRIBE_MAX];
         metric_inc(os->m_cut);
         log_warn("sink %s: a record from %s went with %zu of its %zu bytes of body, cut to fit "
                  "the %u bytes a request may weigh",
-                 os->base.name, source_describe(os->recs[i]->src, who, sizeof who), os->keep[i],
-                 (size_t)os->recs[i]->msg_len, OTLP_MAX_REQUEST);
+                 os->base.name, source_describe(os->ns.recs[i]->src, who, sizeof who), os->keep[i],
+                 (size_t)os->ns.recs[i]->msg_len, OTLP_MAX_REQUEST);
     }
     cuts_settled(os);
     sink_ceiling_taken(&os->ceiling, os->base.name, now_ms);
     metric_inc(os->m_exports);
     metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
-    if (os->attempt)
-        log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
-                 os->base.name, os->attempt, os->rec_count);
+    netsink_recovered(&os->ns, os->ns.rec_count);
 
     /* Measured before batch_release resets the buffer. Keep twice the room
      * recent exports needed (buffers grow by doubling), plus the stream's
@@ -1094,9 +1010,8 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     batch_release(os);
     buf_shrink(packed ? &os->packed : &os->body, keep);
 
-    os->state           = OTLP_IDLE;
-    os->attempt         = 0;
-    os->auth_complained = false;
+    netsink_idle(&os->ns);
+    os->ns.auth_complained = false;
     (void)now_ms;
 }
 
@@ -1106,17 +1021,17 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
  * single record or when there is no memory to set them aside. */
 static bool batch_halved(otlp_sink *os, const char *why)
 {
-    if (os->rec_count < 2)
+    if (os->ns.rec_count < 2)
         return false;
-    if (!os->back && !(os->back = calloc(os->batch_entries, sizeof(*os->back))))
+    if (!os->back && !(os->back = calloc(os->ns.batch_entries, sizeof(*os->back))))
         return false;
 
     uint32_t waiting = os->back_count - os->back_at;
-    uint32_t n       = os->rec_count;
-    if (waiting + n > os->batch_entries)
+    uint32_t n       = os->ns.rec_count;
+    if (waiting + n > os->ns.batch_entries)
         return false; /* cannot be: what waits and what is in hand were one batch */
     memmove(os->back + n, os->back + os->back_at, waiting * sizeof(*os->back));
-    memcpy(os->back, os->recs, n * sizeof(*os->back));
+    memcpy(os->back, os->ns.recs, n * sizeof(*os->back));
     os->back_at    = 0;
     os->back_count = n + waiting;
 
@@ -1129,17 +1044,16 @@ static bool batch_halved(otlp_sink *os, const char *why)
              (unsigned long long)os->ceiling.bytes);
 
     /* Emptied without releasing: every record is in `back` now. */
-    os->rec_count   = 0;
-    os->rec_bytes   = 0;
-    os->est_bytes   = 0;
-    os->group_count = 0;
-    os->groups_full = false;
-    os->est_full    = false;
+    os->ns.rec_count = 0;
+    os->ns.rec_bytes = 0;
+    os->est_bytes    = 0;
+    os->group_count  = 0;
+    os->groups_full  = false;
+    os->est_full     = false;
     buf_reset(&os->body);
     buf_reset(&os->packed);
-    os->state   = OTLP_IDLE;
-    os->attempt = 0;
-    arm_timer(os, 1);
+    netsink_idle(&os->ns);
+    netsink_arm(&os->ns, 1);
     return true;
 }
 
@@ -1147,23 +1061,22 @@ static bool batch_halved(otlp_sink *os, const char *why)
 static void record_too_large(otlp_sink *os, const char *why)
 {
     char who[SOURCE_DESCRIBE_MAX];
-    sink_refused(&os->base, loop_now_ms(os->loop), os->rec_count,
+    sink_refused(&os->base, loop_now_ms(os->ns.loop), os->ns.rec_count,
                  "sink %s: a record from %s was refused as too large on its own (%s); it is "
                  "dropped",
-                 os->base.name, source_describe(os->recs[0]->src, who, sizeof who), why);
-    sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->rec_count);
+                 os->base.name, source_describe(os->ns.recs[0]->src, who, sizeof who), why);
+    sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->ns.rec_count);
     cuts_settled(os);
     batch_release(os);
-    os->state   = OTLP_IDLE;
-    os->attempt = 0;
-    arm_timer(os, 1);
+    netsink_idle(&os->ns);
+    netsink_arm(&os->ns, 1);
 }
 
 /* Resent in halves, or dropped if one record. A batch that cannot be set
  * aside (out of memory) is dropped as unsendable, not as too large. */
 static void request_too_large(otlp_sink *os, const char *why)
 {
-    if (os->rec_count < 2) {
+    if (os->ns.rec_count < 2) {
         record_too_large(os, why);
         return;
     }
@@ -1171,25 +1084,23 @@ static void request_too_large(otlp_sink *os, const char *why)
         return;
     log_error("sink %s: a request of %u record(s) was refused as too large (%s), and could "
               "not be set aside to go again in halves; dropping them",
-              os->base.name, os->rec_count, why);
+              os->base.name, os->ns.rec_count, why);
     sink_failed(&os->base, SINK_ERR_LOCAL);
-    sink_dropped(&os->base, SINK_DROP_UNENCODABLE, os->rec_count);
+    sink_dropped(&os->base, SINK_DROP_UNENCODABLE, os->ns.rec_count);
     batch_release(os);
-    os->state   = OTLP_IDLE;
-    os->attempt = 0;
-    arm_timer(os, 1);
+    netsink_idle(&os->ns);
+    netsink_arm(&os->ns, 1);
 }
 
 static void batch_refused(otlp_sink *os, const char *why)
 {
-    sink_refused(&os->base, loop_now_ms(os->loop), os->rec_count,
-                 "sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
+    sink_refused(&os->base, loop_now_ms(os->ns.loop), os->ns.rec_count,
+                 "sink %s: the receiver refused %u record(s): %s", os->base.name, os->ns.rec_count,
                  why);
-    sink_dropped(&os->base, SINK_DROP_REJECTED, os->rec_count);
+    sink_dropped(&os->base, SINK_DROP_REJECTED, os->ns.rec_count);
     cuts_settled(os);
     batch_release(os);
-    os->state   = OTLP_IDLE;
-    os->attempt = 0;
+    netsink_idle(&os->ns);
 }
 
 static void otlp_http_done(void *ud, const http_response *r)
@@ -1209,7 +1120,7 @@ static void otlp_http_done(void *ud, const http_response *r)
      * responds 204. No body means no partial_success: nothing rejected. */
     if (r->ok && r->status >= 200 && r->status < 300) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
-                  os->rec_count, (unsigned long long)(now - os->sent_at));
+                  os->ns.rec_count, (unsigned long long)(now - os->ns.sent_at));
         if (unread) {
             char how[256];
             snprintf(how, sizeof(how), "with HTTP %d and %.*s", r->status, (int)r->body_len,
@@ -1229,7 +1140,7 @@ static void otlp_http_done(void *ud, const http_response *r)
 
     if (r->ok && (r->status == 401 || r->status == 403)) {
         credentials_refused(os, why);
-        schedule_retry(os, now, r->retry_after_ms, why);
+        netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
         return;
     }
 
@@ -1249,7 +1160,7 @@ static void otlp_http_done(void *ud, const http_response *r)
         return;
     }
 
-    schedule_retry(os, now, r->retry_after_ms, why);
+    netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
 }
 
 static void otlp_grpc_done(void *ud, const grpc_response *r)
@@ -1260,7 +1171,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 
     if (r->ok && r->code == GRPC_OK) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
-                  os->rec_count, (unsigned long long)(now - os->sent_at));
+                  os->ns.rec_count, (unsigned long long)(now - os->ns.sent_at));
         if (r->oversize)
             settle_unread(os, "over gRPC with an answer not read in full (too long to read)");
         else
@@ -1277,7 +1188,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
     /* Same reasoning as the HTTP path above. */
     if (r->ok && grpc_code_is_auth(r->code)) {
         credentials_refused(os, why);
-        schedule_retry(os, now, r->retry_after_ms, why);
+        netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
         return;
     }
 
@@ -1290,7 +1201,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    schedule_retry(os, now, r->retry_after_ms, why);
+    netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
 }
 
 /* ------------------------------------------------------------------ tick -- */
@@ -1299,27 +1210,14 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
 {
     otlp_sink *os = (otlp_sink *)s;
 
-    if (os->use_grpc)
-        grpc_tick(os->grpc, now_ms);
-    else
-        http_tick(os->http, now_ms);
-
-    if (os->state == OTLP_INFLIGHT) {
-        arm_timer(os, 1000);
+    if (netsink_busy(&os->ns, now_ms))
         return false;
-    }
-    if (os->state == OTLP_BACKOFF) {
-        if (now_ms < os->next_try_ms) {
-            /* The timer runs on the loop's clock and this on its own: if
-             * woken a few ms early, re-arm for the rest. */
-            arm_timer(os, os->next_try_ms - now_ms);
-            return false;
-        }
+    if (os->ns.state == NETSINK_BACKOFF) {
         send_batch(os);
         return false;
     }
 
-    while (os->rec_count < os->batch_entries && os->rec_bytes < os->batch_bytes) {
+    while (os->ns.rec_count < os->ns.batch_entries && os->ns.rec_bytes < os->ns.batch_bytes) {
         /* Records set aside by a too-large request go first: taken first. */
         bool    waited = os->back_at < os->back_count;
         record *r      = waited ? os->back[os->back_at] : rqueue_peek(&s->q);
@@ -1337,7 +1235,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         }
         /* Stop before the ceiling rather than learn it from a rejection; the
          * record stays queued for the next batch. */
-        if (os->rec_count && os->est_bytes + est > os->ceiling.bytes) {
+        if (os->ns.rec_count && os->est_bytes + est > os->ceiling.bytes) {
             /* and mark the batch full, so it does not wait out its timeout. */
             os->est_full = true;
             break;
@@ -1347,10 +1245,10 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         if (gi == GROUP_BATCH_FULL)
             break;
 
-        if (os->rec_count == 0)
-            os->first_added_ms = now_ms;
-        os->rec_bytes += record_footprint(r);
-        os->est_bytes += est;
+        if (os->ns.rec_count == 0)
+            os->ns.first_added_ms = now_ms;
+        os->ns.rec_bytes += record_footprint(r);
+        os->est_bytes    += est;
         if (waited) {
             if (++os->back_at == os->back_count)
                 os->back_at = os->back_count = 0;
@@ -1360,44 +1258,30 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         }
     }
 
-    if (os->rec_count == 0) {
-        os->flush_now = false;
-        if (os->body.cap || os->packed.cap) {
-            uint64_t left = sink_rest_left(s, now_ms);
-            if (left) {
-                arm_timer(os, left);
-            } else {
-                size_t held = os->body.cap + os->packed.cap + gzip_rest(os->gz) + lz4_rest(os->lz);
-                log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
-                          s->name, held);
-                buf_free(&os->body);
-                buf_free(&os->packed);
-            }
+    if (os->ns.rec_count == 0) {
+        if (netsink_rested(&os->ns, now_ms, os->body.cap || os->packed.cap)) {
+            netsink_returned(&os->ns, os->body.cap + os->packed.cap + gzip_rest(os->gz) +
+                                          lz4_rest(os->lz));
+            buf_free(&os->body);
+            buf_free(&os->packed);
         }
         return false;
     }
-    sink_stirred(s);
-
-    bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
-                os->est_bytes >= os->ceiling.bytes || os->est_full || os->groups_full ||
-                os->flush_now;
-    if (!full && now_ms - os->first_added_ms < os->batch_timeout_ms) {
-        arm_timer(os, os->batch_timeout_ms - (now_ms - os->first_added_ms));
+    if (!netsink_due(&os->ns, now_ms,
+                     os->est_bytes >= os->ceiling.bytes || os->est_full || os->groups_full,
+                     UINT64_MAX))
         return false;
-    }
 
     if (!encode_batch(os)) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name,
-                  os->rec_count);
+                  os->ns.rec_count);
         sink_failed(s, SINK_ERR_LOCAL);
-        sink_dropped(s, SINK_DROP_UNENCODABLE, os->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, os->ns.rec_count);
         batch_release(os);
         return false;
     }
 
-    os->attempt          = 0;
-    os->batch_started_ms = now_ms;
-    os->flush_now        = false;
+    netsink_begin(&os->ns, now_ms);
     send_batch(os);
     return false;
 }
@@ -1407,23 +1291,18 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
 static void otlp_put_down(sink *s)
 {
     otlp_sink *os = (otlp_sink *)s;
-    sink_put_down(s, os->recs, os->rec_count, "in flight");
-    os->rec_count = 0;
+    netsink_put_down(s);
     if (os->back_count > os->back_at)
         sink_put_down(s, os->back + os->back_at, os->back_count - os->back_at, "set aside");
     os->back_at = os->back_count = 0;
 }
 
-static void otlp_destroy(sink *s)
+/* Frees the sink and everything it holds. Also used on a constructor's
+ * failure path, where some parts are not made yet. */
+static void otlp_free(otlp_sink *os)
 {
-    otlp_sink *os = (otlp_sink *)s;
     free(os->back);
-
-    if (os->timer)
-        loop_timer_cancel(os->loop, os->timer);
-    http_free(os->http);
-    grpc_free(os->grpc);
-    free(os->recs);
+    netsink_free(&os->ns);
     free(os->next);
     free(os->repair);
     free(os->keep);
@@ -1443,9 +1322,9 @@ static void otlp_destroy(sink *s)
     free(os);
 }
 
-static void otlp_flush(sink *s)
+static void otlp_destroy(sink *s)
 {
-    ((otlp_sink *)s)->flush_now = true;
+    otlp_free((otlp_sink *)s);
 }
 
 /* Not quiet until the batch in hand has been acknowledged: those records have
@@ -1453,13 +1332,7 @@ static void otlp_flush(sink *s)
 static bool otlp_quiet(const sink *s)
 {
     const otlp_sink *os = (const otlp_sink *)s;
-    return os->rec_count == 0 && os->back_at == os->back_count;
-}
-
-static bool otlp_retrying(const sink *s)
-{
-    const otlp_sink *os = (const otlp_sink *)s;
-    return os->rec_count > 0 && os->attempt > 0;
+    return os->ns.rec_count == 0 && os->back_at == os->back_count;
 }
 
 static unsigned otlp_waits(const sink *s)
@@ -1467,9 +1340,9 @@ static unsigned otlp_waits(const sink *s)
     const otlp_sink *os = (const otlp_sink *)s;
     if (otlp_quiet(s))
         return SINK_WAIT_NOTHING;
-    if (os->rec_count > 0 && os->attempt > 0)
+    if (os->ns.rec_count > 0 && os->ns.attempt > 0)
         return sink_wait_failed(s);
-    return os->state == OTLP_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+    return os->ns.state == NETSINK_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
 }
 
 /* The oldest of the batch in hand and the records set aside. */
@@ -1481,8 +1354,8 @@ static bool otlp_oldest(const sink *s, uint32_t *read_ms)
         *read_ms = os->back[os->back_at]->read_ms;
         any      = true;
     }
-    if (os->rec_count > 0 && (!any || (int32_t)(os->recs[0]->read_ms - *read_ms) < 0)) {
-        *read_ms = os->recs[0]->read_ms;
+    if (os->ns.rec_count > 0 && (!any || (int32_t)(os->ns.recs[0]->read_ms - *read_ms) < 0)) {
+        *read_ms = os->ns.recs[0]->read_ms;
         any      = true;
     }
     return any;
@@ -1498,10 +1371,10 @@ static bool otlp_check(const sink *s, char *why, size_t why_len)
         return false;                                                                          \
     } while (0)
     uint32_t waiting = os->back_count - os->back_at;
-    if (os->rec_count > os->batch_entries || os->back_at > os->back_count ||
-        os->back_count > os->batch_entries || waiting + os->rec_count > os->batch_entries)
-        FAIL("%u record(s) in hand and [%u, %u) set aside, in a batch of %u", os->rec_count,
-             os->back_at, os->back_count, os->batch_entries);
+    if (os->ns.rec_count > os->ns.batch_entries || os->back_at > os->back_count ||
+        os->back_count > os->ns.batch_entries || waiting + os->ns.rec_count > os->ns.batch_entries)
+        FAIL("%u record(s) in hand and [%u, %u) set aside, in a batch of %u", os->ns.rec_count,
+             os->back_at, os->back_count, os->ns.batch_entries);
     if (os->group_count > OTLP_MAX_GROUPS)
         FAIL("%u groups", os->group_count);
 
@@ -1511,9 +1384,9 @@ static bool otlp_check(const sink *s, char *why, size_t why_len)
         const otlp_group *g    = &os->groups[gi];
         int               last = -1;
         for (int i = g->head; i >= 0; i = os->next[i]) {
-            if ((uint32_t)i >= os->rec_count || i <= last)
-                FAIL("group %u threads record %d after %d of %u", gi, i, last, os->rec_count);
-            if (os->recs[i]->src != g->src)
+            if ((uint32_t)i >= os->ns.rec_count || i <= last)
+                FAIL("group %u threads record %d after %d of %u", gi, i, last, os->ns.rec_count);
+            if (os->ns.recs[i]->src != g->src)
                 FAIL("group %u threads record %d, of another file", gi, i);
             last = i;
             threaded++;
@@ -1522,20 +1395,20 @@ static bool otlp_check(const sink *s, char *why, size_t why_len)
             FAIL("group %u ends at %d, its tail says %d", gi, last, g->tail);
         est += g->est;
     }
-    for (uint32_t i = 0; i < os->rec_count; i++)
-        footprint += record_footprint(os->recs[i]);
-    if (threaded != os->rec_count)
-        FAIL("%u record(s) threaded of %u", threaded, os->rec_count);
+    for (uint32_t i = 0; i < os->ns.rec_count; i++)
+        footprint += record_footprint(os->ns.recs[i]);
+    if (threaded != os->ns.rec_count)
+        FAIL("%u record(s) threaded of %u", threaded, os->ns.rec_count);
     if (est != os->est_bytes)
         FAIL("est_bytes %llu, the groups' %llu", (unsigned long long)os->est_bytes,
              (unsigned long long)est);
-    if (footprint != os->rec_bytes)
-        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)os->rec_bytes,
+    if (footprint != os->ns.rec_bytes)
+        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)os->ns.rec_bytes,
              (unsigned long long)footprint);
     if (os->ceiling.bytes > OTLP_MAX_REQUEST)
         FAIL("request ceiling %llu", (unsigned long long)os->ceiling.bytes);
-    if (os->rec_count > 1 && os->est_bytes > os->ceiling.bytes)
-        FAIL("%u record(s) at %llu bytes past the ceiling of %llu", os->rec_count,
+    if (os->ns.rec_count > 1 && os->est_bytes > os->ceiling.bytes)
+        FAIL("%u record(s) at %llu bytes past the ceiling of %llu", os->ns.rec_count,
              (unsigned long long)os->est_bytes, (unsigned long long)os->ceiling.bytes);
     if (os->fit < 64 || os->fit > 1024)
         FAIL("fit %u", os->fit);
@@ -1556,8 +1429,8 @@ static const sink_vtable OTLP_VTABLE = {
     .put_down = otlp_put_down,
     .destroy  = otlp_destroy,
     .quiet    = otlp_quiet,
-    .flush    = otlp_flush,
-    .retrying = otlp_retrying,
+    .flush    = netsink_flush,
+    .retrying = netsink_retrying,
     .waits    = otlp_waits,
     .oldest   = otlp_oldest,
     .check    = otlp_check,
@@ -1580,28 +1453,27 @@ static bool dup_pairs(char **names, char **values, uint32_t *count, const sink_k
     return true;
 }
 
+static const netsink_kind OTLP_KIND = {
+    .request        = "export",
+    .items          = "record(s)",
+    .taken          = "delivered",
+    .h2             = "gRPC",
+    .backoff_max_ms = 30000,
+    .jitter         = true,
+};
+
 sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
 {
-    char     host[256], path[512];
-    bool     tls  = false;
-    uint16_t port = 0;
-
-    if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
-        log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
-                  sc->name, sc->url ? sc->url : "");
+    netsink_url u;
+    if (!netsink_parse_url(&u, sc->name, sc->url, "; expected http://host:port/path", nullptr))
         return nullptr;
-    }
-    if (tls && !conn_tls_available()) {
-        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return nullptr;
-    }
 
     otlp_sink *os = calloc(1, sizeof(*os));
     if (!os)
         return nullptr;
+    netsink_init(&os->ns, &OTLP_KIND, l, sc);
 
-    os->loop            = l;
-    os->use_grpc        = sc->grpc;
+    os->use_grpc = sc->grpc;
     sink_ceiling_init(&os->ceiling, OTLP_MAX_REQUEST);
     /* gzip unless turned off: a request repeats every attribute key on every
      * record, and uncompressed is 3 to 20 times larger (docs/config.md). */
@@ -1616,19 +1488,16 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->fit   = 1024;
     os->body_mode        = sc->body_mode;
     os->lift_nulls       = sc->lift_nulls;
-    os->batch_entries    = sc->batch_entries;
-    os->batch_bytes      = sc->batch_bytes;
-    os->batch_timeout_ms = sc->batch_timeout_ms;
     str_copy(os->node, sizeof(os->node), node ? node : "");
 
     /* The default path when the url names only the endpoint: both
      * ".../v1/logs" and a bare "host:4318" are common. */
     if (os->use_grpc)
         str_copy(os->path, sizeof(os->path), OTLP_GRPC_METHOD);
-    else if (strcmp(path, "/") == 0)
+    else if (strcmp(u.path, "/") == 0)
         str_copy(os->path, sizeof(os->path), "/v1/logs");
     else
-        str_copy(os->path, sizeof(os->path), path);
+        str_copy(os->path, sizeof(os->path), u.path);
 
     if (sc->cluster && !(os->cluster = strdup(sc->cluster)))
         goto fail;
@@ -1641,58 +1510,23 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
                    sc->resource_attr_count))
         goto fail;
 
-    os->recs   = calloc(sc->batch_entries, sizeof(*os->recs));
-    os->next   = calloc(sc->batch_entries, sizeof(*os->next));
-    os->repair = calloc(sc->batch_entries, sizeof(*os->repair));
-    os->keep   = calloc(sc->batch_entries, sizeof(*os->keep));
-    os->fcut   = calloc(sc->batch_entries, sizeof(*os->fcut));
-    if (!os->recs || !os->next || !os->repair || !os->keep || !os->fcut)
+    os->ns.recs = calloc(sc->batch_entries, sizeof(*os->ns.recs));
+    os->next    = calloc(sc->batch_entries, sizeof(*os->next));
+    os->repair  = calloc(sc->batch_entries, sizeof(*os->repair));
+    os->keep    = calloc(sc->batch_entries, sizeof(*os->keep));
+    os->fcut    = calloc(sc->batch_entries, sizeof(*os->fcut));
+    if (!os->ns.recs || !os->next || !os->repair || !os->keep || !os->fcut)
         goto fail;
 
     if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)
         goto fail;
 
-    if (os->use_grpc) {
-        grpc_config gcfg = {
-            .host               = host,
-            .port               = port,
-            .tls                = tls,
-            .ca_file            = sc->ca_file,
-            .insecure           = sc->insecure,
-            .connect_timeout_ms = 10000,
-            .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-            .max_response_bytes = OTLP_MAX_RESPONSE,
-        };
-        os->grpc = grpc_new(l, &gcfg);
-        if (!os->grpc) {
-            log_error("sink %s: this build cannot speak gRPC", sc->name);
-            goto fail;
-        }
-        /* gRPC declares gzip in its own frame, not Content-Encoding; the
-         * message is compressed here either way. */
-        if (os->codec == SINK_COMPRESS_GZIP)
-            grpc_set_encoding(os->grpc, "gzip");
-    } else {
-        http_config hcfg = {
-            .host               = host,
-            .port               = port,
-            .tls                = tls,
-            .ca_file            = sc->ca_file,
-            .insecure           = sc->insecure,
-            .connect_timeout_ms = 10000,
-            .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-            .max_response_bytes = OTLP_MAX_RESPONSE,
-        };
-        os->http = http_new(l, &hcfg);
-        if (!os->http)
-            goto fail;
-    }
-
-    os->timer = loop_timer_new(l, nullptr, nullptr);
-    if (!os->timer)
+    if (!netsink_open(&os->ns, sc, &u, OTLP_MAX_RESPONSE, nullptr, os->use_grpc))
         goto fail;
+    /* gRPC declares gzip in its own frame, not Content-Encoding; the
+     * message is compressed here either way. */
+    if (os->use_grpc && os->codec == SINK_COMPRESS_GZIP)
+        grpc_set_encoding(os->ns.grpc, "gzip");
 
     if (!sink_init(&os->base, sc->name, &OTLP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
@@ -1712,7 +1546,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
                        "sink allows a request.",
                        "sink"),
         os->base.name);
-    os->m_retries = metrics_series(
+    os->ns.m_retries = metrics_series(
         metrics_define("logagent_otlp_retries_total", METRIC_COUNTER,
                        "Export attempts that will be tried again.", "sink"),
         os->base.name);
@@ -1730,26 +1564,10 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
              os->codec == SINK_COMPRESS_GZIP  ? ", gzipped"
              : os->codec == SINK_COMPRESS_LZ4 ? ", lz4"
                                               : "",
-             tls ? "" : " (plain HTTP)");
+             u.tls ? "" : " (plain HTTP)");
     return &os->base;
 
 fail:
-    if (os->timer)
-        loop_timer_cancel(l, os->timer);
-    http_free(os->http);
-    grpc_free(os->grpc);
-    free(os->recs);
-    free(os->next);
-    free(os->repair);
-    free(os->keep);
-    free(os->fcut);
-    free(os->cluster);
-    free(os->header_file);
-    free_headers(os->header_names, os->header_values, os->header_count);
-    free_headers(os->secret_names, os->secret_values, os->secret_count);
-    free_headers(os->attr_names, os->attr_values, os->attr_count);
-    buf_free(&os->scope);
-    buf_free(&os->attrs);
-    free(os);
+    otlp_free(os);
     return nullptr;
 }

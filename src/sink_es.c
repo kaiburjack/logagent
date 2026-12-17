@@ -38,10 +38,6 @@
 #include "workload.h"
 #include "util.h"
 
-static constexpr unsigned ES_BACKOFF_BASE = 500u;
-static constexpr unsigned ES_BACKOFF_MAX  = 30000u;
-static constexpr int ES_COMPLAIN_EVERY    = 10;
-
 /* http.max_content_length defaults to 100MB; a third of it leaves room for a
  * proxy with a smaller limit. The soft ceiling, on the encoded body, leaves
  * room for one more document after the last that fitted. */
@@ -68,16 +64,13 @@ static constexpr unsigned ES_MAX_RESPONSE = 8u * 1024 * 1024;
  * (a mapper_parsing_exception quotes the document). */
 #define ES_FILTER_PATH "filter_path=took,errors,items.*.status,items.*.error.type"
 
-typedef enum {
-    ES_IDLE = 0, /* accumulating */
-    ES_INFLIGHT, /* a bulk request is waiting for its response */
-    ES_BACKOFF,  /* it failed, or was partly refused; what is left goes again */
-} es_state;
-
 typedef struct {
-    sink         base;
-    evloop      *loop;
-    http_client *http;
+    /* The sink and its network core share the same start. A failed request,
+     * and the documents a partial response refused, are sent again. */
+    union {
+        sink    base;
+        netsink ns;
+    };
 
     char     path[768]; /* "/_bulk?filter_path=..." and maybe "&pipeline=..." */
     char     node[256];
@@ -88,9 +81,6 @@ typedef struct {
     /* parse.json.lift_nulls; see the note in sink_gcp.c. */
     bool     lift_nulls;
     uint32_t label_field_count;
-    uint32_t batch_entries;
-    uint64_t batch_bytes;
-    uint64_t batch_timeout_ms;
 
     /* The credential, kept as the finished header value. Rebuilt when the
      * file is re-read: at startup and when the server rejects it. */
@@ -99,22 +89,14 @@ typedef struct {
     char *api_key_file;
     char  auth[2304];
     bool  have_auth;
-    bool  auth_complained; /* the warning is once per outage, the reload is not */
 
-    es_state state;
-
-    /* recs[] holds one reference per record: [0, enc_count) is encoded and
+    /* ns.recs holds one reference per record: [0, enc_count) is encoded and
      * settled by the response (verdict[]), [enc_count, rec_count) is the
      * carry that leads the next request. */
-    record **recs;
     uint8_t *verdict; /* one es_item per encoded document, from the response */
     /* Per slot of recs[]: fault refusals so far (es_refusals_judge). */
     uint8_t *faults;
-    uint32_t rec_count;
     uint32_t enc_count;
-    uint64_t rec_bytes;
-    uint64_t first_added_ms;
-    bool     flush_now; /* upstream is blocked on us; stop waiting */
 
     /* Action line and identity fields, encoded once per (file, stream) run.
      * The inode catches a reused source address, the serial a relabel. */
@@ -172,14 +154,7 @@ typedef struct {
      * settles it for good, since retries, splits and holds re-encode. */
     uint8_t  *fcut;
 
-    uint32_t    attempt;
-    uint64_t    sent_at;
-    uint64_t    next_try_ms;
-    uint64_t    batch_started_ms;
-    loop_timer *timer;
-
     metric *m_bulks;
-    metric *m_retries;
     metric *m_bytes;
     metric *m_rejected;
     metric *m_cut;
@@ -730,12 +705,12 @@ static int fit_document(es_sink *es, buf *b, const record *r, size_t before, siz
  * record exactly once, or the caller's release would free one twice. */
 static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
 {
-    for (uint32_t j = from; j < es->rec_count; j++) {
+    for (uint32_t j = from; j < es->ns.rec_count; j++) {
         es->faults[written] = es->faults[j];
-        es->recs[written++] = es->recs[j];
+        es->ns.recs[written++] = es->ns.recs[j];
     }
-    es->rec_count = written;
-    es->enc_count = 0;
+    es->ns.rec_count = written;
+    es->enc_count    = 0;
     return false;
 }
 
@@ -750,12 +725,12 @@ static bool encode_batch(es_sink *es)
      * the compressor's match table is cleared and used. */
     if (es->gzip &&
         gzip_stream_begin(es->gz, &es->packed,
-                          (size_t)es->rec_bytes + (size_t)es->rec_count * 128) != 0)
+                          (size_t)es->ns.rec_bytes + (size_t)es->ns.rec_count * 128) != 0)
         return encode_gave_up(es, 0, 0);
 
     uint32_t written    = 0;
-    uint32_t carry_from = es->rec_count;
-    for (uint32_t i = 0; i < es->rec_count; i++) {
+    uint32_t carry_from = es->ns.rec_count;
+    for (uint32_t i = 0; i < es->ns.rec_count; i++) {
         /* Room is judged on the encoded body, as escaping can turn one byte
          * into six. What does not fit stays held and leads the next request. */
         if (written &&
@@ -768,7 +743,7 @@ static bool encode_batch(es_sink *es)
          * handed over only once it is known to fit; that cannot be undone. */
         buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->body;
         size_t before = b->len;
-        if (encode_entry(es, b, es->recs[i]) != 0)
+        if (encode_entry(es, b, es->ns.recs[i]) != 0)
             return encode_gave_up(es, written, i);
         size_t len = b->len - before;
 
@@ -776,18 +751,18 @@ static bool encode_batch(es_sink *es)
          * named. Released, not kept: kept, it would count as sent and the
          * checkpoint could never pass it. */
         size_t was  = len;
-        int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->recs[i], before, &len);
+        int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->ns.recs[i], before, &len);
         if (fits < 0)
             return encode_gave_up(es, written, i);
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u, and "
                      "it is over without its message",
-                     es->base.name, was, or_empty(es->recs[i]->src->pod.namespace_),
-                     or_empty(es->recs[i]->src->pod.pod),
-                     or_empty(es->recs[i]->src->pod.container), ES_MAX_DOC);
+                     es->base.name, was, or_empty(es->ns.recs[i]->src->pod.namespace_),
+                     or_empty(es->ns.recs[i]->src->pod.pod),
+                     or_empty(es->ns.recs[i]->src->pod.container), ES_MAX_DOC);
             sink_dropped(&es->base, SINK_DROP_TOO_LARGE, 1);
             b->len = before;
-            record_release(es->recs[i]);
+            record_release(es->ns.recs[i]);
             continue;
         }
         if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
@@ -800,33 +775,33 @@ static bool encode_batch(es_sink *es)
         else
             es->cut_at[written / 64] &= ~bit;
         es->faults[written] = es->faults[i];
-        es->recs[written++] = es->recs[i];
+        es->ns.recs[written++] = es->ns.recs[i];
     }
     if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
         return encode_gave_up(es, written, carry_from);
 
     uint32_t held = written;
-    for (uint32_t j = carry_from; j < es->rec_count; j++) {
+    for (uint32_t j = carry_from; j < es->ns.rec_count; j++) {
         es->faults[held] = es->faults[j];
-        es->recs[held++] = es->recs[j];
+        es->ns.recs[held++] = es->ns.recs[j];
     }
-    es->enc_count = written;
-    es->rec_count = held;
-    es->rec_bytes = 0;
+    es->enc_count    = written;
+    es->ns.rec_count = held;
+    es->ns.rec_bytes = 0;
     for (uint32_t j = 0; j < held; j++)
-        es->rec_bytes += record_footprint(es->recs[j]);
+        es->ns.rec_bytes += record_footprint(es->ns.recs[j]);
     return true;
 }
 
 static void batch_release(es_sink *es)
 {
-    for (uint32_t i = 0; i < es->rec_count; i++)
-        record_release(es->recs[i]);
-    es->rec_count = 0;
-    es->enc_count = 0;
-    es->enc_limit = 0;
-    es->rec_bytes = 0;
-    es->id_src    = nullptr;
+    for (uint32_t i = 0; i < es->ns.rec_count; i++)
+        record_release(es->ns.recs[i]);
+    es->ns.rec_count       = 0;
+    es->enc_count          = 0;
+    es->enc_limit          = 0;
+    es->ns.rec_bytes       = 0;
+    es->id_src             = nullptr;
     es->held_for_privilege = false;
     buf_reset(&es->body);
     buf_reset(&es->packed);
@@ -842,43 +817,36 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     for (uint32_t i = 0; i < es->enc_count; i++) {
         if (verdict && verdict[i] == ES_ITEM_RETRY) {
             es->faults[kept] = es->faults[i];
-            es->recs[kept++] = es->recs[i];
+            es->ns.recs[kept++] = es->ns.recs[i];
             continue;
         }
         metric_add(es->base.m.fields_cut, es->fcut[i]);
         if (es->cut_at[i / 64] >> (i % 64) & 1) {
-            const record *r = es->recs[i];
+            const record *r = es->ns.recs[i];
             metric_inc(es->m_cut);
             log_warn("sink %s: a document from %s/%s/%s went with its message cut to fit; the "
                      "limit is %u bytes",
                      es->base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
                      or_empty(r->src->pod.container), ES_MAX_DOC);
         }
-        record_release(es->recs[i]);
+        record_release(es->ns.recs[i]);
     }
-    uint32_t carry = es->rec_count - es->enc_count;
-    memmove(es->recs + kept, es->recs + es->enc_count, carry * sizeof(*es->recs));
+    uint32_t carry = es->ns.rec_count - es->enc_count;
+    memmove(es->ns.recs + kept, es->ns.recs + es->enc_count, carry * sizeof(*es->ns.recs));
     memmove(es->faults + kept, es->faults + es->enc_count, carry);
 
-    es->rec_count = kept + carry;
-    es->enc_count = 0;
-    es->enc_limit = 0;
-    es->rec_bytes = 0;
-    es->id_src    = nullptr;
-    for (uint32_t i = 0; i < es->rec_count; i++)
-        es->rec_bytes += record_footprint(es->recs[i]);
+    es->ns.rec_count = kept + carry;
+    es->enc_count    = 0;
+    es->enc_limit    = 0;
+    es->ns.rec_bytes = 0;
+    es->id_src       = nullptr;
+    for (uint32_t i = 0; i < es->ns.rec_count; i++)
+        es->ns.rec_bytes += record_footprint(es->ns.recs[i]);
     buf_reset(&es->body);
     buf_reset(&es->packed);
 }
 
 /* ------------------------------------------------------------------ send -- */
-
-/* The timer has no callback; it only gives the event loop a deadline so a
- * batch timeout or retry backoff is not slept through. tick() does the work. */
-static void arm_timer(es_sink *es, uint64_t delay_ms)
-{
-    loop_timer_set(es->loop, es->timer, delay_ms);
-}
 
 static void es_done(void *ud, const http_response *r);
 
@@ -896,57 +864,10 @@ static void send_batch(es_sink *es)
     const char *wire     = es->gzip ? es->packed.p : es->body.p;
     size_t      wire_len = es->gzip ? es->packed.len : es->body.len;
 
-    es->state   = ES_INFLIGHT;
-    es->sent_at = sink_attempt_started(&es->base);
+    netsink_sending(&es->ns);
     log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->base.name, es->enc_count,
               wire_len, es->gzip ? " gzipped" : "");
-    /* Wake while the request is out, so http_tick enforces its deadline even
-     * if the server never responds. */
-    arm_timer(es, 1000);
-
-    if (!http_request(es->http, "POST", es->path, hdrs, nh, wire, wire_len, es_done, es)) {
-        log_warn("sink %s: could not start the bulk request", es->base.name);
-        sink_attempt_unsent(&es->base);
-        http_response failed = { .ok      = false,
-                                 .error   = "the request could not be started",
-                                 .failure = NET_FAIL_LOCAL };
-        es_done(es, &failed);
-    }
-}
-
-/* `why` is the attempt's result, logged so that a sink that is down and one
- * that is slow look different. */
-static void schedule_retry(es_sink *es, uint64_t now_ms, uint64_t retry_after_ms,
-                           const char *why)
-{
-    es->attempt++;
-    metric_inc(es->m_retries);
-
-    uint64_t delay = retry_after_ms;
-    if (delay == 0) {
-        unsigned shift = es->attempt - 1 > 6 ? 6 : es->attempt - 1;
-        delay          = (uint64_t)ES_BACKOFF_BASE << shift;
-        if (delay > ES_BACKOFF_MAX)
-            delay = ES_BACKOFF_MAX;
-        /* Jitter, so agents do not all return at once to a recovering cluster;
-         * a 429 already means a full write queue. */
-        uint64_t spread = delay / 2;
-        delay           = delay - spread / 2 + (now_ms % (spread + 1));
-    }
-
-    es->state       = ES_BACKOFF;
-    es->next_try_ms = now_ms + delay;
-    arm_timer(es, delay);
-
-    if (es->attempt == 1 || es->attempt % ES_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u document(s) failed (%s), retrying in %" PRIu64
-                 "ms (stuck for %" PRIu64 "s)",
-                 es->base.name, es->attempt, es->rec_count, why, delay,
-                 (now_ms - es->batch_started_ms) / 1000);
-    else
-        log_debug("sink %s: attempt %u for %u document(s) failed (%s), retrying in %" PRIu64
-                  "ms",
-                  es->base.name, es->attempt, es->rec_count, why, delay);
+    netsink_post(&es->ns, es->path, hdrs, nh, wire, wire_len, es_done);
 }
 
 /* The first bytes of a body, safe for a log line. Shown when a 2xx is not a
@@ -1018,7 +939,7 @@ static void es_done(void *ud, const http_response *r)
                      "document(s) sent -- is something between here and Elasticsearch "
                      "answering instead? It begins: %s",
                      r->status, r->body_len, encoded, body_excerpt(r, excerpt, sizeof(excerpt)));
-            schedule_retry(es, now, r->retry_after_ms, why);
+            netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
             return;
         }
 
@@ -1052,7 +973,7 @@ static void es_done(void *ud, const http_response *r)
                          "first with status %d (%s); they are lost",
                          es->base.name, out.dropped, encoded, out.first_status, out.first_type);
         }
-        es->auth_complained = false;
+        es->ns.auth_complained = false;
 
         if (out.retried) {
             /* Part of the batch was refused for load or a missing privilege.
@@ -1074,10 +995,9 @@ static void es_done(void *ud, const http_response *r)
                              out.first_status, out.first_type,
                              (unsigned long long)(ES_FORBIDDEN_HOLD_MS / 1000));
                 }
-                es->state          = ES_IDLE;
-                es->attempt        = 0;
-                es->first_added_ms = now;
-                arm_timer(es, es->batch_timeout_ms ? es->batch_timeout_ms : 1);
+                netsink_idle(&es->ns);
+                es->ns.first_added_ms = now;
+                netsink_arm(&es->ns, es->ns.batch_timeout_ms ? es->ns.batch_timeout_ms : 1);
                 return;
             }
             log_warn("sink %s: Elasticsearch took %u of %u document(s) and asked for %u again "
@@ -1092,16 +1012,14 @@ static void es_done(void *ud, const http_response *r)
             sink_held_for(&es->base, es->held_for_privilege
                                          ? SINK_ERR_AUTH
                                          : sink_error_of_status(out.first_status));
-            schedule_retry(es, now, r->retry_after_ms, why);
+            netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
             return;
         }
 
         log_debug("sink %s: Elasticsearch took %u document(s) with HTTP %d after %llums",
                   es->base.name, out.accepted, r->status,
-                  (unsigned long long)(now - es->sent_at));
-        if (es->attempt)
-            log_info("sink %s: recovered after %u attempt(s), %u document(s) delivered",
-                     es->base.name, es->attempt, out.accepted);
+                  (unsigned long long)(now - es->ns.sent_at));
+        netsink_recovered(&es->ns, out.accepted);
 
         /* Keep room for recent requests (buf_recent), measured before
          * batch_settled() resets the buffer, plus gzip_stream_slack() when
@@ -1119,8 +1037,7 @@ static void es_done(void *ud, const http_response *r)
         buf_reset(&es->packed);
         buf_shrink(es->gzip ? &es->packed : &es->body, 2 * most);
 
-        es->state   = ES_IDLE;
-        es->attempt = 0;
+        netsink_idle(&es->ns);
         return;
     }
 
@@ -1133,8 +1050,8 @@ static void es_done(void *ud, const http_response *r)
      * rotated Secret, and the credential file is re-read before each retry,
      * so rotation needs no rollout and loses no logs. */
     if (r->ok && (r->status == 401 || r->status == 403)) {
-        if (!es->auth_complained) {
-            es->auth_complained = true;
+        if (!es->ns.auth_complained) {
+            es->ns.auth_complained = true;
             log_warn("sink %s: Elasticsearch refused the credential with HTTP %d%s; "
                      "re-reading it on every attempt until it is accepted",
                      es->base.name, r->status, rejection_hint(es, r));
@@ -1142,7 +1059,7 @@ static void es_done(void *ud, const http_response *r)
         /* Re-read on every rejection, so a corrected credential is picked
          * up; the backoff bounds the reads. */
         load_credential(es);
-        schedule_retry(es, now, r->retry_after_ms, why);
+        netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
         return;
     }
 
@@ -1158,9 +1075,9 @@ static void es_done(void *ud, const http_response *r)
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
                  "(HTTP 413); they go again in requests of at most %" PRIu64 " bytes",
                  es->base.name, was, es->enc_count, es->ceiling.bytes);
-        es->state       = ES_BACKOFF;
-        es->next_try_ms = now;
-        arm_timer(es, 1);
+        es->ns.state       = NETSINK_BACKOFF;
+        es->ns.next_try_ms = now;
+        netsink_arm(&es->ns, 1);
         return;
     }
 
@@ -1171,18 +1088,17 @@ static void es_done(void *ud, const http_response *r)
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
-        sink_refused(&es->base, loop_now_ms(es->loop), es->enc_count,
+        sink_refused(&es->base, loop_now_ms(es->ns.loop), es->enc_count,
                      "sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
                      es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
         sink_dropped(&es->base, r->status == 413 ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      es->enc_count);
         batch_settled(es, nullptr);
-        es->state   = ES_IDLE;
-        es->attempt = 0;
+        netsink_idle(&es->ns);
         return;
     }
 
-    schedule_retry(es, now, r->retry_after_ms, why);
+    netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
 }
 
 /* ------------------------------------------------------------------ tick -- */
@@ -1190,15 +1106,15 @@ static void es_done(void *ud, const http_response *r)
 /* Moves records from the queue into the batch while it has room. */
 static void take_more(es_sink *es, uint64_t now_ms)
 {
-    while (es->rec_count < es->batch_entries && es->rec_bytes < es->batch_bytes) {
+    while (es->ns.rec_count < es->ns.batch_entries && es->ns.rec_bytes < es->ns.batch_bytes) {
         record *r = rqueue_peek(&es->base.q);
         if (!r)
             break;
-        if (es->rec_count == 0)
-            es->first_added_ms = now_ms;
-        es->rec_bytes += record_footprint(r);
-        es->faults[es->rec_count] = 0;
-        es->recs[es->rec_count++] = rqueue_pop(&es->base.q);
+        if (es->ns.rec_count == 0)
+            es->ns.first_added_ms = now_ms;
+        es->ns.rec_bytes            += record_footprint(r);
+        es->faults[es->ns.rec_count] = 0;
+        es->ns.recs[es->ns.rec_count++] = rqueue_pop(&es->base.q);
     }
 }
 
@@ -1206,21 +1122,9 @@ static bool es_tick(sink *s, uint64_t now_ms)
 {
     es_sink *es = (es_sink *)s;
 
-    http_tick(es->http, now_ms);
-
-    if (es->state == ES_INFLIGHT) {
-        /* Keep waking while the request is out (see send_batch). */
-        arm_timer(es, 1000);
+    if (netsink_busy(&es->ns, now_ms))
         return false;
-    }
-
-    if (es->state == ES_BACKOFF) {
-        if (now_ms < es->next_try_ms) {
-            /* The timer uses the loop's clock and this its own: if woken a
-             * few ms early, re-arm, or the retry waits for the next wakeup. */
-            arm_timer(es, es->next_try_ms - now_ms);
-            return false;
-        }
+    if (es->ns.state == NETSINK_BACKOFF) {
         /* Documents held for a privilege do not hold back new ones, which go
          * with the attempt; if nothing is accepted, the batch fills and the
          * sink holds, as in an outage. */
@@ -1230,80 +1134,52 @@ static bool es_tick(sink *s, uint64_t now_ms)
     } else {
         take_more(es, now_ms);
 
-        if (es->rec_count == 0) {
-            /* Nothing left to take: the requested flush is done. */
-            es->flush_now = false;
-            if (es->body.cap || es->packed.cap) {
-                uint64_t left = sink_rest_left(s, now_ms);
-                if (left) {
-                    arm_timer(es, left);
-                } else {
-                    size_t held = es->body.cap + es->packed.cap + gzip_rest(es->gz);
-                    log_debug("sink %s: nothing to send; returning the %zu bytes of batch "
-                              "buffers",
-                              s->name, held);
-                    buf_free(&es->body);
-                    buf_free(&es->packed);
-                }
+        if (es->ns.rec_count == 0) {
+            if (netsink_rested(&es->ns, now_ms, es->body.cap || es->packed.cap)) {
+                netsink_returned(&es->ns, es->body.cap + es->packed.cap + gzip_rest(es->gz));
+                buf_free(&es->body);
+                buf_free(&es->packed);
             }
             return false;
         }
-        sink_stirred(s);
-
-        bool full = es->rec_count >= es->batch_entries || es->rec_bytes >= es->batch_bytes ||
-                    es->flush_now;
-        if (!full && now_ms - es->first_added_ms < es->batch_timeout_ms) {
-            /* Wait for the rest of the batch, but not indefinitely. */
-            arm_timer(es, es->batch_timeout_ms - (now_ms - es->first_added_ms));
+        if (!netsink_due(&es->ns, now_ms, false, UINT64_MAX))
             return false;
-        }
-        es->attempt          = 0;
-        es->batch_started_ms = now_ms;
+        es->ns.attempt          = 0;
+        es->ns.batch_started_ms = now_ms;
     }
 
     /* Encoded before every send, retries included, since a partial response
      * changes which records the batch holds. */
     if (!encode_batch(es)) {
         log_error("sink %s: could not encode %u document(s); dropping them", s->name,
-                  es->rec_count);
+                  es->ns.rec_count);
         sink_failed(s, SINK_ERR_LOCAL);
-        sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, es->ns.rec_count);
         batch_release(es);
-        es->state   = ES_IDLE;
-        es->attempt = 0;
+        netsink_idle(&es->ns);
         return false;
     }
     if (es->enc_count == 0) {
         /* Every document was oversized and has been dropped and counted. */
-        es->state   = ES_IDLE;
-        es->attempt = 0;
+        netsink_idle(&es->ns);
         return false;
     }
-    /* Cleared here, where the flush happens; a busy sink's queue is rarely
-     * empty, and a flag left set would send every batch at its first record. */
-    es->flush_now = false;
+    /* Cleared here, where the flush happens, on retries too. A busy sink's
+     * queue is rarely empty, and a flag left set would send every batch at
+     * its first record. */
+    es->ns.flush_now = false;
     send_batch(es);
     return false;
 }
 
 /* ------------------------------------------------------------- lifecycle -- */
 
-static void es_put_down(sink *s)
+/* Frees the sink and everything it holds. Also used on a constructor's
+ * failure path, where some parts are not made yet. */
+static void es_free(es_sink *es)
 {
-    es_sink *es = (es_sink *)s;
-    sink_put_down(s, es->recs, es->rec_count, "in flight");
-    es->rec_count = 0;
-}
-
-static void es_destroy(sink *s)
-{
-    es_sink *es = (es_sink *)s;
-
-    if (es->timer)
-        loop_timer_cancel(es->loop, es->timer);
-    http_free(es->http);
+    netsink_free(&es->ns);
     es_index_free(&es->index);
-    free(es->recs);
     free(es->cut_at);
     free(es->fcut);
     free(es->verdict);
@@ -1320,22 +1196,9 @@ static void es_destroy(sink *s)
     free(es);
 }
 
-static void es_flush(sink *s)
+static void es_destroy(sink *s)
 {
-    ((es_sink *)s)->flush_now = true;
-}
-
-/* Not quiet until the batch in hand has been accounted for: those records have
- * left the queue but their offsets have not been checkpointed. */
-static bool es_quiet(const sink *s)
-{
-    return ((const es_sink *)s)->rec_count == 0;
-}
-
-static bool es_retrying(const sink *s)
-{
-    const es_sink *es = (const es_sink *)s;
-    return es->rec_count > 0 && es->attempt > 0;
+    es_free((es_sink *)s);
 }
 
 /* Documents held for a privilege, to go again beside what follows, are the
@@ -1343,13 +1206,9 @@ static bool es_retrying(const sink *s)
 static unsigned es_waits(const sink *s)
 {
     const es_sink *es = (const es_sink *)s;
-    if (es->rec_count == 0)
-        return SINK_WAIT_NOTHING;
-    if (es->attempt > 0)
-        return sink_wait_failed(s);
-    if (es->held_for_privilege)
+    if (es->ns.rec_count > 0 && es->ns.attempt == 0 && es->held_for_privilege)
         return (unsigned)SINK_WAIT_FAILED + (unsigned)SINK_ERR_AUTH;
-    return es->state == ES_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+    return netsink_waits(s);
 }
 
 /* Held for a privilege while others were accepted: the credential works, so
@@ -1358,17 +1217,7 @@ static unsigned es_waits(const sink *s)
 static bool es_holds_aside(const sink *s)
 {
     const es_sink *es = (const es_sink *)s;
-    return es->rec_count > 0 && es->held_for_privilege && es->refusals.forbidden_mixed;
-}
-
-/* The batch is in queue order, so its first record is the oldest. */
-static bool es_oldest(const sink *s, uint32_t *read_ms)
-{
-    const es_sink *es = (const es_sink *)s;
-    if (es->rec_count == 0)
-        return false;
-    *read_ms = es->recs[0]->read_ms;
-    return true;
+    return es->ns.rec_count > 0 && es->held_for_privilege && es->refusals.forbidden_mixed;
 }
 
 /* See sink_vtable.check. */
@@ -1376,17 +1225,17 @@ static bool es_check(const sink *s, char *why, size_t why_len)
 {
     const es_sink *es        = (const es_sink *)s;
     uint64_t       footprint = 0;
-    if (es->rec_count > es->batch_entries || es->enc_count > es->rec_count ||
-        es->enc_limit > es->batch_entries) {
+    if (es->ns.rec_count > es->ns.batch_entries || es->enc_count > es->ns.rec_count ||
+        es->enc_limit > es->ns.batch_entries) {
         snprintf(why, why_len, "%u record(s), %u encoded, %u at most, in a batch of %u",
-                 es->rec_count, es->enc_count, es->enc_limit, es->batch_entries);
+                 es->ns.rec_count, es->enc_count, es->enc_limit, es->ns.batch_entries);
         return false;
     }
-    for (uint32_t i = 0; i < es->rec_count; i++)
-        footprint += record_footprint(es->recs[i]);
-    if (footprint != es->rec_bytes) {
+    for (uint32_t i = 0; i < es->ns.rec_count; i++)
+        footprint += record_footprint(es->ns.recs[i]);
+    if (footprint != es->ns.rec_bytes) {
         snprintf(why, why_len, "rec_bytes %llu, the records' %llu",
-                 (unsigned long long)es->rec_bytes, (unsigned long long)footprint);
+                 (unsigned long long)es->ns.rec_bytes, (unsigned long long)footprint);
         return false;
     }
     if (es->ceiling.bytes > ES_SOFT_CEILING) {
@@ -1407,39 +1256,37 @@ static const sink_vtable ES_VTABLE = {
     .type        = "elasticsearch",
     .adopt       = es_adopt,
     .tick        = es_tick,
-    .put_down    = es_put_down,
+    .put_down    = netsink_put_down,
     .destroy     = es_destroy,
-    .quiet       = es_quiet,
-    .flush       = es_flush,
-    .retrying    = es_retrying,
+    .quiet       = netsink_quiet,
+    .flush       = netsink_flush,
+    .retrying    = netsink_retrying,
     .waits       = es_waits,
     .holds_aside = es_holds_aside,
-    .oldest      = es_oldest,
+    .oldest      = netsink_oldest,
     .check       = es_check,
+};
+
+static const netsink_kind ES_KIND = {
+    .request        = "bulk request",
+    .items          = "document(s)",
+    .taken          = "delivered",
+    .backoff_max_ms = 30000,
+    .jitter         = true,
 };
 
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
 {
-    char     host[256], upath[512];
-    bool     tls  = false;
-    uint16_t port = 0;
-
-    if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, upath, sizeof(upath))) {
-        log_error("sink %s: \"%s\" is not a usable url; expected http://host:9200", sc->name,
-                  sc->url ? sc->url : "");
+    netsink_url u;
+    if (!netsink_parse_url(&u, sc->name, sc->url, "; expected http://host:9200", nullptr))
         return nullptr;
-    }
-    if (tls && !conn_tls_available()) {
-        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return nullptr;
-    }
 
     /* The url's path plus /_bulk. Trailing slashes are dropped so a url
      * ending in "/" works too; a prefix stays, for path-routing proxies. */
-    size_t plen = strlen(upath);
-    while (plen > 0 && upath[plen - 1] == '/')
+    size_t plen = strlen(u.path);
+    while (plen > 0 && u.path[plen - 1] == '/')
         plen--;
-    upath[plen] = '\0';
+    u.path[plen] = '\0';
 
     char pipeline[256] = "";
     if (sc->pipeline && !url_escape_query(pipeline, sizeof(pipeline), sc->pipeline)) {
@@ -1450,14 +1297,14 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es_sink *es = calloc(1, sizeof(*es));
     if (!es)
         return nullptr;
+    netsink_init(&es->ns, &ES_KIND, l, sc);
 
-    es->loop = l;
     /* Checked: a long proxy prefix plus a long pipeline name can overrun this,
      * and a cut query would silently break filter_path or the pipeline name. */
     int plen_out = sc->pipeline
                        ? snprintf(es->path, sizeof(es->path),
-                                  "%s/_bulk?" ES_FILTER_PATH "&pipeline=%s", upath, pipeline)
-                       : snprintf(es->path, sizeof(es->path), "%s/_bulk?" ES_FILTER_PATH, upath);
+                                  "%s/_bulk?" ES_FILTER_PATH "&pipeline=%s", u.path, pipeline)
+                       : snprintf(es->path, sizeof(es->path), "%s/_bulk?" ES_FILTER_PATH, u.path);
     if (plen_out < 0 || (size_t)plen_out >= sizeof(es->path)) {
         log_error("sink %s: the url path and pipeline name do not fit in %zu bytes", sc->name,
                   sizeof(es->path));
@@ -1507,35 +1354,14 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
     load_credential(es);
 
-    es->batch_entries    = sc->batch_entries;
-    es->batch_bytes      = sc->batch_bytes;
-    es->batch_timeout_ms = sc->batch_timeout_ms;
-
-    es->recs    = calloc(sc->batch_entries, sizeof(*es->recs));
+    es->ns.recs = calloc(sc->batch_entries, sizeof(*es->ns.recs));
     es->cut_at  = calloc((sc->batch_entries + 63) / 64, sizeof(*es->cut_at));
     es->fcut    = calloc(sc->batch_entries, sizeof(*es->fcut));
     es->verdict = calloc(sc->batch_entries, sizeof(*es->verdict));
     es->faults  = calloc(sc->batch_entries, sizeof(*es->faults));
-    if (!es->recs || !es->cut_at || !es->fcut || !es->verdict || !es->faults)
+    if (!es->ns.recs || !es->cut_at || !es->fcut || !es->verdict || !es->faults)
         goto fail;
-
-    http_config hcfg = {
-        .host               = host,
-        .port               = port,
-        .tls                = tls,
-        .ca_file            = sc->ca_file,
-        .insecure           = sc->insecure,
-        .connect_timeout_ms = 10000,
-        .request_timeout_ms = (uint32_t)sc->timeout_ms,
-        .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-        .max_response_bytes = ES_MAX_RESPONSE,
-    };
-    es->http = http_new(l, &hcfg);
-    if (!es->http)
-        goto fail;
-
-    es->timer = loop_timer_new(l, nullptr, nullptr);
-    if (!es->timer)
+    if (!netsink_open(&es->ns, sc, &u, ES_MAX_RESPONSE, nullptr, false))
         goto fail;
 
     es->lift_nulls = sc->lift_nulls;
@@ -1552,7 +1378,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es->m_bulks = metrics_series(metrics_define("logagent_es_bulks_total", METRIC_COUNTER,
                                                 "Bulk requests Elasticsearch answered.", "sink"),
                                  es->base.name);
-    es->m_retries =
+    es->ns.m_retries =
         metrics_series(metrics_define("logagent_es_retries_total", METRIC_COUNTER,
                                       "Bulk attempts that will be tried again.", "sink"),
                        es->base.name);
@@ -1573,25 +1399,10 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         es->base.name);
 
     log_info("sink %s: indexing into %s as %s%s", sc->name, sc->url, sc->index,
-             tls ? "" : " (plain HTTP)");
+             u.tls ? "" : " (plain HTTP)");
     return &es->base;
 
 fail:
-    if (es->timer)
-        loop_timer_cancel(l, es->timer);
-    http_free(es->http);
-    es_index_free(&es->index);
-    free(es->recs);
-    free(es->cut_at);
-    free(es->fcut);
-    free(es->verdict);
-    free(es->faults);
-    free(es->username);
-    free(es->password_file);
-    free(es->api_key_file);
-    for (uint32_t i = 0; i < es->label_field_count; i++)
-        free(es->label_fields[i]);
-    buf_free(&es->fixed);
-    free(es);
+    es_free(es);
     return nullptr;
 }

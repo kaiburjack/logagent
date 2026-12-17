@@ -398,6 +398,194 @@ void sink_gauges_set(sink *s, const sink_gauges *g);
  * wait time once, under the worst cause among them. The others count none. */
 void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t now_ms);
 
+/* ------------------------------------------------------- network sinks --
+ *
+ * The shared core of the Loki, Elasticsearch, Cloud Logging and OTLP sinks.
+ * Each of these sinks takes a batch from its queue and sends it in one
+ * request at a time. The sink is idle, has a request in flight, or waits to
+ * retry. The timer has no callback. It only sets a deadline for the event
+ * loop, so that the loop wakes up for a batch timeout or a retry. The work
+ * happens in tick().
+ *
+ * A batch that fails with a retryable error is kept and retried with
+ * backoff, with no limit on attempts. While it waits, the queue fills, the
+ * tailer stops reading, and the log files on the node act as the buffer.
+ * Each network sink struct starts with a netsink. */
+typedef enum {
+    NETSINK_IDLE = 0, /* collecting records */
+    NETSINK_INFLIGHT, /* a request is waiting for its response */
+    NETSINK_BACKOFF,  /* the request failed and is retried after a wait */
+} netsink_state;
+
+/* The settings that differ between network sinks: log wording and backoff. */
+typedef struct {
+    const char *request; /* "push" in "could not start the push" */
+    const char *items;   /* "record(s)" in "attempt 2 for 40 record(s) failed" */
+    const char *taken;   /* "delivered" in "40 record(s) delivered" */
+    const char *h2;      /* the protocol in "this build cannot speak gRPC" */
+    uint64_t    backoff_max_ms;
+    /* Moves each backoff by up to a quarter in either direction, so that
+     * the agents in a cluster do not all retry at the same moment and
+     * overload a destination that is just recovering. */
+    bool        jitter;
+} netsink_kind;
+
+typedef struct {
+    sink                base;
+    const netsink_kind *kind;
+    evloop             *loop;
+    /* Exactly one of the two is set, for the life of the sink. */
+    struct http_client *http;
+    struct grpc_client *grpc;
+    loop_timer         *timer;
+    netsink_state       state;
+
+    /* The batch. It holds one reference per record until the destination
+     * accepts or refuses the record. Releasing the reference is what lets
+     * the checkpoint move past the record. */
+    record **recs;
+    uint32_t rec_count;
+    uint32_t batch_entries;
+    uint64_t rec_bytes;
+    uint64_t batch_bytes;
+    uint64_t batch_timeout_ms;
+    uint64_t first_added_ms;
+    /* Set when upstream is blocked on this sink. The batch is sent without
+     * waiting for it to fill. */
+    bool     flush_now;
+    /* Set after the credential warning, so that it is logged once per
+     * outage. */
+    bool     auth_complained;
+
+    uint32_t attempt;
+    uint64_t sent_at; /* when the request in flight was sent */
+    uint64_t next_try_ms;
+    uint64_t batch_started_ms;
+    metric  *m_retries;
+} netsink;
+
+/* A parsed destination url. */
+typedef struct {
+    char     host[256];
+    char     path[512];
+    uint16_t port;
+    bool     tls;
+} netsink_url;
+
+/* Parses `url` for the sink `name`. On a bad url, logs an error that ends
+ * with `expect` and returns false. If the url has no path and `bare` is not
+ * nullptr, uses `bare` as the path. Also returns false for an https url when
+ * this build has no TLS. */
+bool netsink_parse_url(netsink_url *u, const char *name, const char *url, const char *expect,
+                       const char *bare);
+
+/* Sets the kind, the loop and the configured batch limits. The sink may
+ * lower the limits afterwards. The sink allocates recs itself. */
+void netsink_init(netsink *ns, const netsink_kind *kind, evloop *l, const sink_config *sc);
+
+/* Creates the timer and the client for `u`: a gRPC client if `grpc` is
+ * true, otherwise an HTTP client. Returns false if either cannot be made. */
+bool netsink_open(netsink *ns, const sink_config *sc, const netsink_url *u,
+                  uint32_t max_response, const char *ca_pem, bool grpc);
+
+/* Frees what netsink_open made, and recs. */
+void netsink_free(netsink *ns);
+
+static inline void netsink_arm(netsink *ns, uint64_t delay_ms)
+{
+    loop_timer_set(ns->loop, ns->timer, delay_ms);
+}
+
+/* Runs the client's tick, which enforces its timeouts. Returns the delay
+ * until the client next needs a tick, or UINT64_MAX if it does not say. */
+uint64_t netsink_tick_transport(netsink *ns, uint64_t now_ms);
+
+/* Runs the client's tick. If a request is in flight, or a retry is still
+ * waiting, sets the timer and returns true: the tick has nothing else to
+ * do. */
+bool netsink_busy(netsink *ns, uint64_t now_ms);
+
+/* Moves records from the queue into the batch, up to the batch limits. */
+void netsink_take(netsink *ns, uint64_t now_ms);
+
+/* Called when a tick finds no records. Clears flush_now, because the flush
+ * has happened. If the sink is `holding` batch buffers, they are kept while
+ * the sink is recently active (sink_rest_left), and the timer is set for
+ * the end of that time. Returns true when the buffers should be freed now.
+ * The sink then logs their size with netsink_returned and frees them. */
+bool netsink_rested(netsink *ns, uint64_t now_ms, bool holding);
+void netsink_returned(const netsink *ns, size_t bytes);
+
+/* Whether the batch has reached its limits, or a flush was requested. */
+static inline bool netsink_full(const netsink *ns)
+{
+    return ns->rec_count >= ns->batch_entries || ns->rec_bytes >= ns->batch_bytes ||
+           ns->flush_now;
+}
+
+/* Returns true if the batch should be sent now: because `full` is true,
+ * netsink_full is true, or the batch is batch_timeout_ms old. Otherwise
+ * sets the timer for the timeout, or for `wake_ms` if that is sooner, and
+ * returns false. */
+bool netsink_due(netsink *ns, uint64_t now_ms, bool full, uint64_t wake_ms);
+
+/* Starts the first attempt of a new batch. Clears flush_now here, and not
+ * only when the queue is empty, because a busy sink's queue is never empty
+ * at a tick. If flush_now stayed set, every batch would be sent with its
+ * first record. */
+static inline void netsink_begin(netsink *ns, uint64_t now_ms)
+{
+    ns->attempt          = 0;
+    ns->batch_started_ms = now_ms;
+    ns->flush_now        = false;
+}
+
+/* Marks a request as sent: sets the state, records the start time
+ * (sink_attempt_started), and sets the timer to 1 s. The timer keeps the
+ * tick running while the request is in flight, so that the client can time
+ * out a server that never responds. */
+void netsink_sending(netsink *ns);
+
+/* Sends the request over HTTP or gRPC. If the client cannot start it, logs
+ * a warning and calls `done` with a local failure. These are declared only
+ * for a file that includes http.h or grpc.h before this header. main.c
+ * includes this header and server.h, which defines a different
+ * http_request. */
+#ifdef LOGAGENT_HTTP_H
+void netsink_post(netsink *ns, const char *path, const http_header *hdrs, size_t nh,
+                  const char *body, size_t len, http_done_fn done);
+#endif
+#ifdef LOGAGENT_GRPC_H
+void netsink_call(netsink *ns, const char *method, const char *bearer, const char *msg,
+                  size_t len, grpc_done_fn done);
+#endif
+
+/* Schedules a retry after an attempt for `count` items failed with `why`.
+ * Waits retry_after_ms from the server, or the backoff if that is 0. Logs a
+ * warning on the first attempt and every tenth, and a debug line on the
+ * others. */
+void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const char *why,
+                   uint32_t count);
+
+/* Logs that `count` items were delivered, if it took more than one
+ * attempt. */
+void netsink_recovered(const netsink *ns, uint32_t count);
+
+/* Returns to idle after the batch in flight is finished. */
+static inline void netsink_idle(netsink *ns)
+{
+    ns->state   = NETSINK_IDLE;
+    ns->attempt = 0;
+}
+
+/* vtable entries for a sink whose whole batch is recs[0, rec_count). */
+void     netsink_put_down(sink *s);
+void     netsink_flush(sink *s);
+bool     netsink_quiet(const sink *s);
+bool     netsink_retrying(const sink *s);
+unsigned netsink_waits(const sink *s);
+bool     netsink_oldest(const sink *s, uint32_t *read_ms);
+
 /* Concrete sinks. */
 sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t max_bytes);
 

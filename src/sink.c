@@ -1,11 +1,15 @@
+/* Included before sink.h, because sink.h declares netsink_post and
+ * netsink_call only when these headers are already included. */
+#include "grpc.h"
+#include "http.h"
 #include "sink.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "grpc.h"
 #include "log.h"
 #include "util.h"
 
@@ -623,5 +627,288 @@ bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms)
     log_info("sink %s: requests back up to %" PRIu64 " bytes after %" PRIu64
              " ms with none refused as too large",
              sink_name, c->bytes, now_ms - c->refused_ms);
+    return true;
+}
+
+/* -------------------------------------------------------- network sinks -- */
+
+bool netsink_parse_url(netsink_url *u, const char *name, const char *url, const char *expect,
+                       const char *bare)
+{
+    if (!http_parse_url(url, &u->tls, u->host, sizeof(u->host), &u->port, u->path,
+                        sizeof(u->path))) {
+        log_error("sink %s: \"%s\" is not a usable url%s", name, url ? url : "", expect);
+        return false;
+    }
+    /* A POST to "/" gets a 404 for every batch, and the sink treats a 404
+     * as permanent. */
+    if (bare && strcmp(u->path, "/") == 0) {
+        str_copy(u->path, sizeof(u->path), bare);
+        log_info("sink %s: no path in the url; using %s", name, u->path);
+    }
+    if (u->tls && !conn_tls_available()) {
+        log_error("sink %s: %s needs TLS, which this build does not have", name, url);
+        return false;
+    }
+    return true;
+}
+
+void netsink_init(netsink *ns, const netsink_kind *kind, evloop *l, const sink_config *sc)
+{
+    ns->kind             = kind;
+    ns->loop             = l;
+    ns->batch_entries    = sc->batch_entries;
+    ns->batch_bytes      = sc->batch_bytes;
+    ns->batch_timeout_ms = sc->batch_timeout_ms;
+}
+
+bool netsink_open(netsink *ns, const sink_config *sc, const netsink_url *u,
+                  uint32_t max_response, const char *ca_pem, bool grpc)
+{
+    evloop *l = ns->loop;
+    if (grpc) {
+        const grpc_config gcfg = {
+            .host               = u->host,
+            .port               = u->port,
+            .tls                = u->tls,
+            .ca_file            = sc->ca_file,
+            .ca_pem             = ca_pem,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
+            .max_response_bytes = max_response,
+        };
+        if (!(ns->grpc = grpc_new(l, &gcfg))) {
+            log_error("sink %s: this build cannot speak %s", sc->name, ns->kind->h2);
+            return false;
+        }
+    } else {
+        const http_config hcfg = {
+            .host               = u->host,
+            .port               = u->port,
+            .tls                = u->tls,
+            .ca_file            = sc->ca_file,
+            .ca_pem             = ca_pem,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
+            .max_response_bytes = max_response,
+        };
+        if (!(ns->http = http_new(l, &hcfg)))
+            return false;
+    }
+    return (ns->timer = loop_timer_new(l, nullptr, nullptr)) != nullptr;
+}
+
+void netsink_free(netsink *ns)
+{
+    if (ns->timer)
+        loop_timer_cancel(ns->loop, ns->timer);
+    http_free(ns->http);
+    grpc_free(ns->grpc);
+    free(ns->recs);
+}
+
+uint64_t netsink_tick_transport(netsink *ns, uint64_t now_ms)
+{
+    if (ns->grpc)
+        return grpc_tick(ns->grpc, now_ms);
+    http_tick(ns->http, now_ms);
+    return UINT64_MAX;
+}
+
+bool netsink_busy(netsink *ns, uint64_t now_ms)
+{
+    netsink_tick_transport(ns, now_ms);
+    /* Keeps the tick running while a request is in flight. See
+     * netsink_sending. */
+    if (ns->state == NETSINK_INFLIGHT) {
+        netsink_arm(ns, 1000);
+        return true;
+    }
+    if (ns->state == NETSINK_BACKOFF && now_ms < ns->next_try_ms) {
+        /* The timer and this check use different clocks. If the timer
+         * fires a few milliseconds early, set it again for the rest of the
+         * wait. Otherwise the retry waits until something else wakes the
+         * loop. */
+        netsink_arm(ns, ns->next_try_ms - now_ms);
+        return true;
+    }
+    return false;
+}
+
+void netsink_take(netsink *ns, uint64_t now_ms)
+{
+    while (ns->rec_count < ns->batch_entries && ns->rec_bytes < ns->batch_bytes) {
+        record *r = rqueue_pop(&ns->base.q);
+        if (!r)
+            break;
+        if (ns->rec_count == 0)
+            ns->first_added_ms = now_ms;
+        ns->rec_bytes += record_footprint(r);
+        ns->recs[ns->rec_count++] = r;
+    }
+}
+
+bool netsink_rested(netsink *ns, uint64_t now_ms, bool holding)
+{
+    /* flush_now is cleared here and in netsink_begin, not when a batch is
+     * released. Otherwise a shutdown that needs two batches would wait a
+     * full batch_timeout for the second one. */
+    ns->flush_now = false;
+    if (!holding)
+        return false;
+    uint64_t left = sink_rest_left(&ns->base, now_ms);
+    if (left)
+        netsink_arm(ns, left);
+    return left == 0;
+}
+
+void netsink_returned(const netsink *ns, size_t bytes)
+{
+    log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers", ns->base.name,
+              bytes);
+}
+
+bool netsink_due(netsink *ns, uint64_t now_ms, bool full, uint64_t wake_ms)
+{
+    sink_stirred(&ns->base);
+    uint64_t age = now_ms - ns->first_added_ms;
+    if (full || netsink_full(ns) || age >= ns->batch_timeout_ms)
+        return true;
+    uint64_t left = ns->batch_timeout_ms - age;
+    netsink_arm(ns, left < wake_ms ? left : wake_ms);
+    return false;
+}
+
+void netsink_sending(netsink *ns)
+{
+    ns->state   = NETSINK_INFLIGHT;
+    ns->sent_at = sink_attempt_started(&ns->base);
+    netsink_arm(ns, 1000);
+}
+
+/* Logs and counts a request that the client could not start. */
+static void netsink_unsent(netsink *ns)
+{
+    log_warn("sink %s: could not start the %s", ns->base.name, ns->kind->request);
+    sink_attempt_unsent(&ns->base);
+}
+
+void netsink_post(netsink *ns, const char *path, const http_header *hdrs, size_t nh,
+                  const char *body, size_t len, http_done_fn done)
+{
+    if (http_request(ns->http, "POST", path, hdrs, nh, body, len, done, ns))
+        return;
+    netsink_unsent(ns);
+    const http_response failed = { .ok      = false,
+                                   .error   = "the request could not be started",
+                                   .failure = NET_FAIL_LOCAL };
+    done(ns, &failed);
+}
+
+void netsink_call(netsink *ns, const char *method, const char *bearer, const char *msg,
+                  size_t len, grpc_done_fn done)
+{
+    if (grpc_call(ns->grpc, method, bearer, msg, len, done, ns))
+        return;
+    netsink_unsent(ns);
+    const grpc_response failed = { .ok      = false,
+                                   .error   = "the call could not be started",
+                                   .failure = NET_FAIL_LOCAL };
+    done(ns, &failed);
+}
+
+/* A failed attempt is logged as a warning on the first attempt and every
+ * tenth, so that a long outage logs a line every few minutes, not every
+ * second. */
+static constexpr uint32_t NETSINK_COMPLAIN_EVERY = 10;
+static constexpr uint64_t NETSINK_BACKOFF_BASE_MS = 500;
+
+void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const char *why,
+                   uint32_t count)
+{
+    ns->attempt++;
+    metric_inc(ns->m_retries);
+
+    uint64_t delay = retry_after_ms;
+    if (delay == 0) {
+        unsigned shift = ns->attempt - 1 > 6 ? 6 : ns->attempt - 1;
+        delay          = NETSINK_BACKOFF_BASE_MS << shift;
+        if (delay > ns->kind->backoff_max_ms)
+            delay = ns->kind->backoff_max_ms;
+        if (ns->kind->jitter) {
+            uint64_t spread = delay / 2;
+            delay           = delay - spread / 2 + (now_ms % (spread + 1));
+        }
+    }
+
+    ns->state       = NETSINK_BACKOFF;
+    ns->next_try_ms = now_ms + delay;
+    netsink_arm(ns, delay);
+
+    /* `why` is the error from the attempt. It lets an operator tell a
+     * destination that is down from one that is slow. */
+    if (ns->attempt == 1 || ns->attempt % NETSINK_COMPLAIN_EVERY == 0)
+        log_warn("sink %s: attempt %u for %u %s failed (%s), retrying in %" PRIu64
+                 "ms (stuck for %" PRIu64 "s)",
+                 ns->base.name, ns->attempt, count, ns->kind->items, why, delay,
+                 (now_ms - ns->batch_started_ms) / 1000);
+    else
+        log_debug("sink %s: attempt %u for %u %s failed (%s), retrying in %" PRIu64 "ms",
+                  ns->base.name, ns->attempt, count, ns->kind->items, why, delay);
+}
+
+void netsink_recovered(const netsink *ns, uint32_t count)
+{
+    if (ns->attempt)
+        log_info("sink %s: recovered after %u attempt(s), %u %s %s", ns->base.name, ns->attempt,
+                 count, ns->kind->items, ns->kind->taken);
+}
+
+void netsink_put_down(sink *s)
+{
+    netsink *ns = (netsink *)s;
+    sink_put_down(s, ns->recs, ns->rec_count, "in flight");
+    ns->rec_count = 0;
+}
+
+void netsink_flush(sink *s)
+{
+    ((netsink *)s)->flush_now = true;
+}
+
+/* The sink is not quiet while it holds a batch, because the records have
+ * left the queue but their offsets are not checkpointed yet. */
+bool netsink_quiet(const sink *s)
+{
+    return ((const netsink *)s)->rec_count == 0;
+}
+
+bool netsink_retrying(const sink *s)
+{
+    const netsink *ns = (const netsink *)s;
+    return ns->rec_count > 0 && ns->attempt > 0;
+}
+
+unsigned netsink_waits(const sink *s)
+{
+    const netsink *ns = (const netsink *)s;
+    if (ns->rec_count == 0)
+        return SINK_WAIT_NOTHING;
+    if (ns->attempt > 0)
+        return sink_wait_failed(s);
+    return ns->state == NETSINK_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+}
+
+/* The batch is in queue order, so its first record is the oldest. */
+bool netsink_oldest(const sink *s, uint32_t *read_ms)
+{
+    const netsink *ns = (const netsink *)s;
+    if (ns->rec_count == 0)
+        return false;
+    *read_ms = ns->recs[0]->read_ms;
     return true;
 }

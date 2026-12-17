@@ -34,9 +34,6 @@
  * the server, and a node rarely runs more than a few dozen containers. */
 static constexpr int LOKI_MAX_STREAMS       = 64;
 static constexpr int LOKI_LABELS_MAX        = 512;
-static constexpr unsigned LOKI_BACKOFF_BASE = 500u;
-static constexpr unsigned LOKI_BACKOFF_MAX  = 30000u;
-static constexpr int LOKI_COMPLAIN_EVERY    = 10;
 
 /* Loki refuses, on every attempt, a push whose decoded protobuf exceeds its
  * gRPC message limit (4 MiB unless server.grpc_server_max_recv_msg_size says
@@ -86,12 +83,6 @@ static_assert(PB_PUSH_STREAMS == 1 && PB_STREAM_LABELS == 1 && PB_STREAM_ENTRIES
 static constexpr size_t   LOKI_TENANT_MAX  = 150;
 static constexpr uint32_t LOKI_MAX_TENANTS = 32;
 
-typedef enum {
-    LOKI_IDLE = 0, /* accumulating */
-    LOKI_INFLIGHT, /* a push is waiting for its response */
-    LOKI_BACKOFF,  /* a push failed; the same payload goes again later */
-} loki_state;
-
 typedef struct {
     char     labels[LOKI_LABELS_MAX];
     size_t   labels_len;
@@ -101,9 +92,12 @@ typedef struct {
 } loki_stream;
 
 typedef struct {
-    sink         base;
-    evloop      *loop;
-    http_client *http;
+    /* The sink and its network core share the same start. A push that
+     * failed is sent again with the same encoded bytes. */
+    union {
+        sink    base;
+        netsink ns;
+    };
 
     char  path[512]; /* the URL path, e.g. /loki/api/v1/push */
     char *tenant;
@@ -140,11 +134,7 @@ typedef struct {
     bool     lift_nulls;
     bool     unlabellable_warned; /* the "labels do not fit" warning is once */
     bool     oversized_warned;    /* and so is "no push can carry this" */
-    bool     auth_complained;     /* the credential warning is once per outage */
     bool     structured_metadata;
-    uint32_t batch_entries;
-    uint64_t batch_bytes;
-    uint64_t batch_timeout_ms;
     /* The ceiling on est_bytes: lowered when Loki refuses a push as too large,
      * climbing back toward the limit Loki named, or max_push_cfg if none was
      * named (a proxy's refusal must not pin it). */
@@ -154,12 +144,10 @@ typedef struct {
     uint64_t last_refusal_ms; /* when a push was last refused as too large */
     uint64_t last_climb_ms;   /* when the ceiling last doubled back */
 
-    loki_state state;
-
-    /* The batch: a reference per record, each stream's entries linked through
-     * next[] in arrival order, and each record's estimate and stream, so a
-     * push can carry a prefix and re-link the rest when the ceiling drops. */
-    record     **recs;
+    /* The rest of the batch, beside ns.recs: each stream's entries linked
+     * through next[] in arrival order, and each record's estimate and stream,
+     * so a push can carry a prefix and re-link the rest when the ceiling
+     * drops. */
     int         *next;
     uint32_t    *est;
     uint8_t     *sidx;
@@ -170,20 +158,16 @@ typedef struct {
     uint8_t     *lcut;
     uint8_t     *fcut;
     uint32_t     enc_cuts;
-    uint32_t     rec_count;
     /* Leading records in the push in hand. */
     uint32_t     send_count;
-    uint64_t     rec_bytes;
     /* Expected encoded size; Loki's limit is on the wire, rec_bytes is not.
      * label_bytes is the label sets' share, sent once per push. */
     uint64_t     est_bytes;
     uint64_t     label_bytes;
-    uint64_t     first_added_ms;
     loki_stream  streams[LOKI_MAX_STREAMS];
     uint32_t     stream_count;
     bool         streams_full;
     bool         est_full;  /* the estimate said the next record would not fit */
-    bool         flush_now; /* upstream is blocked on us; stop waiting */
 
     /* Records arrive in runs from one file, so caching the last lookup makes
      * almost every stream lookup two comparisons. */
@@ -226,14 +210,7 @@ typedef struct {
     size_t         piece_most;
     buf_recent     piece_recent;
 
-    uint32_t    attempt;
-    uint64_t    sent_at;     /* when the in-flight push left, for its round trip */
-    uint64_t    next_try_ms;
-    uint64_t    batch_started_ms;
-    loop_timer *timer;
-
     metric *m_batches;
-    metric *m_retries;
     metric *m_bytes;
     metric *m_ceiling;
     metric *m_configured;
@@ -578,14 +555,14 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
 static void batch_append(loki_sink *ls, record *r, int si, uint32_t est, uint32_t cut)
 {
-    uint32_t     i  = ls->rec_count++;
+    uint32_t     i  = ls->ns.rec_count++;
     loki_stream *st = &ls->streams[si];
 
-    ls->recs[i] = r;
-    ls->est[i]  = est;
-    ls->sidx[i] = (uint8_t)si;
-    ls->lcut[i] = cut < UINT8_MAX ? (uint8_t)cut : UINT8_MAX;
-    ls->next[i] = -1;
+    ls->ns.recs[i] = r;
+    ls->est[i]     = est;
+    ls->sidx[i]    = (uint8_t)si;
+    ls->lcut[i]    = cut < UINT8_MAX ? (uint8_t)cut : UINT8_MAX;
+    ls->next[i]    = -1;
     if (st->tail < 0)
         st->head = (int)i;
     else
@@ -593,18 +570,18 @@ static void batch_append(loki_sink *ls, record *r, int si, uint32_t est, uint32_
     st->tail = (int)i;
     st->est += est;
 
-    ls->rec_bytes += record_footprint(r);
-    ls->est_bytes += est;
+    ls->ns.rec_bytes += record_footprint(r);
+    ls->est_bytes    += est;
 }
 
 static void batch_release(loki_sink *ls)
 {
-    for (uint32_t i = 0; i < ls->rec_count; i++)
-        record_release(ls->recs[i]);
+    for (uint32_t i = 0; i < ls->ns.rec_count; i++)
+        record_release(ls->ns.recs[i]);
 
-    ls->rec_count    = 0;
+    ls->ns.rec_count = 0;
     ls->send_count   = 0;
-    ls->rec_bytes    = 0;
+    ls->ns.rec_bytes = 0;
     ls->est_bytes    = 0;
     ls->label_bytes  = 0;
     ls->stream_count = 0;
@@ -634,10 +611,10 @@ static void cuts_settled(loki_sink *ls)
 static void batch_settle(loki_sink *ls, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++)
-        record_release(ls->recs[i]);
+        record_release(ls->ns.recs[i]);
 
-    uint32_t rest = ls->rec_count - n;
-    memmove(ls->recs, ls->recs + n, rest * sizeof(*ls->recs));
+    uint32_t rest = ls->ns.rec_count - n;
+    memmove(ls->ns.recs, ls->ns.recs + n, rest * sizeof(*ls->ns.recs));
     memmove(ls->est, ls->est + n, rest * sizeof(*ls->est));
     memmove(ls->sidx, ls->sidx + n, rest * sizeof(*ls->sidx));
     memmove(ls->lcut, ls->lcut + n, rest * sizeof(*ls->lcut));
@@ -683,15 +660,15 @@ static void batch_settle(loki_sink *ls, uint32_t n)
          * arrived later and wait from due_ms. */
         ls->due_count = ls->due_count > n ? ls->due_count - n : 0;
         if (!ls->due_count && rest)
-            ls->first_added_ms = ls->due_ms;
+            ls->ns.first_added_ms = ls->due_ms;
     }
 
     /* Re-append the rest in order, re-linking next[]. */
-    ls->rec_count = 0;
-    ls->rec_bytes = 0;
-    ls->est_bytes = ls->label_bytes;
+    ls->ns.rec_count = 0;
+    ls->ns.rec_bytes = 0;
+    ls->est_bytes    = ls->label_bytes;
     for (uint32_t i = 0; i < rest; i++)
-        batch_append(ls, ls->recs[i], map[ls->sidx[i]], ls->est[i], ls->lcut[i]);
+        batch_append(ls, ls->ns.recs[i], map[ls->sidx[i]], ls->est[i], ls->lcut[i]);
 
     ls->send_count = 0;
     ls->est_full   = false;
@@ -721,11 +698,11 @@ static uint32_t fitting_prefix(const loki_sink *ls)
                                                             : 0;
     uint64_t sum = 0;
     uint32_t n   = 0;
-    while (n < ls->rec_count && sum + ls->est[n] <= budget) {
+    while (n < ls->ns.rec_count && sum + ls->est[n] <= budget) {
         sum += ls->est[n];
         n++;
     }
-    if (n == 0 && ls->rec_count)
+    if (n == 0 && ls->ns.rec_count)
         n = 1;
     return n;
 }
@@ -738,7 +715,7 @@ static void drop_head(loki_sink *ls, const char *why)
         ls->oversized_warned = true;
         char who[SOURCE_DESCRIBE_MAX];
         log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->base.name,
-                 source_describe(ls->recs[0]->src, who, sizeof who), why);
+                 source_describe(ls->ns.recs[0]->src, who, sizeof who), why);
     }
     /* A final refusal settles it: count what was cut to send it. */
     cuts_settled(ls);
@@ -1102,7 +1079,7 @@ static bool encode_push(loki_sink *ls)
             return false;
         for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
             ls->enc_cuts = ls->lcut[i];
-            if (!encode_entry(ls, w, ls->recs[i]))
+            if (!encode_entry(ls, w, ls->ns.recs[i]))
                 return false;
             ls->fcut[i] = ls->enc_cuts < UINT8_MAX ? (uint8_t)ls->enc_cuts : UINT8_MAX;
             left    = left > ls->est[i] ? left - ls->est[i] : 0;
@@ -1148,9 +1125,9 @@ static void part_array(loki_sink *ls, void *arr, size_t elem, uint32_t n)
 static uint32_t lead_of_one_tenant(loki_sink *ls)
 {
     if (!ls->tenants)
-        return ls->rec_count;
-    if (ls->due_count == 0 || ls->due_count > ls->rec_count)
-        ls->due_count = ls->rec_count;
+        return ls->ns.rec_count;
+    if (ls->due_count == 0 || ls->due_count > ls->ns.rec_count)
+        ls->due_count = ls->ns.rec_count;
 
     uint8_t  t     = ls->streams[ls->sidx[0]].tenant;
     uint32_t lead  = 0;
@@ -1164,14 +1141,14 @@ static uint32_t lead_of_one_tenant(loki_sink *ls)
     if (!moved)
         return lead;
 
-    part_array(ls, ls->recs, sizeof(*ls->recs), ls->due_count);
+    part_array(ls, ls->ns.recs, sizeof(*ls->ns.recs), ls->due_count);
     part_array(ls, ls->est, sizeof(*ls->est), ls->due_count);
     part_array(ls, ls->sidx, sizeof(*ls->sidx), ls->due_count);
     part_array(ls, ls->lcut, sizeof(*ls->lcut), ls->due_count);
 
     for (uint32_t s = 0; s < ls->stream_count; s++)
         ls->streams[s].head = ls->streams[s].tail = -1;
-    for (uint32_t i = 0; i < ls->rec_count; i++) {
+    for (uint32_t i = 0; i < ls->ns.rec_count; i++) {
         loki_stream *st = &ls->streams[ls->sidx[i]];
         ls->next[i]     = -1;
         if (st->tail < 0)
@@ -1188,7 +1165,7 @@ static uint32_t lead_of_one_tenant(loki_sink *ls)
  * nothing to send, or encoding failed and the batch was dropped. */
 static bool cut_push(loki_sink *ls)
 {
-    if (ls->rec_count == 0)
+    if (ls->ns.rec_count == 0)
         return false;
     uint32_t lead  = lead_of_one_tenant(ls);
     ls->send_count = fitting_prefix(ls);
@@ -1197,9 +1174,9 @@ static bool cut_push(loki_sink *ls)
 
     if (!encode_push(ls)) {
         log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
-                  ls->rec_count);
+                  ls->ns.rec_count);
         sink_failed(&ls->base, SINK_ERR_LOCAL);
-        sink_dropped(&ls->base, SINK_DROP_UNENCODABLE, ls->rec_count);
+        sink_dropped(&ls->base, SINK_DROP_UNENCODABLE, ls->ns.rec_count);
         batch_release(ls);
         return false;
     }
@@ -1207,13 +1184,6 @@ static bool cut_push(loki_sink *ls)
 }
 
 /* ------------------------------------------------------------------ send -- */
-
-/* The timer has no callback; it only gives the event loop a deadline so a
- * batch timeout or retry backoff is not slept through. tick() does the work. */
-static void arm_timer(loki_sink *ls, uint64_t delay_ms)
-{
-    loop_timer_set(ls->loop, ls->timer, delay_ms);
-}
 
 static void loki_done(void *ud, const http_response *r);
 
@@ -1229,57 +1199,10 @@ static void send_batch(loki_sink *ls)
     else if (ls->tenant)
         hdrs[nh++] = (http_header){ "X-Scope-OrgID", ls->tenant };
 
-    ls->state    = LOKI_INFLIGHT;
-    ls->sent_at  = sink_attempt_started(&ls->base);
+    netsink_sending(&ls->ns);
     log_debug("sink %s: pushing %u of %u record(s), %zu byte(s) -> %zu compressed",
-              ls->base.name, ls->send_count, ls->rec_count, ls->raw_len, ls->packed.len);
-    /* Wake while the request is out, so http_tick() enforces its deadline
-     * even if the server never responds. */
-    arm_timer(ls, 1000);
-
-    if (!http_request(ls->http, "POST", ls->path, hdrs, nh, ls->packed.p, ls->packed.len,
-                      loki_done, ls)) {
-        log_warn("sink %s: could not start the push", ls->base.name);
-        sink_attempt_unsent(&ls->base);
-        http_response failed = { .ok      = false,
-                                 .error   = "the request could not be started",
-                                 .failure = NET_FAIL_LOCAL };
-        loki_done(ls, &failed);
-    }
-}
-
-/* `why` is the attempt's result, logged so that a sink that is down and one
- * that is slow look different. */
-static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_ms,
-                           const char *why)
-{
-    ls->attempt++;
-    metric_inc(ls->m_retries);
-
-    uint64_t delay = retry_after_ms;
-    if (delay == 0) {
-        unsigned shift = ls->attempt - 1 > 6 ? 6 : ls->attempt - 1;
-        delay          = (uint64_t)LOKI_BACKOFF_BASE << shift;
-        if (delay > LOKI_BACKOFF_MAX)
-            delay = LOKI_BACKOFF_MAX;
-        /* Jitter, so the agents of all nodes do not return at once to a Loki
-         * that is just recovering. */
-        uint64_t spread = delay / 2;
-        delay           = delay - spread / 2 + (now_ms % (spread + 1));
-    }
-
-    ls->state       = LOKI_BACKOFF;
-    ls->next_try_ms = now_ms + delay;
-    arm_timer(ls, delay);
-
-    if (ls->attempt == 1 || ls->attempt % LOKI_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64
-                 "ms (stuck for %" PRIu64 "s)",
-                 ls->base.name, ls->attempt, ls->send_count, why, delay,
-                 (now_ms - ls->batch_started_ms) / 1000);
-    else
-        log_debug("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64 "ms",
-                  ls->base.name, ls->attempt, ls->send_count, why, delay);
+              ls->base.name, ls->send_count, ls->ns.rec_count, ls->raw_len, ls->packed.len);
+    netsink_post(&ls->ns, ls->path, hdrs, nh, ls->packed.p, ls->packed.len, loki_done);
 }
 
 /* The limit in Loki's too-large refusal ("larger than max (5242880 vs.
@@ -1362,10 +1285,8 @@ static void loki_done(void *ud, const http_response *r)
         metric_inc(ls->m_batches);
         metric_add(ls->m_bytes, ls->packed.len);
         log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->base.name,
-                  ls->send_count, r->status, (unsigned long long)(now - ls->sent_at));
-        if (ls->attempt)
-            log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
-                     ls->base.name, ls->attempt, ls->send_count);
+                  ls->send_count, r->status, (unsigned long long)(now - ls->ns.sent_at));
+        netsink_recovered(&ls->ns, ls->send_count);
 
         /* Room for `packed` to keep, measured before batch_settle() resets it:
          * the largest recent push plus the compressor's slack, doubled since
@@ -1386,9 +1307,8 @@ static void loki_done(void *ud, const http_response *r)
         buf_reset(&ls->packed);
         buf_shrink(&ls->packed, 2 * most);
 
-        ls->state           = LOKI_IDLE;
-        ls->attempt         = 0;
-        ls->auth_complained = false;
+        netsink_idle(&ls->ns);
+        ls->ns.auth_complained = false;
 
         /* A lowered ceiling doubles once per interval without a refusal,
          * toward the limit Loki named or the configured value. */
@@ -1418,13 +1338,13 @@ static void loki_done(void *ud, const http_response *r)
      * a missing tenant header or a proxy in front, and the fix is a
      * configuration change. Warned once per outage, with the hint. */
     if (r->ok && (r->status == 401 || r->status == 403)) {
-        if (!ls->auth_complained) {
-            ls->auth_complained = true;
+        if (!ls->ns.auth_complained) {
+            ls->ns.auth_complained = true;
             log_warn("sink %s: Loki refused the request with HTTP %d%s; holding %u record(s) "
                      "and retrying until it is accepted",
-                     ls->base.name, r->status, rejection_hint(ls, r), ls->rec_count);
+                     ls->base.name, r->status, rejection_hint(ls, r), ls->ns.rec_count);
         }
-        schedule_retry(ls, now, r->retry_after_ms, why);
+        netsink_retry(&ls->ns, now, r->retry_after_ms, why, ls->send_count);
         return;
     }
 
@@ -1439,8 +1359,7 @@ static void loki_done(void *ud, const http_response *r)
         char what[96];
         snprintf(what, sizeof(what), "Loki refused a push of it alone with HTTP %d", r->status);
         drop_head(ls, what);
-        ls->state   = LOKI_IDLE;
-        ls->attempt = 0;
+        netsink_idle(&ls->ns);
         return;
     }
     if (too_large) {
@@ -1476,14 +1395,13 @@ static void loki_done(void *ud, const http_response *r)
             log_warn("sink %s: Loki refused a %" PRIu64 "-byte push as larger than it accepts "
                      "(HTTP %d%s); max_push_bytes lowered from %" PRIu64 " to %" PRIu64
                      " and the %u record(s) re-cut to fit",
-                     ls->base.name, push, r->status, said, was, next, ls->rec_count);
+                     ls->base.name, push, r->status, said, was, next, ls->ns.rec_count);
 
             if (!cut_push(ls)) {
-                ls->state   = LOKI_IDLE;
-                ls->attempt = 0;
+                netsink_idle(&ls->ns);
                 return;
             }
-            schedule_retry(ls, now, 0, why);
+            netsink_retry(&ls->ns, now, 0, why, ls->send_count);
             return;
         }
     }
@@ -1502,19 +1420,18 @@ static void loki_done(void *ud, const http_response *r)
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         /* "Some or all": Loki ingests what it accepts and still returns 400,
          * so this counts what is not retried, not what was lost. */
-        sink_refused(&ls->base, loop_now_ms(ls->loop), ls->send_count,
+        sink_refused(&ls->base, loop_now_ms(ls->ns.loop), ls->send_count,
                      "sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
                      ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
         sink_dropped(&ls->base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      ls->send_count);
         cuts_settled(ls);
         batch_settle(ls, ls->send_count);
-        ls->state   = LOKI_IDLE;
-        ls->attempt = 0;
+        netsink_idle(&ls->ns);
         return;
     }
 
-    schedule_retry(ls, now, r->retry_after_ms, why);
+    netsink_retry(&ls->ns, now, r->retry_after_ms, why, ls->send_count);
 }
 
 /* ------------------------------------------------------------------ tick -- */
@@ -1529,25 +1446,14 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         metric_set(ls->m_configured, ls->max_push_cfg);
     }
 
-    http_tick(ls->http, now_ms);
-
-    if (ls->state == LOKI_INFLIGHT) {
-        /* Keep waking while the request is out (see send_batch). */
-        arm_timer(ls, 1000);
+    if (netsink_busy(&ls->ns, now_ms))
         return false;
-    }
-    if (ls->state == LOKI_BACKOFF) {
-        if (now_ms < ls->next_try_ms) {
-            /* The timer uses the loop's clock and this its own: if woken a
-             * few ms early, re-arm, or the retry waits for the next wakeup. */
-            arm_timer(ls, ls->next_try_ms - now_ms);
-            return false;
-        }
+    if (ls->ns.state == NETSINK_BACKOFF) {
         send_batch(ls);
         return false;
     }
 
-    while (ls->rec_count < ls->batch_entries && ls->rec_bytes < ls->batch_bytes) {
+    while (ls->ns.rec_count < ls->ns.batch_entries && ls->ns.rec_bytes < ls->ns.batch_bytes) {
         record *r = rqueue_peek(&s->q);
         if (!r)
             break;
@@ -1572,7 +1478,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         }
         /* Stop before the server's ceiling, before the stream lookup and pop,
          * so a record that does not fit stays queued and opens no stream. */
-        if (ls->rec_count && ls->est_bytes + est > ls->max_push_bytes) {
+        if (ls->ns.rec_count && ls->est_bytes + est > ls->max_push_bytes) {
             ls->est_full = true;
             break;
         }
@@ -1606,77 +1512,53 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             continue;
         }
 
-        if (ls->rec_count == 0)
-            ls->first_added_ms = now_ms;
+        if (ls->ns.rec_count == 0)
+            ls->ns.first_added_ms = now_ms;
         batch_append(ls, rqueue_pop(&s->q), si, (uint32_t)est, ls->labels_cut);
     }
 
-    if (ls->rec_count == 0) {
-        /* Nothing left to take: the requested flush is done. */
-        ls->flush_now = false;
-        if (ls->packed.cap) {
-            uint64_t left = sink_rest_left(s, now_ms);
-            if (left) {
-                arm_timer(ls, left);
-            } else {
-                size_t held = ls->packed.cap + stream_window()->cap;
-                log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
-                          s->name, held);
-                buf_free(stream_window());
-                buf_free(&ls->packed);
-            }
+    if (ls->ns.rec_count == 0) {
+        if (netsink_rested(&ls->ns, now_ms, ls->packed.cap)) {
+            netsink_returned(&ls->ns, ls->packed.cap + stream_window()->cap);
+            buf_free(stream_window());
+            buf_free(&ls->packed);
         }
         return false;
     }
     sink_stirred(s);
 
-    bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
-                ls->est_bytes >= ls->max_push_bytes || ls->est_full || ls->streams_full ||
-                ls->flush_now;
+    bool full = netsink_full(&ls->ns) || ls->est_bytes >= ls->max_push_bytes || ls->est_full ||
+                ls->streams_full;
     /* While due records are still going out, one tenant per push, records
      * that arrived behind them do not start their own timeout. */
     bool due = full ||
-               (!ls->due_count && now_ms - ls->first_added_ms >= ls->batch_timeout_ms);
+               (!ls->due_count && now_ms - ls->ns.first_added_ms >= ls->ns.batch_timeout_ms);
     if (ls->tenants && due) {
         /* All of it goes now, one push per tenant. */
-        ls->due_count = ls->rec_count;
+        ls->due_count = ls->ns.rec_count;
         ls->due_ms    = now_ms;
     }
     if (!due && !ls->due_count) {
         /* Wait for the rest of the batch, but not indefinitely. */
-        arm_timer(ls, ls->batch_timeout_ms - (now_ms - ls->first_added_ms));
+        netsink_arm(&ls->ns, ls->ns.batch_timeout_ms - (now_ms - ls->ns.first_added_ms));
         return false;
     }
 
     if (!cut_push(ls))
         return false;
 
-    ls->attempt          = 0;
-    ls->batch_started_ms = now_ms;
-    /* Cleared here, where the flush happens; a busy sink's queue is rarely
-     * empty, and a flag left set would send every batch at its first record. */
-    ls->flush_now        = false;
+    netsink_begin(&ls->ns, now_ms);
     send_batch(ls);
     return false;
 }
 
 /* ------------------------------------------------------------- lifecycle -- */
 
-static void loki_put_down(sink *s)
+/* Frees the sink and everything it holds. Also used on a constructor's
+ * failure path, where some parts are not made yet. */
+static void loki_free(loki_sink *ls)
 {
-    loki_sink *ls = (loki_sink *)s;
-    sink_put_down(s, ls->recs, ls->rec_count, "in flight");
-    ls->rec_count = 0;
-}
-
-static void loki_destroy(sink *s)
-{
-    loki_sink *ls = (loki_sink *)s;
-
-    if (ls->timer)
-        loop_timer_cancel(ls->loop, ls->timer);
-    http_free(ls->http);
-    free(ls->recs);
+    netsink_free(&ls->ns);
     free(ls->next);
     free(ls->est);
     free(ls->sidx);
@@ -1696,32 +1578,9 @@ static void loki_destroy(sink *s)
     free(ls);
 }
 
-static void loki_flush(sink *s)
+static void loki_destroy(sink *s)
 {
-    ((loki_sink *)s)->flush_now = true;
-}
-
-/* Not quiet until the batch in hand has been acknowledged: those records have
- * left the queue but their offsets have not been checkpointed. */
-static bool loki_quiet(const sink *s)
-{
-    return ((const loki_sink *)s)->rec_count == 0;
-}
-
-static bool loki_retrying(const sink *s)
-{
-    const loki_sink *ls = (const loki_sink *)s;
-    return ls->rec_count > 0 && ls->attempt > 0;
-}
-
-static unsigned loki_waits(const sink *s)
-{
-    const loki_sink *ls = (const loki_sink *)s;
-    if (ls->rec_count == 0)
-        return SINK_WAIT_NOTHING;
-    if (ls->attempt > 0)
-        return sink_wait_failed(s);
-    return ls->state == LOKI_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+    loki_free((loki_sink *)s);
 }
 
 /* For a sink with several lanes: take the first lane's ceiling, so this one
@@ -1748,15 +1607,15 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
         snprintf(why, why_len, __VA_ARGS__);                                                   \
         return false;                                                                          \
     } while (0)
-    if (ls->rec_count > ls->batch_entries || ls->send_count > ls->rec_count)
-        FAIL("%u record(s), %u to send, in a batch of %u", ls->rec_count, ls->send_count,
-             ls->batch_entries);
+    if (ls->ns.rec_count > ls->ns.batch_entries || ls->send_count > ls->ns.rec_count)
+        FAIL("%u record(s), %u to send, in a batch of %u", ls->ns.rec_count, ls->send_count,
+             ls->ns.batch_entries);
     if (ls->stream_count > LOKI_MAX_STREAMS)
         FAIL("%u streams", ls->stream_count);
     if (ls->tenant_count > LOKI_MAX_TENANTS || (!ls->tenants && ls->tenant_count))
         FAIL("%u tenants", ls->tenant_count);
-    if (ls->due_count > ls->rec_count || (!ls->tenants && ls->due_count))
-        FAIL("%u record(s) due of %u", ls->due_count, ls->rec_count);
+    if (ls->due_count > ls->ns.rec_count || (!ls->tenants && ls->due_count))
+        FAIL("%u record(s) due of %u", ls->due_count, ls->ns.rec_count);
     for (uint32_t si = 0; ls->tenants && si < ls->stream_count; si++)
         if (ls->streams[si].tenant >= ls->tenant_count)
             FAIL("stream %u is of tenant %u of %u", si, ls->streams[si].tenant,
@@ -1775,8 +1634,8 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
         int                last = -1;
         labels += st->labels_len + 8;
         for (int i = st->head; i >= 0; i = ls->next[i]) {
-            if ((uint32_t)i >= ls->rec_count || i <= last)
-                FAIL("stream %u threads record %d after %d of %u", si, i, last, ls->rec_count);
+            if ((uint32_t)i >= ls->ns.rec_count || i <= last)
+                FAIL("stream %u threads record %d after %d of %u", si, i, last, ls->ns.rec_count);
             if (ls->sidx[i] != si)
                 FAIL("stream %u threads record %d, which is stream %u's", si, i, ls->sidx[i]);
             est += ls->est[i];
@@ -1790,18 +1649,18 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
                  (unsigned long long)st->est, (unsigned long long)est);
         est_sum += est;
     }
-    for (uint32_t i = 0; i < ls->rec_count; i++)
-        footprint += record_footprint(ls->recs[i]);
-    if (threaded != ls->rec_count)
-        FAIL("%u record(s) threaded of %u", threaded, ls->rec_count);
+    for (uint32_t i = 0; i < ls->ns.rec_count; i++)
+        footprint += record_footprint(ls->ns.recs[i]);
+    if (threaded != ls->ns.rec_count)
+        FAIL("%u record(s) threaded of %u", threaded, ls->ns.rec_count);
     if (labels != ls->label_bytes)
         FAIL("label_bytes %llu, the streams' %llu", (unsigned long long)ls->label_bytes,
              (unsigned long long)labels);
     if (ls->est_bytes != labels + est_sum)
         FAIL("est_bytes %llu, the labels' and records' %llu", (unsigned long long)ls->est_bytes,
              (unsigned long long)(labels + est_sum));
-    if (ls->rec_bytes != footprint)
-        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)ls->rec_bytes,
+    if (ls->ns.rec_bytes != footprint)
+        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)ls->ns.rec_bytes,
              (unsigned long long)footprint);
     /* A limit Loki names is followed down to LOKI_PUSH_MIN and no further. */
     if (ls->max_push_bytes > ls->max_push_cfg ||
@@ -1816,57 +1675,40 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
     return true;
 }
 
-/* The batch is in queue order, so its first record is the oldest. */
-static bool loki_oldest(const sink *s, uint32_t *read_ms)
-{
-    const loki_sink *ls = (const loki_sink *)s;
-    if (ls->rec_count == 0)
-        return false;
-    *read_ms = ls->recs[0]->read_ms;
-    return true;
-}
-
 static const sink_vtable LOKI_VTABLE = {
     .type     = "loki",
     .tick     = loki_tick,
-    .put_down = loki_put_down,
+    .put_down = netsink_put_down,
     .destroy  = loki_destroy,
-    .quiet    = loki_quiet,
-    .flush    = loki_flush,
-    .retrying = loki_retrying,
-    .waits    = loki_waits,
-    .oldest   = loki_oldest,
+    .quiet    = netsink_quiet,
+    .flush    = netsink_flush,
+    .retrying = netsink_retrying,
+    .waits    = netsink_waits,
+    .oldest   = netsink_oldest,
     .adopt    = loki_adopt,
     .check    = loki_check,
 };
 
+static const netsink_kind LOKI_KIND = {
+    .request        = "push",
+    .items          = "record(s)",
+    .taken          = "delivered",
+    .backoff_max_ms = 30000,
+    .jitter         = true,
+};
+
 sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
 {
-    char     host[256], path[512];
-    bool     tls  = false;
-    uint16_t port = 0;
-
-    if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
-        log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
-                  sc->name, sc->url ? sc->url : "");
+    netsink_url u;
+    if (!netsink_parse_url(&u, sc->name, sc->url, "; expected http://host:port/path",
+                           "/loki/api/v1/push"))
         return nullptr;
-    }
-    /* A URL that names the host alone means the push path: posting to "/"
-     * is a 404 that this sink treats as permanent, on every batch. */
-    if (strcmp(path, "/") == 0) {
-        str_copy(path, sizeof(path), "/loki/api/v1/push");
-        log_info("sink %s: no path in the url; using %s", sc->name, path);
-    }
-    if (tls && !conn_tls_available()) {
-        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return nullptr;
-    }
 
     loki_sink *ls = calloc(1, sizeof(*ls));
     if (!ls)
         return nullptr;
+    netsink_init(&ls->ns, &LOKI_KIND, l, sc);
 
-    ls->loop       = l;
     ls->label_mask = sc->labels;
     /* Copied, like tenant below: they point into the YAML arena, which a
      * reload frees while the sink lives on. Capped at the array's size. */
@@ -1877,19 +1719,16 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
         ls->label_field_count++;
     }
     ls->structured_metadata = sc->structured_metadata;
-    ls->batch_entries       = sc->batch_entries;
-    ls->batch_bytes         = sc->batch_bytes;
-    ls->batch_timeout_ms    = sc->batch_timeout_ms;
     ls->max_push_bytes      = sc->max_push_bytes;
     ls->max_push_cfg        = sc->max_push_bytes;
     ls->memo_idx            = -1;
     /* batch_bytes still bounds what is held, but the push ceiling closes
      * batches first. */
-    if (ls->batch_bytes > ls->max_push_bytes)
+    if (sc->batch_bytes > ls->max_push_bytes)
         log_info("sink %s: batch_bytes is above max_push_bytes (%" PRIu64 "); batches close "
                  "at the push ceiling",
                  sc->name, ls->max_push_bytes);
-    str_copy(ls->path, sizeof(ls->path), path);
+    str_copy(ls->path, sizeof(ls->path), u.path);
     str_copy(ls->node, sizeof(ls->node), node ? node : "");
 
     /* The configuration limits these to SINK_STATIC_LABELS_TEXT bytes. If they
@@ -1926,39 +1765,23 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
             ls->tenant_field_len = strlen(ls->tenant_field);
         }
         ls->tenants      = calloc(LOKI_MAX_TENANTS, sizeof(*ls->tenants));
-        ls->part_scratch = calloc(sc->batch_entries, sizeof(*ls->recs));
+        ls->part_scratch = calloc(sc->batch_entries, sizeof(*ls->ns.recs));
         ls->part_mark    = calloc(sc->batch_entries, sizeof(*ls->part_mark));
         if (!ls->tenants || !ls->part_scratch || !ls->part_mark)
             goto fail;
     }
 
-    ls->recs = calloc(sc->batch_entries, sizeof(*ls->recs));
-    ls->next = calloc(sc->batch_entries, sizeof(*ls->next));
-    ls->est  = calloc(sc->batch_entries, sizeof(*ls->est));
-    ls->sidx = calloc(sc->batch_entries, sizeof(*ls->sidx));
-    ls->lcut = calloc(sc->batch_entries, sizeof(*ls->lcut));
-    ls->fcut = calloc(sc->batch_entries, sizeof(*ls->fcut));
-    if (!ls->recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut || !ls->fcut)
+    ls->ns.recs = calloc(sc->batch_entries, sizeof(*ls->ns.recs));
+    ls->next    = calloc(sc->batch_entries, sizeof(*ls->next));
+    ls->est     = calloc(sc->batch_entries, sizeof(*ls->est));
+    ls->sidx    = calloc(sc->batch_entries, sizeof(*ls->sidx));
+    ls->lcut    = calloc(sc->batch_entries, sizeof(*ls->lcut));
+    ls->fcut    = calloc(sc->batch_entries, sizeof(*ls->fcut));
+    if (!ls->ns.recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut || !ls->fcut)
         goto fail;
     ls->fit = 1024;
 
-    http_config hcfg = {
-        .host               = host,
-        .port               = port,
-        .tls                = tls,
-        .ca_file            = sc->ca_file,
-        .insecure           = sc->insecure,
-        .connect_timeout_ms = 10000,
-        .request_timeout_ms = (uint32_t)sc->timeout_ms,
-        .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-        .max_response_bytes = 64 * 1024,
-    };
-    ls->http = http_new(l, &hcfg);
-    if (!ls->http)
-        goto fail;
-
-    ls->timer = loop_timer_new(l, nullptr, nullptr);
-    if (!ls->timer)
+    if (!netsink_open(&ls->ns, sc, &u, 64 * 1024, nullptr, false))
         goto fail;
 
     ls->lift_nulls = sc->lift_nulls;
@@ -1969,7 +1792,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->m_batches = metrics_series(
         metrics_define("logagent_loki_pushes_total", METRIC_COUNTER,
                        "Push requests Loki accepted.", "sink"), ls->base.name);
-    ls->m_retries = metrics_series(
+    ls->ns.m_retries = metrics_series(
         metrics_define("logagent_loki_retries_total", METRIC_COUNTER,
                        "Push attempts that will be tried again.", "sink"), ls->base.name);
     ls->m_bytes = metrics_series(
@@ -1992,26 +1815,10 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                        "sink"),
         ls->base.name);
 
-    log_info("sink %s: pushing to %s%s", sc->name, sc->url, tls ? "" : " (plain HTTP)");
+    log_info("sink %s: pushing to %s%s", sc->name, sc->url, u.tls ? "" : " (plain HTTP)");
     return &ls->base;
 
 fail:
-    if (ls->timer)
-        loop_timer_cancel(l, ls->timer);
-    http_free(ls->http);
-    free(ls->recs);
-    free(ls->next);
-    free(ls->est);
-    free(ls->sidx);
-    free(ls->lcut);
-    free(ls->fcut);
-    free(ls->tenant);
-    free(ls->tenant_field);
-    free(ls->tenants);
-    free(ls->part_scratch);
-    free(ls->part_mark);
-    for (uint32_t i = 0; i < ls->label_field_count; i++)
-        free(ls->label_fields[i]);
-    free(ls);
+    loki_free(ls);
     return nullptr;
 }

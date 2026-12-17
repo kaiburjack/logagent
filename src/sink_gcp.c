@@ -32,9 +32,6 @@
 #define GCP_PATH     "/v2/entries:write"
 #define GCP_URL      "https://" GCP_HOST GCP_PATH
 
-static constexpr unsigned GCP_BACKOFF_BASE = 500u;
-static constexpr unsigned GCP_BACKOFF_MAX  = 60000u;
-static constexpr int GCP_COMPLAIN_EVERY    = 10;
 
 /* The gRPC method: the same API and entries, encoded as protobuf. */
 #define GCP_GRPC_METHOD "/google.logging.v2.LoggingServiceV2/WriteLogEntries"
@@ -124,12 +121,6 @@ static constexpr int GCP_TOKEN_WAIT_MS = 250;
 static constexpr unsigned LEAD_SLOTS  = 128;
 static constexpr unsigned LEAD_PROBES = 8;
 
-typedef enum {
-    GCP_IDLE = 0,
-    GCP_INFLIGHT,
-    GCP_BACKOFF,
-} gcp_state;
-
 /* REST (JSON) or gRPC (protobuf, as Google's own clients use). Only the wire
  * differs: what an entry says is decided once for both. */
 typedef enum {
@@ -146,12 +137,14 @@ typedef struct {
 } gcp_fit;
 
 typedef struct {
-    sink         base;
-    evloop      *loop;
+    /* The sink and its network core share the same start. The transport,
+     * ns.http or ns.grpc, is chosen at construction and never changes,
+     * because a reload refuses to change `transport`. */
+    union {
+        sink    base;
+        netsink ns;
+    };
     gcp_transport transport;
-    /* Exactly one is set; a reload cannot change `transport`. */
-    http_client *http;
-    grpc_client *grpc;
     gcemeta     *meta;
     bool         own_meta;
 
@@ -163,14 +156,7 @@ typedef struct {
     char *cfg_cluster;
     char *cfg_location;
 
-    uint32_t batch_entries;
-    uint64_t batch_bytes;
-    uint64_t batch_timeout_ms;
-
-    gcp_state state;
-
-    record **recs;
-    uint32_t rec_count; /* records held in recs[]: encoded prefix + carry */
+    /* ns.recs holds the encoded records first, then the carry. */
     uint32_t enc_count; /* how many of them the current body encodes */
     /* What the last entry encoded left out of its labels (fields_cut). */
     uint32_t entry_cuts;
@@ -181,19 +167,10 @@ typedef struct {
      * the next request (else 0): see too_large(). */
     sink_ceiling ceiling;
     uint32_t     enc_limit;
-    uint64_t rec_bytes;
-    uint64_t first_added_ms;
-    bool     flush_now;
 
     buf        body; /* the encoded request; borrowed by the transport in flight */
     buf_recent sent; /* body's length in the last requests */
     char       auth[2304];
-
-    uint32_t    attempt;
-    uint64_t    sent_at;
-    uint64_t    next_try_ms;
-    uint64_t    batch_started_ms;
-    loop_timer *timer;
 
     bool     waiting_for_token; /* so the wait is logged once, not every tick */
     uint64_t token_serial;      /* which token the batch in flight was signed with */
@@ -246,7 +223,6 @@ typedef struct {
     uint32_t label_field_count;
 
     metric *m_writes;
-    metric *m_retries;
     metric *m_bytes;
     /* parse.json.lift_nulls. Only then is a lifted "null" a null the line
      * stated; otherwise it is a string, and sending a null would invent one. */
@@ -1705,8 +1681,8 @@ static const record *pick_lead(gcp_sink *gs)
     uint32_t         run              = 0;
     uint32_t         on_stderr        = 0;
 
-    for (uint32_t i = 0; i < gs->rec_count; i++) {
-        const record *r = gs->recs[i];
+    for (uint32_t i = 0; i < gs->ns.rec_count; i++) {
+        const record *r = gs->ns.recs[i];
         on_stderr += r->stream == LOG_STREAM_STDERR;
         if (head && r->src == head->src) {
             run++;
@@ -1721,7 +1697,7 @@ static const record *pick_lead(gcp_sink *gs)
         lead_count(slot, head, run, &best);
 
     gs->lead_src    = best ? best->first->src : nullptr;
-    gs->lead_stderr = on_stderr > gs->rec_count - on_stderr;
+    gs->lead_stderr = on_stderr > gs->ns.rec_count - on_stderr;
     return best ? best->first : nullptr;
 }
 
@@ -1761,10 +1737,10 @@ static bool encode_said_once(gcp_sink *gs, const record *lead)
  * caller's batch_release frees exactly those. */
 static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
 {
-    for (uint32_t j = from; j < gs->rec_count; j++)
-        gs->recs[written++] = gs->recs[j];
-    gs->rec_count = written;
-    gs->enc_count = 0;
+    for (uint32_t j = from; j < gs->ns.rec_count; j++)
+        gs->ns.recs[written++] = gs->ns.recs[j];
+    gs->ns.rec_count = written;
+    gs->enc_count    = 0;
     return false;
 }
 
@@ -1874,8 +1850,8 @@ static bool encode_batch(gcp_sink *gs)
         return false;
 
     uint32_t written    = 0;
-    uint32_t carry_from = gs->rec_count;
-    for (uint32_t i = 0; i < gs->rec_count; i++) {
+    uint32_t carry_from = gs->ns.rec_count;
+    for (uint32_t i = 0; i < gs->ns.rec_count; i++) {
         size_t before = gs->body.len;
 
         /* Room is judged on the *encoded* body. What does not fit leads the
@@ -1887,7 +1863,7 @@ static bool encode_batch(gcp_sink *gs)
             break;
         }
 
-        if (encode_one(gs, gs->recs[i], written == 0) != 0)
+        if (encode_one(gs, gs->ns.recs[i], written == 0) != 0)
             return encode_gave_up(gs, written, i);
 
         /* Fit or drop an oversized entry here, where it can be named, rather
@@ -1895,35 +1871,35 @@ static bool encode_batch(gcp_sink *gs)
         size_t entry_len = gs->body.len - before + gs->unsaid;
         int    fits      = entry_len <= GCP_MAX_ENTRY
                                ? 1
-                               : fit_entry(gs, gs->recs[i], before, written == 0, &entry_len);
+                               : fit_entry(gs, gs->ns.recs[i], before, written == 0, &entry_len);
         if (fits < 0)
             return encode_gave_up(gs, written, i);
         if (!fits) {
             log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
                      gs->base.name, entry_len,
-                     or_empty(gs->recs[i]->src->pod.namespace_),
-                     or_empty(gs->recs[i]->src->pod.pod),
-                     or_empty(gs->recs[i]->src->pod.container), GCP_MAX_ENTRY);
+                     or_empty(gs->ns.recs[i]->src->pod.namespace_),
+                     or_empty(gs->ns.recs[i]->src->pod.pod),
+                     or_empty(gs->ns.recs[i]->src->pod.container), GCP_MAX_ENTRY);
             sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, 1);
             gs->body.len = before;
             /* Released here: left in the batch, a 2xx would count it as sent,
              * and its slot would hold the checkpoint for ever. */
-            record_release(gs->recs[i]);
+            record_release(gs->ns.recs[i]);
             continue;
         }
         gs->fcut[written] = gs->entry_cuts < UINT8_MAX ? (uint8_t)gs->entry_cuts : UINT8_MAX;
         /* Compact in place; enc_count is what a response settles. */
-        gs->recs[written++] = gs->recs[i];
+        gs->ns.recs[written++] = gs->ns.recs[i];
     }
     uint32_t held = written;
-    for (uint32_t j = carry_from; j < gs->rec_count; j++)
-        gs->recs[held++] = gs->recs[j];
-    gs->enc_count = written;
-    gs->rec_count = held;
+    for (uint32_t j = carry_from; j < gs->ns.rec_count; j++)
+        gs->ns.recs[held++] = gs->ns.recs[j];
+    gs->enc_count    = written;
+    gs->ns.rec_count = held;
     /* rec_bytes describes what is held, encoded and carried alike. */
-    gs->rec_bytes = 0;
+    gs->ns.rec_bytes = 0;
     for (uint32_t j = 0; j < held; j++)
-        gs->rec_bytes += record_footprint(gs->recs[j]);
+        gs->ns.rec_bytes += record_footprint(gs->ns.recs[j]);
 
     if (is_grpc(gs))
         return true; /* nothing to close: the entries are top-level fields */
@@ -1932,19 +1908,14 @@ static bool encode_batch(gcp_sink *gs)
 
 /* ------------------------------------------------------------- sending -- */
 
-static void arm_timer(gcp_sink *gs, uint64_t delay_ms)
-{
-    loop_timer_set(gs->loop, gs->timer, delay_ms);
-}
-
 static void batch_release(gcp_sink *gs)
 {
-    for (uint32_t i = 0; i < gs->rec_count; i++)
-        record_release(gs->recs[i]);
-    gs->rec_count = 0;
-    gs->enc_count = 0;
-    gs->enc_limit = 0;
-    gs->rec_bytes = 0;
+    for (uint32_t i = 0; i < gs->ns.rec_count; i++)
+        record_release(gs->ns.recs[i]);
+    gs->ns.rec_count = 0;
+    gs->enc_count    = 0;
+    gs->enc_limit    = 0;
+    gs->ns.rec_bytes = 0;
     buf_reset(&gs->body);
 }
 
@@ -1954,16 +1925,16 @@ static void batch_settled(gcp_sink *gs)
 {
     for (uint32_t i = 0; i < gs->enc_count; i++) {
         metric_add(gs->base.m.fields_cut, gs->fcut[i]);
-        record_release(gs->recs[i]);
+        record_release(gs->ns.recs[i]);
     }
-    uint32_t carry = gs->rec_count - gs->enc_count;
-    memmove(gs->recs, gs->recs + gs->enc_count, carry * sizeof(*gs->recs));
-    gs->rec_count = carry;
-    gs->enc_count = 0;
-    gs->enc_limit = 0;
-    gs->rec_bytes = 0;
+    uint32_t carry = gs->ns.rec_count - gs->enc_count;
+    memmove(gs->ns.recs, gs->ns.recs + gs->enc_count, carry * sizeof(*gs->ns.recs));
+    gs->ns.rec_count = carry;
+    gs->enc_count    = 0;
+    gs->enc_limit    = 0;
+    gs->ns.rec_bytes = 0;
     for (uint32_t i = 0; i < carry; i++)
-        gs->rec_bytes += record_footprint(gs->recs[i]);
+        gs->ns.rec_bytes += record_footprint(gs->ns.recs[i]);
     /* Keep room for recent requests and return the rest, so a backlog's large
      * batch does not pin its capacity (see buf_recent). */
     size_t keep = 2 * buf_recent_most(&gs->sent, gs->body.len);
@@ -1979,13 +1950,10 @@ static void send_batch(gcp_sink *gs, const char *token)
 {
     gs->token_serial = gcemeta_token_serial(gs->meta);
 
-    gs->state     = GCP_INFLIGHT;
-    gs->sent_at   = sink_attempt_started(&gs->base);
-    gs->flush_now = false;
+    netsink_sending(&gs->ns);
+    gs->ns.flush_now = false;
     log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
               gs->body.len);
-    /* Keep waking: the transport's tick enforces the deadline. */
-    arm_timer(gs, 1000);
 
     /* A token cut short would be refused, refetched and cut again, and the
      * log would blame a good credential. The gRPC transport's header buffer
@@ -2011,15 +1979,7 @@ static void send_batch(gcp_sink *gs, const char *token)
     }
 
     if (is_grpc(gs)) {
-        if (!grpc_call(gs->grpc, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done,
-                       gs)) {
-            log_warn("sink %s: could not start the write", gs->base.name);
-            sink_attempt_unsent(&gs->base);
-            grpc_response failed = { .ok      = false,
-                                     .error   = "the call could not be started",
-                                     .failure = NET_FAIL_LOCAL };
-            grpc_done(gs, &failed);
-        }
+        netsink_call(&gs->ns, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done);
         return;
     }
 
@@ -2027,46 +1987,7 @@ static void send_batch(gcp_sink *gs, const char *token)
         { "Content-Type", "application/json; charset=utf-8" },
         { "Authorization", gs->auth },
     };
-
-    if (!http_request(gs->http, "POST", gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done,
-                      gs)) {
-        log_warn("sink %s: could not start the write", gs->base.name);
-        sink_attempt_unsent(&gs->base);
-        http_response failed = { .ok      = false,
-                                 .error   = "the request could not be started",
-                                 .failure = NET_FAIL_LOCAL };
-        gcp_done(gs, &failed);
-    }
-}
-
-/* `why` goes in the log, so an outage is more than a rising counter. Logged
- * on the first attempt and every tenth, as in the other sinks. */
-static void schedule_retry(gcp_sink *gs, uint64_t now_ms, uint64_t retry_after_ms,
-                           const char *why)
-{
-    gs->attempt++;
-    metric_inc(gs->m_retries);
-
-    uint64_t delay = retry_after_ms;
-    if (delay == 0) {
-        unsigned shift = gs->attempt - 1 > 6 ? 6 : gs->attempt - 1;
-        delay          = (uint64_t)GCP_BACKOFF_BASE << shift;
-        if (delay > GCP_BACKOFF_MAX)
-            delay = GCP_BACKOFF_MAX;
-    }
-
-    gs->state       = GCP_BACKOFF;
-    gs->next_try_ms = now_ms + delay;
-    arm_timer(gs, delay);
-
-    if (gs->attempt == 1 || gs->attempt % GCP_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u entr(ies) failed (%s), retrying in %" PRIu64
-                 "ms (stuck for %" PRIu64 "s)",
-                 gs->base.name, gs->attempt, gs->enc_count, why, delay,
-                 (now_ms - gs->batch_started_ms) / 1000);
-    else
-        log_debug("sink %s: attempt %u for %u entr(ies) failed (%s), retrying in %" PRIu64 "ms",
-                  gs->base.name, gs->attempt, gs->enc_count, why, delay);
+    netsink_post(&gs->ns, gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done);
 }
 
 /* Cloud Logging's errors are JSON naming what it objected to. */
@@ -2146,10 +2067,10 @@ static void too_large(gcp_sink *gs, uint64_t now, const char *why)
         /* Logged like a refusal, at most once a minute: behind a proxy that
          * refuses everything, this is every entry. */
         char who[SOURCE_DESCRIBE_MAX];
-        sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+        sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
                      "sink %s: an entry from %s was refused as too large on its own (%s); it "
                      "is dropped",
-                     gs->base.name, source_describe(gs->recs[0]->src, who, sizeof who), why);
+                     gs->base.name, source_describe(gs->ns.recs[0]->src, who, sizeof who), why);
         sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, gs->enc_count);
         batch_settled(gs);
     } else {
@@ -2163,9 +2084,8 @@ static void too_large(gcp_sink *gs, uint64_t now, const char *why)
         gs->enc_count = 0;
         buf_reset(&gs->body);
     }
-    gs->state   = GCP_IDLE;
-    gs->attempt = 0;
-    arm_timer(gs, 1);
+    netsink_idle(&gs->ns);
+    netsink_arm(&gs->ns, 1);
 }
 
 static void gcp_done(void *ud, const http_response *r)
@@ -2205,16 +2125,13 @@ static void gcp_done(void *ud, const http_response *r)
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
                   gs->base.name, gs->enc_count - refused, r->status,
-                  (unsigned long long)(now - gs->sent_at));
+                  (unsigned long long)(now - gs->ns.sent_at));
 
-        if (gs->attempt)
-            log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
-                     gs->base.name, gs->attempt, gs->enc_count - refused);
+        netsink_recovered(&gs->ns, gs->enc_count - refused);
 
         sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
         batch_settled(gs);
-        gs->state   = GCP_IDLE;
-        gs->attempt = 0;
+        netsink_idle(&gs->ns);
         return;
     }
 
@@ -2241,8 +2158,7 @@ static void gcp_done(void *ud, const http_response *r)
             metric_add(gs->m_bytes, gs->body.len);
             sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
             batch_settled(gs);
-            gs->state   = GCP_IDLE;
-            gs->attempt = 0;
+            netsink_idle(&gs->ns);
             return;
         }
     }
@@ -2258,7 +2174,7 @@ static void gcp_done(void *ud, const http_response *r)
     if (r->ok && (r->status == 401 || r->status == 403)) {
         /* Once per batch, at warn: the hint names the missing role, and a
          * retry loop logged only at debug looks like a hang. */
-        if (gs->attempt == 0)
+        if (gs->ns.attempt == 0)
             log_warn("sink %s: Cloud Logging refused the credential with HTTP %d%s; fetching "
                      "a fresh token and retrying",
                      gs->base.name, r->status, rejection_hint(gs, r));
@@ -2273,25 +2189,24 @@ static void gcp_done(void *ud, const http_response *r)
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         if (unread)
-            sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+            sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
                          "sink %s: Cloud Logging rejected entr(ies) of a batch of %u with %s; all "
                          "%u are counted as refused",
                          gs->base.name, gs->enc_count, why, gs->enc_count);
         else
-            sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+            sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
                          "sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
                          gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
                          r->body);
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
-        gs->state   = GCP_IDLE;
-        gs->attempt = 0;
+        netsink_idle(&gs->ns);
         return;
     }
 
     /* A 3xx lands here too: it is about the url, not the batch, and the
      * reason names where the server pointed. */
-    schedule_retry(gs, now, r->retry_after_ms, why);
+    netsink_retry(&gs->ns, now, r->retry_after_ms, why, gs->enc_count);
 }
 
 /* ----------------------------------------------------------------- tick -- */
@@ -2388,15 +2303,12 @@ static void grpc_done(void *ud, const grpc_response *r)
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) after %llums", gs->base.name,
-                  gs->enc_count, (unsigned long long)(now - gs->sent_at));
-        if (gs->attempt)
-            log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
-                     gs->base.name, gs->attempt, gs->enc_count);
+                  gs->enc_count, (unsigned long long)(now - gs->ns.sent_at));
+        netsink_recovered(&gs->ns, gs->enc_count);
 
         sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
         batch_settled(gs);
-        gs->state   = GCP_IDLE;
-        gs->attempt = 0;
+        netsink_idle(&gs->ns);
         return;
     }
 
@@ -2419,8 +2331,7 @@ static void grpc_done(void *ud, const grpc_response *r)
             metric_add(gs->m_bytes, gs->body.len);
             sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
             batch_settled(gs);
-            gs->state   = GCP_IDLE;
-            gs->attempt = 0;
+            netsink_idle(&gs->ns);
             return;
         }
     }
@@ -2440,7 +2351,7 @@ static void grpc_done(void *ud, const grpc_response *r)
     bool permanent = r->ok && !grpc_code_retryable(r->code);
 
     if (permanent) {
-        sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+        sink_refused(&gs->base, loop_now_ms(gs->ns.loop), gs->enc_count,
                      "sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s", gs->base.name,
                      gs->enc_count, grpc_code_name(r->code), r->message,
                      grpc_rejection_hint(r->code),
@@ -2449,13 +2360,13 @@ static void grpc_done(void *ud, const grpc_response *r)
                                      : "");
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
-        gs->state   = GCP_IDLE;
-        gs->attempt = 0;
+        netsink_idle(&gs->ns);
         return;
     }
 
     char reason[384];
-    schedule_retry(gs, now, r->retry_after_ms, grpc_response_reason(r, reason, sizeof(reason)));
+    netsink_retry(&gs->ns, now, r->retry_after_ms,
+                  grpc_response_reason(r, reason, sizeof(reason)), gs->enc_count);
 }
 
 /* A batch only a token can send: logged once; gcp_waits() reports it. */
@@ -2465,7 +2376,7 @@ static void hold_for_token(gcp_sink *gs)
         return;
     const char *why = gcemeta_error(gs->meta);
     log_warn("sink %s: holding %u record(s) until there is an access token%s%s", gs->base.name,
-             gs->rec_count, why ? ": " : "", why ? why : "");
+             gs->ns.rec_count, why ? ": " : "", why ? why : "");
     gs->waiting_for_token = true;
 }
 
@@ -2484,22 +2395,17 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
 
     if (gs->own_meta)
         want_wake(&wake, gcemeta_tick(gs->meta, now_ms));
-    if (is_grpc(gs))
-        want_wake(&wake, grpc_tick(gs->grpc, now_ms));
-    else
-        http_tick(gs->http, now_ms);
-
-    if (gs->state == GCP_INFLIGHT) {
-        /* Keep waking: the transport's tick enforces the deadline. */
-        arm_timer(gs, 1000);
+    want_wake(&wake, netsink_tick_transport(&gs->ns, now_ms));
+    if (gs->ns.state == NETSINK_INFLIGHT) {
+        netsink_arm(&gs->ns, 1000); /* see netsink_sending */
         return false;
     }
 
     const char *token = gcemeta_token(gs->meta);
 
-    if (gs->state == GCP_BACKOFF) {
-        if (now_ms < gs->next_try_ms) {
-            want_wake(&wake, gs->next_try_ms - now_ms);
+    if (gs->ns.state == NETSINK_BACKOFF) {
+        if (now_ms < gs->ns.next_try_ms) {
+            want_wake(&wake, gs->ns.next_try_ms - now_ms);
         } else if (!token) {
             /* Backoff over, no token: now waiting for the token. */
             hold_for_token(gs);
@@ -2509,24 +2415,15 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
             send_batch(gs, token);
             return false;
         }
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
 
-    while (gs->rec_count < gs->batch_entries && gs->rec_bytes < gs->batch_bytes) {
-        record *r = rqueue_peek(&s->q);
-        if (!r)
-            break;
-        if (gs->rec_count == 0)
-            gs->first_added_ms = now_ms;
-        gs->recs[gs->rec_count++] = rqueue_pop(&s->q);
-        gs->rec_bytes += record_footprint(r);
-    }
-
-    if (gs->rec_count == 0) {
-        /* The requested flush is done. Cleared here, not per batch, so a
-         * shutdown needing several batches does not wait out batch_timeout. */
-        gs->flush_now = false;
+    netsink_take(&gs->ns, now_ms);
+    if (gs->ns.rec_count == 0) {
+        /* Like netsink_rested, but the rest time is only one of several
+         * deadlines this tick sets the timer for. */
+        gs->ns.flush_now = false;
         if (gs->body.cap) {
             uint64_t left = sink_rest_left(s, now_ms);
             if (left) {
@@ -2537,42 +2434,36 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
                 buf_free(&gs->body);
             }
         }
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
-    sink_stirred(s);
-
     /* A batch cut anew after a refusal for size was due already. */
-    bool full = gs->rec_count >= gs->batch_entries || gs->rec_bytes >= gs->batch_bytes ||
-                gs->flush_now || gs->enc_limit;
-    if (!full && now_ms - gs->first_added_ms < gs->batch_timeout_ms) {
-        want_wake(&wake, gs->batch_timeout_ms - (now_ms - gs->first_added_ms));
-        arm_timer(gs, wake);
+    if (!netsink_due(&gs->ns, now_ms, gs->enc_limit != 0, wake))
         return false;
-    }
 
     /* Everything below needs credentials. Holding the batch turns a down
      * metadata server into backpressure instead of data loss. */
     if (!token || !project_of(gs)) {
         hold_for_token(gs);
         want_wake(&wake, GCP_TOKEN_WAIT_MS);
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
     token_arrived(gs);
 
     if (!encode_batch(gs)) {
-        log_error("sink %s: could not encode %u record(s); dropping them", s->name, gs->rec_count);
+        log_error("sink %s: could not encode %u record(s); dropping them", s->name,
+                  gs->ns.rec_count);
         sink_failed(s, SINK_ERR_LOCAL);
-        sink_dropped(s, SINK_DROP_UNENCODABLE, gs->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, gs->ns.rec_count);
         batch_release(gs);
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
     if (gs->enc_count == 0) {
         /* Every entry was dropped for size; there is nothing to write. */
         buf_reset(&gs->body);
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
     if (gs->body.len > GCP_MAX_REQUEST) {
@@ -2584,36 +2475,24 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         sink_dropped(s, SINK_DROP_TOO_LARGE, gs->enc_count);
         memset(gs->fcut, 0, gs->enc_count); /* never sent: nothing went cut */
         batch_settled(gs);
-        arm_timer(gs, wake);
+        netsink_arm(&gs->ns, wake);
         return false;
     }
 
-    gs->attempt          = 0;
-    gs->batch_started_ms = now_ms;
+    netsink_begin(&gs->ns, now_ms);
     send_batch(gs, token);
     return false;
 }
 
 /* ------------------------------------------------------------ lifecycle -- */
 
-static void gcp_put_down(sink *s)
+/* Frees the sink and everything it holds. Also used on a constructor's
+ * failure path, where some parts are not made yet. */
+static void gcp_free(gcp_sink *gs)
 {
-    gcp_sink *gs = (gcp_sink *)s;
-    sink_put_down(s, gs->recs, gs->rec_count, "in flight");
-    gs->rec_count = 0;
-}
-
-static void gcp_destroy(sink *s)
-{
-    gcp_sink *gs = (gcp_sink *)s;
-
-    if (gs->timer)
-        loop_timer_cancel(gs->loop, gs->timer);
-    http_free(gs->http);
-    grpc_free(gs->grpc);
+    netsink_free(&gs->ns);
     if (gs->own_meta)
         gcemeta_free(gs->meta);
-    free(gs->recs);
     free(gs->fcut);
     free(gs->cfg_project);
     free(gs->cfg_cluster);
@@ -2629,35 +2508,31 @@ static void gcp_destroy(sink *s)
     free(gs);
 }
 
-static void gcp_flush(sink *s)
+static void gcp_destroy(sink *s)
 {
-    ((gcp_sink *)s)->flush_now = true;
+    gcp_free((gcp_sink *)s);
 }
 
 static bool gcp_quiet(const sink *s)
 {
     const gcp_sink *gs = (const gcp_sink *)s;
-    return gs->rec_count == 0 && rqueue_empty(&s->q);
+    return gs->ns.rec_count == 0 && rqueue_empty(&s->q);
 }
 
 /* A batch held for want of a token is not being taken, like a refused one. */
 static bool gcp_retrying(const sink *s)
 {
     const gcp_sink *gs = (const gcp_sink *)s;
-    return gs->rec_count > 0 && (gs->attempt > 0 || gs->waiting_for_token);
+    return netsink_retrying(s) || (gs->ns.rec_count > 0 && gs->waiting_for_token);
 }
 
 /* A failed batch with no token to retry with waits for the token. */
 static unsigned gcp_waits(const sink *s)
 {
     const gcp_sink *gs = (const gcp_sink *)s;
-    if (gs->rec_count == 0)
-        return SINK_WAIT_NOTHING;
-    if (gs->waiting_for_token)
+    if (gs->ns.rec_count > 0 && gs->waiting_for_token)
         return SINK_WAIT_TOKEN;
-    if (gs->attempt > 0)
-        return sink_wait_failed(s);
-    return gs->state == GCP_INFLIGHT ? SINK_WAIT_REQUEST : SINK_WAIT_BATCH;
+    return netsink_waits(s);
 }
 
 /* A lane shares the first's metadata client (its own would stall the first
@@ -2673,73 +2548,60 @@ static void gcp_adopt(sink *s, sink *first)
     gs->ceiling  = ((gcp_sink *)first)->ceiling;
 }
 
-/* The batch is in queue order: its first record is the oldest. */
-static bool gcp_oldest(const sink *s, uint32_t *read_ms)
-{
-    const gcp_sink *gs = (const gcp_sink *)s;
-    if (gs->rec_count == 0)
-        return false;
-    *read_ms = gs->recs[0]->read_ms;
-    return true;
-}
-
 static const sink_vtable GCP_VTABLE = {
     .type     = "cloud_logging",
     .tick     = gcp_tick,
-    .put_down = gcp_put_down,
+    .put_down = netsink_put_down,
     .destroy  = gcp_destroy,
     .quiet    = gcp_quiet,
-    .flush    = gcp_flush,
+    .flush    = netsink_flush,
     .retrying = gcp_retrying,
     .waits    = gcp_waits,
-    .oldest   = gcp_oldest,
+    .oldest   = netsink_oldest,
     .adopt    = gcp_adopt,
+};
+
+static const netsink_kind GCP_KIND = {
+    .request        = "write",
+    .items          = "entr(ies)",
+    .taken          = "written",
+    .h2             = "HTTP/2",
+    /* No jitter, so every node waits the same time. */
+    .backoff_max_ms = 60000,
+    .jitter         = false,
 };
 
 sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
 {
-    char     host[256], path[512];
-    bool     tls  = true;
-    uint16_t port = 443;
-
     /* `url` exists so tests can point the sink at a stub. */
     const char *url = sc->url && *sc->url ? sc->url : GCP_URL;
-    if (!http_parse_url(url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
-        log_error("sink %s: \"%s\" is not a usable url", sc->name, url);
+    netsink_url u;
+    if (!netsink_parse_url(&u, sc->name, url, "", nullptr))
         return nullptr;
-    }
-    if (tls && !conn_tls_available()) {
-        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, url);
-        return nullptr;
-    }
 
     gcp_sink *gs = calloc(1, sizeof(*gs));
     if (!gs)
         return nullptr;
     arena_init(&gs->scratch, 1024);
+    netsink_init(&gs->ns, &GCP_KIND, l, sc);
 
-
-    gs->loop             = l;
-    gs->transport        = sc->grpc ? GCP_TRANSPORT_GRPC : GCP_TRANSPORT_REST;
+    gs->transport = sc->grpc ? GCP_TRANSPORT_GRPC : GCP_TRANSPORT_REST;
     /* Both limits are clamped by testing the input, not the result: a ternary
      * makes cppcheck flag the comparison as always true. */
-    gs->batch_entries    = sc->batch_entries;
-    if (gs->batch_entries > GCP_MAX_ENTRIES) {
-        gs->batch_entries = GCP_MAX_ENTRIES;
+    if (gs->ns.batch_entries > GCP_MAX_ENTRIES) {
+        gs->ns.batch_entries = GCP_MAX_ENTRIES;
         log_info("sink %s: batch_entries lowered to the Cloud Logging limit of %u",
                  sc->name, (unsigned)GCP_MAX_ENTRIES);
     }
     /* The API refuses a request over GCP_MAX_REQUEST, so a larger batch_bytes
      * could only fail; half leaves room for the JSON framing. */
-    gs->batch_bytes      = sc->batch_bytes;
-    if (gs->batch_bytes > GCP_MAX_REQUEST / 2) {
-        gs->batch_bytes = GCP_MAX_REQUEST / 2;
+    if (gs->ns.batch_bytes > GCP_MAX_REQUEST / 2) {
+        gs->ns.batch_bytes = GCP_MAX_REQUEST / 2;
         log_info("sink %s: batch_bytes lowered to %u, half the Cloud Logging request limit",
                  sc->name, (unsigned)(GCP_MAX_REQUEST / 2));
     }
-    gs->batch_timeout_ms = sc->batch_timeout_ms;
     sink_ceiling_init(&gs->ceiling, GCP_SOFT_CEILING);
-    str_copy(gs->path, sizeof(gs->path), path);
+    str_copy(gs->path, sizeof(gs->path), u.path);
     str_copy(gs->node, sizeof(gs->node), node ? node : "");
 
     if ((sc->project && !(gs->cfg_project = strdup(sc->project))) ||
@@ -2755,56 +2617,21 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         gs->label_field_count++;
     }
 
-    gs->recs = calloc(gs->batch_entries, sizeof(*gs->recs));
-    gs->fcut = calloc(gs->batch_entries, sizeof(*gs->fcut));
-    if (!gs->recs || !gs->fcut)
+    gs->ns.recs = calloc(gs->ns.batch_entries, sizeof(*gs->ns.recs));
+    gs->fcut    = calloc(gs->ns.batch_entries, sizeof(*gs->fcut));
+    if (!gs->ns.recs || !gs->fcut)
         goto fail;
 
-    if (is_grpc(gs)) {
-        const grpc_config gcfg = {
-            .host               = host,
-            .port               = port,
-            .tls                = tls,
-            .ca_file            = sc->ca_file,
-            .ca_pem             = sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM,
-            .insecure           = sc->insecure,
-            .connect_timeout_ms = 10000,
-            .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-            .max_response_bytes = GCP_MAX_RESPONSE,
-        };
-        gs->grpc = grpc_new(l, &gcfg);
-        if (!gs->grpc) {
-            log_error("sink %s: this build cannot speak HTTP/2", sc->name);
-            goto fail;
-        }
-    } else {
-        http_config hcfg = {
-            .host               = host,
-            .port               = port,
-            .tls                = tls,
-            .ca_file            = sc->ca_file,
-            /* Compiled-in anchors: a FROM scratch image has no /etc/ssl. */
-            .ca_pem             = sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM,
-            .insecure           = sc->insecure,
-            .connect_timeout_ms = 10000,
-            .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
-            .max_response_bytes = GCP_MAX_RESPONSE,
-        };
-        gs->http = http_new(l, &hcfg);
-        if (!gs->http)
-            goto fail;
-    }
+    /* Without ca_file, the sink uses the CA certificates compiled into the
+     * binary, because a FROM scratch image has no /etc/ssl. */
+    if (!netsink_open(&gs->ns, sc, &u, GCP_MAX_RESPONSE,
+                      sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM, is_grpc(gs)))
+        goto fail;
 
     gs->meta = gcemeta_new(l, sc->metadata_endpoint);
     if (!gs->meta)
         goto fail;
     gs->own_meta = true;
-
-    gs->timer = loop_timer_new(l, nullptr, nullptr);
-    if (!gs->timer)
-        goto fail;
 
     if (!sink_init(&gs->base, sc->name, &GCP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
@@ -2814,7 +2641,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         metrics_define("logagent_gcp_writes_total", METRIC_COUNTER,
                        "entries:write requests Cloud Logging accepted.", "sink"),
         gs->base.name);
-    gs->m_retries = metrics_series(
+    gs->ns.m_retries = metrics_series(
         metrics_define("logagent_gcp_retries_total", METRIC_COUNTER,
                        "Write attempts that will be tried again.", "sink"),
         gs->base.name);
@@ -2829,23 +2656,10 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
                        "sink"),
         gs->base.name);
 
-    log_info("sink %s: writing to %s%s", sc->name, url, tls ? "" : " (plain HTTP)");
+    log_info("sink %s: writing to %s%s", sc->name, url, u.tls ? "" : " (plain HTTP)");
     return &gs->base;
 
 fail:
-    if (gs->timer)
-        loop_timer_cancel(l, gs->timer);
-    if (gs->own_meta)
-        gcemeta_free(gs->meta);
-    http_free(gs->http);
-    grpc_free(gs->grpc);
-    free(gs->recs);
-    free(gs->fcut);
-    free(gs->cfg_project);
-    free(gs->cfg_cluster);
-    free(gs->cfg_location);
-    for (uint32_t i = 0; i < gs->label_field_count; i++)
-        free(gs->label_fields[i]);
-    free(gs);
+    gcp_free(gs);
     return nullptr;
 }
