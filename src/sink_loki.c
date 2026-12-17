@@ -522,7 +522,8 @@ static void batch_settle(loki_sink *ls, uint32_t n)
 
 static uint64_t entry_estimate(const loki_sink *ls, const record *r)
 {
-    uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
+    uint64_t est = sizeof(*r) + r->msg_len + LOKI_ENTRY_OVERHEAD;
+    est += record_field_data_bytes(r) + (uint64_t)r->field_count * LOKI_PAIR_FRAMING;
     if (ls->structured_metadata)
         est += r->src->fields_len + (uint64_t)r->src->field_count * LOKI_PAIR_FRAMING;
     return est;
@@ -706,7 +707,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
 
     size_t at_least = head;
     if (ls->structured_metadata) {
-        at_least += r->blob_len - 2u * r->field_count;
+        at_least += record_field_data_bytes(r) + 6u * r->field_count;
         if (sink_memo_holds(&ls->id, r))
             at_least += ls->id_memo.len;
         if (r->severity != LOG_SEV_UNKNOWN)

@@ -65,12 +65,13 @@ typedef struct {
     log_stream   stream;
     log_severity severity;
     uint16_t   field_count;
-    bool       truncated;
-    bool       reassembled;
-    bool       joined;
-    bool       msg_parsed;
-    bool       lift_incomplete;
-    bool       keys_plain;
+    uint8_t    field_width;
+    bool       truncated : 1;
+    bool       reassembled : 1;
+    bool       joined : 1;
+    bool       msg_parsed : 1;
+    bool       lift_incomplete : 1;
+    bool       keys_plain : 1;
     char       msg[];
 } record;
 
@@ -112,7 +113,13 @@ void record_abandon(record *r);
 typedef struct {
     const char *p;
     const char *end;
+    uint8_t     width;
 } record_field_iter;
+
+static inline size_t record_field_data_bytes(const record *r)
+{
+    return r->blob_len - 2u * r->field_width * r->field_count;
+}
 
 void record_fields_begin(const record *r, record_field_iter *it);
 bool record_field_next(record_field_iter *it, log_field *out);

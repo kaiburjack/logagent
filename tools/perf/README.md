@@ -93,6 +93,12 @@ compare them only with each other.
 
 ## drills/ -- the shapes production has (builder)
 
+- `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
+  65,536 records behind a local Loki listener that never replies. It prints
+  live record bytes and process RSS in KiB for plain text and two JSON
+  shapes. Both binaries run in turn for three rounds per shape. Compare
+  builds with the same allocator. Allocator size classes can hide a saving
+  in record bytes or turn it into a larger drop in RSS.
 - `gkemem.sh` -- 110 containers' backlogs over TLS to Cloud Logging: peak and
   resting RSS. `scrapecost.sh` -- what one /metrics scrape costs at rest.
 - `mixdrill.sh`, `tlssuite/run.sh` (every TLS suite against OpenSSL),

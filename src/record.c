@@ -160,8 +160,6 @@ bool record_cache_use(bool on)
     return true;
 }
 
-static constexpr size_t FIELD_HEADER = 2 * sizeof(uint32_t);
-
 size_t record_footprint(const record *r)
 {
     return sizeof(*r) + r->msg_len + r->blob_len;
@@ -169,9 +167,15 @@ size_t record_footprint(const record *r)
 
 record *record_new(const record_spec *spec)
 {
-    size_t blob = 0;
-    for (uint32_t i = 0; i < spec->field_count; i++)
-        blob += FIELD_HEADER + spec->fields[i].key_len + spec->fields[i].val_len;
+    size_t   blob = 0;
+    uint32_t lengths = 0;
+    for (uint32_t i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        lengths |= f->key_len | f->val_len;
+        blob += (size_t)f->key_len + f->val_len;
+    }
+    uint8_t width = lengths <= UINT8_MAX ? 1 : lengths <= UINT16_MAX ? 2 : 4;
+    blob += 2u * width * spec->field_count;
 
     record *r = block_take(sizeof(*r) + spec->msg_len + blob);
     if (!r)
@@ -189,6 +193,7 @@ record *record_new(const record_spec *spec)
     r->stream      = spec->stream;
     r->severity    = spec->severity;
     r->field_count = (uint16_t)spec->field_count;
+    r->field_width = width;
     r->truncated   = spec->truncated;
     r->reassembled = spec->reassembled;
     r->joined      = spec->joined;
@@ -203,9 +208,17 @@ record *record_new(const record_spec *spec)
     char *p = r->msg + spec->msg_len;
     for (uint32_t i = 0; i < spec->field_count; i++) {
         const log_field *f = &spec->fields[i];
-        memcpy(p, &f->key_len, sizeof(f->key_len));
-        memcpy(p + sizeof(f->key_len), &f->val_len, sizeof(f->val_len));
-        p += FIELD_HEADER;
+        if (width == 1) {
+            p[0] = (char)f->key_len;
+            p[1] = (char)f->val_len;
+        } else if (width == 2) {
+            uint16_t pair[] = { (uint16_t)f->key_len, (uint16_t)f->val_len };
+            memcpy(p, pair, sizeof(pair));
+        } else {
+            uint32_t pair[] = { f->key_len, f->val_len };
+            memcpy(p, pair, sizeof(pair));
+        }
+        p += 2u * width;
         mem_copy(p, f->key, f->key_len);
         p += f->key_len;
         mem_copy(p, f->val, f->val_len);
@@ -254,25 +267,33 @@ void record_abandon(record *r)
 
 void record_fields_begin(const record *r, record_field_iter *it)
 {
-    it->p   = r->msg + r->msg_len;
-    it->end = it->p + r->blob_len;
+    it->p     = r->msg + r->msg_len;
+    it->end   = it->p + r->blob_len;
+    it->width = r->field_width;
 }
 
 bool record_field_next(record_field_iter *it, log_field *out)
 {
-    if (it->p + FIELD_HEADER > it->end)
+    if (it->p == it->end)
         return false;
 
-    uint32_t key_len, val_len;
-    memcpy(&key_len, it->p, sizeof(key_len));
-    memcpy(&val_len, it->p + sizeof(key_len), sizeof(val_len));
-
-    const char *k = it->p + FIELD_HEADER;
-    out->key      = k;
-    out->key_len  = key_len;
-    out->val      = k + key_len;
-    out->val_len  = val_len;
-    it->p         = k + key_len + val_len;
+    if (it->width == 1) {
+        out->key_len = (uint8_t)it->p[0];
+        out->val_len = (uint8_t)it->p[1];
+    } else if (it->width == 2) {
+        uint16_t pair[2];
+        memcpy(pair, it->p, sizeof(pair));
+        out->key_len = pair[0];
+        out->val_len = pair[1];
+    } else {
+        uint32_t pair[2];
+        memcpy(pair, it->p, sizeof(pair));
+        out->key_len = pair[0];
+        out->val_len = pair[1];
+    }
+    out->key = it->p + 2u * it->width;
+    out->val = out->key + out->key_len;
+    it->p    = out->val + out->val_len;
     return true;
 }
 

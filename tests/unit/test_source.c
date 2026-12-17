@@ -1074,6 +1074,8 @@ static void test_record_field_blob_round_trip(void)
     CHECK(r != nullptr);
     CHECK(record_live_count() == count_before + 1);
     CHECK(record_live_bytes() > bytes_before);
+    CHECK_U64(r->blob_len, 40 + 3 * 2);
+    CHECK(record_footprint(r) <= 64 + spec.msg_len + r->blob_len);
 
     record_field_iter it;
     record_fields_begin(r, &it);
@@ -1090,6 +1092,51 @@ static void test_record_field_blob_round_trip(void)
     record_release(r);
     CHECK(record_live_count() == count_before);
     CHECK(record_live_bytes() == bytes_before);
+    source_release(s);
+}
+
+static void test_record_field_length_boundaries(void)
+{
+    static char data[65536];
+    memset(data, 'a', sizeof(data));
+    data[17] = '\0';
+    static const struct {
+        uint32_t len;
+        uint32_t width;
+    } cases[] = { { 255, 1 }, { 256, 2 }, { 65535, 2 }, { 65536, 4 } };
+    source  *s     = make_source(8);
+    uint64_t before = record_live_bytes();
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        for (int key = 0; key < 2; key++) {
+            log_field fields[] = {
+                { "k", 1, "", 0 },
+                { data, key ? cases[i].len : 1, data, key ? 1 : cases[i].len },
+                { "end", 3, "ok", 2 },
+            };
+            record_spec spec = { .src = s, .msg = "odd", .msg_len = 3,
+                                 .fields = fields, .field_count = _Countof(fields) };
+            record *r = record_new(&spec);
+            CHECK(r != nullptr);
+            if (!r)
+                continue;
+            CHECK_U64(r->blob_len, cases[i].len + 7 + 6 * cases[i].width);
+            CHECK_U64(record_field_data_bytes(r), cases[i].len + 7);
+            CHECK_U64(record_live_bytes() - before, record_footprint(r));
+            record_field_iter it;
+            record_fields_begin(r, &it);
+            log_field got = { 0 };
+            for (size_t j = 0; j < _Countof(fields); j++) {
+                CHECK(record_field_next(&it, &got));
+                CHECK(got.key_len == fields[j].key_len &&
+                      memcmp(got.key, fields[j].key, got.key_len) == 0);
+                CHECK(got.val_len == fields[j].val_len &&
+                      memcmp(got.val, fields[j].val, got.val_len) == 0);
+            }
+            CHECK(!record_field_next(&it, &got));
+            record_release(r);
+            CHECK_U64(record_live_bytes(), before);
+        }
+    }
     source_release(s);
 }
 
@@ -1319,6 +1366,7 @@ void suite_source(void)
     test_run("record/told-apart-by-its-stamp", test_a_record_is_told_apart_by_its_stamp);
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
+    test_run("record/field-length-boundaries", test_record_field_length_boundaries);
     test_run("record/severity-names-numbers", test_severity_names_and_numbers);
     test_run("record/severity-vocabulary", test_severity_vocabulary);
 }
