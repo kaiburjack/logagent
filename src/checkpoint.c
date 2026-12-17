@@ -15,6 +15,7 @@
 #include "inflate.h"
 #include "log.h"
 #include "metrics.h"
+#include "source.h"
 #include "util.h"
 
 /* Version 2 lines: `dev ino offset birth path`, `skip dev ino birth path`
@@ -1368,17 +1369,8 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
  * "<N>.log.<stamp>", "<N>.log.<stamp>.gz" -- or false for another name. */
 static bool instance_of(const char *name, uint64_t *instance)
 {
-    const char *p = name;
-    uint64_t    n = 0;
-    for (; *p >= '0' && *p <= '9'; p++) {
-        if (n > (UINT64_MAX - 9) / 10)
-            return false;
-        n = n * 10 + (uint64_t)(*p - '0');
-    }
-    if (p == name || strncmp(p, ".log", 4) != 0 || (p[4] != '\0' && p[4] != '.'))
-        return false;
-    *instance = n;
-    return true;
+    const char *rest = source_log_instance(name, instance);
+    return rest && (*rest == '\0' || *rest == '.');
 }
 
 /* Whether the plain file of the copy at `path` still exists. The kubelet

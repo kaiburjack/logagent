@@ -1120,30 +1120,16 @@ static void adopt_owing(watcher *w, const char *path, const struct stat *st, uin
              (unsigned long long)(owed.until - owed.from), path);
 }
 
-/* The instance a current log's name says, "<n>.log": the kubelet's count of
- * its container's restarts. */
-static bool log_instance(const char *name, uint64_t *out)
-{
-    const char *p = name;
-    uint64_t    n = 0;
-    if (*p < '0' || *p > '9')
-        return false;
-    for (; *p >= '0' && *p <= '9'; p++) {
-        if (n > (UINT64_MAX - 9) / 10)
-            return false;
-        n = n * 10 + (uint64_t)(*p - '0');
-    }
-    if (strcmp(p, ".log") != 0)
-        return false;
-    *out = n;
-    return true;
-}
-
 /* The instance from a "<instance>.log" path. */
 static bool instance_of(const char *path, uint64_t *instance)
 {
     const char *slash = path ? strrchr(path, '/') : nullptr;
-    return path && log_instance(slash ? slash + 1 : path, instance);
+    uint64_t    n;
+    const char *rest = path ? source_log_instance(slash ? slash + 1 : path, &n) : nullptr;
+    if (!rest || *rest)
+        return false;
+    *instance = n;
+    return true;
 }
 
 /* A file's timestamp, and now on the filesystem's (coarse) clock, so a file
@@ -1166,10 +1152,8 @@ static bool container_finished(const watcher *w, const pod_identity *pod, const 
 {
     if (!w->t.meta.finished || !pod->namespace_)
         return false;
-    const char *slash    = path ? strrchr(path, '/') : nullptr;
-    uint64_t    instance = POD_INSTANCE_UNKNOWN;
-    if (path && !log_instance(slash ? slash + 1 : path, &instance))
-        instance = POD_INSTANCE_UNKNOWN;
+    uint64_t instance = POD_INSTANCE_UNKNOWN;
+    instance_of(path, &instance);
     return w->t.meta.finished(w->t.meta.ud, pod, instance);
 }
 
@@ -1177,10 +1161,8 @@ static bool container_finished(const watcher *w, const pod_identity *pod, const 
  * its directory. Known while a scan walks that directory. */
 static bool outlived_at(const watcher *w, const char *path)
 {
-    const char *slash = strrchr(path, '/');
-    uint64_t    instance;
-    return w->scan_latest_known && log_instance(slash ? slash + 1 : path, &instance) &&
-           instance < w->scan_latest;
+    uint64_t instance;
+    return w->scan_latest_known && instance_of(path, &instance) && instance < w->scan_latest;
 }
 
 /* Whether nothing will be written to the file at path again: its container
@@ -2003,18 +1985,14 @@ static uint64_t rotation_stamp(const char *path)
 static void place_of(source *src, file_place *f)
 {
     const char *slash = strrchr(src->path, '/');
-    const char *p     = slash ? slash + 1 : src->path;
     *f = (file_place){ .src = src, .dir = slash ? (size_t)(slash - src->path) : 0 };
-    if (*p < '0' || *p > '9')
+    const char *rest = source_log_instance(slash ? slash + 1 : src->path, &f->instance);
+    if (!rest)
         return;
-    for (; *p >= '0' && *p <= '9'; p++)
-        f->instance = f->instance * 10 + (uint64_t)(*p - '0');
-    if (strncmp(p, ".log", 4) != 0)
-        return;
-    if (p[4] == '.') {
+    if (*rest == '.') {
         f->when = rotation_stamp(src->path);
         f->copy = src->compressed;
-    } else if (p[4] != '\0') {
+    } else if (*rest != '\0') {
         return;
     } else if (!src->retired) {
         f->kind = 2;
@@ -2278,17 +2256,7 @@ static dir_file rank_of(const char *name, bool current, size_t at)
         .at       = at,
         .current  = current,
     };
-    uint64_t    n = 0;
-    const char *p = name;
-    if (*p < '0' || *p > '9')
-        return f;
-    for (; *p >= '0' && *p <= '9'; p++) {
-        if (n > (UINT64_MAX - 9) / 10)
-            return f;
-        n = n * 10 + (uint64_t)(*p - '0');
-    }
-    if (strncmp(p, ".log", 4) == 0)
-        f.instance = n;
+    source_log_instance(name, &f.instance);
     return f;
 }
 
@@ -2377,7 +2345,7 @@ static void scan_container_dir(watcher *w, const char *dir)
         if (!current && !is_rotated_log(name) && !(compressed && is_compressed_rotation(name)))
             continue;
         uint64_t instance;
-        if (current && log_instance(name, &instance) &&
+        if (current && instance_of(name, &instance) &&
             (!w->scan_latest_known || instance > w->scan_latest)) {
             w->scan_latest       = instance;
             w->scan_latest_known = true;

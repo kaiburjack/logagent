@@ -351,7 +351,15 @@ struct source {
  * the path has another shape. The strings are one new block owned by the
  * caller, freed with pod_identity_free. */
 bool source_parse_path(const char *path, pod_identity *out);
+
 void pod_identity_free(pod_identity *id);
+
+/* Parses the restart count at the start of a kubelet log name: "<n>.log",
+ * "<n>.log.<stamp>" or "<n>.log.<stamp>.gz". Stores the count in *instance
+ * and returns a pointer to the text after ".log". Returns nullptr, and leaves
+ * *instance unchanged, if the name does not start with digits and ".log", or
+ * if the count does not fit in 64 bits. */
+const char *source_log_instance(const char *name, uint64_t *instance);
 
 /* A file's first ring: a container writing a few hundred lines a second never
  * grows it, and a node of quiet containers spends kilobytes on rings. */

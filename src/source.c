@@ -33,6 +33,21 @@ void pod_identity_free(pod_identity *id)
     id->container  = nullptr;
 }
 
+const char *source_log_instance(const char *name, uint64_t *instance)
+{
+    const char *p = name;
+    uint64_t    n = 0;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (UINT64_MAX - 9) / 10)
+            return nullptr;
+        n = n * 10 + (uint64_t)(*p - '0');
+    }
+    if (p == name || strncmp(p, ".log", 4) != 0)
+        return nullptr;
+    *instance = n;
+    return p + 4;
+}
+
 bool source_parse_path(const char *path, pod_identity *out)
 {
     size_t len = strlen(path);
