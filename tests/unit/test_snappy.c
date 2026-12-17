@@ -338,6 +338,39 @@ static void test_stream_region_reach(void)
     buf_free(&in);
 }
 
+/* Checks that a run longer than 64 KB with no match in it decodes. A take
+ * compresses everything written since the last one, so the Loki sink can
+ * produce such a run from incompressible lines. Its literal is then longer
+ * than a two-byte length can hold, and needs the three-byte form. */
+static void test_stream_literal_past_64k(void)
+{
+    static const size_t SIZES[] = { 65536, 65537, 70000, 300000 };
+    snappy_stream       ss;
+    buf                 z = BUF_INIT, back = BUF_INIT, in = BUF_INIT, want = BUF_INIT;
+    unsigned            bad = 0;
+    for (size_t k = 0; k < _Countof(SIZES); k++) {
+        buf_reset(&z);
+        buf_reset(&in);
+        buf_reset(&want);
+        for (size_t i = 0; i < SIZES[k]; i++)
+            bad += buf_putc(&want, (char)srnd(256)) != 0;
+        bad += buf_append(&in, want.p, want.len) != 0;
+        bad += snappy_stream_begin(&ss, &z, want.len) != 0;
+        bad += snappy_stream_end(&ss, &z, &in) != 0;
+        buf_reset(&back);
+        if (!snappy_ref_uncompress(z.p, z.len, &back) || back.len != want.len ||
+            memcmp(back.p, want.p, want.len) != 0)
+            bad++;
+        if (z.len > snappy_max_compressed_len(want.len))
+            bad++;
+    }
+    CHECK_U64(bad, 0);
+    buf_free(&z);
+    buf_free(&back);
+    buf_free(&in);
+    buf_free(&want);
+}
+
 /* Fed a quarter-block at a time, the stream is the one-shot, byte for byte:
  * its runs are exactly the one-shot's blocks. */
 static void test_stream_is_the_one_shot(void)
@@ -463,6 +496,7 @@ void suite_snappy(void)
     test_run("snappy/multiple-blocks", test_multiple_blocks);
     test_run("snappy/stream-round-trips", test_stream_round_trips);
     test_run("snappy/stream-region-reach", test_stream_region_reach);
+    test_run("snappy/stream-literal-past-64k", test_stream_literal_past_64k);
     test_run("snappy/stream-is-the-one-shot", test_stream_is_the_one_shot);
     test_run("snappy/stream-slack-is-enough", test_stream_slack_is_enough);
     test_run("snappy/stream-slack-holds-past-a-quarter-block",

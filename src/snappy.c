@@ -120,20 +120,25 @@ static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
         return op + len;
     }
 
-    /* len-1 follows the tag, little-endian. A literal is never longer than
-     * its block, so that is one or two bytes. */
-    static_assert(SN_BLOCK <= 0x10000, "a literal's length less one must fit in two bytes");
+    /* The length less one follows the tag, little-endian, in as few bytes as
+     * hold it. A stream's run can be longer than 64 KB, so a literal can need
+     * three bytes, or four past 16 MB. */
     if (n < 60) {
         *op++ = (char)(n << 2);
     } else if (n < 0x100) {
         op[0] = (char)(60 << 2);
         op[1] = (char)n;
         op += 2;
-    } else {
+    } else if (n < 0x10000) {
         op[0] = (char)(61 << 2);
         op[1] = (char)(n & 0xff);
         op[2] = (char)(n >> 8);
         op += 3;
+    } else {
+        unsigned bytes = n < 0x1000000 ? 3 : 4;
+        *op++          = (char)((59 + bytes) << 2);
+        for (unsigned i = 0; i < bytes; i++)
+            *op++ = (char)(n >> (8 * i));
     }
     memcpy(op, lit, len);
     return op + len;
