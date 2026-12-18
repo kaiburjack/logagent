@@ -650,6 +650,20 @@ With 65,536 queued records in `drills/queued.py --rounds 3`, live bytes
 for plain text were unchanged. Both JSON inputs added the cost of the
 larger table. Median RSS rose by 8 to 28 KiB across the three inputs.
 
+On the next pass, Snappy accounted for 23.1% of 6,022 user-space
+samples. Three changes to the match search increased median CPU time
+on 600,000 Spring lines, so the encoder stayed unchanged.
+
+Trying one neighboring slot on a field value collision kept the same
+32-slot table. Compared with `f9ec11c`, live bytes for 16,384 stalled
+Spring records fell from 1,043,063 to 972,399. Median RSS in three
+runs fell from 4,888 to 4,820 KiB. At 30,000 lines/s with the same
+100 ms receiver delay, six paired runs of 300,000 lines used a median
+of 103.2 ms of CPU before and 98.4 ms after. CPU time fell in all six
+pairs. Median peak RSS fell from 4,588 to 4,528 KiB. All six single-file
+replays of 100,000 lines produced the same ordered entries and labels
+across varying push sizes.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

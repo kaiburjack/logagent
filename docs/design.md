@@ -143,10 +143,11 @@ immediately after a nonzero length, it finds the value just past the last name i
 
 When the last value matches and the remaining values and lengths take 16 to 31 bytes, the
 record can hold a one-byte index instead. The table has 32 slots with 32 bytes each for
-the values and their lengths. A hash selects one slot. An empty slot takes a copy. A
-populated slot requires an exact match including the lengths. A collision leaves the values
-in the record. Occupied slots, names and the last value stay fixed until all records using
-the table are released.
+the values and their lengths. A hash selects the first slot to try. An empty slot takes a
+copy. A populated slot requires an exact match including the lengths. On a mismatch the
+agent tries the next slot, wrapping at the end of the table. If both slots hold different
+values, the record keeps its own copy. Occupied slots, names and the last value stay fixed
+until all records using the table are released.
 
 Each slot also has space for the first 48 bytes of a message. For records routed to a
 single Loki sink, the first message long enough sets the prefix. Each exact match stores

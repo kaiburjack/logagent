@@ -325,18 +325,25 @@ static void store_fields(char *restrict p, const log_field *fields, uint32_t cou
 
 static int share_row(record_keys *keys, const char *data, size_t len)
 {
-    uint32_t   hash = load_u32(data) ^ load_u32(data + len - 4);
-    uint32_t   idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - RECORD_ROW_BITS);
-    value_row *row  = &keys->rows[idx];
-    static_assert(sizeof(row->data) <= 32, "two 16-byte comparisons cover a row");
-    if (!(keys->rows_used & (1u << idx))) {
-        keys->rows_used |= 1u << idx;
-        row->len = (uint8_t)len;
-        memcpy(row->data, data, len);
-    } else if (row->len != len || memcmp(row->data, data, 16) != 0 ||
-               memcmp(row->data + len - 16, data + len - 16, 16) != 0)
-        return -1;
-    return (int)idx;
+    uint32_t hash = load_u32(data) ^ load_u32(data + len - 4);
+    uint32_t idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - RECORD_ROW_BITS);
+    // Try one neighbor on collision. A live record can still refer to either
+    // slot, so a miss in both leaves the new values inline.
+    for (unsigned probe = 0; probe < 2; probe++) {
+        value_row *row = &keys->rows[idx];
+        static_assert(sizeof(row->data) <= 32, "two 16-byte comparisons cover a row");
+        if (!(keys->rows_used & (1u << idx))) {
+            keys->rows_used |= 1u << idx;
+            row->len = (uint8_t)len;
+            memcpy(row->data, data, len);
+            return (int)idx;
+        }
+        if (row->len == len && memcmp(row->data, data, 16) == 0 &&
+            memcmp(row->data + len - 16, data + len - 16, 16) == 0)
+            return (int)idx;
+        idx = (idx + 1) & (RECORD_ROWS - 1);
+    }
+    return -1;
 }
 
 // A row's prefix stays immutable until the last record using this table drains.

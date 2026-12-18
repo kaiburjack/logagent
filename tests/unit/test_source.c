@@ -1436,12 +1436,16 @@ static void test_record_shared_value_rows(void)
     record_spec spec = { .msg = message, .msg_len = sizeof(message) - 1,
                          .fields = fields, .field_count = 3 };
     for (uint32_t len = 12; len <= sizeof(value); len++) {
-        record *rows[4];
+        record *rows[6];
         size_t  at = len >= 24 ? 20 : 6;
         fields[1].val_len = len;
         memset(value, 'a', len);
+        // Only the middle byte changes in rows 0, 1, 4 and 5. The first
+        // two occupy adjacent slots, the third stays inline and the last
+        // must find the second slot again, even from a different source.
+        static const char middle[] = { '\0', 'x', '\0', '\0', 'z', 'x' };
         for (unsigned i = 0; i < _Countof(rows); i++) {
-            value[at] = i == 1 ? 'x' : '\0';
+            value[at] = middle[i];
             value[0] = i == 2 ? 'b' : 'a';
             spec.src = i >= 2 ? b : a;
             spec.share_prefix = i >= 2;
@@ -1459,7 +1463,7 @@ static void test_record_shared_value_rows(void)
             record *r = rows[i];
             if (!r)
                 continue;
-            bool indexed = len >= 13 && len <= 28 && i != 1;
+            bool indexed = len >= 13 && len <= 28 && i != 4;
             bool prefixed = indexed && i >= 2;
             CHECK((r->field_width == FIELD_VALUES_PREFIXED) == prefixed);
             CHECK_U64(record_message_len(r), sizeof(message) - 1);
@@ -1486,7 +1490,7 @@ static void test_record_shared_value_rows(void)
             CHECK(record_field_next(&it, &field));
             CHECK_MEM(field.key, field.key_len, "thread");
             memset(value, 'a', len);
-            value[at] = i == 1 ? 'x' : '\0';
+            value[at] = middle[i];
             value[0] = i == 2 ? 'b' : 'a';
             CHECK(field.val_len == len && memcmp(field.val, value, len) == 0);
             CHECK(record_field_next(&it, &field));
@@ -1495,7 +1499,7 @@ static void test_record_shared_value_rows(void)
             record_release(r);
         }
         CHECK_U64(a->safe_offset, 100 * len + 1);
-        CHECK_U64(b->safe_offset, 100 * len + 3);
+        CHECK_U64(b->safe_offset, 100 * len + 5);
         CHECK_U64(record_live_bytes(), before);
     }
     source_release(a);
