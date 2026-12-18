@@ -20,11 +20,73 @@ backpressure, acknowledgements and checkpoints. Rules choose event boundaries wi
 constraints. The implementation target is a bounded instruction interpreter in C with
 specialized scanners. There is no runtime code generation.
 
-## Example programs
+## Start with one pattern
+
+Most users should never have to declare a library. Keep `mode: istio` for a standard
+Istio sidecar. For a service that writes `[WARN] upstream slow`, the proposed configuration
+for extracting a level and a message is one line under `parse`.
+
+```yaml
+parse:
+  text: { format: '[{level}] {message}' }
+```
+
+For a custom header, put a placeholder wherever a field belongs. This example handles
+`APP ERROR checkout | payment failed` followed by a stack trace. A line starting with
+`APP ` opens the next event. A separate `AUDIT ` line ends a trace and ships immediately.
+
+```yaml
+parse:
+  text:
+    format: 'APP {level} {service} | {message}'
+  multiline:
+    start: 'APP *'
+    single: 'AUDIT *'
+```
+
+The resulting message starts with `payment failed`, the severity is `ERROR` and the
+field `service` is `checkout`. A trace keeps its original newlines. Remove `single` if
+the application has no exceptions. For an existing Java format with just one new
+boundary, the whole change can live on the file rule.
+
+```yaml
+parse:
+  multiline:
+    rules:
+      - { match: { container: api }, mode: java, single: 'AUDIT *' }
+```
+
+### How the short form expands
+
+- Accept `format` on `parse.text` or one text rule. Match the entire first line.
+  Literal bytes match exactly. `{{` and `}}` stand for literal braces. A placeholder
+  ends at the first occurrence of the next literal. A placeholder at the end takes
+  the rest. Reject adjacent placeholders and repeated names. There is no backtracking.
+- Reserve `{level}`, `{time}` and `{message}` for severity, RFC3339 time and the
+  message. Other names become fields. Use `{_}` to skip a span, including more than
+  once. Require nonempty captures except for the message. An invalid level or time
+  declines the template. With no message placeholder, keep the full input. Apply
+  JSON-first parsing, raw fallback and the usual detail handling.
+- `start` and `continuation` keep their existing glob syntax. If either is supplied
+  without an explicit mode, infer `pattern`. A `single` glob takes priority over
+  both and over a named join program, before any mode selection. It leaves remembered
+  state unchanged. A lone `single` augments the inherited policy.
+- Lower the templates into literal, delimiter and remainder scans, conversion tests
+  and projections. Lower boundary globs into ordered actions. Intern each result as
+  an anonymous program. For the Java rule above, the expansion is the
+  [named Java example](#what-an-operator-can-change). Both spellings must produce
+  identical decisions and cost the same per record.
+
+The proposed validation tool can print a short form's expanded YAML. To add alternatives,
+change quoting or introduce state, copy that output and edit only the relevant rules.
+There is a single compiler and runtime for both forms.
+
+## Named programs
 
 Each YAML block is an independent proposal using the current YAML subset. `parse.library`
 holds definitions. A file rule selects a named program with `use`. The current `mode` field
-selects a shipped definition and remains supported. A rule must choose at most one of them.
+selects a shipped definition and remains supported. Use at most one of `mode`, `use` and
+`format` in a file rule. At the top level, `default` takes the place of `mode`.
 
 ### Istio startup, access logs and stack traces
 
