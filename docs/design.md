@@ -34,6 +34,10 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   └─ filter   include/exclude, before a descriptor is ever opened
 ```
 
+The [proposal for configurable parsing and multiline joining](parser-design.md) covers
+how operators could define and compile their own formats. The current agent accepts
+the [documented configuration](config.md#parsing-lines-that-are-not-json).
+
 Understand these rules before you change anything:
 
 **Files are identified by (device, inode), never by path.** Rotation reuses paths, not inodes.
