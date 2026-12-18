@@ -383,6 +383,61 @@ static void test_only_routes_needing_ids_keep_the_offset(void)
     rig_down(&r);
 }
 
+static void test_loki_prefix_survives_sink_replacement(void)
+{
+#define PREFIX "0123456789abcdef0123456789abcdef0123456789abcdef"
+#define LINE(suffix) "{\"msg\":\"" PREFIX suffix "\",\"worker\":\"worker-blue-0001\",\"logger\":\"example.Listener\"}"
+    rig r;
+    if (!rig_up(&r, "sinks:\n"
+                    "  - { name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push' }\n"
+                    "  - { name: b, type: stdout, path: /dev/null }\n"
+                    "routes:\n"
+                    "  - { match: { message: '" PREFIX "both' }, sinks: [a, b] }\n"
+                    "  - { match: {}, sinks: [a] }\n", nullptr))
+        return;
+    uint64_t before = record_live_bytes();
+    sink a = { 0 }, b = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 8, 1u << 20) && sink_init(&b, "b", &keeps, 8, 1u << 20));
+    sink *sinks[] = { &a, &b };
+    pipeline_configure(r.pipe, r.cfg, sinks, 2);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK(emit_line(r.pipe, src, 10, LINE("both")));
+        record *both = rqueue_pop(&a.q);
+        CHECK(both && both == rqueue_peek(&b.q) && both->msg_len == strlen(PREFIX "both") &&
+              !memcmp(both->msg, PREFIX "both", both->msg_len));
+        record_release(both);
+        record_release(rqueue_pop(&b.q));
+        CHECK(emit_line(r.pipe, src, 20, LINE("sent")));
+        CHECK(emit_line(r.pipe, src, 30, LINE("next")));
+        record *sent = rqueue_pop(&a.q);
+        CHECK(sent && sent->field_width == FIELD_VALUES_PREFIXED && sent->msg_len == 4);
+        CHECK_U64(sink_pass_queue(&a, &b), 1);
+        CHECK_U64(rqueue_bytes(&a.q), 0);
+        a.leaving.to = &b;
+        if (sent)
+            sink_put_down(&a, &sent, 1, "in flight");
+        CHECK_U64(src->safe_offset, 10);
+        const char *want[] = { PREFIX "next", PREFIX "sent" };
+        for (size_t i = 0; i < _Countof(want); i++) {
+            record *rec = rqueue_pop(&b.q);
+            CHECK(rec && rec->field_width == FIELD_VALUES_INDEXED &&
+                  rec->msg_len == strlen(want[i]) && !memcmp(rec->msg, want[i], rec->msg_len));
+            record_release(rec);
+            CHECK_U64(src->safe_offset, i ? 30 : 10);
+        }
+        CHECK_U64(rqueue_bytes(&b.q), 0);
+        source_release(src);
+    }
+    sink_destroy(&a);
+    sink_destroy(&b);
+    rig_down(&r);
+    CHECK_U64(record_live_bytes(), before);
+#undef LINE
+#undef PREFIX
+}
+
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 {
 #define OWN_SINKS(first, second)                                       \
@@ -1246,6 +1301,8 @@ void suite_matching(void)
     test_run("matching/drops-behind-a-full-ring", test_drops_behind_a_full_ring);
     test_run("matching/only-routes-needing-ids-keep-the-offset",
              test_only_routes_needing_ids_keep_the_offset);
+    test_run("matching/loki-prefix-survives-sink-replacement",
+             test_loki_prefix_survives_sink_replacement);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("matching/rules-no-program-holds-are-run-as-written",

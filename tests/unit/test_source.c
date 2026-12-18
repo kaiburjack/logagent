@@ -1432,7 +1432,9 @@ static void test_record_shared_value_rows(void)
         { "thread", 6, value, 0 },
         { "logger", 6, "example.Listener", 16 },
     };
-    record_spec spec = { .msg = "odd", .msg_len = 3, .fields = fields, .field_count = 3 };
+    const char message[] = "0123456789abcdef0123456789abcdef0123456789abcdefodd";
+    record_spec spec = { .msg = message, .msg_len = sizeof(message) - 1,
+                         .fields = fields, .field_count = 3 };
     for (uint32_t len = 12; len <= sizeof(value); len++) {
         record *rows[4];
         size_t  at = len >= 24 ? 20 : 6;
@@ -1442,6 +1444,7 @@ static void test_record_shared_value_rows(void)
             value[at] = i == 1 ? 'x' : '\0';
             value[0] = i == 2 ? 'b' : 'a';
             spec.src = i >= 2 ? b : a;
+            spec.share_prefix = i >= 2;
             spec.end_offset = 100 * len + i;
             CHECK(source_track(spec.src, spec.end_offset, &spec.seq));
             rows[i] = record_new_cached(&spec, &keys);
@@ -1457,6 +1460,21 @@ static void test_record_shared_value_rows(void)
             if (!r)
                 continue;
             bool indexed = len >= 13 && len <= 28 && i != 1;
+            bool prefixed = indexed && i >= 2;
+            CHECK((r->field_width == FIELD_VALUES_PREFIXED) == prefixed);
+            CHECK_U64(record_message_len(r), sizeof(message) - 1);
+            char full[sizeof(message) - 1];
+            record_write_message(full, r);
+            CHECK_MEM(full, sizeof(full), message);
+            if (i == 3) {
+                // The table may be detached. The wide sequence and origin must
+                // survive moving the message back into the record on reload.
+                record *next = record_for_handoff(r);
+                CHECK(next != nullptr);
+                if (next)
+                    r = next;
+                CHECK_MEM(r->msg, r->msg_len, message);
+            }
             CHECK_U64(record_blob_len(r), indexed ? 1 : len + 3);
             CHECK_U64(record_field_data_bytes(r), len + 33);
             CHECK_U64(record_origin_of(r).end_offset, 100 * len + i);

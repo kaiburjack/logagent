@@ -169,21 +169,23 @@ bool record_cache_use(bool on)
 typedef struct {
     uint8_t len;
     char    data[31];
+    char    prefix[RECORD_PREFIX];
 } value_row;
 
-static constexpr unsigned ROW_BITS = 5;
-static_assert((1u << ROW_BITS) <= 32, "one bit per row in rows_used");
+static_assert(RECORD_ROWS <= 32, "one bit per row in rows_used");
 
 struct record_keys {
-    uint32_t  sources;
-    uint16_t  count;
-    uint16_t  bytes;
-    bool      detached;
-    uint8_t   tail_len;
-    uint16_t  lengths;
-    uint32_t  rows_used;
-    char      names[512];
-    value_row rows[1u << ROW_BITS];
+    uint32_t      sources;
+    uint8_t       count;
+    record_layout layout;
+    uint16_t      bytes;
+    bool          detached;
+    uint8_t       tail_len;
+    uint16_t      lengths;
+    uint32_t      rows_used;
+    uint32_t      prefixes_used;
+    char          names[512];
+    value_row     rows[RECORD_ROWS];
 };
 
 void record_keys_release(record_keys *keys)
@@ -212,7 +214,8 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
             return nullptr;
         *cache = keys;
     }
-    keys->count   = (uint16_t)spec->field_count;
+    keys->layout  = spec->layout;
+    keys->count   = (uint8_t)spec->field_count;
     keys->bytes   = (uint16_t)(bytes - spec->field_count);
     keys->lengths = 0;
     char *p = keys->names;
@@ -232,6 +235,15 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
     record_keys *keys = cache ? *cache : nullptr;
     uint32_t i = 0;
     if (keys && keys->count == spec->field_count) {
+        // Only the unedited four-field Spring parser promises fixed names in order.
+        if (spec->layout == RECORD_KEYS_SPRING && keys->layout == spec->layout &&
+            spec->field_count == 4) {
+            const log_field *f = spec->fields;
+            if ((f[0].val_len | f[1].val_len | f[2].val_len | f[3].val_len) <= UINT8_MAX) {
+                *blob = keys->bytes + f[0].val_len + f[1].val_len + f[2].val_len + f[3].val_len;
+                return keys;
+            }
+        }
         const char *p = keys->names;
         for (; i < spec->field_count; i++) {
             const log_field *f = &spec->fields[i];
@@ -269,7 +281,8 @@ static bool share_tail(record_keys *keys, const log_field *last)
         }
         keys->tail_len = (uint8_t)last->val_len;
         mem_copy(tail, last->val, last->val_len);
-        keys->rows_used = 0;
+        keys->rows_used     = 0;
+        keys->prefixes_used = 0;
         return true;
     }
     return keys->tail_len && keys->tail_len == last->val_len &&
@@ -313,7 +326,7 @@ static void store_fields(char *restrict p, const log_field *fields, uint32_t cou
 static int share_row(record_keys *keys, const char *data, size_t len)
 {
     uint32_t   hash = load_u32(data) ^ load_u32(data + len - 4);
-    uint32_t   idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - ROW_BITS);
+    uint32_t   idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - RECORD_ROW_BITS);
     value_row *row  = &keys->rows[idx];
     static_assert(sizeof(row->data) <= 32, "two 16-byte comparisons cover a row");
     if (!(keys->rows_used & (1u << idx))) {
@@ -324,6 +337,18 @@ static int share_row(record_keys *keys, const char *data, size_t len)
                memcmp(row->data + len - 16, data + len - 16, 16) != 0)
         return -1;
     return (int)idx;
+}
+
+// A row's prefix stays immutable until the last record using this table drains.
+static bool share_prefix(record_keys *keys, unsigned row, const char *msg)
+{
+    char    *prefix = keys->rows[row].prefix;
+    uint32_t bit    = 1u << row;
+    if (keys->prefixes_used & bit)
+        return memcmp(prefix, msg, RECORD_PREFIX) == 0;
+    memcpy(prefix, msg, RECORD_PREFIX);
+    keys->prefixes_used |= bit;
+    return true;
 }
 
 record *record_new(const record_spec *spec)
@@ -353,7 +378,10 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     bool pack = shared_tail && blob >= 16 && blob <= sizeof(packed);
     int  row  = -1;
     if (pack) {
-        store_fields(packed, spec->fields, spec->field_count, width, true, true);
+        if (spec->field_count == 4)
+            store_fields(packed, spec->fields, 4, width, true, true);
+        else
+            store_fields(packed, spec->fields, spec->field_count, width, true, true);
         row = share_row(keys, packed, blob);
         if (row >= 0) {
             blob  = 1;
@@ -361,13 +389,20 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         }
     }
 
+    size_t prefix = 0;
+    if (row >= 0 && spec->share_prefix && spec->msg_len >= RECORD_PREFIX &&
+        share_prefix(keys, (unsigned)row, spec->msg)) {
+        prefix = RECORD_PREFIX;
+        width  = FIELD_VALUES_PREFIXED;
+    }
+
     bool   origin   = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
     bool   wide_seq = spec->seq >= RECORD_WIDE_SEQ;
     size_t extra    = blob + (origin ? sizeof(record_origin) : 0) + (wide_seq ? sizeof(uint64_t) : 0);
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
-    size_t footprint = sizeof(record) + spec->msg_len + extra;
-    if (footprint > UINT32_MAX)
+    size_t footprint = sizeof(record) + spec->msg_len - prefix + extra;
+    if (footprint + prefix > UINT32_MAX)
         return nullptr;
     record *r = block_take(footprint);
     if (!r)
@@ -378,7 +413,7 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     r->extra           = extra >= UINT8_MAX ? UINT8_MAX : (uint8_t)extra;
     r->src             = src;
     r->read_ms         = spec->read_ms;
-    r->msg_len         = (uint32_t)spec->msg_len;
+    r->msg_len         = (uint32_t)(spec->msg_len - prefix);
     r->has_origin      = origin;
     r->refs            = 1;
     r->field_count     = (uint8_t)spec->field_count;
@@ -400,8 +435,8 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             g_live_bytes += sizeof(*keys);
     }
 
-    record_copy_message(r->msg, spec->msg, spec->msg_len);
-    char *fields = r->msg + spec->msg_len;
+    record_copy_message(r->msg, prefix ? spec->msg + prefix : spec->msg, r->msg_len);
+    char *fields = r->msg + r->msg_len;
     if (extra >= UINT8_MAX) {
         uint32_t bytes = (uint32_t)extra;
         memcpy(fields, &bytes, sizeof(bytes));
@@ -438,9 +473,41 @@ void record_ref(record *r)
 
 static const value_row *record_row(const record *r)
 {
-    if (r->field_width != FIELD_VALUES_INDEXED)
+    if (!record_indexed(r))
         return nullptr;
     return &r->src->field_keys->rows[record_value_index(r)];
+}
+
+void record_write_message(char *out, const record *r)
+{
+    if (r->field_width == FIELD_VALUES_PREFIXED) {
+        memcpy(out, r->src->field_keys->rows[record_value_index(r)].prefix, RECORD_PREFIX);
+        out += RECORD_PREFIX;
+    }
+    record_copy_message(out, r->msg, r->msg_len);
+}
+
+// A successor with the same name can use a different sink type. Transfer
+// ownership without releasing the source, settling the sequence or repacking
+// the row index, optional origin and wide sequence after the message.
+record *record_for_handoff(record *r)
+{
+    if (r->field_width != FIELD_VALUES_PREFIXED)
+        return r;
+    if (r->refs != 1)
+        return nullptr;
+    size_t bytes = record_footprint(r);
+    record *full = block_take(bytes + RECORD_PREFIX);
+    if (!full)
+        return nullptr;
+    *full = *r;
+    full->field_width = FIELD_VALUES_INDEXED;
+    full->msg_len += RECORD_PREFIX;
+    memcpy(full->msg, record_row(r)->prefix, RECORD_PREFIX);
+    memcpy(full->msg + RECORD_PREFIX, r->msg, bytes - sizeof(*r));
+    g_live_bytes += RECORD_PREFIX;
+    block_give(r, bytes);
+    return full;
 }
 
 size_t record_shared_bytes(const record *r)

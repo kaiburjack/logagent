@@ -33,6 +33,7 @@ struct pipeline {
     sink        **sinks;
     unsigned      sink_count;
     uint32_t      id_sinks;
+    uint32_t      loki_sinks;
 
     const route_table      *overlay;
     const config_logconfig *lc;
@@ -544,8 +545,11 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sink_count = sink_count;
     p->layout     = (parse_layout){ 0 };
     p->id_sinks   = 0;
+    p->loki_sinks = 0;
     for (unsigned i = 0; i < sink_count; i++) {
         const sink_config *sc = &cfg->sinks[i];
+        if (strcmp(sc->type, "loki") == 0)
+            p->loki_sinks |= 1u << i;
         if (strcmp(sc->type, "cloud_logging") == 0 ||
             (strcmp(sc->type, "elasticsearch") == 0 && sc->document_ids))
             p->id_sinks |= 1u << i;
@@ -1224,6 +1228,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t lifted = pl.field_count;
     uint32_t edited = 0;
     if (p->edits && p->edits->count) {
+        pl.layout = RECORD_KEYS_DYNAMIC;
         uint16_t         steps;
         const cond_insn *prog = edits_for(p, e->src, &steps);
         if (steps > 1)
@@ -1321,6 +1326,9 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg_parsed  = msg_parsed,
         .lift_incomplete = pl.lift_incomplete,
         .keys_plain  = pl.keys_plain,
+        // Only a single Loki owner can expand the record on a sink replacement.
+        .share_prefix = (sinks & p->loki_sinks) && !(sinks & (sinks - 1)),
+        .layout      = pl.layout,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,

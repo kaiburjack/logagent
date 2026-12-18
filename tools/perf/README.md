@@ -614,6 +614,42 @@ Five JSON fields stayed in the same allocator size class and median RSS
 changed by 8 KiB. Large field sets and long-lived sources can require
 extra length or sequence bytes as described in [the design](../../docs/design.md).
 
+On `c0c4f01`, 6,306 user-space task-clock samples from another 2.7
+million Spring lines put 22.5% in Snappy, 7.9% in record construction
+and 7.4% in Loki's `cut_push`. The next build shares matching 48-byte
+message prefixes for a single Loki destination, recognizes the fixed
+four-field Spring layout and reuses the last encoded timestamp within
+each Loki push.
+
+With one Spring file and a stalled receiver, the 16,384 live records
+used 1,043,063 bytes, down from 1,658,563 bytes. Median RSS across
+three runs fell from 5,504 to 4,888 KiB. This saving depends on repeated
+prefixes. The shared table itself grew by 1,540 bytes per pipeline.
+
+The arm64 glibc runs used the same backlog drill and eight side-by-side
+pairs with a 100 ms receiver delay at 30,000 lines/s. Each pair fed
+the same 300 lines to both agents every 10 ms. Peak RSS fell in all
+eight pairs and CPU time fell in seven.
+
+| Spring input | Median CPU on `c0c4f01` | Median CPU after | Median peak RSS on `c0c4f01` | Median peak RSS after |
+|---|---:|---:|---:|---:|
+| 1.2 million lines on disk | 322.6 ms | 316.5 ms | 5,116 KiB | 4,588 KiB |
+| 300,000 lines at 30,000/s | 104.7 ms | 100.7 ms | 5,152 KiB | 4,588 KiB |
+
+Callgrind counted 291.0 million instructions before and 279.5 million
+after on 60,000 Spring lines. In the four other backlog drills, median
+CPU time changed by +0.3% for JSON, −5.5% for access logs, −2.1% for
+rotating fields and −0.2% for plain text.
+
+The first eight compressed pushes matched byte for byte for each of the
+five single-file inputs with the same batch boundaries. Timing can
+change where a batch ends. Six Spring replays with 11 to 17 pushes
+produced the same 100,000 decoded entries and stream labels in order.
+
+With 65,536 queued records in `drills/queued.py --rounds 3`, live bytes
+for plain text were unchanged. Both JSON inputs added the cost of the
+larger table. Median RSS rose by 8 to 28 KiB across the three inputs.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

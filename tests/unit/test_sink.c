@@ -836,7 +836,7 @@ static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t
 
 enum { FIELDS_LOKI_LIMIT = 64 * 1024 };
 
-static sink *loki_for_fields(evloop *l, int listener)
+static sink *loki_for_fields(evloop *l, int listener, bool promote)
 {
     struct sockaddr_in at   = { 0 };
     socklen_t          alen = sizeof(at);
@@ -849,6 +849,8 @@ static sink *loki_for_fields(evloop *l, int listener)
         .type                = "loki",
         .url                 = url,
         .labels              = SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER,
+        .label_fields        = { "f0" },
+        .label_field_count   = promote ? 1u : 0u,
         .structured_metadata = true,
         .queue_records       = 512,
         .queue_bytes         = 4u << 20,
@@ -889,7 +891,7 @@ static void test_loki_counts_pod_fields_in_a_push(void)
     setup();
     evloop *l        = loop_new();
     int     listener = listen_loopback();
-    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener) : nullptr;
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, true) : nullptr;
     source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
     CHECK(s != nullptr && src != nullptr);
     if (s && src) {
@@ -905,6 +907,8 @@ static void test_loki_counts_pod_fields_in_a_push(void)
         CHECK(taken >= 2);
         CHECK_U64(refused, 0);
         CHECK(contains(render(), "logagent_sink_sent_total{sink=\"loki\"} 120\n"));
+        // Every entry uses the shortened f0 label, including stream memo hits.
+        CHECK_U64(metric_get(s->m.fields_cut), 120);
         check_sink(s, __LINE__);
     }
     if (s)
@@ -923,7 +927,7 @@ static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
     setup();
     evloop *l        = loop_new();
     int     listener = listen_loopback();
-    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener) : nullptr;
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, false) : nullptr;
     source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
     CHECK(s != nullptr && src != nullptr);
     if (s && src) {

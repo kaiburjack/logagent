@@ -101,10 +101,11 @@ typedef struct {
     const char *msg;
     size_t      msg_len;
 
-    uint32_t  field_count;
-    uint64_t  key_bloom;
-    bool      keys_plain;
-    log_field fields[PARSE_MAX_FIELDS];
+    uint32_t      field_count;
+    uint64_t      key_bloom;
+    bool          keys_plain;
+    record_layout layout;
+    log_field     fields[PARSE_MAX_FIELDS];
 } parsed_line;
 
 static inline uint64_t key_bloom_bit(const char *key, size_t key_len)

@@ -773,11 +773,13 @@ static void test_spring_repeated_timestamp(void)
     const char *line = "2026-08-24T10:11:33.957+01:00  INFO 1 --- [app] [thread] dev.Log : one";
     parsed_line first = run(TEXT_SPRING, line);
     CHECK(first.matched && first.has_ts);
+    CHECK(first.layout == RECORD_KEYS_SPRING);
     parsed_line next = run(TEXT_SPRING,
                            "2026-08-24T10:11:33.957+01:00 ERROR 2 --- [main] other.Log : two");
     CHECK(next.matched && next.has_ts && next.severity == LOG_SEV_ERROR);
     CHECK_U64(next.ts_ns, first.ts_ns);
     CHECK_U64(next.field_count, 3);
+    CHECK(next.layout == RECORD_KEYS_DYNAMIC);
     CHECK(field_is(&next, "logger", "other.Log"));
     CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33.957+01:00").matched);
     CHECK(!run(TEXT_SPRING,
@@ -794,6 +796,7 @@ static void test_spring_repeated_timestamp(void)
     parsed_line limited = { 0 };
     CHECK(text_parse(TEXT_SPRING, scratch_arena(), &cfg, line, strlen(line), &limited));
     CHECK(limited.lift_incomplete && limited.field_count == 2);
+    CHECK(limited.layout == RECORD_KEYS_DYNAMIC);
     CHECK(field_is(&limited, "pid", "1"));
     CHECK(field_is(&limited, "application", "app"));
     cfg.max_fields = 4;

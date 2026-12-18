@@ -32,6 +32,7 @@ void rqueue_free(rqueue *q);
 
 bool    rqueue_push(rqueue *q, record *r);
 record *rqueue_pop(rqueue *q);
+record *rqueue_pop_for_handoff(rqueue *q);
 record *rqueue_peek(const rqueue *q);
 
 uint32_t rqueue_len(const rqueue *q);

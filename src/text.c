@@ -1049,6 +1049,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         fields[0].val_len <= cfg->max_field_bytes && fields[1].val_len <= cfg->max_field_bytes &&
         fields[2].val_len <= cfg->max_field_bytes && fields[3].val_len <= cfg->max_field_bytes) {
         memcpy(out->fields, fields, sizeof(fields));
+        out->layout = RECORD_KEYS_SPRING;
         out->field_count = _Countof(fields);
         out->keys_plain = true;
         out->key_bloom = 0;

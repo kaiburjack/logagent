@@ -4055,7 +4055,11 @@ share a table of field names store each value and its one-byte length.
 The source file holds the table pointer once. A repeated last value, such as a
 logger name, can also live in the table. If the remaining values and lengths
 take 16 to 31 bytes, a matching record can store a single byte for all its
-fields. The table reserves 1 KiB per pipeline for these combinations.
+fields. The table reserves 1 KiB per pipeline for these combinations and
+1.5 KiB for message prefixes. A record sent to a single Loki sink can save
+another 48 bytes when its first 48 message bytes match the prefix stored
+with its field values. Queue and batch byte limits count the bytes held in
+the record. Loki push limits still account for the complete message.
 
 An individual source adds eight bytes per record once its sequence number
 reaches 16,777,215. If all data after the message totals 255 bytes or more,

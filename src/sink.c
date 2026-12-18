@@ -484,9 +484,11 @@ void sink_sample_name(sink *in_force, sink *const *retired, unsigned n, uint64_t
 uint32_t sink_pass_queue(sink *from, sink *to)
 {
     uint32_t moved = 0;
-    for (record *r = rqueue_peek(&from->q); r && rqueue_push(&to->q, r);
-         r = rqueue_peek(&from->q)) {
-        (void)rqueue_pop(&from->q);
+    while (!rqueue_full(&to->q)) {
+        record *r = rqueue_pop_for_handoff(&from->q);
+        if (!r)
+            break;
+        (void)rqueue_push(&to->q, r);
         moved++;
     }
     return moved;
@@ -512,9 +514,13 @@ typedef struct {
 
 static void put_down_one(sink *s, record *r, put_down_tally *t)
 {
-    if (s->leaving.to && rqueue_push(&s->leaving.to->q, r)) {
-        t->handed++;
-        return;
+    if (s->leaving.to && !rqueue_full(&s->leaving.to->q)) {
+        record *next = record_for_handoff(r);
+        if (next) {
+            (void)rqueue_push(&s->leaving.to->q, next);
+            t->handed++;
+            return;
+        }
     }
     if (s->leaving.settle) {
         record_release(r);

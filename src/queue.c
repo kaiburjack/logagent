@@ -64,17 +64,33 @@ bool rqueue_push(rqueue *q, record *r)
     return true;
 }
 
-record *rqueue_pop(rqueue *q)
+static record *take(rqueue *q, bool handoff)
 {
     if (rqueue_empty(q))
         return nullptr;
     record *r = q->items[q->head];
+    size_t bytes = record_footprint(r);
+    if (handoff) {
+        r = record_for_handoff(r);
+        if (!r)
+            return nullptr;
+    }
     q->items[q->head] = nullptr;
     q->head           = (q->head + 1) & (q->cap - 1);
     if (rqueue_empty(q))
         q->head = q->tail = 0;
-    q->bytes -= record_footprint(r);
+    q->bytes -= bytes;
     return r;
+}
+
+record *rqueue_pop(rqueue *q)
+{
+    return take(q, false);
+}
+
+record *rqueue_pop_for_handoff(rqueue *q)
+{
+    return take(q, true);
 }
 
 record *rqueue_peek(const rqueue *q)

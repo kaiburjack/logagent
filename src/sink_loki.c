@@ -356,17 +356,17 @@ static int tenant_index_for(loki_sink *ls, const record *r)
 
 static int stream_index_for(loki_sink *ls, const record *r)
 {
-    ls->labels_cut = 0;
     if (ls->memo_src == r->src && ls->memo_stream == r->stream &&
         ls->memo_serial == r->src->serial && ls->memo_idx >= 0 &&
         (uint32_t)ls->memo_idx < ls->stream_count &&
         (ls->label_field_count == 0 || (ls->memo_fieldless && !names_a_label_field(ls, r))))
         return ls->memo_idx;
 
-    char   labels[LOKI_LABELS_MAX];
-    size_t len;
-    bool   none, from_fields;
-    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields, &ls->labels_cut))
+    char     labels[LOKI_LABELS_MAX];
+    size_t   len;
+    bool     none, from_fields;
+    uint32_t cut;
+    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields, &cut))
         return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
     int tenant = ls->tenants ? tenant_index_for(ls, r) : 0;
@@ -382,6 +382,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
             ls->memo_stream        = r->stream;
             ls->memo_serial        = r->src->serial;
             ls->memo_fieldless     = !from_fields;
+            ls->labels_cut         = cut;
             ls->memo_idx           = (int)i;
             return (int)i;
         }
@@ -405,6 +406,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     ls->memo_stream       = r->stream;
     ls->memo_serial       = r->src->serial;
     ls->memo_fieldless    = !from_fields;
+    ls->labels_cut        = cut;
     ls->memo_idx          = (int)ls->stream_count;
     return (int)ls->stream_count++;
 }
@@ -526,7 +528,7 @@ static void batch_settle(loki_sink *ls)
 
 static uint64_t entry_estimate(const loki_sink *ls, const record *r)
 {
-    uint64_t est = (uint64_t)r->msg_len + LOKI_ENTRY_OVERHEAD;
+    uint64_t est = (uint64_t)record_message_len(r) + LOKI_ENTRY_OVERHEAD;
     est += record_field_data_bytes(r) + (uint64_t)r->field_count * LOKI_PAIR_FRAMING;
     if (ls->structured_metadata)
         est += r->src->fields_len + (uint64_t)r->src->field_count * LOKI_PAIR_FRAMING;
@@ -735,14 +737,34 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 }
 
 typedef struct {
-    const char *values[32];
-    char        encoded[32][128];
+    const record_keys *tables[RECORD_ROWS];
+    char               encoded[RECORD_ROWS][128];
+    uint64_t           ts_ns;
+    size_t             stamp_len;
+    char               stamp[14];
 } push_metadata;
 
-static char *write_short_fields(char *p, record_field_iter *it)
+// Both seconds and nanos fit in five varint bytes. The two inner tags,
+// the outer tag and the one-byte length take another four bytes.
+static void encode_timestamp(push_metadata *memo, uint64_t ns)
 {
-    log_field f;
-    while (record_field_next(it, &f))
+    char *p = memo->stamp;
+    *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
+    char *len = p++;
+    *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
+    p += pb_varint_put(p, ns / 1000000000u);
+    *p++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
+    p += pb_varint_put(p, ns % 1000000000u);
+    *len = (char)(p - len - 1);
+    memo->stamp_len = (size_t)(p - memo->stamp);
+    memo->ts_ns = ns;
+}
+
+static char *write_short_fields(char *p, const record *r)
+{
+    record_field_iter it;
+    log_field         f;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f);)
         p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
     return p;
 }
@@ -750,18 +772,16 @@ static char *write_short_fields(char *p, record_field_iter *it)
 static void write_short_metadata(char *p, const record *r, const buf *id, const buf *sev,
                                  push_metadata *memo, size_t len)
 {
-    record_field_iter it;
-    record_fields_begin(r, &it);
-    if (r->field_width == FIELD_VALUES_INDEXED && len <= sizeof(memo->encoded[0])) {
-        size_t slot = record_value_index(r) % _Countof(memo->values);
-        if (memo->values[slot] != it.p) {
-            memo->values[slot] = it.p;
-            write_short_fields(memo->encoded[slot], &it);
+    if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
+        size_t slot = record_value_index(r);
+        if (memo->tables[slot] != r->src->field_keys) {
+            memo->tables[slot] = r->src->field_keys;
+            write_short_fields(memo->encoded[slot], r);
         }
         memcpy(p, memo->encoded[slot], len);
         p += len;
     } else
-        p = write_short_fields(p, &it);
+        p = write_short_fields(p, r);
     if (id->len)
         memcpy(p, id->p, id->len);
     if (sev->len)
@@ -770,10 +790,10 @@ static void write_short_metadata(char *p, const record *r, const buf *id, const 
 
 static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *memo)
 {
-    uint64_t secs  = r->ts_ns / 1000000000u;
-    uint64_t nanos = r->ts_ns % 1000000000u;
-    size_t   tsb   = 1 + pb_varint_size(secs) + 1 + pb_varint_size(nanos);
-    size_t   head  = 1 + pb_varint_size(tsb) + tsb + 1 + pb_varint_size(r->msg_len) + r->msg_len;
+    if (!memo->stamp_len || memo->ts_ns != r->ts_ns)
+        encode_timestamp(memo, r->ts_ns);
+    size_t msg_len = record_message_len(r);
+    size_t head    = memo->stamp_len + 1 + pb_varint_size(msg_len) + msg_len;
 
     const buf *id     = &ls->id_memo;
     const buf *sev    = &ls->sev_memo[r->severity];
@@ -812,18 +832,19 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
         w->len += head;
     }
 
-    *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
-    p += pb_varint_put(p, tsb);
-    *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
-    p += pb_varint_put(p, secs);
-    *p++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
-    p += pb_varint_put(p, nanos);
+    // Two overlapping copies cover every timestamp of 8 to 14 bytes.
+    if (memo->stamp_len >= 8) {
+        memcpy(p, memo->stamp, 8);
+        memcpy(p + memo->stamp_len - 8, memo->stamp + memo->stamp_len - 8, 8);
+    } else
+        memcpy(p, memo->stamp, memo->stamp_len);
+    p += memo->stamp_len;
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
-    p += pb_varint_put(p, r->msg_len);
-    record_copy_message(p, r->msg, r->msg_len);
+    p += pb_varint_put(p, msg_len);
+    record_write_message(p, r);
     if (exact) {
         if (ls->structured_metadata)
-            write_short_metadata(p + r->msg_len, r, id, sev, memo, pairs);
+            write_short_metadata(p + msg_len, r, id, sev, memo, pairs);
         return true;
     }
 
@@ -903,7 +924,8 @@ static bool piece_close(loki_sink *ls, buf *w, size_t start, unsigned width)
 static bool encode_push(loki_sink *ls)
 {
     push_metadata memo;
-    memset(memo.values, 0, sizeof(memo.values));
+    memset(memo.tables, 0, sizeof(memo.tables));
+    memo.stamp_len = 0;
     buf_reset(&ls->packed);
     ls->raw_len    = 0;
     ls->piece_most = 0;

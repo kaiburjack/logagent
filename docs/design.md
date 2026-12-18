@@ -120,7 +120,7 @@ stores the size of everything after the message. At 255 bytes or more, a four-by
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
 
-**Queued records can share field names and values.** Each pipeline can hold one
+**Queued records can share field names, values and message prefixes.** Each pipeline can hold one
 table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and
 one-byte field lengths can use the table through their source. The source holds one pointer
 and counts its queued records using the table. The table counts those sources. The first
@@ -128,10 +128,13 @@ such record from a file connects the two and the last one released disconnects t
 if the file was removed or its read position reset in the meantime.
 
 The table keeps the total number of name bytes used when sizing outgoing requests. Every
-name and length must match in order. The sizing pass checks each name as it goes. At the
-first mismatch or wide value it continues counting from that field. A different set of names
-stays in its own record while the table is in use. The same fallback handles large fields,
-allocation failure and a source still using a previous pipeline's table.
+name and length must match in order. The Spring parser can identify the fixed sequence
+`pid`, `application`, `thread`, `logger`. When both the table and the record have that
+layout, the sizing pass only needs to check the value lengths. Edits disable this shortcut.
+For other layouts it checks each name as it goes. At the first mismatch or wide value it
+continues counting from that field. A different set of names stays in its own record while the
+table is in use. The same fallback handles large fields, allocation failure and a source still
+using a previous pipeline's table.
 
 If there is space after the names, the table can hold the last field's value too, between
 16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record
@@ -139,10 +142,18 @@ with an exact match stores just its length. When the iterator reaches the end of
 immediately after a nonzero length, it finds the value just past the last name in the table.
 
 When the last value matches and the remaining values and lengths take 16 to 31 bytes, the
-record can hold a one-byte index instead. The table has 32 slots of 32 bytes each. A hash
-selects one slot. An empty slot takes a copy, and a populated slot requires an exact match
-including the lengths. A collision leaves the values in the record. Occupied slots, names
-and the last value stay fixed until all records using the table are released.
+record can hold a one-byte index instead. The table has 32 slots with 32 bytes each for
+the values and their lengths. A hash selects one slot. An empty slot takes a copy. A
+populated slot requires an exact match including the lengths. A collision leaves the values
+in the record. Occupied slots, names and the last value stay fixed until all records using
+the table are released.
+
+Each slot also has space for the first 48 bytes of a message. For records routed to a
+single Loki sink, the first message long enough sets the prefix. Each exact match stores
+only the suffix in the record. A shorter message or a mismatch stays intact. The prefix
+can end inside a UTF-8 character since the encoder copies both parts directly into the
+same protobuf string. It uses the complete length when sizing the push. If a replacement
+sink takes over queued or in-flight records on reload, it gets contiguous messages again.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each

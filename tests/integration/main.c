@@ -31200,6 +31200,73 @@ static void scenario_loki_shared_values_across_pushes(void)
     env_done(&e);
 }
 
+static void scenario_loki_repeated_timestamps_and_prefixes(void)
+{
+    static const char *const stamps[] = {
+        "1970-01-01T00:00:00.000000000Z", "1970-01-01T00:00:00.000000000Z",
+        "2026-08-21T09:00:00.999999999Z", "2026-08-21T09:00:00.999999999Z",
+        "2026-08-21T09:00:00.999999998Z", "2026-08-21T09:00:01.999999998Z",
+    };
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_entries: 6\n");
+    char messages[_Countof(stamps)][160];
+    static const size_t lengths[] = { 48, 49, 127, 128, 47, 150 };
+    for (size_t i = 0; i < _Countof(stamps); i++) {
+        size_t n = lengths[i];
+        memset(messages[i], 'a', n);
+        if (n > 48)
+            messages[i][n - 1] = (char)('0' + i);
+        if (i == 2)
+            messages[i][23] = 'b';
+        messages[i][n] = '\0';
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "{\"msg\":\"%s\",\"worker\":\"worker-blue-0001\",\"logger\":\"example.Listener\"}",
+                 messages[i]);
+        it_append_cri(log, stamps[i], "stdout", "F", line);
+    }
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(stamps), 5000));
+    char body[4096];
+    size_t n = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK_U64(loki_metadata_count(body, n, "worker", "worker-blue-0001"), _Countof(stamps));
+    buf plain = BUF_INIT;
+    CHECK(snappy_ref_uncompress(body, n, &plain));
+    pb_field stream;
+    CHECK(pb_first(plain.p, plain.len, 1, &stream));
+    pb_reader reader;
+    pb_read_init(&reader, stream.data, stream.len);
+    pb_field entry;
+    size_t   seen = 0;
+    while (pb_read(&reader, &entry)) {
+        if (entry.field != 2 || entry.wire != PB_WIRE_LEN)
+            continue;
+        if (seen >= _Countof(stamps)) {
+            seen++;
+            break;
+        }
+        uint64_t ns = 0;
+        pb_field stamp, sec, nano, msg;
+        CHECK(rfc3339_parse(stamps[seen], strlen(stamps[seen]), &ns));
+        CHECK(pb_first(entry.data, entry.len, 1, &stamp));
+        CHECK(pb_first(stamp.data, stamp.len, 1, &sec) && sec.varint == ns / 1000000000u);
+        CHECK(pb_first(stamp.data, stamp.len, 2, &nano) && nano.varint == ns % 1000000000u);
+        CHECK(pb_first(entry.data, entry.len, 2, &msg) && pb_str_is(&msg, messages[seen]));
+        seen++;
+    }
+    CHECK_U64(seen, _Countof(stamps));
+    buf_free(&plain);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_pod_fields_on_every_sink(void)
 {
     env e;
@@ -32246,6 +32313,7 @@ int main(int argc, char **argv)
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("loki repeated metadata", scenario_loki_repeated_metadata);
     test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
+    test_run("loki repeated timestamps and prefixes", scenario_loki_repeated_timestamps_and_prefixes);
     test_run("loki is sent no name without a letter or digit",
              scenario_loki_is_sent_no_name_without_a_letter_or_digit);
     test_run("loki a push called invalid is not sent for ever",

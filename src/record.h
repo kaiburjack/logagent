@@ -57,11 +57,17 @@ static inline bool record_name_is_plain(const char *k, size_t len)
 }
 
 typedef enum : uint8_t {
-    FIELD_WIDTH_8        = 1,
-    FIELD_WIDTH_16       = 2,
-    FIELD_WIDTH_32       = 4,
-    FIELD_VALUES_INDEXED = 3,
+    FIELD_WIDTH_8         = 1,
+    FIELD_WIDTH_16        = 2,
+    FIELD_WIDTH_32        = 4,
+    FIELD_VALUES_INDEXED  = 5,
+    FIELD_VALUES_PREFIXED = 6,
 } record_width;
+
+typedef enum : uint8_t {
+    RECORD_KEYS_DYNAMIC = 0,
+    RECORD_KEYS_SPRING,
+} record_layout;
 
 typedef struct {
     uint64_t end_offset;
@@ -72,6 +78,9 @@ typedef struct {
 static_assert(LOG_SEV_FATAL < 8, "record severity fits in three bits");
 
 static constexpr uint32_t RECORD_WIDE_SEQ = (1u << 24) - 1;
+static constexpr unsigned RECORD_ROW_BITS = 5;
+static constexpr unsigned RECORD_ROWS     = 1u << RECORD_ROW_BITS;
+static constexpr size_t   RECORD_PREFIX   = 48;
 
 typedef struct {
     uint64_t     ts_ns;
@@ -79,7 +88,7 @@ typedef struct {
     uint32_t     seq : 24;
     uint32_t     extra : 8;
     uint32_t     read_ms;
-    uint32_t     msg_len;
+    uint32_t     msg_len; // Inline bytes only. Loki uses record_message_len for the complete line.
     uint8_t      refs;
     uint8_t      field_count;
     log_stream   stream : 1;
@@ -114,8 +123,10 @@ typedef struct {
     bool         msg_parsed;
     bool         lift_incomplete;
     bool         keys_plain;
+    bool         share_prefix;
     uint32_t     line_count;
 
+    record_layout    layout;
     const log_field *fields;
     uint32_t         field_count;
 } record_spec;
@@ -137,8 +148,24 @@ static inline const char *record_blob(const record *r)
     return r->msg + r->msg_len + (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0);
 }
 
+static inline bool record_indexed(const record *r)
+{
+    return r->field_width == FIELD_VALUES_INDEXED || r->field_width == FIELD_VALUES_PREFIXED;
+}
+
+static inline size_t record_message_len(const record *r)
+{
+    return (size_t)r->msg_len + (r->field_width == FIELD_VALUES_PREFIXED ? RECORD_PREFIX : 0);
+}
+
+void record_write_message(char *out, const record *r);
+// Consumes the original on success. A null result leaves it untouched.
+record *record_for_handoff(record *r);
+
 static inline size_t record_blob_len(const record *r)
 {
+    if (record_indexed(r))
+        return 1;
     return record_extra(r) - (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0) -
            (r->has_origin ? sizeof(record_origin) : 0) -
            (r->seq == RECORD_WIDE_SEQ ? sizeof(uint64_t) : 0);
