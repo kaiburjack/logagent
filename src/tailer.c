@@ -427,14 +427,9 @@ static bool deliver(tailer *t, source *src, entry *e)
 static bool continue_group(tailer *t, source *src, entry *e, const multiline_rule *r,
                            multiline_action act)
 {
-    if (group_at_caps(t, src, r)) {
-        if (!flush_group(t, src))
-            return false;
-        return group_open_capped(t, src, e, r);
-    }
-
+    // Reload can lower a cap while the next continuation is still unread.
     size_t limit = r->max_bytes ? LA_MIN(r->max_bytes, t->max_record_bytes) : t->max_record_bytes;
-    if (src->joined.len + 1 + e->msg_len > limit) {
+    if (group_at_caps(t, src, r) || src->joined.len + 1 + e->msg_len > limit) {
         bool joined = src->join_lines > 1;
         if (!flush_group(t, src))
             return false;
@@ -493,13 +488,15 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
         !(src->drain_capped && src->read_offset >= src->drain_to))
         return true;
 
-    uint32_t lines      = src->join_lines;
-    bool     file_ended = (src->retired || src->finished) && src->eof && !src->maybe_more;
+    bool file_ended = (src->retired || src->finished) && src->eof && !src->maybe_more;
+    // A changed boundary also schedules an immediate flush. It isn't a cut.
+    bool cut = src->join_lines > 1 && !file_ended &&
+               (src->join_deadline_ms || same_boundaries(src, rule_for(t, src)));
     if (!flush_group(t, src))
         return true;
     // A final group refused at EOF can succeed here before the next EOF pass.
     settle(src);
-    if (lines > 1 && !file_ended)
+    if (cut)
         metric_inc(tm(t, src, TM_JOIN_LIMIT));
     return false;
 }

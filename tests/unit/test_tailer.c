@@ -22,7 +22,9 @@ typedef struct {
     bool truncated[SINK_MAX];
     bool reassembled[SINK_MAX];
     bool joined[SINK_MAX];
+    uint32_t lines[SINK_MAX];
     uint64_t ts_ns[SINK_MAX];
+    uint64_t start[SINK_MAX];
     uint64_t end[SINK_MAX];
     uint64_t safe[SINK_MAX];
     int  n;
@@ -46,7 +48,9 @@ static bool collect(void *ud, const entry *e)
     s->truncated[s->n]   = e->truncated;
     s->reassembled[s->n] = e->reassembled;
     s->joined[s->n]      = e->joined;
+    s->lines[s->n]       = e->line_count;
     s->ts_ns[s->n]       = e->ts_ns;
+    s->start[s->n]       = e->start_offset;
     s->end[s->n]         = e->end_offset;
     s->safe[s->n]        = e->safe_end;
     s->n++;
@@ -2148,8 +2152,483 @@ static void test_empty_last_piece_at_the_exact_record_cap(void)
     tailer_free(&t);
 }
 
+// Keep the first read at EOF so the second write can race a reload, a
+// deadline or a late ACK without relying on the size of the read buffer.
+static void append_tail_input(const char *path, const char *input)
+{
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    CHECK(write(fd, input, strlen(input)) == (ssize_t)strlen(input));
+    close(fd);
+}
+
+static void test_reload_boundary_is_not_a_timeout(void)
+{
+    static const char input[] = TS " stdout F BEGIN first\n" TS " stdout F detail\n";
+    for (int change = 0; change < 3; change++) {
+        multiline_rule r = multiline_rule_defaults();
+        r.mode           = ML_PATTERN;
+        r.start          = "BEGIN*";
+        r.pattern_hash   = 1;
+        tailer t;
+        sink   s;
+        tailer_for(&t, &s, &r);
+        tailer_set_workload_labels(&t, false);
+        uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+        source *src = feed(&t, input);
+        CHECK(src->join_deadline_ms > now_mono_ms());
+        if (change == 0) {
+            r.mode = ML_INDENTED;
+        } else if (change == 1) {
+            r.start        = "NEXT*";
+            r.pattern_hash = 2;
+        } else {
+            tailer_set_multiline(&t, nullptr, nullptr);
+        }
+        tailer_refresh_group(&t, src);
+        s.refuse = 1;
+        CHECK(tailer_flush_expired(&t, src, now_mono_ms()));
+        CHECK_U64((uint64_t)s.n, 0);
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+        CHECK(!tailer_flush_expired(&t, src, now_mono_ms()));
+        CHECK_U64((uint64_t)s.n, 1);
+        CHECK_STR(s.msg[0], "BEGIN first\ndetail");
+        CHECK_U64(s.lines[0], 2);
+        CHECK_U64(s.safe[0], strlen(input));
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
+static void test_reduced_cap_before_an_unread_frame(void)
+{
+    static const char head[] = TS " stdout F head\n" TS " stdout F   frame\n";
+    static const char more[] = TS " stdout F   next\n";
+    for (int cap = 0; cap < 3; cap++) {
+        multiline_rule r = multiline_rule_defaults();
+        r.mode           = ML_INDENTED;
+        tailer t;
+        sink   s;
+        tailer_for(&t, &s, &r);
+        tailer_set_workload_labels(&t, false);
+        uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+        char path[sizeof(FEED_PATH)];
+        source *src = feed_file(&t, head, path);
+        append_tail_input(path, more);
+        if (cap == 0)
+            r.max_lines = 2;
+        else if (cap == 1)
+            r.max_bytes = strlen("head\n  frame");
+        else
+            t.max_record_bytes = strlen("head\n  frame");
+        tailer_refresh_group(&t, src);
+        CHECK(tailer_flush_expired(&t, src, now_mono_ms()));
+        s.refuse = 100;
+        pump_dry(&t, src);
+        CHECK_U64((uint64_t)s.n, 0);
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+        s.refuse = 0;
+        pump_dry(&t, src);
+        CHECK(tailer_flush_eof(&t, src));
+        CHECK_U64((uint64_t)s.n, 2);
+        CHECK_STR(s.msg[0], "head\n  frame");
+        CHECK_STR(s.msg[1], "  next");
+        CHECK(s.joined[0] && !s.joined[1]);
+        CHECK(!s.truncated[0] && !s.truncated[1]);
+        CHECK_U64(s.safe[0], strlen(head));
+        CHECK_U64(s.start[1], strlen(head));
+        CHECK_U64(s.safe[1], strlen(head) + strlen(more));
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
+static void test_reload_timeout_uses_the_last_fragment(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+    char path[sizeof(FEED_PATH)];
+    static const char head[] = TS " stderr F head\n" TS " stderr F   first\n";
+    static const char frag[] = TS " stderr P   second\n";
+    source *src = feed_file(&t, head, path);
+    mono_advance(500);
+    append_tail_input(path, frag);
+    pump_dry(&t, src);
+    uint64_t last = now_mono_ms();
+    mono_advance(50);
+    r.flush_timeout_ms = 2000;
+    tailer_refresh_group(&t, src);
+    CHECK(tailer_flush_expired(&t, src, last + 1000));
+    r.flush_timeout_ms = 100;
+    tailer_refresh_group(&t, src);
+    CHECK(tailer_flush_expired(&t, src, last + 99));
+    CHECK_U64((uint64_t)s.n, 0);
+    s.refuse = 1;
+    CHECK(tailer_flush_expired(&t, src, last + 100));
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    CHECK(!tailer_flush_expired(&t, src, last + 100));
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+    CHECK_STR(s.msg[0], "head\n  first");
+    CHECK_U64(s.safe[0], strlen(head));
+    CHECK(src->partial_active[1]);
+    src->finished = true;
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[1], "  second");
+    CHECK(s.reassembled[1] && !s.joined[1] && !s.truncated[1]);
+    CHECK_U64(s.start[1], strlen(head));
+    CHECK_U64(s.safe[1], strlen(head) + strlen(frag));
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_refused_cap_rolls_back_the_fragment(void)
+{
+    static const char head[]  = TS " stdout F head\n";
+    static const char input[] = TS " stdout F head\n" TS " stdout P   jo\n"
+                                "2026-08-21T09:00:01.000000000Z stdout F ined\n";
+    for (int cap = 0; cap < 3; cap++) {
+        multiline_rule r = multiline_rule_defaults();
+        r.mode           = ML_INDENTED;
+        tailer t;
+        sink   s;
+        tailer_for(&t, &s, &r);
+        if (cap == 0)
+            r.max_lines = 2;
+        else if (cap == 1)
+            r.max_bytes = strlen("head\n  joined");
+        else
+            t.max_record_bytes = strlen("head\n  joined");
+        tailer_set_workload_labels(&t, false);
+        uint64_t cuts   = metric_get(t.memo[TM_JOIN_LIMIT]);
+        uint64_t joined = metric_get(t.memo[TM_JOINED]);
+        s.refuse = 100;
+        source *src = feed(&t, input);
+        CHECK_U64((uint64_t)s.n, 0);
+        CHECK_U64(t.taken, 2);
+        CHECK_MEM(src->joined.p, src->joined.len, "head");
+        CHECK_U64(src->join_end_offset, strlen(head));
+        CHECK_U64(src->join_lines, 1);
+        CHECK(!src->join_reassembled && !src->join_truncated);
+        CHECK(src->partial_active[0]);
+        CHECK_MEM(src->partial[0].p, src->partial[0].len, "  jo");
+        CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+        CHECK_U64(metric_get(t.memo[TM_JOINED]), joined);
+        s.refuse = 0;
+        pump_dry(&t, src);
+        CHECK(!tailer_has_buffered(src));
+        CHECK_U64((uint64_t)s.n, 1);
+        CHECK_STR(s.msg[0], "head\n  joined");
+        CHECK_U64(s.lines[0], 2);
+        CHECK(s.joined[0] && s.reassembled[0] && !s.truncated[0]);
+        CHECK_U64(s.ts_ns[0], ns_of(TS));
+        CHECK_U64(s.start[0], 0);
+        CHECK_U64(s.end[0], strlen(input));
+        CHECK_U64(s.safe[0], strlen(input));
+        CHECK_U64(t.taken, 3);
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+        CHECK_U64(metric_get(t.memo[TM_JOINED]), joined + 1);
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
+static void test_end_marker_wins_over_the_line_cap(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_NODE;
+    r.max_lines      = 3;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+    static const char input[] = TS " stderr F Error: fail\n" TS " stderr F   code: 5\n"
+                                TS " stderr P }\n" TS " stderr F \n";
+    s.refuse = 100;
+    source *src = feed(&t, input);
+    CHECK_U64(src->join_lines, 2);
+    CHECK_U64(t.taken, 3);
+    s.refuse = 0;
+    pump_dry(&t, src);
+    CHECK(!tailer_has_buffered(src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "Error: fail\n  code: 5\n}");
+    CHECK(s.joined[0] && s.reassembled[0] && !s.truncated[0]);
+    CHECK_U64(s.lines[0], 3);
+    CHECK_U64(s.safe[0], strlen(input));
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_retry_only_the_overflowing_frame(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    r.max_bytes      = 12;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+    static const char head[]  = TS " stdout F head\n" TS " stdout F   one\n";
+    static const char input[] = TS " stdout F head\n" TS " stdout F   one\n"
+                                TS " stdout P   tw\n" TS " stdout F o\n" TS " stdout F   end\n";
+    s.refuse = 100;
+    source *src = feed(&t, input);
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    CHECK_MEM(src->joined.p, src->joined.len, "head\n  one");
+    s.refuse = 0;
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "head\n  one");
+    CHECK_STR(s.msg[1], "  two\n  end");
+    CHECK(s.joined[0] && !s.reassembled[0] && !s.truncated[0]);
+    CHECK(s.joined[1] && s.reassembled[1] && !s.truncated[1]);
+    CHECK_U64(s.safe[0], strlen(head));
+    CHECK_U64(s.start[1], strlen(head));
+    CHECK_U64(s.safe[1], strlen(input));
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_full_ring_after_flushing_the_previous_group(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, track_until_ack, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    static const char head[] = TS " stdout F first\n" TS " stdout F second\n"
+                               TS " stdout F   frame\n";
+    static const char json[] = TS " stdout P {\"id\":\n" TS " stdout F 3}\n";
+    char path[sizeof(FEED_PATH)];
+    source *src = feed_file(&t, head, path);
+    source_set_ring_max(src, 2);
+    append_tail_input(path, json);
+    pump_dry(&t, src);
+    CHECK(source_ring_full(src));
+    CHECK(!src->join_active && src->partial_active[0]);
+    CHECK_MEM(src->partial[0].p, src->partial[0].len, "{\"id\":");
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "first");
+    CHECK_STR(s.msg[1], "second\n  frame");
+    CHECK_U64(s.safe[1], strlen(head));
+    source_ack(src, src->ring_head + 1);
+    pump_dry(&t, src);
+    CHECK_U64(src->safe_offset, 0);
+    CHECK_U64((uint64_t)s.n, 2);
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, strlen(head));
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "{\"id\":3}");
+    CHECK(s.reassembled[2] && !s.joined[2] && !s.truncated[2]);
+    CHECK_U64(s.start[2], strlen(head));
+    CHECK_U64(s.safe[2], strlen(head) + strlen(json));
+    CHECK_U64(t.taken, 5);
+    CHECK(!tailer_has_buffered(src));
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_crossed_groups_hold_the_checkpoint_until_both_streams_close(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, track_until_ack, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    // Both switches close a group that encloses the other stream's first
+    // fragment. No interior offset can reconstruct all three messages.
+    static const char input[] = TS " stdout F head\n"
+                                TS " stderr P sid\n"
+                                TS " stdout F   frame\n"
+                                TS " stderr F e\n"
+                                TS " stdout P new\n"
+                                TS " stderr F   detail\n"
+                                TS " stdout F s\n";
+    source *src = feed(&t, input);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "head\n  frame");
+    CHECK_STR(s.msg[1], "side\n  detail");
+    CHECK(s.stream[0] == 'o' && s.joined[0] && !s.reassembled[0]);
+    CHECK(s.stream[1] == 'e' && s.joined[1] && s.reassembled[1]);
+    CHECK_U64(s.start[1], strlen(TS " stdout F head\n"));
+    CHECK_U64(s.safe[0], 0);
+    CHECK_U64(s.safe[1], 0);
+    source_ack(src, src->ring_head);
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, 0);
+    s.refuse = 1;
+    CHECK(!tailer_flush_eof(&t, src));
+    CHECK_U64(src->safe_offset, 0);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "news");
+    CHECK(s.stream[2] == 'o' && !s.joined[2] && s.reassembled[2]);
+    CHECK_U64(s.safe[2], strlen(input));
+    CHECK_U64(src->safe_offset, 0);
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, strlen(input));
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_rotation_during_the_closing_fragment(void)
+{
+    static const char input[] = TS " stderr F head\n" TS " stderr P   fr\n"
+                                TS " stderr F ame";
+    for (int late = 0; late <= 1; late++) {
+        multiline_rule r = multiline_rule_defaults();
+        r.mode           = ML_INDENTED;
+        tailer t;
+        sink   s = { 0 };
+        CHECK(tailer_init(&t, 4096, 256, 512, collect_and_settle, &s));
+        tailer_set_multiline(&t, rule_ret, &r);
+        tailer_set_workload_labels(&t, false);
+        uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+        char path[sizeof(FEED_PATH)];
+        source *src = feed_file(&t, input, path);
+        src->retired = true;
+        CHECK(tailer_last_line_open(src));
+        CHECK(tailer_flush_eof(&t, src));
+        CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
+        CHECK_U64((uint64_t)s.n, 0);
+        CHECK_U64(src->safe_offset, 0);
+        if (late) {
+            append_tail_input(path, "\n");
+            pump_dry(&t, src);
+            CHECK(!tailer_last_line_open(src));
+        } else {
+            unlink(path);
+        }
+        s.refuse = 1;
+        CHECK(!tailer_flush(&t, src));
+        CHECK_U64(src->safe_offset, 0);
+        CHECK(tailer_flush(&t, src));
+        CHECK_U64((uint64_t)s.n, 1);
+        CHECK_STR(s.msg[0], "head\n  frame");
+        CHECK(s.joined[0] && s.reassembled[0] && s.truncated[0] == !late);
+        CHECK_U64(s.lines[0], 2);
+        CHECK_U64(t.taken, 3);
+        CHECK_U64(src->safe_offset, strlen(input) + (size_t)late);
+        CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+        CHECK(!tailer_has_buffered(src));
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
+static void test_pause_resumes_at_the_first_unfinished_fragment(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, collect_and_settle, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    static const char head[]  = TS " stdout F head\n" TS " stdout F   frame\n";
+    static const char input[] = TS " stdout F head\n" TS " stdout F   frame\n"
+                                TS " stderr P unfin\n" TS " stderr F ish";
+    char path[sizeof(FEED_PATH)];
+    source *src = feed_file(&t, input, path);
+    src->excluded = true;
+    s.refuse = 1;
+    CHECK(!tailer_flush(&t, src));
+    CHECK_U64(src->safe_offset, 0);
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "head\n  frame");
+    CHECK_U64(src->safe_offset, strlen(head));
+    CHECK(!tailer_has_buffered(src));
+    append_tail_input(path, "ed\n");
+    src->excluded = false;
+    source_seek(src, src->safe_offset);
+    tailer_resume(src, true);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[1], "unfinished");
+    CHECK(s.stream[1] == 'e' && s.reassembled[1] && !s.truncated[1]);
+    CHECK_U64(s.start[1], strlen(head));
+    CHECK_U64(src->safe_offset, strlen(input) + 3);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_truncated_fragment_retries_once_at_the_record_cap(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    t.max_record_bytes = 8;
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+    uint64_t truncated = metric_get(t.memo[TM_TRUNCATED]);
+    static const char input[] = TS " stderr P abcdefg\n"
+                                "2026-08-21T09:00:02.000000000Z stderr F hij\n";
+    s.refuse = 1;
+    source *src = feed(&t, input);
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK(!src->partial_active[1] && src->join_active);
+    CHECK_U64(metric_get(t.memo[TM_TRUNCATED]), truncated);
+    CHECK(!tailer_flush_expired(&t, src, 0));
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "abcdefgh");
+    CHECK(s.truncated[0] && s.reassembled[0] && !s.joined[0]);
+    CHECK_U64(s.ts_ns[0], ns_of(TS));
+    CHECK_U64(s.lines[0], 1);
+    CHECK_U64(s.safe[0], strlen(input));
+    CHECK_U64(t.taken, 2);
+    CHECK_U64(metric_get(t.memo[TM_TRUNCATED]), truncated + 1);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
 void suite_tailer(void)
 {
+    test_run("tailer/crossed-groups-hold-the-checkpoint",
+             test_crossed_groups_hold_the_checkpoint_until_both_streams_close);
+    test_run("tailer/rotation-during-the-closing-fragment",
+             test_rotation_during_the_closing_fragment);
+    test_run("tailer/pause-resumes-at-the-first-unfinished-fragment",
+             test_pause_resumes_at_the_first_unfinished_fragment);
+    test_run("tailer/truncated-fragment-retries-once-at-the-record-cap",
+             test_truncated_fragment_retries_once_at_the_record_cap);
+    test_run("tailer/refused-cap-rolls-back-the-fragment",
+             test_refused_cap_rolls_back_the_fragment);
+    test_run("tailer/end-marker-wins-over-the-line-cap", test_end_marker_wins_over_the_line_cap);
+    test_run("tailer/retry-only-the-overflowing-frame", test_retry_only_the_overflowing_frame);
+    test_run("tailer/full-ring-after-flushing-the-previous-group",
+             test_full_ring_after_flushing_the_previous_group);
+    test_run("tailer/reload-boundary-is-not-a-timeout", test_reload_boundary_is_not_a_timeout);
+    test_run("tailer/reduced-cap-before-unread-frame", test_reduced_cap_before_an_unread_frame);
+    test_run("tailer/reload-timeout-uses-the-last-fragment",
+             test_reload_timeout_uses_the_last_fragment);
     test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
     test_run("tailer/resume-that-cannot-read-back-says-so",
              test_resume_that_cannot_read_back_says_so);
