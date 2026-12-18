@@ -835,6 +835,72 @@ static void test_auto_locks_go_on_a_panic_head(void)
     tailer_free(&t);
 }
 
+static void test_auto_timestamp_keeps_logfmt_separate(void)
+{
+    static const char LINES[] =
+        TS " stdout F " TS "\tinfo\tproxy ready\n"
+        TS " stdout F start_time=" TS " method=GET path=\"/a b\" response_code=200\n"
+        TS " stdout F method=POST path=/b response_code=503\n"
+        TS " stdout F " TS "\terror\trequest failed\n"
+        TS " stdout F     trace=abc span=def\n"
+        TS " stdout F reason=invalid user input\n"
+        TS " stdout F reason=foo detail=\"unfinished string\n"
+        TS " stdout F " TS "\tinfo\trecovered\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, LINES);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 5);
+    CHECK_STR(s.msg[0], TS "\tinfo\tproxy ready");
+    CHECK_STR(s.msg[1], "start_time=" TS " method=GET path=\"/a b\" response_code=200");
+    CHECK_STR(s.msg[2], "method=POST path=/b response_code=503");
+    CHECK(!s.joined[0] && !s.joined[1] && !s.joined[2]);
+    CHECK_STR(s.msg[3], TS "\terror\trequest failed\n    trace=abc span=def\n"
+                        "reason=invalid user input\nreason=foo detail=\"unfinished string");
+    CHECK(s.joined[3]);
+    CHECK_STR(s.msg[4], TS "\tinfo\trecovered");
+    source_release(src);
+    tailer_free(&t);
+
+    r.mode = ML_TIMESTAMP;
+    tailer_for(&t, &s, &r);
+    src = feed(&t, LINES);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK(s.joined[0] && s.joined[1]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_logfmt_retries_after_a_timestamp(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    s.refuse = 100;
+    const char *input = TS " stdout F " TS "\tinfo\tproxy ready\n"
+                        TS " stdout P method=GET path=\"/he\n"
+                        TS " stdout F alth\" response_code=200\n";
+    source *src = feed(&t, input);
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK(src->join_active);
+    s.refuse = 0;
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], TS "\tinfo\tproxy ready");
+    CHECK_STR(s.msg[1], "method=GET path=\"/health\" response_code=200");
+    CHECK(s.reassembled[1] && !s.joined[1]);
+    CHECK_U64(s.safe[1], strlen(input));
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_auto_timestamp_outranks_a_later_panic(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1556,6 +1622,8 @@ void suite_tailer(void)
     test_run("tailer/auto-postgres", test_auto_locks_postgres);
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
+    test_run("tailer/auto-timestamp-logfmt", test_auto_timestamp_keeps_logfmt_separate);
+    test_run("tailer/auto-logfmt-retry", test_auto_logfmt_retries_after_a_timestamp);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
     test_run("tailer/a-long-line-read-whole-is-cut", test_a_long_line_read_whole_is_cut);
     test_run("tailer/an-empty-first-line-is-a-group-like-any-other",

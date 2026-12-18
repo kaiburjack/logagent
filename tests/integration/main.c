@@ -31186,11 +31186,13 @@ static void scenario_loki_istio_logfmt_access_lines(void)
     CHECK(it_stub_start(&stub, port, e.root, 204));
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
     loki_config(&e, port,
-                "    batch_entries: 3\n"
+                "    batch_entries: 4\n"
                 "    label_fields: [response_code]\n"
                 "parse:\n"
+                "  multiline: { default: auto, flush_timeout: 100ms }\n"
                 "  text: { default: istio }\n");
 
+    it_append_cri(log, TS, "stdout", "F", TS "\tinfo\tproxy ready");
     // The last two path pairs have 123 and 124 bytes of key and value.
     static const struct {
         int code, path_len;
@@ -31206,7 +31208,7 @@ static void scenario_loki_istio_logfmt_access_lines(void)
         it_append_cri(log, TS, "stdout", "F", lines[i]);
     }
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(rows), 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1 + _Countof(rows), 5000));
 
     char   body[4096];
     size_t n = it_stub_last_body(&stub, body, sizeof(body));

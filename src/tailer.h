@@ -28,6 +28,7 @@ typedef struct {
     log_severity     severity;
     const log_field *fields;
     uint32_t         field_count;
+    const struct logfmt_scan *logfmt; // Valid only during the synchronous emit.
 } entry;
 
 typedef bool (*tailer_emit_fn)(void *ud, const entry *e);

@@ -3402,6 +3402,13 @@ Loki, unreadable in both backends.
 | `postgres` | PostgreSQL's and Pgpool-II's DETAIL, HINT, STATEMENT, CONTEXT, QUERY and LOCATION lines, and tab-led lines (a statement spanning lines), continue the message before them. An error and everything the server wrote about it stay one record |
 | `auto` | nothing until the file shows a timestamp-led line, then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A stream locks to `node` on an Error-led line, a V8 frame or a pino-pretty clock head; to `indented` on a klog header (`E0824 ...`), for the tab-led continuation detail klog writers append; to `postgres` on a PostgreSQL or pgpool line, ahead of the timestamp lock it would also take; to `go` on a Go runtime dump (`panic:`, `fatal error:`, `SIGQUIT:`), so the goroutine dump is one record. A file with none of these never joins, the safe choice. Decided per file and stream, and kept across restarts in `<checkpoint.path>.voices`, so a file read again from its position is grouped as before, not by the line it resumes on |
 
+With `auto`, a stream that starts with timestamped messages can also carry standalone logfmt
+records. For example, Istio writes timestamped startup messages before its first
+`start_time=… method=GET path="/ok" response_code=200` access log. An unindented line starting
+with a letter or underscore and made up of at least two space-separated pairs closes any open
+group and ships immediately. Later timestamped messages still collect their trace lines.
+Use explicit `timestamp` mode if unindented pairs are part of the preceding record.
+
 There is no regex engine, on purpose: a lot of code with pathological backtracking, run once per
 line on every node. A glob that would cost more than a few line reads to backtrack (`*aaa…ab`
 against a long line of `a`s) is matched as an automaton instead. So no pattern, a LogConfig's

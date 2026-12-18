@@ -10,6 +10,7 @@
 
 #include "log.h"
 #include "phase.h"
+#include "text.h"
 #include "util.h"
 
 static constexpr size_t PENDING_KEEP = 4096;
@@ -172,6 +173,7 @@ static bool emit_entry(tailer *t, entry *e)
     if (e->msg_len > t->max_record_bytes) {
         e->msg_len   = t->max_record_bytes;
         e->truncated = true;
+        e->logfmt    = nullptr;
     }
     if (e->line_count == 0)
         e->line_count = 1;
@@ -326,6 +328,17 @@ static bool deliver(tailer *t, source *src, entry *e)
                : *lock == 4 ? ML_GO
                : *lock == 5 ? ML_POSTGRES
                             : ML_NONE;
+        // Istio startup messages can establish timestamp joining before the
+        // first logfmt access line. Flush and emit it without changing the lock.
+        logfmt_scan scan;
+        if (mode == ML_TIMESTAMP && !e->malformed &&
+            text_logfmt_record(e->msg, e->msg_len, &scan)) {
+            if (!flush_group(t, src))
+                return false;
+            entry single = *e;
+            single.logfmt = &scan;
+            return emit_entry(t, &single);
+        }
     }
 
     if (mode == ML_NONE || !multiline_active(r)) {

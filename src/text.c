@@ -5,10 +5,7 @@
 #include "record.h"
 #include "util.h"
 
-typedef struct {
-    const char *s;
-    size_t      len;
-} token;
+typedef text_token token;
 
 [[gnu::always_inline]] static inline bool is_digit(char c)
 {
@@ -294,11 +291,6 @@ static inline size_t pair_stop(const char *s, size_t i, size_t len, char a, char
     *v = (token){ s + vs, i - vs };
     return i;
 }
-
-typedef struct {
-    token key, val;
-    bool  plain, esc;
-} logfmt_pair;
 
 static bool plain_key(char first, size_t len, uint8_t classes)
 {
@@ -2349,14 +2341,11 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     return accept(out, h.sev, m, mn);
 }
 
-// Auto, Go and Istio require at least two complete pairs before committing
-// any fields. Retain the tokens from that probe for ordinary access lines.
-static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
-                         size_t len, parsed_line *out)
+// Require at least two complete pairs before committing any fields.
+static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool standalone)
 {
-    logfmt_pair scanned[64];
-    size_t      pairs = 0;
-    bool        reuse = true;
+    size_t pairs = 0;
+    bool   reuse = true;
     for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
         size_t  key  = i;
         size_t  stop = len - i > 64 ? i + 64 : len;
@@ -2371,19 +2360,43 @@ static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const cha
         i = pair_value(s, i + 1, len, true, &pair.val, &pair.esc);
         if (quoted && pair.val.s + pair.val.len == s + len)
             return false;
+        if (standalone && (!(classes & KEY_ALNUM) || (i < len && s[i] != ' ')))
+            return false;
         // The probe splits unquoted values only on spaces. The permissive
         // parser also splits on tabs and skips punctuation-only names.
         if (!quoted && i < len && s[i] == '\t') {
             reuse = false;
             i = find_byte(s, i, len, ' ');
         }
-        if (pairs >= _Countof(scanned) || !(classes & KEY_ALNUM))
+        if (pairs >= _Countof(scan->pairs) || !(classes & KEY_ALNUM))
             reuse = false;
         if (reuse)
-            scanned[pairs] = pair;
+            scan->pairs[pairs] = pair;
         pairs++;
     }
-    return pairs >= 2 && parse_pairs(scratch, cfg, s, len, out, reuse ? scanned : nullptr, pairs);
+    scan->count = reuse ? pairs : 0;
+    return pairs >= 2;
+}
+
+bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan)
+{
+    if (!g_keyclass_ready)
+        keyclass_init();
+    return scan_logfmt(line, len, scan, true);
+}
+
+bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out, const logfmt_scan *scan)
+{
+    return parse_pairs(scratch, cfg, line, len, out, scan->count ? scan->pairs : nullptr, scan->count);
+}
+
+static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
+                         size_t len, parsed_line *out)
+{
+    logfmt_scan scan;
+    return scan_logfmt(s, len, &scan, false) &&
+           text_parse_logfmt_scan(scratch, cfg, s, len, out, &scan);
 }
 
 static bool parse_istio_mode(arena *scratch, const json_parse_config *cfg, const char *line,

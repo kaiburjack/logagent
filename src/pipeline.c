@@ -1169,16 +1169,18 @@ bool pipeline_emit(void *ud, const entry *e)
 
     if (!pl.matched && !e->made) {
         text_mode mode = text_mode_for(p, e->src);
-        if (mode == TEXT_AUTO) {
-            int       si  = e->stream == LOG_STREAM_STDERR ? 1 : 0;
+        int       si   = e->stream == LOG_STREAM_STDERR ? 1 : 0;
+        if (e->logfmt && (mode == TEXT_ISTIO || mode == TEXT_GO || mode == TEXT_LOGFMT ||
+                          (mode == TEXT_AUTO && e->src->text_memo[si] == TEXT_LOGFMT))) {
+            text_matched = text_parse_logfmt_scan(&p->scratch, &p->cfg->json, e->msg,
+                                                  e->msg_len, &pl, e->logfmt);
+        } else if (mode == TEXT_AUTO) {
             text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl,
                                         (text_mode)e->src->text_memo[si]);
             if (won != TEXT_NONE)
                 e->src->text_memo[si] = (uint8_t)won;
             text_matched = pl.matched;
-            mode         = TEXT_NONE;
-        }
-        if (mode != TEXT_NONE) {
+        } else if (mode != TEXT_NONE) {
             text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
             text_matched = pl.matched;
         }

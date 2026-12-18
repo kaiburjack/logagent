@@ -38,4 +38,36 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
 
 bool text_postgres_head(const char *line, size_t len, bool *part);
 
+typedef struct {
+    const char *s;
+    size_t      len;
+} text_token;
+
+typedef struct {
+    text_token key, val;
+    bool       plain, esc;
+} logfmt_pair;
+
+// Borrowed slices of one line. A zero count means the normal parser must
+// rescan (e.g. more pairs than fit here).
+typedef struct logfmt_scan {
+    size_t      count;
+    logfmt_pair pairs[64];
+} logfmt_scan;
+
+bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan);
+
+static inline bool text_logfmt_record(const char *line, size_t len, logfmt_scan *scan)
+{
+    // Keep indented context in its group and skip timestamp-led lines.
+    if (!len)
+        return false;
+    char c = line[0];
+    return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') &&
+           text_scan_logfmt(line, len, scan);
+}
+
+bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out, const logfmt_scan *scan);
+
 #endif
