@@ -392,6 +392,21 @@ static bool introduces_error(const char *s, size_t n, bool python)
     return python;
 }
 
+static bool bracketed_level(const char *line, size_t len)
+{
+    // CoreDNS uses [ERROR] and [INFO]. A Go dump can also contain
+    // [signal ...] or a numeric index, neither of which starts a log.
+    if (len < 6 || line[0] != '[')
+        return false;
+    size_t i = 1;
+    while (i < len && i <= 13 &&
+           ((line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= 'a' && line[i] <= 'z')))
+        i++;
+    log_severity level;
+    return i + 1 < len && line[i] == ']' && (line[i + 1] == ' ' || line[i + 1] == '\t') &&
+           log_severity_parse(line + 1, i - 1, &level);
+}
+
 multiline_action multiline_classify_auto(multiline_mode mode, const char *first, size_t first_len,
                                          size_t group_len, const char *line, size_t len)
 {
@@ -437,7 +452,8 @@ multiline_action multiline_classify_auto(multiline_mode mode, const char *first,
     // records on a mixed stream without changing its saved mode.
     if (text_nginx_access(line, len) || text_haproxy_access(line, len))
         return ML_SINGLE;
-    if (first && (text_klog_header(line, len) || text_klog_header(first, first_len)))
+    if (first && (bracketed_level(line, len) || text_klog_header(line, len) ||
+                  text_klog_header(first, first_len)))
         return ML_START;
     if (first && line_error_led(first, first_len))
         return brace_close(line, without_cr(line, len)) ? ML_END : ML_START;

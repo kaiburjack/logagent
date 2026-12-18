@@ -1180,6 +1180,11 @@ bool pipeline_emit(void *ud, const entry *e)
                            (mode == TEXT_AUTO && e->src->text_memo[si] == TEXT_LOGFMT)))) {
             text_matched = text_parse_logfmt_scan(&p->scratch, &p->cfg->json, e->msg,
                                                   e->msg_len, &pl, e->logfmt);
+        } else if (!e->joined && (mode == TEXT_ISTIO || mode == TEXT_GO) &&
+                   text_logfmt_lead(e->msg, e->msg_len)) {
+            // These prefixes cannot be bracketed Envoy or dated diagnostics.
+            text_matched = text_probe_logfmt_single(&p->scratch, &p->cfg->json, e->msg,
+                                                    e->msg_len, &pl);
         } else if (mode == TEXT_AUTO) {
             text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl,
                                         (text_mode)e->src->text_memo[si]);

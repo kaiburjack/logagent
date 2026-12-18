@@ -418,6 +418,31 @@ static bool msg_is(const parsed_line *pl, const char *want)
     return pl->msg_len == n && memcmp(pl->msg, want, n) == 0;
 }
 
+static void test_go_and_istio_crlf_headers(void)
+{
+    const char *line = "2026/12/18 14:31:06 INFO delivering path=/root\r";
+    const text_mode modes[] = { TEXT_GO, TEXT_ISTIO };
+    for (size_t i = 0; i < _Countof(modes); i++) {
+        parsed_line pl = run(modes[i], line);
+        CHECK(field_is(&pl, "path", "/root"));
+        CHECK_MEM(pl.msg, pl.msg_len, "delivering path=/root\r");
+        pl = run(modes[i], "2026/12/18 14:31:06 ERROR\r");
+        CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+        pl = run(modes[i], "2026/12/18 14:31:06 INFO delivering path=/root\r\n\tserver.go:27");
+        CHECK(field_is(&pl, "path", "/root"));
+        CHECK_MEM(pl.msg, pl.msg_len, "delivering path=/root\r\n\tserver.go:27");
+    }
+    json_parse_config cfg = limits();
+    parsed_line pl = { 0 };
+    CHECK(text_detect(scratch_arena(), &cfg, line, strlen(line), &pl, TEXT_NONE) == TEXT_GO);
+    CHECK(field_is(&pl, "path", "/root"));
+    pl = run(TEXT_ISTIO, "2026-12-18T14:31:06Z\tinfo\tads\tconnected\tid=2\r");
+    CHECK(field_is(&pl, "id", "2"));
+    CHECK_MEM(pl.msg, pl.msg_len, "connected");
+    pl = run(TEXT_ISTIO, "2026-12-18T14:31:06Z\tinfo\tads\tconnected\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "connected\r");
+}
+
 static void test_go_std_console(void)
 {
     parsed_line pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO starting server port=8080");
@@ -2604,6 +2629,7 @@ void suite_text(void)
     test_run("text/istio-joined-detail", test_istio_joined_detail);
     test_run("text/istio-go-standard", test_istio_go_standard_line);
     test_run("text/go-std-console", test_go_std_console);
+    test_run("text/go-and-istio-crlf-headers", test_go_and_istio_crlf_headers);
     test_run("text/go-std-joined-detail", test_go_std_joined_detail);
     test_run("text/go-std-auto-detected", test_go_std_auto_detected);
     test_run("text/every-voice-after-every-other", test_every_voice_after_every_other);

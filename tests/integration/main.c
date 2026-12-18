@@ -23249,23 +23249,28 @@ static void scenario_go_panic_after_a_dated_line_is_fatal(void)
     env_done(&e);
 }
 
-static void scenario_multiline_logfmt_header(void)
+static void check_multiline_logfmt_header(const char *mode)
 {
     env e;
     env_init(&e);
-    char *log = parse_env(&e, "parse:\n"
-                              "  text: { default: logfmt }\n"
-                              "  multiline: { default: indented, flush_timeout: 100ms }\n");
+    char config[192];
+    snprintf(config, sizeof(config),
+             "parse:\n"
+             "  text: { default: %s }\n"
+             "  multiline: { default: indented, flush_timeout: 100ms }\n", mode);
+    char *log = parse_env(&e, config);
     it_append_cri(log, TS, "stdout", "F", "level=error msg=\"request failed\" id=abc");
     it_append_cri(log, TS, "stdout", "F", "\ttrace=123");
     it_append_cri(log, TS, "stdout", "F", "\tlevel=warn");
     it_append_cri(log, TS, "stdout", "F", "level=info msg=recovered id=xyz\r");
+    it_append_cri(log, TS, "stdout", "F", "msg=single");
     env_start_config(&e);
-    if (expect_lines(&e, 2, 5000)) {
+    if (expect_lines(&e, 3, 5000)) {
         it_lines l = it_read_lines(e.out);
-        CHECK_U64(l.count, 2);
+        CHECK_U64(l.count, 3);
         CHECK(has_message(&l, "request failed\n\ttrace=123\n\tlevel=warn"));
         CHECK(has_message(&l, "recovered"));
+        CHECK(has_message(&l, strcmp(mode, "logfmt") == 0 ? "single" : "msg=single"));
         CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"error\"}"), 1);
         CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"info\"}"), 1);
         CHECK_U64(metric_now(e.port, "logagent_fields_lifted_total"), 2);
@@ -23274,6 +23279,13 @@ static void scenario_multiline_logfmt_header(void)
     env_stop(&e);
     free(log);
     env_done(&e);
+}
+
+static void scenario_multiline_logfmt_header(void)
+{
+    check_multiline_logfmt_header("logfmt");
+    check_multiline_logfmt_header("istio");
+    check_multiline_logfmt_header("go");
 }
 
 static void scenario_multiline_python_severity(void)

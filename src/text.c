@@ -521,6 +521,9 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     const char *rest     = t1 + 1;
     size_t      rest_len = first_line(rest, len - ts_len - 1);
     size_t      head     = ts_len + 1 + rest_len;
+    bool final_cr = head == len && rest_len && rest[rest_len - 1] == '\r';
+    if (final_cr)
+        rest_len--;
 
     const char *t2 = mem_find(rest, '\t', rest_len);
     if (!t2)
@@ -567,6 +570,8 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     out->msg_len = (size_t)((chunk[n - 1].s + chunk[n - 1].len) - chunk[first].s);
     if (head < len)
         append_detail(scratch, out, line, head, len);
+    else if (final_cr && out->msg + out->msg_len == rest + rest_len)
+        out->msg_len++;
     out->matched = true;
     return true;
 }
@@ -627,6 +632,8 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
 
     size_t full = len;
     len = at + first_line(line + at, len - at);
+    if (len == full)
+        len = at + without_cr(line + at, len - at);
     size_t end = find_byte(line, at, len, ' ');
     if (go_std_caller(scratch, out, cfg, line, at, end)) {
         at  = skip_byte(line, end, len, ' ');
@@ -2670,13 +2677,21 @@ bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const 
     return parse_pairs(scratch, cfg, line, len, out, scan->count ? scan->pairs : nullptr, scan->count);
 }
 
+bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
+{
+    if (!g_keyclass_ready)
+        keyclass_init();
+    logfmt_scan scan;
+    return scan_logfmt(line, len, &scan, false) &&
+           text_parse_logfmt_scan(scratch, cfg, line, len, out, &scan);
+}
+
 static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
                          size_t len, parsed_line *out)
 {
-    logfmt_scan scan;
     size_t head = first_line(s, len);
-    if (!scan_logfmt(s, head, &scan, false) ||
-        !text_parse_logfmt_scan(scratch, cfg, s, head, out, &scan))
+    if (!text_probe_logfmt_single(scratch, cfg, s, head, out))
         return false;
     if (head < len)
         append_detail(scratch, out, s, head, len);

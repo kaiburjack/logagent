@@ -62,15 +62,23 @@ typedef struct logfmt_scan {
 
 bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan);
 
-static inline bool text_logfmt_record(const char *line, size_t len, logfmt_scan *scan)
+static inline bool text_logfmt_lead(const char *line, size_t len)
 {
     // Keep indented context in its group and skip timestamp-led lines.
     if (!len)
         return false;
     char c = line[0];
-    return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') &&
-           text_scan_logfmt(line, len, scan);
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
+
+static inline bool text_logfmt_record(const char *line, size_t len, logfmt_scan *scan)
+{
+    return text_logfmt_lead(line, len) && text_scan_logfmt(line, len, scan);
+}
+
+// Istio and Go accept a complete line of at least two pairs.
+bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out);
 
 // One physical line. Pass nullptr when the tailer hasn't already scanned it.
 bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,

@@ -1105,6 +1105,46 @@ static void test_auto_error_context_and_access_boundaries(void)
     tailer_free(&t);
 }
 
+static void test_auto_bracketed_levels_after_go_dump(void)
+{
+#define KLOG "I0824 10:00:02.000000       1 x.go:1] starting"
+#define DNS_ERROR "[ERROR] plugin/errors: upstream timeout"
+#define DNS_INFO "[INFO] plugin/reload: Running configuration SHA512 = 1b22"
+    const char *input = TS " stdout F " KLOG "\n"
+                        TS " stdout F panic: bad handler\n"
+                        TS " stdout F [signal SIGSEGV: segmentation violation]\n"
+                        TS " stdout F goroutine 1 [running]:\n"
+                        TS " stdout F main.main()\n"
+                        TS " stdout F \t/app/main.go:12 +0x1d\n"
+                        TS " stdout F " DNS_ERROR "\n"
+                        TS " stdout F " DNS_INFO "\n"
+                        TS " stderr F " TS " INFO ready\n"
+                        TS " stderr F " DNS_ERROR "\n"
+                        TS " stderr F \tresolver.go:2\n"
+                        TS " stderr F " DNS_INFO "\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, input);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 7);
+    CHECK_STR(s.msg[0], KLOG);
+    CHECK_STR(s.msg[1], "panic: bad handler\n[signal SIGSEGV: segmentation violation]\n"
+                        "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x1d");
+    CHECK_STR(s.msg[2], DNS_ERROR);
+    CHECK_STR(s.msg[3], DNS_INFO);
+    CHECK_STR(s.msg[4], TS " INFO ready");
+    CHECK_STR(s.msg[5], DNS_ERROR "\n\tresolver.go:2");
+    CHECK_STR(s.msg[6], DNS_INFO);
+    source_release(src);
+    tailer_free(&t);
+#undef KLOG
+#undef DNS_ERROR
+#undef DNS_INFO
+}
+
 static void test_auto_timestamped_exception_context(void)
 {
 #define HEAD TS " stdout F 2026/12/18 14:31:06 "
@@ -2143,6 +2183,7 @@ void suite_tailer(void)
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/malformed-during-partial", test_malformed_line_during_partial);
     test_run("tailer/timestamped-exception-context", test_auto_timestamped_exception_context);
+    test_run("tailer/bracketed-levels-after-go-dump", test_auto_bracketed_levels_after_go_dump);
     test_run("tailer/a-malformed-line-takes-its-neighbours-time",
              test_a_malformed_line_takes_its_neighbours_time);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);

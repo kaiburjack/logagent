@@ -371,7 +371,8 @@ static bool deliver(tailer *t, source *src, entry *e)
                : *lock == 4 ? ML_GO
                : *lock == 5 ? ML_POSTGRES
                             : ML_NONE;
-        if (mode == ML_NONE && !e->malformed && multiline_python_header(e->msg, e->msg_len))
+        if (mode == ML_NONE && !e->malformed && e->msg_len &&
+            (e->msg[0] == 'T' || e->msg[0] == ' ') && multiline_python_header(e->msg, e->msg_len))
             mode = ML_PYTHON;
         // A Go process can log through klog until the runtime takes over.
         // Follow this dump without changing how we group later messages.
