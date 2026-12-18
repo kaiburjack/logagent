@@ -62,11 +62,13 @@ typedef enum : uint8_t {
     FIELD_WIDTH_32        = 4,
     FIELD_VALUES_INDEXED  = 5,
     FIELD_VALUES_PREFIXED = 6,
+    FIELD_IN_MESSAGE      = 7,
 } record_width;
 
 typedef enum : uint8_t {
     RECORD_KEYS_DYNAMIC = 0,
     RECORD_KEYS_SPRING,
+    RECORD_KEYS_LOGFMT,
 } record_layout;
 
 typedef struct {
@@ -220,7 +222,7 @@ void record_abandon(record *r);
 typedef struct {
     const char  *p;
     const char  *end;
-    const char  *keys;
+    const char  *keys; // Key table, or the message base for FIELD_IN_MESSAGE.
     record_width width;
 } record_field_iter;
 
@@ -234,6 +236,8 @@ static inline uint16_t record_key_length_bit(size_t len)
 
 static inline size_t record_field_data_bytes(const record *r)
 {
+    if (r->field_width == FIELD_IN_MESSAGE)
+        return load_u32(record_blob(r));
     if (r->shared_keys)
         return record_blob_len(r) + record_shared_bytes(r) - r->field_count;
     return record_blob_len(r) - 2u * r->field_width * r->field_count;

@@ -235,9 +235,58 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
     return keys;
 }
 
+// Access logs without a separate message keep the original line. Store
+// offsets into its owned copy when all the fields are still part of it.
+typedef struct {
+    uint16_t key, key_len, val, val_len;
+} message_field;
+
+static uint32_t message_field_bytes(const record_spec *spec)
+{
+    if (spec->msg_len > UINT16_MAX || !spec->msg)
+        return 0;
+    uint32_t bytes = 0, values = 0;
+    for (uint32_t i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        uintptr_t        key = (uintptr_t)f->key - (uintptr_t)spec->msg;
+        uintptr_t        val = (uintptr_t)f->val - (uintptr_t)spec->msg;
+        // Unescaping, truncation or redaction may have replaced either span.
+        if (key > spec->msg_len || f->key_len > spec->msg_len - key ||
+            val > spec->msg_len || f->val_len > spec->msg_len - val)
+            return 0;
+        bytes += f->key_len + f->val_len;
+        values += 1 + f->val_len;
+    }
+    // Prefer the shared key/value table for small rows.
+    size_t offsets = sizeof(bytes) + spec->field_count * sizeof(message_field);
+    return values > ROW_BYTES && values > offsets ? bytes : 0;
+}
+
+static void store_message_fields(char *p, const record_spec *spec, uint32_t bytes)
+{
+    memcpy(p, &bytes, sizeof(bytes));
+    p += sizeof(bytes);
+    for (uint32_t i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        message_field field = {
+            (uint16_t)((uintptr_t)f->key - (uintptr_t)spec->msg), (uint16_t)f->key_len,
+            (uint16_t)((uintptr_t)f->val - (uintptr_t)spec->msg), (uint16_t)f->val_len,
+        };
+        memcpy(p, &field, sizeof(field));
+        p += sizeof(field);
+    }
+}
+
 static record_keys *size_fields(const record_spec *spec, record_keys **cache,
                                 record_width *width, size_t *blob)
 {
+    if (spec->layout == RECORD_KEYS_LOGFMT) {
+        *blob = message_field_bytes(spec);
+        if (*blob) {
+            *width = FIELD_IN_MESSAGE;
+            return nullptr;
+        }
+    }
     record_keys *keys = cache ? *cache : nullptr;
     uint32_t i = 0;
     if (keys && keys->count == spec->field_count) {
@@ -396,14 +445,18 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     source *src = spec->src;
     if (cache && (!src || (src->field_keys && src->field_keys != *cache)))
         cache = nullptr;
-    size_t       blob  = 0;
-    record_width width = FIELD_WIDTH_8;
-    record_keys *keys  = spec->field_count ? size_fields(spec, cache, &width, &blob) : nullptr;
-    bool shared_tail   = keys && share_tail(keys, &spec->fields[spec->field_count - 1]);
+    size_t       blob         = 0;
+    record_width width        = FIELD_WIDTH_8;
+    record_keys *keys         = spec->field_count ? size_fields(spec, cache, &width, &blob) : nullptr;
+    bool         shared_tail  = keys && share_tail(keys, &spec->fields[spec->field_count - 1]);
+    uint32_t     bytes_in_msg = 0;
     if (keys) {
         blob = blob - keys->bytes + spec->field_count;
         if (shared_tail)
             blob -= keys->tail_len;
+    } else if (width == FIELD_IN_MESSAGE) {
+        bytes_in_msg = (uint32_t)blob;
+        blob         = sizeof(bytes_in_msg) + spec->field_count * sizeof(message_field);
     } else
         blob += 2u * width * spec->field_count;
 
@@ -481,6 +534,8 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     }
     if (row >= 0)
         *fields = (char)row;
+    else if (bytes_in_msg)
+        store_message_fields(fields, spec, bytes_in_msg);
     else if (pack)
         memcpy(fields, packed, blob);
     else if (spec->field_count)
@@ -608,6 +663,10 @@ void record_fields_begin(const record *r, record_field_iter *it)
     it->end   = it->p + (row ? row->len : record_blob_len(r));
     it->width = r->field_width;
     it->keys  = r->shared_keys ? r->src->field_keys->names : nullptr;
+    if (it->width == FIELD_IN_MESSAGE) {
+        it->keys = r->msg;
+        it->p += sizeof(uint32_t);
+    }
 }
 
 bool record_field_next(record_field_iter *it, log_field *out)
@@ -616,6 +675,16 @@ bool record_field_next(record_field_iter *it, log_field *out)
         return false;
 
     if (it->keys) {
+        if (it->width == FIELD_IN_MESSAGE) {
+            message_field field;
+            memcpy(&field, it->p, sizeof(field));
+            it->p += sizeof(field);
+            out->key     = it->keys + field.key;
+            out->key_len = field.key_len;
+            out->val     = it->keys + field.val;
+            out->val_len = field.val_len;
+            return true;
+        }
         out->key_len = (uint8_t)*it->keys++;
         out->key     = it->keys;
         it->keys += out->key_len;

@@ -80,6 +80,69 @@ static void test_logfmt(void)
     CHECK_U64(pl.field_count, 0);
 }
 
+static void test_logfmt_indexed_fields(void)
+{
+    static const char LINE[] =
+        "tame=slow time=1756000000 level=warn msg=\"GET /ok\" response_code=503 "
+        "upstream_host=example:8080";
+    // The slot containing time also sees tame.
+    CHECK_U64(key_bloom_bit("tame", 4), key_bloom_bit("time", 4));
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    parsed_line pl = { 0 };
+    CHECK(text_parse(TEXT_ISTIO, scratch_arena(), &cfg, LINE, sizeof(LINE) - 1, &pl));
+    CHECK(pl.matched && pl.keys_plain && !pl.lift_incomplete);
+    CHECK(pl.has_ts && pl.severity == LOG_SEV_WARN);
+    CHECK_U64(pl.ts_ns, UINT64_C(1756000000000000000));
+    CHECK_MEM(pl.msg, pl.msg_len, "GET /ok");
+    CHECK_U64(pl.field_count, 3);
+    CHECK(field_is(&pl, "tame", "slow"));
+    CHECK(field_is(&pl, "response_code", "503"));
+    CHECK(field_is(&pl, "upstream_host", "example:8080"));
+
+    static const char *const MIXED[] = {
+        "host=a via.X=b", "host=a a-b=b", "host=a aB=b", "host=a _x=b", "host=a 0x=b",
+        "host=a a1234567890123456789012345678901234567890123456789012345678901234=b",
+    };
+    for (size_t i = 0; i < _Countof(MIXED); i++) {
+        pl = run(TEXT_LOGFMT, MIXED[i]);
+        CHECK(pl.matched && !pl.keys_plain);
+        CHECK_U64(pl.field_count, 2);
+    }
+}
+
+static void test_logfmt_probe(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "level=warn time=1756000000 path=\"unterminated\\\"");
+    CHECK(!pl.matched && !pl.has_ts && pl.field_count == 0 && pl.severity == LOG_SEV_UNKNOWN);
+    CHECK(!run(TEXT_ISTIO, "method=GET").matched);
+    CHECK(!run(TEXT_ISTIO, "method=GET\tpath=/").matched);
+    pl = run(TEXT_ISTIO, "method=GET\tpath=/ response_code=200");
+    CHECK(pl.matched && pl.field_count == 3 && field_is(&pl, "path", "/"));
+    pl = run(TEXT_ISTIO, "...=x method=POST");
+    CHECK(pl.matched && pl.lift_incomplete && pl.field_count == 1);
+    CHECK(field_is(&pl, "method", "POST"));
+
+    char line[1024];
+    for (int n = 0; n < 20; n++) {
+        snprintf(line, sizeof(line), "path=\"/%0*d\\\" x\" id=%0*d response_code=503", n, 9, n, 7);
+        pl = run(TEXT_ISTIO, line);
+        char want[32];
+        snprintf(want, sizeof(want), "/%0*d\" x", n, 9);
+        CHECK(pl.matched && field_is(&pl, "path", want));
+        CHECK(field_is(&pl, "response_code", "503"));
+    }
+
+    // Exceed the probe's storage and the lift limit. Later roles still count.
+    size_t off = 0;
+    for (unsigned i = 0; i < 65; i++)
+        off += (size_t)snprintf(line + off, sizeof(line) - off, "k%u=value ", i);
+    str_copy(line + off, sizeof(line) - off, "level=warn msg=done");
+    pl = run(TEXT_ISTIO, line);
+    CHECK(pl.matched && pl.lift_incomplete && pl.severity == LOG_SEV_WARN);
+    CHECK_MEM(pl.msg, pl.msg_len, "done");
+}
+
 static void test_logfmt_repeated_key(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -541,6 +604,9 @@ static void test_envoy_access_log(void)
     parsed_line pl = run(TEXT_ENVOY, ACCESS_500);
     CHECK(pl.matched);
     CHECK(pl.has_ts);
+    CHECK(pl.keys_plain);
+    for (uint32_t i = 0; i < pl.field_count; i++)
+        CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
 
     CHECK(field_is(&pl, "method", "GET"));
     CHECK(field_is(&pl, "path", "/boom"));
@@ -821,7 +887,7 @@ static void test_literal_names_are_plain(void)
     pl = run(TEXT_LOGFMT, "starting up component=pilot version=1.30.3");
     CHECK(pl.matched);
     CHECK(pl.field_count > 0);
-    CHECK(!pl.keys_plain);
+    CHECK(pl.keys_plain);
 
     static const struct {
         text_mode   mode;
@@ -2123,6 +2189,8 @@ void suite_text(void)
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
     test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
+    test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
+    test_run("text/logfmt-probe", test_logfmt_probe);
     test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
     test_run("text/logfmt-a-key-is-a-name", test_logfmt_a_key_is_a_name);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);

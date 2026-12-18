@@ -14,6 +14,34 @@ from statistics import median
 FILES = 16
 SHAPES = ("json", "access", "rotate", "plain")
 FIELD_ROWS = ("5fields", "vary5", "12fields")
+PROXY_ROWS = ("istio", "logfmt", "istio-msg", "default")
+
+
+def proxy_message(shape, n):
+    status = 503 if n % 97 == 0 else 200
+    flags = "UH" if status == 503 else "-"
+    details = "no_healthy_upstream" if status == 503 else "via_upstream"
+    stamp = f"2026-08-23T10:00:00.{n:09d}Z"
+    path = f"/api/v1/items/{n % 1000}?page={n % 10}"
+    request_id = f"d87db252-b7ca-442c-9044-{n:012x}"
+    remote = f"10.244.0.27:{10000 + n % 50000}"
+    server = "outbound_.8080_._.logdemo.demo.svc.cluster.local"
+    if shape == "default":
+        return (f'[{stamp}] "GET {path} HTTP/1.1" {status} {flags} {details} - "-" '
+                f'0 {n % 8192} {n % 97} {n % 97} "-" "demo client/1.0" "{request_id}" '
+                '"logdemo:8080" "10.244.0.26:8080" inbound|8080|| 127.0.0.6:42005 '
+                f'10.244.0.26:8080 {remote} {server} default')
+    agent = r'client \"test\"' if n % 101 == 0 else "demo client/1.0"
+    prefix = f'msg="GET {path} HTTP/1.1" ' if shape == "istio-msg" else ""
+    return (f'{prefix}start_time={stamp} method=GET path="{path}" '
+            f'protocol=HTTP/1.1 response_code={status} response_flags={flags} '
+            f'response_code_details={details} connection_termination_details=- '
+            'upstream_transport_failure_reason=- bytes_received=0 '
+            f'bytes_sent={n % 8192} duration={n % 97} upstream_service_time={n % 97} '
+            f'x_forwarded_for=- user_agent="{agent}" request_id={request_id} '
+            'authority=logdemo:8080 upstream_host=10.244.0.26:8080 upstream_cluster=inbound|8080|| '
+            'upstream_local_address=127.0.0.6:42005 downstream_local_address=10.244.0.26:8080 '
+            f'downstream_remote_address={remote} requested_server_name={server} route_name=default')
 
 
 def message(shape, line, container):
@@ -59,7 +87,10 @@ def generate(root, shape, lines, files=FILES, loggen=None):
     inflight = 8192
     enrich = ""
     batching = "batch_entries: 1000\n    batch_timeout: 100ms"
-    if shape == "spring":
+    mode = "auto"
+    if shape in PROXY_ROWS:
+        mode = "logfmt" if shape == "logfmt" else "istio"
+    if shape == "spring" or shape in PROXY_ROWS:
         inflight = 16384
         enrich = "enrich: { workload_metrics: true }\n"
         batching = """batch_entries: 10000
@@ -74,7 +105,7 @@ def generate(root, shape, lines, files=FILES, loggen=None):
     (root / "config.yaml").write_text(f"""
 input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: {inflight} }}
 {enrich}parse:
-  text: {{ default: auto }}
+  text: {{ default: {mode} }}
   json: {{ enabled: true, max_fields: 128 }}
   multiline: {{ default: auto, flush_timeout: 1s }}
 redact:
@@ -99,18 +130,19 @@ routes:
         fixed = queued_shapes["5fields" if shape == "vary5" else shape]
         if shape == "vary5" and '"seq":1782' not in fixed:
             raise RuntimeError("expected the sequence field in the five-field input")
+    container = "istio-proxy" if shape in PROXY_ROWS else "app"
     for i in range(files):
-        folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/app"
+        folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
         folder.mkdir(parents=True)
         with (folder / "0.log").open("w") as log:
             for n in range(lines):
-                body = fixed or message(shape, n, i)
+                body = proxy_message(shape, n) if shape in PROXY_ROWS else fixed or message(shape, n, i)
                 if shape == "vary5":
                     body = body.replace('"seq":1782', f'"seq":{n + 1000}')
                 log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {body}\n")
 
 
-def wait_for_delivery(agent, expected):
+def wait_for_delivery(agent, expected, proxy=None):
     deadline = time.monotonic() + 30
     sent = 0
     while time.monotonic() < deadline:
@@ -124,6 +156,13 @@ def wait_for_delivery(agent, expected):
             continue
         sent = sum(int(s.split()[-1]) for s in metrics if s.startswith("logagent_sink_sent_total"))
         if sent == expected:
+            if proxy:
+                parsed = sum(int(s.split()[-1]) for s in metrics
+                             if s.startswith("logagent_text_parsed_total"))
+                lifted = sum(int(s.split()[-1]) for s in metrics
+                             if s.startswith("logagent_fields_lifted_total"))
+                if parsed != expected or (proxy != "default" and lifted != 24 * expected):
+                    raise RuntimeError(f"{proxy} parsed {parsed} lines and lifted {lifted} fields")
             return sum(int(s.split()[-1]) for s in metrics
                        if s.startswith("logagent_loki_sent_bytes_total"))
     raise TimeoutError(f"sent {sent} of {expected} records")
@@ -162,7 +201,7 @@ def feed_spring(path, source, lines):
             out.flush()
 
 
-def measure(binary, root, expected, bursts=False, paced=False):
+def measure(binary, root, expected, bursts=False, paced=False, proxy=None):
     positions = root / "positions"
     if bursts or paced:
         path = next(root.glob("pods/*/*/0.log"))
@@ -173,7 +212,7 @@ def measure(binary, root, expected, bursts=False, paced=False):
     try:
         if paced:
             feed_spring(path, root / "spring.log", expected)
-        wire = deliver_bursts(agent, path) if bursts else wait_for_delivery(agent, expected)
+        wire = deliver_bursts(agent, path) if bursts else wait_for_delivery(agent, expected, proxy)
         filename, key = ("smaps_rollup", "Rss:") if bursts else ("status", "VmHWM:")
         status = Path(f"/proc/{agent.pid}/{filename}").read_text().splitlines()
         rss = int(next(s.split()[1] for s in status if s.startswith(key)))
@@ -206,10 +245,12 @@ def main():
     mode.add_argument("--loggen", help="use this loggen binary for the dev Spring workload")
     mode.add_argument("--field-rows", action="store_true",
                       help="replay queued.py JSON records with fixed or changing field values")
+    mode.add_argument("--proxy", action="store_true",
+                      help="replay Envoy logfmt access logs through istio and logfmt modes")
     parser.add_argument("--paced", action="store_true", help="feed loggen lines at 30000/s")
     args = parser.parse_args()
     if args.files is None:
-        args.files = 1 if args.loggen else FILES
+        args.files = 1 if args.loggen or args.proxy else FILES
     if args.loggen and args.files != 1:
         parser.error("the loggen drill models one busy pod per agent")
     if args.paced and not args.loggen:
@@ -222,6 +263,8 @@ def main():
         shapes = ("spring",) if args.loggen else ("bursts",) if args.bursts else SHAPES
         if args.field_rows:
             shapes = FIELD_ROWS
+        if args.proxy:
+            shapes = PROXY_ROWS
         when = "after delivery" if args.bursts else "peak"
         for shape in shapes:
             with tempfile.TemporaryDirectory() as work:
@@ -238,7 +281,7 @@ def main():
                             raise RuntimeError("local receiver exited")
                         binary = (args.before, args.after)[i]
                         runs[i].append(measure(binary, root, args.files * args.lines,
-                                               args.bursts, args.paced))
+                                               args.bursts, args.paced, shape if args.proxy else None))
                 for label, samples in zip(("before", "after"), runs):
                     cpu, rss, wire = map(median, zip(*samples))
                     print(f"{shape:7} {label:6} {cpu:.6f} CPU s  {rss:g} KiB {when}  "

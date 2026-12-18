@@ -208,28 +208,29 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
                   record_name_is_plain("" name, sizeof(name) - 1), (val), (val_len),         \
                   key_bloom_bit("" name, sizeof(name) - 1))
 
+enum { KEY_ALNUM = 1, KEY_NONPLAIN = 2, KEY_UNDERSCORE = 4 };
+
 static uint8_t g_keyclass[256];
 static bool    g_keyclass_ready;
 
 static void keyclass_init(void)
 {
-    for (unsigned c = 0; c < 256; c++)
-        g_keyclass[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+    for (unsigned c = 0; c < 256; c++) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            g_keyclass[c] = KEY_ALNUM;
+        else if (c >= 'A' && c <= 'Z')
+            g_keyclass[c] = KEY_ALNUM | KEY_NONPLAIN;
+        else if (c == '.' || c == '-')
+            g_keyclass[c] = KEY_NONPLAIN;
+        else if (c == '_')
+            g_keyclass[c] = KEY_UNDERSCORE;
+    }
     g_keyclass_ready = true;
 }
 
 static bool key_char(char c)
 {
     return g_keyclass[(unsigned char)c];
-}
-
-static bool key_is_a_name(const char *k, size_t len)
-{
-    for (size_t i = 0; i < len; i++)
-        if (k[i] != '_' && k[i] != '.' && k[i] != '-')
-            return true;
-    return false;
 }
 
 static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
@@ -256,58 +257,104 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
     return dst;
 }
 
+static inline size_t pair_stop(const char *s, size_t i, size_t len, char a, char b)
+{
+    while (len - i >= sizeof(uint64_t)) {
+        uint64_t word = load_u64(s + i);
+        uint64_t stop = swar_is_byte(word, (unsigned char)a) | swar_is_byte(word, (unsigned char)b);
+        if (stop)
+            return i + swar_first(stop);
+        i += sizeof(uint64_t);
+    }
+    while (i < len && s[i] != a && s[i] != b)
+        i++;
+    return i;
+}
+
 [[gnu::always_inline]] static inline size_t pair_value(const char *s, size_t i, size_t len,
                                                        bool tab, token *v, bool *esc)
 {
     *esc = false;
     if (i < len && s[i] == '"') {
         size_t vs = ++i;
-        while (i < len && s[i] != '"') {
-            if (s[i] == '\\' && i + 1 < len) {
-                *esc = true;
+        i = pair_stop(s, i, len, '"', '\\');
+        while (i < len && s[i] == '\\') {
+            if (i + 1 == len) {
                 i++;
+                break;
             }
-            i++;
+            *esc = true;
+            i = pair_stop(s, i + 2, len, '"', '\\');
         }
         *v = (token){ s + vs, i - vs };
         return i < len ? i + 1 : i;
     }
     size_t vs = i;
-    while (i < len && s[i] != ' ' && !(tab && s[i] == '\t'))
-        i++;
+    i = pair_stop(s, i, len, ' ', tab ? '\t' : ' ');
     *v = (token){ s + vs, i - vs };
     return i;
 }
 
-[[gnu::always_inline]] static inline bool next_pair(arena *scratch, const char *s, size_t len,
-                                                    size_t *at, token *key, token *val,
-                                                    bool *skipped)
+typedef struct {
+    token key, val;
+    bool  plain, esc;
+} logfmt_pair;
+
+static bool plain_key(char first, size_t len, uint8_t classes)
+{
+    return !(classes & KEY_NONPLAIN) && len <= RECORD_PLAIN_MAX && first >= 'a' && first <= 'z';
+}
+
+static inline size_t scan_pair_key(const char *s, size_t i, size_t stop, uint8_t *classes)
+{
+    uint8_t flags = g_keyclass[(unsigned char)s[i]];
+    if (flags) {
+        i++;
+        // Once the key has a letter or digit, a run of plain label bytes
+        // cannot change either the name or plain-name test.
+        if (flags == KEY_ALNUM) {
+            while (stop - i >= sizeof(uint64_t) && swar_all_label_bytes(load_u64(s + i), false))
+                i += sizeof(uint64_t);
+        }
+        while (i < stop && key_char(s[i]))
+            flags |= g_keyclass[(unsigned char)s[i++]];
+    }
+    *classes = flags;
+    return i;
+}
+
+static void unescape_pair(arena *scratch, logfmt_pair *pair)
+{
+    if (pair->esc) {
+        const char *u = logfmt_unescape(scratch, pair->val.s, &pair->val.len);
+        if (u)
+            pair->val.s = u;
+    }
+}
+
+[[gnu::always_inline]] static inline bool next_pair(const char *s, size_t len, size_t *at,
+                                                    logfmt_pair *pair, bool *skipped)
 {
     for (size_t i = *at; i < len;) {
-        if (!key_char(s[i])) {
+        size_t  ks = i;
+        uint8_t classes;
+        i = scan_pair_key(s, i, len, &classes);
+        if (!classes) {
             if (skipped && s[i] != ' ' && s[i] != '\t')
                 *skipped = true;
             i++;
             continue;
         }
-        size_t ks = i;
-        while (i < len && key_char(s[i]))
-            i++;
-        if (i >= len || s[i] != '=' || !key_is_a_name(s + ks, i - ks)) {
+        if (i >= len || s[i] != '=' || !(classes & KEY_ALNUM)) {
             if (skipped)
                 *skipped = true;
             while (i < len && s[i] != ' ' && s[i] != '\t')
                 i++;
             continue;
         }
-        *key = (token){ s + ks, i - ks };
-        bool esc;
-        *at = pair_value(s, i + 1, len, true, val, &esc);
-        if (esc) {
-            const char *u = logfmt_unescape(scratch, val->s, &val->len);
-            if (u)
-                val->s = u;
-        }
+        pair->key   = (token){ s + ks, i - ks };
+        pair->plain = plain_key(s[ks], i - ks, classes);
+        *at         = pair_value(s, i + 1, len, true, &pair->val, &pair->esc);
         return true;
     }
     return false;
@@ -316,15 +363,18 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
 static void lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                         const char *s, size_t len)
 {
-    token k, v;
-    for (size_t i = 0; next_pair(scratch, s, len, &i, &k, &v, nullptr);)
-        add_field(scratch, out, cfg, k.s, k.len, v.s, v.len);
+    logfmt_pair pair;
+    for (size_t i = 0; next_pair(s, len, &i, &pair, nullptr);) {
+        unescape_pair(scratch, &pair);
+        add_field_bit(scratch, out, cfg, pair.key.s, pair.key.len, pair.plain,
+                      pair.val.s, pair.val.len, key_bloom_bit(pair.key.s, pair.key.len));
+    }
 }
 
-static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, const char *line,
-                              size_t len, parsed_line *out)
+static bool parse_pairs(arena *scratch, const json_parse_config *cfg, const char *line,
+                        size_t len, parsed_line *out, const logfmt_pair *scanned, size_t count)
 {
-    uint32_t pairs = 0;
+    size_t pairs = 0;
 
     const char *msg     = nullptr;
     size_t      msg_len = 0;
@@ -332,10 +382,23 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
     uint32_t sev_rank = UINT32_MAX;
     uint32_t msg_rank = UINT32_MAX;
 
-    token k, v;
     bool skipped = false;
-    for (size_t i = 0; next_pair(scratch, line, len, &i, &k, &v, &skipped);) {
+    for (size_t i = 0;;) {
+        logfmt_pair pair;
+        if (scanned) {
+            if (pairs == count)
+                break;
+            pair = scanned[pairs];
+        } else if (!next_pair(line, len, &i, &pair, &skipped))
+            break;
+        unescape_pair(scratch, &pair);
+        token k = pair.key, v = pair.val;
         pairs++;
+        uint64_t bit = key_bloom_bit(k.s, k.len);
+        // Empty slots rule out all three roles. Resolve collisions and
+        // overlapping key lists with logfmt's usual precedence.
+        if (cfg->indexed && !cfg->role_slot[__builtin_ctzll(bit)].count)
+            goto lift;
 
         uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
         if (tr < ts_rank) {
@@ -371,15 +434,24 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
             continue;
         }
 
+    lift:
         if (cfg->lift_fields)
-            add_field(scratch, out, cfg, k.s, k.len, v.s, v.len);
+            add_field_bit(scratch, out, cfg, k.s, k.len, pair.plain, v.s, v.len, bit);
     }
 
     if (pairs == 0)
         return false;
 
     out->lift_incomplete |= skipped;
+    if (!msg)
+        out->layout = RECORD_KEYS_LOGFMT;
     return accept(out, out->severity, msg ? msg : line, msg ? msg_len : len);
+}
+
+static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
+{
+    return parse_pairs(scratch, cfg, line, len, out, nullptr, 0);
 }
 
 static bool looks_like_pairs(const char *s, size_t len)
@@ -498,7 +570,9 @@ static bool go_std_level(const char *s, size_t n, log_severity *sev)
 static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
-    size_t d  = skip_byte(line, 0, len, ' ');
+    size_t d = skip_byte(line, 0, len, ' ');
+    if (len - d < 11 || !is_digit(line[d]))
+        return false;
     size_t de = find_byte(line, d, len, ' ');
     size_t c  = skip_byte(line, de, len, ' ');
     size_t ce = find_byte(line, c, len, ' ');
@@ -606,6 +680,14 @@ static const envoy_field ENVOY_FIELDS[] = {
 #undef EF
 #undef EF_SKIP
 
+static void add_envoy_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                            envoy_field field, token value)
+{
+    // Both Envoy formats use only the fixed, plain names listed above.
+    add_field_bit(scratch, out, cfg, field.name, field.len, true, value.s, value.len,
+                  key_bloom_bit(field.name, field.len));
+}
+
 static const char *past_bracket(token t, const char *end)
 {
     const char *m = t.s + t.len;
@@ -665,11 +747,11 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     token              m, path, proto;
     if (request_parts(tok[1].s, tok[1].len, &m, &path, &proto)) {
         if (!is_dash(m.s, m.len))
-            add_field(scratch, out, cfg, rf[0].name, rf[0].len, m.s, m.len);
+            add_envoy_field(scratch, out, cfg, rf[0], m);
         if (!is_dash(path.s, path.len))
-            add_field(scratch, out, cfg, rf[1].name, rf[1].len, path.s, path.len);
+            add_envoy_field(scratch, out, cfg, rf[1], path);
         if (proto.s && !is_dash(proto.s, proto.len))
-            add_field(scratch, out, cfg, rf[2].name, rf[2].len, proto.s, proto.len);
+            add_envoy_field(scratch, out, cfg, rf[2], proto);
     } else if (tok[1].len && !is_dash(tok[1].s, tok[1].len)) {
         out->lift_incomplete = true;
     }
@@ -685,7 +767,7 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
             out->lift_incomplete = true;
             continue;
         }
-        add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
+        add_envoy_field(scratch, out, cfg, table[i], tok[i]);
     }
 
     sev = http_status_severity(tok[2].s[0]);
@@ -2267,7 +2349,42 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     return accept(out, h.sev, m, mn);
 }
 
-static bool line_is_pairs(const char *s, size_t len);
+// Auto, Go and Istio require at least two complete pairs before committing
+// any fields. Retain the tokens from that probe for ordinary access lines.
+static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
+                         size_t len, parsed_line *out)
+{
+    logfmt_pair scanned[64];
+    size_t      pairs = 0;
+    bool        reuse = true;
+    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
+        size_t  key  = i;
+        size_t  stop = len - i > 64 ? i + 64 : len;
+        uint8_t classes;
+        i = scan_pair_key(s, i, stop, &classes);
+        if (i == key || i >= len || s[i] != '=')
+            return false;
+        logfmt_pair pair;
+        pair.key    = (token){ s + key, i - key };
+        pair.plain  = plain_key(s[key], i - key, classes);
+        bool quoted = i + 1 < len && s[i + 1] == '"';
+        i = pair_value(s, i + 1, len, true, &pair.val, &pair.esc);
+        if (quoted && pair.val.s + pair.val.len == s + len)
+            return false;
+        // The probe splits unquoted values only on spaces. The permissive
+        // parser also splits on tabs and skips punctuation-only names.
+        if (!quoted && i < len && s[i] == '\t') {
+            reuse = false;
+            i = find_byte(s, i, len, ' ');
+        }
+        if (pairs >= _Countof(scanned) || !(classes & KEY_ALNUM))
+            reuse = false;
+        if (reuse)
+            scanned[pairs] = pair;
+        pairs++;
+    }
+    return pairs >= 2 && parse_pairs(scratch, cfg, s, len, out, reuse ? scanned : nullptr, pairs);
+}
 
 static bool parse_istio_mode(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
@@ -2276,14 +2393,14 @@ static bool parse_istio_mode(arena *scratch, const json_parse_config *cfg, const
         return parse_envoy_line(scratch, cfg, line, len, out);
     return parse_istio_line(scratch, cfg, line, len, out) ||
            parse_go_std_line(scratch, cfg, line, len, out) ||
-           (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out));
+           probe_logfmt(scratch, cfg, line, len, out);
 }
 
 static bool parse_go_mode(arena *scratch, const json_parse_config *cfg, const char *line,
                           size_t len, parsed_line *out)
 {
     return parse_go_std_line(scratch, cfg, line, len, out) ||
-           (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out));
+           probe_logfmt(scratch, cfg, line, len, out);
 }
 
 static bool parse_traefik_mode(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2340,27 +2457,6 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
     return MODES[mode].parse(scratch, cfg, line, len, out);
 }
 
-static bool line_is_pairs(const char *s, size_t len)
-{
-    unsigned pairs = 0;
-    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
-        size_t key   = i;
-        size_t kstop = len - i > 64 ? i + 64 : len;
-        while (i < kstop && key_char(s[i]))
-            i++;
-        if (i == key || i >= len || s[i] != '=')
-            return false;
-        token v;
-        bool  esc;
-        bool  quoted = i + 1 < len && s[i + 1] == '"';
-        i            = pair_value(s, i + 1, len, false, &v, &esc);
-        if (quoted && v.s + v.len == s + len)
-            return false;
-        pairs++;
-    }
-    return pairs >= 2;
-}
-
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out, text_mode hint)
 {
@@ -2370,8 +2466,7 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_NONE;
 
     if (hint != TEXT_NONE && hint != TEXT_AUTO) {
-        bool won = hint == TEXT_LOGFMT ? line_is_pairs(line, len) &&
-                                             parse_logfmt_line(scratch, cfg, line, len, out)
+        bool won = hint == TEXT_LOGFMT ? probe_logfmt(scratch, cfg, line, len, out)
                    : hint == TEXT_NODE ? parse_node_probe(scratch, cfg, line, len, out)
                                        : text_parse(hint, scratch, cfg, line, len, out);
         if (won)
@@ -2419,7 +2514,7 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_ISTIO;
     if ((digit0 || c0 == 0x1b) && parse_zerolog_line(scratch, cfg, line, len, out))
         return TEXT_ZEROLOG;
-    if (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out))
+    if (probe_logfmt(scratch, cfg, line, len, out))
         return TEXT_LOGFMT;
     return TEXT_NONE;
 }

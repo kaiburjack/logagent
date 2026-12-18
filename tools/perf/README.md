@@ -142,6 +142,14 @@ compare them only with each other.
   to concentrate the same traffic in a single pod.
   With `--field-rows` the drill replays the two JSON inputs from `queued.py`
   and a five-field variant where the sequence number changes on every line.
+  With `--proxy` it models one busy `istio-proxy` container and labels
+  Loki streams by `response_code`. The `istio` and `logfmt` rows replay the
+  same 24-field logfmt access lines in each parser mode. The `istio-msg`
+  row adds a quoted request as the message. The `default` row uses Istio's
+  positional access format. The drill checks that the agent parsed every
+  line and lifted all 24 logfmt fields. Request IDs, paths, response codes,
+  byte counts, timing and remote ports vary. Some user agents contain
+  escaped quotes.
   With `--bursts` the drill writes 32 bursts of 8,192 plain lines to one
   file, waiting for delivery between bursts. This mode uses a 262,144-slot
   queue and reports RSS from `smaps_rollup` after the last delivery.
@@ -697,6 +705,34 @@ The gains depend on repeated values. In six paired Spring runs at
 from 4,584 to 4,458 KiB. In separate comparisons of 50,000 lines for
 each of the three JSON inputs, access logs and Spring, the decoded
 entries and labels matched in order.
+
+### Istio access logs
+
+On `1df4de8`, checking that a line was entirely logfmt took 15.2% of
+8,062 user-space samples on the synthetic Istio workload. Parsing the
+pairs took another 20.1%, plus 5.2% looking up key ranks. The Istio
+probe now keeps up to 64 pairs for the parser. Longer lines still go
+through the full parser. When a record keeps the whole line, it can use
+offsets into its own copy for the fields. Replaced values, including
+unescaped and redacted ones, still get copied separately.
+
+These are arm64 glibc medians from six runs per build with
+`drills/loki-cpu.py --proxy --lines 150000 --rounds 3`. CPU includes
+reading the CRI file, parsing, redaction and delivery to the local Loki
+receiver. RSS is the agent's peak during the replay.
+
+| Input and text mode | CPU on `1df4de8` | CPU after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 283.3 ms | 189.3 ms | 13,930 KiB | 10,476 KiB |
+| Logfmt in `logfmt` | 236.7 ms | 185.6 ms | 13,932 KiB | 10,462 KiB |
+| Logfmt with `msg` in `istio` | 252.8 ms | 166.9 ms | 10,476 KiB | 7,148 KiB |
+| Default Istio access log in `istio` | 114.7 ms | 113.1 ms | 10,602 KiB | 10,604 KiB |
+
+With `--loggen build/loggen --lines 600000 --rounds 3`, median Spring
+CPU time changed from 167.8 to 164.3 ms and peak RSS from 4,520 to
+4,460 KiB. In separate comparisons of 50,000 lines for each of the four
+proxy inputs, Spring and JSON access logs, the decoded Loki labels and
+ordered entries matched within every stream.
 
 ## experiments/
 

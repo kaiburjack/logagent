@@ -792,7 +792,7 @@ static void write_short_metadata(char *p, const record *r, const buf *id, const 
         memcpy(p + id->len, sev->p, sev->len);
 }
 
-static bool encode_fields(loki_sink *ls, buf *w, const record *r, push_metadata *memo)
+static bool encode_fields(loki_sink *ls, buf *w, const record *r, push_metadata *memo, size_t pairs)
 {
     // Larger sets can include multi-byte lengths. Keep the actual encoding
     // of one plain row, separate from identity, severity and per-record marks.
@@ -805,7 +805,27 @@ static bool encode_fields(loki_sink *ls, buf *w, const record *r, push_metadata 
 
     record_field_iter it;
     log_field         f;
-    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
+    record_fields_begin(r, &it);
+    if (plain && !ls->lift_nulls && !reuse && pairs) {
+        // Many short pairs can exceed the aggregate short-entry limit. Reserve
+        // their minimum size once and keep the cursor until a length widens.
+        if (buf_reserve(w, pairs) != 0)
+            return false;
+        char *p = w->p + start;
+        while (record_field_next(&it, &f)) {
+            if ((size_t)f.key_len + f.val_len > SHORT_PAIR_MAX) {
+                w->len = (size_t)(p - w->p);
+                if (!put_large_metadata(w, f.key, f.key_len, f.val, f.val_len))
+                    return false;
+                goto remaining;
+            }
+            p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+        }
+        w->len += pairs;
+        return true;
+    }
+remaining:
+    while (record_field_next(&it, &f)) {
         if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
             continue;
         bool cut = false;
@@ -883,7 +903,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
         return true;
     }
 
-    if (!encode_fields(ls, w, r, memo) || !identity_metadata(ls, w, r))
+    if (!encode_fields(ls, w, r, memo, pairs) || !identity_metadata(ls, w, r))
         return false;
 
     if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, w, r->severity))

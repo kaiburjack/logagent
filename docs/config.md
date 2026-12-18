@@ -179,7 +179,7 @@ not known yet does not apply, and the default does, so no line waits for enrichm
 |---|---|---|
 | `logfmt` | Grafana, Loki, Prometheus, most of Go | every `key=value` pair. The timestamp, severity and message keys fill the record itself |
 | `envoy` | Envoy's default access log, its own [ts][pid][level][component] lines, and [LEVEL]-led consoles (notably CoreDNS's) | access lines: method, path, protocol, response code, byte counts, duration, user agent, authority, upstream. Other lines: their level and the text after it |
-| `istio` | the Istio sidecar | all of `envoy`, plus Istio's tab-separated lines and Go's standard logger, chosen per line |
+| `istio` | the Istio sidecar | all of `envoy`, plus Istio's tab-separated lines, Go's standard logger and logfmt access lines. The logfmt probe requires at least two pairs covering the whole line |
 | `spring` | Spring Boot's default console format | timestamp and severity. Pid, application, thread and logger as fields, and the message without them |
 | `nginx` | nginx's access ("combined") and error logs, chosen per line | access: address, method, path, code, bytes, agent, and the severity the status implies. Error: its [level] and the client/server/request context nginx appends, in nginx's order. A line with ", client: " twice (possible in a decoded request path) gets no context: no client rather than a forged one |
 | `nextjs` | Next.js's own logger, and Node consoles generally | glyph-led framework lines (✓ ⚠ ⨯) get the glyph's severity. An Error-led line, the head of a V8 stack that `node` mode joins, is an error |

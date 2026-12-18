@@ -1226,6 +1226,68 @@ static void test_record_field_blob_round_trip(void)
     source_release(s);
 }
 
+static void test_record_fields_in_message(void)
+{
+    source *s = make_source(8);
+    uint64_t before = record_live_bytes();
+    static char line[UINT16_MAX + 1u];
+    memset(line, 'x', sizeof(line));
+    log_field fields[32];
+    for (size_t i = 0; i < _Countof(fields); i++) {
+        char *key = line + i * 16;
+        snprintf(key, 5, "k%02u=", (unsigned)i);
+        memset(key + 4, 'a', 11);
+        key[15] = ' ';
+        fields[i] = (log_field){ key, 3, key + 4, 11 };
+    }
+    fields[30].val_len = 4096;
+    fields[31] = (log_field){ line + UINT16_MAX - 4, 3, line + UINT16_MAX, 0 };
+    memcpy(line + UINT16_MAX - 4, "end=", 4);
+    record_spec spec = {
+        .src = s, .msg = line, .msg_len = UINT16_MAX, .fields = fields,
+        .field_count = _Countof(fields), .layout = RECORD_KEYS_LOGFMT, .end_offset = 123,
+    };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *r = record_new(&spec);
+    CHECK(r && r->field_width == FIELD_IN_MESSAGE && !r->shared_keys);
+    if (r) {
+        memset(line, 'z', sizeof(line));
+        CHECK_U64(record_field_data_bytes(r), 30 * 14 + 3 + 4096 + 3);
+        CHECK_U64(record_origin_of(r).end_offset, 123);
+        CHECK_U64(record_live_bytes(), before + record_footprint(r));
+        CHECK(record_blob_len(r) < 300);
+        record_field_iter it;
+        record_fields_begin(r, &it);
+        log_field f = { 0 };
+        for (size_t i = 0; i < _Countof(fields); i++) {
+            CHECK(record_field_next(&it, &f));
+            CHECK(f.key == r->msg + (fields[i].key - line));
+            CHECK(f.val == r->msg + (fields[i].val - line));
+            CHECK_U64(f.key_len, fields[i].key_len);
+            CHECK_U64(f.val_len, fields[i].val_len);
+        }
+        CHECK_MEM(f.key, f.key_len, "end");
+        CHECK(!record_field_next(&it, &f));
+        record_release(r);
+    }
+
+    // Both an external (e.g. redacted) value and a wider line need owned copies.
+    fields[30].val = "replacement";
+    fields[30].val_len = 11;
+    CHECK(source_track(s, 2, &spec.seq));
+    r = record_new(&spec);
+    CHECK(r && r->field_width != FIELD_IN_MESSAGE);
+    record_release(r);
+    fields[30].val = fields[30].key + 4;
+    spec.msg_len++;
+    CHECK(source_track(s, 3, &spec.seq));
+    r = record_new(&spec);
+    CHECK(r && r->field_width != FIELD_IN_MESSAGE);
+    record_release(r);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
 static void test_record_shared_keys(void)
 {
     source      *s = make_source(8);
@@ -1972,6 +2034,7 @@ void suite_source(void)
     test_run("record/told-apart-by-its-stamp", test_a_record_is_told_apart_by_its_stamp);
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
+    test_run("record/fields-in-message", test_record_fields_in_message);
     test_run("record/shared-keys", test_record_shared_keys);
     test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);

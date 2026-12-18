@@ -28174,8 +28174,11 @@ static void scenario_otlp_body_message(void)
     it_append_cri(log, TS, "stdout", "F", large);
     static const char partial[] = "connection refused host=api attempt=3";
     it_append_cri(log, TS, "stdout", "F", partial);
+    char proxy[1200];
+    snprintf(proxy, sizeof(proxy), "method=GET path=/%01100d response_code=200", 1);
+    it_append_cri(log, TS, "stdout", "F", proxy);
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 6, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 7, 10000));
 
     pb_field resource, scope_logs, rec, f, sv;
     if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
@@ -28187,7 +28190,7 @@ static void scenario_otlp_body_message(void)
         return;
     }
 
-    CHECK_U64(ot_record_count(&scope_logs), 6);
+    CHECK_U64(ot_record_count(&scope_logs), 7);
 
     CHECK(ot_record(&scope_logs, 0, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
@@ -28218,6 +28221,10 @@ static void scenario_otlp_body_message(void)
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "host", &f) && pb_str_is(&f, "api"));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f) &&
           pb_first(f.data, f.len, OT_STRING_VALUE, &sv) && pb_str_is(&sv, partial));
+
+    CHECK(ot_record(&scope_logs, 6, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f) && f.len == 1024);
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, proxy));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -31170,6 +31177,57 @@ static bool loki_metadata_is(const char *body, size_t len, const char *name, con
     return loki_metadata_count(body, len, name, value) != 0;
 }
 
+static void scenario_loki_istio_logfmt_access_lines(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    loki_config(&e, port,
+                "    batch_entries: 3\n"
+                "    label_fields: [response_code]\n"
+                "parse:\n"
+                "  text: { default: istio }\n");
+
+    // The last two path pairs have 123 and 124 bytes of key and value.
+    static const struct {
+        int code, path_len;
+    } rows[] = { { 200, 12 }, { 200, 119 }, { 503, 120 } };
+    char paths[_Countof(rows)][121], lines[_Countof(rows)][512];
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        snprintf(paths[i], sizeof(paths[i]), "/items/%0*d", rows[i].path_len - 7, 42);
+        snprintf(lines[i], sizeof(lines[i]),
+                 "start_time=" TS " method=GET path=\"%s\" protocol=HTTP/1.1 response_code=%d "
+                 "bytes_sent=128 time=17ms user_agent=\"%s\" upstream_host=10.244.0.26:8080 "
+                 "upstream_cluster=inbound|8080|| route_name=default",
+                 paths[i], rows[i].code, i == 2 ? "client \\\"test\\\"" : "demo client");
+        it_append_cri(log, TS, "stdout", "F", lines[i]);
+    }
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(rows), 5000));
+
+    char   body[4096];
+    size_t n = it_stub_last_body(&stub, body, sizeof(body));
+    buf    by = BUF_INIT;
+    CHECK(n > 0 && loki_lines_by_stream(body, n, &by));
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        char want[640];
+        snprintf(want, sizeof(want), "response_code=\"%d\"}\t%s\n", rows[i].code, lines[i]);
+        CHECK(by.p && strstr(by.p, want));
+        CHECK_U64(loki_metadata_count(body, n, "path", paths[i]), 1);
+    }
+    CHECK_U64(loki_metadata_count(body, n, "start_time", TS), _Countof(rows));
+    CHECK_U64(loki_metadata_count(body, n, "time", "17ms"), _Countof(rows));
+    CHECK_U64(loki_metadata_count(body, n, "user_agent", "client \"test\""), 1);
+    buf_free(&by);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_shared_values_across_pushes(void)
 {
     env e;
@@ -32334,6 +32392,7 @@ int main(int argc, char **argv)
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("loki repeated metadata", scenario_loki_repeated_metadata);
+    test_run("loki istio logfmt access lines", scenario_loki_istio_logfmt_access_lines);
     test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
     test_run("loki repeated timestamps and prefixes", scenario_loki_repeated_timestamps_and_prefixes);
     test_run("loki is sent no name without a letter or digit",
