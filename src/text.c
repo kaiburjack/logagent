@@ -829,8 +829,8 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     bool     has_ts = rfc3339_parse(tok[0].s, tok[0].len, &ts_ns);
 
     log_severity sev;
-    if (n >= 4 && tok[1].len > 0 && tok[1].s[-1] == '[' && tok[2].s[-1] == '[' &&
-        tok[3].s[-1] == '[' && skip_digits(tok[1].s, 0, tok[1].len) == tok[1].len &&
+    if (n >= 4 && tok[1].s[-1] == '[' && tok[2].s[-1] == '[' && tok[3].s[-1] == '[' &&
+        tok[1].len && skip_digits(tok[1].s, 0, tok[1].len) == tok[1].len &&
         log_severity_parse(tok[2].s, tok[2].len, &sev)) {
         const char *m = past_bracket(tok[3], end);
         add_named(scratch, out, cfg, "component", tok[3].s, tok[3].len);

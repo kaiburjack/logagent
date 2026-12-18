@@ -989,6 +989,11 @@ static void test_envoy_joined_detail(void)
     pl = run(TEXT_ENVOY, "[ERROR]\n\ttrace");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
     CHECK_MEM(pl.msg, pl.msg_len, "\n\ttrace");
+
+    pl = run(TEXT_ENVOY, "[INFO]\r\n  detail");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK_MEM(pl.msg, pl.msg_len, "\r\n  detail");
+    CHECK(!run(TEXT_ENVOY, "[2026-12-18T14:31:06.123Z][][warning][config] empty id").matched);
 }
 
 static void test_istio_mode_handles_both(void)
