@@ -7,7 +7,7 @@
 #include "suites.h"
 #include "test.h"
 
-static const char managed[] = {
+static const unsigned char managed[] = {
 #embed "../../examples/runtime-managed.yaml" suffix(, 0)
 };
 
@@ -17,7 +17,7 @@ static const char managed[] = {
 static char *replay(const char *container, const char *input, unsigned expected)
 {
     char err[CONFIG_ERROR_MAX];
-    config *cfg = config_parse(managed, sizeof(managed) - 1, err, sizeof(err));
+    config *cfg = config_parse((const char *)managed, sizeof(managed) - 1, err, sizeof(err));
     if (!cfg) {
         test_failf(__FILE__, __LINE__, "managed example: %s", err);
         return nullptr;

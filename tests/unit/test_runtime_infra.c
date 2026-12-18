@@ -3,14 +3,14 @@
 #include "suites.h"
 #include "test.h"
 
-static const char example[] = {
+static const unsigned char example[] = {
 #embed "../../examples/runtime-infra.yaml" suffix(, 0)
 };
 
 static config *load_example(void)
 {
     char err[CONFIG_ERROR_MAX];
-    config *c = config_parse(example, sizeof(example) - 1, err, sizeof(err));
+    config *c = config_parse((const char *)example, sizeof(example) - 1, err, sizeof(err));
     if (!c)
         test_failf(__FILE__, __LINE__, "runtime-infra.yaml: %s", err);
     return c;

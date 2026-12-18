@@ -304,10 +304,10 @@ static void test_pattern_priority(void)
 // produce the documented records, even with partial writes and CRLF.
 static void example(const char *marker, const char *container, const expected_event *rows, size_t n)
 {
-    static const char design[] = {
+    static const unsigned char design[] = {
 #embed "../../docs/parser-design.md" suffix(, 0)
     };
-    const char *p = design;
+    const char *p = (const char *)design;
     while ((p = strstr(p, "```yaml\n"))) {
         p += 8;
         const char *end = strstr(p, "\n```");
@@ -400,9 +400,10 @@ static void test_documented_state(void)
 
 static void test_system_runtimes(void)
 {
-    static const char yaml[] = {
+    static const unsigned char bytes[] = {
 #embed "../../examples/runtime-systems.yaml" suffix(, 0)
     };
+    const char *yaml = (const char *)bytes;
     static const expected_event android[] = {
         { "12-18 14:31:06.078  37  325 E Radio   : modem timeout", "modem timeout", LOG_SEV_ERROR, "tag", "Radio" },
         { "12-18 14:31:06.079  37  325 I Radio: connected", "connected", LOG_SEV_INFO, "thread_id", "325" },

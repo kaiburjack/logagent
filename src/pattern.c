@@ -97,23 +97,25 @@ void pat_explain(const pattern_library *lib, FILE *out)
     }
 }
 
-static const char PATTERNS[] = {
+// #embed produces byte values up to 255, including UTF-8 glyphs in the
+// Next.js presets. Only view them as text at the YAML interface.
+static const unsigned char PATTERNS[] = {
 #embed "presets/patterns.yaml" suffix(, 0)
 };
-static const char FORMATS[] = {
+static const unsigned char FORMATS[] = {
 #embed "presets/formats.yaml" suffix(, 0)
 };
-static const char JOINS[] = {
+static const unsigned char JOINS[] = {
 #embed "presets/joins.yaml" suffix(, 0)
 };
 
 const char *pat_preset_yaml(const char *kind)
 {
     if (!strcmp(kind, "patterns"))
-        return PATTERNS;
+        return (const char *)PATTERNS;
     if (!strcmp(kind, "formats"))
-        return FORMATS;
-    return !strcmp(kind, "joins") ? JOINS : nullptr;
+        return (const char *)FORMATS;
+    return !strcmp(kind, "joins") ? (const char *)JOINS : nullptr;
 }
 
 bool pat_error(pat_builder *b, const yaml_node *node, const char *fmt, ...)

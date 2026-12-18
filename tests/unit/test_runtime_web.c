@@ -51,11 +51,11 @@ static void replay(const config *cfg, const char *container, const char *cri,
 
 static void test_runtime_web(void)
 {
-    static const char yaml[] = {
+    static const unsigned char yaml[] = {
 #embed "../../examples/runtime-web.yaml" suffix(, 0)
     };
     char err[CONFIG_ERROR_MAX] = "";
-    config *cfg = config_parse(yaml, sizeof(yaml) - 1, err, sizeof(err));
+    config *cfg = config_parse((const char *)yaml, sizeof(yaml) - 1, err, sizeof(err));
     if (!cfg) {
         test_failf(__FILE__, __LINE__, "examples/runtime-web.yaml: %s", err);
         return;
