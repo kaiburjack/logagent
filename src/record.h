@@ -57,9 +57,10 @@ static inline bool record_name_is_plain(const char *k, size_t len)
 }
 
 typedef enum : uint8_t {
-    FIELD_WIDTH_8  = 1,
-    FIELD_WIDTH_16 = 2,
-    FIELD_WIDTH_32 = 4,
+    FIELD_WIDTH_8        = 1,
+    FIELD_WIDTH_16       = 2,
+    FIELD_WIDTH_32       = 4,
+    FIELD_VALUES_INDEXED = 3,
 } record_width;
 
 typedef struct {
@@ -132,6 +133,11 @@ static inline size_t record_blob_len(const record *r)
     return r->footprint - sizeof(*r) - r->msg_len - (r->has_origin ? sizeof(record_origin) : 0);
 }
 
+static inline uint8_t record_value_index(const record *r)
+{
+    return (uint8_t)r->msg[r->msg_len];
+}
+
 static inline record_origin record_origin_of(const record *r)
 {
     if (!r->has_origin)
@@ -186,7 +192,7 @@ static inline uint16_t record_key_length_bit(size_t len)
 static inline size_t record_field_data_bytes(const record *r)
 {
     if (r->shared_keys)
-        return record_blob_len(r) - r->field_count + record_shared_bytes(r);
+        return record_blob_len(r) + record_shared_bytes(r) - r->field_count;
     return record_blob_len(r) - 2u * r->field_width * r->field_count;
 }
 

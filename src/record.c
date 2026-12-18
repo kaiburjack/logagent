@@ -104,7 +104,9 @@ static void cache_fit(uint64_t room)
 
 static void *block_take(size_t n)
 {
-    bool   kept = g_cache_on && n <= CACHE_MAX;
+    if (!g_cache_on)
+        return malloc(n);
+    bool   kept = n <= CACHE_MAX;
     size_t cls  = kept ? class_of(n) : 0;
     size_t size = kept ? class_size(cls) : n;
     void  *p    = kept && g_cache[cls].count ? class_pop(cls) : malloc(size);
@@ -119,7 +121,11 @@ static void *block_take(size_t n)
 
 static void block_give(void *p, size_t n)
 {
-    bool   kept = g_cache_on && n <= CACHE_MAX;
+    if (!g_cache_on) {
+        free(p);
+        return;
+    }
+    bool   kept = n <= CACHE_MAX;
     size_t cls  = kept ? class_of(n) : 0;
     size_t size = kept ? class_size(cls) : n;
     g_held -= size;
@@ -160,14 +166,24 @@ bool record_cache_use(bool on)
     return true;
 }
 
+typedef struct {
+    uint8_t len;
+    char    data[31];
+} value_row;
+
+static constexpr unsigned ROW_BITS = 5;
+static_assert((1u << ROW_BITS) <= 32, "one bit per row in rows_used");
+
 struct record_keys {
-    uint32_t sources;
-    uint16_t count;
-    uint16_t bytes;
-    bool     detached;
-    uint8_t  tail_len;
-    uint16_t lengths;
-    char     names[512];
+    uint32_t  sources;
+    uint16_t  count;
+    uint16_t  bytes;
+    bool      detached;
+    uint8_t   tail_len;
+    uint16_t  lengths;
+    uint32_t  rows_used;
+    char      names[512];
+    value_row rows[1u << ROW_BITS];
 };
 
 void record_keys_release(record_keys *keys)
@@ -253,6 +269,7 @@ static bool share_tail(record_keys *keys, const log_field *last)
         }
         keys->tail_len = (uint8_t)last->val_len;
         mem_copy(tail, last->val, last->val_len);
+        keys->rows_used = 0;
         return true;
     }
     return keys->tail_len && keys->tail_len == last->val_len &&
@@ -293,6 +310,22 @@ static void store_fields(char *restrict p, const log_field *fields, uint32_t cou
     }
 }
 
+static int share_row(record_keys *keys, const char *data, size_t len)
+{
+    uint32_t   hash = load_u32(data) ^ load_u32(data + len - 4);
+    uint32_t   idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - ROW_BITS);
+    value_row *row  = &keys->rows[idx];
+    static_assert(sizeof(row->data) <= 32, "two 16-byte comparisons cover a row");
+    if (!(keys->rows_used & (1u << idx))) {
+        keys->rows_used |= 1u << idx;
+        row->len = (uint8_t)len;
+        memcpy(row->data, data, len);
+    } else if (row->len != len || memcmp(row->data, data, 16) != 0 ||
+               memcmp(row->data + len - 16, data + len - 16, 16) != 0)
+        return -1;
+    return (int)idx;
+}
+
 record *record_new(const record_spec *spec)
 {
     return record_new_cached(spec, nullptr);
@@ -315,6 +348,18 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             blob -= keys->tail_len;
     } else
         blob += 2u * width * spec->field_count;
+
+    char packed[sizeof(keys->rows[0].data)];
+    bool pack = shared_tail && blob >= 16 && blob <= sizeof(packed);
+    int  row  = -1;
+    if (pack) {
+        store_fields(packed, spec->fields, spec->field_count, width, true, true);
+        row = share_row(keys, packed, blob);
+        if (row >= 0) {
+            blob  = 1;
+            width = FIELD_VALUES_INDEXED;
+        }
+    }
 
     bool   origin    = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
     size_t footprint = sizeof(record) + spec->msg_len + blob + (origin ? sizeof(record_origin) : 0);
@@ -352,7 +397,11 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     }
 
     record_copy_message(r->msg, spec->msg, spec->msg_len);
-    if (spec->field_count)
+    if (row >= 0)
+        r->msg[spec->msg_len] = (char)row;
+    else if (pack)
+        memcpy(r->msg + spec->msg_len, packed, blob);
+    else if (spec->field_count)
         store_fields(r->msg + spec->msg_len, spec->fields, spec->field_count, width, keys != nullptr,
                      shared_tail);
     if (origin) {
@@ -376,12 +425,20 @@ void record_ref(record *r)
         r->refs++;
 }
 
+static const value_row *record_row(const record *r)
+{
+    if (r->field_width != FIELD_VALUES_INDEXED)
+        return nullptr;
+    return &r->src->field_keys->rows[record_value_index(r)];
+}
+
 size_t record_shared_bytes(const record *r)
 {
     if (!r->shared_keys)
         return 0;
     const record_keys *keys = r->src->field_keys;
-    return keys->bytes + (r->shared_tail ? keys->tail_len : 0u);
+    const value_row   *row  = record_row(r);
+    return keys->bytes + (r->shared_tail ? keys->tail_len : 0u) + (row ? row->len - 1u : 0u);
 }
 
 uint16_t record_key_lengths(const record *r)
@@ -427,8 +484,9 @@ void record_abandon(record *r)
 
 void record_fields_begin(const record *r, record_field_iter *it)
 {
-    it->p     = r->msg + r->msg_len;
-    it->end   = it->p + record_blob_len(r);
+    const value_row *row = record_row(r);
+    it->p     = row ? row->data : r->msg + r->msg_len;
+    it->end   = it->p + (row ? row->len : record_blob_len(r));
     it->width = r->field_width;
     it->keys  = r->shared_keys ? r->src->field_keys->names : nullptr;
 }

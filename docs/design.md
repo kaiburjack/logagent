@@ -75,6 +75,11 @@ log files become the buffer: already sized, already rotated, and not the agent's
 emitted. But a group's bytes always sit *after* the end offset of every acknowledged record, so
 the safe offset cannot pass them. After a crash, the agent re-reads the group from its first line.
 
+The tailer counts accepted lines in each input chunk, including a partial chunk when a sink
+blocks. Only the group still open at the end of the chunk needs a timer. Opening or extending
+a group marks its timer for an update. A refused line restores the previous deadline, and a
+group already at its limit stays due immediately.
+
 **Repeated JSON keys can share one layout.** The pipeline uses 1,232 bytes on a 64-bit build
 to remember the ordered names and roles of a complete, flat object with fewer than 32 members.
 Each name must fit in 32 bytes and be safe to write between quotes without escaping. The scanner
@@ -110,7 +115,7 @@ acknowledgements always stays in the header. Each record stores its allocation s
 can charge and release it without consulting the current routes. Loki and OTLP estimate request
 sizes independently of the optional block.
 
-**Queued records can share field names and a repeated value.** Each pipeline can hold one
+**Queued records can share field names and values.** Each pipeline can hold one
 table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and
 one-byte field lengths can use the table through their source. The source holds one pointer
 and counts its queued records using the table. The table counts those sources. The first
@@ -125,9 +130,14 @@ allocation failure and a source still using a previous pipeline's table.
 
 If there is space after the names, the table can hold the last field's value too, between
 16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record
-with an exact match stores just its length. When the iterator reaches the end of the record
+with an exact match stores just its length. When the iterator reaches the end of the values
 immediately after a nonzero length, it finds the value just past the last name in the table.
-Other values stay in the record. The table can change only when no records refer to it.
+
+When the last value matches and the remaining values and lengths take 16 to 31 bytes, the
+record can hold a one-byte index instead. The table has 32 slots of 32 bytes each. A hash
+selects one slot. An empty slot takes a copy, and a populated slot requires an exact match
+including the lengths. A collision leaves the values in the record. Occupied slots, names
+and the last value stay fixed until all records using the table are released.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
@@ -149,6 +159,12 @@ their names need no changes and none can be omitted, the record already gives th
 With identity and severity available in the sink cache and no extra record markers, the encoder
 can reserve the entire entry once and write the final length up front. It can do the same when
 structured metadata is off. Other entries still have their length filled in after encoding.
+
+Within one push, Loki can reuse up to 128 bytes of encoded metadata for each indexed set of
+values. It checks the address of the shared values so different tables can use the same index.
+Identity and severity still come from the individual record. Loki uses the running size estimate
+for a whole batch and counts cut fields once when a push settles. Splitting a push starts a
+fresh count for the smaller request.
 
 Snappy finds a candidate by matching four bytes. On little-endian machines it compares the
 next eight bytes at a time until the match ends or reaches 68 bytes, enough for a full

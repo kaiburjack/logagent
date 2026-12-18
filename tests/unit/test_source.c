@@ -1354,6 +1354,67 @@ static void test_record_shared_last_value(void)
     source_release(s);
 }
 
+static void test_record_shared_value_rows(void)
+{
+    uint64_t     before = record_live_bytes();
+    source      *a = make_source(8), *b = make_source(8);
+    record_keys *keys = nullptr;
+    char         value[29];
+    log_field fields[] = {
+        { "empty", 5, "", 0 },
+        { "thread", 6, value, 0 },
+        { "logger", 6, "example.Listener", 16 },
+    };
+    record_spec spec = { .msg = "odd", .msg_len = 3, .fields = fields, .field_count = 3 };
+    for (uint32_t len = 12; len <= sizeof(value); len++) {
+        record *rows[4];
+        size_t  at = len >= 24 ? 20 : 6;
+        fields[1].val_len = len;
+        memset(value, 'a', len);
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            value[at] = i == 1 ? 'x' : '\0';
+            value[0] = i == 2 ? 'b' : 'a';
+            spec.src = i >= 2 ? b : a;
+            spec.end_offset = 100 * len + i;
+            CHECK(source_track(spec.src, spec.end_offset, &spec.seq));
+            rows[i] = record_new_cached(&spec, &keys);
+            CHECK(rows[i] && rows[i]->shared_tail);
+        }
+        memset(value, '?', len);
+        if (len == 28 || len == sizeof(value)) {
+            record_keys_release(keys);
+            keys = nullptr;
+        }
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            record *r = rows[i];
+            if (!r)
+                continue;
+            bool indexed = len >= 13 && len <= 28 && i != 1;
+            CHECK_U64(record_blob_len(r), indexed ? 1 : len + 3);
+            CHECK_U64(record_field_data_bytes(r), len + 33);
+            CHECK_U64(record_origin_of(r).end_offset, 100 * len + i);
+            record_field_iter it;
+            log_field         field;
+            record_fields_begin(r, &it);
+            CHECK(record_field_next(&it, &field));
+            CHECK_U64(field.val_len, 0);
+            CHECK(record_field_next(&it, &field));
+            CHECK_MEM(field.key, field.key_len, "thread");
+            memset(value, 'a', len);
+            value[at] = i == 1 ? 'x' : '\0';
+            value[0] = i == 2 ? 'b' : 'a';
+            CHECK(field.val_len == len && memcmp(field.val, value, len) == 0);
+            CHECK(record_field_next(&it, &field));
+            CHECK_MEM(field.val, field.val_len, "example.Listener");
+            CHECK(!record_field_next(&it, &field));
+            record_release(r);
+        }
+        CHECK_U64(record_live_bytes(), before);
+    }
+    source_release(a);
+    source_release(b);
+}
+
 static void test_record_shared_table_limit(void)
 {
     source      *s = make_source(8);
@@ -1766,6 +1827,7 @@ void suite_source(void)
     test_run("record/shared-keys", test_record_shared_keys);
     test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);
+    test_run("record/shared-value-rows", test_record_shared_value_rows);
     test_run("record/shared-table-limit", test_record_shared_table_limit);
     test_run("record/shared-keys-with-wide-value", test_record_shared_keys_with_a_wide_value);
     test_run("record/copy-message", test_record_copy_message);

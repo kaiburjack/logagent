@@ -1165,6 +1165,42 @@ static void test_flush_expired_timing(void)
     tailer_free(&t);
 }
 
+static void test_chunk_counts_and_timer_under_backpressure(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, true);
+    s.refuse = 100;
+    source *src = feed(&t, TS " stdout F first\n" TS " stdout F   frame\n" TS
+                           " stdout P sec\n" TS " stdout F ond\nlast");
+    uint64_t deadline = now_mono_ms() + r.flush_timeout_ms;
+    CHECK_U64(src->join_deadline_ms, deadline);
+    CHECK_U64(metric_get(t.memo[TM_LINES]), 3);
+    mono_advance(10);
+    r.flush_timeout_ms += 50;
+    pump_dry(&t, src);
+    CHECK_U64(src->join_deadline_ms, deadline);
+    CHECK_U64(metric_get(t.memo[TM_LINES]), 3);
+    s.refuse = 0;
+    pump_dry(&t, src);
+    CHECK_U64(src->join_deadline_ms, now_mono_ms() + r.flush_timeout_ms);
+    CHECK_U64(metric_get(t.memo[TM_LINES]), 4);
+    CHECK_STR(s.msg[0], "first\n  frame");
+    close(src->fd);
+    src->fd = -1;
+    CHECK(tailer_flush(&t, src));
+    CHECK_STR(s.msg[1], "second");
+    CHECK_STR(s.msg[2], "last");
+    CHECK_U64(metric_get(t.memo[TM_LINES]), 5);
+    CHECK_U64(metric_get(t.memo[TM_MALFORMED]), 1);
+    CHECK_U64(t.taken, 5);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_flush_expired_counts_only_joined_groups(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1533,6 +1569,8 @@ void suite_tailer(void)
     test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
     test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);
     test_run("tailer/flush-expired-timing", test_flush_expired_timing);
+    test_run("tailer/chunk-counts-and-timer-under-backpressure",
+             test_chunk_counts_and_timer_under_backpressure);
     test_run("tailer/flush-expired-waits-for-a-line-already-read",
              test_flush_expired_waits_for_a_line_already_read);
     test_run("tailer/flush-expired-counts-joins-only", test_flush_expired_counts_only_joined_groups);

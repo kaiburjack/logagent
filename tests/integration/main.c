@@ -7639,7 +7639,7 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
     int     lport = next_port(), eport = next_port(), oport = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/loki", e.root);
-    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 204));
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 503));
     it_stub_max_body(&loki, 9000, 413);
     snprintf(dir, sizeof(dir), "%s/es", e.root);
     CHECK(it_mkdirs(dir) == 0 && it_stub_start(&es, eport, dir, 200));
@@ -7689,18 +7689,22 @@ static void scenario_a_split_request_counts_its_cuts_once(void)
     hex_noise(noise, sizeof(noise) - 1, 2);
     snprintf(a, sizeof(a), "{\"msg\":\"cut\",\"code\":\"%s\",\"%s\":\"v\",\"blob\":\"%s\"}", code,
              key, blob);
-    snprintf(b, sizeof(b), "{\"msg\":\"%s\"}", noise);
+    snprintf(b, sizeof(b), "{\"msg\":\"%s\",\"code\":\"%s\"}", noise, code);
     append_two_cri(log, a, b);
 
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\",kind=\"server\"}", 1,
+                         15000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 0);
+    it_stub_respond(&loki, 204);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 15000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 15000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
     it_sleep_ms(500);
-    CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}") >= 1);
     CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"es\"}") >= 1);
     CHECK(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}") >= 1);
     CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total"), 0);
-    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 2);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 3);
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"otlp\"}"), 1);
 
@@ -31121,14 +31125,14 @@ static void scenario_pod_fields_reach_records(void)
     env_done(&e);
 }
 
-static bool loki_metadata_is(const char *body, size_t len, const char *name, const char *value)
+static size_t loki_metadata_count(const char *body, size_t len, const char *name, const char *value)
 {
     buf plain = BUF_INIT;
     if (!snappy_ref_uncompress(body, len, &plain)) {
         buf_free(&plain);
-        return false;
+        return 0;
     }
-    bool      found = false;
+    size_t    found = 0;
     pb_reader top;
     pb_read_init(&top, plain.p, plain.len);
     pb_field f;
@@ -31153,11 +31157,47 @@ static bool loki_metadata_is(const char *body, size_t len, const char *name, con
                 has = true;
                 is  = value && pb_first(ef.data, ef.len, 2, &v) && pb_str_is(&v, value);
             }
-            found = found || (value ? is : has);
+            if (value ? is : has)
+                found++;
         }
     }
     buf_free(&plain);
     return found;
+}
+
+static bool loki_metadata_is(const char *body, size_t len, const char *name, const char *value)
+{
+    return loki_metadata_count(body, len, name, value) != 0;
+}
+
+static void scenario_loki_shared_values_across_pushes(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_entries: 3\n");
+    env_start_config(&e);
+
+    const char *workers[] = { "worker-blue-0001", "worker-gold-0001" };
+    for (unsigned i = 0; i < _Countof(workers); i++) {
+        char line[256], body[4096];
+        snprintf(line, sizeof(line),
+                 "{\"msg\":\"ok\",\"worker\":\"%s\",\"logger\":\"example.Listener\"}", workers[i]);
+        write_lines_at_once(log, 3, line);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3 * (i + 1), 5000));
+        size_t n = it_stub_last_body(&stub, body, sizeof(body));
+        CHECK_U64(loki_metadata_count(body, n, "worker", workers[i]), 3);
+        CHECK_U64(loki_metadata_count(body, n, "logger", "example.Listener"), 3);
+        CHECK(!loki_metadata_is(body, n, "worker", workers[1 - i]));
+    }
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
 }
 
 static void scenario_pod_fields_on_every_sink(void)
@@ -32205,6 +32245,7 @@ int main(int argc, char **argv)
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("loki repeated metadata", scenario_loki_repeated_metadata);
+    test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
     test_run("loki is sent no name without a letter or digit",
              scenario_loki_is_sent_no_name_without_a_letter_or_digit);
     test_run("loki a push called invalid is not sent for ever",

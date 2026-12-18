@@ -545,6 +545,44 @@ lines/s per agent, median peak RSS fell from 5,906 to 5,658 KiB.
 Median agent CPU time rose from 109.8 to 111.2 ms per 300,000 lines.
 Eight 10,000-entry compressed Loki requests were byte-identical.
 
+On `fc0661d`, a 2.7-million-line Spring replay yielded 6,783 user-space
+task-clock samples. Snappy accounted for 22.1%, record construction for
+9.7% and Loki's `cut_push` for 7.6%. The next comparison covers sharing
+short sets of values, reusing their encoded metadata within a push,
+skipping full-batch scans and updating line counts and multiline timers
+per input chunk. Both arm64 builds used glibc.
+
+With one Spring file and a stalled receiver, the agent held 16,384
+records. The generator and configuration came from the `--loggen` drill
+with 40,000 input lines. Live storage fell from 2,161,157 to 1,789,635
+bytes, including the shared table. Median RSS over three runs fell from
+5,968 to 5,704 KiB.
+
+On 60,000 Spring lines, Callgrind counted 311.9 million instructions
+before and 285.8 million after. A separate single-file replay compared
+the first eight compressed pushes for each of the five inputs below.
+All 40 matched byte for byte.
+
+The table gives medians from `drills/loki-cpu.py --rounds 4`. Spring
+used `--loggen build/loggen --lines 1200000`. The other inputs used
+80,000 lines each from 16 files.
+
+| Input | CPU on `fc0661d` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Spring backlog | 361.5 ms | 343.5 ms | 5,544 KiB | 5,412 KiB |
+| Repeated JSON keys | 261.2 ms | 261.9 ms | 3,116 KiB | 3,116 KiB |
+| JSON access logs | 465.5 ms | 470.5 ms | 3,358 KiB | 3,372 KiB |
+| Changing last key | 308.3 ms | 299.7 ms | 3,244 KiB | 3,244 KiB |
+| Plain text | 228.3 ms | 228.9 ms | 3,224 KiB | 3,218 KiB |
+
+In the side-by-side comparison at 30,000 Spring lines/s per agent,
+median peak RSS fell from 5,720 to 5,284 KiB. It fell in all eight
+pairs. Median CPU time per 300,000 lines went from 118.6 to 116.5 ms,
+with individual pairs moving in both directions. The saving depends
+on the repeated values. With 65,536 queued records in `drills/queued.py`,
+plain text used the same live bytes and both JSON inputs used 1,028
+extra bytes for the table. Median RSS changed by at most 8 KiB.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

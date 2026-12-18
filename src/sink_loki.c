@@ -85,7 +85,7 @@ typedef struct {
     uint32_t    *est;
     uint8_t     *sidx;
     uint8_t     *lcut;
-    uint8_t     *fcut;
+    uint64_t     push_cuts;
     uint32_t     enc_cuts;
     uint32_t     send_count;
     uint64_t     est_bytes;
@@ -451,14 +451,15 @@ static void batch_release(loki_sink *ls)
     buf_reset(&ls->packed);
 }
 
-static void cuts_settled(loki_sink *ls)
+static void batch_settle(loki_sink *ls)
 {
-    for (uint32_t i = 0; i < ls->send_count; i++)
-        metric_add(ls->ns.base.m.fields_cut, ls->fcut[i]);
-}
+    uint32_t n = ls->send_count;
+    metric_add(ls->ns.base.m.fields_cut, ls->push_cuts);
+    if (n == ls->ns.rec_count) {
+        batch_release(ls);
+        return;
+    }
 
-static void batch_settle(loki_sink *ls, uint32_t n)
-{
     for (uint32_t i = 0; i < n; i++)
         record_release(ls->ns.recs[i]);
 
@@ -534,6 +535,8 @@ static uint64_t entry_estimate(const loki_sink *ls, const record *r)
 
 static uint32_t fitting_prefix(const loki_sink *ls)
 {
+    if (ls->est_bytes <= ls->ceiling.bytes)
+        return ls->ns.rec_count;
     uint64_t budget =
         ls->ceiling.bytes > ls->label_bytes ? ls->ceiling.bytes - ls->label_bytes : 0;
     uint64_t sum = 0;
@@ -555,9 +558,8 @@ static void drop_head(loki_sink *ls, const char *why)
         log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->ns.base.name,
                  source_describe(ls->ns.recs[0]->src, who, sizeof who), why);
     }
-    cuts_settled(ls);
     sink_dropped(&ls->ns.base, SINK_DROP_TOO_LARGE, 1);
-    batch_settle(ls, 1);
+    batch_settle(ls);
 }
 
 static const unsigned char LABEL_BYTE[256] = {
@@ -732,32 +734,56 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
     return buf_append(w, ls->id_memo.p, ls->id_memo.len) == 0;
 }
 
-static void write_short_metadata(char *p, const record *r, const buf *id, const buf *sev)
+typedef struct {
+    const char *values[32];
+    char        encoded[32][128];
+} push_metadata;
+
+static char *write_short_fields(char *p, record_field_iter *it)
+{
+    log_field f;
+    while (record_field_next(it, &f))
+        p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    return p;
+}
+
+static void write_short_metadata(char *p, const record *r, const buf *id, const buf *sev,
+                                 push_metadata *memo, size_t len)
 {
     record_field_iter it;
-    log_field         f;
-    for (record_fields_begin(r, &it); record_field_next(&it, &f);)
-        p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    record_fields_begin(r, &it);
+    if (r->field_width == FIELD_VALUES_INDEXED && len <= sizeof(memo->encoded[0])) {
+        size_t slot = record_value_index(r) % _Countof(memo->values);
+        if (memo->values[slot] != it.p) {
+            memo->values[slot] = it.p;
+            write_short_fields(memo->encoded[slot], &it);
+        }
+        memcpy(p, memo->encoded[slot], len);
+        p += len;
+    } else
+        p = write_short_fields(p, &it);
     if (id->len)
         memcpy(p, id->p, id->len);
     if (sev->len)
         memcpy(p + id->len, sev->p, sev->len);
 }
 
-static bool encode_entry(loki_sink *ls, buf *w, const record *r)
+static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *memo)
 {
     uint64_t secs  = r->ts_ns / 1000000000u;
     uint64_t nanos = r->ts_ns % 1000000000u;
     size_t   tsb   = 1 + pb_varint_size(secs) + 1 + pb_varint_size(nanos);
     size_t   head  = 1 + pb_varint_size(tsb) + tsb + 1 + pb_varint_size(r->msg_len) + r->msg_len;
 
-    const buf *id  = &ls->id_memo;
-    const buf *sev = &ls->sev_memo[r->severity];
-    size_t     body = head;
-    bool       exact = !ls->structured_metadata;
+    const buf *id     = &ls->id_memo;
+    const buf *sev    = &ls->sev_memo[r->severity];
+    size_t     pairs  = 0;
+    size_t     body   = head;
+    bool       exact  = !ls->structured_metadata;
     if (ls->structured_metadata) {
         size_t bytes = record_field_data_bytes(r);
-        body += bytes + 6u * r->field_count + sev->len;
+        pairs = bytes + 6u * r->field_count;
+        body += pairs + sev->len;
         if (sink_memo_holds(&ls->id, r)) {
             body += id->len;
             bool simple = !r->field_count ||
@@ -797,7 +823,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
     record_copy_message(p, r->msg, r->msg_len);
     if (exact) {
         if (ls->structured_metadata)
-            write_short_metadata(p + r->msg_len, r, id, sev);
+            write_short_metadata(p + r->msg_len, r, id, sev, memo, pairs);
         return true;
     }
 
@@ -876,12 +902,18 @@ static bool piece_close(loki_sink *ls, buf *w, size_t start, unsigned width)
 
 static bool encode_push(loki_sink *ls)
 {
+    push_metadata memo;
+    memset(memo.values, 0, sizeof(memo.values));
     buf_reset(&ls->packed);
     ls->raw_len    = 0;
     ls->piece_most = 0;
-    uint64_t total = ls->label_bytes;
-    for (uint32_t i = 0; i < ls->send_count; i++)
-        total += ls->est[i];
+    ls->push_cuts  = 0;
+    uint64_t total = ls->est_bytes;
+    if (ls->send_count < ls->ns.rec_count) {
+        total = ls->label_bytes;
+        for (uint32_t i = 0; i < ls->send_count; i++)
+            total += ls->est[i];
+    }
     ls->push_est = total;
     buf *const w = stream_window();
     buf_reset(w);
@@ -902,9 +934,9 @@ static bool encode_push(loki_sink *ls)
             return false;
         for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
             ls->enc_cuts = ls->lcut[i];
-            if (!encode_entry(ls, w, ls->ns.recs[i]))
+            if (!encode_entry(ls, w, ls->ns.recs[i], &memo))
                 return false;
-            ls->fcut[i] = ls->enc_cuts < UINT8_MAX ? (uint8_t)ls->enc_cuts : UINT8_MAX;
+            ls->push_cuts += ls->enc_cuts < UINT8_MAX ? ls->enc_cuts : UINT8_MAX;
             left    = left > ls->est[i] ? left - ls->est[i] : 0;
             int nx  = ls->next[i];
             if (nx >= 0 && (uint32_t)nx < ls->send_count &&
@@ -1082,8 +1114,7 @@ static void loki_done(void *ud, const http_response *r)
                       snappy_stream_slack(buf_recent_most(&ls->raw_recent, ls->raw_len),
                                           buf_recent_most(&ls->piece_recent, ls->piece_most));
 
-        cuts_settled(ls);
-        batch_settle(ls, ls->send_count);
+        batch_settle(ls);
 
         buf_reset(&ls->packed);
         buf_shrink(&ls->packed, 2 * most);
@@ -1182,8 +1213,7 @@ static void loki_done(void *ud, const http_response *r)
                      r->body);
         sink_dropped(&ls->ns.base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      ls->send_count);
-        cuts_settled(ls);
-        batch_settle(ls, ls->send_count);
+        batch_settle(ls);
         netsink_idle(&ls->ns);
         return;
     }
@@ -1300,7 +1330,6 @@ static void loki_free(loki_sink *ls)
     free(ls->est);
     free(ls->sidx);
     free(ls->lcut);
-    free(ls->fcut);
     free(ls->tenant);
     free(ls->tenant_field);
     free(ls->tenants);
@@ -1498,8 +1527,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->est     = calloc(sc->batch_entries, sizeof(*ls->est));
     ls->sidx    = calloc(sc->batch_entries, sizeof(*ls->sidx));
     ls->lcut    = calloc(sc->batch_entries, sizeof(*ls->lcut));
-    ls->fcut    = calloc(sc->batch_entries, sizeof(*ls->fcut));
-    if (!ls->ns.recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut || !ls->fcut)
+    if (!ls->ns.recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut)
         goto fail;
     ls->fit = 1024;
 

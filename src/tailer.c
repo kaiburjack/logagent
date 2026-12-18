@@ -231,6 +231,14 @@ static bool flush_group(tailer *t, source *src)
     return true;
 }
 
+static constexpr uint64_t JOIN_DEADLINE_PENDING = UINT64_MAX;
+
+static void arm_group_timer(source *src)
+{
+    if (src->join_active && src->join_deadline_ms == JOIN_DEADLINE_PENDING)
+        src->join_deadline_ms = now_mono_ms() + src->ml_rule->flush_timeout_ms;
+}
+
 static bool group_open(source *src, const entry *e)
 {
     buf_reset(&src->joined);
@@ -246,16 +254,13 @@ static bool group_open(source *src, const entry *e)
     src->join_truncated   = e->truncated;
     src->join_reassembled = e->reassembled;
     src->join_active      = true;
-    src->join_deadline_ms = now_mono_ms() + src->ml_rule->flush_timeout_ms;
+    src->join_deadline_ms = JOIN_DEADLINE_PENDING;
     return true;
 }
 
 static bool group_append(tailer *t, source *src, const entry *e)
 {
-    const multiline_rule *r    = src->ml_rule;
-    size_t                room = t->max_record_bytes > src->joined.len
-                                     ? t->max_record_bytes - src->joined.len
-                                     : 0;
+    size_t room = t->max_record_bytes > src->joined.len ? t->max_record_bytes - src->joined.len : 0;
     size_t len = e->msg_len;
 
     if (room <= 1) {
@@ -275,7 +280,7 @@ static bool group_append(tailer *t, source *src, const entry *e)
     src->join_lines++;
     src->join_truncated |= e->truncated;
     src->join_reassembled |= e->reassembled;
-    src->join_deadline_ms = now_mono_ms() + r->flush_timeout_ms;
+    src->join_deadline_ms = JOIN_DEADLINE_PENDING;
     return true;
 }
 
@@ -440,7 +445,6 @@ static bool partial_append(tailer *t, source *src, int pi, const char *msg, size
 static void count_line(tailer *t, source *src, bool malformed, size_t len)
 {
     t->taken++;
-    metric_inc(tm(t, src, TM_LINES));
     if (malformed)
         metric_inc(tm(t, src, TM_MALFORMED));
 
@@ -628,8 +632,9 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
 static bool split_lines(tailer *t, source *src, const char *base, size_t len, uint64_t at,
                         size_t *done)
 {
-    size_t off = 0;
-    bool   ok  = true;
+    uint64_t before = t->taken;
+    size_t   off    = 0;
+    bool     ok     = true;
 
     for (;;) {
         size_t remaining = len - off;
@@ -675,6 +680,9 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
         off += consumed;
     }
 
+    arm_group_timer(src);
+    if (t->taken != before)
+        metric_add(tm(t, src, TM_LINES), t->taken - before);
     *done = off;
     return ok;
 }
@@ -916,6 +924,7 @@ static bool flush_fragments(tailer *t, source *src)
         };
         if (!deliver_fragment(t, src, pi, &e))
             return false;
+        arm_group_timer(src);
         src->settle_owed = src->read_offset - src->pending.len;
     }
     return true;
@@ -940,6 +949,8 @@ bool tailer_flush(tailer *t, source *src)
             if (!handle_line(t, src, src->pending.p, src->pending.len,
                              src->read_offset - src->pending.len, src->read_offset, true))
                 return false;
+            arm_group_timer(src);
+            metric_inc(tm(t, src, TM_LINES));
             buf_reset(&src->pending);
         }
     }
