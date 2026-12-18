@@ -444,10 +444,13 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         token k = pair.key, v = pair.val;
         pairs++;
         uint64_t bit = key_bloom_bit(k.s, k.len);
-        // Empty slots rule out all three roles. Resolve collisions and
-        // overlapping key lists with logfmt's usual precedence.
-        if (cfg->indexed && !cfg->role_slot[__builtin_ctzll(bit)].count)
-            goto lift;
+        // Most proxy fields have no role. Even a Bloom hit often has the
+        // wrong length (e.g. response_code and severity share a slot).
+        if (cfg->indexed) {
+            const parse_role_slot *slot = &cfg->role_slot[__builtin_ctzll(bit)];
+            if (!slot->count || (slot->count == 1 && slot->len[0] != k.len))
+                goto lift;
+        }
 
         uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
         if (tr < ts_rank) {

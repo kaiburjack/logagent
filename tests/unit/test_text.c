@@ -111,6 +111,50 @@ static void test_logfmt_indexed_fields(void)
     }
 }
 
+static void test_logfmt_role_collisions(void)
+{
+    static const char line[] = "response_code=503 user_agent=client request_id=abc "
+                               "route_name=default severity=warn t=1756000000 msg=served";
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    CHECK_U64(key_bloom_bit("response_code", 13), key_bloom_bit("severity", 8));
+    CHECK_U64(key_bloom_bit("user_agent", 10), key_bloom_bit("ts", 2));
+    CHECK_U64(key_bloom_bit("request_id", 10), key_bloom_bit("log", 3));
+    CHECK_U64(key_bloom_bit("route_name", 10), key_bloom_bit("message", 7));
+    CHECK_U64(key_bloom_bit("t", 1), key_bloom_bit("msg", 3));
+
+    logfmt_scan scan;
+    CHECK(text_scan_logfmt(line, sizeof(line) - 1, &scan));
+    for (unsigned i = 0; i < 2; i++) {
+        parsed_line pl = { 0 };
+        CHECK(text_parse_logfmt_scan(scratch_arena(), &cfg, line, sizeof(line) - 1, &pl,
+                                     i ? &scan : nullptr));
+        CHECK(pl.has_ts && pl.severity == LOG_SEV_WARN);
+        CHECK_MEM(pl.msg, pl.msg_len, "served");
+        CHECK_U64(pl.field_count, 4);
+        CHECK(field_is(&pl, "response_code", "503"));
+        CHECK(field_is(&pl, "user_agent", "client"));
+        CHECK(field_is(&pl, "request_id", "abc"));
+        CHECK(field_is(&pl, "route_name", "default"));
+    }
+
+    // Two entries, then three in the same slot. A configured role with
+    // a different length from the first entry must remain reachable.
+    for (unsigned i = 0; i < 2; i++) {
+        cfg.message_keys[0] = "severity";
+        cfg.time_keys[0] = "response_code";
+        cfg.severity_key_count = i ? 2 : 1;
+        parse_config_index(&cfg);
+        parsed_line pl = { 0 };
+        CHECK(text_parse_logfmt_scan(scratch_arena(), &cfg, line, sizeof(line) - 1, &pl, &scan));
+        CHECK(pl.has_ts && pl.severity == (i ? LOG_SEV_WARN : LOG_SEV_UNKNOWN));
+        CHECK_U64(pl.ts_ns, UINT64_C(503000000000));
+        if (!i)
+            CHECK_MEM(pl.msg, pl.msg_len, "warn");
+        CHECK(field_is(&pl, "msg", "served"));
+    }
+}
+
 static void test_logfmt_probe(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "level=warn time=1756000000 path=\"unterminated\\\"");
@@ -2993,6 +3037,7 @@ void suite_text(void)
     test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
+    test_run("text/logfmt-role-collisions", test_logfmt_role_collisions);
     test_run("text/logfmt-probe", test_logfmt_probe);
     test_run("text/logfmt-crlf", test_logfmt_crlf);
     test_run("text/logfmt-record-boundaries", test_logfmt_record_boundaries);
