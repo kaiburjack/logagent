@@ -1,0 +1,61 @@
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: logdemo-access
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: logdemo
+  accessLogging:
+    - match:
+        mode: SERVER
+      providers:
+        - name: logdemo-logfmt
+---
+# Envoy inserts raw header values in text access logs. Escape only the
+# copies used for logging so a quoted user agent stays one logfmt field.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: logdemo-logfmt
+  namespace: demo
+spec:
+  workloadSelector:
+    labels:
+      app: logdemo
+  configPatches:
+    - applyTo: HTTP_FILTER
+      match:
+        context: SIDECAR_INBOUND
+        listener:
+          portNumber: 8080
+          filterChain:
+            filter:
+              name: envoy.filters.network.http_connection_manager
+              subFilter:
+                name: envoy.filters.http.router
+      patch:
+        operation: INSERT_BEFORE
+        value:
+          name: envoy.filters.http.lua
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+            defaultSourceCode:
+              inlineString: |
+                local escapes = { ['"'] = '\\"', ['\\'] = '\\\\', ['\t'] = '\\t',
+                                  ['\n'] = '\\n', ['\r'] = '\\r' }
+                local function escaped(value)
+                  return ((value or '-'):gsub('["\\\t\n\r]', escapes))
+                end
+
+                function envoy_on_request(handle)
+                  local h = handle:headers()
+                  handle:streamInfo():dynamicMetadata():set("logfmt", "request", {
+                    path = escaped(h:get("x-envoy-original-path") or h:get(":path")),
+                    forwarded = escaped(h:get("x-forwarded-for")),
+                    agent = escaped(h:get("user-agent")),
+                    id = escaped(h:get("x-request-id")),
+                    authority = escaped(h:get(":authority"))
+                  })
+                end

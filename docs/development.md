@@ -127,6 +127,31 @@ is not a TLS client.
 `scripts/repro.sh` runs one agent against a synthetic tree and prints its log. Use it to see why a
 scenario fails.
 
+### Istio access logs in logfmt
+
+The optional dev mesh uses the minimal Istio profile. Only the `logdemo` pod template opts in
+to injection. Its Telemetry resource selects a stdout provider for inbound access logs. The
+inbound filter escapes quotes and backslashes in a copy of the request fields for logfmt.
+The application still receives the original headers. This setup was tested with Istio 1.32.2.
+
+With the Spring application and agent running as above, make sure the `logdemo` image is
+available on the workers. Use the dev cluster context for both `kubectl` and `istioctl`.
+
+```sh
+istioctl install -f deploy/dev/istio.yaml
+kubectl apply -f deploy/dev/springapp/telemetry.yaml
+kubectl apply -f deploy/dev/springapp/logdemo.yaml
+kubectl -n demo rollout restart deployment/logdemo
+kubectl -n demo rollout status deployment/logdemo
+scripts/devpod.sh run python3 scripts/istio-check.py
+```
+
+The restart injects the proxy into an existing deployment. The check sends three requests from
+the builder and verifies separate 200, 404 and 500 entries in Loki, including their paths,
+severities, request IDs and a user agent with embedded quotes. In Grafana Explore, query
+`{app="logdemo",container="istio-proxy",response_code=~".+"}`. The sidecar also writes its own
+startup messages. The `istio` text parser and `auto` multiline mode handle both formats.
+
 ## Loading the agents
 
 `deploy/dev/loadgen` calls the Spring Boot application, which logs each call. That load is
